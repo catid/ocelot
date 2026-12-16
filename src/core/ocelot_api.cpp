@@ -110,6 +110,27 @@ size_t ocelot_workspace_alignment(void) {
     return OCELOT_WORKSPACE_ALIGNMENT;
 }
 
+static inline ocelot_status_t validate_wire_frame_fields(
+    ocelot_profile_t profile,
+    uint32_t flags,
+    uint32_t cell_start,
+    uint32_t cell_count,
+    bool is_wire_decode,
+    ocelot::ProfileSpec& spec_out) noexcept {
+    if (!ocelot::get_profile_spec(profile, spec_out)) return OCELOT_UNSUPPORTED_PROFILE;
+    if ((flags & ~OCELOT_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
+    if ((flags & OCELOT_FLAG_PINSKETCH_D32) != 0u && spec_out.key_bytes_max > 8u) {
+        return OCELOT_UNSUPPORTED_FLAGS;
+    }
+    const ocelot_status_t sz_err = is_wire_decode ? OCELOT_CORRUPT : OCELOT_INVALID_SIZE;
+    if (cell_count == 0u || cell_start > OCELOT_MAX_CELL) return sz_err;
+    if (static_cast<uint64_t>(cell_start) + static_cast<uint64_t>(cell_count) - 1ULL > OCELOT_MAX_CELL) {
+        return sz_err;
+    }
+    if (cell_start > 0u && cell_count > 65535u) return sz_err;
+    return OCELOT_OK;
+}
+
 ocelot_status_t ocelot_frame_bytes_bound(
     ocelot_profile_t profile,
     uint32_t flags,
@@ -118,16 +139,9 @@ ocelot_status_t ocelot_frame_bytes_bound(
     size_t *bytes_out) {
     if (!bytes_out) return OCELOT_INVALID_INPUT;
     ocelot::ProfileSpec spec{};
-    if (!ocelot::get_profile_spec(profile, spec)) return OCELOT_UNSUPPORTED_PROFILE;
-    if ((flags & ~OCELOT_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
-    if (cell_count == 0u || cell_start > OCELOT_MAX_CELL) return OCELOT_INVALID_SIZE;
-    if (static_cast<uint64_t>(cell_start) + static_cast<uint64_t>(cell_count) - 1ULL > OCELOT_MAX_CELL) {
-        return OCELOT_INVALID_SIZE;
-    }
-    if (cell_start > 0u && cell_count > 65535u) return OCELOT_INVALID_SIZE;
-    if ((flags & OCELOT_FLAG_PINSKETCH_D32) != 0u && spec.key_bytes_max > 8u) {
-        return OCELOT_UNSUPPORTED_FLAGS;
-    }
+    const ocelot_status_t vst = validate_wire_frame_fields(
+        profile, flags, cell_start, cell_count, /*is_wire_decode=*/false, spec);
+    if (vst != OCELOT_OK) return vst;
 
     uint64_t total = (cell_start == 0u) ? OCELOT_WIRE_HEADER_BYTES : OCELOT_WIRE_CONT_HEADER_BYTES;
     if (cell_start == 0u) {
@@ -147,10 +161,32 @@ ocelot_status_t ocelot_wire_header_encode(
     size_t *written_out) {
     if (!header || !dst || !written_out) return OCELOT_INVALID_INPUT;
     uint8_t* out = static_cast<uint8_t*>(dst);
+
     if (header->cell_start == 0u) {
         if (header->magic != OCELOT_WIRE_MAGIC_ANCHOR) return OCELOT_INVALID_INPUT;
+        if (header->version_major != OCELOT_WIRE_MAJOR ||
+            header->version_minor != OCELOT_WIRE_MINOR) {
+            return OCELOT_UNSUPPORTED_VERSION;
+        }
+    } else {
+        if (header->magic != 0u && header->magic != OCELOT_WIRE_MAGIC_CONT) {
+            return OCELOT_INVALID_INPUT;
+        }
+    }
+
+    ocelot::ProfileSpec spec{};
+    const ocelot_status_t vst = validate_wire_frame_fields(
+        static_cast<ocelot_profile_t>(header->profile),
+        header->flags,
+        header->cell_start,
+        header->cell_count,
+        /*is_wire_decode=*/false,
+        spec);
+    if (vst != OCELOT_OK) return vst;
+
+    if (header->cell_start == 0u) {
         if (dst_bytes < OCELOT_WIRE_HEADER_BYTES) return OCELOT_BUFFER_TOO_SMALL;
-        ocelot::core_store_le32(out + 0, header->magic);
+        ocelot::core_store_le32(out + 0, OCELOT_WIRE_MAGIC_ANCHOR);
         out[4] = header->version_major;
         out[5] = header->version_minor;
         out[6] = header->profile;
@@ -162,7 +198,6 @@ ocelot_status_t ocelot_wire_header_encode(
         *written_out = OCELOT_WIRE_HEADER_BYTES;
         return OCELOT_OK;
     } else {
-        if (header->cell_count == 0u || header->cell_count > 65535u) return OCELOT_INVALID_SIZE;
         if (dst_bytes < OCELOT_WIRE_CONT_HEADER_BYTES) return OCELOT_BUFFER_TOO_SMALL;
         ocelot::core_store_le32(out + 0, OCELOT_WIRE_MAGIC_CONT);
         out[4] = header->profile;
@@ -184,49 +219,56 @@ ocelot_status_t ocelot_wire_header_decode(
     if (src_bytes < 4u) return OCELOT_INCOMPLETE;
     const uint8_t* in = static_cast<const uint8_t*>(src);
     const uint32_t magic = ocelot::core_load_le32(in + 0);
-    memset(header_out, 0, sizeof(*header_out));
+    ocelot_wire_header_t tmp{};
     ocelot::ProfileSpec spec{};
 
     if (magic == OCELOT_WIRE_MAGIC_ANCHOR) {
         if (src_bytes < OCELOT_WIRE_HEADER_BYTES) return OCELOT_INCOMPLETE;
-        header_out->magic         = magic;
-        header_out->version_major = in[4];
-        header_out->version_minor = in[5];
-        header_out->profile       = in[6];
-        header_out->flags         = in[7];
-        header_out->cell_start    = ocelot::core_load_le32(in + 8);
-        header_out->cell_count    = ocelot::core_load_le32(in + 12);
-        memcpy(header_out->session_id, in + 16, 16);
-        memcpy(header_out->vtc_sum128, in + 32, 16);
-        if (header_out->version_major != OCELOT_WIRE_MAJOR ||
-            header_out->version_minor != OCELOT_WIRE_MINOR) {
+        tmp.magic         = magic;
+        tmp.version_major = in[4];
+        tmp.version_minor = in[5];
+        tmp.profile       = in[6];
+        tmp.flags         = in[7];
+        tmp.cell_start    = ocelot::core_load_le32(in + 8);
+        tmp.cell_count    = ocelot::core_load_le32(in + 12);
+        memcpy(tmp.session_id, in + 16, 16);
+        memcpy(tmp.vtc_sum128, in + 32, 16);
+        if (tmp.version_major != OCELOT_WIRE_MAJOR ||
+            tmp.version_minor != OCELOT_WIRE_MINOR) {
             return OCELOT_UNSUPPORTED_VERSION;
         }
-        if (header_out->cell_start != 0u || header_out->cell_count == 0u) return OCELOT_CORRUPT;
-        if (!ocelot::get_profile_spec(static_cast<ocelot_profile_t>(header_out->profile), spec)) {
-            return OCELOT_UNSUPPORTED_PROFILE;
-        }
-        if ((header_out->flags & ~OCELOT_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
-        if ((header_out->flags & OCELOT_FLAG_PINSKETCH_D32) != 0u && spec.key_bytes_max > 8u) {
-            return OCELOT_UNSUPPORTED_FLAGS;
-        }
+        if (tmp.cell_start != 0u) return OCELOT_CORRUPT;
+        const ocelot_status_t vst = validate_wire_frame_fields(
+            static_cast<ocelot_profile_t>(tmp.profile),
+            tmp.flags,
+            tmp.cell_start,
+            tmp.cell_count,
+            /*is_wire_decode=*/true,
+            spec);
+        if (vst != OCELOT_OK) return vst;
+        *header_out = tmp;
         *header_bytes_out = OCELOT_WIRE_HEADER_BYTES;
         return OCELOT_OK;
     } else if (magic == OCELOT_WIRE_MAGIC_CONT) {
         if (src_bytes < OCELOT_WIRE_CONT_HEADER_BYTES) return OCELOT_INCOMPLETE;
-        header_out->magic         = magic;
-        header_out->version_major = OCELOT_WIRE_MAJOR;
-        header_out->version_minor = OCELOT_WIRE_MINOR;
-        header_out->profile       = in[4];
-        header_out->flags         = in[5];
-        header_out->cell_count    = rd_le16(in + 6);
-        memcpy(header_out->session_id, in + 8, 4);
-        header_out->cell_start    = ocelot::core_load_le32(in + 12);
-        if (header_out->cell_start == 0u || header_out->cell_count == 0u) return OCELOT_CORRUPT;
-        if (!ocelot::get_profile_spec(static_cast<ocelot_profile_t>(header_out->profile), spec)) {
-            return OCELOT_UNSUPPORTED_PROFILE;
-        }
-        if ((header_out->flags & ~OCELOT_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
+        tmp.magic         = magic;
+        tmp.version_major = OCELOT_WIRE_MAJOR;
+        tmp.version_minor = OCELOT_WIRE_MINOR;
+        tmp.profile       = in[4];
+        tmp.flags         = in[5];
+        tmp.cell_count    = rd_le16(in + 6);
+        memcpy(tmp.session_id, in + 8, 4);
+        tmp.cell_start    = ocelot::core_load_le32(in + 12);
+        if (tmp.cell_start == 0u) return OCELOT_CORRUPT;
+        const ocelot_status_t vst = validate_wire_frame_fields(
+            static_cast<ocelot_profile_t>(tmp.profile),
+            tmp.flags,
+            tmp.cell_start,
+            tmp.cell_count,
+            /*is_wire_decode=*/true,
+            spec);
+        if (vst != OCELOT_OK) return vst;
+        *header_out = tmp;
         *header_bytes_out = OCELOT_WIRE_CONT_HEADER_BYTES;
         return OCELOT_OK;
     }

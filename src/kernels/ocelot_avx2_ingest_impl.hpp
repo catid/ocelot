@@ -12,7 +12,15 @@ static OCELOT_A2_INGEST_INLINE uint32_t next_cell_q24_bmi2(
     if (__builtin_expect(u_rand == 0ULL || idx >= OCELOT_MAX_CELL, 0)) return OCELOT_CELL_END;
     const uint32_t e = static_cast<uint32_t>(__builtin_clzll(u_rand)); /* 1-cycle LZCNT */
     const uint32_t m = static_cast<uint32_t>(((u_rand << e) >> 55) & 0xFFULL);
-    const uint64_t inv_u_q24 = (sched->E64[e] * static_cast<uint64_t>(sched->M16[m])) >> 15;
+    uint64_t inv_u_q24 = 0ULL;
+    if (__builtin_expect(e < 28u, 1)) {
+        inv_u_q24 = (sched->E64[e] * static_cast<uint64_t>(sched->M16[m])) >> 15;
+    } else {
+        uint64_t inv_hi = 0ULL, inv_lo = 0ULL;
+        mul64x64_128(sched->E64[e], static_cast<uint64_t>(sched->M16[m]), inv_hi, inv_lo);
+        if (__builtin_expect((inv_hi >> 15) != 0ULL, 0)) return OCELOT_CELL_END;
+        inv_u_q24 = (inv_hi << 49) | (inv_lo >> 15);
+    }
     /* Branchless fac = max(inv_u_q24, 2^24) - 2^24 (compiles to cmov!) */
     const uint64_t fac = (inv_u_q24 > (1ULL << 24)) ? (inv_u_q24 - (1ULL << 24)) : 0ULL;
     const uint64_t two_i_c = (static_cast<uint64_t>(idx) << 1) + static_cast<uint64_t>(sched->two_c);

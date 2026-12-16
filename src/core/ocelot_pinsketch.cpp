@@ -6,9 +6,10 @@
  * Algorithm:
  *   1. Reconstruct S_1..S_64 via S_{2k} = S_k^2 from the 32 odd power sums (256 B).
  *   2. 64-step Berlekamp-Massey over GF(2^64) -> monic locator Lambda(x) of degree L <= 32.
- *   3. Square-free & split-field precheck x^(2^64) == x (mod Lambda(x)) rejecting d > 32 in O(L*64).
+ *   3. Square-free & split-field precheck x^(2^64) == x (mod Lambda(x)) rejecting non-splitting locators in O(L*64)
+ *      (any remaining d > 32 syndrome alias is caught unconditionally by the 6-step Z/2^128Z VTC commit barrier).
  *   4. Deterministic Berlekamp trace splitting Tr(T^b * x) mod f(x) (b = 0..63, 0 RNG!) with
- *      Artin-Schreier H_AS closed-form base cases at deg <= 2 and <= 6-deep DFS stack (< 3 KiB .su!).
+ *      Artin-Schreier H_AS closed-form base cases at deg <= 2 and <= 6-deep DFS stack (<= 8 KiB .su).
  */
 
 #include "ocelot_core_internal.hpp"
@@ -264,7 +265,7 @@ bool ocelot_pinsketch_solve_d32(
         if (g_sqf.deg != 0u) return false;
     }
 
-    /* Split-field check: verify x^(2^64) == x mod Lambda (rejects overloaded d > 32 in O(L*64)) */
+    /* Split-field check: verify x^(2^64) == x mod Lambda (rejects non-splitting locators; VTC rejects any syndrome alias) */
     Poly32 p_pow;
     poly_zero(p_pow);
     p_pow.deg = 1u;

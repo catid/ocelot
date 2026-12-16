@@ -43,35 +43,41 @@ struct HotAllocGuard {
     ~HotAllocGuard() noexcept { --g_forbid_heap_depth; }
 };
 
-void* operator new(std::size_t sz) {
-    if (g_forbid_heap_depth > 0) {
-        g_hot_heap_violations.fetch_add(1, std::memory_order_relaxed);
-    }
-    void* p = std::malloc(sz ? sz : 1u);
-    if (!p) std::abort();
-    return p;
-}
-void* operator new[](std::size_t sz) {
-    if (g_forbid_heap_depth > 0) {
-        g_hot_heap_violations.fetch_add(1, std::memory_order_relaxed);
-    }
-    void* p = std::malloc(sz ? sz : 1u);
-    if (!p) std::abort();
-    return p;
-}
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
-
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 #  if defined(__has_feature)
-#    if !__has_feature(address_sanitizer)
-#      define OCELOT_FUZZ_INTERPOSE_MALLOC 1
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#      define OCELOT_FUZZ_ALLOW_NEW_INTERPOSE 1
 #    endif
 #  else
-#    define OCELOT_FUZZ_INTERPOSE_MALLOC 1
+#    define OCELOT_FUZZ_ALLOW_NEW_INTERPOSE 1
 #  endif
+#endif
+
+#if defined(OCELOT_FUZZ_ALLOW_NEW_INTERPOSE)
+__attribute__((noinline)) void* operator new(std::size_t sz) {
+    if (g_forbid_heap_depth > 0) {
+        g_hot_heap_violations.fetch_add(1, std::memory_order_relaxed);
+    }
+    void* p = std::malloc(sz ? sz : 1u);
+    if (!p) std::abort();
+    return p;
+}
+__attribute__((noinline)) void* operator new[](std::size_t sz) {
+    if (g_forbid_heap_depth > 0) {
+        g_hot_heap_violations.fetch_add(1, std::memory_order_relaxed);
+    }
+    void* p = std::malloc(sz ? sz : 1u);
+    if (!p) std::abort();
+    return p;
+}
+__attribute__((noinline)) void operator delete(void* p) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete[](void* p) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+__attribute__((noinline)) void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+#endif
+
+#if defined(__GLIBC__) && defined(OCELOT_FUZZ_ALLOW_NEW_INTERPOSE)
+#  define OCELOT_FUZZ_INTERPOSE_MALLOC 1
 #endif
 
 #if defined(OCELOT_FUZZ_INTERPOSE_MALLOC)

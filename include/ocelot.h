@@ -148,6 +148,12 @@ typedef void (*ocelot_task_fn_t)(
     uint32_t thread_idx,
     uint32_t thread_count);
 
+/*
+ * Synchronous parallel-for hook: `thread_fn` MUST invoke
+ * `task_fn(task_ctx, thread_idx, num_threads)` synchronously and EXACTLY ONCE
+ * for every `thread_idx` in `[0, num_threads)` before returning.
+ * Incomplete or duplicate worker invocations fail closed with `OCELOT_BAD_STATE`.
+ */
 typedef void (*ocelot_thread_fn_t)(
     void *pool_ctx,
     uint32_t num_threads,
@@ -162,9 +168,9 @@ typedef struct ocelot_config_t {
     uint32_t flags;                   /* OCELOT_FLAG_* bitmask */
     uint32_t isa_override;            /* ocelot_isa_t (0 = OCELOT_ISA_AUTO) */
     uint32_t key_bytes;               /* 4, 8, 16, or 32 */
-    uint32_t max_keys;                /* Max local set cardinality (<= INT32_MAX) */
-    uint32_t max_cells;               /* Provisioned coded-cell prefix bound (>= 1) */
-    uint32_t max_diff;                /* Max total recovered items across both directions */
+    uint32_t max_keys;                /* 0 = stateless O(m) mode (caller guarantees unique keys); >0 = tracked (<= 0x3FFFFFFF) */
+    uint32_t max_cells;               /* Provisioned coded-cell prefix bound in [1, 16777216] */
+    uint32_t max_diff;                /* Max total recovered items across both directions (<= 0x3FFFFFFF) */
     uint32_t exporter_bytes;          /* 0 or 32 */
     uint32_t commitment_bytes;        /* 0 or 32 */
     uint32_t reserved;                /* Must be 0 */
@@ -257,6 +263,10 @@ OCELOT_API ocelot_status_t ocelot_encoder_init(
     size_t arena_bytes,
     ocelot_encoder_t **encoder_out);
 
+/*
+ * Reset encoder for a new session within its originally provisioned arena.
+ * `keep_keys == 1` requires stateful mode (`max_keys > 0`); returns `OCELOT_INVALID_INPUT` when `max_keys == 0`.
+ */
 OCELOT_API ocelot_status_t ocelot_encoder_reset(
     ocelot_encoder_t *encoder,
     const ocelot_config_t *config,
@@ -315,6 +325,10 @@ OCELOT_API ocelot_status_t ocelot_decoder_init(
     size_t arena_bytes,
     ocelot_decoder_t **decoder_out);
 
+/*
+ * Reset decoder for a new session within its originally provisioned arena (`max_cells`/`max_diff` may shrink or regrow).
+ * `keep_keys == 1` requires stateful mode (`max_keys > 0`); returns `OCELOT_INVALID_INPUT` when `max_keys == 0`.
+ */
 OCELOT_API ocelot_status_t ocelot_decoder_reset(
     ocelot_decoder_t *decoder,
     const ocelot_config_t *config,

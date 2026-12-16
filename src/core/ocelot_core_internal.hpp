@@ -394,13 +394,14 @@ struct alignas(64) ocelot_encoder_t {
     const ocelot::OcelotKernelTable*  kt;
     ocelot::ProfileSpec               spec;
     uint32_t                          sched_id;
+    size_t                            init_cell_arena_bytes;
     uint64_t                          vtc_lo;
     uint64_t                          vtc_hi;
     uint64_t                          global_s3[4];
     uint64_t                          pinsketch_odd[32];
     uint64_t                          commit_acc[4];
     uint8_t*                          cells;
-    ocelot::SlabCursor*               cursor_scratch; /* 64 cursors in arena (4 KiB, 0 stack!) */
+    ocelot::SlabCursor*               cursor_scratch; /* 64 cursors in arena (8 KiB, 0 stack!) */
     ocelot::ArenaKeySet               key_set;
 };
 
@@ -441,9 +442,14 @@ struct alignas(64) ocelot_decoder_t {
     uint32_t                          final_remote_count;
     uint32_t                          final_local_count;
 
+    uint32_t                          init_max_cells;
+    uint32_t                          init_max_diff;
+    size_t                            init_cell_arena_bytes;
+
     bool                              anchor_received;
     bool                              peel_started;
     bool                              reconciled;
+    bool                              capacity_exceeded;
 };
 
 #endif /* OCELOT_CORE_INTERNAL_HPP */

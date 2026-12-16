@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Strictly zero SIMD intrinsics, zero floating-point, zero heap allocations.
- * Stack usage per function strictly <= 3.5 KiB (<< 12,288 B .su cap).
+ * Stack usage per function strictly <= 10.5 KiB (<= 12,288 B .su cap).
  * Zero speculative caller-output mutation prior to full 6-step Verify-Then-Commit pass.
  */
 
@@ -397,9 +397,10 @@ static ocelot_status_t try_pinsketch_stateless_orient(
             continue;
         }
 
-        /* Build n_cells x (M + 1) linear system over F_P: sum_{j in S_c} b_j = (|S_c| - cnt[c]) / 2 */
-        int32_t mat[16][34];
-        memset(mat, 0, sizeof(mat));
+        /* Build exact integer cell equations: sum_{j in S_c} b_j = (|S_c| - cnt[c]) / 2, b_j in {0, 1} */
+        uint8_t raw_hits[16][33];
+        int32_t raw_target[16];
+        memset(raw_hits, 0, sizeof(raw_hits));
         uint32_t nrows = 0u;
         bool bad_parity = false;
 
@@ -410,19 +411,69 @@ static ocelot_status_t try_pinsketch_stateless_orient(
             int32_t hit_cnt = 0;
             for (uint32_t j = 0; j < M; ++j) {
                 if (ocelot_item_hits_cell(rem_plo[j], rem_phi[j], c, dec->sched_id)) {
-                    mat[nrows][j] = 1;
+                    raw_hits[nrows][j] = 1u;
                     ++hit_cnt;
                 }
             }
-            const int32_t num = hit_cnt - cnt;
-            if ((num & 1) != 0 || num < 0 || num > 2 * hit_cnt) {
+            const int64_t num = static_cast<int64_t>(hit_cnt) - static_cast<int64_t>(cnt);
+            if ((num & 1) != 0 || num < 0 || num > 2 * static_cast<int64_t>(hit_cnt)) {
                 bad_parity = true;
                 break;
             }
-            mat[nrows][M] = static_cast<int32_t>(mod_p(num / 2));
+            raw_target[nrows] = static_cast<int32_t>(num / 2);
             ++nrows;
         }
         if (bad_parity) continue;
+
+        /* Propagate forced {0, 1} assignments (target == 0 => all 0; target == rem_hits => all 1) before RREF */
+        int8_t fixed_b[33];
+        for (uint32_t j = 0; j < M; ++j) fixed_b[j] = -1;
+        bool progress = true;
+        while (progress && !bad_parity) {
+            progress = false;
+            for (uint32_t r = 0; r < nrows; ++r) {
+                int32_t rem_target = raw_target[r];
+                int32_t unfixed_hits = 0;
+                for (uint32_t j = 0; j < M; ++j) {
+                    if (!raw_hits[r][j]) continue;
+                    if (fixed_b[j] >= 0) {
+                        rem_target -= static_cast<int32_t>(fixed_b[j]);
+                    } else {
+                        ++unfixed_hits;
+                    }
+                }
+                if (rem_target < 0 || rem_target > unfixed_hits) {
+                    bad_parity = true;
+                    break;
+                }
+                if (unfixed_hits > 0 && (rem_target == 0 || rem_target == unfixed_hits)) {
+                    const int8_t val = (rem_target == 0) ? 0 : 1;
+                    for (uint32_t j = 0; j < M; ++j) {
+                        if (raw_hits[r][j] && fixed_b[j] < 0) {
+                            fixed_b[j] = val;
+                        }
+                    }
+                    progress = true;
+                }
+            }
+        }
+        if (bad_parity) continue;
+
+        /* Build reduced n_cells x (M + 1) linear system over F_P on remaining unfixed columns */
+        int32_t mat[16][34];
+        memset(mat, 0, sizeof(mat));
+        for (uint32_t r = 0; r < nrows; ++r) {
+            int64_t rhs = raw_target[r];
+            for (uint32_t j = 0; j < M; ++j) {
+                if (!raw_hits[r][j]) continue;
+                if (fixed_b[j] >= 0) {
+                    rhs -= fixed_b[j];
+                } else {
+                    mat[r][j] = 1;
+                }
+            }
+            mat[r][M] = static_cast<int32_t>(mod_p(rhs));
+        }
 
         /* RREF over F_P */
         int32_t piv_col[16];
@@ -430,6 +481,7 @@ static ocelot_status_t try_pinsketch_stateless_orient(
         memset(is_piv, 0, sizeof(is_piv));
         uint32_t rank = 0u;
         for (uint32_t col = 0; col < M && rank < nrows; ++col) {
+            if (fixed_b[col] >= 0) continue;
             uint32_t sel = nrows;
             for (uint32_t r = rank; r < nrows; ++r) {
                 if (mat[r][col] != 0) { sel = r; break; }
@@ -465,9 +517,9 @@ static ocelot_status_t try_pinsketch_stateless_orient(
         uint32_t free_cols[33];
         uint32_t n_free = 0u;
         for (uint32_t col = 0; col < M; ++col) {
-            if (!is_piv[col]) free_cols[n_free++] = col;
+            if (fixed_b[col] < 0 && !is_piv[col]) free_cols[n_free++] = col;
         }
-        if (n_free > 20u) continue; /* Overload safety cap (typical n_free <= 4..12) */
+        if (n_free > 20u) continue; /* Overload safety cap after forced-sign elimination */
 
         const uint32_t combos = 1u << n_free;
         int32_t solved_signs[33];
@@ -475,6 +527,9 @@ static ocelot_status_t try_pinsketch_stateless_orient(
 
         for (uint32_t mask = 0u; mask < combos; ++mask) {
             uint8_t b_val[33];
+            for (uint32_t j = 0; j < M; ++j) {
+                b_val[j] = (fixed_b[j] >= 0) ? static_cast<uint8_t>(fixed_b[j]) : 0u;
+            }
             for (uint32_t f = 0; f < n_free; ++f) {
                 b_val[free_cols[f]] = static_cast<uint8_t>((mask >> f) & 1u);
             }
@@ -900,6 +955,7 @@ static void zero_decoder_session_state(ocelot_decoder_t* dec) noexcept {
     dec->anchor_received = false;
     dec->peel_started = false;
     dec->reconciled = false;
+    dec->capacity_exceeded = false;
 }
 
 } // namespace
@@ -968,6 +1024,9 @@ ocelot_status_t ocelot_decoder_init(
     dec->cfg = *config;
     dec->kt = kt;
     dec->spec = spec;
+    dec->init_max_cells = config->max_cells;
+    dec->init_max_diff = config->max_diff;
+    dec->init_cell_arena_bytes = static_cast<size_t>(config->max_cells) * spec.ram_cell_stride;
     dec->sched_id = ocelot::ocelot_resolve_schedule(
         static_cast<ocelot_profile_t>(config->profile), config->flags);
     ocelot::ocelot_prf_ctx_init(
@@ -990,6 +1049,7 @@ ocelot_status_t ocelot_decoder_reset(
     const ocelot_config_t *config,
     uint32_t keep_keys) {
     if (!decoder || keep_keys > 1u) return OCELOT_INVALID_INPUT;
+    if (keep_keys != 0u && decoder->cfg.max_keys == 0u) return OCELOT_INVALID_INPUT;
     const ocelot_config_t new_cfg = config ? *config : decoder->cfg;
 
     ocelot::ProfileSpec new_spec{};
@@ -999,16 +1059,17 @@ ocelot_status_t ocelot_decoder_reset(
 
     if (new_cfg.max_keys != decoder->cfg.max_keys ||
         new_cfg.key_bytes != decoder->cfg.key_bytes ||
-        new_cfg.max_diff != decoder->cfg.max_diff ||
-        new_cfg.max_cells > decoder->cfg.max_cells ||
+        new_cfg.max_diff > decoder->init_max_diff ||
+        new_cfg.max_cells > decoder->init_max_cells ||
         static_cast<size_t>(new_cfg.max_cells) * new_spec.ram_cell_stride >
-            static_cast<size_t>(decoder->cfg.max_cells) * decoder->spec.ram_cell_stride) {
+            decoder->init_cell_arena_bytes) {
         return OCELOT_INVALID_SIZE;
     }
 
     decoder->cfg = new_cfg;
     decoder->kt = new_kt;
     decoder->spec = new_spec;
+    decoder->peeled_set.max_keys = new_cfg.max_diff;
     decoder->sched_id = ocelot::ocelot_resolve_schedule(
         static_cast<ocelot_profile_t>(new_cfg.profile), new_cfg.flags);
     ocelot::ocelot_prf_ctx_init(
@@ -1211,25 +1272,26 @@ ocelot_status_t ocelot_decoder_ingest_remote_frame(
 ocelot_status_t ocelot_decoder_try_packet0(ocelot_decoder_t *decoder) {
     if (!decoder) return OCELOT_INVALID_INPUT;
     if (decoder->reconciled) return OCELOT_OK;
+    if (decoder->capacity_exceeded) return OCELOT_CAPACITY;
     if (!decoder->anchor_received) return OCELOT_NEED_MORE;
 
     decoder->peel_started = true;
 
-    /* Fast path 1: d == 0 identical sets check */
+    /* Fast path 1: d == 0 (or residual == 0) identical sets check */
     {
         const ocelot_status_t vst = ocelot::try_vtc_and_commit(decoder);
         if (vst == OCELOT_OK || vst == OCELOT_CORRUPT) return vst;
     }
 
-    /* Fast path 2: Capacity-32 Packet-0 PinSketch BCH algebraic solve (non-destructive if d > 32!) */
-    if ((decoder->cfg.flags & OCELOT_FLAG_PINSKETCH_D32) != 0u &&
-        decoder->peeled_set.num_keys == 0u) {
+    /* Fast path 2: Capacity-32 Packet-0 / residual PinSketch BCH algebraic solve (non-destructive if residual > 32!) */
+    if ((decoder->cfg.flags & OCELOT_FLAG_PINSKETCH_D32) != 0u) {
         uint64_t roots[32];
         uint32_t n_roots = 0u;
         if (ocelot::ocelot_pinsketch_solve_d32(
                 decoder->kt, decoder->diff_pinsketch_odd, roots, n_roots)) {
             if (decoder->cfg.max_keys == 0u) {
                 const ocelot_status_t sst = ocelot::try_pinsketch_stateless_orient(decoder, roots, n_roots);
+                if (sst == OCELOT_CAPACITY) decoder->capacity_exceeded = true;
                 if (sst == OCELOT_OK || sst == OCELOT_CORRUPT || sst == OCELOT_CAPACITY) return sst;
                 return OCELOT_NEED_MORE;
             }
@@ -1243,7 +1305,8 @@ ocelot_status_t ocelot_decoder_try_packet0(ocelot_decoder_t *decoder) {
 
             for (uint32_t i = 0; i < n_roots; ++i) {
                 uint8_t rk[32];
-                if (!ocelot::reconstruct_raw_key(decoder, roots[i], nullptr, rk)) {
+                if (!ocelot::reconstruct_raw_key(decoder, roots[i], nullptr, rk) ||
+                    decoder->peeled_set.contains(rk)) {
                     roots_valid = false;
                     break;
                 }
@@ -1258,9 +1321,11 @@ ocelot_status_t ocelot_decoder_try_packet0(ocelot_decoder_t *decoder) {
                 cand_signs[n_cand++] = sgn;
             }
 
-            /* Check whether key == 0 (invisible to positive power sums!) is also in A \triangle B */
-            if (roots_valid && (rem_vtc_lo != 0ULL || rem_vtc_hi != 0ULL) && n_roots <= 32u) {
-                uint8_t zkey[32]; memset(zkey, 0, sizeof(zkey));
+            /* Check whether key == 0 (invisible to positive power sums!) is also in residual A \triangle B */
+            uint8_t zkey[32];
+            memset(zkey, 0, sizeof(zkey));
+            if (roots_valid && (rem_vtc_lo != 0ULL || rem_vtc_hi != 0ULL) &&
+                n_roots <= 32u && !decoder->peeled_set.contains(zkey)) {
                 const int32_t zsgn = decoder->local_set.contains(zkey) ? -1 : +1;
                 uint64_t zv_lo = 0ULL, zv_hi = 0ULL;
                 decoder->kt->prf_eval_batch(
@@ -1277,7 +1342,11 @@ ocelot_status_t ocelot_decoder_try_packet0(ocelot_decoder_t *decoder) {
             }
 
             if (roots_valid && rem_vtc_lo == 0ULL && rem_vtc_hi == 0ULL) {
-                if (n_cand > decoder->cfg.max_diff) return OCELOT_CAPACITY;
+                if (decoder->peeled_set.num_keys > decoder->cfg.max_diff ||
+                    n_cand > decoder->cfg.max_diff - decoder->peeled_set.num_keys) {
+                    decoder->capacity_exceeded = true;
+                    return OCELOT_CAPACITY;
+                }
                 for (uint32_t i = 0; i < n_cand; ++i) {
                     const uint8_t* kp = cand_keys + static_cast<size_t>(i) * decoder->cfg.key_bytes;
                     uint64_t plo = 0ULL, phi = 0ULL, wx0 = 0ULL, vlo = 0ULL, vhi = 0ULL;
@@ -1286,7 +1355,10 @@ ocelot_status_t ocelot_decoder_try_packet0(ocelot_decoder_t *decoder) {
                         &decoder->prf_ctx, kp, 1u, &plo, &phi, &t32, &wx0, &vlo, &vhi, +1);
                     const ocelot_status_t pst = ocelot::apply_peeled_key(
                         decoder, kp, cand_signs[i], plo, phi, t32, wx0, vlo, vhi);
-                    if (pst != OCELOT_OK) return pst;
+                    if (pst != OCELOT_OK) {
+                        if (pst == OCELOT_CAPACITY) decoder->capacity_exceeded = true;
+                        return pst;
+                    }
                 }
                 return ocelot::try_vtc_and_commit(decoder);
             }
@@ -1302,6 +1374,7 @@ ocelot_status_t ocelot_decoder_try_packet0(ocelot_decoder_t *decoder) {
 ocelot_status_t ocelot_decoder_try_s3_escape(ocelot_decoder_t *decoder) {
     if (!decoder) return OCELOT_INVALID_INPUT;
     if (decoder->reconciled) return OCELOT_OK;
+    if (decoder->capacity_exceeded) return OCELOT_CAPACITY;
     if (!decoder->anchor_received || !ocelot::bitmap_get(decoder->rx_bitmap, 0u)) {
         return OCELOT_NEED_MORE;
     }
@@ -1413,6 +1486,7 @@ ocelot_status_t ocelot_decoder_try_s3_escape(ocelot_decoder_t *decoder) {
 ocelot_status_t ocelot_decoder_step_peel(ocelot_decoder_t *decoder, uint32_t pop_budget) {
     if (!decoder) return OCELOT_INVALID_INPUT;
     if (decoder->reconciled) return OCELOT_OK;
+    if (decoder->capacity_exceeded) return OCELOT_CAPACITY;
     decoder->peel_started = true;
 
     uint32_t pops = 0u;
@@ -1424,7 +1498,10 @@ ocelot_status_t ocelot_decoder_step_peel(ocelot_decoder_t *decoder, uint32_t pop
             ocelot::bitmap_clear(decoder->in_queue_bitmap, c);
             ++pops;
             const ocelot_status_t pst = ocelot::try_peel_one_cell(decoder, c);
-            if (pst != OCELOT_OK) return pst;
+            if (pst != OCELOT_OK) {
+                if (pst == OCELOT_CAPACITY) decoder->capacity_exceeded = true;
+                return pst;
+            }
         } else if (decoder->pq_head != decoder->pq_tail) {
             /* Priority 1: Batch up to 16 degree-2 PAIR3 candidates through 1 Montgomery inversion! */
             uint32_t batch_c[16];
@@ -1438,7 +1515,10 @@ ocelot_status_t ocelot_decoder_step_peel(ocelot_decoder_t *decoder, uint32_t pop
             }
             pops += nb;
             const ocelot_status_t pst = ocelot::try_peel_pair3_batch(decoder, batch_c, nb);
-            if (pst != OCELOT_OK) return pst;
+            if (pst != OCELOT_OK) {
+                if (pst == OCELOT_CAPACITY) decoder->capacity_exceeded = true;
+                return pst;
+            }
         } else {
             break;
         }
@@ -1455,6 +1535,7 @@ ocelot_status_t ocelot_decoder_step_peel(ocelot_decoder_t *decoder, uint32_t pop
     if (!decoder->spec.is_pair3 && (decoder->cfg.flags & OCELOT_FLAG_S3_ESCAPE) != 0u &&
         decoder->anchor_received) {
         const ocelot_status_t s3_st = ocelot_decoder_try_s3_escape(decoder);
+        if (s3_st == OCELOT_CAPACITY) decoder->capacity_exceeded = true;
         if (s3_st == OCELOT_OK || s3_st == OCELOT_CORRUPT || s3_st == OCELOT_CAPACITY) {
             return s3_st;
         }

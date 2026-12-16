@@ -16,13 +16,40 @@
 } while (0)
 
 int main(void) {
-    /* 1. Verify exact struct sizes & offsets */
+    /* 1. Verify exact struct sizes & every field offset across all 3 ABI structs */
     CHECK(sizeof(ocelot_config_t) == 128u);
     CHECK(sizeof(ocelot_wire_header_t) == 48u);
     CHECK(sizeof(ocelot_wire_cont_header_t) == 16u);
+    CHECK(offsetof(ocelot_config_t, struct_bytes) == 0u);
+    CHECK(offsetof(ocelot_config_t, api_version) == 4u);
+    CHECK(offsetof(ocelot_config_t, profile) == 8u);
+    CHECK(offsetof(ocelot_config_t, flags) == 12u);
+    CHECK(offsetof(ocelot_config_t, isa_override) == 16u);
+    CHECK(offsetof(ocelot_config_t, key_bytes) == 20u);
+    CHECK(offsetof(ocelot_config_t, max_keys) == 24u);
+    CHECK(offsetof(ocelot_config_t, max_cells) == 28u);
+    CHECK(offsetof(ocelot_config_t, max_diff) == 32u);
+    CHECK(offsetof(ocelot_config_t, exporter_bytes) == 36u);
+    CHECK(offsetof(ocelot_config_t, commitment_bytes) == 40u);
+    CHECK(offsetof(ocelot_config_t, reserved) == 44u);
     CHECK(offsetof(ocelot_config_t, session_id) == 48u);
     CHECK(offsetof(ocelot_config_t, channel_exporter) == 64u);
     CHECK(offsetof(ocelot_config_t, remote_commitment) == 96u);
+    CHECK(offsetof(ocelot_wire_header_t, magic) == 0u);
+    CHECK(offsetof(ocelot_wire_header_t, version_major) == 4u);
+    CHECK(offsetof(ocelot_wire_header_t, version_minor) == 5u);
+    CHECK(offsetof(ocelot_wire_header_t, profile) == 6u);
+    CHECK(offsetof(ocelot_wire_header_t, flags) == 7u);
+    CHECK(offsetof(ocelot_wire_header_t, cell_start) == 8u);
+    CHECK(offsetof(ocelot_wire_header_t, cell_count) == 12u);
+    CHECK(offsetof(ocelot_wire_header_t, session_id) == 16u);
+    CHECK(offsetof(ocelot_wire_header_t, vtc_sum128) == 32u);
+    CHECK(offsetof(ocelot_wire_cont_header_t, magic) == 0u);
+    CHECK(offsetof(ocelot_wire_cont_header_t, profile) == 4u);
+    CHECK(offsetof(ocelot_wire_cont_header_t, flags) == 5u);
+    CHECK(offsetof(ocelot_wire_cont_header_t, cell_count) == 6u);
+    CHECK(offsetof(ocelot_wire_cont_header_t, session_tag32) == 8u);
+    CHECK(offsetof(ocelot_wire_cont_header_t, cell_start) == 12u);
 
     /* 2. Reference all 30 OCELOT_1.0 symbols so linker verifies every versioned export */
     const void *fn_ptrs[30];
@@ -101,6 +128,45 @@ int main(void) {
     CHECK(written == 16u);
     CHECK(ocelot_wire_header_decode(buf, written, &dec, &hbytes) == OCELOT_OK);
     CHECK(hbytes == 16u && dec.cell_start == 32u && dec.cell_count == 64u && dec.session_id[0] == 0x42u);
+
+    /* 5. Unified negative header validation & zero-mutation checks ([P1-1]) */
+    {
+        ocelot_wire_header_t bad = hdr;
+        ocelot_wire_header_t sentinel;
+        size_t fbytes = 0u, bad_hbytes = 777u;
+        memset(&sentinel, 0xA5, sizeof(sentinel));
+
+        /* Zero-count anchor rejected by bound, encode, and decode */
+        bad.magic = OCELOT_WIRE_MAGIC_ANCHOR;
+        bad.cell_start = 0u;
+        bad.cell_count = 0u;
+        CHECK(ocelot_frame_bytes_bound(OCELOT_PROFILE_PAIR3_21B, bad.flags, 0u, 0u, &fbytes) == OCELOT_INVALID_SIZE);
+        CHECK(ocelot_wire_header_encode(&bad, buf, sizeof(buf), &written) == OCELOT_INVALID_SIZE);
+
+        /* Continuation overflowing OCELOT_MAX_CELL (start=0xfffffffe, count=2) rejected everywhere */
+        bad.magic = OCELOT_WIRE_MAGIC_CONT;
+        bad.cell_start = OCELOT_MAX_CELL;
+        bad.cell_count = 2u;
+        CHECK(ocelot_frame_bytes_bound(OCELOT_PROFILE_PAIR3_21B, bad.flags, OCELOT_MAX_CELL, 2u, &fbytes) == OCELOT_INVALID_SIZE);
+        CHECK(ocelot_wire_header_encode(&bad, buf, sizeof(buf), &written) == OCELOT_INVALID_SIZE);
+
+        /* Wide-key PinSketch continuation rejected by bound, encode, and decode without mutating out-params */
+        bad.profile = (uint8_t)OCELOT_PROFILE_KEY256_PAIR3;
+        bad.flags = (uint8_t)OCELOT_FLAG_PINSKETCH_D32;
+        bad.cell_start = 16u;
+        bad.cell_count = 16u;
+        CHECK(ocelot_frame_bytes_bound(OCELOT_PROFILE_KEY256_PAIR3, OCELOT_FLAG_PINSKETCH_D32, 16u, 16u, &fbytes) == OCELOT_UNSUPPORTED_FLAGS);
+        CHECK(ocelot_wire_header_encode(&bad, buf, sizeof(buf), &written) == OCELOT_UNSUPPORTED_FLAGS);
+        buf[0] = 0x4Fu; buf[1] = 0x43u; buf[2] = 0x4Cu; buf[3] = 0x43u; /* "OCLC" */
+        buf[4] = (uint8_t)OCELOT_PROFILE_KEY256_PAIR3;
+        buf[5] = (uint8_t)OCELOT_FLAG_PINSKETCH_D32;
+        buf[6] = 16u; buf[7] = 0u;
+        buf[8] = 0u; buf[9] = 0u; buf[10] = 0u; buf[11] = 0u;
+        buf[12] = 16u; buf[13] = 0u; buf[14] = 0u; buf[15] = 0u;
+        dec = sentinel;
+        CHECK(ocelot_wire_header_decode(buf, 16u, &dec, &bad_hbytes) == OCELOT_UNSUPPORTED_FLAGS);
+        CHECK(memcmp(&dec, &sentinel, sizeof(sentinel)) == 0 && bad_hbytes == 777u);
+    }
 
     printf("test_c99_abi: 30/30 OCELOT_1.0 symbols & wire header KATs PASS\n");
     return 0;

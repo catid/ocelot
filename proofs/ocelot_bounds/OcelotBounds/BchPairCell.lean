@@ -274,20 +274,23 @@ theorem additive_checksum_breaks_swap_symmetry (ta tb : BitVec 32) :
       _ = d - d := (BitVec.sub_eq_add_neg d d).symm
       _ = 0#32 := BitVec.sub_self d
 
+/-- Apply `+1` (`pos = true`) or `-1` (`pos = false`) sign over `Z / 2^128 Z`. -/
+def signedBv128 (pos : Bool) (v : BitVec 128) : BitVec 128 :=
+  if pos then v else -v
+
 /-- Theorem 4 (`vtc128_breaks_f2_kernel`):
-    Defeating `yangl1996/riblt#3`: exhibits 4 pairwise-distinct 128-bit items forming a
-    non-trivial `F_2`-XOR kernel (`v1 ^^^ v2 ^^^ v3 ^^^ v4 = 0`, fooling every `F_2`-linear
-    XOR checksum under every `+-1` sign orientation), yet rejected across ALL sign orientations
+    Defeating `yangl1996/riblt#3`: exhibits 4 pairwise-distinct 128-bit items
+    `(4, 7, 9, 10)` forming a non-trivial `F_2`-XOR kernel (`v1 ^^^ v2 ^^^ v3 ^^^ v4 = 0`,
+    fooling every `F_2`-linear XOR checksum under every `+-1` sign orientation), yet
+    rejected across ALL `2^4 = 16` independent `+-1` sign orientations `(s1, s2, s3, s4)`
     by Ocelot's `Z / 2^128 Z` wrapping `G_vtc`. -/
 theorem vtc128_breaks_f2_kernel :
     ∃ (v1 v2 v3 v4 : BitVec 128),
       v1 ≠ v2 ∧ v1 ≠ v3 ∧ v1 ≠ v4 ∧ v2 ≠ v3 ∧ v2 ≠ v4 ∧ v3 ≠ v4 ∧
       (v1 ^^^ v2 ^^^ v3 ^^^ v4 = 0#128) ∧
-      (v1 + v2 + v3 + v4 ≠ 0#128) ∧
-      (v1 + v2 - v3 - v4 ≠ 0#128) ∧
-      (v1 - v2 + v3 - v4 ≠ 0#128) ∧
-      (v1 - v2 - v3 + v4 ≠ 0#128) := by
-  refine ⟨1#128, 2#128, 4#128, 7#128, ?_⟩
+      (∀ s1 s2 s3 s4 : Bool,
+        signedBv128 s1 v1 + signedBv128 s2 v2 + signedBv128 s3 v3 + signedBv128 s4 v4 ≠ 0#128) := by
+  refine ⟨4#128, 7#128, 9#128, 10#128, ?_⟩
   decide
 
 /-- 1-round Feistel lane-0 whitening (`ocelot_kernels.hpp`: `whitened_x0 = x0 ^ PRF(tail)`). -/

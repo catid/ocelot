@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Strictly zero SIMD intrinsics, zero floating-point, zero heap allocations.
- * Stack usage per function strictly <= 3.5 KiB (<< 12,288 B .su cap).
+ * Stack usage per function strictly <= 10.5 KiB (<= 12,288 B .su cap).
  */
 
 #include "ocelot_core_internal.hpp"
@@ -83,7 +83,7 @@ void ocelot_commitment_accum_batch(
 /*
  * Two-stage cache-hot sketch accumulator (`64`-key chunks, `512`-cell L1D Slab 0 + L1D slab sweep):
  *   - Stack usage: 4 * 512 B = 2.0 KiB (well below 12 KiB .su limit).
- *   - `cursor_scratch64` lives in caller arena (`64 * 64 B = 4 KiB`), holding deferred cursors >= 512.
+ *   - `cursor_scratch64` lives in caller arena (`64 * 128 B = 8 KiB`), holding deferred cursors >= 512.
  */
 namespace {
 
@@ -523,6 +523,7 @@ struct alignas(64) MtWorkerSlice {
     uint64_t    commit_acc[4];
     uint8_t*    cells;
     SlabCursor* cursors;
+    uint32_t    completed;
 };
 
 struct MtIngestTaskCtx {
@@ -530,19 +531,47 @@ struct MtIngestTaskCtx {
     const uint8_t*    keys;
     size_t            key_count;
     MtWorkerSlice*    workers; /* length = thread_count - 1 (worker 0 writes directly to enc) */
+    uint32_t          expected_threads;
+    uint32_t          worker0_completed;
+    size_t            worker0_start;
+    size_t            worker0_cnt;
+    uint32_t          bad_callback;
 };
+
+static inline void mt_partition_slice(
+    size_t n,
+    uint32_t tid,
+    uint32_t tcount,
+    size_t& out_start,
+    size_t& out_cnt) noexcept {
+    /* Overflow-free balanced partition on both 32-bit and 64-bit size_t */
+    const size_t base = n / static_cast<size_t>(tcount);
+    const size_t rem = n % static_cast<size_t>(tcount);
+    const size_t w = static_cast<size_t>(tid);
+    const size_t extra = (w < rem) ? w : rem;
+    out_start = w * base + extra;
+    out_cnt = base + ((w < rem) ? 1u : 0u);
+}
 
 static void mt_ingest_worker_cb(void* raw_ctx, uint32_t tid, uint32_t tcount) noexcept {
     MtIngestTaskCtx* ctx = static_cast<MtIngestTaskCtx*>(raw_ctx);
+    if (!ctx || tcount != ctx->expected_threads || tid >= tcount) {
+        if (ctx) __atomic_store_n(&ctx->bad_callback, 1u, __ATOMIC_RELEASE);
+        return;
+    }
     ocelot_encoder_t* enc = ctx->enc;
-    const size_t n = ctx->key_count;
-    const size_t start = (n * static_cast<size_t>(tid)) / static_cast<size_t>(tcount);
-    const size_t end = (n * static_cast<size_t>(tid + 1u)) / static_cast<size_t>(tcount);
-    if (start >= end) return;
+    size_t start = 0u, slice_cnt = 0u;
+    mt_partition_slice(ctx->key_count, tid, tcount, start, slice_cnt);
     const uint8_t* slice_keys = ctx->keys + start * enc->cfg.key_bytes;
-    const size_t slice_cnt = end - start;
 
     if (tid == 0u) {
+        if (__atomic_exchange_n(&ctx->worker0_completed, 1u, __ATOMIC_ACQ_REL) != 0u) {
+            __atomic_store_n(&ctx->bad_callback, 1u, __ATOMIC_RELEASE);
+            return;
+        }
+        ctx->worker0_start = start;
+        ctx->worker0_cnt = slice_cnt;
+        if (slice_cnt == 0u) return;
         ocelot_accum_keys_into_sketch(
             &enc->prf_ctx,
             enc->kt,
@@ -563,12 +592,17 @@ static void mt_ingest_worker_cb(void* raw_ctx, uint32_t tid, uint32_t tcount) no
             enc->cursor_scratch);
     } else {
         MtWorkerSlice& w = ctx->workers[tid - 1u];
+        if (__atomic_exchange_n(&w.completed, 1u, __ATOMIC_ACQ_REL) != 0u) {
+            __atomic_store_n(&ctx->bad_callback, 1u, __ATOMIC_RELEASE);
+            return;
+        }
         w.vtc_lo = 0ULL;
         w.vtc_hi = 0ULL;
         memset(w.global_s3, 0, sizeof(w.global_s3));
         memset(w.pinsketch_odd, 0, sizeof(w.pinsketch_odd));
         memset(w.commit_acc, 0, sizeof(w.commit_acc));
         memset(w.cells, 0, static_cast<size_t>(enc->cfg.max_cells) * enc->spec.ram_cell_stride);
+        if (slice_cnt == 0u) return;
         ocelot_accum_keys_into_sketch(
             &enc->prf_ctx,
             enc->kt,
@@ -643,6 +677,7 @@ ocelot_status_t ocelot_encoder_init(
     enc->cfg = *config;
     enc->kt = kt;
     enc->spec = spec;
+    enc->init_cell_arena_bytes = static_cast<size_t>(config->max_cells) * spec.ram_cell_stride;
     enc->sched_id = ocelot::ocelot_resolve_schedule(
         static_cast<ocelot_profile_t>(config->profile), config->flags);
     ocelot::ocelot_prf_ctx_init(
@@ -666,6 +701,7 @@ ocelot_status_t ocelot_encoder_reset(
     uint32_t keep_keys) {
     if (!encoder) return OCELOT_INVALID_INPUT;
     if (keep_keys > 1u) return OCELOT_INVALID_INPUT;
+    if (keep_keys != 0u && encoder->cfg.max_keys == 0u) return OCELOT_INVALID_INPUT;
     const ocelot_config_t new_cfg = config ? *config : encoder->cfg;
 
     ocelot::ProfileSpec new_spec{};
@@ -676,7 +712,7 @@ ocelot_status_t ocelot_encoder_reset(
     if (new_cfg.max_keys != encoder->cfg.max_keys ||
         new_cfg.key_bytes != encoder->cfg.key_bytes ||
         static_cast<size_t>(new_cfg.max_cells) * new_spec.ram_cell_stride >
-            static_cast<size_t>(encoder->cfg.max_cells) * encoder->spec.ram_cell_stride) {
+            encoder->init_cell_arena_bytes) {
         return OCELOT_INVALID_SIZE;
     }
 
@@ -810,16 +846,17 @@ ocelot_status_t ocelot_encoder_ingest_batch_mt(
             slicer.alloc(encoder->cfg.max_cells, encoder->spec.ram_cell_stride));
         workers[w].cursors = static_cast<ocelot::SlabCursor*>(
             slicer.alloc(64u, sizeof(ocelot::SlabCursor)));
+        workers[w].completed = 0u;
         if (slicer.overflow) return OCELOT_BUFFER_TOO_SMALL;
     }
 
     const uint8_t* ptr = static_cast<const uint8_t*>(keys);
+    const uint32_t prev_num = encoder->key_set.num_keys;
     if (encoder->cfg.max_keys > 0u) {
         if (key_count > encoder->cfg.max_keys - encoder->key_set.num_keys) {
             return OCELOT_CAPACITY;
         }
         const uint32_t kb = encoder->cfg.key_bytes;
-        const uint32_t prev_num = encoder->key_set.num_keys;
         for (size_t i = 0; i < key_count; ++i) {
             const ocelot_status_t ins = encoder->key_set.insert(ptr + i * kb);
             if (ins != OCELOT_OK) {
@@ -830,8 +867,44 @@ ocelot_status_t ocelot_encoder_ingest_batch_mt(
         }
     }
 
-    ocelot::MtIngestTaskCtx task{encoder, ptr, key_count, workers};
+    ocelot::MtIngestTaskCtx task{encoder, ptr, key_count, workers, eff_threads, 0u, 0u, 0u, 0u};
     thread_fn(pool_ctx, eff_threads, ocelot::mt_ingest_worker_cb, &task);
+
+    bool all_ok = (__atomic_load_n(&task.bad_callback, __ATOMIC_ACQUIRE) == 0u) &&
+                  (__atomic_load_n(&task.worker0_completed, __ATOMIC_ACQUIRE) == 1u);
+    for (uint32_t w = 0; w < aux_workers && all_ok; ++w) {
+        if (__atomic_load_n(&workers[w].completed, __ATOMIC_ACQUIRE) != 1u) {
+            all_ok = false;
+        }
+    }
+    if (!all_ok) {
+        /* Atomic algebraic rollback of worker 0 (if it ran) and key_set before returning OCELOT_BAD_STATE */
+        if (__atomic_load_n(&task.worker0_completed, __ATOMIC_ACQUIRE) == 1u && task.worker0_cnt > 0u) {
+            ocelot::ocelot_accum_keys_into_sketch(
+                &encoder->prf_ctx,
+                encoder->kt,
+                encoder->spec,
+                encoder->cfg.flags,
+                encoder->sched_id,
+                encoder->cfg.max_cells,
+                ptr + task.worker0_start * encoder->cfg.key_bytes,
+                task.worker0_cnt,
+                -1,
+                encoder->cells,
+                encoder->vtc_lo,
+                encoder->vtc_hi,
+                encoder->global_s3,
+                encoder->pinsketch_odd,
+                encoder->commit_acc,
+                encoder->cfg.commitment_bytes,
+                encoder->cursor_scratch);
+        }
+        if (encoder->cfg.max_keys > 0u) {
+            encoder->key_set.num_keys = prev_num;
+            encoder->key_set.reindex_retained(encoder->key_set.hash_salt);
+        }
+        return OCELOT_BAD_STATE;
+    }
 
     /* Deterministic homomorphic reduction of workers 1 .. eff_threads - 1 into encoder */
     for (uint32_t w = 0; w < aux_workers; ++w) {
@@ -918,6 +991,7 @@ ocelot_status_t ocelot_encoder_merge_partial(ocelot_encoder_t *dst, const ocelot
         dst->cfg.key_bytes != src->cfg.key_bytes ||
         dst->cfg.max_cells != src->cfg.max_cells ||
         dst->cfg.exporter_bytes != src->cfg.exporter_bytes ||
+        dst->cfg.commitment_bytes != src->cfg.commitment_bytes ||
         memcmp(dst->cfg.session_id, src->cfg.session_id, 16) != 0 ||
         (dst->cfg.exporter_bytes == 32u &&
          memcmp(dst->cfg.channel_exporter, src->cfg.channel_exporter, 32) != 0)) {

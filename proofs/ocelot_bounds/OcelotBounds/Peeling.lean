@@ -643,9 +643,12 @@ theorem peel_pair_preserves_residual {Key : Type} [DecidableEq Key]
 
 /-! ### 4. Checksum-Separation Hypothesis `Sep_H` & Zero-Residual Completeness -/
 
-/-- Explicit checksum-separation trust boundary (`SPRINT_24H_PLAN.md` §7):
+/-- Explicit checksum-separation trust boundary:
     Any non-empty residual discrepancy on `U` yields a non-zero observed sketch
-    (e.g., via 128-bit `G_vtc` in `Z / 2^128 Z`). -/
+    (in particular via the profile-invariant 128-bit `globalVtc` in `Z / 2^128 Z`, which
+    is never truncated on `cnt8` or `tag24` wire profiles; note odd discrepancy weights
+    collide at probability `2^{-128}` for a fixed candidate, while `(+2, -2)` directional
+    swaps have 2-torsion probability `2^{-127}`). -/
 def Sep_H {Key : Type} (U : List Key) (proj : ItemProjection Key) (m : Nat)
     (D C : Key → Int) : Prop :=
   (∃ x ∈ U, D x ≠ C x) → evalSketch U proj m (fun x => D x - C x) ≠ zeroSketchObs m

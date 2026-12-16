@@ -125,7 +125,7 @@ static inline uint64_t gf64_cube(uint64_t a) noexcept {
     return gf64_mul(gf64_sq(a), a);
 }
 
-/* Itoh-Tsujii inversion in GF(2^64): a^(2^64 - 2) in 11 multiplies + 63 squarings; inv(0) == 0 */
+/* Itoh-Tsujii inversion in GF(2^64): a^(2^64 - 2) in 10 multiplies + 63 squarings; inv(0) == 0 */
 static inline uint64_t gf64_inv(uint64_t a) noexcept {
     if (a == 0ULL) return 0ULL;
     /* Addition chain for 63 = 111111_2 ones: 1 -> 2 -> 3 -> 6 -> 7 -> 14 -> 15 -> 30 -> 31 -> 62 -> 63 */

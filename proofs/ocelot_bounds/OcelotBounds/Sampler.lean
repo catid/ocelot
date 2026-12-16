@@ -224,4 +224,71 @@ theorem sampler_step_no_overflow
     omega
   exact ⟨hM_lt, hWM_lt, hQ_lt_M, hQ_lt_64, hj_bound, hj_lt_sent⟩
 
+/-- Production `Q24*Q15` transition law (`ocelot_q24_tables.hpp:next_cell_q24`):
+    given current cell `idx`, schedule offset `two_c` (`2` for `c=1.0`, `3` for `c=1.5`),
+    and quantized inverse deviate `inv_u_q24 = (E[clz64(u)] * M[mant8(u)]) >> 15`,
+    computes the exact next cell index or `kExhaustedSentinel` (`0xFFFFFFFF`). -/
+def q24RawStep (idx two_c inv_u_q24 : Nat) : Nat :=
+  if inv_u_q24 > 2 ^ 24 then
+    (((2 * idx + two_c) * (inv_u_q24 - 2 ^ 24)) / (2 ^ 25)) + 1
+  else
+    1
+
+def q24NextCell (idx two_c inv_u_q24 : Nat) : Nat :=
+  if idx ≥ 2 ^ 32 - 2 then
+    kExhaustedSentinel
+  else
+    if idx + q24RawStep idx two_c inv_u_q24 > 2 ^ 32 - 2 then kExhaustedSentinel else idx + q24RawStep idx two_c inv_u_q24
+
+/-- Production `Q24*Q15` transition law guarantees:
+    1. Strict forward progress (`idx + 1 <= q24NextCell idx two_c inv_u_q24`) for all valid `idx <= 2^32 - 3`,
+    2. Global monotonicity in `inv_u_q24` (`inv1 <= inv2 -> q24NextCell idx two_c inv1 <= q24NextCell idx two_c inv2`),
+    3. Sentinel bound (`q24NextCell idx two_c inv_u_q24 <= kExhaustedSentinel`). -/
+theorem q24_step_progress_and_monotone
+    (idx two_c inv1 inv2 : Nat)
+    (h_inv : inv1 ≤ inv2) :
+    (idx < 2 ^ 32 - 2 → idx + 1 ≤ q24NextCell idx two_c inv1) ∧
+    q24NextCell idx two_c inv1 ≤ q24NextCell idx two_c inv2 ∧
+    q24NextCell idx two_c inv1 ≤ kExhaustedSentinel := by
+  have h_step_pos : ∀ inv, 1 ≤ q24RawStep idx two_c inv := by
+    intro inv
+    unfold q24RawStep
+    split <;> omega
+  have h_step_mono : q24RawStep idx two_c inv1 ≤ q24RawStep idx two_c inv2 := by
+    unfold q24RawStep
+    by_cases h1 : inv1 > 2 ^ 24
+    · have h2 : inv2 > 2 ^ 24 := by omega
+      simp only [h1, h2, ↓reduceIte]
+      have hsub : inv1 - 2 ^ 24 ≤ inv2 - 2 ^ 24 := by omega
+      have hmul : (2 * idx + two_c) * (inv1 - 2 ^ 24) ≤ (2 * idx + two_c) * (inv2 - 2 ^ 24) :=
+        Nat.mul_le_mul_left _ hsub
+      have hdiv : ((2 * idx + two_c) * (inv1 - 2 ^ 24)) / (2 ^ 25) ≤
+          ((2 * idx + two_c) * (inv2 - 2 ^ 24)) / (2 ^ 25) :=
+        Nat.div_le_div_right hmul
+      omega
+    · simp only [h1, ↓reduceIte]
+      by_cases h2 : inv2 > 2 ^ 24
+      · simp only [h2, ↓reduceIte]; omega
+      · simp only [h2, ↓reduceIte]; omega
+  refine ⟨?_, ?_, ?_⟩
+  · intro h_idx
+    have h_not_ge : ¬(idx ≥ 2 ^ 32 - 2) := by omega
+    unfold q24NextCell kExhaustedSentinel
+    simp only [h_not_ge, ↓reduceIte]
+    have hp := h_step_pos inv1
+    split <;> omega
+  · unfold q24NextCell kExhaustedSentinel
+    by_cases hge : idx ≥ 2 ^ 32 - 2
+    · simp only [hge, ↓reduceIte]; omega
+    · simp only [hge, ↓reduceIte]
+      by_cases ho1 : idx + q24RawStep idx two_c inv1 > 2 ^ 32 - 2
+      · have ho2 : idx + q24RawStep idx two_c inv2 > 2 ^ 32 - 2 := by omega
+        simp only [ho1, ho2, ↓reduceIte]; omega
+      · simp only [ho1, ↓reduceIte]
+        split <;> omega
+  · unfold q24NextCell kExhaustedSentinel
+    split
+    · omega
+    · split <;> omega
+
 end OcelotBounds

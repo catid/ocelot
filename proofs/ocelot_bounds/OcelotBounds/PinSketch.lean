@@ -229,10 +229,22 @@ theorem pinsketch_bch_key_equation
     (pinsketch_distinct_roots_unique roots h_nz x hx_nz).mpr hx
   rw [hroot, gf64Mul_zero_right]
 
+/-- Modular `cnt8` (`Z / 256 Z`) injectivity on `{ -1, 0, +1 }`: even on 8-bit packed-count wire
+    profiles (`PAIR3_21B`, `PAIR3_20B`, `SINGLETON_13B`), `BitVec.ofInt 8 d0` uniquely identifies
+    `d0 ∈ {-1, 0, 1}` once nonzero difference signs are accounted for. -/
+theorem cnt8_signed_unit_injective (a b : Int)
+    (ha : a = -1 ∨ a = 0 ∨ a = 1)
+    (hb : b = -1 ∨ b = 0 ∨ b = 1)
+    (heq : BitVec.ofInt 8 a = BitVec.ofInt 8 b) :
+    a = b := by
+  rcases ha with rfl | rfl | rfl <;> rcases hb with rfl | rfl | rfl <;>
+    first | rfl | (exfalso; revert heq; decide)
+
 /-- Theorem 3 (`pinsketch_zero_key_and_cell0_crosscheck`):
     1. `key == 0` is invisible to all positive power sums `S_{k+1}` (`0^{k+1} = 0`).
-    2. Given all nonzero difference multiplicities `C_nz` (`C_nz 0 = 0`, `C_nz x = D x` for `x != 0`),
-       comparing `cell[0].count = sumInt D U` against `sumInt C_nz U` deterministically recovers `D 0`. -/
+    2. Given exact nonzero difference multiplicities `C_nz` (`C_nz 0 = 0`, `C_nz x = D x` for `x != 0`),
+       subtracting `sumInt C_nz U` from `cell[0].count = sumInt D U` recovers `D 0` (and by
+       `cnt8_signed_unit_injective`, `D 0 ∈ {-1, 0, +1}` is likewise uniquely determined mod `256`). -/
 theorem pinsketch_zero_key_and_cell0_crosscheck
     (U : List (BitVec 64)) (hU : UniqueKeys U) (h0 : 0#64 ∈ U)
     (D1 D2 : BitVec 64 → Bool) (h_agree_nz : ∀ x, x ≠ 0#64 → D1 x = D2 x)

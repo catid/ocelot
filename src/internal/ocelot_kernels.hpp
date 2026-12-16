@@ -160,6 +160,10 @@ void ocelot_prf_ctx_init(
  *          `out_whitened_x0[i] = whitened_x0`
  *          If `io_vtc_lo && io_vtc_hi`: wrapping 128-bit add (`vtc_sign >= 0`) or sub (`vtc_sign < 0`)
  *          of `(v_hi : v_lo)` into `(*io_vtc_hi : *io_vtc_lo)`.
+ *          Domain-separation & integrity note: `out_tag32_odd` intentionally aliases the upper 31 bits
+ *          of `out_prng_hi` as a fast per-cell peeling pre-filter; end-to-end soundness relies strictly on
+ *          the independent `128`-bit `H_vtc` commitment (`sip_vtc_k*` / `aes_rk_vtc`). In AES-128-MMO mode,
+ *          Feistel whitening reuses `aes_rk_vtc` with `kFeistelPadConst` (distinct from `kVtcChainXor*`).
  *
  *   2. `splitmix64_step_batch`:
  *      `s = io_state[i] + inc_odd[i]; io_state[i] = s;`
