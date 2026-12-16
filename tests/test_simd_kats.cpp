@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Verifies 100% bit-exact parity across all compiled & CPU-supported ISAs against
- * `ocelot_get_kernels_scalar()` across all 8 `OcelotKernelTable` slots, plus
+ * `ocelot_get_kernels_scalar()` across all 9 `OcelotKernelTable` slots, plus
  * official NIST FIPS-197 AES-128 & SipHash-2-4-128 reference KATs and GF(2^64) laws.
  */
 
@@ -611,6 +611,167 @@ static void test_cells_combine_parity(
 }
 
 /* --------------------------------------------------------------------------
+ * 5b. Slot #9: Fused Q24*Q15 Streaming Ingestion Cross-ISA Parity
+ * -------------------------------------------------------------------------- */
+static void test_ingest_q24_parity(
+    const ocelot::OcelotKernelTable* scalar,
+    const ocelot::OcelotKernelTable* kt) noexcept {
+    struct LayoutCase {
+        uint32_t kb;
+        uint32_t upper_limbs;
+        uint32_t is_pair3;
+        uint32_t stride;
+    };
+    static constexpr LayoutCase kLayouts[] = {
+        {4u,  0u, 0u, 16u},
+        {8u,  0u, 0u, 16u},
+        {8u,  0u, 1u, 32u},
+        {16u, 1u, 0u, 32u},
+        {16u, 1u, 1u, 48u},
+        {32u, 3u, 0u, 48u},
+        {32u, 3u, 1u, 80u},
+    };
+    static constexpr size_t kCounts[] = {
+        0u, 1u, 7u, 8u, 15u, 16u, 17u, 31u, 32u, 63u, 64u, 65u, 127u, 128u, 129u, 257u, 1024u
+    };
+    static constexpr uint32_t kMaxCells[] = { 1u, 2u, 16u, 752u, 2048u };
+
+    Rng rng(0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(kt->isa_id));
+    uint8_t sid[16], exp[32];
+    rng.fill_bytes(sid, sizeof(sid));
+    rng.fill_bytes(exp, sizeof(exp));
+
+    for (const LayoutCase& lc : kLayouts) {
+        for (uint32_t prf_mode = 0u; prf_mode <= 1u; ++prf_mode) {
+            ocelot::OcelotPrfCtx prf{};
+            ocelot::ocelot_prf_ctx_init(&prf, sid, exp, 32u, prf_mode, lc.kb);
+
+            for (uint32_t sched_id = 0u; sched_id <= 2u; ++sched_id) {
+                for (uint32_t mc_idx = 0u; mc_idx < 5u; ++mc_idx) {
+                    const uint32_t mc = kMaxCells[mc_idx];
+                    /* Full count matrix on mc=752, targeted edge counts on other mc */
+                    for (size_t c_idx = 0u; c_idx < sizeof(kCounts) / sizeof(kCounts[0]); ++c_idx) {
+                        const size_t n = kCounts[c_idx];
+                        if (mc != 752u && !(n == 0u || n == 1u || n == 15u || n == 16u || n == 17u || n == 65u || n == 129u || n == 1024u)) {
+                            continue;
+                        }
+                        if (mc == 2048u && prf_mode == 0u && sched_id != 0u && n > 129u) continue;
+
+                        Buf<uint8_t> keys(n * lc.kb);
+                        rng.fill_bytes(keys.data(), n * lc.kb);
+
+                        const size_t cell_bytes = static_cast<size_t>(mc) * lc.stride;
+                        Buf<uint8_t> init_c(cell_bytes);
+                        rng.fill_bytes(init_c.data(), cell_bytes);
+
+                        const uint32_t want_s3 = ((lc.is_pair3 == 0u) && ((c_idx & 1u) != 0u)) ? 1u : 0u;
+                        const uint32_t want_ps = ((c_idx & 2u) != 0u) ? 1u : 0u;
+                        const int32_t sign = ((c_idx & 1u) == 0u) ? +1 : -1;
+
+                        Buf<uint8_t> c_ref(cell_bytes), c_got(cell_bytes);
+                        memcpy(c_ref.data(), init_c.data(), cell_bytes);
+                        memcpy(c_got.data(), init_c.data(), cell_bytes);
+
+                        uint64_t r_vlo = rng.next(), r_vhi = rng.next();
+                        uint64_t t_vlo = r_vlo, t_vhi = r_vhi;
+                        uint64_t r_s3[4], t_s3[4], r_ps[32], t_ps[32];
+                        for (int j = 0; j < 4; ++j) r_s3[j] = t_s3[j] = rng.next();
+                        for (int j = 0; j < 32; ++j) r_ps[j] = t_ps[j] = rng.next();
+
+                        scalar->ingest_q24_stream(
+                            &prf, keys.data(), n, sign, sched_id, mc, lc.stride,
+                            lc.is_pair3, lc.upper_limbs, want_s3, want_ps,
+                            c_ref.data(), &r_vlo, &r_vhi, r_s3, r_ps);
+                        kt->ingest_q24_stream(
+                            &prf, keys.data(), n, sign, sched_id, mc, lc.stride,
+                            lc.is_pair3, lc.upper_limbs, want_s3, want_ps,
+                            c_got.data(), &t_vlo, &t_vhi, t_s3, t_ps);
+
+                        if (memcmp(c_ref.data(), c_got.data(), cell_bytes) != 0 ||
+                            r_vlo != t_vlo || r_vhi != t_vhi ||
+                            memcmp(r_s3, t_s3, sizeof(r_s3)) != 0 ||
+                            memcmp(r_ps, t_ps, sizeof(r_ps)) != 0) {
+                            char msg[192];
+                            snprintf(msg, sizeof(msg),
+                                     "kb=%u limbs=%u p3=%u stride=%u prf=%u sched=%u mc=%u n=%zu sign=%d s3=%u ps=%u",
+                                     lc.kb, lc.upper_limbs, lc.is_pair3, lc.stride, prf_mode,
+                                     sched_id, mc, n, sign, want_s3, want_ps);
+                            fail_msg(kt->isa_name, "ingest_q24_stream", msg);
+                            return;
+                        }
+
+                        /* +1/-1 inverse cancellation check */
+                        kt->ingest_q24_stream(
+                            &prf, keys.data(), n, -sign, sched_id, mc, lc.stride,
+                            lc.is_pair3, lc.upper_limbs, want_s3, want_ps,
+                            c_got.data(), &t_vlo, &t_vhi, t_s3, t_ps);
+                        if (memcmp(init_c.data(), c_got.data(), cell_bytes) != 0) {
+                            fail_msg(kt->isa_name, "ingest_q24_stream", "+1/-1 cell cancellation failed");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Full E2E encoder wire-byte parity vs OCELOT_ISA_SCALAR (tests refill + slow e>=8 lanes) */
+    static constexpr ocelot_profile_t kE2eProfiles[] = {
+        OCELOT_PROFILE_PAIR3_21B,
+        OCELOT_PROFILE_SINGLETON_13B,
+        OCELOT_PROFILE_KEY128_PAIR3,
+        OCELOT_PROFILE_KEY256_PAIR3
+    };
+    static constexpr uint32_t kE2eKb[] = { 8u, 8u, 16u, 32u };
+    for (size_t pi = 0; pi < 4u; ++pi) {
+        const size_t nkeys = 2500u;
+        Buf<uint8_t> keys(nkeys * kE2eKb[pi]);
+        rng.fill_bytes(keys.data(), nkeys * kE2eKb[pi]);
+
+        ocelot_config_t c_ref{}, c_got{};
+        ocelot_config_init(&c_ref, sizeof(c_ref));
+        c_ref.profile = kE2eProfiles[pi];
+        c_ref.key_bytes = kE2eKb[pi];
+        c_ref.max_keys = 0u;
+        c_ref.max_cells = 2048u;
+        c_ref.flags = OCELOT_FLAG_PRF_AES128_MMO | OCELOT_FLAG_S3_ESCAPE;
+        c_ref.isa_override = OCELOT_ISA_SCALAR;
+        memcpy(c_ref.session_id, sid, 16);
+        c_got = c_ref;
+        c_got.isa_override = kt->isa_id;
+
+        size_t ws_bytes = 0u, frame_bytes = 0u;
+        if (ocelot_encoder_workspace_bytes(&c_ref, &ws_bytes) != OCELOT_OK ||
+            ocelot_frame_bytes_bound(kE2eProfiles[pi], c_ref.flags, 0u, 2048u, &frame_bytes) != OCELOT_OK) {
+            fail_msg(kt->isa_name, "ingest_q24_stream e2e", "workspace/frame sizing failed");
+            return;
+        }
+        Buf<uint8_t> ws_r(ws_bytes + 64u), ws_g(ws_bytes + 64u);
+        void* p_r = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ws_r.data()) + 63u) & ~uintptr_t(63u));
+        void* p_g = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ws_g.data()) + 63u) & ~uintptr_t(63u));
+        ocelot_encoder_t *er = nullptr, *eg = nullptr;
+        if (ocelot_encoder_init(&c_ref, p_r, ws_bytes, &er) != OCELOT_OK ||
+            ocelot_encoder_init(&c_got, p_g, ws_bytes, &eg) != OCELOT_OK) {
+            fail_msg(kt->isa_name, "ingest_q24_stream e2e", "encoder_init failed");
+            return;
+        }
+        if (ocelot_encoder_ingest_batch(er, keys.data(), nkeys) != OCELOT_OK ||
+            ocelot_encoder_ingest_batch(eg, keys.data(), nkeys) != OCELOT_OK) {
+            fail_msg(kt->isa_name, "ingest_q24_stream e2e", "ingest_batch failed");
+            return;
+        }
+        Buf<uint8_t> f_r(frame_bytes), f_g(frame_bytes);
+        size_t wr = 0u, wg = 0u;
+        if (ocelot_encoder_emit_cells(er, 0u, 2048u, f_r.data(), frame_bytes, &wr) != OCELOT_OK ||
+            ocelot_encoder_emit_cells(eg, 0u, 2048u, f_g.data(), frame_bytes, &wg) != OCELOT_OK ||
+            wr != wg || memcmp(f_r.data(), f_g.data(), wr) != 0) {
+            fail_msg(kt->isa_name, "ingest_q24_stream e2e", "wire bytes mismatch vs SCALAR");
+            return;
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
  * 6. Runtime Dispatch & Public ISA Name Contract
  * -------------------------------------------------------------------------- */
 static void test_dispatch_contract() noexcept {
@@ -681,7 +842,7 @@ int main() {
             !kt->prf_eval_batch || !kt->splitmix64_step_batch || !kt->gf64_mul_batch ||
             !kt->gf64_cube_batch || !kt->gf64_artin_schreier_batch ||
             !kt->gf64_pinsketch_accum_d32 || !kt->gf64_mul_scalar_xor_batch ||
-            !kt->cells_combine_homomorphic) {
+            !kt->cells_combine_homomorphic || !kt->ingest_q24_stream) {
             fail_msg(kt->isa_name, "vtable", "null slot or mismatched isa_id");
             continue;
         }
@@ -693,11 +854,12 @@ int main() {
             test_splitmix64_parity(scalar, kt);
             test_gf64_parity(scalar, kt);
             test_cells_combine_parity(scalar, kt);
+            test_ingest_q24_parity(scalar, kt);
         } else {
             /* Also check scalar self-consistency on algebraic laws & Artin-Schreier */
             test_gf64_parity(scalar, scalar);
         }
-        printf("  [%s] ISA %d (%s): all 8 kernel slots + FIPS-197 + SipHash-2-4-128 KATs\n",
+        printf("  [%s] ISA %d (%s): all 9 kernel slots + FIPS-197 + SipHash-2-4-128 KATs\n",
                (g_failures == before) ? "PASS" : "FAIL", id, kt->isa_name);
         ++tested;
     }

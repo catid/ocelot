@@ -10,6 +10,7 @@
  */
 
 #include "../internal/ocelot_kernels.hpp"
+#include "../internal/ocelot_q24_tables.hpp"
 #include <immintrin.h>
 #include <string.h>
 
@@ -994,6 +995,29 @@ OCELOT_NOINLINE void avx512_gfni_vaes_cells_combine_homomorphic(
     }
 }
 
+/* Fused Slot #9: Persistent Zero-Drain V16 Q24 Ingestion */
+#define OCELOT_A512_INGEST_INLINE OCELOT_ALWAYS_INLINE
+static inline void tu_prf_eval_batch(
+    const OcelotPrfCtx* ctx, const void* keys, size_t count,
+    uint64_t* lo, uint64_t* hi, uint32_t* tag, uint64_t* wx,
+    uint64_t* vtc_lo, uint64_t* vtc_hi, int32_t vtc_sign) noexcept {
+    avx512_gfni_vaes_prf_eval_batch(ctx, keys, count, lo, hi, tag, wx, vtc_lo, vtc_hi, vtc_sign);
+}
+static inline void tu_gf64_cube_batch(
+    const uint64_t* x, uint64_t* out_x3, uint64_t* io_s3, size_t n) noexcept {
+    avx512_gfni_vaes_gf64_cube_batch(x, out_x3, io_s3, n);
+}
+static inline void tu_gf64_mul_batch(
+    const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept {
+    avx512_gfni_vaes_gf64_mul_batch(a, b, out, n);
+}
+static inline void tu_gf64_pinsketch_accum_d32(
+    const uint64_t* x, size_t n, uint64_t syn[32]) noexcept {
+    avx512_gfni_vaes_gf64_pinsketch_accum_d32(x, n, syn);
+}
+#include "ocelot_avx512_ingest_impl.hpp"
+#undef OCELOT_A512_INGEST_INLINE
+
 static constexpr OcelotKernelTable kAvx512GfniVaesKernels = {
     OCELOT_ISA_AVX512_GFNI_VAES,
     "AVX512_GFNI_VAES",
@@ -1004,7 +1028,8 @@ static constexpr OcelotKernelTable kAvx512GfniVaesKernels = {
     &avx512_gfni_vaes_gf64_artin_schreier_batch,
     &avx512_gfni_vaes_gf64_pinsketch_accum_d32,
     &avx512_gfni_vaes_gf64_mul_scalar_xor_batch,
-    &avx512_gfni_vaes_cells_combine_homomorphic
+    &avx512_gfni_vaes_cells_combine_homomorphic,
+    &tu_ingest_q24_stream
 };
 
 } // namespace avx512_gfni_impl

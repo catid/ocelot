@@ -9,6 +9,7 @@
  */
 
 #include "../internal/ocelot_kernels.hpp"
+#include "../internal/ocelot_q24_tables.hpp"
 #include <arm_neon.h>
 #include <string.h>
 
@@ -688,6 +689,30 @@ OCELOT_NOINLINE void neon_pmull_cells_combine_homomorphic(
     }
 }
 
+/* Fused Slot #9: Portable Direct-Scatter + Cell-0 Hoist Q24 Ingestion */
+static inline uint64_t tu_load_le64(const uint8_t* p) noexcept {
+    return load_le64(p);
+}
+static inline void tu_prf_eval_batch(
+    const OcelotPrfCtx* ctx, const void* keys, size_t count,
+    uint64_t* lo, uint64_t* hi, uint32_t* tag, uint64_t* wx,
+    uint64_t* vtc_lo, uint64_t* vtc_hi, int32_t vtc_sign) noexcept {
+    neon_pmull_prf_eval_batch(ctx, keys, count, lo, hi, tag, wx, vtc_lo, vtc_hi, vtc_sign);
+}
+static inline void tu_gf64_cube_batch(
+    const uint64_t* x, uint64_t* out_x3, uint64_t* io_s3, size_t n) noexcept {
+    neon_pmull_gf64_cube_batch(x, out_x3, io_s3, n);
+}
+static inline void tu_gf64_mul_batch(
+    const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept {
+    neon_pmull_gf64_mul_batch(a, b, out, n);
+}
+static inline void tu_gf64_pinsketch_accum_d32(
+    const uint64_t* x, size_t n, uint64_t syn[32]) noexcept {
+    neon_pmull_gf64_pinsketch_accum_d32(x, n, syn);
+}
+#include "ocelot_generic_ingest_impl.hpp"
+
 static constexpr OcelotKernelTable kNeonPmullKernels = {
     OCELOT_ISA_NEON_PMULL,
     "NEON_PMULL",
@@ -698,7 +723,8 @@ static constexpr OcelotKernelTable kNeonPmullKernels = {
     &neon_pmull_gf64_artin_schreier_batch,
     &neon_pmull_gf64_pinsketch_accum_d32,
     &neon_pmull_gf64_mul_scalar_xor_batch,
-    &neon_pmull_cells_combine_homomorphic
+    &neon_pmull_cells_combine_homomorphic,
+    &tu_ingest_q24_stream
 };
 
 } // namespace neon_pmull_impl
