@@ -58,52 +58,6 @@ static void siphash24_128_commit(
     out_hi = v0 ^ v1 ^ v2 ^ v3;
 }
 
-__attribute__((always_inline)) static inline void accum_into_one_cell(
-    uint8_t* cell,
-    uint32_t cell_stride,
-    const uint64_t* xor_words,
-    uint32_t num_xor_words,
-    uint32_t signed_tag,
-    uint32_t signed_cnt) noexcept {
-    uint64_t* wptr = reinterpret_cast<uint64_t*>(cell);
-    if (num_xor_words == 2u && cell_stride == 32u) {
-        wptr[0] ^= xor_words[0];
-        wptr[1] ^= xor_words[1];
-        uint32_t* tptr = reinterpret_cast<uint32_t*>(cell + 24u);
-        tptr[0] += signed_tag;
-        tptr[1] += signed_cnt;
-        return;
-    }
-    if (num_xor_words == 1u && cell_stride == 16u) {
-        wptr[0] ^= xor_words[0];
-        uint32_t* tptr = reinterpret_cast<uint32_t*>(cell + 8u);
-        tptr[0] += signed_tag;
-        tptr[1] += signed_cnt;
-        return;
-    }
-    if (num_xor_words == 4u && cell_stride == 48u) {
-        wptr[0] ^= xor_words[0];
-        wptr[1] ^= xor_words[1];
-        wptr[2] ^= xor_words[2];
-        wptr[3] ^= xor_words[3];
-        uint32_t* tptr = reinterpret_cast<uint32_t*>(cell + 40u);
-        tptr[0] += signed_tag;
-        tptr[1] += signed_cnt;
-        return;
-    }
-    if (num_xor_words == 8u && cell_stride == 80u) {
-        for (uint32_t w = 0; w < 8u; ++w) wptr[w] ^= xor_words[w];
-        uint32_t* tptr = reinterpret_cast<uint32_t*>(cell + 72u);
-        tptr[0] += signed_tag;
-        tptr[1] += signed_cnt;
-        return;
-    }
-    for (uint32_t w = 0; w < num_xor_words; ++w) wptr[w] ^= xor_words[w];
-    uint32_t* tptr = reinterpret_cast<uint32_t*>(cell + cell_stride - 8u);
-    tptr[0] += signed_tag;
-    tptr[1] += signed_cnt;
-}
-
 } // namespace
 
 void ocelot_commitment_accum_batch(
@@ -410,6 +364,30 @@ void ocelot_accum_keys_into_sketch(
 
     if (commitment_bytes == 32u && io_commit) {
         ocelot_commitment_accum_batch(keys, key_count, kb, sign, io_commit);
+    }
+
+    /* Fast-path: dispatch L2-resident Q24 sketches directly to fused per-ISA streaming engine */
+    if (sched_id <= kSchedBeta162 && max_cells > 0u &&
+        static_cast<uint64_t>(max_cells) * static_cast<uint64_t>(stride) <= 524288ULL &&
+        kt->ingest_q24_stream != nullptr) {
+        kt->ingest_q24_stream(
+            prf_ctx,
+            keys,
+            key_count,
+            sign,
+            sched_id,
+            max_cells,
+            stride,
+            spec.is_pair3 ? 1u : 0u,
+            spec.upper_limbs,
+            want_global_s3 ? 1u : 0u,
+            want_pinsketch ? 1u : 0u,
+            io_cells,
+            &io_vtc_lo,
+            &io_vtc_hi,
+            io_global_s3,
+            io_pinsketch_odd);
+        return;
     }
 
     alignas(64) uint64_t prng_lo[64];
