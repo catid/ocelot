@@ -36,14 +36,8 @@ func main() {
 		bIDs = append(bIDs, 0xBBBB000000000001+i)
 	}
 
-	cfg := ocelot.Config{
-		Profile:  ocelot.ProfilePair3_21B,
-		Flags:    ocelot.FlagPinSketchD32 | ocelot.FlagPRFAES128MMO,
-		KeyBytes: 8,
-		MaxKeys:  2048,
-		MaxCells: 512,
-		MaxDiff:  512,
-	}
+	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 2048, 512, 512)
+	cfg.Flags = ocelot.FlagPinSketchD32 | ocelot.FlagPRFAES128MMO
 	cfg.SessionID[0] = 0x42
 
 	enc, err := ocelot.NewEncoder(cfg)
@@ -58,7 +52,13 @@ func main() {
 	}
 	defer dec.Close()
 
-	if err := enc.IngestBatchMT(u64ToBytes(aIDs), 4); err != nil {
+	scratch, err := ocelot.NewMtScratch(cfg, 4)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer scratch.Close()
+
+	if err := enc.IngestBatchMTWithScratch(u64ToBytes(aIDs), 4, scratch); err != nil {
 		log.Fatal(err)
 	}
 	if err := dec.IngestLocalBatch(u64ToBytes(bIDs)); err != nil {

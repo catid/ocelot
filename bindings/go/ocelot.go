@@ -24,6 +24,35 @@ typedef struct {
     uint32_t n_threads;
 } ocelot_go_worker_arg_t;
 
+typedef struct {
+    pthread_t *threads;
+    ocelot_go_worker_arg_t *args;
+    uint32_t max_threads;
+} ocelot_go_mt_pool_t;
+
+static ocelot_go_mt_pool_t *ocelot_go_mt_pool_new(uint32_t max_threads) {
+    if (max_threads == 0) return NULL;
+    ocelot_go_mt_pool_t *p = (ocelot_go_mt_pool_t *)calloc(1, sizeof(ocelot_go_mt_pool_t));
+    if (!p) return NULL;
+    p->threads = (pthread_t *)calloc(max_threads, sizeof(pthread_t));
+    p->args = (ocelot_go_worker_arg_t *)calloc(max_threads, sizeof(ocelot_go_worker_arg_t));
+    if (!p->threads || !p->args) {
+        free(p->threads);
+        free(p->args);
+        free(p);
+        return NULL;
+    }
+    p->max_threads = max_threads;
+    return p;
+}
+
+static void ocelot_go_mt_pool_free(ocelot_go_mt_pool_t *p) {
+    if (!p) return;
+    free(p->threads);
+    free(p->args);
+    free(p);
+}
+
 static void *ocelot_go_worker_entry(void *arg) {
     ocelot_go_worker_arg_t *a = (ocelot_go_worker_arg_t *)arg;
     a->task_fn(a->task_ctx, a->tid, a->n_threads);
@@ -36,27 +65,23 @@ static void ocelot_go_pthread_runner(
     ocelot_task_fn_t task_fn,
     void *task_ctx
 ) {
-    (void)pool_ctx;
     if (!task_fn || num_threads == 0) return;
     if (num_threads == 1) {
         task_fn(task_ctx, 0, 1);
         return;
     }
-    pthread_t *threads = (pthread_t *)calloc(num_threads, sizeof(pthread_t));
-    ocelot_go_worker_arg_t *args = (ocelot_go_worker_arg_t *)calloc(num_threads, sizeof(ocelot_go_worker_arg_t));
-    if (!threads || !args) {
-        free(threads);
-        free(args);
+    ocelot_go_mt_pool_t *pool = (ocelot_go_mt_pool_t *)pool_ctx;
+    if (!pool || num_threads > pool->max_threads) {
         for (uint32_t i = 0; i < num_threads; ++i) task_fn(task_ctx, i, num_threads);
         return;
     }
     uint32_t spawned = 0;
     for (uint32_t i = 0; i < num_threads; ++i) {
-        args[i].task_fn = task_fn;
-        args[i].task_ctx = task_ctx;
-        args[i].tid = i;
-        args[i].n_threads = num_threads;
-        if (pthread_create(&threads[i], NULL, ocelot_go_worker_entry, &args[i]) != 0) {
+        pool->args[i].task_fn = task_fn;
+        pool->args[i].task_ctx = task_ctx;
+        pool->args[i].tid = i;
+        pool->args[i].n_threads = num_threads;
+        if (pthread_create(&pool->threads[i], NULL, ocelot_go_worker_entry, &pool->args[i]) != 0) {
             break;
         }
         spawned++;
@@ -65,10 +90,8 @@ static void ocelot_go_pthread_runner(
         task_fn(task_ctx, i, num_threads);
     }
     for (uint32_t i = 0; i < spawned; ++i) {
-        pthread_join(threads[i], NULL);
+        pthread_join(pool->threads[i], NULL);
     }
-    free(threads);
-    free(args);
 }
 
 static ocelot_status_t ocelot_go_ingest_batch_mt(
@@ -76,11 +99,12 @@ static ocelot_status_t ocelot_go_ingest_batch_mt(
     const void *keys,
     size_t key_count,
     uint32_t num_threads,
+    ocelot_go_mt_pool_t *pool,
     void *scratch,
     size_t scratch_bytes
 ) {
     return ocelot_encoder_ingest_batch_mt(
-        enc, keys, key_count, num_threads, ocelot_go_pthread_runner, NULL, scratch, scratch_bytes
+        enc, keys, key_count, num_threads, ocelot_go_pthread_runner, pool, scratch, scratch_bytes
     );
 }
 */
@@ -90,20 +114,21 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"sync"
 	"unsafe"
 )
 
 // Wire and protocol constants matching include/ocelot.h.
 const (
 	APIVersionConst         uint32 = C.OCELOT_API_VERSION
-	WireMagicAnchor        uint32 = C.OCELOT_WIRE_MAGIC_ANCHOR
-	WireMagicCont          uint32 = C.OCELOT_WIRE_MAGIC_CONT
-	WireHeaderBytes        int    = C.OCELOT_WIRE_HEADER_BYTES
-	WireContHeaderBytes    int    = C.OCELOT_WIRE_CONT_HEADER_BYTES
-	WorkspaceAlignmentConst int   = C.OCELOT_WORKSPACE_ALIGNMENT
-	Packet0Cells           uint32 = C.OCELOT_PACKET0_CELLS
-	PinSketchD32Capacity   uint32 = C.OCELOT_PINSKETCH_D32_CAPACITY
-	PinSketchBytes         int    = C.OCELOT_PINSKETCH_BYTES
+	WireMagicAnchor         uint32 = C.OCELOT_WIRE_MAGIC_ANCHOR
+	WireMagicCont           uint32 = C.OCELOT_WIRE_MAGIC_CONT
+	WireHeaderBytes         int    = C.OCELOT_WIRE_HEADER_BYTES
+	WireContHeaderBytes     int    = C.OCELOT_WIRE_CONT_HEADER_BYTES
+	WorkspaceAlignmentConst int    = C.OCELOT_WORKSPACE_ALIGNMENT
+	Packet0Cells            uint32 = C.OCELOT_PACKET0_CELLS
+	PinSketchD32Capacity    uint32 = C.OCELOT_PINSKETCH_D32_CAPACITY
+	PinSketchBytes          int    = C.OCELOT_PINSKETCH_BYTES
 
 	FlagS3Escape     uint32 = C.OCELOT_FLAG_S3_ESCAPE
 	FlagPinSketchD32 uint32 = C.OCELOT_FLAG_PINSKETCH_D32
@@ -113,21 +138,23 @@ const (
 	SchedBeta120  uint32 = C.OCELOT_SCHED_BETA_120
 	SchedBeta162  uint32 = C.OCELOT_SCHED_BETA_162
 	SchedHarmonic uint32 = C.OCELOT_SCHED_HARMONIC
+
+	StatusIncomplete int32 = int32(C.OCELOT_INCOMPLETE)
 )
 
 // Profile selects the coded cell layout and key width.
 type Profile uint32
 
 const (
-	ProfilePair3_21B     Profile = C.OCELOT_PROFILE_PAIR3_21B
-	ProfilePair3_20B     Profile = C.OCELOT_PROFILE_PAIR3_20B
-	ProfilePair3_24B     Profile = C.OCELOT_PROFILE_PAIR3_24B
-	ProfileSingleton13B  Profile = C.OCELOT_PROFILE_SINGLETON_13B
-	ProfileSingleton16B  Profile = C.OCELOT_PROFILE_SINGLETON_16B
-	ProfileKey128_24B    Profile = C.OCELOT_PROFILE_KEY128_24B
-	ProfileKey128Pair3   Profile = C.OCELOT_PROFILE_KEY128_PAIR3
-	ProfileKey256_40B    Profile = C.OCELOT_PROFILE_KEY256_40B
-	ProfileKey256Pair3   Profile = C.OCELOT_PROFILE_KEY256_PAIR3
+	ProfilePair3_21B    Profile = C.OCELOT_PROFILE_PAIR3_21B
+	ProfilePair3_20B    Profile = C.OCELOT_PROFILE_PAIR3_20B
+	ProfilePair3_24B    Profile = C.OCELOT_PROFILE_PAIR3_24B
+	ProfileSingleton13B Profile = C.OCELOT_PROFILE_SINGLETON_13B
+	ProfileSingleton16B Profile = C.OCELOT_PROFILE_SINGLETON_16B
+	ProfileKey128_24B   Profile = C.OCELOT_PROFILE_KEY128_24B
+	ProfileKey128Pair3  Profile = C.OCELOT_PROFILE_KEY128_PAIR3
+	ProfileKey256_40B   Profile = C.OCELOT_PROFILE_KEY256_40B
+	ProfileKey256Pair3  Profile = C.OCELOT_PROFILE_KEY256_PAIR3
 )
 
 // ISA identifies a runtime SIMD dispatch tier.
@@ -172,6 +199,27 @@ func checkStatus(st C.ocelot_status_t) error {
 	return StatusError{Code: int32(st)}
 }
 
+// checkedSizeToInt guards size_t -> int against negative wrap on 32-bit platforms.
+func checkedSizeToInt(n C.size_t) (int, error) {
+	if uint64(n) > uint64(math.MaxInt) {
+		return 0, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	return int(n), nil
+}
+
+// checkedMulSize guards size_t * uint32 against integer overflow.
+func checkedMulSize(a C.size_t, b uint32) (C.size_t, error) {
+	if b == 0 {
+		return 0, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	ua := uint64(a)
+	ub := uint64(b)
+	if ua > uint64(math.MaxInt)/ub {
+		return 0, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	return C.size_t(ua * ub), nil
+}
+
 // APIVersion returns the compiled OCELOT_API_VERSION.
 func APIVersion() uint32 {
 	return uint32(C.ocelot_api_version())
@@ -206,13 +254,16 @@ func WorkspaceAlignment() int {
 // FrameBytesBound returns the exact upper bound in wire bytes for a frame.
 func FrameBytesBound(profile Profile, flags, cellStart, cellCount uint32) (int, error) {
 	var out C.size_t
-	err := checkStatus(C.ocelot_frame_bytes_bound(
+	if err := checkStatus(C.ocelot_frame_bytes_bound(
 		C.ocelot_profile_t(profile), C.uint32_t(flags), C.uint32_t(cellStart), C.uint32_t(cellCount), &out,
-	))
-	return int(out), err
+	)); err != nil {
+		return 0, err
+	}
+	return checkedSizeToInt(out)
 }
 
 // Config mirrors the 128-byte ocelot_config_t structure.
+// Use NewConfig to inherit C's ocelot_config_init defaults (including FlagS3Escape).
 type Config struct {
 	Profile          Profile
 	Flags            uint32
@@ -226,6 +277,22 @@ type Config struct {
 	HasExporter      bool
 	RemoteCommitment [32]byte
 	HasCommitment    bool
+}
+
+// NewConfig initializes a Config matching C's ocelot_config_init defaults
+// (including Flags = FlagS3Escape).
+func NewConfig(profile Profile, keyBytes, maxKeys, maxCells, maxDiff uint32) Config {
+	var raw C.ocelot_config_t
+	_ = C.ocelot_config_init(&raw, C.sizeof_ocelot_config_t)
+	return Config{
+		Profile:     profile,
+		Flags:       uint32(raw.flags),
+		ISAOverride: ISA(raw.isa_override),
+		KeyBytes:    keyBytes,
+		MaxKeys:     maxKeys,
+		MaxCells:    maxCells,
+		MaxDiff:     maxDiff,
+	}
 }
 
 func (c Config) toC() (C.ocelot_config_t, error) {
@@ -265,8 +332,10 @@ func (c Config) EncoderWorkspaceBytes() (int, error) {
 		return 0, err
 	}
 	var out C.size_t
-	err = checkStatus(C.ocelot_encoder_workspace_bytes(&raw, &out))
-	return int(out), err
+	if err := checkStatus(C.ocelot_encoder_workspace_bytes(&raw, &out)); err != nil {
+		return 0, err
+	}
+	return checkedSizeToInt(out)
 }
 
 // DecoderWorkspaceBytes queries the required 64-byte-aligned decoder workspace size.
@@ -276,8 +345,10 @@ func (c Config) DecoderWorkspaceBytes() (int, error) {
 		return 0, err
 	}
 	var out C.size_t
-	err = checkStatus(C.ocelot_decoder_workspace_bytes(&raw, &out))
-	return int(out), err
+	if err := checkStatus(C.ocelot_decoder_workspace_bytes(&raw, &out)); err != nil {
+		return 0, err
+	}
+	return checkedSizeToInt(out)
 }
 
 // PinSketchWorkspaceBytes queries `(encoderBytes, decoderBytes)` for Packet-0 PinSketch.
@@ -287,8 +358,18 @@ func (c Config) PinSketchWorkspaceBytes() (int, int, error) {
 		return 0, 0, err
 	}
 	var enc, dec C.size_t
-	err = checkStatus(C.ocelot_pinsketch_workspace_bytes(&raw, &enc, &dec))
-	return int(enc), int(dec), err
+	if err := checkStatus(C.ocelot_pinsketch_workspace_bytes(&raw, &enc, &dec)); err != nil {
+		return 0, 0, err
+	}
+	ei, err := checkedSizeToInt(enc)
+	if err != nil {
+		return 0, 0, err
+	}
+	di, err := checkedSizeToInt(dec)
+	if err != nil {
+		return 0, 0, err
+	}
+	return ei, di, nil
 }
 
 // WireHeader represents a decoded 48-byte anchor or 16-byte continuation wire header.
@@ -326,13 +407,16 @@ func EncodeWireHeader(h WireHeader, dst []byte) (int, error) {
 		&raw, unsafe.Pointer(&dst[0]), C.size_t(len(dst)), &written,
 	))
 	runtime.KeepAlive(dst)
-	return int(written), err
+	if err != nil {
+		return 0, err
+	}
+	return checkedSizeToInt(written)
 }
 
 // DecodeWireHeader parses a wire header from src, returning the header and bytes consumed.
 func DecodeWireHeader(src []byte) (WireHeader, int, error) {
 	if len(src) == 0 {
-		return WireHeader{}, 0, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+		return WireHeader{}, 0, StatusError{Code: int32(C.OCELOT_INCOMPLETE)}
 	}
 	var raw C.ocelot_wire_header_t
 	var consumed C.size_t
@@ -340,6 +424,10 @@ func DecodeWireHeader(src []byte) (WireHeader, int, error) {
 		unsafe.Pointer(&src[0]), C.size_t(len(src)), &raw, &consumed,
 	))
 	runtime.KeepAlive(src)
+	if err != nil {
+		return WireHeader{}, 0, err
+	}
+	ci, err := checkedSizeToInt(consumed)
 	if err != nil {
 		return WireHeader{}, 0, err
 	}
@@ -356,16 +444,95 @@ func DecodeWireHeader(src []byte) (WireHeader, int, error) {
 		h.SessionID[i] = byte(raw.session_id[i])
 		h.VTCSum128[i] = byte(raw.vtc_sum128[i])
 	}
-	return h, int(consumed), nil
+	return h, ci, nil
+}
+
+// MtScratch owns a reusable 64-byte-aligned MT scratch arena and pre-allocated
+// pthread descriptor pool for strictly zero-allocation hot-path MT ingestion.
+type MtScratch struct {
+	mu          sync.Mutex
+	arena       unsafe.Pointer
+	arenaBytes  C.size_t
+	pool        *C.ocelot_go_mt_pool_t
+	maxThreads  uint32
+}
+
+// NewMtScratch allocates a reusable MT scratch buffer sized for cfg and maxThreads.
+func NewMtScratch(cfg Config, maxThreads uint32) (*MtScratch, error) {
+	if maxThreads == 0 {
+		return nil, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	raw, err := cfg.toC()
+	if err != nil {
+		return nil, err
+	}
+	var ws C.size_t
+	if err := checkStatus(C.ocelot_encoder_workspace_bytes(&raw, &ws)); err != nil {
+		return nil, err
+	}
+	return newMtScratchFromWs(ws, maxThreads)
+}
+
+func newMtScratchFromWs(ws C.size_t, maxThreads uint32) (*MtScratch, error) {
+	total, err := checkedMulSize(ws, maxThreads)
+	if err != nil {
+		return nil, err
+	}
+	arena := C.ocelot_go_alloc_aligned(C.ocelot_workspace_alignment(), total)
+	if arena == nil {
+		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
+	}
+	pool := C.ocelot_go_mt_pool_new(C.uint32_t(maxThreads))
+	if pool == nil {
+		C.free(arena)
+		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
+	}
+	s := &MtScratch{arena: arena, arenaBytes: total, pool: pool, maxThreads: maxThreads}
+	runtime.SetFinalizer(s, (*MtScratch).Close)
+	return s, nil
+}
+
+// Close releases the native scratch arena and pthread descriptor pool. Safe to call repeatedly.
+func (s *MtScratch) Close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer runtime.KeepAlive(s)
+	if s.pool != nil {
+		C.ocelot_go_mt_pool_free(s.pool)
+		s.pool = nil
+	}
+	if s.arena != nil {
+		C.free(s.arena)
+		s.arena = nil
+		s.arenaBytes = 0
+		s.maxThreads = 0
+		runtime.SetFinalizer(s, nil)
+	}
+}
+
+// MaxThreads returns the maximum thread count supported by this scratch buffer.
+func (s *MtScratch) MaxThreads() uint32 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxThreads
 }
 
 // Encoder owns a 64-byte-aligned C workspace and opaque ocelot_encoder_t handle.
-// Call Close() when done; a finalizer also releases native memory on GC.
+// All methods are synchronized by an internal mutex to guarantee exclusive arena
+// ownership and prevent concurrent Close() use-after-free.
 type Encoder struct {
-	handle  *C.ocelot_encoder_t
-	arena   unsafe.Pointer
-	wsBytes int
-	cfg     Config
+	mu        sync.Mutex
+	handle    *C.ocelot_encoder_t
+	arena     unsafe.Pointer
+	wsBytes   C.size_t
+	cfg       Config
+	mtScratch *MtScratch
 }
 
 // NewEncoder allocates a 64-byte-aligned arena and initializes an Encoder.
@@ -378,6 +545,9 @@ func NewEncoder(cfg Config) (*Encoder, error) {
 	if err := checkStatus(C.ocelot_encoder_workspace_bytes(&raw, &ws)); err != nil {
 		return nil, err
 	}
+	if _, err := checkedSizeToInt(ws); err != nil {
+		return nil, err
+	}
 	align := C.ocelot_workspace_alignment()
 	arena := C.ocelot_go_alloc_aligned(align, ws)
 	if arena == nil {
@@ -388,14 +558,24 @@ func NewEncoder(cfg Config) (*Encoder, error) {
 		C.free(arena)
 		return nil, err
 	}
-	e := &Encoder{handle: enc, arena: arena, wsBytes: int(ws), cfg: cfg}
+	e := &Encoder{handle: enc, arena: arena, wsBytes: ws, cfg: cfg}
 	runtime.SetFinalizer(e, (*Encoder).Close)
 	return e, nil
 }
 
-// Close releases the underlying native workspace. Safe to call multiple times.
+// Close releases the underlying native workspace and any cached MT scratch.
 func (e *Encoder) Close() {
-	if e != nil && e.arena != nil {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	defer runtime.KeepAlive(e)
+	if e.mtScratch != nil {
+		e.mtScratch.Close()
+		e.mtScratch = nil
+	}
+	if e.arena != nil {
 		C.free(e.arena)
 		e.arena = nil
 		e.handle = nil
@@ -403,16 +583,58 @@ func (e *Encoder) Close() {
 	}
 }
 
-func (e *Encoder) ensureOpen() error {
-	if e == nil || e.handle == nil {
+func (e *Encoder) ensureOpenLocked() error {
+	if e.handle == nil || e.arena == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	return nil
 }
 
+// ReserveMtScratch pre-allocates the internal MT scratch buffer for up to maxThreads
+// so subsequent IngestBatchMT calls perform zero heap allocations.
+func (e *Encoder) ReserveMtScratch(maxThreads uint32) error {
+	if e == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	defer runtime.KeepAlive(e)
+	if err := e.ensureOpenLocked(); err != nil {
+		return err
+	}
+	return e.ensureMtScratchLocked(maxThreads)
+}
+
+func (e *Encoder) ensureMtScratchLocked(numThreads uint32) error {
+	need, err := checkedMulSize(e.wsBytes, numThreads)
+	if err != nil {
+		return err
+	}
+	if e.mtScratch != nil && e.mtScratch.arena != nil &&
+		e.mtScratch.arenaBytes >= need && e.mtScratch.maxThreads >= numThreads {
+		return nil
+	}
+	if e.mtScratch != nil {
+		e.mtScratch.Close()
+		e.mtScratch = nil
+	}
+	s, err := newMtScratchFromWs(e.wsBytes, numThreads)
+	if err != nil {
+		return err
+	}
+	e.mtScratch = s
+	return nil
+}
+
 // Reset re-initializes the encoder within its existing workspace.
 func (e *Encoder) Reset(cfg Config, keepKeys bool) error {
-	if err := e.ensureOpen(); err != nil {
+	if e == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	defer runtime.KeepAlive(e)
+	if err := e.ensureOpenLocked(); err != nil {
 		return err
 	}
 	raw, err := cfg.toC()
@@ -432,7 +654,13 @@ func (e *Encoder) Reset(cfg Config, keepKeys bool) error {
 
 // IngestBatch ingests contiguous fixed-width keys (`len(keys) % keyBytes == 0`).
 func (e *Encoder) IngestBatch(keys []byte) error {
-	if err := e.ensureOpen(); err != nil {
+	if e == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	defer runtime.KeepAlive(e)
+	if err := e.ensureOpenLocked(); err != nil {
 		return err
 	}
 	kb := int(e.cfg.KeyBytes)
@@ -449,28 +677,79 @@ func (e *Encoder) IngestBatch(keys []byte) error {
 	return err
 }
 
-// IngestBatchMT runs lock-free multi-threaded ingestion over `numThreads` pthreads.
-func (e *Encoder) IngestBatchMT(keys []byte, numThreads uint32) error {
-	if err := e.ensureOpen(); err != nil {
+// IngestBatchMTWithScratch runs lock-free MT ingestion using a caller-owned reusable MtScratch
+// (zero native allocations on the hot path).
+func (e *Encoder) IngestBatchMTWithScratch(keys []byte, numThreads uint32, scratch *MtScratch) error {
+	if e == nil || scratch == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	defer runtime.KeepAlive(e)
+	if err := e.ensureOpenLocked(); err != nil {
 		return err
 	}
 	kb := int(e.cfg.KeyBytes)
 	if kb == 0 || len(keys)%kb != 0 || numThreads == 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	scratchBytes := C.size_t(e.wsBytes) * C.size_t(numThreads)
-	scratch := C.ocelot_go_alloc_aligned(C.ocelot_workspace_alignment(), scratchBytes)
-	if scratch == nil {
-		return StatusError{Code: int32(C.OCELOT_CAPACITY)}
+	need, err := checkedMulSize(e.wsBytes, numThreads)
+	if err != nil {
+		return err
 	}
-	defer C.free(scratch)
+	scratch.mu.Lock()
+	defer scratch.mu.Unlock()
+	defer runtime.KeepAlive(scratch)
+	if scratch.arena == nil || scratch.pool == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	if scratch.arenaBytes < need || scratch.maxThreads < numThreads {
+		return StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
+	}
+	count := len(keys) / kb
+	var ptr unsafe.Pointer
+	if count > 0 {
+		ptr = unsafe.Pointer(&keys[0])
+	}
+	err = checkStatus(C.ocelot_go_ingest_batch_mt(
+		e.handle, ptr, C.size_t(count), C.uint32_t(numThreads),
+		scratch.pool, scratch.arena, scratch.arenaBytes,
+	))
+	runtime.KeepAlive(keys)
+	return err
+}
+
+// IngestBatchMT runs lock-free MT ingestion reusing the encoder's cached MT scratch
+// (zero allocations after ReserveMtScratch or initial call).
+func (e *Encoder) IngestBatchMT(keys []byte, numThreads uint32) error {
+	if e == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	defer runtime.KeepAlive(e)
+	if err := e.ensureOpenLocked(); err != nil {
+		return err
+	}
+	kb := int(e.cfg.KeyBytes)
+	if kb == 0 || len(keys)%kb != 0 || numThreads == 0 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	if err := e.ensureMtScratchLocked(numThreads); err != nil {
+		return err
+	}
+	s := e.mtScratch
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer runtime.KeepAlive(s)
 	count := len(keys) / kb
 	var ptr unsafe.Pointer
 	if count > 0 {
 		ptr = unsafe.Pointer(&keys[0])
 	}
 	err := checkStatus(C.ocelot_go_ingest_batch_mt(
-		e.handle, ptr, C.size_t(count), C.uint32_t(numThreads), scratch, scratchBytes,
+		e.handle, ptr, C.size_t(count), C.uint32_t(numThreads),
+		s.pool, s.arena, s.arenaBytes,
 	))
 	runtime.KeepAlive(keys)
 	return err
@@ -478,7 +757,13 @@ func (e *Encoder) IngestBatchMT(keys []byte, numThreads uint32) error {
 
 // AddKey incrementally adds a single key of width KeyBytes.
 func (e *Encoder) AddKey(key []byte) error {
-	if err := e.ensureOpen(); err != nil {
+	if e == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	defer runtime.KeepAlive(e)
+	if err := e.ensureOpenLocked(); err != nil {
 		return err
 	}
 	if len(key) != int(e.cfg.KeyBytes) {
@@ -491,7 +776,13 @@ func (e *Encoder) AddKey(key []byte) error {
 
 // RemoveKey incrementally removes a single key of width KeyBytes.
 func (e *Encoder) RemoveKey(key []byte) error {
-	if err := e.ensureOpen(); err != nil {
+	if e == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	defer runtime.KeepAlive(e)
+	if err := e.ensureOpenLocked(); err != nil {
 		return err
 	}
 	if len(key) != int(e.cfg.KeyBytes) {
@@ -504,10 +795,30 @@ func (e *Encoder) RemoveKey(key []byte) error {
 
 // MergePartial homomorphically merges a disjoint partial encoder src into e.
 func (e *Encoder) MergePartial(src *Encoder) error {
-	if err := e.ensureOpen(); err != nil {
+	if e == nil || src == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	if e == src {
+		return StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
+	}
+	// Canonical lock order prevents deadlock on concurrent cross-merges.
+	if uintptr(unsafe.Pointer(e)) < uintptr(unsafe.Pointer(src)) {
+		e.mu.Lock()
+		src.mu.Lock()
+		defer src.mu.Unlock()
+		defer e.mu.Unlock()
+	} else {
+		src.mu.Lock()
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		defer src.mu.Unlock()
+	}
+	defer runtime.KeepAlive(e)
+	defer runtime.KeepAlive(src)
+	if err := e.ensureOpenLocked(); err != nil {
 		return err
 	}
-	if err := src.ensureOpen(); err != nil {
+	if err := src.ensureOpenLocked(); err != nil {
 		return err
 	}
 	return checkStatus(C.ocelot_encoder_merge_partial(e.handle, src.handle))
@@ -515,7 +826,13 @@ func (e *Encoder) MergePartial(src *Encoder) error {
 
 // EmitCells writes coded cells `[cellStart, cellStart+cellCount)` into dst.
 func (e *Encoder) EmitCells(cellStart, cellCount uint32, dst []byte) (int, error) {
-	if err := e.ensureOpen(); err != nil {
+	if e == nil {
+		return 0, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	defer runtime.KeepAlive(e)
+	if err := e.ensureOpenLocked(); err != nil {
 		return 0, err
 	}
 	if len(dst) == 0 {
@@ -527,12 +844,21 @@ func (e *Encoder) EmitCells(cellStart, cellCount uint32, dst []byte) (int, error
 		unsafe.Pointer(&dst[0]), C.size_t(len(dst)), &written,
 	))
 	runtime.KeepAlive(dst)
-	return int(written), err
+	if err != nil {
+		return 0, err
+	}
+	return checkedSizeToInt(written)
 }
 
 // EmitPacket0 writes Packet 0 into dst, returning bytes written.
 func (e *Encoder) EmitPacket0(dst []byte) (int, error) {
-	if err := e.ensureOpen(); err != nil {
+	if e == nil {
+		return 0, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	defer runtime.KeepAlive(e)
+	if err := e.ensureOpenLocked(); err != nil {
 		return 0, err
 	}
 	if len(dst) == 0 {
@@ -543,11 +869,16 @@ func (e *Encoder) EmitPacket0(dst []byte) (int, error) {
 		e.handle, unsafe.Pointer(&dst[0]), C.size_t(len(dst)), &written,
 	))
 	runtime.KeepAlive(dst)
-	return int(written), err
+	if err != nil {
+		return 0, err
+	}
+	return checkedSizeToInt(written)
 }
 
 // Decoder owns a 64-byte-aligned C workspace and opaque ocelot_decoder_t handle.
+// All methods are synchronized by an internal mutex to guarantee exclusive arena ownership.
 type Decoder struct {
+	mu     sync.Mutex
 	handle *C.ocelot_decoder_t
 	arena  unsafe.Pointer
 	cfg    Config
@@ -561,6 +892,9 @@ func NewDecoder(cfg Config) (*Decoder, error) {
 	}
 	var ws C.size_t
 	if err := checkStatus(C.ocelot_decoder_workspace_bytes(&raw, &ws)); err != nil {
+		return nil, err
+	}
+	if _, err := checkedSizeToInt(ws); err != nil {
 		return nil, err
 	}
 	align := C.ocelot_workspace_alignment()
@@ -580,7 +914,13 @@ func NewDecoder(cfg Config) (*Decoder, error) {
 
 // Close releases the underlying native workspace. Safe to call multiple times.
 func (d *Decoder) Close() {
-	if d != nil && d.arena != nil {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer runtime.KeepAlive(d)
+	if d.arena != nil {
 		C.free(d.arena)
 		d.arena = nil
 		d.handle = nil
@@ -588,8 +928,8 @@ func (d *Decoder) Close() {
 	}
 }
 
-func (d *Decoder) ensureOpen() error {
-	if d == nil || d.handle == nil {
+func (d *Decoder) ensureOpenLocked() error {
+	if d.handle == nil || d.arena == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	return nil
@@ -597,7 +937,13 @@ func (d *Decoder) ensureOpen() error {
 
 // Reset re-initializes the decoder within its existing workspace.
 func (d *Decoder) Reset(cfg Config, keepKeys bool) error {
-	if err := d.ensureOpen(); err != nil {
+	if d == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer runtime.KeepAlive(d)
+	if err := d.ensureOpenLocked(); err != nil {
 		return err
 	}
 	raw, err := cfg.toC()
@@ -617,7 +963,13 @@ func (d *Decoder) Reset(cfg Config, keepKeys bool) error {
 
 // IngestLocalBatch ingests the local peer's contiguous fixed-width keys.
 func (d *Decoder) IngestLocalBatch(keys []byte) error {
-	if err := d.ensureOpen(); err != nil {
+	if d == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer runtime.KeepAlive(d)
+	if err := d.ensureOpenLocked(); err != nil {
 		return err
 	}
 	kb := int(d.cfg.KeyBytes)
@@ -636,11 +988,17 @@ func (d *Decoder) IngestLocalBatch(keys []byte) error {
 
 // IngestRemoteFrame ingests a serialized Packet-0 or continuation wire frame.
 func (d *Decoder) IngestRemoteFrame(frame []byte) error {
-	if err := d.ensureOpen(); err != nil {
+	if d == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer runtime.KeepAlive(d)
+	if err := d.ensureOpenLocked(); err != nil {
 		return err
 	}
 	if len(frame) == 0 {
-		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+		return StatusError{Code: int32(C.OCELOT_INCOMPLETE)}
 	}
 	err := checkStatus(C.ocelot_decoder_ingest_remote_frame(
 		d.handle, unsafe.Pointer(&frame[0]), C.size_t(len(frame)),
@@ -651,7 +1009,13 @@ func (d *Decoder) IngestRemoteFrame(frame []byte) error {
 
 // TryPacket0 attempts 1-RTT Packet-0 PinSketch decoding.
 func (d *Decoder) TryPacket0() (DecodeProgress, error) {
-	if err := d.ensureOpen(); err != nil {
+	if d == nil {
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer runtime.KeepAlive(d)
+	if err := d.ensureOpenLocked(); err != nil {
 		return ProgressNeedMore, err
 	}
 	st := C.ocelot_decoder_try_packet0(d.handle)
@@ -667,7 +1031,13 @@ func (d *Decoder) TryPacket0() (DecodeProgress, error) {
 
 // StepPeel executes up to popBudget peeling pops (pass math.MaxUint32 or call PeelAll for unbounded).
 func (d *Decoder) StepPeel(popBudget uint32) (DecodeProgress, error) {
-	if err := d.ensureOpen(); err != nil {
+	if d == nil {
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer runtime.KeepAlive(d)
+	if err := d.ensureOpenLocked(); err != nil {
 		return ProgressNeedMore, err
 	}
 	st := C.ocelot_decoder_step_peel(d.handle, C.uint32_t(popBudget))
@@ -692,7 +1062,13 @@ func (d *Decoder) PeelAll() (DecodeProgress, error) {
 
 // TryS3Escape attempts global S_3 2-key algebraic escape on a stalled singleton residual.
 func (d *Decoder) TryS3Escape() (DecodeProgress, error) {
-	if err := d.ensureOpen(); err != nil {
+	if d == nil {
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer runtime.KeepAlive(d)
+	if err := d.ensureOpenLocked(); err != nil {
 		return ProgressNeedMore, err
 	}
 	st := C.ocelot_decoder_try_s3_escape(d.handle)
@@ -710,23 +1086,63 @@ func (d *Decoder) TryS3Escape() (DecodeProgress, error) {
 
 // DiffCounts returns verified `(onlyRemote, onlyLocal)` key counts once reconciled.
 func (d *Decoder) DiffCounts() (int, int, error) {
-	if err := d.ensureOpen(); err != nil {
+	if d == nil {
+		return 0, 0, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer runtime.KeepAlive(d)
+	if err := d.ensureOpenLocked(); err != nil {
 		return 0, 0, err
 	}
 	var nr, nl C.size_t
-	err := checkStatus(C.ocelot_decoder_diff_counts(d.handle, &nr, &nl))
-	return int(nr), int(nl), err
+	if err := checkStatus(C.ocelot_decoder_diff_counts(d.handle, &nr, &nl)); err != nil {
+		return 0, 0, err
+	}
+	nri, err := checkedSizeToInt(nr)
+	if err != nil {
+		return 0, 0, err
+	}
+	nli, err := checkedSizeToInt(nl)
+	if err != nil {
+		return 0, 0, err
+	}
+	return nri, nli, nil
 }
 
 // ExtractDiff returns sorted contiguous fixed-width `(onlyRemote, onlyLocal)` byte slices.
 func (d *Decoder) ExtractDiff() ([]byte, []byte, error) {
-	nr, nl, err := d.DiffCounts()
+	if d == nil {
+		return nil, nil, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer runtime.KeepAlive(d)
+	if err := d.ensureOpenLocked(); err != nil {
+		return nil, nil, err
+	}
+	var nr, nl C.size_t
+	if err := checkStatus(C.ocelot_decoder_diff_counts(d.handle, &nr, &nl)); err != nil {
+		return nil, nil, err
+	}
+	rBytes, err := checkedMulSize(nr, d.cfg.KeyBytes)
 	if err != nil {
 		return nil, nil, err
 	}
-	kb := int(d.cfg.KeyBytes)
-	onlyRemote := make([]byte, nr*kb)
-	onlyLocal := make([]byte, nl*kb)
+	lBytes, err := checkedMulSize(nl, d.cfg.KeyBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	rLen, err := checkedSizeToInt(rBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	lLen, err := checkedSizeToInt(lBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	onlyRemote := make([]byte, rLen)
+	onlyLocal := make([]byte, lLen)
 	var rPtr, lPtr unsafe.Pointer
 	if nr > 0 {
 		rPtr = unsafe.Pointer(&onlyRemote[0])
@@ -735,7 +1151,7 @@ func (d *Decoder) ExtractDiff() ([]byte, []byte, error) {
 		lPtr = unsafe.Pointer(&onlyLocal[0])
 	}
 	err = checkStatus(C.ocelot_decoder_extract_diff(
-		d.handle, rPtr, C.size_t(nr), lPtr, C.size_t(nl),
+		d.handle, rPtr, nr, lPtr, nl,
 	))
 	runtime.KeepAlive(onlyRemote)
 	runtime.KeepAlive(onlyLocal)

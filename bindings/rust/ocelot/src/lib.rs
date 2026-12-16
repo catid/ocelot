@@ -1,8 +1,8 @@
 //! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0`, all 30 exports).
 //!
-//! All workspaces are 64-byte aligned, owned by RAII [`Encoder`] / [`Decoder`] handles,
-//! and freed deterministically on [`Drop`]. Both types implement [`Send`] and intentionally
-//! do **not** implement [`Sync`] because encoding and decoding mutate internal state.
+//! All workspaces are 64-byte aligned, owned by RAII [`Encoder`] / [`Decoder`] / [`MtScratch`]
+//! handles, and freed deterministically on [`Drop`]. All handle types implement [`Send`] and
+//! intentionally do **not** implement [`Sync`] because encoding and decoding mutate internal state.
 
 #![deny(missing_docs)]
 
@@ -11,6 +11,7 @@ use core::fmt;
 use core::ptr::NonNull;
 use ocelot_sys as sys;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub use sys::{
     OCELOT_API_VERSION, OCELOT_FLAG_PINSKETCH_D32, OCELOT_FLAG_PRF_AES128_MMO,
@@ -188,13 +189,16 @@ pub fn frame_bytes_bound(
 }
 
 /// Session configuration wrapping the exact 128-byte `ocelot_config_t`.
+///
+/// Defaults match C's `ocelot_config_init` (including `flags = OCELOT_FLAG_S3_ESCAPE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     raw: sys::ocelot_config_t,
 }
 
 impl Config {
-    /// Initializes a zeroed valid configuration via `ocelot_config_init`.
+    /// Initializes a valid configuration via `ocelot_config_init` (inheriting C defaults
+    /// such as `OCELOT_FLAG_S3_ESCAPE`).
     pub fn new(
         profile: Profile,
         key_bytes: u32,
@@ -383,6 +387,87 @@ impl Drop for AlignedArena {
     }
 }
 
+/// Reusable 64-byte-aligned multi-threaded scratch buffer for zero-allocation MT ingestion.
+///
+/// Implements [`Send`] and intentionally does **not** implement [`Sync`].
+pub struct MtScratch {
+    arena: AlignedArena,
+    max_threads: u32,
+}
+
+// SAFETY: `MtScratch` exclusively owns its `AlignedArena`.
+unsafe impl Send for MtScratch {}
+
+impl MtScratch {
+    /// Allocates a reusable 64-byte-aligned scratch buffer sized for `config` and `max_threads`.
+    pub fn new(config: Config, max_threads: u32) -> Result<Self> {
+        if max_threads == 0 {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        let ws = config.encoder_workspace_bytes()?;
+        let total = ws.checked_mul(max_threads as usize).ok_or(Error {
+            code: sys::OCELOT_INVALID_SIZE,
+        })?;
+        let arena = AlignedArena::new(total, workspace_alignment())?;
+        Ok(Self { arena, max_threads })
+    }
+
+    /// Maximum thread count this scratch buffer can serve without reallocating.
+    pub const fn max_threads(&self) -> u32 {
+        self.max_threads
+    }
+
+    /// Total allocated scratch size in bytes.
+    pub fn byte_len(&self) -> usize {
+        self.arena.len()
+    }
+}
+
+/// Panic-safe, fallible `extern "C"` scoped thread runner.
+///
+/// Never unwinds across C FFI (`catch_unwind`) and never panics on OS thread-creation failure:
+/// any partition whose thread fails to spawn executes synchronously on the calling thread.
+unsafe extern "C" fn fallible_scoped_runner(
+    _pool_ctx: *mut c_void,
+    n_threads: u32,
+    task_fn: sys::ocelot_task_fn_t,
+    task_ctx: *mut c_void,
+) {
+    let Some(f) = task_fn else {
+        return;
+    };
+    if n_threads <= 1 {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe { f(task_ctx, 0, 1) }));
+        return;
+    }
+    let ctx_addr = task_ctx as usize;
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        std::thread::scope(|s| {
+            let mut sync_fallback_start = n_threads;
+            for tid in 0..n_threads {
+                let res = std::thread::Builder::new().spawn_scoped(s, move || {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        // SAFETY: `ocelot_encoder_ingest_batch_mt` guarantees disjoint worker slices.
+                        unsafe { f(ctx_addr as *mut c_void, tid, n_threads) };
+                    }));
+                });
+                if res.is_err() {
+                    sync_fallback_start = tid;
+                    break;
+                }
+            }
+            // Execute any unspawned partitions synchronously so every partition runs exactly once.
+            for tid in sync_fallback_start..n_threads {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    unsafe { f(ctx_addr as *mut c_void, tid, n_threads) };
+                }));
+            }
+        });
+    }));
+}
+
 /// Owned, 64-byte-aligned Ocelot encoder session.
 ///
 /// Implements [`Send`] (safe to transfer between threads) and intentionally does **not**
@@ -392,9 +477,10 @@ pub struct Encoder {
     _arena: AlignedArena,
     config: Config,
     ws_bytes: usize,
+    mt_scratch: Option<AlignedArena>,
 }
 
-// SAFETY: `Encoder` owns both its opaque C handle and the backing `AlignedArena` exclusively.
+// SAFETY: `Encoder` owns both its opaque C handle and backing arenas exclusively.
 // No thread-local state is stored inside `ocelot_encoder_t`.
 unsafe impl Send for Encoder {}
 
@@ -416,7 +502,32 @@ impl Encoder {
             _arena: arena,
             config,
             ws_bytes: ws,
+            mt_scratch: None,
         })
+    }
+
+    /// Pre-allocates internal reusable MT scratch for up to `max_threads` so subsequent
+    /// [`Encoder::ingest_batch_mt`] calls perform zero heap allocations.
+    pub fn reserve_mt_scratch(&mut self, max_threads: u32) -> Result<()> {
+        if max_threads == 0 {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        let need = self
+            .ws_bytes
+            .checked_mul(max_threads as usize)
+            .ok_or(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            })?;
+        let enough = self
+            .mt_scratch
+            .as_ref()
+            .is_some_and(|a| a.len() >= need);
+        if !enough {
+            self.mt_scratch = Some(AlignedArena::new(need, workspace_alignment())?);
+        }
+        Ok(())
     }
 
     /// Resets the encoder (optionally retaining ingested keys when `keep_keys` is `true`).
@@ -445,43 +556,32 @@ impl Encoder {
         check(unsafe { sys::ocelot_encoder_ingest_batch(self.handle.as_ptr(), ptr, count) })
     }
 
-    /// Lock-free multi-threaded batch ingestion using Rust's scoped threads.
-    pub fn ingest_batch_mt(&mut self, keys: &[u8], num_threads: u32) -> Result<()> {
+    /// Lock-free multi-threaded batch ingestion using a caller-owned reusable [`MtScratch`]
+    /// (strictly zero heap allocations on the hot path).
+    pub fn ingest_batch_mt_with_scratch(
+        &mut self,
+        keys: &[u8],
+        num_threads: u32,
+        scratch: &mut MtScratch,
+    ) -> Result<()> {
         let kb = self.config.key_bytes();
         if keys.len().checked_rem(kb) != Some(0) || num_threads == 0 {
             return Err(Error {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
-        let count = keys.len() / kb;
-        let scratch_bytes = self
+        let need = self
             .ws_bytes
             .checked_mul(num_threads as usize)
             .ok_or(Error {
                 code: sys::OCELOT_INVALID_SIZE,
             })?;
-        let mut scratch = AlignedArena::new(scratch_bytes, workspace_alignment())?;
-
-        unsafe extern "C" fn scoped_runner(
-            _pool_ctx: *mut c_void,
-            n_threads: u32,
-            task_fn: sys::ocelot_task_fn_t,
-            task_ctx: *mut c_void,
-        ) {
-            let Some(f) = task_fn else {
-                return;
-            };
-            let ctx_addr = task_ctx as usize;
-            std::thread::scope(|s| {
-                for tid in 0..n_threads {
-                    s.spawn(move || {
-                        // SAFETY: `ocelot_encoder_ingest_batch_mt` guarantees disjoint thread slices.
-                        unsafe { f(ctx_addr as *mut c_void, tid, n_threads) };
-                    });
-                }
+        if scratch.arena.len() < need {
+            return Err(Error {
+                code: sys::OCELOT_BUFFER_TOO_SMALL,
             });
         }
-
+        let count = keys.len() / kb;
         let ptr = if count == 0 {
             core::ptr::null()
         } else {
@@ -493,7 +593,38 @@ impl Encoder {
                 ptr,
                 count,
                 num_threads,
-                Some(scoped_runner),
+                Some(fallible_scoped_runner),
+                core::ptr::null_mut(),
+                scratch.arena.as_mut_ptr(),
+                scratch.arena.len(),
+            )
+        })
+    }
+
+    /// Lock-free multi-threaded batch ingestion reusing an internal cached scratch arena
+    /// (zero allocations after initial [`Encoder::reserve_mt_scratch`] or first call).
+    pub fn ingest_batch_mt(&mut self, keys: &[u8], num_threads: u32) -> Result<()> {
+        let kb = self.config.key_bytes();
+        if keys.len().checked_rem(kb) != Some(0) || num_threads == 0 {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        self.reserve_mt_scratch(num_threads)?;
+        let count = keys.len() / kb;
+        let ptr = if count == 0 {
+            core::ptr::null()
+        } else {
+            keys.as_ptr().cast::<c_void>()
+        };
+        let scratch = self.mt_scratch.as_mut().expect("reserved above");
+        check(unsafe {
+            sys::ocelot_encoder_ingest_batch_mt(
+                self.handle.as_ptr(),
+                ptr,
+                count,
+                num_threads,
+                Some(fallible_scoped_runner),
                 core::ptr::null_mut(),
                 scratch.as_mut_ptr(),
                 scratch.len(),
