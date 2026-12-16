@@ -44,21 +44,21 @@ struct ArenaSlicer {
         return true;
     }
 
-    void init_sizing() noexcept {
+    __attribute__((always_inline)) inline void init_sizing() noexcept {
         base = nullptr;
         capacity = SIZE_MAX;
         offset = 0u;
         overflow = false;
     }
 
-    void init_arena(void* ptr, size_t bytes) noexcept {
+    __attribute__((always_inline)) inline void init_arena(void* ptr, size_t bytes) noexcept {
         base = static_cast<uint8_t*>(ptr);
         capacity = bytes;
         offset = 0u;
         overflow = false;
     }
 
-    void* alloc(size_t count, size_t elem_bytes, size_t align = OCELOT_WORKSPACE_ALIGNMENT) noexcept {
+    __attribute__((always_inline)) inline void* alloc(size_t count, size_t elem_bytes, size_t align = OCELOT_WORKSPACE_ALIGNMENT) noexcept {
         if (overflow) return nullptr;
         size_t aligned_off = 0u;
         if (!align_up_checked(offset, align, aligned_off)) {
@@ -78,7 +78,7 @@ struct ArenaSlicer {
         return base ? (base + aligned_off) : nullptr;
     }
 
-    bool finish_bytes(size_t& out_bytes) const noexcept {
+    __attribute__((always_inline)) inline bool finish_bytes(size_t& out_bytes) const noexcept {
         if (overflow) return false;
         return align_up_checked(offset, OCELOT_WORKSPACE_ALIGNMENT, out_bytes);
     }
@@ -220,7 +220,7 @@ struct ArenaKeySet {
     size_t   slot_mask;
     uint64_t hash_salt;
 
-    void clear() noexcept {
+    __attribute__((always_inline)) inline void clear() noexcept {
         num_keys = 0u;
         tombstones = 0u;
         if (slots && slot_mask > 0u) {
@@ -229,7 +229,7 @@ struct ArenaKeySet {
         }
     }
 
-    void reindex_retained(uint64_t new_salt) noexcept {
+    __attribute__((always_inline)) inline void reindex_retained(uint64_t new_salt) noexcept {
         hash_salt = new_salt;
         tombstones = 0u;
         if (!slots || slot_mask == 0u) return;
@@ -245,7 +245,7 @@ struct ArenaKeySet {
         }
     }
 
-    int32_t find(const uint8_t* key) const noexcept {
+    __attribute__((always_inline)) inline int32_t find(const uint8_t* key) const noexcept {
         if (!slots || num_keys == 0u) return -1;
         size_t pos = static_cast<size_t>(hash_key_local(key, key_bytes, hash_salt)) & slot_mask;
         for (;;) {
@@ -259,11 +259,11 @@ struct ArenaKeySet {
         }
     }
 
-    bool contains(const uint8_t* key) const noexcept {
+    __attribute__((always_inline)) inline bool contains(const uint8_t* key) const noexcept {
         return find(key) >= 0;
     }
 
-    ocelot_status_t insert(const uint8_t* key, uint32_t* out_idx = nullptr) noexcept {
+    __attribute__((always_inline)) inline ocelot_status_t insert(const uint8_t* key, uint32_t* out_idx = nullptr) noexcept {
         if (num_keys >= max_keys || !slots) return OCELOT_CAPACITY;
         /* Rehash clean if tombstones accumulated during heavy churn */
         if ((static_cast<size_t>(num_keys) + static_cast<size_t>(tombstones)) * 4u >= (slot_mask + 1u) * 3u &&
@@ -293,7 +293,7 @@ struct ArenaKeySet {
         }
     }
 
-    ocelot_status_t erase(const uint8_t* key) noexcept {
+    __attribute__((always_inline)) inline ocelot_status_t erase(const uint8_t* key) noexcept {
         if (!slots || num_keys == 0u) return OCELOT_MISSING_KEY;
         size_t pos = static_cast<size_t>(hash_key_local(key, key_bytes, hash_salt)) & slot_mask;
         for (;;) {

@@ -84,7 +84,7 @@ struct X86Caps {
 
     c.avx2_pclmul = has_avx2 && has_pclmul && has_bmi1 && has_bmi2 && has_aesni;
     c.avx2_gfni_vpclmul = c.avx2_pclmul && has_gfni && has_vpclmul && has_vaes;
-    if (os_zmm && has_avx512f && has_avx512dq && has_avx512bw && has_avx512vl && has_vpclmul) {
+    if (os_zmm && has_avx512f && has_avx512dq && has_avx512bw && has_avx512vl && has_pclmul && has_vpclmul && has_aesni) {
         c.avx512_vpclmul = true;
         c.avx512_gfni_vaes = has_gfni && has_vaes;
     }
