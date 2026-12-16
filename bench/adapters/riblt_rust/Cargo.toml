@@ -1,0 +1,12 @@
+[package]
+name = "ocelot-bench-riblt-rust"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+riblt = { path = "/tmp/ocelot_competitors/vendor/riblt_rust" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
