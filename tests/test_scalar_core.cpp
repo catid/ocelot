@@ -955,8 +955,8 @@ static void test_sampler_fastpath_and_stateless_om_mode() {
         if (i % 97u == 1u) u = ~uint64_t(0);
         if (i % 97u == 2u && idx < 4096u) u = ocelot::kFBeta150Small[idx];
         const uint32_t fast_j = ocelot::ocelot_next_cell(idx, u, ocelot::kSchedBeta150);
-        const uint32_t exact_j = ocelot::next_cell_beta150_exact_div(idx, u);
-        TCHECK(fast_j == exact_j);
+        const uint32_t q24_j = ocelot::next_cell_q24(idx, u, ocelot::kSchedE_Beta150Est, ocelot::kSchedM_Beta150Est, 2u);
+        TCHECK(fast_j == q24_j);
     }
 
     /* 2. Verify stateless O(m)-RAM mode (cfg.max_keys == 0) across PAIR3, SINGLETON+S3, and PinSketch! */

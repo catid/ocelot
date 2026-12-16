@@ -616,38 +616,8 @@ static inline uint32_t next_cell_beta150_exact_div(uint32_t idx, uint64_t u_rand
 static inline uint32_t ocelot_next_cell(uint32_t idx, uint64_t u_rand, uint32_t sched_id) noexcept {
     if (idx >= OCELOT_MAX_CELL || u_rand == 0ULL) return OCELOT_CELL_END;
     switch (sched_id) {
-        case kSchedBeta150: {
-            /*
-             * O(1) Q24*Q15 predictor + exact MULQ bracket adjustment for j <= 4095:
-             * Eliminates binary-search branch mispredictions while guaranteeing 100.000% bit-identity!
-             */
-            if (idx < 4095u) {
-                const uint64_t fi = static_cast<uint64_t>(kFBeta150Small[idx]);
-                if (mul_hi64(u_rand, static_cast<uint64_t>(kFBeta150Small[idx + 1u])) >= fi) {
-                    return idx + 1u;
-                }
-                if (mul_hi64(u_rand, static_cast<uint64_t>(kFBeta150Small[4095u])) >= fi) {
-                    const uint32_t e = clz64_gpr(u_rand);
-                    const uint32_t m = static_cast<uint32_t>(((u_rand << e) >> 55) & 0xFFULL);
-                    const uint64_t inv_q24 = (kSchedE_Beta150Est[e] * static_cast<uint64_t>(kSchedM_Beta150Est[m])) >> 15;
-                    uint64_t est = static_cast<uint64_t>(idx) + 2ULL;
-                    if (inv_q24 > (1ULL << 24)) {
-                        const uint64_t add = (static_cast<uint64_t>(idx + 1u) * (inv_q24 - (1ULL << 24))) >> 24;
-                        est = static_cast<uint64_t>(idx) + add + 1ULL;
-                    }
-                    uint32_t j = (est < static_cast<uint64_t>(idx + 2u)) ? (idx + 2u)
-                               : (est > 4095ULL) ? 4095u : static_cast<uint32_t>(est);
-                    while (j > idx + 2u && mul_hi64(u_rand, static_cast<uint64_t>(kFBeta150Small[j - 1u])) >= fi) {
-                        --j;
-                    }
-                    while (j < 4095u && mul_hi64(u_rand, static_cast<uint64_t>(kFBeta150Small[j])) < fi) {
-                        ++j;
-                    }
-                    return j;
-                }
-            }
-            return next_cell_beta150_exact_div(idx, u_rand);
-        }
+        case kSchedBeta150:
+            return next_cell_q24(idx, u_rand, kSchedE_Beta150Est, kSchedM_Beta150Est, 2u);
         case kSchedBeta120:
             return next_cell_q24(idx, u_rand, kSchedE_Beta120, kSchedM_Beta120, 2u);
         case kSchedBeta162:
