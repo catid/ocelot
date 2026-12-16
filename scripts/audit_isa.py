@@ -1,0 +1,1925 @@
+#!/usr/bin/env python3
+"""Strict Per-TU 7-ISA Isolation, Pure-Binary GFNI, ARM64 NEON/PMULL, WASM SIMD128,
+.su Stack Ceiling, -fno-lto, Hooks-OFF, Linked-ELF & Frozen 30-Symbol OCELOT_1.0 ABI Auditor."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+
+# ============================================================================
+# 1. Frozen 30-Symbol OCELOT_1.0 C99 ABI Manifest (Zero Drift Allowed)
+# ============================================================================
+
+EXPECTED_ELF_VERSION_NODE = "OCELOT_1.0"
+EXPECTED_DEFAULT_VERSION_SUFFIX = f"@@{EXPECTED_ELF_VERSION_NODE}"
+
+FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = frozenset({
+    # Version, Diagnostics & Config (5)
+    "ocelot_api_version",
+    "ocelot_status_string",
+    "ocelot_active_isa",
+    "ocelot_config_init",
+    "ocelot_recommended_max_diff",
+    # Checked Workspace Sizing (4)
+    "ocelot_workspace_alignment",
+    "ocelot_encoder_workspace_bytes",
+    "ocelot_decoder_workspace_bytes",
+    "ocelot_pinsketch_workspace_bytes",
+    # Encoder Lifecycle, Live Maintenance & MT Slab Build (9)
+    "ocelot_encoder_init",
+    "ocelot_encoder_reset",
+    "ocelot_encoder_ingest_batch",
+    "ocelot_encoder_ingest_batch_mt",
+    "ocelot_encoder_add_key",
+    "ocelot_encoder_remove_key",
+    "ocelot_encoder_merge_partial",
+    "ocelot_encoder_emit_cells",
+    "ocelot_encoder_emit_packet0",
+    # Streaming Resumable Decoder & VTC Extraction (9)
+    "ocelot_decoder_init",
+    "ocelot_decoder_reset",
+    "ocelot_decoder_ingest_local_batch",
+    "ocelot_decoder_ingest_remote_frame",
+    "ocelot_decoder_try_packet0",
+    "ocelot_decoder_step_peel",
+    "ocelot_decoder_try_s3_escape",
+    "ocelot_decoder_diff_counts",
+    "ocelot_decoder_extract_diff",
+    # Wire Framing & Bounds (3)
+    "ocelot_wire_header_encode",
+    "ocelot_wire_header_decode",
+    "ocelot_frame_bytes_bound",
+})
+
+if len(FROZEN_OCELOT_1_0_EXPORTS) != 30:
+    raise RuntimeError(f"Corrupted FROZEN_OCELOT_1_0_EXPORTS count: {len(FROZEN_OCELOT_1_0_EXPORTS)}")
+
+# ============================================================================
+# 2. Per-ISA Disassembly Patterns (x86-64, ARM64 v8.0 & PMULL, WASM SIMD128)
+# ============================================================================
+
+# Standalone AVX-512 opmask instructions (forbidden in AVX2_GFNI, AVX2, SSSE3, SCALAR, BASELINE)
+FORBIDDEN_AVX512_OPMASK_MNEM = re.compile(
+    r"^(?:kmov[bwdq]|kandn?[bwdq]|kor[bwdq]|kxor[bwdq]|kxnor[bwdq]|knot[bwdq]|"
+    r"kshift[lr][bwdq]|kadd[bwdq]|ktest[bwdq]|kortest[bwdq]|kunpck(?:bw|wd|dq))$"
+)
+
+# AVX-512VL / EVEX-exclusive mnemonics that can run unmasked on %xmm/%ymm without %zmm or {%k}
+FORBIDDEN_AVX512VL_MNEM = re.compile(
+    r"^(?:vpternlog[dq]|vpxor[dq]|vpandn?[dq]|vpor[dq]|"
+    r"vmovdqa(?:32|64)|vmovdqu(?:8|16|32|64)|"
+    r"vprolv?[dq]|vprorv?[dq]|valign[dq]|vdbpsadbw|"
+    r"vpermb|vperm[ti]2[bwdq]|vperm[ti]2p[sd]|vpmultishiftqb|vpshufbitqmb|"
+    r"vpcompress[bwdq]|vpexpand[bwdq]|vpconflict[dq]|vplzcnt[dq]|vpopcnt[bwdq]|"
+    r"vpshldv?[wdq]|vpshrdv?[wdq]|"
+    r"vpmov(?:s|us)?[qd][bw]|vpmov[bwdq]2m|vpmovm2[bwdq]|vpcmpu?[bwdq]|"
+    r"vpbroadcastm(?:b2q|w2d)|vscatter[dq][a-z0-9]*)$"
+)
+
+# Baseline / scalar x86-64 (strict SSE2-only) forbids SSE3/SSSE3/SSE4/AVX/AVX2/AVX-512/
+# GFNI/PCLMUL/AES/VAES/SHA/BMI/BMI2/POPCNT/LZCNT/TZCNT/MOVBE/ADX/opmasks
+FORBIDDEN_BASELINE_MNEMONIC_X86 = re.compile(
+    r"^(?:v[a-z0-9]+|gf2p8[a-z0-9]*|pclmul[a-z0-9]*|aes[a-z0-9]*|sha(?:1|256)[a-z0-9]*|"
+    r"pshufb|palignr|pabs[bwd]|pmaddubsw|phadd[wd]|phaddsw|phsub[wd]|phsubsw|psign[bwd]|pmulhrsw|"
+    r"lddqu|movddup|movshdup|movsldup|addsubp[sd]|haddp[sd]|hsubp[sd]|"
+    r"pinsr[bdq]|pextr[bdq]|pblend[a-z0-9]*|blendv?[pd]|ptest|pmuldq|pmulld|"
+    r"pmin(?:s[bd]|u[wd])|pmax(?:s[bd]|u[wd])|movntdqa|pcmp[ie]str[im]|"
+    r"insertps|extractps|dpps|dppd|mpsadbw|phminposuw|round[ps][sd]|pcmpeqq|pcmpgtq|"
+    r"pmovsxb[wdq]|pmovsxw[dq]|pmovsxdq|pmovzxb[wdq]|pmovzxw[dq]|pmovzxdq|packusdw|"
+    r"popcnt[wlq]?|tzcnt[wlq]?|lzcnt[wlq]?|crc32[bwlq]?|movbe[wlq]?|"
+    r"adcx[lq]?|adox[lq]?|mulx[lq]?|rorx[lq]?|sarx[lq]?|shlx[lq]?|shrx[lq]?|"
+    r"bextr[lq]?|blsi[lq]?|blsmsk[lq]?|blsr[lq]?|andn[lq]?|pdep[lq]?|pext[lq]?|"
+    r"kmov[bwdq]|kandn?[bwdq]|kor[bwdq]|kxor[bwdq]|kxnor[bwdq]|knot[bwdq]|"
+    r"kshift[lr][bwdq]|kadd[bwdq]|ktest[bwdq]|kortest[bwdq]|kunpck(?:bw|wd|dq))$"
+)
+
+# Forbidden in SSSE3 (allows SSSE3 + 128-bit pclmulqdq; forbids SSE4/AES/SHA/BMI/POPCNT/LZCNT/TZCNT/AVX/GFNI/opmasks)
+FORBIDDEN_SSSE3_EXTRA_MNEM = re.compile(
+    r"^(?:v[a-z0-9]+|gf2p8[a-z0-9]*|aes[a-z0-9]*|sha(?:1|256)[a-z0-9]*|"
+    r"pinsr[bdq]|pextr[bdq]|pblend[a-z0-9]*|blendv?[pd]|ptest|pmuldq|pmulld|"
+    r"pmin(?:s[bd]|u[wd])|pmax(?:s[bd]|u[wd])|movntdqa|pcmp[ie]str[im]|"
+    r"insertps|extractps|dpps|dppd|mpsadbw|phminposuw|round[ps][sd]|pcmpeqq|pcmpgtq|"
+    r"pmovsxb[wdq]|pmovsxw[dq]|pmovsxdq|pmovzxb[wdq]|pmovzxw[dq]|pmovzxdq|packusdw|"
+    r"popcnt[wlq]?|tzcnt[wlq]?|lzcnt[wlq]?|crc32[bwlq]?|movbe[wlq]?|"
+    r"adcx[lq]?|adox[lq]?|mulx[lq]?|rorx[lq]?|sarx[lq]?|shlx[lq]?|shrx[lq]?|"
+    r"bextr[lq]?|blsi[lq]?|blsmsk[lq]?|blsr[lq]?|andn[lq]?|pdep[lq]?|pext[lq]?|"
+    r"kmov[bwdq]|kandn?[bwdq]|kor[bwdq]|kxor[bwdq]|kxnor[bwdq]|knot[bwdq]|"
+    r"kshift[lr][bwdq]|kadd[bwdq]|ktest[bwdq]|kortest[bwdq]|kunpck(?:bw|wd|dq))$"
+)
+
+FORBIDDEN_GFNI_MNEMONIC = re.compile(r"^v?gf2p8[a-z0-9]*$")
+# Pure-binary Ocelot uses ONLY vgf2p8affineqb (for H_AS 8x8 GF(2) bit-panels) — ZERO GF(2^8) mul/inv!
+FORBIDDEN_GF8_GFNI_MNEMONIC = re.compile(r"^v?gf2p8(?:mulb|affineinvqb)$")
+FORBIDDEN_AES_ANY_MNEM = re.compile(r"^v?aes[a-z0-9]*$")
+FORBIDDEN_VAES_256_512_RE = re.compile(r"^vaes[a-z0-9]*\s+.*%(ymm|zmm)")
+FORBIDDEN_VPCLMUL_256_512_RE = re.compile(r"^vpclmul[a-z0-9]*\s+.*%(ymm|zmm)")
+FORBIDDEN_VPCLMUL_512_RE = re.compile(r"^vpclmul[a-z0-9]*\s+.*%zmm")
+FORBIDDEN_VAES_512_RE = re.compile(r"^vaes[a-z0-9]*\s+.*%zmm")
+
+# Post-IceLake / post-Zen4 AVX-512 extensions forbidden even inside avx512_gfni
+FORBIDDEN_POST_ICELAKE_AVX512 = re.compile(
+    r"^(?:vp2intersect[qd]|vcvtne[a-z0-9]*|vdpbf16ps|vbcstne[a-z0-9]*|vpmadd52[hl]uq|"
+    r"vexp2p[sd]|vrcp28[ps][sd]|vrsqrt28[ps][sd]|"
+    r"vpermb|vperm[ti]2b|vpmultishiftqb|vpshufbitqmb|vpcompress[bw]|vpexpand[bw]|"
+    r"vpshld[wdq]?|vpshrd[wdq]?|vpshldv[wdq]|vpshrdv[wdq]|vpopcnt[bwdq]|"
+    r"v4fmadd[ps]s|v4fnmadd[ps]s|vp4dpwssd(?:s)?)$"
+)
+# AVX-512CD instructions (allowed ONLY when -mavx512cd is explicitly configured)
+AVX512CD_MNEM = re.compile(r"^(?:vplzcnt[dq]|vpconflict[dq])$")
+
+# ARM64 non-v8.0 mnemonics forbidden on ALL ARM64 TUs (even neon_pmull)
+FORBIDDEN_ARM_COMMON_MNEMONIC = re.compile(
+    r"^(?:"
+    r"eor3|rax1|xar|bcax|sha1[a-z0-9]*|sha256[a-z0-9]*|"
+    r"sha512[a-z0-9]*|sm3[a-z0-9]*|sm4[a-z0-9]*|crc32[a-z0-9]*|"
+    r"ldapr[bh]?|ldapur(?:s?[bh]|sw)?|stlur[bh]?|"
+    r"sqrdmlah|sqrdmlsh|fjcvtzs|fcmla|fcadd|fmlal2?|fmlsl2?|"
+    r"cfinv|rmif|setf8|setf16|axflag|xaflag|"
+    r"sdot|udot|usdot|sudot|bfdot|bfmmla|bfmlal[bt]|bfcvtn?2?|smmla|ummla|usmmla|"
+    r"(?:ld|st)(?:add|clr|eor|set|smax|smin|umax|umin)[a-z]*|swp[a-z]*|cas[a-z]*|"
+    r"whilel[teos]|whilewr|whilerw|ptrue|pfalse|"
+    r"cnt[bhwdp]|inc[bhwdp]|dec[bhwdp]|sqinc[bhwdp]|uqinc[bhwdp]|sqdec[bhwdp]|uqdec[bhwdp]|"
+    r"rdvl|addvl|addpl|rdsvl|addsvl|rdspl|addspl|smstart|smstop|ctermeq|ctermne|"
+    r"frint32[xz]|frint64[xz]|wfet|wfit|sb|ld64b|st64b|st64bv0?|cpyfp[a-z]*|cpyp[a-z]*|setgp[a-z]*"
+    r")$"
+)
+# ARM64 AES crypto instructions (forbidden on baseline ARMv8.0-A; permitted on runtime-gated neon_pmull)
+ARM_AES_CRYPTO_MNEMONIC = re.compile(r"^(?:aese|aesd|aesmc|aesimc)$")
+
+ARM_FP16_MNEM_RE = re.compile(
+    r"^(?:"
+    r"f(?:mov|add|sub|mul|mla|mls|mulx|nmul|madd|msub|nmadd|nmsub|div|abs|neg|sqrt|abd|"
+    r"max(?:nm)?(?:p|v)?|min(?:nm)?(?:p|v)?|addp|recp[esx]|rsqrt[es]|"
+    r"cmp|cmpe|ccmp|ccmpe|csel|cmeq|cmge|cmgt|cmle|cmlt|acge|acgt|"
+    r"rint[aimnpxz]|cvt[amnpsz][su])|"
+    r"[su]cvtf"
+    r")$"
+)
+ARM_FP16_OPERAND_RE = re.compile(r"(?:\.(?:4|8)?h\b|\bh(?:[0-9]|[12][0-9]|3[01])\b)")
+FORBIDDEN_ARM_SVE_REG_RE = re.compile(
+    r"\b(?:z(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?|p(?:[0-9]|1[0-5])(?:/[mz])?|za(?:\d+)?|zt0|ffr)\b"
+)
+# 128-bit NEON Q-register stack spills (str/stp/stnp/stur/ldr/ldp/ldnp/ldur q* or st/ld[1-4] {v*} on sp/x29/fp)
+ARM_Q_STACK_SPILL_RE = re.compile(
+    r"^(?:(?:str|stp|stnp|stur|ldr|ldp|ldnp|ldur)\s+q[0-9]+\b|"
+    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+).*\[(?:sp|x29|fp)\b"
+)
+
+# WASM SIMD128 vector opcodes
+WASM_SIMD128_OP_RE = re.compile(
+    r"^(?:v128\.|i8x16\.|i16x8\.|i32x4\.|i64x2\.|f32x4\.|f64x2\.)[a-z0-9_]+$"
+)
+
+ZMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa(?:32|64)|dqu(?:8|16|32|64)|ap[sd]|up[sd]|ntdq[a]?)\b")
+RSP_STACK_OPERAND_RE = re.compile(r"\([^)]*%rsp[^)]*\)")
+RBP_STACK_OPERAND_RE = re.compile(r"\([^)]*%rbp[^)]*\)")
+AVX512_OPMASK_RE = re.compile(r"(?:\{%k[0-7]\}|\{z\}|\{1to\d+\}|\{(?:rn|rd|ru|rz)?-?sae\})")
+
+# Greedy <(.+)> so C++ demangled templates never truncate!
+X86_SYM_HDR_RE = re.compile(r"^(?:[0-9a-fA-F]+\s+)?<(.+)>:\s*$")
+X86_SEC_HDR_RE = re.compile(r"^Disassembly of section\s+([^\s:]+):\s*$")
+X86_INSN_GNU_RE = re.compile(r"^\s*([0-9a-fA-F]+):\t([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$")
+X86_INSN_LLVM_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$")
+X86_BRANCH_TARGET_RE = re.compile(r"^j[a-z0-9]+\s+(?:0x)?([0-9a-fA-F]+)(?:\s+<|$)")
+X86_CALL_TARGET_RE = re.compile(r"^callq?\s+(?:0x)?[0-9a-fA-F]+\s+<(.+)>(?:\s|$)")
+
+# Hooks-OFF forbidden test/fault-injection symbol pattern
+HOOK_SYMBOL_RE = re.compile(r"\b(?:ocelot_test_hook|ocelot_inject_|ocelot_fault_hook|OCELOT_TEST_HOOK)", re.IGNORECASE)
+
+# ELF dynamic symbol & GNU symbol version parsers (readelf --dyn-syms -W and readelf -V -W)
+READELF_DYNSYM_RE = re.compile(
+    r"^\s*(\d+):\s+[0-9a-fA-F]+\s+\d+\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*(.*)$"
+)
+READELF_VERDEF_RE = re.compile(
+    r"Rev:\s+\d+\s+Flags:\s+(\S+)\s+Index:\s+(\d+)\s+Cnt:\s+(\d+)\s+Name:\s+(\S+)"
+)
+READELF_VERSYM_ROW_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s*(.*)$")
+READELF_VERSYM_ENTRY_RE = re.compile(r"(\d+)(h?)\s*\(([^)]*)\)")
+
+ALLOWED_CXA_UNDEF = frozenset({"__cxa_finalize", "__cxa_atexit"})
+FORBIDDEN_SHARED_UNDEF_EXACT = frozenset({
+    "__gxx_personality_v0",
+    "__gxx_personality_sj0",
+    "_Unwind_Resume",
+})
+FORBIDDEN_SHARED_UNDEF_PREFIXES = ("_Znw", "_Znam", "_Zdl", "_Zda", "_ZTI", "_ZTS", "_ZTV")
+FORBIDDEN_SHARED_UNDEF_SUBSTRINGS = ("atomic_wait", "atomic_notify", "__cxa_guard")
+IGNORED_LINKER_DATA_DYNSYMS = frozenset({"__bss_start", "_edata", "_end", "_fini", "_init"})
+LINKER_DATA_READELF_TYPES = frozenset({"NOTYPE", "OBJECT"})
+
+CRT_TEXT_SKIP_SYMS = frozenset({
+    "_start",
+    "deregister_tm_clones",
+    "register_tm_clones",
+    "__do_global_dtors_aux",
+    "frame_dummy",
+    "__libc_csu_init",
+    "__libc_csu_fini",
+})
+
+SINGLE_CLONE_SUFFIX_RE = re.compile(
+    r"(?:\.(?:cold|warm|unlikely|part|isra|constprop|clone|lto_priv|avx[0-9a-z_]*)(?:\.[0-9]+)*|\.[0-9]+)$"
+)
+
+# ============================================================================
+# 3. Utility Helpers & Tier Classification
+# ============================================================================
+
+def pick_tool(*names: str) -> str:
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+    return names[-1]
+
+
+def classify_tu_tier(tu_name: str) -> str:
+    low = tu_name.lower()
+    if "wasm_simd128" in low or "wasm" in low:
+        return "WASM_SIMD128"
+    if "neon_pmull" in low or "pmull_aes" in low:
+        return "NEON_PMULL"
+    if "neon_v80" in low or "neon" in low:
+        return "NEON_V80"
+    if "avx512_gfni" in low:
+        return "AVX512_GFNI"
+    if "avx512" in low:
+        return "AVX512"
+    if "avx2_gfni" in low:
+        return "AVX2_GFNI"
+    if "avx2" in low:
+        return "AVX2"
+    if "ssse3" in low:
+        return "SSSE3"
+    if "kernels_scalar" in low or "_scalar." in low:
+        return "SCALAR"
+    return "BASELINE"
+
+
+def normalize_clone_name(sym: str) -> str:
+    cur = sym
+    while True:
+        nxt = SINGLE_CLONE_SUFFIX_RE.sub("", cur)
+        if nxt == cur:
+            return cur
+        cur = nxt
+
+
+def resolve_symbol_tier(
+    sym: str,
+    sym_to_tier: Dict[str, str],
+    norm_to_tier: Dict[str, str],
+    ambiguous_norms: Set[str],
+    default_tier: str,
+) -> str:
+    cand = sym
+    while True:
+        tier = sym_to_tier.get(cand)
+        if tier is not None:
+            return tier
+        ncand = normalize_clone_name(cand)
+        if ncand in ambiguous_norms:
+            return default_tier
+        tier = norm_to_tier.get(ncand)
+        if tier is not None:
+            return tier
+        stripped = SINGLE_CLONE_SUFFIX_RE.sub("", cand)
+        if stripped == cand:
+            return default_tier
+        cand = stripped
+
+
+def _expand_response_files(tokens: Sequence[str], base_dir: Path) -> Tuple[List[str], List[str]]:
+    """Expand @response_file compiler arguments recursively."""
+    out: List[str] = []
+    errs: List[str] = []
+    seen: Set[Path] = set()
+
+    def _walk(toks: Sequence[str]) -> None:
+        for tok in toks:
+            if tok.startswith("@") and len(tok) > 1:
+                rsp_p = Path(tok[1:])
+                if not rsp_p.is_absolute():
+                    rsp_p = (base_dir / rsp_p).resolve()
+                if not rsp_p.is_file():
+                    errs.append(f"Missing compiler response file '{tok}' (resolved: {rsp_p})")
+                    continue
+                if rsp_p in seen:
+                    continue
+                seen.add(rsp_p)
+                _walk(shlex.split(rsp_p.read_text(encoding="utf-8")))
+            else:
+                out.append(tok)
+
+    _walk(tokens)
+    return out, errs
+
+
+# ============================================================================
+# 4. Disassembly Parsing & Per-TU ISA Checking
+# ============================================================================
+
+def parse_x86_disassembly_funcs(
+    text: str,
+) -> List[Tuple[str, List[Tuple[int, str, str, str, str, str]]]]:
+    """Parse BOTH GNU objdump -d -C AND llvm-objdump -d -C x86 disassembly into
+    per-function instruction tuples: (addr, mnem, code_no_comment, raw_code, orig_line, hex_bytes)."""
+    funcs: List[Tuple[str, List[Tuple[int, str, str, str, str, str]]]] = []
+    cur_fn: Optional[str] = None
+    cur_ins: List[Tuple[int, str, str, str, str, str]] = []
+    for raw in text.splitlines():
+        ms = X86_SYM_HDR_RE.match(raw.strip())
+        if ms and "\t" not in raw:
+            if cur_fn is not None:
+                funcs.append((cur_fn, cur_ins))
+            cur_fn = ms.group(1)
+            cur_ins = []
+            continue
+        mi = X86_INSN_GNU_RE.match(raw) or X86_INSN_LLVM_RE.match(raw)
+        if mi and cur_fn is not None:
+            addr = int(mi.group(1), 16)
+            hex_bytes = mi.group(2).strip().lower()
+            raw_code = mi.group(3).strip()
+            code = re.split(r"\s*(?:#|//)\s*", raw_code, maxsplit=1)[0].strip()
+            code = " ".join(code.split())
+            mnem = code.split()[0].lower() if code else ""
+            cur_ins.append((addr, mnem, code, raw_code, raw.strip(), hex_bytes))
+    if cur_fn is not None:
+        funcs.append((cur_fn, cur_ins))
+    return funcs
+
+
+def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[str]]]:
+    """Parse both 3-column GNU objdump and 4-column ELF/Mach-O llvm-objdump -d output."""
+    mnemonics: List[str] = []
+    operands_lines: List[str] = []
+    fn_mnemonics: Dict[str, List[str]] = {}
+    cur_fn = "<top>"
+    fn_hdr_re = re.compile(r"^(?:[0-9a-fA-F]+\s+)?<?([A-Za-z0-9_$.:@~<>(), *&\[\]-]+)>?:\s*$")
+    addr_line_re = re.compile(r"^\s*[0-9a-fA-F]+:")
+    raw_bytes_re = re.compile(r"^(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)$")
+
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("Disassembly of section"):
+            continue
+        if not addr_line_re.match(raw):
+            m_hdr = fn_hdr_re.match(stripped)
+            if m_hdr and "\t" not in raw:
+                cur_fn = m_hdr.group(1).strip()
+                fn_mnemonics.setdefault(cur_fn, [])
+            continue
+        if "\t" not in raw:
+            continue
+        parts = [p.strip() for p in raw.split("\t") if p.strip()]
+        has_inline_bytes = not parts[0].endswith(":")
+        idx = 1 if has_inline_bytes else (2 if (len(parts) >= 3 and raw_bytes_re.match(parts[1])) else 1)
+        if idx >= len(parts):
+            continue
+        inst = " ".join(" ".join(parts[idx:]).split())
+        inst_no_comment = re.split(r"\s+(?://|;)\s*", inst, maxsplit=1)[0].strip()
+        if not inst_no_comment:
+            continue
+        first_tok = inst_no_comment.split()[0]
+        first_low = first_tok.lower()
+        if first_low in ("<unknown>", "(bad)") or first_low.startswith("."):
+            base_mnem = first_low
+            inst_clean = inst_no_comment
+        else:
+            inst_clean = re.sub(r"<[^>]*>", "", inst_no_comment).strip()
+            if not inst_clean:
+                continue
+            toks = inst_clean.split()
+            raw_mnem = toks[0]
+            base_mnem = raw_mnem.split(".")[0]
+        mnemonics.append(base_mnem)
+        operands_lines.append(inst_clean)
+        fn_mnemonics.setdefault(cur_fn, []).append(base_mnem)
+    return mnemonics, "\n".join(operands_lines), fn_mnemonics
+
+
+def scan_avx512_hot_loop_zmm_spills(
+    func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
+) -> List[Tuple[str, str]]:
+    """Detect 64-byte %zmm stack spills/reloads (%rsp/%rbp) inside innermost SIMD loops
+    (including call-bearing loops inside AVX-512 kernel functions)."""
+    spills: List[Tuple[str, str]] = []
+    for fn_name, insns in func_insns:
+        if not insns:
+            continue
+        has_rbp_frame = any(
+            bool(re.match(r"^(?:movq?\s+%rsp\s*,\s*%rbp|leaq?\s+[^,]*\(%rsp\)[^,]*,\s*%rbp)$", ins[2]))
+            for ins in insns[:24]
+        )
+        seen_addrs: Set[int] = set()
+        fn_lo = insns[0][0]
+        fn_hi = insns[-1][0]
+        addr_set = {ins[0] for ins in insns}
+        loops: List[Tuple[int, int]] = []
+        for ins in insns:
+            addr, mnem, _code, raw_code = ins[0], ins[1], ins[2], ins[3]
+            if not mnem.startswith("j"):
+                continue
+            mb = X86_BRANCH_TARGET_RE.match(raw_code)
+            if not mb:
+                continue
+            tgt = int(mb.group(1), 16)
+            if fn_lo <= tgt <= addr <= fn_hi and tgt in addr_set:
+                loops.append((tgt, addr))
+        if not loops:
+            continue
+
+        max_hi_by_hdr: Dict[int, int] = {}
+        for lo, hi in loops:
+            if lo not in max_hi_by_hdr or hi > max_hi_by_hdr[lo]:
+                max_hi_by_hdr[lo] = hi
+        natural_loops = sorted(max_hi_by_hdr.items())
+        innermost = [
+            (lo, hi) for lo, hi in natural_loops
+            if not any((lo < lo2 and hi2 <= hi) for lo2, hi2 in natural_loops)
+        ]
+        for lo, hi in innermost:
+            body = [ins for ins in insns if lo <= ins[0] <= hi]
+            has_call = any(ins[1] in ("call", "callq") for ins in body)
+            zmm_compute_ops = sum(
+                1 for ins in body if ("%zmm" in ins[2] and not ZMM_MOVE_MNEM_RE.match(ins[1]))
+            )
+            zmm_stack_ops = sum(
+                1 for ins in body
+                if "%zmm" in ins[2]
+                and ZMM_MOVE_MNEM_RE.match(ins[1])
+                and (
+                    bool(RSP_STACK_OPERAND_RE.search(ins[2]))
+                    or (has_rbp_frame and bool(RBP_STACK_OPERAND_RE.search(ins[2])))
+                )
+            )
+            if zmm_compute_ops < 2 and not (has_call and zmm_stack_ops > 0):
+                continue
+            for ins in body:
+                addr, mnem, code, _raw_code, orig = ins[0], ins[1], ins[2], ins[3], ins[4]
+                if addr in seen_addrs:
+                    continue
+                is_stack_op = bool(RSP_STACK_OPERAND_RE.search(code)) or (
+                    has_rbp_frame and bool(RBP_STACK_OPERAND_RE.search(code))
+                )
+                if "%zmm" in code and is_stack_op and ZMM_MOVE_MNEM_RE.match(mnem):
+                    seen_addrs.add(addr)
+                    spills.append((fn_name, orig))
+    return spills
+
+
+def audit_pure_binary_gfni(label: str, fn_mnemonics: Dict[str, List[str]]) -> List[str]:
+    """Pure-binary Ocelot forbids GF(2^8) mul/inv GFNI instructions (only vgf2p8affineqb allowed)."""
+    errors: List[str] = []
+    for fn, mnems in fn_mnemonics.items():
+        bad = next((m for m in mnems if FORBIDDEN_GF8_GFNI_MNEMONIC.match(m)), None)
+        if bad:
+            errors.append(f"{label}:{fn}: forbidden GF(2^8) GFNI instruction '{bad}' in pure-binary Ocelot")
+    return errors
+
+
+def check_x86_single_insn(
+    tier: str,
+    mnem: str,
+    code: str,
+    hex_bytes: str,
+    *,
+    is_x86_64: bool = True,
+    allow_avx2_aesni: bool = False,
+    allow_avx512_aesni: bool = False,
+    allow_avx512_vpclmul: bool = True,
+    allow_avx512_cd: bool = True,
+) -> Optional[str]:
+    """Check one x86 instruction against its assigned ISA tier."""
+    ml = mnem.lower()
+    if ml in ("(bad)", "<unknown>", ".byte"):
+        return f"invalid/undefined x86 instruction '{mnem}'"
+
+    hb = hex_bytes.split()
+    has_evex = is_x86_64 and bool(hb) and hb[0] == "62"
+    has_vex = is_x86_64 and bool(hb) and hb[0] in ("c4", "c5")
+
+    if tier == "AVX512_GFNI":
+        if FORBIDDEN_GF8_GFNI_MNEMONIC.match(ml):
+            return f"forbidden GF(2^8) GFNI instruction '{ml}' in AVX512_GFNI"
+        if FORBIDDEN_POST_ICELAKE_AVX512.match(ml):
+            return f"post-IceLake/Zen4 instruction '{ml}' in AVX512_GFNI"
+        if not allow_avx512_cd and AVX512CD_MNEM.match(ml):
+            return f"AVX-512CD instruction '{ml}' without -mavx512cd in AVX512_GFNI"
+        return None
+
+    if tier == "AVX512":
+        if FORBIDDEN_GFNI_MNEMONIC.match(ml):
+            return f"GFNI leak '{ml}' in AVX512 TU"
+        if FORBIDDEN_VAES_256_512_RE.match(code):
+            return f"256/512-bit VAES leak '{code}' in AVX512 TU"
+        if not allow_avx512_aesni and FORBIDDEN_AES_ANY_MNEM.match(ml):
+            return f"AES-NI/VAES leak '{ml}' without -maes in AVX512 TU"
+        if FORBIDDEN_POST_ICELAKE_AVX512.match(ml):
+            return f"post-IceLake/Zen4 instruction '{ml}' in AVX512 TU"
+        if not allow_avx512_cd and AVX512CD_MNEM.match(ml):
+            return f"AVX-512CD instruction '{ml}' without -mavx512cd in AVX512 TU"
+        if not allow_avx512_vpclmul and FORBIDDEN_VPCLMUL_256_512_RE.match(code):
+            return f"256/512-bit VPCLMULQDQ leak '{code}' without -mvpclmulqdq in AVX512 TU"
+        return None
+
+    if tier == "AVX2_GFNI":
+        if FORBIDDEN_GF8_GFNI_MNEMONIC.match(ml):
+            return f"forbidden GF(2^8) GFNI instruction '{ml}' in AVX2_GFNI"
+        if FORBIDDEN_AVX512VL_MNEM.match(ml) or FORBIDDEN_AVX512_OPMASK_MNEM.match(ml):
+            return f"AVX-512/AVX-512VL/opmask leak '{ml}' in AVX2_GFNI"
+        if "%zmm" in code or AVX512_OPMASK_RE.search(code):
+            return f"AVX-512 %zmm/opmask leak '{code}' in AVX2_GFNI"
+        if has_evex:
+            return f"EVEX-encoded (AVX-512) instruction leak '{code}' ({hex_bytes}) in AVX2_GFNI"
+        if FORBIDDEN_VPCLMUL_512_RE.match(code) or FORBIDDEN_VAES_512_RE.match(code):
+            return f"512-bit VPCLMUL/VAES leak '{code}' in AVX2_GFNI"
+        return None
+
+    if tier == "AVX2":
+        if FORBIDDEN_GFNI_MNEMONIC.match(ml):
+            return f"GFNI leak '{ml}' in AVX2 TU"
+        if FORBIDDEN_AVX512VL_MNEM.match(ml) or FORBIDDEN_AVX512_OPMASK_MNEM.match(ml):
+            return f"AVX-512/AVX-512VL/opmask leak '{ml}' in AVX2 TU"
+        if "%zmm" in code or AVX512_OPMASK_RE.search(code):
+            return f"AVX-512 %zmm/opmask leak '{code}' in AVX2 TU"
+        if has_evex:
+            return f"EVEX-encoded (AVX-512) instruction leak '{code}' ({hex_bytes}) in AVX2 TU"
+        if FORBIDDEN_VPCLMUL_256_512_RE.match(code):
+            return f"256/512-bit VPCLMULQDQ leak '{code}' in AVX2 TU"
+        if FORBIDDEN_VAES_256_512_RE.match(code):
+            return f"256/512-bit VAES leak '{code}' in AVX2 TU"
+        if not allow_avx2_aesni and FORBIDDEN_AES_ANY_MNEM.match(ml):
+            return f"AES-NI/VAES leak '{ml}' without -maes in AVX2 TU"
+        return None
+
+    if tier == "SSSE3":
+        if FORBIDDEN_SSSE3_EXTRA_MNEM.match(ml):
+            return f"non-SSSE3/PCLMUL instruction '{ml}' in SSSE3 TU"
+        if "%ymm" in code or "%zmm" in code or AVX512_OPMASK_RE.search(code):
+            return f"AVX/AVX-512 register/opmask leak '{code}' in SSSE3 TU"
+        if has_vex or has_evex:
+            return f"VEX/EVEX instruction leak '{code}' ({hex_bytes}) in SSSE3 TU"
+        return None
+
+    if tier == "HOST_BASELINE":
+        # Non-library test executable glue (e.g. main() in test binaries)
+        return None
+
+    # BASELINE & SCALAR: strict SSE2-only
+    if FORBIDDEN_BASELINE_MNEMONIC_X86.match(ml):
+        return f"SIMD/ISA leak '{ml}' in {tier} TU"
+    if "%ymm" in code or "%zmm" in code or AVX512_OPMASK_RE.search(code):
+        return f"SIMD register/opmask leak '{code}' in {tier} TU"
+    if has_vex or has_evex:
+        return f"VEX/EVEX instruction leak '{code}' ({hex_bytes}) in {tier} TU"
+    return None
+
+
+def check_x86_tu_isa_rules(
+    label: str,
+    tu_name: str,
+    mnemonics: Sequence[str],
+    asm: str,
+    fn_mnemonics: Dict[str, List[str]],
+    parsed_funcs: Optional[Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]]] = None,
+    *,
+    is_x86_64: bool = True,
+    allow_avx2_aesni: bool = False,
+    allow_avx512_aesni: bool = False,
+    allow_avx512_vpclmul: bool = True,
+    allow_avx512_cd: bool = True,
+) -> List[str]:
+    errors: List[str] = []
+    if not mnemonics:
+        return [f"{label}: disassembly produced 0 instructions"]
+    tier = classify_tu_tier(tu_name)
+
+    if parsed_funcs is not None:
+        for fn, insns in parsed_funcs:
+            for ins in insns:
+                reason = check_x86_single_insn(
+                    tier,
+                    ins[1],
+                    ins[2],
+                    ins[5],
+                    is_x86_64=is_x86_64,
+                    allow_avx2_aesni=allow_avx2_aesni,
+                    allow_avx512_aesni=allow_avx512_aesni,
+                    allow_avx512_vpclmul=allow_avx512_vpclmul,
+                    allow_avx512_cd=allow_avx512_cd,
+                )
+                if reason is not None:
+                    errors.append(f"{label}:{fn}: {reason}")
+                    break
+            if len(errors) >= 8:
+                break
+        if tier in ("AVX512", "AVX512_GFNI"):
+            for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parsed_funcs)[:5]:
+                errors.append(f"{label}: hot-loop ZMM stack spill in '{fn_sp}': '{ln_sp}'")
+    else:
+        for line in asm.splitlines():
+            toks = line.split()
+            if not toks:
+                continue
+            reason = check_x86_single_insn(
+                tier,
+                toks[0],
+                line,
+                "",
+                is_x86_64=is_x86_64,
+                allow_avx2_aesni=allow_avx2_aesni,
+                allow_avx512_aesni=allow_avx512_aesni,
+                allow_avx512_vpclmul=allow_avx512_vpclmul,
+                allow_avx512_cd=allow_avx512_cd,
+            )
+            if reason is not None:
+                errors.append(f"{label}: {reason}")
+                break
+
+    if tier in ("AVX512_GFNI", "AVX2_GFNI") and fn_mnemonics:
+        errors.extend(audit_pure_binary_gfni(label, fn_mnemonics))
+    return errors
+
+
+def check_arm64_disassembly_rules(
+    label: str,
+    mnemonics: Sequence[str],
+    asm: str,
+    *,
+    allow_crypto_pmull_aes: bool = False,
+    check_q_spills: bool = True,
+) -> List[str]:
+    """Audit ARM64 disassembly for either strict baseline ARMv8.0-A (allow_crypto_pmull_aes=False)
+    or runtime-gated FEAT_PMULL + FEAT_AES (allow_crypto_pmull_aes=True), plus 0 Q-spills."""
+    errors: List[str] = []
+    if not mnemonics:
+        return [f"{label}: disassembly produced 0 instructions"]
+    for m in mnemonics:
+        ml = m.lower()
+        if ml in ("(bad)", "<unknown>", "udf") or ml.startswith(
+            (".inst", ".word", ".byte", ".short", ".long", ".quad", ".2byte", ".4byte", ".8byte")
+        ):
+            errors.append(f"{label}: invalid/undefined ARM64 instruction '{m}'")
+            break
+        if FORBIDDEN_ARM_COMMON_MNEMONIC.match(ml):
+            errors.append(f"{label}: forbidden post-ARMv8.0-A instruction '{m}'")
+            break
+        if not allow_crypto_pmull_aes and ARM_AES_CRYPTO_MNEMONIC.match(ml):
+            errors.append(f"{label}: forbidden Crypto AES instruction '{m}' in baseline ARMv8.0-A TU")
+            break
+
+    for raw_line in asm.splitlines():
+        line = raw_line.lower()
+        toks = line.split(None, 1)
+        if not toks:
+            continue
+        raw_m = toks[0]
+        base_m = raw_m if raw_m.startswith(".") else raw_m.split(".")[0]
+        ops = toks[1] if len(toks) > 1 else ""
+
+        if not allow_crypto_pmull_aes and base_m in ("pmull", "pmull2"):
+            if "." in raw_m:
+                if not raw_m.endswith(".8h"):
+                    errors.append(f"{label}: forbidden 64-bit Crypto PMULL (Mach-O): '{raw_line}'")
+                    break
+            else:
+                expected_src = ".8b" if base_m == "pmull" else ".16b"
+                op_parts = [p.strip() for p in ops.split(",")]
+                if (
+                    len(op_parts) != 3
+                    or not op_parts[0].endswith(".8h")
+                    or not op_parts[1].endswith(expected_src)
+                    or not op_parts[2].endswith(expected_src)
+                ):
+                    errors.append(f"{label}: forbidden 64-bit Crypto PMULL (.1q/.2d): '{raw_line}'")
+                    break
+
+        if ARM_FP16_MNEM_RE.match(base_m) and (
+            ARM_FP16_OPERAND_RE.search(ops) or raw_m.endswith((".4h", ".8h"))
+        ):
+            errors.append(f"{label}: forbidden FP16 instruction: '{raw_line}'")
+            break
+        if FORBIDDEN_ARM_SVE_REG_RE.search(ops):
+            errors.append(f"{label}: forbidden SVE/SME register leak: '{raw_line}'")
+            break
+        if check_q_spills and ARM_Q_STACK_SPILL_RE.match(line):
+            errors.append(f"{label}: 128-bit NEON q-register stack spill detected: '{raw_line}'")
+            break
+    return errors
+
+
+def parse_wasm_disassembly(text: str) -> Tuple[List[str], int]:
+    """Parse llvm-objdump -d output for wasm32 objects; return (all_opcodes, simd128_count)."""
+    ops: List[str] = []
+    simd_count = 0
+    wasm_insn_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+[0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*\s+([a-z][a-z0-9_.]*)")
+    for raw in text.splitlines():
+        m = wasm_insn_re.match(raw)
+        if not m:
+            continue
+        op = m.group(1).lower()
+        ops.append(op)
+        if WASM_SIMD128_OP_RE.match(op):
+            simd_count += 1
+    return ops, simd_count
+
+
+def check_wasm_simd128_disassembly_rules(label: str, text: str, require_simd_ops: bool = True) -> List[str]:
+    ops, simd_count = parse_wasm_disassembly(text)
+    if not ops:
+        return [f"{label}: WASM disassembly produced 0 instructions"]
+    if require_simd_ops and simd_count == 0:
+        return [f"{label}: WASM SIMD128 object contains 0 v128/i*x* SIMD instructions"]
+    return []
+
+
+# ============================================================================
+# 5. Object Hygiene, Stack Usage (.su), Compile Commands & Hooks-OFF
+# ============================================================================
+
+def audit_obj_hygiene(obj_path: Path, use_llvm: bool = False) -> List[str]:
+    errors: List[str] = []
+    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump") if use_llvm else "objdump"
+    nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm") if use_llvm else "nm"
+
+    sec = subprocess.run([objdump_bin, "-h", str(obj_path)], check=True, capture_output=True, text=True)
+    if any(s in sec.stdout for s in (".init_array", ".ctors", "__mod_init_func")):
+        errors.append(f"{obj_path}: forbidden static constructor section (.init_array/.ctors/__mod_init_func)")
+    if any(s in sec.stdout for s in (".gnu.lto_", ".llvm.lto")):
+        errors.append(f"{obj_path}: forbidden LTO bitcode section (.gnu.lto_/.llvm.lto)")
+
+    raw_magic = obj_path.read_bytes()[:4]
+    if raw_magic == b"\x7fELF":
+        readelf_bin = shutil.which("readelf")
+        if not readelf_bin:
+            errors.append(f"{obj_path}: 'readelf' tool not found; cannot verify ELF COMDAT / weak-FUNC hygiene")
+        else:
+            grp = subprocess.run([readelf_bin, "-gW", str(obj_path)], check=True, capture_output=True, text=True)
+            for line in grp.stdout.splitlines():
+                if ".text" in line:
+                    errors.append(f"{obj_path}: forbidden executable .text COMDAT group: '{line.strip()}'")
+                    break
+            syms = subprocess.run([readelf_bin, "-Ws", str(obj_path)], check=True, capture_output=True, text=True)
+            for line in syms.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 8 and parts[3] == "FUNC" and parts[4] in ("WEAK", "UNIQUE") and parts[6] != "UND":
+                    errors.append(f"{obj_path}: forbidden weak/unique FUNC symbol: '{line.strip()}'")
+                    break
+
+    undef = subprocess.run([nm_bin, "-u", str(obj_path)], check=True, capture_output=True, text=True)
+    for line in undef.stdout.splitlines():
+        if any(sym in line for sym in ("__cxa_", "__gxx_personality", "_Znw", "_Znam", "_Zdl", "_Zda")):
+            errors.append(f"{obj_path}: forbidden C++ runtime symbol dependency '{line.strip()}'")
+    return errors
+
+
+def parse_su_text(label: str, text: str, max_stack_bytes: int = 12288) -> List[str]:
+    """Parse GCC/Clang -fstack-usage (.su) file and enforce <= max_stack_bytes static stack."""
+    errors: List[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 3:
+            parts = line.rsplit(None, 2)
+        if len(parts) < 3:
+            errors.append(f"{label}: unparseable .su line '{line}'")
+            continue
+        fn_desc, sz_s, qual = parts[0].strip(), parts[1].strip(), parts[2].strip().lower()
+        try:
+            sz = int(sz_s)
+        except ValueError:
+            errors.append(f"{label}: non-integer stack size '{sz_s}' for '{fn_desc}'")
+            continue
+        if "dynamic" in qual and "bounded" not in qual:
+            errors.append(f"{label}: forbidden unbounded dynamic/VLA stack frame ({sz} B {qual}) in '{fn_desc}'")
+        elif sz > max_stack_bytes:
+            errors.append(f"{label}: stack frame {sz} B > {max_stack_bytes} B ceiling ({qual}) in '{fn_desc}'")
+    return errors
+
+
+def audit_su_for_obj(obj_path: Path, max_stack_bytes: int = 12288) -> List[str]:
+    cands = [obj_path.with_suffix(".su"), Path(str(obj_path) + ".su")]
+    for c in cands:
+        if c.is_file():
+            return parse_su_text(str(c), c.read_text(encoding="utf-8", errors="replace"), max_stack_bytes)
+    return []
+
+
+def audit_arm64_obj(obj_path: Path, *, allow_crypto_pmull_aes: bool = False, check_q_spills: bool = True) -> List[str]:
+    errors: List[str] = []
+    if not obj_path.exists():
+        return [f"Missing ARM64 object {obj_path}"]
+    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
+    hdr = subprocess.run([objdump_bin, "-h", str(obj_path)], check=True, capture_output=True, text=True)
+    fmt_m = re.search(r"file format\s+([^\r\n]+)", hdr.stdout, re.IGNORECASE)
+    fmt_str = fmt_m.group(1).strip().lower() if fmt_m else ""
+    if not any(k in fmt_str for k in ("aarch64", "arm64")):
+        return [f"{obj_path}: expected AArch64/arm64 object format, got '{fmt_str or '?'}'"]
+    errors.extend(audit_obj_hygiene(obj_path, use_llvm=True))
+    res = subprocess.run([objdump_bin, "-d", str(obj_path)], check=True, capture_output=True, text=True)
+    mnemonics, asm, _ = parse_disassembly_text(res.stdout)
+    errors.extend(
+        check_arm64_disassembly_rules(
+            str(obj_path),
+            mnemonics,
+            asm,
+            allow_crypto_pmull_aes=allow_crypto_pmull_aes,
+            check_q_spills=check_q_spills,
+        )
+    )
+    return errors
+
+
+def audit_wasm_obj(obj_path: Path, require_simd_ops: bool = True) -> List[str]:
+    errors: List[str] = []
+    if not obj_path.exists():
+        return [f"Missing WASM object {obj_path}"]
+    raw_magic = obj_path.read_bytes()[:4]
+    if raw_magic != b"\x00asm":
+        return [f"{obj_path}: expected WebAssembly magic \\0asm, got {raw_magic!r}"]
+    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump")
+    hdr = subprocess.run([objdump_bin, "-h", str(obj_path)], check=True, capture_output=True, text=True)
+    if "wasm" not in hdr.stdout.lower():
+        return [f"{obj_path}: expected wasm object format from {objdump_bin} -h"]
+    errors.extend(audit_obj_hygiene(obj_path, use_llvm=True))
+    res = subprocess.run([objdump_bin, "-d", str(obj_path)], check=True, capture_output=True, text=True)
+    errors.extend(check_wasm_simd128_disassembly_rules(str(obj_path), res.stdout, require_simd_ops=require_simd_ops))
+    return errors
+
+
+def audit_compile_commands(build_dir: Path) -> Tuple[List[Path], Dict[Path, Set[str]], List[str]]:
+    """Verify compile_commands.json flags across all src/ Ocelot library translation units."""
+    errors: List[str] = []
+    expected_objs: List[Path] = []
+    obj_flags: Dict[Path, Set[str]] = {}
+    cc_path = build_dir / "compile_commands.json"
+    if not cc_path.exists():
+        return [], {}, [f"Missing {cc_path}"]
+    entries = json.loads(cc_path.read_text(encoding="utf-8"))
+    lib_entries = [
+        e for e in entries
+        if "/src/" in e.get("file", "").replace("\\", "/")
+        and "/tests/" not in e.get("file", "").replace("\\", "/")
+        and "/bench/" not in e.get("file", "").replace("\\", "/")
+        and "/examples/" not in e.get("file", "").replace("\\", "/")
+    ]
+    if not lib_entries:
+        return [], {}, ["No src/ Ocelot library translation units found in compile_commands.json"]
+
+    for entry in lib_entries:
+        f = entry["file"]
+        bdir = Path(entry.get("directory", str(build_dir)))
+        out_field = entry.get("output")
+        raw_tokens = entry.get("arguments") or shlex.split(entry.get("command", ""))
+        tokens, rsp_errs = _expand_response_files(raw_tokens, bdir)
+        errors.extend(f"{f}: {e}" for e in rsp_errs)
+
+        out_tok = None
+        for idx, tok in enumerate(tokens):
+            if tok == "-o" and idx + 1 < len(tokens):
+                out_tok = tokens[idx + 1]
+                break
+            if tok.startswith("-o") and len(tok) > 2:
+                out_tok = tok[2:]
+                break
+        op: Optional[Path] = None
+        if out_tok:
+            op = Path(out_tok)
+            if not op.is_absolute():
+                op = (bdir / op).resolve()
+        elif out_field:
+            op = Path(out_field)
+            if not op.is_absolute():
+                cand = (bdir / op).resolve()
+                op = cand if cand.exists() else (build_dir / op).resolve()
+        else:
+            errors.append(f"{f}: missing output object (-o) in compile_commands.json")
+
+        if op is not None:
+            expected_objs.append(op)
+            obj_flags[op] = set(tokens)
+
+        is_cpp = f.endswith((".cpp", ".cc", ".cxx"))
+        if is_cpp:
+            exc_flags = [t for t in tokens if t in ("-fexceptions", "-fno-exceptions")]
+            rtti_flags = [t for t in tokens if t in ("-frtti", "-fno-rtti")]
+            std_flags = [t for t in tokens if t.startswith("-std=") or t.startswith("/std:")]
+            if not exc_flags or exc_flags[-1] != "-fno-exceptions":
+                errors.append(f"{f}: effective exception flag is not -fno-exceptions ({exc_flags})")
+            if not rtti_flags or rtti_flags[-1] != "-fno-rtti":
+                errors.append(f"{f}: effective RTTI flag is not -fno-rtti ({rtti_flags})")
+            if not std_flags or ("c++20" not in std_flags[-1] and "gnu++20" not in std_flags[-1]):
+                errors.append(f"{f}: effective C++ standard flag is not C++20 ({std_flags})")
+
+        lto_flags = [t for t in tokens if t == "-fno-lto" or t.startswith("-flto")]
+        if not lto_flags or lto_flags[-1] != "-fno-lto":
+            errors.append(f"{f}: effective LTO flag is not -fno-lto ({lto_flags})")
+
+        native_flags = [t for t in tokens if t.lower() in ("-march=native", "-mcpu=native")]
+        if native_flags:
+            errors.append(f"{f}: forbidden host-dependent flag {native_flags} (breaks per-TU ISA isolation)")
+
+        tier = classify_tu_tier(Path(f).name)
+        if tier in ("BASELINE", "SCALAR"):
+            bad_isa_flags = [
+                t for t in tokens
+                if t.startswith((
+                    "-mavx", "-msse3", "-mssse3", "-msse4", "-mgfni",
+                    "-mpclmul", "-mvpclmul", "-maes", "-mvaes", "-mpopcnt", "-mbmi", "-mlzcnt", "-madx",
+                ))
+                or (
+                    t.startswith("-march=")
+                    and any(ext in t.lower() for ext in ("+sve", "+sha3", "+crypto", "+fp16", "+dotprod", "+lse", "+bf16", "+i8mm"))
+                )
+            ]
+            if bad_isa_flags:
+                errors.append(f"{f}: forbidden SIMD compiler flags on {tier} TU: {bad_isa_flags}")
+
+        if "msse2avx" in " ".join(tokens):
+            errors.append(f"{f}: forbidden -Wa,-msse2avx flag found")
+    return expected_objs, obj_flags, errors
+
+
+def audit_hooks_off_symbols(artifacts: Iterable[Path]) -> Tuple[int, List[str]]:
+    errors: List[str] = []
+    checked = 0
+    nm_bin = pick_tool("nm", "llvm-nm-20", "llvm-nm")
+    for art in artifacts:
+        if not art.is_file():
+            continue
+        checked += 1
+        out = subprocess.run([nm_bin, "-C", str(art)], check=True, capture_output=True, text=True).stdout
+        if art.suffix == ".so" or ".so." in art.name:
+            out += "\n" + subprocess.run([nm_bin, "-D", "-C", str(art)], check=True, capture_output=True, text=True).stdout
+        hits = [ln.strip() for ln in out.splitlines() if HOOK_SYMBOL_RE.search(ln)]
+        for h in hits[:5]:
+            errors.append(f"Hooks-OFF violation in {art.name}: {h}")
+    return checked, errors
+
+
+# ============================================================================
+# 6. Frozen 30-Symbol OCELOT_1.0 Shared-Library & Header/Map ABI Verification
+# ============================================================================
+
+def parse_expected_map_symbols(map_path: Path) -> Tuple[Set[str], List[str]]:
+    errors: List[str] = []
+    text = map_path.read_text(encoding="utf-8")
+    blk_m = re.search(r"OCELOT_1\.0\s*\{([^}]*)\}", text, re.S)
+    if not blk_m:
+        return set(), [f"{map_path}: missing OCELOT_1.0 version block"]
+    syms: Set[str] = set()
+    in_global = False
+    for raw in blk_m.group(1).splitlines():
+        s = raw.split("#", 1)[0].strip()
+        if not s:
+            continue
+        if s == "global:":
+            in_global = True
+            continue
+        if s == "local:":
+            in_global = False
+            continue
+        if in_global:
+            if "*" in s or "?" in s:
+                errors.append(f"{map_path}: forbidden wildcard in global section: '{s}'")
+                continue
+            if s.endswith(";"):
+                name = s[:-1].strip()
+                if name:
+                    syms.add(name)
+    return syms, errors
+
+
+def parse_header_c_exports(header_path: Path) -> Set[str]:
+    text = header_path.read_text(encoding="utf-8")
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    syms = re.findall(
+        r"\bOCELOT_(?:API|EXPORT)\b[^;{}]*?\b(ocelot_[A-Za-z0-9_]+)\s*\(",
+        text,
+        flags=re.S,
+    )
+    return set(syms)
+
+
+def parse_macho_nm_exports(nm_stdout: str) -> Tuple[Set[str], List[str]]:
+    syms: Set[str] = set()
+    errs: List[str] = []
+    for raw in nm_stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        sym_type = parts[-2]
+        sym_name = parts[-1]
+        if sym_name.startswith("_"):
+            sym_name = sym_name[1:]
+        if sym_type not in ("T", "I", "S"):
+            errs.append(f"Mach-O exported symbol '{sym_name}' has unexpected type '{sym_type}'")
+        syms.add(sym_name)
+    return syms, errs
+
+
+def parse_shared_readelf(
+    dynsym_text: str,
+    version_text: str,
+) -> Tuple[Set[str], List[str], List[str], bool, List[str]]:
+    """Fail-closed ELF dynamic export & GNU symbol-version parser using readelf --dyn-syms -W and -V -W."""
+    ver_section = ""
+    verdefs: Dict[str, List[Tuple[int, str]]] = {}
+    versym: Dict[int, Tuple[int, bool, str]] = {}
+    saw_verdef = False
+    saw_versym = False
+
+    for line in version_text.splitlines():
+        if "Version definition section '.gnu.version_d'" in line:
+            ver_section = "verdef"
+            saw_verdef = True
+            continue
+        if "Version symbols section '.gnu.version'" in line:
+            ver_section = "versym"
+            saw_versym = True
+            continue
+        if "Version needs section" in line:
+            ver_section = "verneed"
+            continue
+
+        if ver_section == "verdef":
+            mv = READELF_VERDEF_RE.search(line)
+            if mv:
+                flags, idx_s, _, vname = mv.groups()
+                verdefs.setdefault(vname, []).append((int(idx_s), flags))
+        elif ver_section == "versym":
+            mr = READELF_VERSYM_ROW_RE.match(line)
+            if mr:
+                base_idx = int(mr.group(1), 16)
+                for offset, me in enumerate(READELF_VERSYM_ENTRY_RE.finditer(mr.group(2))):
+                    versym[base_idx + offset] = (
+                        int(me.group(1)),
+                        me.group(2) == "h",
+                        me.group(3).strip(),
+                    )
+
+    version_errors: List[str] = []
+    expected_ver_idx: Optional[int] = None
+    if not saw_verdef:
+        version_errors.append("missing ELF '.gnu.version_d' section")
+    if not saw_versym:
+        version_errors.append("missing ELF '.gnu.version' section")
+
+    matching_verdefs = [
+        (idx, flags)
+        for idx, flags in verdefs.get(EXPECTED_ELF_VERSION_NODE, [])
+        if flags != "BASE" and idx >= 2
+    ]
+    if len(matching_verdefs) == 1:
+        expected_ver_idx = matching_verdefs[0][0]
+    else:
+        version_errors.append(
+            f"expected unique non-BASE '.gnu.version_d' entry for '{EXPECTED_ELF_VERSION_NODE}' "
+            f"(index >= 2), found {matching_verdefs}"
+        )
+
+    defined_ocelot: Set[str] = set()
+    non_ocelot: List[str] = []
+    bad_undef: List[str] = []
+
+    for line in dynsym_text.splitlines():
+        m = READELF_DYNSYM_RE.match(line)
+        if not m:
+            continue
+        sym_num = int(m.group(1))
+        sym_type, bind, vis, ndx = m.group(2), m.group(3), m.group(4), m.group(5)
+        rest = (m.group(6) or "").strip()
+        raw_name = rest.split()[0] if rest else ""
+
+        if sym_num == 0 and ndx == "UND" and not raw_name:
+            continue
+
+        if ndx == "UND":
+            undef_base = raw_name.split("@")[0]
+            if (
+                (undef_base.startswith("__cxa_") and undef_base not in ALLOWED_CXA_UNDEF)
+                or undef_base in FORBIDDEN_SHARED_UNDEF_EXACT
+                or any(undef_base.startswith(pfx) for pfx in FORBIDDEN_SHARED_UNDEF_PREFIXES)
+                or any(sub in undef_base for sub in FORBIDDEN_SHARED_UNDEF_SUBSTRINGS)
+            ):
+                bad_undef.append(undef_base)
+            continue
+
+        if sym_type in LINKER_DATA_READELF_TYPES and raw_name in IGNORED_LINKER_DATA_DYNSYMS:
+            continue
+
+        # Accept the ELF version definition marker symbol ONLY as OBJECT GLOBAL DEFAULT ABS OCELOT_1.0
+        if (
+            ndx == "ABS"
+            and sym_type == "OBJECT"
+            and bind == "GLOBAL"
+            and vis == "DEFAULT"
+            and raw_name in (
+                EXPECTED_ELF_VERSION_NODE,
+                f"{EXPECTED_ELF_VERSION_NODE}{EXPECTED_DEFAULT_VERSION_SUFFIX}",
+            )
+        ):
+            vs = versym.get(sym_num)
+            if expected_ver_idx is not None and vs is not None:
+                if vs[1] or vs[0] not in (1, expected_ver_idx):
+                    non_ocelot.append(f"{sym_type} {bind} {vis} {ndx} {raw_name} [versym={vs}]")
+            continue
+
+        # Every exported API symbol must be FUNC GLOBAL DEFAULT with numeric section index and @@OCELOT_1.0
+        if raw_name.endswith(EXPECTED_DEFAULT_VERSION_SUFFIX):
+            base = raw_name[: -len(EXPECTED_DEFAULT_VERSION_SUFFIX)]
+            vs = versym.get(sym_num)
+            versym_ok = (
+                expected_ver_idx is not None
+                and vs is not None
+                and vs[0] == expected_ver_idx
+                and not vs[1]
+                and vs[2] == EXPECTED_ELF_VERSION_NODE
+            )
+            if (
+                base.startswith("ocelot_")
+                and sym_type == "FUNC"
+                and bind == "GLOBAL"
+                and vis == "DEFAULT"
+                and ndx.isdigit()
+                and versym_ok
+            ):
+                defined_ocelot.add(base)
+            else:
+                non_ocelot.append(f"{sym_type} {bind} {vis} {ndx} {raw_name} [versym={vs}]")
+        else:
+            non_ocelot.append(f"{sym_type} {bind} {vis} {ndx} {raw_name}")
+
+    has_valid_verdef = (expected_ver_idx is not None) and not version_errors
+    return defined_ocelot, non_ocelot, sorted(set(bad_undef)), has_valid_verdef, version_errors
+
+
+def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
+    errors: List[str] = []
+    if not so_path.exists():
+        return 0, [f"Shared library {so_path} does not exist"]
+    map_path = source_dir / "cmake" / "ocelot.map"
+    hdr_path = source_dir / "include" / "ocelot.h"
+    if not map_path.is_file():
+        return 0, [f"Missing version map {map_path}"]
+    if not hdr_path.is_file():
+        return 0, [f"Missing public header {hdr_path}"]
+
+    exp_map, map_errs = parse_expected_map_symbols(map_path)
+    errors.extend(map_errs)
+    if exp_map != FROZEN_OCELOT_1_0_EXPORTS:
+        errors.append(
+            f"{map_path}: OCELOT_1.0 manifest drift vs frozen 30-symbol ABI! "
+            f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - exp_map)}, "
+            f"extra={sorted(exp_map - FROZEN_OCELOT_1_0_EXPORTS)}"
+        )
+
+    hdr_syms = parse_header_c_exports(hdr_path)
+    if hdr_syms != FROZEN_OCELOT_1_0_EXPORTS:
+        errors.append(
+            f"{hdr_path}: OCELOT_1.0 header drift vs frozen 30-symbol ABI! "
+            f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - hdr_syms)}, "
+            f"extra={sorted(hdr_syms - FROZEN_OCELOT_1_0_EXPORTS)}"
+        )
+
+    raw_magic = so_path.read_bytes()[:4]
+    is_macho = raw_magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe")
+    if is_macho:
+        nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm")
+        res = subprocess.run([nm_bin, "-gU", str(so_path)], check=True, capture_output=True, text=True)
+        got_all, mo_errs = parse_macho_nm_exports(res.stdout)
+        errors.extend(f"{so_path}: {e}" for e in mo_errs)
+        if got_all != FROZEN_OCELOT_1_0_EXPORTS:
+            errors.append(
+                f"{so_path}: Mach-O export mismatch: missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - got_all)}, "
+                f"extra={sorted(got_all - FROZEN_OCELOT_1_0_EXPORTS)}"
+            )
+        return len(got_all), errors
+
+    readelf_bin = shutil.which("readelf")
+    if not readelf_bin:
+        return 0, [f"{so_path}: 'readelf' tool not found; cannot verify ELF dynamic ABI"]
+    dynsym_out = subprocess.run([readelf_bin, "--dyn-syms", "-W", str(so_path)], check=True, capture_output=True, text=True).stdout
+    ver_out = subprocess.run([readelf_bin, "-V", "-W", str(so_path)], check=True, capture_output=True, text=True).stdout
+    got_syms, non_ocelot, bad_undef, has_verdef, ver_errs = parse_shared_readelf(dynsym_out, ver_out)
+    for ve in ver_errs:
+        errors.append(f"{so_path}: ELF version metadata error: {ve}")
+    if not has_verdef and not ver_errs:
+        errors.append(f"{so_path}: missing valid {EXPECTED_ELF_VERSION_NODE} version definition")
+    if non_ocelot:
+        errors.append(f"{so_path}: unexpected/malformed dynamic exports: {non_ocelot[:8]}")
+    if bad_undef:
+        errors.append(f"{so_path}: forbidden undefined C++ runtime imports: {bad_undef}")
+    if got_syms != FROZEN_OCELOT_1_0_EXPORTS:
+        errors.append(
+            f"{so_path}: OCELOT_1.0 symbol set mismatch: "
+            f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - got_syms)}, "
+            f"extra={sorted(got_syms - FROZEN_OCELOT_1_0_EXPORTS)}"
+        )
+    return len(got_syms), errors
+
+
+# ============================================================================
+# 7. Build Object Discovery & Linked-ELF Per-Symbol Tier Verification
+# ============================================================================
+
+def audit_objects(
+    build_dir: Path,
+    expected_objs: Sequence[Path],
+    obj_flags: Dict[Path, Set[str]],
+    *,
+    max_stack_bytes: int = 12288,
+) -> Tuple[int, Dict[str, List[Path]], Dict[str, Set[str]], List[str]]:
+    errors: List[str] = []
+    discovered: Set[Path] = set()
+    for exp in expected_objs:
+        if not exp.exists():
+            errors.append(f"Missing compiled object {exp} listed in compile_commands.json (partial build?)")
+        else:
+            discovered.add(exp.resolve())
+
+    if not discovered:
+        for p in build_dir.rglob("ocelot*.o"):
+            if "CMakeFiles" in p.parts:
+                discovered.add(p.resolve())
+
+    objs = sorted(discovered)
+    if not objs:
+        return 0, {}, {}, [f"No compiled Ocelot object files found under {build_dir}"]
+
+    objdump_hdr_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
+    objs_by_tier: Dict[str, List[Path]] = {}
+    tier_flags: Dict[str, Set[str]] = {}
+
+    for obj in objs:
+        name = obj.name
+        tier = classify_tu_tier(name)
+        objs_by_tier.setdefault(tier, []).append(obj)
+        flags = obj_flags.get(obj, set())
+        tier_flags.setdefault(tier, set()).update(flags)
+
+        errors.extend(audit_su_for_obj(obj, max_stack_bytes=max_stack_bytes))
+
+        raw_magic = obj.read_bytes()[:4]
+        if raw_magic == b"\x00asm" or tier == "WASM_SIMD128":
+            errors.extend(audit_wasm_obj(obj, require_simd_ops=(tier == "WASM_SIMD128")))
+            continue
+
+        obj_hdr = subprocess.run([objdump_hdr_bin, "-h", str(obj)], check=True, capture_output=True, text=True)
+        hdr_low = obj_hdr.stdout.lower()
+        if any(k in hdr_low for k in ("aarch64", "arm64")) or tier in ("NEON_V80", "NEON_PMULL"):
+            errors.extend(
+                audit_arm64_obj(
+                    obj,
+                    allow_crypto_pmull_aes=(tier == "NEON_PMULL"),
+                    check_q_spills=True,
+                )
+            )
+            continue
+
+        is_x86_64 = any(k in hdr_low for k in ("x86-64", "x86_64", "amd64"))
+        errors.extend(audit_obj_hygiene(obj))
+        objdump_x86 = pick_tool("objdump", "llvm-objdump-20", "llvm-objdump")
+        dis_raw = subprocess.run([objdump_x86, "-d", "-C", str(obj)], check=True, capture_output=True, text=True).stdout
+        mnemonics, asm, fn_mnemonics = parse_disassembly_text(dis_raw)
+        parsed_funcs = parse_x86_disassembly_funcs(dis_raw)
+        errors.extend(
+            check_x86_tu_isa_rules(
+                str(obj),
+                name,
+                mnemonics,
+                asm,
+                fn_mnemonics,
+                parsed_funcs,
+                is_x86_64=is_x86_64,
+                allow_avx2_aesni=("-maes" in flags),
+                allow_avx512_aesni=("-maes" in flags),
+                allow_avx512_vpclmul=("-mvpclmulqdq" in flags),
+                allow_avx512_cd=("-mavx512cd" in flags),
+            )
+        )
+    return len(objs), objs_by_tier, tier_flags, errors
+
+
+def build_symbol_tier_map(objs_by_tier: Dict[str, List[Path]], errors: List[str]) -> Dict[str, str]:
+    sym_to_tier: Dict[str, str] = {}
+    norm_to_tier: Dict[str, str] = {}
+    nm_bin = pick_tool("nm", "llvm-nm-20", "llvm-nm")
+    for tier, objs in objs_by_tier.items():
+        if tier in ("NEON_V80", "NEON_PMULL", "WASM_SIMD128"):
+            continue
+        for obj in objs:
+            nm_out = subprocess.run([nm_bin, "-C", "--defined-only", str(obj)], check=True, capture_output=True, text=True).stdout
+            for line in nm_out.splitlines():
+                parts = line.split(None, 2)
+                if len(parts) == 3 and parts[1] in ("T", "t", "W", "w"):
+                    sym = parts[2]
+                    if sym.startswith(".L"):
+                        continue
+                    prev = sym_to_tier.get(sym)
+                    if prev is not None and prev != tier:
+                        errors.append(f"Symbol '{sym}' defined in conflicting ISA tiers: {prev} vs {tier}")
+                        continue
+                    nsym = normalize_clone_name(sym)
+                    nprev = norm_to_tier.get(nsym)
+                    if nprev is not None and nprev != tier:
+                        errors.append(f"Symbol '{sym}' (canonical '{nsym}') defined in conflicting ISA tiers: {nprev} vs {tier}")
+                        continue
+                    sym_to_tier[sym] = tier
+                    norm_to_tier[nsym] = tier
+    return sym_to_tier
+
+
+def verify_x86_64_linked_elf(elf_path: Path) -> Optional[str]:
+    if not elf_path.is_file():
+        return f"linked ELF does not exist: {elf_path}"
+    raw = elf_path.read_bytes()[:20]
+    if len(raw) < 20 or raw[:4] != b"\x7fELF":
+        return f"not an ELF file: {elf_path}"
+    if raw[4] != 2 or raw[5] != 1:
+        return f"expected 64-bit little-endian ELF: {elf_path}"
+    e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+    if e_type not in (2, 3):  # ET_EXEC=2, ET_DYN=3
+        return f"expected ET_EXEC/ET_DYN linked ELF, got e_type={e_type} (ET_REL rejected)"
+    if e_machine != 62:  # EM_X86_64=62
+        return f"expected x86-64 linked ELF (EM_X86_64=62), got e_machine={e_machine}"
+    return None
+
+
+def audit_disassembly_by_symbol_tier(
+    label: str,
+    dis_text: str,
+    sym_to_tier: Dict[str, str],
+    errors: List[str],
+    *,
+    default_unmapped_tier: str = "BASELINE",
+    tier_flags: Optional[Dict[str, Set[str]]] = None,
+) -> Tuple[int, int]:
+    norm_to_tier: Dict[str, str] = {}
+    ambiguous_norms: Set[str] = set()
+    for k, t in sym_to_tier.items():
+        nk = normalize_clone_name(k)
+        prev = norm_to_tier.get(nk)
+        if prev is not None and prev != t:
+            ambiguous_norms.add(nk)
+            errors.append(f"{label}: ambiguous canonical symbol ownership for '{nk}': {prev} vs {t}")
+        else:
+            norm_to_tier[nk] = t
+
+    tf = tier_flags or {}
+    allow_avx2_aesni = "-maes" in tf.get("AVX2", set())
+    allow_avx512_aesni = "-maes" in tf.get("AVX512", set())
+    allow_avx512_vpclmul = "-mvpclmulqdq" in tf.get("AVX512", set())
+    allow_avx512_cd = "-mavx512cd" in (tf.get("AVX512", set()) | tf.get("AVX512_GFNI", set()))
+
+    cur_sec = ".text"
+    cur_sym = ""
+    insn_count = 0
+    leaks = 0
+    for line in dis_text.splitlines():
+        ms = X86_SEC_HDR_RE.match(line.strip())
+        if ms:
+            cur_sec = ms.group(1)
+            cur_sym = ""
+            continue
+        mh = X86_SYM_HDR_RE.match(line.strip())
+        if mh and "\t" not in line:
+            cur_sym = mh.group(1)
+            continue
+        if cur_sec.startswith(".plt") and cur_sym.endswith("@plt"):
+            continue
+        if cur_sym not in sym_to_tier:
+            if (cur_sym == "_init" and cur_sec == ".init") or (cur_sym == "_fini" and cur_sec == ".fini"):
+                continue
+            if cur_sym in CRT_TEXT_SKIP_SYMS and cur_sec == ".text":
+                continue
+        mi = X86_INSN_GNU_RE.match(line) or X86_INSN_LLVM_RE.match(line)
+        if not mi:
+            continue
+        hex_bytes = mi.group(2).strip().lower()
+        raw_code = mi.group(3).strip()
+        code = re.split(r"\s*(?:#|//)\s*", raw_code, maxsplit=1)[0].strip()
+        code = " ".join(code.split())
+        if not code:
+            continue
+        mnem = code.split()[0].lower()
+        insn_count += 1
+        tier = resolve_symbol_tier(cur_sym, sym_to_tier, norm_to_tier, ambiguous_norms, default_unmapped_tier)
+        reason = check_x86_single_insn(
+            tier,
+            mnem,
+            code,
+            hex_bytes,
+            is_x86_64=True,
+            allow_avx2_aesni=allow_avx2_aesni,
+            allow_avx512_aesni=allow_avx512_aesni,
+            allow_avx512_vpclmul=allow_avx512_vpclmul,
+            allow_avx512_cd=allow_avx512_cd,
+        )
+        if reason is not None:
+            leaks += 1
+            if leaks <= 5:
+                errors.append(f"{label}: {reason} in <{cur_sym}>: {line.strip()}")
+    return insn_count, leaks
+
+
+def audit_linked_elf(
+    elf_path: Path,
+    sym_to_tier: Dict[str, str],
+    tier_flags: Dict[str, Set[str]],
+    errors: List[str],
+    *,
+    is_library_so: bool,
+) -> int:
+    elf_err = verify_x86_64_linked_elf(elf_path)
+    if elf_err is not None:
+        errors.append(f"{elf_path.name}: {elf_err}")
+        return 0
+    objdump_bin = pick_tool("objdump", "llvm-objdump-20", "llvm-objdump")
+    dis = subprocess.run(
+        [objdump_bin, "-d", "-C", "--show-raw-insn", "--insn-width=16", str(elf_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    default_tier = "BASELINE" if is_library_so else "HOST_BASELINE"
+    insn_count, _ = audit_disassembly_by_symbol_tier(
+        elf_path.name,
+        dis,
+        sym_to_tier,
+        errors,
+        default_unmapped_tier=default_tier,
+        tier_flags=tier_flags,
+    )
+    if insn_count == 0:
+        errors.append(f"{elf_path.name}: decoded 0 machine instructions in linked ELF")
+    return insn_count
+
+
+# ============================================================================
+# 8. Assert-Free Built-In Self-Test Suite (Runs 100% Under python3 -O!)
+# ============================================================================
+
+def run_selftest() -> None:
+    failures: List[str] = []
+
+    def expect(cond: bool, msg: str) -> None:
+        if not cond:
+            failures.append(msg)
+
+    # 1. ARM64 baseline v8.0 vs runtime-gated neon_pmull fixtures
+    good_v80 = (
+        "0000000000000000 <neon_v80_ok>:\n"
+        "       0:\t0e210400\teor\tv0.16b, v0.16b, v1.16b\n"
+        "       4:\t0ee1e000\tpmull\tv0.8h, v0.8b, v1.8b\n"
+        "       8:\t4ee1e000\tpmull2\tv0.8h, v0.16b, v1.16b\n"
+        "       c:\t6dba7bfd\tstp\td8, d9, [sp, #-16]!\n"
+        "      10:\td65f03c0\tret\n"
+    )
+    m_ok, a_ok, _ = parse_disassembly_text(good_v80)
+    expect(not check_arm64_disassembly_rules("good_v80", m_ok, a_ok, allow_crypto_pmull_aes=False),
+           "good_v80 falsely rejected")
+
+    good_macho_v80 = (
+        "_neon_v80_macho_ok:\n"
+        "       0:\t0e210400\teor.16b\tv0, v0, v1\n"
+        "       4:\t0ee1e000\tpmull.8h\tv0, v0, v1\n"
+        "       8:\td65f03c0\tret\n"
+    )
+    m_mo, a_mo, _ = parse_disassembly_text(good_macho_v80)
+    expect(not check_arm64_disassembly_rules("good_macho_v80", m_mo, a_mo, allow_crypto_pmull_aes=False),
+           "good_macho_v80 falsely rejected")
+
+    # Crypto PMULL64 + AESE/AESMC must FAIL on neon_v80 and PASS on neon_pmull!
+    crypto_pmull_aes = (
+        "0000000000000000 <neon_pmull_ok>:\n"
+        "       0:\t0ee1e000\tpmull\tv0.1q, v0.1d, v1.1d\n"
+        "       4:\t4ee1e000\tpmull2\tv0.1q, v0.2d, v1.2d\n"
+        "       8:\t4e284820\taese\tv0.16b, v1.16b\n"
+        "       c:\t4e286800\taesmc\tv0.16b, v0.16b\n"
+        "      10:\td65f03c0\tret\n"
+    )
+    m_cr, a_cr, _ = parse_disassembly_text(crypto_pmull_aes)
+    expect(bool(check_arm64_disassembly_rules("v80_rejects_crypto", m_cr, a_cr, allow_crypto_pmull_aes=False)),
+           "neon_v80 failed to reject Crypto pmull.1q / aese")
+    expect(not check_arm64_disassembly_rules("pmull_allows_crypto", m_cr, a_cr, allow_crypto_pmull_aes=True),
+           "neon_pmull falsely rejected legitimate Crypto pmull.1q / aese / aesmc")
+
+    bad_arm_common = [
+        ("q_spill_fp", "0000000000000000 <f>:\n   0:\tadbf6fbc\tstp\tq28, q27, [x29, #-192]\n"),
+        ("q_spill_sp", "0000000000000000 <f>:\n   0:\t3d8007e0\tstr\tq0, [sp, #16]\n"),
+        ("q_spill_stnp", "0000000000000000 <f>:\n   0:\tac0007e0\tstnp\tq0, q1, [sp]\n"),
+        ("q_spill_st1", "0000000000000000 <f>:\n   0:\t4c007fe0\tst1\t{ v0.16b }, [sp]\n"),
+        ("macho_eor3", "_f:\n       0:\tce020820\teor3.16b\tv0, v1, v2, v3\n"),
+        ("sha3_xar", "0000000000000000 <f>:\n   0:\tce821c20\txar\tv0.2d, v1.2d, v2.2d, #7\n"),
+        ("fp16_vec", "0000000000000000 <f>:\n   0:\t0e411400\tfadd\tv0.8h, v0.8h, v1.8h\n"),
+        ("fp16_scalar_h", "0000000000000000 <f>:\n   0:\t1e612800\tfadd\th0, h1, h2\n"),
+        ("sve_zreg", "0000000000000000 <f>:\n   0:\t04a13000\teor\tz0.d, z0.d, z1.d\n"),
+        ("sme_addsvl", "0000000000000000 <f>:\n   0:\t04215820\taddsvl\tx0, x1, #1\n"),
+        ("lse_cas", "0000000000000000 <f>:\n   0:\t88a17c02\tcas\tw1, w2, [x0]\n"),
+        ("llvm_unknown", "0000000000000000 <f>:\n       0: 00000000     \t<unknown>\n"),
+        ("gnu_dot_inst", "0000000000000000 <f>:\n   0:\t00000000\t.inst\t0x00000000\n"),
+    ]
+    for name, txt in bad_arm_common:
+        mn, asmt, _ = parse_disassembly_text(txt)
+        expect(bool(check_arm64_disassembly_rules(name, mn, asmt, allow_crypto_pmull_aes=False)),
+               f"neon_v80 missed forbidden fixture '{name}'")
+        expect(bool(check_arm64_disassembly_rules(name, mn, asmt, allow_crypto_pmull_aes=True)),
+               f"neon_pmull missed forbidden fixture '{name}'")
+
+    # 2. x86-64 per-tier isolation (BASELINE, SCALAR, SSSE3, AVX2, AVX2_GFNI, AVX512, AVX512_GFNI)
+    expect(check_x86_single_insn("BASELINE", "pshufb", "pshufb %xmm1, %xmm0", "66 0f 38 00 c1") is not None,
+           "BASELINE missed pshufb")
+    expect(check_x86_single_insn("SCALAR", "popcntq", "popcntq %rax, %rbx", "f3 48 0f b8 d8") is not None,
+           "SCALAR missed popcntq")
+    expect(check_x86_single_insn("SCALAR", "movq", "movq %rax, %rbx", "48 89 c3") is None,
+           "SCALAR falsely rejected movq")
+    expect(check_x86_single_insn("SSSE3", "pclmulqdq", "pclmulqdq $0x0, %xmm1, %xmm0", "66 0f 3a 44 c1 00") is None,
+           "SSSE3 falsely rejected 128b pclmulqdq")
+    expect(check_x86_single_insn("SSSE3", "aesenc", "aesenc %xmm1, %xmm0", "66 0f 38 dc c1") is not None,
+           "SSSE3 missed aesenc")
+    expect(check_x86_single_insn("SSSE3", "vpxor", "vpxor %xmm1, %xmm0, %xmm0", "c5 f9 ef c1") is not None,
+           "SSSE3 missed VEX vpxor")
+    expect(check_x86_single_insn("AVX2", "vpclmulqdq", "vpclmulqdq $0x0, %xmm1, %xmm0, %xmm2", "c4 e3 79 44 d1 00") is None,
+           "AVX2 falsely rejected 128b vpclmulqdq")
+    expect(check_x86_single_insn("AVX2", "vpclmulqdq", "vpclmulqdq $0x0, %ymm1, %ymm0, %ymm2", "c4 e3 7d 44 d1 00") is not None,
+           "AVX2 missed 256b vpclmulqdq")
+    expect(check_x86_single_insn("AVX2", "vaesenc", "vaesenc %xmm1, %xmm0, %xmm0", "c4 e2 79 dc c1", allow_avx2_aesni=True) is None,
+           "AVX2+aes falsely rejected 128b vaesenc")
+    expect(check_x86_single_insn("AVX2", "vaesenc", "vaesenc %xmm1, %xmm0, %xmm0", "c4 e2 79 dc c1", allow_avx2_aesni=False) is not None,
+           "AVX2(-no-aes) missed 128b vaesenc")
+    expect(check_x86_single_insn("AVX2", "vaesenc", "vaesenc %ymm1, %ymm0, %ymm0", "c4 e2 7d dc c1", allow_avx2_aesni=True) is not None,
+           "AVX2+aes missed 256b VAES")
+    expect(check_x86_single_insn("AVX2", "vpternlogd", "vpternlogd $0x96, %ymm2, %ymm1, %ymm0", "62 f3 75 28 25 c2 96") is not None,
+           "AVX2 missed EVEX vpternlogd")
+    expect(check_x86_single_insn("AVX2_GFNI", "vgf2p8affineqb", "vgf2p8affineqb $0x0, %ymm1, %ymm0, %ymm2", "c4 e3 fd ce d1 00") is None,
+           "AVX2_GFNI falsely rejected 256b vgf2p8affineqb")
+    expect(check_x86_single_insn("AVX2_GFNI", "vaesenc", "vaesenc %ymm1, %ymm0, %ymm0", "c4 e2 7d dc c1") is None,
+           "AVX2_GFNI falsely rejected 256b vaesenc")
+    expect(check_x86_single_insn("AVX2_GFNI", "vgf2p8mulb", "vgf2p8mulb %ymm1, %ymm0, %ymm2", "c4 e2 7d cf d1") is not None,
+           "AVX2_GFNI missed forbidden GF(2^8) vgf2p8mulb")
+    expect(check_x86_single_insn("AVX2_GFNI", "kmovw", "kmovw %eax, %k1", "c5 f8 92 c8") is not None,
+           "AVX2_GFNI missed standalone kmovw")
+    expect(check_x86_single_insn("AVX512", "vgf2p8affineqb", "vgf2p8affineqb $0x0, %zmm1, %zmm0, %zmm2", "62 f3 fd 48 ce d1 00") is not None,
+           "AVX512 missed GFNI leak")
+    expect(check_x86_single_insn("AVX512", "vaesenc", "vaesenc %zmm1, %zmm0, %zmm0", "62 f2 7d 48 dc c1", allow_avx512_aesni=True) is not None,
+           "AVX512 missed 512b VAES leak")
+    expect(check_x86_single_insn("AVX512", "vaesenc", "vaesenc %xmm1, %xmm0, %xmm0", "c4 e2 79 dc c1", allow_avx512_aesni=True) is None,
+           "AVX512+aes falsely rejected 128b AES-NI vaesenc")
+    expect(check_x86_single_insn("AVX512", "vaesenc", "vaesenc %xmm1, %xmm0, %xmm0", "c4 e2 79 dc c1", allow_avx512_aesni=False) is not None,
+           "AVX512(-no-aes) missed 128b vaesenc")
+    expect(check_x86_single_insn("AVX512", "vplzcntq", "vplzcntq %zmm0, %zmm1", "62 f2 fd 48 44 c8", allow_avx512_cd=False) is not None,
+           "AVX512(-no-cd) missed vplzcntq")
+    expect(check_x86_single_insn("AVX512", "vplzcntq", "vplzcntq %zmm0, %zmm1", "62 f2 fd 48 44 c8", allow_avx512_cd=True) is None,
+           "AVX512+cd falsely rejected vplzcntq")
+    expect(check_x86_single_insn("AVX512_GFNI", "vgf2p8affineinvqb", "vgf2p8affineinvqb $0x0, %zmm1, %zmm0, %zmm2", "62 f3 fd 48 cf d1 00") is not None,
+           "AVX512_GFNI missed vgf2p8affineinvqb")
+    expect(check_x86_single_insn("AVX512_GFNI", "vp2intersectd", "vp2intersectd %zmm1, %zmm0, %k0", "62 f2 7f 48 68 c1") is not None,
+           "AVX512_GFNI missed post-IceLake vp2intersectd")
+
+    # 3. Greedy C++ template symbol header + hot-loop ZMM stack spill fixtures
+    tmpl_dis = (
+        "0000000000000000 <ocelot::detail::gf64_mul_batch<8u>(unsigned long*)>:\n"
+        "       0:\t48 89 e5\tmovq %rsp,%rbp\n"
+        "      10:\t62 f1 7d 48 ef c1\tvpxorq %zmm1,%zmm2,%zmm0\n"
+        "      18:\t62 f1 6d 48 ef eb\tvpxorq %zmm3,%zmm4,%zmm5\n"
+        "      20:\t62 f1 fd 48 7f 6c 24 01\tvmovdqa64 %zmm5,0x40(%rsp)\n"
+        "      28:\t75 e6\tjne 10 <ocelot::detail::gf64_mul_batch<8u>(unsigned long*)+0x10>\n"
+    )
+    pf_tmpl = parse_x86_disassembly_funcs(tmpl_dis)
+    expect(len(pf_tmpl) == 1 and pf_tmpl[0][0] == "ocelot::detail::gf64_mul_batch<8u>(unsigned long*)",
+           f"template header truncated: {pf_tmpl[0][0] if pf_tmpl else None}")
+    expect(len(scan_avx512_hot_loop_zmm_spills(pf_tmpl)) == 1, "missed ZMM stack spill in template function")
+
+    non_fp_rbp_dis = (
+        "0000000000000000 <clang_rbp_ptr>:\n"
+        "       0:\t48 89 6c 24 c8\tmovq %rbp,-0x38(%rsp)\n"
+        "       5:\t48 8b 6c 24 38\tmov 0x38(%rsp),%rbp\n"
+        "      10:\t62 f1 7d 48 ef c1\tvpxorq %zmm1,%zmm2,%zmm0\n"
+        "      18:\t62 f1 6d 48 ef eb\tvpxorq %zmm3,%zmm4,%zmm5\n"
+        "      20:\t62 f1 fd 48 7f 45 00\tvmovdqa64 %zmm0,0x0(%rbp)\n"
+        "      28:\t75 e6\tjne 10 <clang_rbp_ptr+0x10>\n"
+    )
+    expect(not scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(non_fp_rbp_dis)),
+           "callee-save rbp stack-arg pointer store falsely flagged as ZMM spill")
+
+    # 4. WASM SIMD128 parser fixtures
+    good_wasm = (
+        "00000001 <wasm_gf64_mul>:\n"
+        "       2: 20 00        \tlocal.get\t0\n"
+        "       4: fd 00 00 00  \tv128.load\t0\n"
+        "       8: fd 16        \ti8x16.swizzle\n"
+        "       a: fd 51        \tv128.xor\n"
+        "       c: 0b           \tend\n"
+    )
+    expect(not check_wasm_simd128_disassembly_rules("good_wasm", good_wasm), "good_wasm falsely rejected")
+    no_simd_wasm = "00000001 <f>:\n   2: 20 00 \tlocal.get\t0\n   4: 0b \tend\n"
+    expect(bool(check_wasm_simd128_disassembly_rules("no_simd_wasm", no_simd_wasm)), "no_simd_wasm not caught")
+
+    # 5. Stack-usage (.su) parser fixtures
+    expect(not parse_su_text("ok.su", "src/a.cpp:10:1:void f()\t4096\tstatic\n", 12288), "4096 B .su falsely rejected")
+    expect(not parse_su_text("ok_b.su", "src/a.cpp:10:1:void f()\t512\tdynamic,bounded\n", 12288), "512 B dynamic,bounded .su falsely rejected")
+    expect(bool(parse_su_text("big.su", "src/a.cpp:10:1:void f()\t16384\tstatic\n", 12288)), "16384 B .su not caught")
+    expect(bool(parse_su_text("big_b.su", "src/a.cpp:10:1:void f()\t16384\tdynamic,bounded\n", 12288)), "16384 B dynamic,bounded .su not caught")
+    expect(bool(parse_su_text("dyn.su", "src/a.cpp:10:1:void f()\t128\tdynamic\n", 12288)), "unbounded dynamic .su not caught")
+
+    # 6. Frozen 30-export ELF readelf --dyn-syms / -V + Mach-O + ocelot.map fixtures
+    sorted_30 = sorted(FROZEN_OCELOT_1_0_EXPORTS)
+    dynsym_lines = ["   0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND "]
+    versym_entries = ["0 (*local*)"]
+    for idx, s in enumerate(sorted_30, start=1):
+        dynsym_lines.append(f"   {idx}: 0000000000001000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_1.0")
+        versym_entries.append(f"2 (OCELOT_1.0)")
+    ver_lines = [
+        "Version symbols section '.gnu.version' contains 31 entries:",
+        " Addr: 0x0000000000000500  Offset: 0x000500  Link: 4 (.dynsym)",
+    ]
+    for off in range(0, len(versym_entries), 4):
+        ver_lines.append(f"  {off:03x}:   " + "   ".join(versym_entries[off:off + 4]))
+    ver_lines.extend([
+        "Version definition section '.gnu.version_d' contains 2 entries:",
+        "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: libocelot.so.1",
+        "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: OCELOT_1.0",
+    ])
+    got, non_oc, bad_u, ok_vd, v_errs = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(ver_lines))
+    expect(got == FROZEN_OCELOT_1_0_EXPORTS and not non_oc and not bad_u and ok_vd and not v_errs,
+           f"valid 30-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
+
+    # Missing verdef must fail
+    _, _, _, ok_vd_no, v_errs_no = parse_shared_readelf("\n".join(dynsym_lines), "")
+    expect(not ok_vd_no and bool(v_errs_no), "missing .gnu.version_d was not rejected")
+
+    # Hidden @OCELOT_1.0 + forbidden __cxa_throw must fail
+    bad_dynsym = "\n".join(dynsym_lines) + (
+        "\n  31: 0000000000002000    16 FUNC    GLOBAL DEFAULT   12 ocelot_extra@OCELOT_1.0"
+        "\n  32: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND __cxa_throw"
+    )
+    _, non_oc_b, bad_u_b, _, _ = parse_shared_readelf(bad_dynsym, "\n".join(ver_lines))
+    expect(bool(non_oc_b) and "__cxa_throw" in bad_u_b, "hidden export / __cxa_throw not rejected")
+
+    # Mach-O nm -gU
+    macho_txt = "\n".join(f"0000000000001000 T _{s}" for s in sorted_30)
+    mo_syms, mo_errs = parse_macho_nm_exports(macho_txt)
+    expect(not mo_errs and mo_syms == FROZEN_OCELOT_1_0_EXPORTS, f"Mach-O export parser failed: {mo_errs}")
+
+    # ocelot.map wildcard & drift check + @rsp -march=native check
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        wild_map = td_p / "wild.map"
+        wild_map.write_text("OCELOT_1.0 {\n  global:\n    ocelot_*;\n  local:\n    *;\n};\n", encoding="utf-8")
+        _, w_errs = parse_expected_map_symbols(wild_map)
+        expect(bool(w_errs), "wildcard in ocelot.map global: was not rejected")
+
+        rsp_f = td_p / "flags.rsp"
+        rsp_f.write_text("-std=c++20 -fno-exceptions -fno-rtti -fno-lto -march=native\n", encoding="utf-8")
+        cc_f = td_p / "compile_commands.json"
+        cc_f.write_text(
+            json.dumps([{
+                "directory": td,
+                "file": "/repo/src/ocelot_api.cpp",
+                "command": "clang++ @flags.rsp -o ocelot_api.cpp.o -c /repo/src/ocelot_api.cpp",
+            }]),
+            encoding="utf-8",
+        )
+        _, _, cc_errs = audit_compile_commands(td_p)
+        expect(any("-march=native" in e for e in cc_errs), f"missed -march=native inside @rsp: {cc_errs}")
+
+    # 7. Linked-ELF clone-suffix tier resolution fixture
+    dis_linked = (
+        "Disassembly of section .text:\n"
+        "0000000000001000 <ocelot_api_version>:\n"
+        "    1000:\t48 89 c0\tmovq %rax,%rax\n"
+        "0000000000001100 <ocelot_avx2_gf64.cold>:\n"
+        "    1100:\tc5 f9 ef c1\tvpxor %xmm1,%xmm0,%xmm0\n"
+        "0000000000001200 <ocelot_api_version.part.0>:\n"
+        "    1200:\tc5 f9 ef c1\tvpxor %xmm1,%xmm0,%xmm0\n"
+    )
+    lnk_errs: List[str] = []
+    audit_disassembly_by_symbol_tier(
+        "test.so",
+        dis_linked,
+        {"ocelot_api_version": "BASELINE", "ocelot_avx2_gf64": "AVX2"},
+        lnk_errs,
+        default_unmapped_tier="BASELINE",
+    )
+    expect(len(lnk_errs) == 1 and "ocelot_api_version.part.0" in lnk_errs[0],
+           f"linked-ELF clone resolution unexpected errors: {lnk_errs}")
+
+    # 8. Real encoded EM_AARCH64 ELF negative fixture via llvm-objdump (when installed)
+    if shutil.which("llvm-objdump-20") or shutil.which("llvm-objdump"):
+        with tempfile.TemporaryDirectory() as td_arm:
+            for idx_op, word in enumerate((0x04215820, 0x04BF5820, 0x1EE70000, 0x1E68C020)):
+                text_bytes = struct.pack("<I", word)
+                shstrtab = b"\x00.text\x00.shstrtab\x00.symtab\x00.strtab\x00"
+                shstrtab_pad = shstrtab + (b"\x00" * ((8 - (len(shstrtab) % 8)) % 8))
+                strtab = b"\x00bad_post_v80\x00"
+                strtab_pad = strtab + (b"\x00" * ((8 - (len(strtab) % 8)) % 8))
+                symtab = struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0) + struct.pack("<IBBHQQ", 1, 0x12, 0, 1, 0, 4)
+                off_text = 64
+                off_shstr = off_text + 4
+                off_str = off_shstr + len(shstrtab_pad)
+                off_sym = off_str + len(strtab_pad)
+                off_shdr = off_sym + len(symtab)
+                e_ident = b"\x7fELF\x02\x01\x01\x00" + (b"\x00" * 8)
+                ehdr = e_ident + struct.pack("<HHIQQQIHHHHHH", 1, 183, 1, 0, 0, off_shdr, 0, 64, 0, 0, 64, 5, 2)
+
+                def shdr(name: int, stype: int, flags: int, addr: int, offset: int, size: int,
+                         link: int, info: int, align: int, entsize: int) -> bytes:
+                    return struct.pack("<IIQQQQIIQQ", name, stype, flags, addr, offset, size, link, info, align, entsize)
+
+                shdrs = (
+                    shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                    + shdr(1, 1, 6, 0, off_text, 4, 0, 0, 4, 0)
+                    + shdr(7, 3, 0, 0, off_shstr, len(shstrtab), 0, 0, 1, 0)
+                    + shdr(25, 3, 0, 0, off_str, len(strtab), 0, 0, 1, 0)
+                    + shdr(17, 2, 0, 0, off_sym, len(symtab), 3, 1, 8, 24)
+                )
+                elf_p = Path(td_arm) / f"post_v80_neg_{idx_op}.o"
+                elf_p.write_bytes(ehdr + text_bytes + shstrtab_pad + strtab_pad + symtab + shdrs)
+                errs_elf = audit_arm64_obj(elf_p, allow_crypto_pmull_aes=False)
+                expect(bool(errs_elf), f"Encoded AArch64 ELF negative fixture #{idx_op} (0x{word:08x}) was NOT caught!")
+
+    if failures:
+        raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))
+
+
+# ============================================================================
+# 9. CLI Entrypoint
+# ============================================================================
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    run_selftest()
+
+    ap = argparse.ArgumentParser(
+        description="Audit Ocelot 7-ISA per-TU isolation, .su stack ceiling, Hooks-OFF, linked ELFs & 30-symbol OCELOT_1.0 ABI."
+    )
+    ap.add_argument("build_dir_pos", nargs="?", type=Path, help="Optional positional CMake build directory.")
+    ap.add_argument("--build-dir", default=None, type=Path, help="CMake build directory.")
+    ap.add_argument(
+        "--source-dir",
+        default=Path(__file__).resolve().parent.parent,
+        type=Path,
+        help="Ocelot repository root (default: parent of script directory).",
+    )
+    ap.add_argument("--shared-lib", default=None, type=Path, help="Explicit libocelot.so / .dylib path.")
+    ap.add_argument("--require-shared", action="store_true", help="Fail if shared library is missing.")
+    ap.add_argument("--hooks-off", action="store_true", help="Fail if any test-hook symbol exists in library artifacts.")
+    ap.add_argument("--check-linked-elfs", action="store_true", help="Disassemble libocelot.so & linked test ELFs per symbol tier.")
+    ap.add_argument("--linked-elf", action="append", default=[], type=Path, help="Extra linked ELF to audit (implies --check-linked-elfs).")
+    ap.add_argument("--arm64-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A NEON .o to audit.")
+    ap.add_argument("--arm64-baseline-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A core/scalar .o to audit.")
+    ap.add_argument("--arm64-pmull-obj", action="append", default=[], type=Path, help="Runtime-gated ARM64 +crypto PMULL/AES .o to audit.")
+    ap.add_argument("--wasm-obj", action="append", default=[], type=Path, help="Cross-compiled wasm32 SIMD128 .o to audit.")
+    ap.add_argument("--max-stack-bytes", default=12288, type=int, help="Maximum allowed .su stack frame bytes (default 12288).")
+    ap.add_argument("--selftest-only", "--self-test", dest="selftest_only", action="store_true", help="Run built-in self-tests only.")
+    args = ap.parse_args(argv)
+
+    if args.selftest_only:
+        print(
+            "PASS: audit_isa.py 7-ISA (x86-64/ARMv8.0-A/ARM64-PMULL/WASM-SIMD128), EVEX/VEX/opmask, "
+            "ZMM/Q-spill, pure-binary GFNI, .su stack ceiling, linked-ELF, @rsp/-march=native & "
+            "frozen 30-export OCELOT_1.0 ELF/Mach-O ABI self-tests passed."
+        )
+        return 0
+
+    build_dir = args.build_dir or args.build_dir_pos
+    if (
+        build_dir is None
+        and not args.arm64_obj
+        and not args.arm64_baseline_obj
+        and not args.arm64_pmull_obj
+        and not args.wasm_obj
+        and args.shared_lib is None
+    ):
+        ap.error("must specify --build-dir (or positional build_dir), --shared-lib, --arm64-obj, --arm64-pmull-obj, and/or --wasm-obj")
+
+    errs: List[str] = []
+    n_objs = 0
+    verified_cc = False
+    verified_shared = False
+    verified_hooks = 0
+    verified_linked = 0
+    n_exports = 0
+    objs_by_tier: Dict[str, List[Path]] = {}
+    tier_flags: Dict[str, Set[str]] = {}
+    so_path: Optional[Path] = args.shared_lib
+
+    if build_dir is not None:
+        exp_objs, obj_flags, cc_errs = audit_compile_commands(build_dir)
+        errs.extend(cc_errs)
+        verified_cc = not cc_errs
+        n_b, objs_by_tier, tier_flags, obj_errs = audit_objects(
+            build_dir, exp_objs, obj_flags, max_stack_bytes=args.max_stack_bytes
+        )
+        n_objs += n_b
+        errs.extend(obj_errs)
+
+        if so_path is None:
+            cands = [
+                p for p in (
+                    list(sorted(build_dir.glob("libocelot.so*")))
+                    + list(sorted(build_dir.glob("libocelot*.dylib")))
+                )
+                if p.is_file() or p.is_symlink()
+            ]
+            if cands:
+                so_path = cands[0]
+
+        if args.hooks_off:
+            hook_arts: List[Path] = []
+            for p in list(sorted(build_dir.glob("libocelot*.a"))) + ([so_path] if so_path else []):
+                if p and p.exists():
+                    hook_arts.append(p)
+            n_h, h_errs = audit_hooks_off_symbols(hook_arts)
+            verified_hooks += n_h
+            errs.extend(h_errs)
+
+    if so_path is not None:
+        if not so_path.exists():
+            errs.append(f"Explicit --shared-lib {so_path} does not exist")
+        else:
+            n_exports, s_errs = audit_shared_lib(so_path, args.source_dir)
+            errs.extend(s_errs)
+            verified_shared = True
+    elif args.require_shared:
+        errs.append(f"--require-shared specified, but no libocelot.so* / .dylib found in {build_dir}")
+
+    if args.check_linked_elfs or args.linked_elf:
+        sym_to_tier = build_symbol_tier_map(objs_by_tier, errs)
+        linked_targets: List[Tuple[Path, bool]] = []
+        if so_path is not None and so_path.exists() and so_path.read_bytes()[:4] == b"\x7fELF":
+            linked_targets.append((so_path, True))
+        if build_dir is not None:
+            for cand in sorted(build_dir.glob("test_*")):
+                if cand.is_file() and cand.stat().st_mode & 0o111 and cand.read_bytes()[:4] == b"\x7fELF":
+                    linked_targets.append((cand, False))
+        for extra in args.linked_elf:
+            linked_targets.append((extra, extra.suffix == ".so" or ".so." in extra.name))
+        if not linked_targets:
+            errs.append("--check-linked-elfs specified, but 0 linked ELF binaries were discovered")
+        else:
+            seen_lnk: Set[Path] = set()
+            for lp, is_so in linked_targets:
+                rlp = lp.resolve()
+                if rlp in seen_lnk:
+                    continue
+                seen_lnk.add(rlp)
+                audit_linked_elf(lp, sym_to_tier, tier_flags, errs, is_library_so=is_so)
+                verified_linked += 1
+
+    for arm_obj in args.arm64_obj:
+        n_objs += 1
+        errs.extend(audit_arm64_obj(arm_obj, allow_crypto_pmull_aes=False, check_q_spills=True))
+    for arm_base in args.arm64_baseline_obj:
+        n_objs += 1
+        errs.extend(audit_arm64_obj(arm_base, allow_crypto_pmull_aes=False, check_q_spills=True))
+    for arm_pmull in args.arm64_pmull_obj:
+        n_objs += 1
+        errs.extend(audit_arm64_obj(arm_pmull, allow_crypto_pmull_aes=True, check_q_spills=True))
+    for wasm_obj in args.wasm_obj:
+        n_objs += 1
+        errs.extend(audit_wasm_obj(wasm_obj, require_simd_ops=True))
+
+    if args.require_shared and not verified_shared:
+        errs.append("--require-shared specified, but no shared library was audited")
+
+    if errs:
+        for e in errs:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+    parts: List[str] = []
+    if n_objs > 0:
+        parts.append(f"audited {n_objs} object(s) (0 ISA/VEX/EVEX/opmask leaks, 0 ZMM/Q spills, 0 GF8 GFNI, 0 .init_array/COMDAT/weak-FUNC, .su <= {args.max_stack_bytes} B)")
+    if verified_cc:
+        parts.append("compile_commands verified (-fno-exceptions -fno-rtti -fno-lto, 0 -march=native)")
+    if verified_hooks > 0:
+        parts.append(f"hooks-off verified ({verified_hooks} artifact(s))")
+    if verified_shared:
+        parts.append(f"shared-lib ABI verified ({n_exports}/30 @@OCELOT_1.0 exports)")
+    if verified_linked > 0:
+        parts.append(f"linked-ELF per-symbol ISA verified ({verified_linked} binary/binaries)")
+
+    print("PASS: " + "; ".join(parts) + ".")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

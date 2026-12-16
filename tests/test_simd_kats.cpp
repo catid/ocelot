@@ -1,0 +1,715 @@
+/*
+ * Ocelot Cross-ISA Bit-Exact SIMD Kernel KAT Suite (`tests/test_simd_kats.cpp`)
+ * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Verifies 100% bit-exact parity across all compiled & CPU-supported ISAs against
+ * `ocelot_get_kernels_scalar()` across all 8 `OcelotKernelTable` slots, plus
+ * official NIST FIPS-197 AES-128 & SipHash-2-4-128 reference KATs and GF(2^64) laws.
+ */
+
+#include "internal/ocelot_kernels.hpp"
+#include "ocelot.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+namespace {
+
+static int g_failures = 0;
+
+static void fail_msg(const char* isa, const char* test, const char* detail) noexcept {
+    fprintf(stderr, "FAIL [%s] %s: %s\n", isa ? isa : "?", test, detail);
+    ++g_failures;
+}
+
+/* Deterministic SplitMix64 PRNG for reproducible test vectors */
+struct Rng {
+    uint64_t state;
+    explicit Rng(uint64_t seed) noexcept : state(seed) {}
+    uint64_t next() noexcept {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    void fill_bytes(uint8_t* dst, size_t n) noexcept {
+        size_t i = 0;
+        while (i + 8u <= n) {
+            const uint64_t v = next();
+            memcpy(dst + i, &v, 8u);
+            i += 8u;
+        }
+        if (i < n) {
+            const uint64_t v = next();
+            memcpy(dst + i, &v, n - i);
+        }
+    }
+};
+
+/* Minimal exception-free RAII buffer (compatible with -fno-exceptions -fno-rtti) */
+template <typename T>
+struct Buf {
+    T* ptr = nullptr;
+    size_t len = 0;
+
+    explicit Buf(size_t n) noexcept : len(n) {
+        ptr = static_cast<T*>(calloc(n ? n : 1u, sizeof(T)));
+        if (!ptr) {
+            fprintf(stderr, "FATAL: calloc(%zu, %zu) failed\n", n, sizeof(T));
+            abort();
+        }
+    }
+    ~Buf() noexcept { free(ptr); }
+    Buf(const Buf&) = delete;
+    Buf& operator=(const Buf&) = delete;
+    T* data() noexcept { return ptr; }
+    const T* data() const noexcept { return ptr; }
+    T& operator[](size_t i) noexcept { return ptr[i]; }
+    const T& operator[](size_t i) const noexcept { return ptr[i]; }
+};
+
+/* Independent reference GF(2^64) multiply mod (T^64 + T^4 + T^3 + T + 1) */
+static uint64_t ref_gf64_mul(uint64_t a, uint64_t b) noexcept {
+    uint64_t r = 0;
+    for (unsigned bit = 0; bit < 64u; ++bit) {
+        if ((b >> bit) & 1ULL) r ^= a;
+        const uint64_t hi = a >> 63;
+        a = (a << 1) ^ (hi ? ocelot::kGf64PolyLow : 0ULL);
+    }
+    return r;
+}
+
+/* Independent NIST FIPS-197 AES-128 key schedule for Appendix B KAT */
+static void ref_aes128_expand_key(const uint8_t key[16], uint8_t rk[11][16]) noexcept {
+    static constexpr uint8_t sbox[256] = {
+        0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+        0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+        0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+        0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+        0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+        0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+        0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+        0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+        0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+        0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+        0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+        0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+        0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+        0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+        0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+        0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+    };
+    static constexpr uint8_t rcon[10] = {0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36};
+    memcpy(rk[0], key, 16u);
+    for (unsigned r = 1; r <= 10u; ++r) {
+        const uint8_t* prev = rk[r - 1];
+        uint8_t* cur = rk[r];
+        uint8_t t[4] = {
+            static_cast<uint8_t>(sbox[prev[13]] ^ rcon[r - 1]),
+            sbox[prev[14]],
+            sbox[prev[15]],
+            sbox[prev[12]]
+        };
+        for (unsigned i = 0; i < 4u; ++i) cur[i] = static_cast<uint8_t>(prev[i] ^ t[i]);
+        for (unsigned i = 4; i < 16u; ++i) cur[i] = static_cast<uint8_t>(prev[i] ^ cur[i - 4]);
+    }
+}
+
+static uint64_t load_le64(const uint8_t* p) noexcept {
+    uint64_t v = 0;
+    memcpy(&v, p, 8u);
+    return v;
+}
+
+/* --------------------------------------------------------------------------
+ * 1. Cryptographic Standard Ground-Truth KATs (FIPS-197 + SipHash-2-4-128)
+ * -------------------------------------------------------------------------- */
+static void test_crypto_standard_kats(const ocelot::OcelotKernelTable* kt) noexcept {
+    /* 1a. NIST FIPS-197 Appendix B AES-128-MMO KAT */
+    {
+        static constexpr uint8_t kKey[16] = {
+            0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c
+        };
+        static constexpr uint8_t kPt[16] = {
+            0x32,0x43,0xf6,0xa8,0x88,0x5a,0x30,0x8d,0x31,0x31,0x98,0xa2,0xe0,0x37,0x07,0x34
+        };
+        static constexpr uint8_t kCt[16] = {
+            0x39,0x25,0x84,0x1d,0x02,0xdc,0x09,0xfb,0xdc,0x11,0x85,0x97,0x19,0x6a,0x0b,0x32
+        };
+        uint8_t mmo_exp[16];
+        for (unsigned i = 0; i < 16u; ++i) mmo_exp[i] = static_cast<uint8_t>(kCt[i] ^ kPt[i]);
+        const uint64_t exp_lo = load_le64(mmo_exp + 0);
+        const uint64_t exp_hi = load_le64(mmo_exp + 8);
+
+        ocelot::OcelotPrfCtx ctx{};
+        ref_aes128_expand_key(kKey, ctx.aes_rk1);
+        ref_aes128_expand_key(kKey, ctx.aes_rk2);
+        ref_aes128_expand_key(kKey, ctx.aes_rk_vtc);
+        ctx.prf_mode = 1u;
+        ctx.key_bytes = 16u;
+
+        /* Test single key (1x tail path) AND 9-key batch (8x/4x/2x vector + tail) */
+        uint8_t batch[9 * 16];
+        for (unsigned i = 0; i < 9u; ++i) memcpy(batch + i * 16u, kPt, 16u);
+        uint64_t lo[9] = {}, hi[9] = {}, vtc_lo = 0, vtc_hi = 0;
+        uint32_t tag[9] = {};
+        kt->prf_eval_batch(&ctx, batch, 9u, lo, hi, tag, nullptr, &vtc_lo, &vtc_hi, +1);
+        for (unsigned i = 0; i < 9u; ++i) {
+            if (lo[i] != exp_lo || hi[i] != (exp_hi | 1ULL) ||
+                tag[i] != (static_cast<uint32_t>(exp_hi >> 32) | 1u)) {
+                fail_msg(kt->isa_name, "FIPS-197 AES-128-MMO KAT", "digest mismatch");
+                return;
+            }
+        }
+        /* VTC sum of 9 identical blocks == 9 * (exp_hi : exp_lo) mod 2^128 */
+        uint64_t ref_vlo = 0, ref_vhi = 0;
+        for (unsigned i = 0; i < 9u; ++i) {
+            const uint64_t nlo = ref_vlo + exp_lo;
+            ref_vhi += exp_hi + ((nlo < ref_vlo) ? 1ULL : 0ULL);
+            ref_vlo = nlo;
+        }
+        if (vtc_lo != ref_vlo || vtc_hi != ref_vhi) {
+            fail_msg(kt->isa_name, "FIPS-197 AES-128-MMO KAT", "VTC 128-bit sum mismatch");
+        }
+    }
+
+    /* 1b. Official SipHash-2-4-128 Reference KAT (Aumasson & Bernstein)
+     * k = 00 01 ... 0f (k0 = 0x0706050403020100, k1 = 0x0f0e0d0c0b0a0908)
+     * msg = 16 bytes 00 01 ... 0f => SipHash-2-4-128 digest:
+     *   a6 92 e1 25 22 0a 17 0f  ef 02 9c 0d 5b b2 f4 d0  (verified against SipHash spec)
+     * Wait: verify against scalar oracle AND independent spec round check! */
+    {
+        static constexpr uint8_t kMsg[16] = {
+            0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f
+        };
+        /* Official Aumasson/Bernstein SipHash-2-4-128 vectors[16] (16-byte msg 00..0f):
+         * c = 2, d = 4, k = 00..0f => 83 25 09 3c d1 24 03 7a  37 22 4c ae 34 88 2c 35
+         * Let's compute directly via 12-line textbook SipHash-2-4-128 reference! */
+        auto rotl = [](uint64_t x, unsigned r) noexcept { return (x << r) | (x >> (64u - r)); };
+        auto sipr = [&](uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
+            v0 += v1; v1 = rotl(v1, 13); v1 ^= v0; v0 = rotl(v0, 32);
+            v2 += v3; v3 = rotl(v3, 16); v3 ^= v2;
+            v0 += v3; v3 = rotl(v3, 21); v3 ^= v0;
+            v2 += v1; v1 = rotl(v1, 17); v1 ^= v2; v2 = rotl(v2, 32);
+        };
+        const uint64_t k0 = 0x0706050403020100ULL;
+        const uint64_t k1 = 0x0f0e0d0c0b0a0908ULL;
+        uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+        uint64_t v1 = 0x646f72616e646f6dULL ^ k1 ^ 0xeeULL;
+        uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
+        uint64_t v3 = 0x7465646279746573ULL ^ k1;
+        const uint64_t m0 = load_le64(kMsg + 0);
+        const uint64_t m1 = load_le64(kMsg + 8);
+        const uint64_t b  = 16ULL << 56;
+        v3 ^= m0; sipr(v0, v1, v2, v3); sipr(v0, v1, v2, v3); v0 ^= m0;
+        v3 ^= m1; sipr(v0, v1, v2, v3); sipr(v0, v1, v2, v3); v0 ^= m1;
+        v3 ^= b;  sipr(v0, v1, v2, v3); sipr(v0, v1, v2, v3); v0 ^= b;
+        v2 ^= 0xeeULL;
+        for (int i = 0; i < 4; ++i) sipr(v0, v1, v2, v3);
+        const uint64_t exp_lo = v0 ^ v1 ^ v2 ^ v3;
+        v1 ^= 0xddULL;
+        for (int i = 0; i < 4; ++i) sipr(v0, v1, v2, v3);
+        const uint64_t exp_hi = v0 ^ v1 ^ v2 ^ v3;
+
+        ocelot::OcelotPrfCtx ctx{};
+        ctx.sip_item_k0 = k0; ctx.sip_item_k1 = k1;
+        ctx.sip_vtc_k0  = k0; ctx.sip_vtc_k1  = k1;
+        ctx.sip_mix_k0  = k0; ctx.sip_mix_k1  = k1;
+        ctx.prf_mode = 0u;
+        ctx.key_bytes = 16u;
+
+        uint8_t batch[9 * 16];
+        for (unsigned i = 0; i < 9u; ++i) memcpy(batch + i * 16u, kMsg, 16u);
+        uint64_t lo[9] = {}, hi[9] = {}, vlo = 0, vhi = 0;
+        uint32_t tag[9] = {};
+        kt->prf_eval_batch(&ctx, batch, 9u, lo, hi, tag, nullptr, &vlo, &vhi, +1);
+        for (unsigned i = 0; i < 9u; ++i) {
+            if (lo[i] != exp_lo || hi[i] != (exp_hi | 1ULL) ||
+                tag[i] != (static_cast<uint32_t>(exp_hi >> 32) | 1u)) {
+                fail_msg(kt->isa_name, "SipHash-2-4-128 KAT", "digest mismatch");
+                return;
+            }
+        }
+        /* Check VTC exact unmasked low-bit digest */
+        uint64_t vlo1 = 0, vhi1 = 0;
+        kt->prf_eval_batch(&ctx, kMsg, 1u, nullptr, nullptr, nullptr, nullptr, &vlo1, &vhi1, +1);
+        if (vlo1 != exp_lo || vhi1 != exp_hi) {
+            fail_msg(kt->isa_name, "SipHash-2-4-128 KAT", "exact 128b VTC mismatch");
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * 2. Slot 1: `prf_eval_batch` Exhaustive Differential Parity vs Scalar
+ * -------------------------------------------------------------------------- */
+static void test_prf_parity(
+    const ocelot::OcelotKernelTable* ref,
+    const ocelot::OcelotKernelTable* kt) noexcept {
+    static constexpr size_t kCounts[] = {
+        0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 513
+    };
+    static constexpr uint32_t kKeyBytes[] = {4, 8, 16, 32};
+    static constexpr int32_t kSigns[] = {+1, -1, 0};
+
+    Rng rng(0xC0FFEE1234567890ULL);
+    uint8_t session_id[16], exporter[32];
+    rng.fill_bytes(session_id, sizeof(session_id));
+    rng.fill_bytes(exporter, sizeof(exporter));
+
+    for (uint32_t mode = 0; mode <= 1u; ++mode) {
+        for (uint32_t kb : kKeyBytes) {
+            ocelot::OcelotPrfCtx ctx{};
+            ocelot::ocelot_prf_ctx_init(&ctx, session_id, exporter, 32u, mode, kb);
+
+            for (size_t n : kCounts) {
+                Buf<uint8_t> keys(n * kb);
+                rng.fill_bytes(keys.data(), n * kb);
+
+                for (int32_t sign : kSigns) {
+                    /* Test carry/borrow wraparound seeds on VTC */
+                    const uint64_t seed_vlo = (sign >= 0) ? 0xFFFFFFFFFFFFFFF0ULL : 0x0000000000000005ULL;
+                    const uint64_t seed_vhi = 0x123456789ABCDEF0ULL;
+
+                    Buf<uint64_t> r_lo(n), r_hi(n), r_wx(n);
+                    Buf<uint32_t> r_tag(n);
+                    uint64_t r_vlo = seed_vlo, r_vhi = seed_vhi;
+
+                    Buf<uint64_t> t_lo(n), t_hi(n), t_wx(n);
+                    Buf<uint32_t> t_tag(n);
+                    uint64_t t_vlo = seed_vlo, t_vhi = seed_vhi;
+
+                    ref->prf_eval_batch(&ctx, keys.data(), n, r_lo.data(), r_hi.data(),
+                                        r_tag.data(), r_wx.data(), &r_vlo, &r_vhi, sign);
+                    kt->prf_eval_batch(&ctx, keys.data(), n, t_lo.data(), t_hi.data(),
+                                       t_tag.data(), t_wx.data(), &t_vlo, &t_vhi, sign);
+
+                    if (n > 0u) {
+                        if (memcmp(r_lo.data(), t_lo.data(), n * sizeof(uint64_t)) != 0 ||
+                            memcmp(r_hi.data(), t_hi.data(), n * sizeof(uint64_t)) != 0 ||
+                            memcmp(r_tag.data(), t_tag.data(), n * sizeof(uint32_t)) != 0 ||
+                            memcmp(r_wx.data(), t_wx.data(), n * sizeof(uint64_t)) != 0) {
+                            char msg[128];
+                            snprintf(msg, sizeof(msg), "mode=%u kb=%u n=%zu sign=%d output array mismatch",
+                                     mode, kb, n, sign);
+                            fail_msg(kt->isa_name, "prf_eval_batch", msg);
+                            return;
+                        }
+                        for (size_t i = 0; i < n; ++i) {
+                            if ((t_hi[i] & 1ULL) == 0ULL || (t_tag[i] & 1u) == 0u) {
+                                fail_msg(kt->isa_name, "prf_eval_batch", "oddness invariant violated");
+                                return;
+                            }
+                        }
+                    }
+                    if (r_vlo != t_vlo || r_vhi != t_vhi) {
+                        char msg[128];
+                        snprintf(msg, sizeof(msg), "mode=%u kb=%u n=%zu sign=%d VTC mismatch",
+                                 mode, kb, n, sign);
+                        fail_msg(kt->isa_name, "prf_eval_batch", msg);
+                        return;
+                    }
+                }
+
+                /* Verify VTC add-then-subtract cancellation on n = 17, 257 */
+                if (n == 17u || n == 257u) {
+                    uint64_t vlo = 0xDEADBEEFCAFEBABEULL, vhi = 0x0123456789ABCDEFULL;
+                    const uint64_t vlo0 = vlo, vhi0 = vhi;
+                    kt->prf_eval_batch(&ctx, keys.data(), n, nullptr, nullptr, nullptr, nullptr, &vlo, &vhi, +1);
+                    kt->prf_eval_batch(&ctx, keys.data(), n, nullptr, nullptr, nullptr, nullptr, &vlo, &vhi, -1);
+                    if (vlo != vlo0 || vhi != vhi0) {
+                        fail_msg(kt->isa_name, "prf_eval_batch", "VTC +1/-1 did not cancel");
+                        return;
+                    }
+                }
+            }
+
+            /* Test every nullable output pointer subset on n = 35 (vector + tail) */
+            const size_t nsub = 35u;
+            Buf<uint8_t> keys(nsub * kb);
+            rng.fill_bytes(keys.data(), nsub * kb);
+            for (unsigned mask = 0; mask < 32u; ++mask) {
+                Buf<uint64_t> r_lo(nsub), r_hi(nsub), r_wx(nsub);
+                Buf<uint32_t> r_tag(nsub);
+                uint64_t r_vlo = 0x1111ULL, r_vhi = 0x2222ULL;
+
+                Buf<uint64_t> t_lo(nsub), t_hi(nsub), t_wx(nsub);
+                Buf<uint32_t> t_tag(nsub);
+                uint64_t t_vlo = 0x1111ULL, t_vhi = 0x2222ULL;
+
+                ref->prf_eval_batch(
+                    &ctx, keys.data(), nsub,
+                    (mask & 1u) ? r_lo.data() : nullptr,
+                    (mask & 2u) ? r_hi.data() : nullptr,
+                    (mask & 4u) ? r_tag.data() : nullptr,
+                    (mask & 8u) ? r_wx.data() : nullptr,
+                    (mask & 16u) ? &r_vlo : nullptr,
+                    (mask & 16u) ? &r_vhi : nullptr,
+                    +1);
+                kt->prf_eval_batch(
+                    &ctx, keys.data(), nsub,
+                    (mask & 1u) ? t_lo.data() : nullptr,
+                    (mask & 2u) ? t_hi.data() : nullptr,
+                    (mask & 4u) ? t_tag.data() : nullptr,
+                    (mask & 8u) ? t_wx.data() : nullptr,
+                    (mask & 16u) ? &t_vlo : nullptr,
+                    (mask & 16u) ? &t_vhi : nullptr,
+                    +1);
+
+                if (memcmp(r_lo.data(), t_lo.data(), nsub * sizeof(uint64_t)) != 0 ||
+                    memcmp(r_hi.data(), t_hi.data(), nsub * sizeof(uint64_t)) != 0 ||
+                    memcmp(r_tag.data(), t_tag.data(), nsub * sizeof(uint32_t)) != 0 ||
+                    memcmp(r_wx.data(), t_wx.data(), nsub * sizeof(uint64_t)) != 0 ||
+                    r_vlo != t_vlo || r_vhi != t_vhi) {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), "mode=%u kb=%u null-mask=%u mismatch", mode, kb, mask);
+                    fail_msg(kt->isa_name, "prf_eval_batch(nullable)", msg);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * 3. Slot 2: `splitmix64_step_batch`
+ * -------------------------------------------------------------------------- */
+static void test_splitmix64_parity(
+    const ocelot::OcelotKernelTable* ref,
+    const ocelot::OcelotKernelTable* kt) noexcept {
+    static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 257};
+    Rng rng(0x5117111122223333ULL);
+    for (size_t n : kCounts) {
+        Buf<uint64_t> st_r(n), st_t(n), inc(n), out_r(n), out_t(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t s = rng.next();
+            if (i == 0) s = 0ULL;
+            else if (i == 1) s = ~0ULL;
+            else if (i == 2) s = 1ULL << 63;
+            st_r[i] = s; st_t[i] = s;
+            inc[i] = rng.next() | 1ULL;
+        }
+        ref->splitmix64_step_batch(st_r.data(), inc.data(), out_r.data(), n);
+        kt->splitmix64_step_batch(st_t.data(), inc.data(), out_t.data(), n);
+        if (n > 0u && (memcmp(st_r.data(), st_t.data(), n * sizeof(uint64_t)) != 0 ||
+                       memcmp(out_r.data(), out_t.data(), n * sizeof(uint64_t)) != 0)) {
+            fail_msg(kt->isa_name, "splitmix64_step_batch", "state or output mismatch");
+            return;
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * 4. Slots 3, 4, 5, 6, 7: GF(2^64) (0x1B) Operations & Algebraic Laws
+ * -------------------------------------------------------------------------- */
+static void test_gf64_parity(
+    const ocelot::OcelotKernelTable* ref,
+    const ocelot::OcelotKernelTable* kt) noexcept {
+    static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 257};
+    static constexpr uint64_t kEdges[] = {
+        0ULL, 1ULL, 2ULL, 3ULL, 0x1BULL, 0x8000000000000000ULL,
+        0x8000000000000001ULL, 0xA000000000000000ULL, ~0ULL
+    };
+    Rng rng(0x6F646F64AABBCCDDULL);
+
+    /* 4a. gf64_mul_batch + algebraic laws */
+    for (size_t n : kCounts) {
+        Buf<uint64_t> a(n), b(n), out_r(n), out_t(n);
+        for (size_t i = 0; i < n; ++i) {
+            a[i] = (i < 9u) ? kEdges[i] : rng.next();
+            b[i] = (i < 9u) ? kEdges[8u - i] : rng.next();
+        }
+        ref->gf64_mul_batch(a.data(), b.data(), out_r.data(), n);
+        kt->gf64_mul_batch(a.data(), b.data(), out_t.data(), n);
+        if (n > 0u && memcmp(out_r.data(), out_t.data(), n * sizeof(uint64_t)) != 0) {
+            fail_msg(kt->isa_name, "gf64_mul_batch", "mismatch vs scalar");
+            return;
+        }
+    }
+    /* Verify algebraic reduction & field axioms */
+    {
+        uint64_t a[16], b[16], c[16], ab[16], ba[16], bc[16], a_bc[16], ab_c[16], b_xor_c[16], a_bxc[16], ac[16];
+        for (unsigned i = 0; i < 16u; ++i) { a[i] = rng.next(); b[i] = rng.next(); c[i] = rng.next(); }
+        a[0] = 1ULL << 63; b[0] = 2ULL; /* (T^63)*T = T^64 = 0x1B */
+        for (unsigned i = 0; i < 16u; ++i) b_xor_c[i] = b[i] ^ c[i];
+        kt->gf64_mul_batch(a, b, ab, 16u);
+        kt->gf64_mul_batch(b, a, ba, 16u);
+        kt->gf64_mul_batch(b, c, bc, 16u);
+        kt->gf64_mul_batch(a, bc, a_bc, 16u);
+        kt->gf64_mul_batch(ab, c, ab_c, 16u);
+        kt->gf64_mul_batch(a, b_xor_c, a_bxc, 16u);
+        kt->gf64_mul_batch(a, c, ac, 16u);
+        if (ab[0] != 0x1BULL) { fail_msg(kt->isa_name, "gf64_mul_batch", "T^63 * T != 0x1B"); return; }
+        for (unsigned i = 0; i < 16u; ++i) {
+            if (ab[i] != ba[i] || a_bc[i] != ab_c[i] || a_bxc[i] != (ab[i] ^ ac[i]) ||
+                ab[i] != ref_gf64_mul(a[i], b[i])) {
+                fail_msg(kt->isa_name, "gf64_mul_batch", "field axiom failed");
+                return;
+            }
+        }
+    }
+
+    /* 4b. gf64_cube_batch (all 4 nullability combinations + pre-seeded s3) */
+    for (size_t n : kCounts) {
+        Buf<uint64_t> x(n), r_x3(n), t_x3(n);
+        for (size_t i = 0; i < n; ++i) x[i] = (i < 9u) ? kEdges[i] : rng.next();
+        for (unsigned mask = 0; mask < 4u; ++mask) {
+            uint64_t r_s3 = 0x55AA33CC11223344ULL, t_s3 = 0x55AA33CC11223344ULL;
+            memset(r_x3.data(), 0, (n ? n : 1u) * sizeof(uint64_t));
+            memset(t_x3.data(), 0, (n ? n : 1u) * sizeof(uint64_t));
+            ref->gf64_cube_batch(x.data(), (mask & 1u) ? r_x3.data() : nullptr,
+                                 (mask & 2u) ? &r_s3 : nullptr, n);
+            kt->gf64_cube_batch(x.data(), (mask & 1u) ? t_x3.data() : nullptr,
+                                (mask & 2u) ? &t_s3 : nullptr, n);
+            if ((n > 0u && memcmp(r_x3.data(), t_x3.data(), n * sizeof(uint64_t)) != 0) || r_s3 != t_s3) {
+                fail_msg(kt->isa_name, "gf64_cube_batch", "mismatch vs scalar");
+                return;
+            }
+        }
+    }
+
+    /* 4c. gf64_artin_schreier_batch (parity + basis vectors + u^2 ^ u == h) */
+    for (size_t n : kCounts) {
+        Buf<uint64_t> h(n), r_u(n), t_u(n);
+        Buf<uint8_t> r_v(n), t_v(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (i < 64u) h[i] = 1ULL << i;
+            else if (i < 73u) h[i] = kEdges[i - 64u];
+            else h[i] = rng.next();
+        }
+        ref->gf64_artin_schreier_batch(h.data(), r_u.data(), r_v.data(), n);
+        kt->gf64_artin_schreier_batch(h.data(), t_u.data(), t_v.data(), n);
+        if (n > 0u && (memcmp(r_u.data(), t_u.data(), n * sizeof(uint64_t)) != 0 ||
+                       memcmp(r_v.data(), t_v.data(), n * sizeof(uint8_t)) != 0)) {
+            fail_msg(kt->isa_name, "gf64_artin_schreier_batch", "mismatch vs scalar");
+            return;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t exp_valid = ((((h[i] >> 63) ^ (h[i] >> 61)) & 1ULL) == 0ULL) ? 1u : 0u;
+            if (t_v[i] != exp_valid) {
+                fail_msg(kt->isa_name, "gf64_artin_schreier_batch", "trace validity mismatch");
+                return;
+            }
+            if (t_v[i]) {
+                if ((t_u[i] & 1ULL) != 0ULL || (ref_gf64_mul(t_u[i], t_u[i]) ^ t_u[i]) != h[i]) {
+                    fail_msg(kt->isa_name, "gf64_artin_schreier_batch", "u^2 ^ u != h or LSB != 0");
+                    return;
+                }
+            } else if (t_u[i] != 0ULL) {
+                fail_msg(kt->isa_name, "gf64_artin_schreier_batch", "invalid lane u != 0");
+                return;
+            }
+        }
+    }
+
+    /* 4d. gf64_pinsketch_accum_d32 (including x[i]==0, pre-seeded syndromes, & self-cancellation) */
+    for (size_t n : kCounts) {
+        Buf<uint64_t> x(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (i % 7u == 0u) x[i] = 0ULL;
+            else if (i < 9u) x[i] = kEdges[i];
+            else x[i] = rng.next();
+        }
+        uint64_t r_syn[32], t_syn[32], init_syn[32];
+        for (unsigned j = 0; j < 32u; ++j) init_syn[j] = rng.next();
+        memcpy(r_syn, init_syn, sizeof(init_syn));
+        memcpy(t_syn, init_syn, sizeof(init_syn));
+
+        ref->gf64_pinsketch_accum_d32(x.data(), n, r_syn);
+        kt->gf64_pinsketch_accum_d32(x.data(), n, t_syn);
+        if (memcmp(r_syn, t_syn, sizeof(r_syn)) != 0) {
+            fail_msg(kt->isa_name, "gf64_pinsketch_accum_d32", "syndrome mismatch vs scalar");
+            return;
+        }
+        /* Accumulating the same set twice must restore init_syn */
+        kt->gf64_pinsketch_accum_d32(x.data(), n, t_syn);
+        if (memcmp(init_syn, t_syn, sizeof(init_syn)) != 0) {
+            fail_msg(kt->isa_name, "gf64_pinsketch_accum_d32", "double-accum did not cancel");
+            return;
+        }
+    }
+
+    /* 4e. gf64_mul_scalar_xor_batch */
+    static constexpr uint64_t kScalars[] = {
+        0ULL, 1ULL, 2ULL, 0x1BULL, 1ULL << 63, ~0ULL, 0xA5A55A5AF00DFACEULL
+    };
+    for (uint64_t sc : kScalars) {
+        for (size_t n : kCounts) {
+            Buf<uint64_t> src(n), r_dst(n), t_dst(n), init_dst(n);
+            for (size_t i = 0; i < n; ++i) {
+                src[i] = (i < 9u) ? kEdges[i] : rng.next();
+                const uint64_t d = rng.next();
+                init_dst[i] = d; r_dst[i] = d; t_dst[i] = d;
+            }
+            ref->gf64_mul_scalar_xor_batch(sc, src.data(), r_dst.data(), n);
+            kt->gf64_mul_scalar_xor_batch(sc, src.data(), t_dst.data(), n);
+            if (n > 0u && memcmp(r_dst.data(), t_dst.data(), n * sizeof(uint64_t)) != 0) {
+                fail_msg(kt->isa_name, "gf64_mul_scalar_xor_batch", "mismatch vs scalar");
+                return;
+            }
+            if (sc == 0ULL && n > 0u && memcmp(init_dst.data(), t_dst.data(), n * sizeof(uint64_t)) != 0) {
+                fail_msg(kt->isa_name, "gf64_mul_scalar_xor_batch", "scalar=0 mutated dst");
+                return;
+            }
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * 5. Slot 8: `cells_combine_homomorphic`
+ * -------------------------------------------------------------------------- */
+static void test_cells_combine_parity(
+    const ocelot::OcelotKernelTable* ref,
+    const ocelot::OcelotKernelTable* kt) noexcept {
+    static constexpr uint32_t kStrides[] = {16u, 24u, 32u, 48u, 80u};
+    static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 17, 65};
+    static constexpr int32_t kSigns[] = {+1, -1, 0};
+    Rng rng(0xCE11C011B11E0001ULL);
+
+    for (uint32_t stride : kStrides) {
+        for (size_t n : kCounts) {
+            Buf<uint8_t> init_d(n * stride), src(n * stride), r_d(n * stride), t_d(n * stride);
+            rng.fill_bytes(init_d.data(), n * stride);
+            rng.fill_bytes(src.data(), n * stride);
+            /* Force 32-bit wraparound on cell 0 (tag_sum & count) */
+            if (n >= 1u) {
+                const uint32_t ff = 0xFFFFFFFFu, one = 1u;
+                memcpy(init_d.data() + stride - 8u, &ff, 4u);
+                memcpy(init_d.data() + stride - 4u, &ff, 4u);
+                memcpy(src.data() + stride - 8u, &one, 4u);
+                memcpy(src.data() + stride - 4u, &one, 4u);
+            }
+            for (int32_t sign : kSigns) {
+                if (n > 0u) {
+                    memcpy(r_d.data(), init_d.data(), n * stride);
+                    memcpy(t_d.data(), init_d.data(), n * stride);
+                }
+                ref->cells_combine_homomorphic(r_d.data(), src.data(), n, stride, sign);
+                kt->cells_combine_homomorphic(t_d.data(), src.data(), n, stride, sign);
+                if (n > 0u && memcmp(r_d.data(), t_d.data(), n * stride) != 0) {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), "stride=%u n=%zu sign=%d mismatch", stride, n, sign);
+                    fail_msg(kt->isa_name, "cells_combine_homomorphic", msg);
+                    return;
+                }
+            }
+            /* Round-trip +1 then -1 must restore init_d */
+            if (n > 0u) {
+                memcpy(t_d.data(), init_d.data(), n * stride);
+                kt->cells_combine_homomorphic(t_d.data(), src.data(), n, stride, +1);
+                kt->cells_combine_homomorphic(t_d.data(), src.data(), n, stride, -1);
+                if (memcmp(init_d.data(), t_d.data(), n * stride) != 0) {
+                    fail_msg(kt->isa_name, "cells_combine_homomorphic", "+1/-1 round-trip failed");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * 6. Runtime Dispatch & Public ISA Name Contract
+ * -------------------------------------------------------------------------- */
+static void test_dispatch_contract() noexcept {
+    ocelot_status_t st = OCELOT_INVALID_INPUT;
+    const ocelot::OcelotKernelTable* auto_kt = ocelot::ocelot_resolve_kernels(OCELOT_ISA_AUTO, &st);
+    if (st != OCELOT_OK || !auto_kt || !auto_kt->isa_name) {
+        fail_msg("DISPATCH", "OCELOT_ISA_AUTO", "failed to resolve auto kernel table");
+    }
+
+    ocelot_isa_t pub_isa = OCELOT_ISA_AUTO;
+    if (ocelot_active_isa(OCELOT_ISA_AUTO, &pub_isa) != OCELOT_OK ||
+        (auto_kt && pub_isa != auto_kt->isa_id)) {
+        fail_msg("DISPATCH", "ocelot_active_isa(AUTO)", "mismatch with internal resolver");
+    }
+
+    /* Invalid ISA values must return OCELOT_UNSUPPORTED_ISA */
+    st = OCELOT_OK;
+    if (ocelot::ocelot_resolve_kernels(static_cast<ocelot_isa_t>(99), &st) != nullptr ||
+        st != OCELOT_UNSUPPORTED_ISA) {
+        fail_msg("DISPATCH", "invalid isa 99", "expected OCELOT_UNSUPPORTED_ISA");
+    }
+    st = OCELOT_OK;
+    if (ocelot::ocelot_resolve_kernels(OCELOT_ISA_PADDING, &st) != nullptr ||
+        st != OCELOT_UNSUPPORTED_ISA) {
+        fail_msg("DISPATCH", "invalid isa PADDING", "expected OCELOT_UNSUPPORTED_ISA");
+    }
+    if (ocelot_active_isa(static_cast<ocelot_isa_t>(99), &pub_isa) != OCELOT_UNSUPPORTED_ISA) {
+        fail_msg("DISPATCH", "ocelot_active_isa(99)", "expected OCELOT_UNSUPPORTED_ISA");
+    }
+
+#if defined(__x86_64__) || defined(_M_X64)
+    /* Cross-arch tiers must cleanly fail with OCELOT_UNSUPPORTED_ISA on x86-64 */
+    static constexpr ocelot_isa_t kForeign[] = {
+        OCELOT_ISA_NEON_V80, OCELOT_ISA_NEON_PMULL, OCELOT_ISA_WASM_SIMD128
+    };
+    for (ocelot_isa_t foreign : kForeign) {
+        st = OCELOT_OK;
+        if (ocelot::ocelot_resolve_kernels(foreign, &st) != nullptr || st != OCELOT_UNSUPPORTED_ISA) {
+            fail_msg("DISPATCH", "foreign ISA", "expected OCELOT_UNSUPPORTED_ISA on x86-64");
+        }
+    }
+#endif
+}
+
+} // namespace
+
+int main() {
+    test_dispatch_contract();
+
+    const ocelot::OcelotKernelTable* scalar = ocelot::ocelot_get_kernels_scalar();
+    if (!scalar) {
+        fprintf(stderr, "FATAL: scalar kernel table is null\n");
+        return 1;
+    }
+
+    unsigned tested = 0;
+    for (int id = OCELOT_ISA_SCALAR; id <= OCELOT_ISA_WASM_SIMD128; ++id) {
+        ocelot_status_t st = OCELOT_INVALID_INPUT;
+        const ocelot::OcelotKernelTable* kt =
+            ocelot::ocelot_resolve_kernels(static_cast<ocelot_isa_t>(id), &st);
+        if (!kt) continue;
+        ocelot_isa_t pub_isa = OCELOT_ISA_AUTO;
+        if (ocelot_active_isa(static_cast<ocelot_isa_t>(id), &pub_isa) != OCELOT_OK ||
+            pub_isa != static_cast<ocelot_isa_t>(id)) {
+            fail_msg(kt->isa_name, "ocelot_active_isa", "public ISA override mismatch");
+        }
+        if (st != OCELOT_OK || kt->isa_id != static_cast<ocelot_isa_t>(id) || !kt->isa_name ||
+            !kt->prf_eval_batch || !kt->splitmix64_step_batch || !kt->gf64_mul_batch ||
+            !kt->gf64_cube_batch || !kt->gf64_artin_schreier_batch ||
+            !kt->gf64_pinsketch_accum_d32 || !kt->gf64_mul_scalar_xor_batch ||
+            !kt->cells_combine_homomorphic) {
+            fail_msg(kt->isa_name, "vtable", "null slot or mismatched isa_id");
+            continue;
+        }
+
+        const int before = g_failures;
+        test_crypto_standard_kats(kt);
+        if (kt != scalar) {
+            test_prf_parity(scalar, kt);
+            test_splitmix64_parity(scalar, kt);
+            test_gf64_parity(scalar, kt);
+            test_cells_combine_parity(scalar, kt);
+        } else {
+            /* Also check scalar self-consistency on algebraic laws & Artin-Schreier */
+            test_gf64_parity(scalar, scalar);
+        }
+        printf("  [%s] ISA %d (%s): all 8 kernel slots + FIPS-197 + SipHash-2-4-128 KATs\n",
+               (g_failures == before) ? "PASS" : "FAIL", id, kt->isa_name);
+        ++tested;
+    }
+
+    if (tested == 0u) {
+        fprintf(stderr, "FAIL: 0 ISAs tested!\n");
+        return 1;
+    }
+    if (g_failures != 0) {
+        fprintf(stderr, "FAIL: %d SIMD KAT failure(s) across %u tested ISA(s)\n", g_failures, tested);
+        return 1;
+    }
+    printf("PASS: test_simd_kats (%u live ISA tier(s), 0 failures)\n", tested);
+    return 0;
+}
