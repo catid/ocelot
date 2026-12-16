@@ -131,6 +131,252 @@ void ocelot_commitment_accum_batch(
  *   - Stack usage: 4 * 512 B = 2.0 KiB (well below 12 KiB .su limit).
  *   - `cursor_scratch64` lives in caller arena (`64 * 64 B = 4 KiB`), holding deferred cursors >= 512.
  */
+namespace {
+
+template <uint32_t NumXorWords, uint32_t Stride>
+__attribute__((always_inline)) static inline void accum_cell_fast(
+    uint8_t* __restrict io_cells,
+    uint32_t idx,
+    const uint64_t* __restrict xor_words,
+    uint32_t signed_tag,
+    uint32_t signed_cnt) noexcept {
+    uint8_t* __restrict cell = io_cells + static_cast<size_t>(idx) * Stride;
+    uint64_t* __restrict wptr = reinterpret_cast<uint64_t*>(cell);
+    if constexpr (NumXorWords == 1u) {
+        wptr[0] ^= xor_words[0];
+    } else if constexpr (NumXorWords == 2u) {
+        wptr[0] ^= xor_words[0];
+        wptr[1] ^= xor_words[1];
+    } else if constexpr (NumXorWords == 4u) {
+        wptr[0] ^= xor_words[0];
+        wptr[1] ^= xor_words[1];
+        wptr[2] ^= xor_words[2];
+        wptr[3] ^= xor_words[3];
+    } else {
+        for (uint32_t w = 0; w < NumXorWords; ++w) wptr[w] ^= xor_words[w];
+    }
+    uint32_t* __restrict tptr = reinterpret_cast<uint32_t*>(cell + (Stride - 8u));
+    tptr[0] += signed_tag;
+    tptr[1] += signed_cnt;
+}
+
+template <uint32_t SchedId>
+__attribute__((always_inline)) static inline uint32_t next_cell_fast(
+    uint32_t idx,
+    uint64_t u_rand) noexcept {
+    return ocelot_next_cell(idx, u_rand, SchedId);
+}
+
+template <uint32_t SchedId, uint32_t NumXorWords, uint32_t Stride>
+static void slab_step_chunk_specialized(
+    const OcelotKernelTable* kt,
+    size_t chunk,
+    uint32_t max_cells,
+    uint32_t slab0_end,
+    int32_t sign,
+    uint32_t signed_cnt,
+    const uint64_t* __restrict prng_lo,
+    const uint64_t* __restrict prng_hi,
+    const uint32_t* __restrict tag32,
+    const uint64_t item_words[64][8],
+    uint8_t* __restrict io_cells,
+    SlabCursor* __restrict cursor_scratch64) noexcept {
+    uint32_t n_far = 0u;
+
+    /*
+     * Continuous 8-Slot SIMD Work-Queue Refill for L1D Slab 0 (`cells[0..511]`):
+     * Keeps all 8 lanes 100% occupied so `kt->splitmix64_step_batch(..., 8u)` executes full
+     * 8-lane ZMM `VPMULLQ` vectors (0 scalar tail fallback, 0 stack gather/scatter copies!).
+     */
+    if (chunk >= 8u) {
+        alignas(64) uint64_t slot_st[8];
+        alignas(64) uint64_t slot_inc[8];
+        alignas(64) uint64_t u_b[8];
+        uint32_t slot_idx[8];
+        uint32_t slot_item[8];
+        uint32_t slot_stag[8];
+
+        for (uint32_t s = 0; s < 8u; ++s) {
+            slot_st[s]   = prng_lo[s];
+            slot_inc[s]  = prng_hi[s];
+            slot_idx[s]  = 0u;
+            slot_item[s] = s;
+            slot_stag[s] = (sign >= 0) ? tag32[s] : (0u - tag32[s]);
+        }
+        size_t next_item = 8u;
+
+        for (;;) {
+            for (uint32_t s = 0; s < 8u; ++s) {
+                accum_cell_fast<NumXorWords, Stride>(
+                    io_cells, slot_idx[s], item_words[slot_item[s]], slot_stag[s], signed_cnt);
+            }
+            kt->splitmix64_step_batch(slot_st, slot_inc, u_b, 8u);
+
+            bool can_continue_full = true;
+            for (uint32_t s = 0; s < 8u; ++s) {
+                const uint32_t nxt = next_cell_fast<SchedId>(slot_idx[s], u_b[s]);
+                if (nxt < slab0_end) {
+                    slot_idx[s] = nxt;
+                } else {
+                    if (nxt < max_cells) {
+                        const uint32_t it = slot_item[s];
+                        if (cursor_scratch64) {
+                            SlabCursor& cur = cursor_scratch64[n_far++];
+                            cur.prng_state = slot_st[s];
+                            cur.prng_inc_odd = slot_inc[s];
+                            for (uint32_t w = 0; w < NumXorWords; ++w) cur.words[w] = item_words[it][w];
+                            cur.tag32_odd = slot_stag[s];
+                            cur.next_cell = nxt;
+                        } else {
+                            uint64_t st = slot_st[s];
+                            const uint64_t inc = slot_inc[s];
+                            uint32_t fidx = nxt;
+                            while (fidx < max_cells) {
+                                accum_cell_fast<NumXorWords, Stride>(
+                                    io_cells, fidx, item_words[it], slot_stag[s], signed_cnt);
+                                const uint64_t u = splitmix64_step_one(st, inc);
+                                fidx = next_cell_fast<SchedId>(fidx, u);
+                            }
+                        }
+                    }
+                    if (next_item < chunk) {
+                        const uint32_t ni = static_cast<uint32_t>(next_item++);
+                        slot_st[s]   = prng_lo[ni];
+                        slot_inc[s]  = prng_hi[ni];
+                        slot_idx[s]  = 0u;
+                        slot_item[s] = ni;
+                        slot_stag[s] = (sign >= 0) ? tag32[ni] : (0u - tag32[ni]);
+                    } else {
+                        slot_idx[s] = OCELOT_CELL_END;
+                        can_continue_full = false;
+                    }
+                }
+            }
+            if (!can_continue_full) break;
+        }
+
+        /* Drain the final <= 7 surviving slots */
+        for (uint32_t s = 0; s < 8u; ++s) {
+            uint32_t idx = slot_idx[s];
+            if (idx >= slab0_end) continue;
+            uint64_t st = slot_st[s];
+            const uint64_t inc = slot_inc[s];
+            const uint32_t it = slot_item[s];
+            const uint32_t stag = slot_stag[s];
+            while (idx < slab0_end) {
+                accum_cell_fast<NumXorWords, Stride>(io_cells, idx, item_words[it], stag, signed_cnt);
+                const uint64_t u = splitmix64_step_one(st, inc);
+                idx = next_cell_fast<SchedId>(idx, u);
+            }
+            if (idx < max_cells) {
+                if (cursor_scratch64) {
+                    SlabCursor& cur = cursor_scratch64[n_far++];
+                    cur.prng_state = st;
+                    cur.prng_inc_odd = inc;
+                    for (uint32_t w = 0; w < NumXorWords; ++w) cur.words[w] = item_words[it][w];
+                    cur.tag32_odd = stag;
+                    cur.next_cell = idx;
+                } else {
+                    while (idx < max_cells) {
+                        accum_cell_fast<NumXorWords, Stride>(io_cells, idx, item_words[it], stag, signed_cnt);
+                        const uint64_t u = splitmix64_step_one(st, inc);
+                        idx = next_cell_fast<SchedId>(idx, u);
+                    }
+                }
+            }
+        }
+    } else {
+        for (size_t i = 0; i < chunk; ++i) {
+            const uint32_t stag = (sign >= 0) ? tag32[i] : (0u - tag32[i]);
+            uint64_t st = prng_lo[i];
+            const uint64_t inc = prng_hi[i];
+            uint32_t idx = 0u;
+            while (idx < slab0_end) {
+                accum_cell_fast<NumXorWords, Stride>(io_cells, idx, item_words[i], stag, signed_cnt);
+                const uint64_t u = splitmix64_step_one(st, inc);
+                idx = next_cell_fast<SchedId>(idx, u);
+            }
+            if (idx < max_cells) {
+                if (cursor_scratch64) {
+                    SlabCursor& cur = cursor_scratch64[n_far++];
+                    cur.prng_state = st;
+                    cur.prng_inc_odd = inc;
+                    for (uint32_t w = 0; w < NumXorWords; ++w) cur.words[w] = item_words[i][w];
+                    cur.tag32_odd = stag;
+                    cur.next_cell = idx;
+                } else {
+                    while (idx < max_cells) {
+                        accum_cell_fast<NumXorWords, Stride>(io_cells, idx, item_words[i], stag, signed_cnt);
+                        const uint64_t u = splitmix64_step_one(st, inc);
+                        idx = next_cell_fast<SchedId>(idx, u);
+                    }
+                }
+            }
+        }
+    }
+
+    /* Pass 2: Sequential 512-cell L1D slab sweep for far cells >= 512 (~12% of hits) */
+    while (n_far > 0u) {
+        uint32_t min_cell = cursor_scratch64[0].next_cell;
+        for (uint32_t c = 1u; c < n_far; ++c) {
+            if (cursor_scratch64[c].next_cell < min_cell) min_cell = cursor_scratch64[c].next_cell;
+        }
+        const uint32_t slab_base = min_cell & ~(kL1SlabCells - 1u);
+        const uint32_t slab_hi = ((max_cells - slab_base) < kL1SlabCells) ? max_cells : (slab_base + kL1SlabCells);
+        uint32_t write_pos = 0u;
+        for (uint32_t c = 0; c < n_far; ++c) {
+            SlabCursor cur = cursor_scratch64[c];
+            while (cur.next_cell < slab_hi) {
+                accum_cell_fast<NumXorWords, Stride>(
+                    io_cells, cur.next_cell, cur.words, cur.tag32_odd, signed_cnt);
+                const uint64_t u = splitmix64_step_one(cur.prng_state, cur.prng_inc_odd);
+                cur.next_cell = next_cell_fast<SchedId>(cur.next_cell, u);
+            }
+            if (cur.next_cell < max_cells) {
+                cursor_scratch64[write_pos++] = cur;
+            }
+        }
+        n_far = write_pos;
+    }
+}
+
+template <uint32_t NumXorWords, uint32_t Stride>
+static void dispatch_sched_chunk(
+    uint32_t sched_id,
+    const OcelotKernelTable* kt,
+    size_t chunk,
+    uint32_t max_cells,
+    uint32_t slab0_end,
+    int32_t sign,
+    uint32_t signed_cnt,
+    const uint64_t* prng_lo,
+    const uint64_t* prng_hi,
+    const uint32_t* tag32,
+    const uint64_t item_words[64][8],
+    uint8_t* io_cells,
+    SlabCursor* cursor_scratch64) noexcept {
+    switch (sched_id) {
+        case kSchedBeta150:
+            slab_step_chunk_specialized<kSchedBeta150, NumXorWords, Stride>(
+                kt, chunk, max_cells, slab0_end, sign, signed_cnt, prng_lo, prng_hi, tag32, item_words, io_cells, cursor_scratch64);
+            break;
+        case kSchedBeta120:
+            slab_step_chunk_specialized<kSchedBeta120, NumXorWords, Stride>(
+                kt, chunk, max_cells, slab0_end, sign, signed_cnt, prng_lo, prng_hi, tag32, item_words, io_cells, cursor_scratch64);
+            break;
+        case kSchedBeta162:
+            slab_step_chunk_specialized<kSchedBeta162, NumXorWords, Stride>(
+                kt, chunk, max_cells, slab0_end, sign, signed_cnt, prng_lo, prng_hi, tag32, item_words, io_cells, cursor_scratch64);
+            break;
+        default:
+            slab_step_chunk_specialized<kSchedHarmonic, NumXorWords, Stride>(
+                kt, chunk, max_cells, slab0_end, sign, signed_cnt, prng_lo, prng_hi, tag32, item_words, io_cells, cursor_scratch64);
+            break;
+    }
+}
+
+} // namespace
+
 void ocelot_accum_keys_into_sketch(
     const OcelotPrfCtx* prf_ctx,
     const OcelotKernelTable* kt,
@@ -166,11 +412,12 @@ void ocelot_accum_keys_into_sketch(
         ocelot_commitment_accum_batch(keys, key_count, kb, sign, io_commit);
     }
 
-    uint64_t prng_lo[64];
-    uint64_t prng_hi[64];
-    uint64_t wx0[64];
-    uint64_t wx0_cube[64];
-    uint32_t tag32[64];
+    alignas(64) uint64_t prng_lo[64];
+    alignas(64) uint64_t prng_hi[64];
+    alignas(64) uint64_t wx0[64];
+    alignas(64) uint64_t wx0_cube[64];
+    alignas(64) uint32_t tag32[64];
+    alignas(64) uint64_t item_words[64][8];
 
     size_t done = 0u;
     while (done < key_count) {
@@ -178,168 +425,69 @@ void ocelot_accum_keys_into_sketch(
         const uint8_t* cptr = key_ptr + done * kb;
 
         kt->prf_eval_batch(
-            prf_ctx,
-            cptr,
-            chunk,
-            prng_lo,
-            prng_hi,
-            tag32,
-            wx0,
-            &io_vtc_lo,
-            &io_vtc_hi,
-            sign);
+            prf_ctx, cptr, chunk, prng_lo, prng_hi, tag32, wx0, &io_vtc_lo, &io_vtc_hi, sign);
 
         if (need_cube) {
             kt->gf64_cube_batch(
-                wx0,
-                spec.is_pair3 ? wx0_cube : nullptr,
-                want_global_s3 ? &io_global_s3[0] : nullptr,
-                chunk);
+                wx0, spec.is_pair3 ? wx0_cube : nullptr, want_global_s3 ? &io_global_s3[0] : nullptr, chunk);
         }
-
         if (want_pinsketch && io_pinsketch_odd) {
             kt->gf64_pinsketch_accum_d32(wx0, chunk, io_pinsketch_odd);
         }
 
-        /* Precompute 16B/32B upper-limb cross-moments via SIMD kt->gf64_mul_batch! */
-        uint64_t upper_val[3][64];
-        uint64_t upper_mom[3][64];
-        for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
-            for (size_t i = 0; i < chunk; ++i) {
-                upper_val[l][i] = core_load_le64(cptr + i * kb + 8u * (1u + l));
-            }
-            if (spec.is_pair3 || want_global_s3) {
-                kt->gf64_mul_batch(wx0, upper_val[l], upper_mom[l], chunk);
-                if (want_global_s3) {
-                    uint64_t acc_m = io_global_s3[1u + l];
-                    for (size_t i = 0; i < chunk; ++i) acc_m ^= upper_mom[l][i];
-                    io_global_s3[1u + l] = acc_m;
+        if (spec.upper_limbs == 0u) {
+            if (spec.is_pair3) {
+                for (size_t i = 0; i < chunk; ++i) {
+                    item_words[i][0] = wx0[i];
+                    item_words[i][1] = wx0_cube[i];
+                }
+            } else {
+                for (size_t i = 0; i < chunk; ++i) {
+                    item_words[i][0] = wx0[i];
                 }
             }
-        }
-
-        uint32_t n_far = 0u;
-
-        /* Pass 1: In-L1D Slab 0 (8-way SIMD kt->splitmix64_step_batch over active cursors < slab0_end!) */
-        for (size_t base = 0; base < chunk; base += 8u) {
-            const size_t lanes = ((chunk - base) > 8u) ? 8u : (chunk - base);
-            uint64_t lane_words[8][8];
-            uint32_t lane_stag[8];
-            uint32_t lane_idx[8];
-            uint64_t lane_st[8];
-            uint64_t lane_inc[8];
-            uint8_t  active_ids[8];
-            size_t   n_act = lanes;
-
-            for (size_t k = 0; k < lanes; ++k) {
-                const size_t i = base + k;
-                lane_words[k][0] = wx0[i];
+        } else {
+            uint64_t upper_val[3][64];
+            uint64_t upper_mom[3][64];
+            for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
+                for (size_t i = 0; i < chunk; ++i) {
+                    upper_val[l][i] = core_load_le64(cptr + i * kb + 8u * (1u + l));
+                }
+                if (spec.is_pair3 || want_global_s3) {
+                    kt->gf64_mul_batch(wx0, upper_val[l], upper_mom[l], chunk);
+                    if (want_global_s3) {
+                        uint64_t acc_m = io_global_s3[1u + l];
+                        for (size_t i = 0; i < chunk; ++i) acc_m ^= upper_mom[l][i];
+                        io_global_s3[1u + l] = acc_m;
+                    }
+                }
+            }
+            for (size_t i = 0; i < chunk; ++i) {
+                item_words[i][0] = wx0[i];
                 for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
-                    lane_words[k][1u + l] = upper_val[l][i];
+                    item_words[i][1u + l] = upper_val[l][i];
                 }
                 if (spec.is_pair3) {
-                    lane_words[k][num_val_words] = wx0_cube[i];
+                    item_words[i][num_val_words] = wx0_cube[i];
                     for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
-                        lane_words[k][num_val_words + 1u + l] = upper_mom[l][i];
-                    }
-                }
-                lane_stag[k] = (sign >= 0) ? tag32[i] : (0u - tag32[i]);
-                lane_idx[k] = 0u;
-                lane_st[k] = prng_lo[i];
-                lane_inc[k] = prng_hi[i];
-                active_ids[k] = static_cast<uint8_t>(k);
-            }
-
-            while (n_act > 0u) {
-                uint64_t st_b[8], inc_b[8], u_b[8];
-                for (size_t a = 0; a < n_act; ++a) {
-                    const uint8_t k = active_ids[a];
-                    accum_into_one_cell(
-                        io_cells + static_cast<size_t>(lane_idx[k]) * stride,
-                        stride,
-                        lane_words[k],
-                        num_xor_words,
-                        lane_stag[k],
-                        signed_cnt);
-                    st_b[a] = lane_st[k];
-                    inc_b[a] = lane_inc[k];
-                }
-
-                kt->splitmix64_step_batch(st_b, inc_b, u_b, n_act);
-
-                size_t next_act = 0u;
-                for (size_t a = 0; a < n_act; ++a) {
-                    const uint8_t k = active_ids[a];
-                    lane_st[k] = st_b[a];
-                    const uint32_t nxt = ocelot_next_cell(lane_idx[k], u_b[a], sched_id);
-                    lane_idx[k] = nxt;
-                    if (nxt < slab0_end) {
-                        active_ids[next_act++] = k;
-                    }
-                }
-                n_act = next_act;
-            }
-
-            for (size_t k = 0; k < lanes; ++k) {
-                uint32_t idx = lane_idx[k];
-                if (idx < max_cells) {
-                    if (cursor_scratch64) {
-                        SlabCursor& cur = cursor_scratch64[n_far++];
-                        cur.prng_state = lane_st[k];
-                        cur.prng_inc_odd = lane_inc[k];
-                        for (uint32_t w = 0; w < num_xor_words; ++w) cur.words[w] = lane_words[k][w];
-                        cur.tag32_odd = lane_stag[k];
-                        cur.next_cell = idx;
-                    } else {
-                        uint64_t st = lane_st[k];
-                        const uint64_t inc = lane_inc[k];
-                        while (idx < max_cells) {
-                            accum_into_one_cell(
-                                io_cells + static_cast<size_t>(idx) * stride,
-                                stride,
-                                lane_words[k],
-                                num_xor_words,
-                                lane_stag[k],
-                                signed_cnt);
-                            const uint64_t u = splitmix64_step_one(st, inc);
-                            idx = ocelot_next_cell(idx, u, sched_id);
-                        }
+                        item_words[i][num_val_words + 1u + l] = upper_mom[l][i];
                     }
                 }
             }
         }
 
-        /* Pass 2: Sequential 512-cell L1D slab sweep jumping directly to min active next_cell */
-        while (n_far > 0u) {
-            uint32_t min_cell = cursor_scratch64[0].next_cell;
-            for (uint32_t c = 1u; c < n_far; ++c) {
-                if (cursor_scratch64[c].next_cell < min_cell) {
-                    min_cell = cursor_scratch64[c].next_cell;
-                }
-            }
-            const uint32_t slab_base = min_cell & ~(kL1SlabCells - 1u);
-            const uint32_t slab_hi = ((max_cells - slab_base) < kL1SlabCells)
-                                         ? max_cells
-                                         : (slab_base + kL1SlabCells);
-            uint32_t write_pos = 0u;
-            for (uint32_t c = 0; c < n_far; ++c) {
-                SlabCursor cur = cursor_scratch64[c];
-                while (cur.next_cell < slab_hi) {
-                    accum_into_one_cell(
-                        io_cells + static_cast<size_t>(cur.next_cell) * stride,
-                        stride,
-                        cur.words,
-                        num_xor_words,
-                        cur.tag32_odd,
-                        signed_cnt);
-                    const uint64_t u = splitmix64_step_one(cur.prng_state, cur.prng_inc_odd);
-                    cur.next_cell = ocelot_next_cell(cur.next_cell, u, sched_id);
-                }
-                if (cur.next_cell < max_cells) {
-                    cursor_scratch64[write_pos++] = cur;
-                }
-            }
-            n_far = write_pos;
+        if (num_xor_words == 2u && stride == 32u) {
+            dispatch_sched_chunk<2u, 32u>(
+                sched_id, kt, chunk, max_cells, slab0_end, sign, signed_cnt, prng_lo, prng_hi, tag32, item_words, io_cells, cursor_scratch64);
+        } else if (num_xor_words == 1u && stride == 16u) {
+            dispatch_sched_chunk<1u, 16u>(
+                sched_id, kt, chunk, max_cells, slab0_end, sign, signed_cnt, prng_lo, prng_hi, tag32, item_words, io_cells, cursor_scratch64);
+        } else if (num_xor_words == 4u && stride == 48u) {
+            dispatch_sched_chunk<4u, 48u>(
+                sched_id, kt, chunk, max_cells, slab0_end, sign, signed_cnt, prng_lo, prng_hi, tag32, item_words, io_cells, cursor_scratch64);
+        } else {
+            dispatch_sched_chunk<8u, 80u>(
+                sched_id, kt, chunk, max_cells, slab0_end, sign, signed_cnt, prng_lo, prng_hi, tag32, item_words, io_cells, cursor_scratch64);
         }
 
         done += chunk;
