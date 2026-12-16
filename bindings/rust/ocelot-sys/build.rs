@@ -1,0 +1,230 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct SimdTu {
+    rel_path: &'static str,
+    define: &'static str,
+    flags: &'static [&'static str],
+}
+
+const X86_BASELINE_FLAGS: &[&str] = &[
+    "-mno-mmx", "-mno-sse", "-mno-sse2", "-mno-ssse3", "-mno-sse4.1", "-mno-sse4.2",
+    "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-pclmul", "-mno-aes", "-mno-gfni",
+    "-mno-vpclmulqdq", "-mno-vaes", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-popcnt",
+    "-mno-fma", "-mno-f16c", "-mno-movbe", "-mno-adx",
+];
+
+const X86_SIMD_TUS: &[SimdTu] = &[
+    SimdTu {
+        rel_path: "src/kernels/ocelot_kernels_ssse3.cpp",
+        define: "OCELOT_HAS_KERNEL_SSSE3=1",
+        flags: &[
+            "-mssse3", "-mpclmul", "-mno-avx", "-mno-avx2", "-mno-avx512f",
+            "-mno-aes", "-mno-gfni", "-mno-bmi", "-mno-bmi2",
+        ],
+    },
+    SimdTu {
+        rel_path: "src/kernels/ocelot_kernels_avx2.cpp",
+        define: "OCELOT_HAS_KERNEL_AVX2=1",
+        flags: &[
+            "-mavx2", "-mpclmul", "-maes", "-mbmi", "-mbmi2", "-mlzcnt", "-mpopcnt",
+            "-mno-avx512f", "-mno-gfni", "-mno-vpclmulqdq", "-mno-vaes",
+        ],
+    },
+    SimdTu {
+        rel_path: "src/kernels/ocelot_kernels_avx2_gfni.cpp",
+        define: "OCELOT_HAS_KERNEL_AVX2_GFNI=1",
+        flags: &[
+            "-mavx2", "-mpclmul", "-maes", "-mbmi", "-mbmi2", "-mlzcnt", "-mpopcnt",
+            "-mgfni", "-mvpclmulqdq", "-mvaes", "-mno-avx512f",
+        ],
+    },
+    SimdTu {
+        rel_path: "src/kernels/ocelot_kernels_avx512.cpp",
+        define: "OCELOT_HAS_KERNEL_AVX512=1",
+        flags: &[
+            "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mpclmul",
+            "-mvpclmulqdq", "-maes", "-mbmi", "-mbmi2", "-mlzcnt", "-mpopcnt",
+            "-mno-gfni", "-mno-vaes",
+        ],
+    },
+    SimdTu {
+        rel_path: "src/kernels/ocelot_kernels_avx512_gfni_vaes.cpp",
+        define: "OCELOT_HAS_KERNEL_AVX512_GFNI_VAES=1",
+        flags: &[
+            "-mavx512f", "-mavx512bw", "-mavx512vl", "-mavx512dq", "-mpclmul",
+            "-mvpclmulqdq", "-maes", "-mvaes", "-mgfni", "-mbmi", "-mbmi2",
+            "-mlzcnt", "-mpopcnt",
+        ],
+    },
+];
+
+const ARM64_SIMD_TUS: &[SimdTu] = &[
+    SimdTu {
+        rel_path: "src/kernels/ocelot_kernels_neon_v80.cpp",
+        define: "OCELOT_HAS_KERNEL_NEON_V80=1",
+        flags: &["-march=armv8-a+simd+nocrypto"],
+    },
+    SimdTu {
+        rel_path: "src/kernels/ocelot_kernels_neon_pmull.cpp",
+        define: "OCELOT_HAS_KERNEL_NEON_PMULL=1",
+        flags: &["-march=armv8-a+simd+crypto"],
+    },
+];
+
+const WASM_SIMD_TUS: &[SimdTu] = &[SimdTu {
+    rel_path: "src/kernels/ocelot_kernels_wasm_simd128.cpp",
+    define: "OCELOT_HAS_KERNEL_WASM_SIMD128=1",
+    flags: &["-msimd128"],
+}];
+
+fn compile_tu(
+    cxx: &str,
+    src: &Path,
+    obj: &Path,
+    inc_dir: &Path,
+    extra_defs: &[&str],
+    isa_flags: &[&str],
+) {
+    let mut cmd = Command::new(cxx);
+    cmd.args([
+        "-std=c++20",
+        "-O3",
+        "-DNDEBUG",
+        "-fPIC",
+        "-Wall",
+        "-Wextra",
+        "-Wpedantic",
+        "-Wvla",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fno-lto",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+        "-DOCELOT_BUILDING=1",
+        "-DOCELOT_STATIC=1",
+    ]);
+    for d in extra_defs {
+        cmd.arg(format!("-D{d}"));
+    }
+    cmd.args(isa_flags);
+    cmd.arg(format!("-I{}", inc_dir.display()));
+    cmd.arg("-c").arg(src).arg("-o").arg(obj);
+
+    let status = cmd
+        .status()
+        .unwrap_or_else(|e| panic!("failed to spawn {cxx} for {}: {e}", src.display()));
+    if !status.success() {
+        panic!("C++ compilation failed for {}", src.display());
+    }
+}
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=OCELOT_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=CXX");
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let repo_root = manifest_dir
+        .join("../../..")
+        .canonicalize()
+        .expect("locate ocelot repo root");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+
+    // Allow linking a pre-built library via OCELOT_LIB_DIR if explicitly requested
+    if let Ok(lib_dir) = env::var("OCELOT_LIB_DIR") {
+        println!("cargo:rustc-link-search=native={lib_dir}");
+        println!("cargo:rustc-link-lib=static=ocelot");
+        if target_os == "macos" {
+            println!("cargo:rustc-link-lib=c++");
+        } else if target_os != "windows" {
+            println!("cargo:rustc-link-lib=stdc++");
+        }
+        return;
+    }
+
+    let inc_dir = repo_root.join("include");
+    println!("cargo:rerun-if-changed={}", inc_dir.join("ocelot.h").display());
+    println!("cargo:rerun-if-changed={}", repo_root.join("src/internal/ocelot_kernels.hpp").display());
+    println!("cargo:rerun-if-changed={}", repo_root.join("src/core/ocelot_core_internal.hpp").display());
+    println!("cargo:rerun-if-changed={}", repo_root.join("src/core/ocelot_gf64.hpp").display());
+    println!("cargo:rerun-if-changed={}", repo_root.join("src/core/ocelot_sampler.hpp").display());
+
+    let cxx = env::var("CXX").unwrap_or_else(|_| "c++".to_string());
+    let obj_dir = out_dir.join("ocelot_objs");
+    fs::create_dir_all(&obj_dir).expect("mkdir ocelot_objs");
+
+    // Auto-detect optional per-TU SIMD kernels matching CMakeLists.txt
+    let simd_table: &[SimdTu] = match target_arch.as_str() {
+        "x86_64" => X86_SIMD_TUS,
+        "aarch64" => ARM64_SIMD_TUS,
+        "wasm32" | "wasm64" => WASM_SIMD_TUS,
+        _ => &[],
+    };
+
+    let mut dispatch_defs: Vec<&str> = Vec::new();
+    let mut objs: Vec<PathBuf> = Vec::new();
+
+    for tu in simd_table {
+        let src = repo_root.join(tu.rel_path);
+        println!("cargo:rerun-if-changed={}", src.display());
+        if src.exists() {
+            dispatch_defs.push(tu.define);
+            let stem = src.file_stem().unwrap().to_str().unwrap();
+            let obj = obj_dir.join(format!("{stem}.o"));
+            compile_tu(&cxx, &src, &obj, &inc_dir, &[], tu.flags);
+            objs.push(obj);
+        }
+    }
+
+    // Core & scalar TUs compiled strictly with baseline ISA isolation flags!
+    let baseline_flags: &[&str] = match target_arch.as_str() {
+        "x86_64" => X86_BASELINE_FLAGS,
+        "aarch64" => &["-march=armv8-a+nosimd+nocrypto"],
+        _ => &[],
+    };
+
+    let core_sources = [
+        "src/core/ocelot_dispatch.cpp",
+        "src/core/ocelot_api.cpp",
+        "src/core/ocelot_wire.cpp",
+        "src/core/ocelot_slab_builder.cpp",
+        "src/core/ocelot_peel_decoder.cpp",
+        "src/core/ocelot_pinsketch.cpp",
+        "src/kernels/ocelot_kernels_scalar.cpp",
+    ];
+
+    for rel in core_sources {
+        let src = repo_root.join(rel);
+        println!("cargo:rerun-if-changed={}", src.display());
+        if src.exists() {
+            let stem = src.file_stem().unwrap().to_str().unwrap();
+            let obj = obj_dir.join(format!("{stem}.o"));
+            compile_tu(&cxx, &src, &obj, &inc_dir, &dispatch_defs, baseline_flags);
+            objs.push(obj);
+        }
+    }
+
+    let archive = out_dir.join("libocelot.a");
+    let _ = fs::remove_file(&archive);
+    let mut ar_cmd = Command::new("ar");
+    ar_cmd.arg("crus").arg(&archive);
+    for obj in &objs {
+        ar_cmd.arg(obj);
+    }
+    let ar_status = ar_cmd.status().expect("failed to spawn ar");
+    if !ar_status.success() {
+        panic!("ar failed creating {}", archive.display());
+    }
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=ocelot");
+    if target_os == "macos" {
+        println!("cargo:rustc-link-lib=c++");
+    } else if target_os != "windows" {
+        println!("cargo:rustc-link-lib=stdc++");
+    }
+}
