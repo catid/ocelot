@@ -151,3 +151,49 @@ fn singleton_s3_escape_and_error_guards() {
     assert_eq!(diff.only_remote, a_key);
     assert_eq!(diff.only_local, b_key);
 }
+
+#[test]
+fn mt_scratch_reuse_and_default_flag_parity() {
+    // P1-25: Config::new inherits C default OCELOT_FLAG_S3_ESCAPE
+    let cfg = Config::new(Profile::Pair3_21B, 8, 1024, 256, 128)
+        .unwrap()
+        .with_session_id([0x5A; 16]);
+    assert_eq!(cfg.flags(), OCELOT_FLAG_S3_ESCAPE);
+
+    // P0-11: Reusable caller-owned MtScratch & internal reserve_mt_scratch
+    let mut scratch = ocelot::MtScratch::new(cfg, 4).unwrap();
+    assert_eq!(scratch.max_threads(), 4);
+    assert!(scratch.byte_len() >= cfg.encoder_workspace_bytes().unwrap() * 4);
+
+    let mut keys = Vec::with_capacity(200 * 8);
+    for i in 1u64..=200 {
+        keys.extend_from_slice(&i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+    }
+
+    let mut e1 = Encoder::new(cfg).unwrap();
+    let mut e2 = Encoder::new(cfg).unwrap();
+    e1.ingest_batch_mt_with_scratch(&keys, 4, &mut scratch)
+        .unwrap();
+    e2.reserve_mt_scratch(4).unwrap();
+    e2.ingest_batch_mt(&keys, 4).unwrap();
+    // Repeated MT ingest after reset reuses cached scratch with zero new allocations
+    e2.reset(cfg, false).unwrap();
+    e2.ingest_batch_mt(&keys, 4).unwrap();
+
+    let cap = frame_bytes_bound(Profile::Pair3_21B, cfg.flags(), 0, 64).unwrap();
+    let (mut f1, mut f2) = (vec![0u8; cap], vec![0u8; cap]);
+    let w1 = e1.emit_cells(0, 64, &mut f1).unwrap();
+    let w2 = e2.emit_cells(0, 64, &mut f2).unwrap();
+    assert_eq!(&f1[..w1], &f2[..w2]);
+
+    // Undersized MtScratch rejected cleanly
+    let mut tiny_scratch = ocelot::MtScratch::new(cfg, 1).unwrap();
+    assert!(e1
+        .ingest_batch_mt_with_scratch(&keys, 4, &mut tiny_scratch)
+        .is_err());
+
+    // Empty remote frame returns OCELOT_INCOMPLETE (15) consistently
+    let mut dec = Decoder::new(cfg).unwrap();
+    let err = dec.ingest_remote_frame(&[]).unwrap_err();
+    assert_eq!(err.code(), ocelot_sys::OCELOT_INCOMPLETE);
+}

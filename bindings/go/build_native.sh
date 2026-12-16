@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build isolated per-TU libocelot.a strictly inside bindings/go/native/ (gitignored).
+# Build isolated per-TU libocelot.a strictly inside bindings/go/native/ (gitignored, matching #cgo LDFLAGS).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-OUT_DIR="${OCELOT_GO_NATIVE_DIR:-$SCRIPT_DIR/native}"
+OUT_DIR="$SCRIPT_DIR/native"
 OBJ_DIR="$OUT_DIR/obj"
 CXX="${CXX:-c++}"
-ARCH="$(uname -m)"
+ARCH="${OCELOT_TARGET_ARCH:-$(uname -m)}"
 
 rm -rf "$OBJ_DIR"
 mkdir -p "$OBJ_DIR"
@@ -17,7 +17,7 @@ COMMON_FLAGS=(
   -Wall -Wextra -Wpedantic -Wvla
   -fno-exceptions -fno-rtti -fno-lto
   -fvisibility=hidden -fvisibility-inlines-hidden
-  -DOCELOT_BUILDING=1 -DOCELOT_STATIC=1
+  -DOCELOT_BUILDING=1 -DOCELOT_STATIC=1 -DOCELOT_ENABLE_TEST_HOOKS=0
   "-I$REPO_ROOT/include"
 )
 
@@ -72,6 +72,10 @@ case "$ARCH" in
     try_simd_tu src/kernels/ocelot_kernels_neon_pmull.cpp OCELOT_HAS_KERNEL_NEON_PMULL \
       -march=armv8-a+simd+crypto
     ;;
+  wasm32|wasm64|wasm)
+    try_simd_tu src/kernels/ocelot_kernels_wasm_simd128.cpp OCELOT_HAS_KERNEL_WASM_SIMD128 \
+      -msimd128
+    ;;
 esac
 
 CORE_SOURCES=(
@@ -95,5 +99,5 @@ for rel in "${CORE_SOURCES[@]}"; do
 done
 
 rm -f "$OUT_DIR/libocelot.a"
-ar crus "$OUT_DIR/libocelot.a" "${OBJS[@]}"
+ar crs "$OUT_DIR/libocelot.a" "${OBJS[@]}"
 echo "Built $OUT_DIR/libocelot.a (${#OBJS[@]} TUs, arch=$ARCH)"

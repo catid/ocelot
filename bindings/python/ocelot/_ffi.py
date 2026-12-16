@@ -132,6 +132,10 @@ _libc.free.restype = None
 
 
 def alloc_aligned(size: int, align: int = 64) -> ctypes.c_void_p:
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0 or size > sys.maxsize:
+        raise OverflowError(f"invalid aligned allocation size: {size!r}")
+    if isinstance(align, bool) or not isinstance(align, int) or align <= 0 or (align & (align - 1)) != 0:
+        raise ValueError(f"invalid alignment: {align!r}")
     ptr = ctypes.c_void_p(0)
     sz = max(size, align)
     rc = _libc.posix_memalign(ctypes.byref(ptr), align, sz)

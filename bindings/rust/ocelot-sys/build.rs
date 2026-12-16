@@ -105,6 +105,7 @@ fn compile_tu(
         "-fvisibility-inlines-hidden",
         "-DOCELOT_BUILDING=1",
         "-DOCELOT_STATIC=1",
+        "-DOCELOT_ENABLE_TEST_HOOKS=0",
     ]);
     for d in extra_defs {
         cmd.arg(format!("-D{d}"));
@@ -134,10 +135,15 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
 
-    // Allow linking a pre-built library via OCELOT_LIB_DIR if explicitly requested
+    // Allow linking a pre-built library via OCELOT_LIB_DIR (supports CMake libocelot_static.a or libocelot.a)
     if let Ok(lib_dir) = env::var("OCELOT_LIB_DIR") {
+        let lib_dir_path = Path::new(&lib_dir);
         println!("cargo:rustc-link-search=native={lib_dir}");
-        println!("cargo:rustc-link-lib=static=ocelot");
+        if lib_dir_path.join("libocelot_static.a").is_file() {
+            println!("cargo:rustc-link-lib=static=ocelot_static");
+        } else {
+            println!("cargo:rustc-link-lib=static=ocelot");
+        }
         if target_os == "macos" {
             println!("cargo:rustc-link-lib=c++");
         } else if target_os != "windows" {
@@ -147,12 +153,20 @@ fn main() {
     }
 
     let inc_dir = repo_root.join("include");
-    println!("cargo:rerun-if-changed={}", inc_dir.join("ocelot.h").display());
-    println!("cargo:rerun-if-changed={}", repo_root.join("src/internal/ocelot_kernels.hpp").display());
-    println!("cargo:rerun-if-changed={}", repo_root.join("src/internal/ocelot_q24_tables.hpp").display());
-    println!("cargo:rerun-if-changed={}", repo_root.join("src/core/ocelot_core_internal.hpp").display());
-    println!("cargo:rerun-if-changed={}", repo_root.join("src/core/ocelot_gf64.hpp").display());
-    println!("cargo:rerun-if-changed={}", repo_root.join("src/core/ocelot_sampler.hpp").display());
+    let tracked_headers = [
+        "include/ocelot.h",
+        "src/internal/ocelot_kernels.hpp",
+        "src/internal/ocelot_q24_tables.hpp",
+        "src/kernels/ocelot_generic_ingest_impl.hpp",
+        "src/kernels/ocelot_avx2_ingest_impl.hpp",
+        "src/kernels/ocelot_avx512_ingest_impl.hpp",
+        "src/core/ocelot_core_internal.hpp",
+        "src/core/ocelot_gf64.hpp",
+        "src/core/ocelot_sampler.hpp",
+    ];
+    for hdr in tracked_headers {
+        println!("cargo:rerun-if-changed={}", repo_root.join(hdr).display());
+    }
 
     let cxx = env::var("CXX").unwrap_or_else(|_| "c++".to_string());
     let obj_dir = out_dir.join("ocelot_objs");

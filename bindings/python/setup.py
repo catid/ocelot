@@ -59,6 +59,10 @@ ARM64_SIMD_TUS = [
     ("src/kernels/ocelot_kernels_neon_pmull.cpp", "OCELOT_HAS_KERNEL_NEON_PMULL=1", ["-march=armv8-a+simd+crypto"]),
 ]
 
+WASM_SIMD_TUS = [
+    ("src/kernels/ocelot_kernels_wasm_simd128.cpp", "OCELOT_HAS_KERNEL_WASM_SIMD128=1", ["-msimd128"]),
+]
+
 CORE_SOURCES = [
     "src/core/ocelot_dispatch.cpp",
     "src/core/ocelot_api.cpp",
@@ -73,9 +77,10 @@ CORE_SOURCES = [
 class BuildOcelotShared(build_ext):
     def build_extension(self, ext):
         cxx = os.environ.get("CXX", "c++")
-        arch = platform.machine().lower()
+        arch = os.environ.get("OCELOT_TARGET_ARCH", platform.machine()).lower()
         is_x86 = arch in ("x86_64", "amd64")
         is_arm64 = arch in ("aarch64", "arm64")
+        is_wasm = arch.startswith("wasm")
 
         out_path = pathlib.Path(self.get_ext_fullpath(ext.name)).resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -89,14 +94,22 @@ class BuildOcelotShared(build_ext):
             "-Wall", "-Wextra", "-Wpedantic", "-Wvla",
             "-fno-exceptions", "-fno-rtti", "-fno-lto",
             "-fvisibility=hidden", "-fvisibility-inlines-hidden",
-            "-DOCELOT_BUILDING=1", "-DOCELOT_DLL=1",
+            "-DOCELOT_BUILDING=1", "-DOCELOT_DLL=1", "-DOCELOT_ENABLE_TEST_HOOKS=0",
             f"-I{REPO_ROOT / 'include'}",
         ]
 
-        simd_table = X86_SIMD_TUS if is_x86 else (ARM64_SIMD_TUS if is_arm64 else [])
-        baseline_flags = X86_BASELINE_FLAGS if is_x86 else (
-            ["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"] if is_arm64 else []
-        )
+        if is_x86:
+            simd_table = X86_SIMD_TUS
+            baseline_flags = X86_BASELINE_FLAGS
+        elif is_arm64:
+            simd_table = ARM64_SIMD_TUS
+            baseline_flags = ["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"]
+        elif is_wasm:
+            simd_table = WASM_SIMD_TUS
+            baseline_flags = []
+        else:
+            simd_table = []
+            baseline_flags = []
 
         objs = []
         dispatch_defs = []
@@ -121,7 +134,9 @@ class BuildOcelotShared(build_ext):
 
         link_cmd = [cxx, "-shared", "-fno-lto", "-fvisibility=hidden"]
         version_script = REPO_ROOT / "cmake" / "ocelot.map"
-        if sys.platform.startswith("linux") and version_script.is_file():
+        if sys.platform.startswith("linux"):
+            if not version_script.is_file():
+                raise RuntimeError(f"missing required version script: {version_script}")
             link_cmd.extend([f"-Wl,--version-script={version_script}", "-Wl,-Bsymbolic"])
         link_cmd.extend(objs)
         link_cmd.extend(["-o", str(out_path)])

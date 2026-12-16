@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pkt0_len
     );
 
-    // 2. Large diff (d = 200): streaming PAIR3_21B continuation frames
+    // 2. Large diff (d = 210): streaming PAIR3_21B continuation frames
     for i in 0u64..100 {
         peer_a.push(0xCCCC_0000_0000_0001u64 + i);
         peer_b.push(0xDDDD_0000_0000_0001u64 + i);

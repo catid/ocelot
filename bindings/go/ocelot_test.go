@@ -3,6 +3,9 @@ package ocelot_test
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"runtime"
+	"sync"
 	"testing"
 
 	ocelot "github.com/catid/ocelot/bindings/go"
@@ -31,17 +34,25 @@ func TestDiagnosticsAndWireHeader(t *testing.T) {
 		t.Fatalf("RecommendedMaxDiff returned 0")
 	}
 
-	cfg := ocelot.Config{
-		Profile:  ocelot.ProfilePair3_21B,
-		Flags:    ocelot.FlagPinSketchD32,
-		KeyBytes: 8,
-		MaxKeys:  512,
-		MaxCells: 256,
-		MaxDiff:  128,
+	// P1-25: NewConfig matches C's ocelot_config_init default (FlagS3Escape)
+	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 512, 256, 128)
+	if cfg.Flags != ocelot.FlagS3Escape {
+		t.Fatalf("expected NewConfig default Flags=%d, got %d", ocelot.FlagS3Escape, cfg.Flags)
 	}
+	cfg.Flags |= ocelot.FlagPinSketchD32
 	ew, dw, err := cfg.PinSketchWorkspaceBytes()
 	if err != nil || ew == 0 || dw == 0 {
 		t.Fatalf("PinSketchWorkspaceBytes = (%d, %d, %v)", ew, dw, err)
+	}
+
+	// P2-05: empty DecodeWireHeader returns OCELOT_INCOMPLETE (15)
+	if _, _, err := ocelot.DecodeWireHeader(nil); err == nil {
+		t.Fatalf("expected error on empty wire header")
+	} else {
+		var se ocelot.StatusError
+		if !errors.As(err, &se) || se.Code != ocelot.StatusIncomplete {
+			t.Fatalf("expected OCELOT_INCOMPLETE (%d), got %v", ocelot.StatusIncomplete, err)
+		}
 	}
 
 	hdr := ocelot.WireHeader{
@@ -81,14 +92,8 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 		bIDs = append(bIDs, 0xBBBB000000000001+i)
 	}
 
-	cfg := ocelot.Config{
-		Profile:  ocelot.ProfilePair3_21B,
-		Flags:    ocelot.FlagPinSketchD32 | ocelot.FlagPRFAES128MMO,
-		KeyBytes: 8,
-		MaxKeys:  2048,
-		MaxCells: 512,
-		MaxDiff:  512,
-	}
+	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 2048, 512, 512)
+	cfg.Flags = ocelot.FlagPinSketchD32 | ocelot.FlagPRFAES128MMO
 	cfg.SessionID[0] = 0x42
 
 	enc, err := ocelot.NewEncoder(cfg)
@@ -103,12 +108,29 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 	}
 	defer dec.Close()
 
+	// P2-05: empty remote frame returns OCELOT_INCOMPLETE (15)
+	if err := dec.IngestRemoteFrame(nil); err == nil {
+		t.Fatalf("expected error on empty remote frame")
+	} else {
+		var se ocelot.StatusError
+		if !errors.As(err, &se) || se.Code != ocelot.StatusIncomplete {
+			t.Fatalf("expected OCELOT_INCOMPLETE (%d), got %v", ocelot.StatusIncomplete, err)
+		}
+	}
+
 	aBytes := u64SliceToBytes(aIDs)
 	bBytes := u64SliceToBytes(bIDs)
 
-	if err := enc.IngestBatchMT(aBytes, 4); err != nil {
+	// P0-11: reusable MtScratch zero-alloc MT ingest
+	scratch, err := ocelot.NewMtScratch(cfg, 4)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer scratch.Close()
+	if err := enc.IngestBatchMTWithScratch(aBytes, 4, scratch); err != nil {
+		t.Fatal(err)
+	}
+
 	// Live add + remove cancellation
 	tmp := u64SliceToBytes([]uint64{0xDEADBEEFCAFEBABE})
 	if err := enc.AddKey(tmp); err != nil {
@@ -145,10 +167,16 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 		t.Fatalf("unexpected diff lengths: %d, %d", len(onlyA), len(onlyB))
 	}
 
-	// MergePartial equivalence check
-	enc1, _ := ocelot.NewEncoder(cfg)
-	enc2, _ := ocelot.NewEncoder(cfg)
+	// MergePartial equivalence check (all errors checked per P2-11)
+	enc1, err := ocelot.NewEncoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer enc1.Close()
+	enc2, err := ocelot.NewEncoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer enc2.Close()
 	half := (len(aIDs) / 2) * 8
 	if err := enc1.IngestBatch(aBytes[:half]); err != nil {
@@ -164,6 +192,17 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 	nm, err := enc1.EmitPacket0(pkt0M)
 	if err != nil || nm != n || !bytes.Equal(pkt0[:n], pkt0M[:nm]) {
 		t.Fatalf("MergePartial wire mismatch")
+	}
+
+	// Cached internal MT scratch reuse check
+	if err := enc1.ReserveMtScratch(4); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc1.Reset(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc1.IngestBatchMT(aBytes, 4); err != nil {
+		t.Fatal(err)
 	}
 
 	// Reset with new session ID (keepKeys=true)
@@ -187,14 +226,7 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 	}
 
 	// Singleton S3 escape test
-	cfgS3 := ocelot.Config{
-		Profile:  ocelot.ProfileSingleton13B,
-		Flags:    ocelot.FlagS3Escape,
-		KeyBytes: 8,
-		MaxKeys:  256,
-		MaxCells: 128,
-		MaxDiff:  64,
-	}
+	cfgS3 := ocelot.NewConfig(ocelot.ProfileSingleton13B, 8, 256, 128, 64)
 	cfgS3.SessionID[0] = 0x19
 	encS3, err := ocelot.NewEncoder(cfgS3)
 	if err != nil {
@@ -214,7 +246,10 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 	if err := decS3.IngestLocalBatch(kb); err != nil {
 		t.Fatal(err)
 	}
-	capS3, _ := ocelot.FrameBytesBound(cfgS3.Profile, cfgS3.Flags, 0, 16)
+	capS3, err := ocelot.FrameBytesBound(cfgS3.Profile, cfgS3.Flags, 0, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
 	bufS3 := make([]byte, capS3)
 	nS3, err := encS3.EmitCells(0, 16, bufS3)
 	if err != nil {
@@ -239,5 +274,33 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 	ra, rb, err := decS3.ExtractDiff()
 	if err != nil || !bytes.Equal(ra, ka) || !bytes.Equal(rb, kb) {
 		t.Fatalf("S3 diff mismatch: err=%v", err)
+	}
+}
+
+// Regression test for P0-9 (KeepAlive + GC finalizer safety) and P0-10 (concurrent Close synchronization)
+func TestConcurrentCloseAndGCFinalizerSafety(t *testing.T) {
+	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 256, 128, 64)
+	keys := u64SliceToBytes([]uint64{1, 2, 3, 4, 5, 6, 7, 8})
+	for round := 0; round < 32; round++ {
+		enc, err := ocelot.NewEncoder(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_ = enc.IngestBatch(keys)
+		}()
+		go func() {
+			defer wg.Done()
+			enc.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			runtime.GC()
+			enc.Close()
+		}()
+		wg.Wait()
 	}
 }
