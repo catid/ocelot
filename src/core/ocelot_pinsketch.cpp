@@ -264,20 +264,14 @@ bool ocelot_pinsketch_solve_d32(
         if (g_sqf.deg != 0u) return false;
     }
 
-    /* Split-field check at b = 0: compute Tr(x) mod Lambda AND verify x^(2^64) == x mod Lambda */
-    Poly32 p_pow, tr0;
+    /* Split-field check: verify x^(2^64) == x mod Lambda (rejects overloaded d > 32 in O(L*64)) */
+    Poly32 p_pow;
     poly_zero(p_pow);
     p_pow.deg = 1u;
     p_pow.c[1] = 1ULL; /* x */
-    tr0 = p_pow;
-    for (uint32_t step = 1u; step < 64u; ++step) {
+    for (uint32_t step = 0u; step < 64u; ++step) {
         poly_sq_mod_monic(kt, p_pow, lam);
-        for (uint32_t i = 0; i <= p_pow.deg; ++i) tr0.c[i] ^= p_pow.c[i];
-        if (p_pow.deg > tr0.deg) tr0.deg = p_pow.deg;
     }
-    poly_trim(tr0);
-    /* One more square gives x^(2^64) mod Lambda: MUST equal x iff Lambda splits over GF(2^64)! */
-    poly_sq_mod_monic(kt, p_pow, lam);
     if (p_pow.deg != 1u || p_pow.c[0] != 0ULL || p_pow.c[1] != 1ULL) {
         return false;
     }
@@ -307,31 +301,27 @@ bool ocelot_pinsketch_solve_d32(
         return true;
     };
 
-    /* Use already-computed tr0 for b = 0 split if non-trivial! */
-    Poly32 g0;
-    poly_gcd_monic(kt, lam, tr0, g0);
-    if (g0.deg >= 1u && g0.deg < lam.deg) {
-        Poly32 g1;
-        if (!poly_div_exact_monic(kt, lam, g0, g1)) return false;
-        if (g0.deg >= g1.deg) {
-            if (!handle_factor(g0, 1u)) return false;
-            if (!handle_factor(g1, 1u)) return false;
-        } else {
-            if (!handle_factor(g1, 1u)) return false;
-            if (!handle_factor(g0, 1u)) return false;
-        }
-    } else {
-        stack[sp++] = {lam, 1u};
-    }
+    stack[sp++] = {lam, 0u};
 
     while (sp > 0u) {
         const SplitTask cur = stack[--sp];
         bool split_ok = false;
-        for (uint32_t basis = cur.next_b; basis < 64u; ++basis) {
+        /*
+         * Probe basis elements T^(63 - b_idx) in DESCENDING degree order (63, 62, ..., 0)!
+         * Because Tr(z) = z_63 ^ z_61 in GF(2^64) (0x1B), T^63, T^62, ... immediately separate
+         * low bits r_0, r_1, ... of 32-bit Erlay keys AND 64-bit keys in ~2 steps (vs 32+ ascending!).
+         */
+        for (uint32_t b_idx = cur.next_b; b_idx < 64u; ++b_idx) {
+            const uint32_t basis = 63u - b_idx;
             Poly32 pw, acc;
             poly_zero(pw);
             pw.deg = 1u;
-            pw.c[1] = 1ULL << basis; /* T^basis * x */
+            pw.c[1] = 1ULL << basis;
+            if (pw.deg >= cur.f.deg) {
+                Poly32 r_init;
+                poly_mod_monic(kt, pw, cur.f, r_init);
+                pw = r_init;
+            }
             acc = pw;
             for (uint32_t step = 1u; step < 64u; ++step) {
                 poly_sq_mod_monic(kt, pw, cur.f);
@@ -345,11 +335,11 @@ bool ocelot_pinsketch_solve_d32(
                 Poly32 f1;
                 if (!poly_div_exact_monic(kt, cur.f, f0, f1)) return false;
                 if (f0.deg >= f1.deg) {
-                    if (!handle_factor(f0, basis + 1u)) return false;
-                    if (!handle_factor(f1, basis + 1u)) return false;
+                    if (!handle_factor(f0, b_idx + 1u)) return false;
+                    if (!handle_factor(f1, b_idx + 1u)) return false;
                 } else {
-                    if (!handle_factor(f1, basis + 1u)) return false;
-                    if (!handle_factor(f0, basis + 1u)) return false;
+                    if (!handle_factor(f1, b_idx + 1u)) return false;
+                    if (!handle_factor(f0, b_idx + 1u)) return false;
                 }
                 split_ok = true;
                 break;

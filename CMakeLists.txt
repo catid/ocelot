@@ -49,7 +49,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             -mno-bmi -mno-bmi2 -mno-lzcnt -mno-popcnt -mno-fma -mno-f16c -mno-movbe -mno-adx
         )
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-        list(APPEND OCELOT_BASELINE_ISA_FLAGS -march=armv8-a+nosimd+nocrypto)
+        list(APPEND OCELOT_BASELINE_ISA_FLAGS -march=armv8-a+nosimd+nocrypto -mgeneral-regs-only)
     endif()
 endif()
 
