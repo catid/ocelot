@@ -1,0 +1,39 @@
+OCELOT_1.0 {
+    global:
+        ocelot_api_version;
+        ocelot_status_string;
+        ocelot_active_isa;
+        ocelot_config_init;
+        ocelot_recommended_max_diff;
+
+        ocelot_workspace_alignment;
+        ocelot_encoder_workspace_bytes;
+        ocelot_decoder_workspace_bytes;
+        ocelot_pinsketch_workspace_bytes;
+
+        ocelot_encoder_init;
+        ocelot_encoder_reset;
+        ocelot_encoder_ingest_batch;
+        ocelot_encoder_ingest_batch_mt;
+        ocelot_encoder_add_key;
+        ocelot_encoder_remove_key;
+        ocelot_encoder_merge_partial;
+        ocelot_encoder_emit_cells;
+        ocelot_encoder_emit_packet0;
+
+        ocelot_decoder_init;
+        ocelot_decoder_reset;
+        ocelot_decoder_ingest_local_batch;
+        ocelot_decoder_ingest_remote_frame;
+        ocelot_decoder_try_packet0;
+        ocelot_decoder_step_peel;
+        ocelot_decoder_try_s3_escape;
+        ocelot_decoder_diff_counts;
+        ocelot_decoder_extract_diff;
+
+        ocelot_wire_header_encode;
+        ocelot_wire_header_decode;
+        ocelot_frame_bytes_bound;
+    local:
+        *;
+};
