@@ -1,0 +1,55 @@
+# OcelotBounds — Zero-Mathlib Lean 4 Formalization of Ocelot Algebraic Set Reconciliation
+
+Machine-checked Lean 4 (`leanprover/lean4:v4.35.0-rc2`, zero external dependencies / zero Mathlib) formalization of the `25` core algebraic, number-theoretic, and Verify-Then-Commit (`VTC`) soundness theorems governing `Ocelot` (`OCELOT_1.0`).
+
+Every theorem is checked directly inside the pure Lean 4 kernel with **`0` `sorry`s**, **`0` warnings**, **`0` `Lean.ofReduceBool` / `Lean.trustCompiler` native-evaluation axioms**, and **`0` custom axioms** (`#print axioms` strictly within `[propext, Quot.sound, Classical.choice]`).
+
+## Principal Results (`25` Advertised Theorems Across `6` Modules)
+
+1. **Scale-Free Integer Skip Samplers (`OcelotBounds/Sampler.lean`, `5` theorems):**
+   - `sampler_monotone_telescopes` & `sampler_nonhit_telescopes`: General survival telescoping and exact Yang Harmonic non-hit telescoping identity:
+
+```math
+\prod_{k=i+1}^{i+s} \left(1 - \frac{2}{k+2}\right) = \frac{(i+1)(i+2)}{(i+s+1)(i+s+2)}.
+```
+
+   - `sampler_cell_zero_universal`: Every item cursor deterministically hits `cell[0]`, establishing `cell[0].keyXor` $`= S_1`$ and `cell[0].count` $`= \lvert A \rvert - \lvert B \rvert`$.
+   - `sampler_isqrt_step_monotone`: Uniqueness and strict forward progress ($`i + 1 \le j`$) of the integer bracket $`W F(j) \le N \lt W F(j+1)`$ for any strictly increasing cumulative denominator $`F`$.
+   - `sampler_step_no_overflow`: Exact 64/128-bit range bounds $`M = (2^{32}-1)2^{32} \lt 2^{64}`$, $`W M \lt 2^{128}`$, $`Q = \lfloor N/W \rfloor \lt M \lt 2^{64}`$, and exhaustion-sentinel separation $`j \le 2^{32} - 2 \lt \mathtt{0xFFFFFFFF}`$.
+
+2. **`GF(2^64)` (`0x1B`) Field Algebra, `2`-CLMUL Reduction & `H_AS` (`OcelotBounds/Gf64Poly0x1B.lean`, `6` theorems):**
+   - `irreducible_x64_x4_x3_x_1`: $`P(T) = T^{64} + T^4 + T^3 + T + 1 \in \mathbb{F}_2[T]`$ admits no nontrivial polynomial factorization.
+   - `gf64_0x1b_clmul_reduction_exact`: Exact polynomial equivalence of Ocelot's `2`-`VPCLMULQDQ` + 4-bit top-nibble reduction (`kGf64RedTopNib[16]`) and $`O(1)`$ SWAR spread-squaring with Euclidean division modulo $`T^{64} + T^4 + T^3 + T + 1`$.
+   - `gf64_0x1b_frobenius_linear`: Characteristic-2 Frobenius endomorphism $`(a \oplus b)^2 = a^2 \oplus b^2`$ and $`(a \cdot b)^2 = a^2 \cdot b^2`$.
+   - `gf64_0x1b_trace_eq_bit63_xor_bit61`: Certifies $`\mathrm{Tr}_{\mathbb{F}_{2^{64}}/\mathbb{F}_2}(h) = \sum_{k=0}^{63} h^{2^k} = h_{63} \oplus h_{61}`$ (`0xA000000000000000`) across all $`2^{64}`$ elements.
+   - `gf64_0x1b_artin_schreier_right_inverse`: Certifies the verbatim production `512 B` `kArtinSchreierH[64]` `.rodata` matrix: $`\exists u,\, u^2 \oplus u = h \iff \mathrm{Tr}(h) = 0`$, $`(H_{\mathrm{AS}} h)^2 \oplus (H_{\mathrm{AS}} h) = h`$ with canonical pinning $`(H_{\mathrm{AS}} h)_0 = 0`$, and $`\ker(u \mapsto u^2 \oplus u) = \{0, 1\}`$.
+   - `gf64_0x1b_field_mul_inv`: Certifies Ocelot's 11-multiply + 63-squaring Itoh–Tsujii inversion chain (`gf64_inv`): $`\forall a \ne 0,\, a \cdot a^{-1} = 1`$ and zero zero-divisors.
+
+3. **Homomorphic Sketch Subtraction & Peeling Invariants (`OcelotBounds/Peeling.lean`, `4` theorems):**
+   - `sketch_difference_cancel`: Exact cancellation of $`A \cap B`$ across `keyXor`, `s3Xor`, modular `tagSum` ($`\mathbb{Z}/2^{32}\mathbb{Z}`$), signed `count`, `globalS3`, and 128-bit `globalVtc` ($`\mathbb{Z}/2^{128}\mathbb{Z}`$).
+   - `peel_singleton_preserves_residual`: Subtracting a verified singleton $`(x_0, \epsilon)`$ preserves the exact signed residual sketch invariant and decreases residual support size by `1`.
+   - `peel_pair_preserves_residual`: Subtracting a verified degree-2 pair $`\{(x_0, \epsilon_x), (y_0, \epsilon_y)\}`$ ($`x_0 \ne y_0`$) preserves the exact signed residual sketch invariant and decreases residual support size by `2`.
+   - `zero_residual_complete`: Completeness of zero-residual termination and conditional soundness under the explicit checksum-separation boundary $`\operatorname{Sep}_H(D, C)`$.
+
+4. **`PAIR3` Degree-2 Recovery, `riblt#3` Defense & Multi-Limb Feistel (`OcelotBounds/BchPairCell.lean`, `5` theorems):**
+   - `bch_cubic_identity_and_nonzero_sum`: For all $`a, b \in \mathbb{F}_{2^{64}}`$ (including $`0`$), $`a \ne b \iff s_1 = a \oplus b \ne 0`$ and $`s_3 \oplus s_1^3 = s_1 a b = s_1 a^2 \oplus s_1^2 a`$.
+   - `bch_artin_schreier_unique_pair`: Exact pair recovery $`\{a, b\} = \{s_1 u, s_1(u \oplus 1)\}`$ via $`H_{\mathrm{AS}}`$ with guaranteed $`\mathrm{Tr}(h) = 0`$ and quadratic root uniqueness.
+   - `additive_checksum_breaks_swap_symmetry`: Over $`\mathbb{Z}/2^{32}\mathbb{Z}`$, $`t_a - t_b \not\equiv t_b - t_a \iff 2(t_a - t_b) \not\equiv 0 \pmod{2^{32}}`$, orienting `count == 0` mixed-sign pairs.
+   - `vtc128_breaks_f2_kernel`: Explicit 4-distinct-element $`\mathbb{F}_2`$-XOR kernel witness ($`v_1 \oplus v_2 \oplus v_3 \oplus v_4 = 0`$, `yangl1996/riblt#3`) rejected across all sign orientations by $`\mathbb{Z}/2^{128}\mathbb{Z}`$ wrapping $`G_{\mathrm{vtc}}`$.
+   - `multi_limb_whitened_linear_recovery`: 1-round Feistel lane-0 whitening bijection and closed-form linear upper-limb recovery $`x_\ell = (M_\ell \oplus \tilde{y}_0 \Delta_\ell) s_1^{-1}`$ for `128/256`-bit keys.
+
+5. **Packet-0 `PinSketch` Algebra (`OcelotBounds/PinSketch.lean`, `4` theorems):**
+   - `pinsketch_odd_sum_cancel_and_even_square`: $`S_k(A) \oplus S_k(B) = S_k(A \bigtriangleup B)`$ and $`S_{2k}(\Delta) = S_k(\Delta)^2`$.
+   - `pinsketch_distinct_roots_unique`: Exact reciprocal locator root characterization $`\Lambda_R(z^{-1}) = 0 \iff z \in R`$ over $`\mathbb{F}_{2^{64}}^\times`$.
+   - `pinsketch_bch_key_equation`: Newton/BCH syndrome annihilation $`\bigoplus_{j=0}^{d} \Lambda_j S_{s + 1 + d - j}(R) = 0`$ for all $`s \ge 0`$.
+   - `pinsketch_zero_key_and_cell0_crosscheck`: Invisibility of `key == 0` to positive power sums $`S_{k+1}`$ and exact recovery of $`D(0)`$ via `cell[0].count`.
+
+6. **End-to-End VTC Commit Soundness (`OcelotBounds/Summary.lean`, `1` theorem):**
+   - `decoder_commit_exact_or_collision`: Any transcript accepted by Ocelot's VTC barrier satisfies exact symmetric-difference equality across $`U`$ or witnesses a nonzero signed collision in 128-bit $`G_{\mathrm{vtc}} \in \mathbb{Z}/2^{128}\mathbb{Z}`$.
+
+## Local Verification
+
+```bash
+cd proofs/ocelot_bounds
+lake build
+```

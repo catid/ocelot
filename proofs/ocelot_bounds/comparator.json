@@ -1,0 +1,37 @@
+{
+  "solution_module": "Solution",
+  "theorem_names": [
+    "OcelotBounds.sampler_monotone_telescopes",
+    "OcelotBounds.sampler_nonhit_telescopes",
+    "OcelotBounds.sampler_cell_zero_universal",
+    "OcelotBounds.sampler_isqrt_step_monotone",
+    "OcelotBounds.sampler_step_no_overflow",
+    "OcelotBounds.irreducible_x64_x4_x3_x_1",
+    "OcelotBounds.gf64_0x1b_clmul_reduction_exact",
+    "OcelotBounds.gf64_0x1b_frobenius_linear",
+    "OcelotBounds.gf64_0x1b_trace_eq_bit63_xor_bit61",
+    "OcelotBounds.gf64_0x1b_artin_schreier_right_inverse",
+    "OcelotBounds.gf64_0x1b_field_mul_inv",
+    "OcelotBounds.sketch_difference_cancel",
+    "OcelotBounds.peel_singleton_preserves_residual",
+    "OcelotBounds.peel_pair_preserves_residual",
+    "OcelotBounds.zero_residual_complete",
+    "OcelotBounds.bch_cubic_identity_and_nonzero_sum",
+    "OcelotBounds.bch_artin_schreier_unique_pair",
+    "OcelotBounds.additive_checksum_breaks_swap_symmetry",
+    "OcelotBounds.vtc128_breaks_f2_kernel",
+    "OcelotBounds.multi_limb_whitened_linear_recovery",
+    "OcelotBounds.pinsketch_odd_sum_cancel_and_even_square",
+    "OcelotBounds.pinsketch_distinct_roots_unique",
+    "OcelotBounds.pinsketch_bch_key_equation",
+    "OcelotBounds.pinsketch_zero_key_and_cell0_crosscheck",
+    "OcelotBounds.decoder_commit_exact_or_collision"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": true
+}
