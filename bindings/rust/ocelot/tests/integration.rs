@@ -1,0 +1,153 @@
+use ocelot::{
+    active_isa, api_version, frame_bytes_bound, recommended_max_diff, workspace_alignment, Config,
+    DecodeProgress, Decoder, Encoder, Isa, Profile, WireHeader, OCELOT_API_VERSION,
+    OCELOT_FLAG_PINSKETCH_D32, OCELOT_FLAG_PRF_AES128_MMO, OCELOT_FLAG_S3_ESCAPE,
+    OCELOT_PACKET0_CELLS, OCELOT_WIRE_MAGIC_ANCHOR,
+};
+
+fn assert_send<T: Send>() {}
+
+#[test]
+fn abi_diagnostics_and_send_bounds() {
+    assert_send::<Encoder>();
+    assert_send::<Decoder>();
+    assert_eq!(api_version(), OCELOT_API_VERSION);
+    assert_eq!(workspace_alignment(), 64);
+    assert_eq!(active_isa(Isa::Scalar).unwrap(), Isa::Scalar);
+    assert!(recommended_max_diff(10_000, 8, Profile::Pair3_21B) > 0);
+}
+
+#[test]
+fn wire_header_roundtrip_and_pinsketch_ws() {
+    let cfg = Config::new(Profile::Pair3_21B, 8, 512, 256, 128)
+        .unwrap()
+        .with_flags(OCELOT_FLAG_PINSKETCH_D32)
+        .with_session_id([0xAB; 16]);
+    let (ew, dw) = cfg.pinsketch_workspace_bytes().unwrap();
+    assert!(ew > 0 && dw > 0);
+
+    let hdr = WireHeader {
+        raw: ocelot_sys::ocelot_wire_header_t {
+            magic: OCELOT_WIRE_MAGIC_ANCHOR,
+            version_major: 1,
+            version_minor: 0,
+            profile: Profile::Pair3_21B as u8,
+            flags: OCELOT_FLAG_PINSKETCH_D32 as u8,
+            cell_start: 0,
+            cell_count: 16,
+            session_id: [0xAB; 16],
+            vtc_sum128: [0xCD; 16],
+        },
+    };
+    let mut wire = [0u8; 64];
+    let n = hdr.encode(&mut wire).unwrap();
+    assert_eq!(n, 48);
+    let (decoded, consumed) = WireHeader::decode(&wire[..n]).unwrap();
+    assert_eq!(consumed, 48);
+    assert_eq!(decoded, hdr);
+}
+
+#[test]
+fn mt_merge_live_ops_and_key256() {
+    let mut keys_a = Vec::with_capacity(600 * 32);
+    let mut keys_b = Vec::with_capacity(600 * 32);
+    for i in 0u64..550 {
+        let mut k = [0u8; 32];
+        k[0..8].copy_from_slice(&i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+        k[8..16].copy_from_slice(&(i ^ 0x55AA_55AA_1234_5678).to_le_bytes());
+        keys_a.extend_from_slice(&k);
+        keys_b.extend_from_slice(&k);
+    }
+    let mut want_a = Vec::new();
+    let mut want_b = Vec::new();
+    for i in 0u64..25 {
+        let mut ka = [0xAA; 32];
+        ka[0..8].copy_from_slice(&i.to_le_bytes());
+        keys_a.extend_from_slice(&ka);
+        want_a.push(ka);
+        let mut kb = [0xBB; 32];
+        kb[0..8].copy_from_slice(&i.to_le_bytes());
+        keys_b.extend_from_slice(&kb);
+        want_b.push(kb);
+    }
+
+    let cfg = Config::new(Profile::Key256Pair3, 32, 1024, 512, 256)
+        .unwrap()
+        .with_flags(OCELOT_FLAG_PRF_AES128_MMO)
+        .with_session_id([0x33; 16]);
+
+    // Compare 1T vs 4T vs merge_partial bit-for-bit
+    let mut e1 = Encoder::new(cfg).unwrap();
+    let mut e4 = Encoder::new(cfg).unwrap();
+    let mut em0 = Encoder::new(cfg).unwrap();
+    let mut em1 = Encoder::new(cfg).unwrap();
+
+    e1.ingest_batch(&keys_a).unwrap();
+    e4.ingest_batch_mt(&keys_a, 4).unwrap();
+    let half = (keys_a.len() / 32 / 2) * 32;
+    em0.ingest_batch(&keys_a[..half]).unwrap();
+    em1.ingest_batch(&keys_a[half..]).unwrap();
+    em0.merge_partial(&em1).unwrap();
+
+    // Live add + remove cancellation
+    let temp_key = [0xEE; 32];
+    e1.add_key(&temp_key).unwrap();
+    e1.remove_key(&temp_key).unwrap();
+
+    let cap = frame_bytes_bound(Profile::Key256Pair3, cfg.flags(), 0, 128).unwrap();
+    let (mut f1, mut f4, mut fm) = (vec![0u8; cap], vec![0u8; cap], vec![0u8; cap]);
+    let w1 = e1.emit_cells(0, 128, &mut f1).unwrap();
+    let w4 = e4.emit_cells(0, 128, &mut f4).unwrap();
+    let wm = em0.emit_cells(0, 128, &mut fm).unwrap();
+    assert_eq!(w1, w4);
+    assert_eq!(w1, wm);
+    assert_eq!(&f1[..w1], &f4[..w4]);
+    assert_eq!(&f1[..w1], &fm[..wm]);
+
+    // Full decode check
+    let mut dec = Decoder::new(cfg).unwrap();
+    dec.ingest_local_batch(&keys_b).unwrap();
+    dec.ingest_remote_frame(&f1[..w1]).unwrap();
+    assert_eq!(dec.step_peel(u32::MAX).unwrap(), DecodeProgress::Solved);
+    let diff = dec.extract_diff().unwrap();
+    let got_a: Vec<[u8; 32]> = diff.remote_keys().map(|s| s.try_into().unwrap()).collect();
+    let got_b: Vec<[u8; 32]> = diff.local_keys().map(|s| s.try_into().unwrap()).collect();
+    want_a.sort();
+    want_b.sort();
+    assert_eq!(got_a, want_a);
+    assert_eq!(got_b, want_b);
+}
+
+#[test]
+fn singleton_s3_escape_and_error_guards() {
+    let cfg = Config::new(Profile::Singleton13B, 8, 256, 128, 64)
+        .unwrap()
+        .with_flags(OCELOT_FLAG_S3_ESCAPE)
+        .with_session_id([0x19; 16]);
+    let mut enc = Encoder::new(cfg).unwrap();
+    let mut dec = Decoder::new(cfg).unwrap();
+
+    // Bad slice length rejected cleanly without FFI UB
+    assert!(enc.ingest_batch(&[1u8; 7]).is_err());
+    assert!(enc.add_key(&[1u8; 4]).is_err());
+    assert!(dec.ingest_local_batch(&[1u8; 3]).is_err());
+
+    let a_key = 0x1111_2222_3333_4444u64.to_le_bytes();
+    let b_key = 0x5555_6666_7777_8888u64.to_le_bytes();
+    enc.ingest_batch(&a_key).unwrap();
+    dec.ingest_local_batch(&b_key).unwrap();
+
+    let cap = frame_bytes_bound(Profile::Singleton13B, cfg.flags(), 0, OCELOT_PACKET0_CELLS).unwrap();
+    let mut buf = vec![0u8; cap];
+    let n = enc.emit_cells(0, OCELOT_PACKET0_CELLS, &mut buf).unwrap();
+    dec.ingest_remote_frame(&buf[..n]).unwrap();
+    let prog = dec.step_peel(u32::MAX).unwrap();
+    if prog == DecodeProgress::Stalled {
+        assert_eq!(dec.try_s3_escape().unwrap(), DecodeProgress::Solved);
+    } else {
+        assert_eq!(prog, DecodeProgress::Solved);
+    }
+    let diff = dec.extract_diff().unwrap();
+    assert_eq!(diff.only_remote, a_key);
+    assert_eq!(diff.only_local, b_key);
+}
