@@ -679,13 +679,22 @@ OCELOT_NOINLINE void neon_pmull_cells_combine_homomorphic(
     }
     const uint32_t xor_words = (cell_stride_bytes - 8u) >> 3;
     for (size_t c = 0; c < cell_count; ++c, dst += cell_stride_bytes, src += cell_stride_bytes) {
-        uint64_t* dw = reinterpret_cast<uint64_t*>(dst);
-        const uint64_t* sw = reinterpret_cast<const uint64_t*>(src);
-        for (uint32_t w = 0; w < xor_words; ++w) dw[w] ^= sw[w];
-        uint32_t* dt = reinterpret_cast<uint32_t*>(dst + cell_stride_bytes - 8u);
-        const uint32_t* st = reinterpret_cast<const uint32_t*>(src + cell_stride_bytes - 8u);
+#if defined(__clang__)
+        _Pragma("clang loop vectorize(disable) interleave(disable)")
+#endif
+        for (uint32_t w = 0; w < xor_words; ++w) {
+            uint64_t dv, sv;
+            copy_bytes(&dv, dst + w * 8u, sizeof(dv));
+            copy_bytes(&sv, src + w * 8u, sizeof(sv));
+            dv ^= sv;
+            copy_bytes(dst + w * 8u, &dv, sizeof(dv));
+        }
+        uint32_t dt[2], st[2];
+        copy_bytes(dt, dst + cell_stride_bytes - 8u, sizeof(dt));
+        copy_bytes(st, src + cell_stride_bytes - 8u, sizeof(st));
         if (sign >= 0) { dt[0] += st[0]; dt[1] += st[1]; }
         else           { dt[0] -= st[0]; dt[1] -= st[1]; }
+        copy_bytes(dst + cell_stride_bytes - 8u, dt, sizeof(dt));
     }
 }
 

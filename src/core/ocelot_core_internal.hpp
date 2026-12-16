@@ -31,14 +31,14 @@ struct ArenaSlicer {
     size_t   offset;
     bool     overflow;
 
-    static inline bool align_up_checked(size_t val, size_t align, size_t& out) noexcept {
+    __attribute__((always_inline)) static inline bool align_up_checked(size_t val, size_t align, size_t& out) noexcept {
         const size_t mask = align - 1u;
         if (val > SIZE_MAX - mask) return false;
         out = (val + mask) & ~mask;
         return true;
     }
 
-    static inline bool mul_checked(size_t a, size_t b, size_t& out) noexcept {
+    __attribute__((always_inline)) static inline bool mul_checked(size_t a, size_t b, size_t& out) noexcept {
         if (a != 0u && b > SIZE_MAX / a) return false;
         out = a * b;
         return true;

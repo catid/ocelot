@@ -43,7 +43,10 @@ static OCELOT_A2_INGEST_INLINE void accum_cell_avx2(
     uint8_t* cells, uint32_t idx, const uint64_t* words, uint32_t stag, uint32_t scnt) noexcept {
     uint8_t* c = cells + static_cast<size_t>(idx) * Stride;
     if constexpr (NumWords == 1u) {
-        *reinterpret_cast<uint64_t*>(c) ^= words[0];
+        uint64_t v0;
+        memcpy(&v0, c, sizeof(v0));
+        v0 ^= words[0];
+        memcpy(c, &v0, sizeof(v0));
     } else if constexpr (NumWords == 2u) {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(c),
             _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c)),
@@ -60,9 +63,11 @@ static OCELOT_A2_INGEST_INLINE void accum_cell_avx2(
             _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c + 32u)),
                              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(words + 4u))));
     }
-    uint32_t* tp = reinterpret_cast<uint32_t*>(c + Stride - 8u);
+    uint32_t tp[2];
+    memcpy(tp, c + Stride - 8u, sizeof(tp));
     tp[0] += stag;
     tp[1] += scnt;
+    memcpy(c + Stride - 8u, tp, sizeof(tp));
 }
 
 static constexpr size_t kA2Stage = 64u;

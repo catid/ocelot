@@ -499,20 +499,19 @@ OCELOT_NOINLINE void scalar_cells_combine_homomorphic(
     const uint8_t* src = static_cast<const uint8_t*>(src_cells);
     const uint32_t xor_words = (cell_stride_bytes - 8u) >> 3;
     for (size_t c = 0; c < cell_count; ++c, dst += cell_stride_bytes, src += cell_stride_bytes) {
-        uint64_t* dw = reinterpret_cast<uint64_t*>(dst);
-        const uint64_t* sw = reinterpret_cast<const uint64_t*>(src);
         for (uint32_t w = 0; w < xor_words; ++w) {
-            dw[w] ^= sw[w];
+            uint64_t dv, sv;
+            memcpy(&dv, dst + w * 8u, sizeof(dv));
+            memcpy(&sv, src + w * 8u, sizeof(sv));
+            dv ^= sv;
+            memcpy(dst + w * 8u, &dv, sizeof(dv));
         }
-        uint32_t* d_tail = reinterpret_cast<uint32_t*>(dst + cell_stride_bytes - 8u);
-        const uint32_t* s_tail = reinterpret_cast<const uint32_t*>(src + cell_stride_bytes - 8u);
-        if (sign >= 0) {
-            d_tail[0] += s_tail[0];
-            d_tail[1] += s_tail[1];
-        } else {
-            d_tail[0] -= s_tail[0];
-            d_tail[1] -= s_tail[1];
-        }
+        uint32_t dt[2], st[2];
+        memcpy(dt, dst + cell_stride_bytes - 8u, sizeof(dt));
+        memcpy(st, src + cell_stride_bytes - 8u, sizeof(st));
+        if (sign >= 0) { dt[0] += st[0]; dt[1] += st[1]; }
+        else           { dt[0] -= st[0]; dt[1] -= st[1]; }
+        memcpy(dst + cell_stride_bytes - 8u, dt, sizeof(dt));
     }
 }
 

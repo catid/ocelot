@@ -58,6 +58,7 @@ struct X86Caps {
     __get_cpuid(1, &eax, &ebx, &ecx, &edx);
     const bool has_ssse3   = (ecx & (1u << 9))  != 0;
     const bool has_pclmul  = (ecx & (1u << 1))  != 0;
+    const bool has_popcnt  = (ecx & (1u << 23)) != 0;
     const bool has_aesni   = (ecx & (1u << 25)) != 0;
     const bool has_osxsave = (ecx & (1u << 27)) != 0;
     const bool has_avx     = (ecx & (1u << 28)) != 0;
@@ -71,8 +72,8 @@ struct X86Caps {
 
     unsigned eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
     __get_cpuid_count(7, 0, &eax7, &ebx7, &ecx7, &edx7);
-    const bool has_avx2      = (ebx7 & (1u << 5))  != 0;
     const bool has_bmi1      = (ebx7 & (1u << 3))  != 0;
+    const bool has_avx2      = (ebx7 & (1u << 5))  != 0;
     const bool has_bmi2      = (ebx7 & (1u << 8))  != 0;
     const bool has_gfni      = (ecx7 & (1u << 8))  != 0;
     const bool has_vaes      = (ecx7 & (1u << 9))  != 0;
@@ -82,9 +83,18 @@ struct X86Caps {
     const bool has_avx512bw  = (ebx7 & (1u << 30)) != 0;
     const bool has_avx512vl  = (ebx7 & (1u << 31)) != 0;
 
-    c.avx2_pclmul = has_avx2 && has_pclmul && has_bmi1 && has_bmi2 && has_aesni;
+    bool has_lzcnt = false;
+    unsigned ext_max = 0, ext_b = 0, ext_c = 0, ext_d = 0;
+    if (__get_cpuid(0x80000000u, &ext_max, &ext_b, &ext_c, &ext_d) && ext_max >= 0x80000001u) {
+        unsigned e1a = 0, e1b = 0, e1c = 0, e1d = 0;
+        if (__get_cpuid(0x80000001u, &e1a, &e1b, &e1c, &e1d)) {
+            has_lzcnt = (e1c & (1u << 5)) != 0;
+        }
+    }
+
+    c.avx2_pclmul = has_avx2 && has_pclmul && has_bmi1 && has_bmi2 && has_aesni && has_popcnt && has_lzcnt;
     c.avx2_gfni_vpclmul = c.avx2_pclmul && has_gfni && has_vpclmul && has_vaes;
-    if (os_zmm && has_avx512f && has_avx512dq && has_avx512bw && has_avx512vl && has_pclmul && has_vpclmul && has_aesni) {
+    if (c.avx2_pclmul && os_zmm && has_avx512f && has_avx512dq && has_avx512bw && has_avx512vl && has_vpclmul) {
         c.avx512_vpclmul = true;
         c.avx512_gfni_vaes = has_gfni && has_vaes;
     }
@@ -100,11 +110,15 @@ static bool detect_arm64_pmull_aes() noexcept {
     return ((hw & HWCAP_PMULL) != 0UL) && ((hw & HWCAP_AES) != 0UL);
 #elif defined(__APPLE__)
     int pmull = 0;
-    size_t sz = sizeof(pmull);
-    if (sysctlbyname("hw.optional.arm.FEAT_PMULL", &pmull, &sz, nullptr, 0) == 0 && pmull == 1) {
-        return true;
+    size_t sz_pmull = sizeof(pmull);
+    if (sysctlbyname("hw.optional.arm.FEAT_PMULL", &pmull, &sz_pmull, nullptr, 0) != 0 || pmull == 0) {
+        return false;
     }
-    /* Apple Silicon M1+ universally implements ARMv8 Crypto (AES + PMULL) */
+    int aes = 0;
+    size_t sz_aes = sizeof(aes);
+    if (sysctlbyname("hw.optional.arm.FEAT_AES", &aes, &sz_aes, nullptr, 0) != 0 || aes == 0) {
+        return false;
+    }
     return true;
 #else
     return false;
@@ -164,7 +178,7 @@ static const OcelotKernelTable* try_get_compiled_isa(ocelot_isa_t req) noexcept 
 #endif
             return nullptr;
         case OCELOT_ISA_WASM_SIMD128:
-#if defined(OCELOT_HAS_KERNEL_WASM_SIMD128) && defined(__wasm_simd128__)
+#if defined(OCELOT_HAS_KERNEL_WASM_SIMD128) && (defined(__wasm__) || defined(__wasm32__) || defined(__wasm64__))
             return ocelot_get_kernels_wasm_simd128();
 #else
             return nullptr;

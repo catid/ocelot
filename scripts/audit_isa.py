@@ -86,13 +86,13 @@ FORBIDDEN_AVX512VL_MNEM = re.compile(
     r"vpbroadcastm(?:b2q|w2d)|vscatter[dq][a-z0-9]*)$"
 )
 
-# Baseline / scalar x86-64 (strict SSE2-only) forbids SSE3/SSSE3/SSE4/AVX/AVX2/AVX-512/
-# GFNI/PCLMUL/AES/VAES/SHA/BMI/BMI2/POPCNT/LZCNT/TZCNT/MOVBE/ADX/opmasks
+# Baseline / scalar x86-64 (strict -mno-mmx -mno-sse -mno-sse2) forbids ALL MMX/SSE/SSE2/
+# SSE3/SSSE3/SSE4/AVX/AVX2/AVX-512/GFNI/PCLMUL/AES/VAES/SHA/BMI/BMI2/POPCNT/LZCNT/TZCNT/MOVBE/ADX/opmasks
 FORBIDDEN_BASELINE_MNEMONIC_X86 = re.compile(
-    r"^(?:v[a-z0-9]+|gf2p8[a-z0-9]*|pclmul[a-z0-9]*|aes[a-z0-9]*|sha(?:1|256)[a-z0-9]*|"
+    r"^(?:v[a-z0-9]+|gf2p8[a-z0-9]*|pclmul[a-z0-9]*|aes[a-z0-9]*|sha(?:1|256|512)[a-z0-9]*|"
     r"pshufb|palignr|pabs[bwd]|pmaddubsw|phadd[wd]|phaddsw|phsub[wd]|phsubsw|psign[bwd]|pmulhrsw|"
     r"lddqu|movddup|movshdup|movsldup|addsubp[sd]|haddp[sd]|hsubp[sd]|"
-    r"pinsr[bdq]|pextr[bdq]|pblend[a-z0-9]*|blendv?[pd]|ptest|pmuldq|pmulld|"
+    r"pinsr[bdq]|pextr[bdq]|pblend[a-z0-9]*|blendv?p[sd]|ptest|pmuldq|pmulld|"
     r"pmin(?:s[bd]|u[wd])|pmax(?:s[bd]|u[wd])|movntdqa|pcmp[ie]str[im]|"
     r"insertps|extractps|dpps|dppd|mpsadbw|phminposuw|round[ps][sd]|pcmpeqq|pcmpgtq|"
     r"pmovsxb[wdq]|pmovsxw[dq]|pmovsxdq|pmovzxb[wdq]|pmovzxw[dq]|pmovzxdq|packusdw|"
@@ -105,8 +105,8 @@ FORBIDDEN_BASELINE_MNEMONIC_X86 = re.compile(
 
 # Forbidden in SSSE3 (allows SSSE3 + 128-bit pclmulqdq; forbids SSE4/AES/SHA/BMI/POPCNT/LZCNT/TZCNT/AVX/GFNI/opmasks)
 FORBIDDEN_SSSE3_EXTRA_MNEM = re.compile(
-    r"^(?:v[a-z0-9]+|gf2p8[a-z0-9]*|aes[a-z0-9]*|sha(?:1|256)[a-z0-9]*|"
-    r"pinsr[bdq]|pextr[bdq]|pblend[a-z0-9]*|blendv?[pd]|ptest|pmuldq|pmulld|"
+    r"^(?:v[a-z0-9]+|gf2p8[a-z0-9]*|aes[a-z0-9]*|sha(?:1|256|512)[a-z0-9]*|"
+    r"pinsr[bdq]|pextr[bdq]|pblend[a-z0-9]*|blendv?p[sd]|ptest|pmuldq|pmulld|"
     r"pmin(?:s[bd]|u[wd])|pmax(?:s[bd]|u[wd])|movntdqa|pcmp[ie]str[im]|"
     r"insertps|extractps|dpps|dppd|mpsadbw|phminposuw|round[ps][sd]|pcmpeqq|pcmpgtq|"
     r"pmovsxb[wdq]|pmovsxw[dq]|pmovsxdq|pmovzxb[wdq]|pmovzxw[dq]|pmovzxdq|packusdw|"
@@ -121,6 +121,11 @@ FORBIDDEN_GFNI_MNEMONIC = re.compile(r"^v?gf2p8[a-z0-9]*$")
 # Pure-binary Ocelot uses ONLY vgf2p8affineqb (for H_AS 8x8 GF(2) bit-panels) — ZERO GF(2^8) mul/inv!
 FORBIDDEN_GF8_GFNI_MNEMONIC = re.compile(r"^v?gf2p8(?:mulb|affineinvqb)$")
 FORBIDDEN_AES_ANY_MNEM = re.compile(r"^v?aes[a-z0-9]*$")
+FORBIDDEN_FMA_MNEM = re.compile(r"^vfn?m(?:add|sub)(?:add|sub)?(?:132|213|231)?[ps][sd]$")
+FORBIDDEN_F16C_MNEM = re.compile(r"^vcvt(?:ph2ps|ps2ph)$")
+FORBIDDEN_VNNI_MNEM = re.compile(r"^vpdp(?:busd|wssd|buud|bsud|bstd|wuud|wsud|wstd)s?$")
+FORBIDDEN_SHA_MNEM = re.compile(r"^v?sha(?:1|256|512)[a-z0-9]*$")
+X86_XMM_OR_MM_REG_RE = re.compile(r"%(?:xmm[0-9]+|mm[0-7])\b")
 FORBIDDEN_VAES_256_512_RE = re.compile(r"^vaes[a-z0-9]*\s+.*%(ymm|zmm)")
 FORBIDDEN_VPCLMUL_256_512_RE = re.compile(r"^vpclmul[a-z0-9]*\s+.*%(ymm|zmm)")
 FORBIDDEN_VPCLMUL_512_RE = re.compile(r"^vpclmul[a-z0-9]*\s+.*%zmm")
@@ -169,10 +174,14 @@ ARM_FP16_OPERAND_RE = re.compile(r"(?:\.(?:4|8)?h\b|\bh(?:[0-9]|[12][0-9]|3[01])
 FORBIDDEN_ARM_SVE_REG_RE = re.compile(
     r"\b(?:z(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?|p(?:[0-9]|1[0-5])(?:/[mz])?|za(?:\d+)?|zt0|ffr)\b"
 )
-# 128-bit NEON Q-register stack spills (str/stp/stnp/stur/ldr/ldp/ldnp/ldur q* or st/ld[1-4] {v*} on sp/x29/fp)
+# 128-bit NEON Q-register stack spills (str/stp/stnp/stur/ldr/ldp/ldnp/ldur q* or st/ld[1-4][.fmt] {v*} on sp/x29/fp)
 ARM_Q_STACK_SPILL_RE = re.compile(
     r"^(?:(?:str|stp|stnp|stur|ldr|ldp|ldnp|ldur)\s+q[0-9]+\b|"
-    r"(?:st|ld)[1-4]\s+\{\s*v[0-9]+).*\[(?:sp|x29|fp)\b"
+    r"(?:st|ld)[1-4](?:\.[0-9]*[bhsdq])?\s+\{\s*v[0-9]+).*\[(?:sp|x29|fp)\b"
+)
+# Any NEON/FP vector register operand (forbidden on -mgeneral-regs-only ARM64 baseline/scalar TUs)
+ARM_SIMD_FP_REG_RE = re.compile(
+    r"(?<![0-9a-zA-Z_.#<])[vqdsbh](?:[0-9]|[12][0-9]|3[01])(?:\.(?:16b|8b|8h|4h|4s|2s|2d|1d|1q|[bhsd]))?(?![0-9a-zA-Z_])"
 )
 
 # WASM SIMD128 vector opcodes
@@ -463,7 +472,7 @@ def scan_avx512_hot_loop_zmm_spills(
                     or (has_rbp_frame and bool(RBP_STACK_OPERAND_RE.search(ins[2])))
                 )
             )
-            if zmm_compute_ops < 2 and not (has_call and zmm_stack_ops > 0):
+            if zmm_compute_ops < 1 and not (has_call and zmm_stack_ops > 0):
                 continue
             for ins in body:
                 addr, mnem, code, _raw_code, orig = ins[0], ins[1], ins[2], ins[3], ins[4]
@@ -499,6 +508,8 @@ def check_x86_single_insn(
     allow_avx512_aesni: bool = False,
     allow_avx512_vpclmul: bool = True,
     allow_avx512_cd: bool = True,
+    allow_fma: bool = False,
+    allow_avx512_vnni: bool = False,
 ) -> Optional[str]:
     """Check one x86 instruction against its assigned ISA tier."""
     ml = mnem.lower()
@@ -514,6 +525,12 @@ def check_x86_single_insn(
             return f"forbidden GF(2^8) GFNI instruction '{ml}' in AVX512_GFNI"
         if FORBIDDEN_POST_ICELAKE_AVX512.match(ml):
             return f"post-IceLake/Zen4 instruction '{ml}' in AVX512_GFNI"
+        if not allow_avx512_vnni and FORBIDDEN_VNNI_MNEM.match(ml):
+            return f"AVX-512VNNI instruction '{ml}' without -mavx512vnni in AVX512_GFNI"
+        if not allow_fma and FORBIDDEN_FMA_MNEM.match(ml):
+            return f"FMA instruction '{ml}' without -mfma in AVX512_GFNI"
+        if FORBIDDEN_F16C_MNEM.match(ml) or FORBIDDEN_SHA_MNEM.match(ml):
+            return f"unconfigured F16C/SHA instruction '{ml}' in AVX512_GFNI"
         if not allow_avx512_cd and AVX512CD_MNEM.match(ml):
             return f"AVX-512CD instruction '{ml}' without -mavx512cd in AVX512_GFNI"
         return None
@@ -527,6 +544,12 @@ def check_x86_single_insn(
             return f"AES-NI/VAES leak '{ml}' without -maes in AVX512 TU"
         if FORBIDDEN_POST_ICELAKE_AVX512.match(ml):
             return f"post-IceLake/Zen4 instruction '{ml}' in AVX512 TU"
+        if not allow_avx512_vnni and FORBIDDEN_VNNI_MNEM.match(ml):
+            return f"AVX-512VNNI instruction '{ml}' without -mavx512vnni in AVX512 TU"
+        if not allow_fma and FORBIDDEN_FMA_MNEM.match(ml):
+            return f"FMA instruction '{ml}' without -mfma in AVX512 TU"
+        if FORBIDDEN_F16C_MNEM.match(ml) or FORBIDDEN_SHA_MNEM.match(ml):
+            return f"unconfigured F16C/SHA instruction '{ml}' in AVX512 TU"
         if not allow_avx512_cd and AVX512CD_MNEM.match(ml):
             return f"AVX-512CD instruction '{ml}' without -mavx512cd in AVX512 TU"
         if not allow_avx512_vpclmul and FORBIDDEN_VPCLMUL_256_512_RE.match(code):
@@ -538,6 +561,10 @@ def check_x86_single_insn(
             return f"forbidden GF(2^8) GFNI instruction '{ml}' in AVX2_GFNI"
         if FORBIDDEN_AVX512VL_MNEM.match(ml) or FORBIDDEN_AVX512_OPMASK_MNEM.match(ml):
             return f"AVX-512/AVX-512VL/opmask leak '{ml}' in AVX2_GFNI"
+        if not allow_fma and FORBIDDEN_FMA_MNEM.match(ml):
+            return f"FMA leak '{ml}' without -mfma in AVX2_GFNI"
+        if FORBIDDEN_VNNI_MNEM.match(ml) or FORBIDDEN_F16C_MNEM.match(ml) or FORBIDDEN_SHA_MNEM.match(ml):
+            return f"unconfigured VNNI/F16C/SHA leak '{ml}' in AVX2_GFNI"
         if "%zmm" in code or AVX512_OPMASK_RE.search(code):
             return f"AVX-512 %zmm/opmask leak '{code}' in AVX2_GFNI"
         if has_evex:
@@ -551,6 +578,10 @@ def check_x86_single_insn(
             return f"GFNI leak '{ml}' in AVX2 TU"
         if FORBIDDEN_AVX512VL_MNEM.match(ml) or FORBIDDEN_AVX512_OPMASK_MNEM.match(ml):
             return f"AVX-512/AVX-512VL/opmask leak '{ml}' in AVX2 TU"
+        if not allow_fma and FORBIDDEN_FMA_MNEM.match(ml):
+            return f"FMA leak '{ml}' without -mfma in AVX2 TU"
+        if FORBIDDEN_VNNI_MNEM.match(ml) or FORBIDDEN_F16C_MNEM.match(ml) or FORBIDDEN_SHA_MNEM.match(ml):
+            return f"unconfigured VNNI/F16C/SHA leak '{ml}' in AVX2 TU"
         if "%zmm" in code or AVX512_OPMASK_RE.search(code):
             return f"AVX-512 %zmm/opmask leak '{code}' in AVX2 TU"
         if has_evex:
@@ -576,9 +607,11 @@ def check_x86_single_insn(
         # Non-library test executable glue (e.g. main() in test binaries)
         return None
 
-    # BASELINE & SCALAR: strict SSE2-only
+    # BASELINE & SCALAR: strict -mno-mmx -mno-sse -mno-sse2 (0 XMM/MMX/YMM/ZMM/opmask/VEX/EVEX)
     if FORBIDDEN_BASELINE_MNEMONIC_X86.match(ml):
         return f"SIMD/ISA leak '{ml}' in {tier} TU"
+    if X86_XMM_OR_MM_REG_RE.search(code):
+        return f"SSE/MMX register leak '{code}' in {tier} TU"
     if "%ymm" in code or "%zmm" in code or AVX512_OPMASK_RE.search(code):
         return f"SIMD register/opmask leak '{code}' in {tier} TU"
     if has_vex or has_evex:
@@ -599,6 +632,9 @@ def check_x86_tu_isa_rules(
     allow_avx512_aesni: bool = False,
     allow_avx512_vpclmul: bool = True,
     allow_avx512_cd: bool = True,
+    allow_fma: bool = False,
+    allow_avx512_vnni: bool = False,
+    check_zmm_spills: bool = True,
 ) -> List[str]:
     errors: List[str] = []
     if not mnemonics:
@@ -618,13 +654,15 @@ def check_x86_tu_isa_rules(
                     allow_avx512_aesni=allow_avx512_aesni,
                     allow_avx512_vpclmul=allow_avx512_vpclmul,
                     allow_avx512_cd=allow_avx512_cd,
+                    allow_fma=allow_fma,
+                    allow_avx512_vnni=allow_avx512_vnni,
                 )
                 if reason is not None:
                     errors.append(f"{label}:{fn}: {reason}")
                     break
             if len(errors) >= 8:
                 break
-        if tier in ("AVX512", "AVX512_GFNI"):
+        if check_zmm_spills and tier in ("AVX512", "AVX512_GFNI"):
             for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parsed_funcs)[:5]:
                 errors.append(f"{label}: hot-loop ZMM stack spill in '{fn_sp}': '{ln_sp}'")
     else:
@@ -642,6 +680,8 @@ def check_x86_tu_isa_rules(
                 allow_avx512_aesni=allow_avx512_aesni,
                 allow_avx512_vpclmul=allow_avx512_vpclmul,
                 allow_avx512_cd=allow_avx512_cd,
+                allow_fma=allow_fma,
+                allow_avx512_vnni=allow_avx512_vnni,
             )
             if reason is not None:
                 errors.append(f"{label}: {reason}")
@@ -659,9 +699,10 @@ def check_arm64_disassembly_rules(
     *,
     allow_crypto_pmull_aes: bool = False,
     check_q_spills: bool = True,
+    forbid_all_simd: bool = False,
 ) -> List[str]:
-    """Audit ARM64 disassembly for either strict baseline ARMv8.0-A (allow_crypto_pmull_aes=False)
-    or runtime-gated FEAT_PMULL + FEAT_AES (allow_crypto_pmull_aes=True), plus 0 Q-spills."""
+    """Audit ARM64 disassembly for strict baseline ARMv8.0-A (NEON or -mgeneral-regs-only)
+    or runtime-gated FEAT_PMULL + FEAT_AES, plus 0 Q-spills."""
     errors: List[str] = []
     if not mnemonics:
         return [f"{label}: disassembly produced 0 instructions"]
@@ -687,6 +728,10 @@ def check_arm64_disassembly_rules(
         raw_m = toks[0]
         base_m = raw_m if raw_m.startswith(".") else raw_m.split(".")[0]
         ops = toks[1] if len(toks) > 1 else ""
+
+        if forbid_all_simd and ARM_SIMD_FP_REG_RE.search(ops):
+            errors.append(f"{label}: forbidden SIMD/FP register in -mgeneral-regs-only ARM64 baseline TU: '{raw_line}'")
+            break
 
         if not allow_crypto_pmull_aes and base_m in ("pmull", "pmull2"):
             if "." in raw_m:
@@ -741,6 +786,8 @@ def check_wasm_simd128_disassembly_rules(label: str, text: str, require_simd_ops
         return [f"{label}: WASM disassembly produced 0 instructions"]
     if require_simd_ops and simd_count == 0:
         return [f"{label}: WASM SIMD128 object contains 0 v128/i*x* SIMD instructions"]
+    if not require_simd_ops and simd_count > 0:
+        return [f"{label}: baseline non-SIMD WASM object contains {simd_count} forbidden v128/i*x* SIMD instruction(s)"]
     return []
 
 
@@ -784,9 +831,16 @@ def audit_obj_hygiene(obj_path: Path, use_llvm: bool = False) -> List[str]:
     return errors
 
 
-def parse_su_text(label: str, text: str, max_stack_bytes: int = 12288) -> List[str]:
-    """Parse GCC/Clang -fstack-usage (.su) file and enforce <= max_stack_bytes static stack."""
+def parse_su_text(
+    label: str,
+    text: str,
+    max_stack_bytes: int = 12288,
+    *,
+    allow_size_overflow: bool = False,
+) -> List[str]:
+    """Parse GCC/Clang -fstack-usage (.su) file and fail-closed on empty/unbounded/oversized frames."""
     errors: List[str] = []
+    valid_records = 0
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -803,22 +857,54 @@ def parse_su_text(label: str, text: str, max_stack_bytes: int = 12288) -> List[s
         except ValueError:
             errors.append(f"{label}: non-integer stack size '{sz_s}' for '{fn_desc}'")
             continue
-        if "dynamic" in qual and "bounded" not in qual:
-            errors.append(f"{label}: forbidden unbounded dynamic/VLA stack frame ({sz} B {qual}) in '{fn_desc}'")
-        elif sz > max_stack_bytes:
+        if sz < 0:
+            errors.append(f"{label}: negative stack size {sz} B for '{fn_desc}'")
+            continue
+        valid_records += 1
+        qual_toks = {t.strip() for t in qual.split(",") if t.strip()}
+        if (
+            not qual_toks
+            or "unbounded" in qual_toks
+            or not (qual_toks == {"static"} or qual_toks == {"dynamic", "bounded"})
+        ):
+            errors.append(f"{label}: forbidden unbounded/unknown dynamic stack frame ({sz} B {qual}) in '{fn_desc}'")
+        elif not allow_size_overflow and sz > max_stack_bytes:
             errors.append(f"{label}: stack frame {sz} B > {max_stack_bytes} B ceiling ({qual}) in '{fn_desc}'")
+    if valid_records == 0 and not errors:
+        errors.append(f"{label}: empty .su stack-usage file (0 function records)")
     return errors
 
 
-def audit_su_for_obj(obj_path: Path, max_stack_bytes: int = 12288) -> List[str]:
+def audit_su_for_obj(
+    obj_path: Path,
+    max_stack_bytes: int = 12288,
+    *,
+    require_su: bool = True,
+    allow_size_overflow: bool = False,
+) -> List[str]:
     cands = [obj_path.with_suffix(".su"), Path(str(obj_path) + ".su")]
     for c in cands:
         if c.is_file():
-            return parse_su_text(str(c), c.read_text(encoding="utf-8", errors="replace"), max_stack_bytes)
+            return parse_su_text(
+                str(c),
+                c.read_text(encoding="utf-8", errors="replace"),
+                max_stack_bytes,
+                allow_size_overflow=allow_size_overflow,
+            )
+    if require_su:
+        return [f"{obj_path}: missing .su stack-usage file (compile with -fstack-usage)"]
     return []
 
 
-def audit_arm64_obj(obj_path: Path, *, allow_crypto_pmull_aes: bool = False, check_q_spills: bool = True) -> List[str]:
+def audit_arm64_obj(
+    obj_path: Path,
+    *,
+    allow_crypto_pmull_aes: bool = False,
+    check_q_spills: bool = True,
+    forbid_all_simd: bool = False,
+    max_stack_bytes: int = 12288,
+    require_su: bool = True,
+) -> List[str]:
     errors: List[str] = []
     if not obj_path.exists():
         return [f"Missing ARM64 object {obj_path}"]
@@ -828,6 +914,7 @@ def audit_arm64_obj(obj_path: Path, *, allow_crypto_pmull_aes: bool = False, che
     fmt_str = fmt_m.group(1).strip().lower() if fmt_m else ""
     if not any(k in fmt_str for k in ("aarch64", "arm64")):
         return [f"{obj_path}: expected AArch64/arm64 object format, got '{fmt_str or '?'}'"]
+    errors.extend(audit_su_for_obj(obj_path, max_stack_bytes=max_stack_bytes, require_su=require_su))
     errors.extend(audit_obj_hygiene(obj_path, use_llvm=True))
     res = subprocess.run([objdump_bin, "-d", str(obj_path)], check=True, capture_output=True, text=True)
     mnemonics, asm, _ = parse_disassembly_text(res.stdout)
@@ -838,12 +925,19 @@ def audit_arm64_obj(obj_path: Path, *, allow_crypto_pmull_aes: bool = False, che
             asm,
             allow_crypto_pmull_aes=allow_crypto_pmull_aes,
             check_q_spills=check_q_spills,
+            forbid_all_simd=forbid_all_simd,
         )
     )
     return errors
 
 
-def audit_wasm_obj(obj_path: Path, require_simd_ops: bool = True) -> List[str]:
+def audit_wasm_obj(
+    obj_path: Path,
+    require_simd_ops: bool = True,
+    *,
+    max_stack_bytes: int = 12288,
+    require_su: bool = True,
+) -> List[str]:
     errors: List[str] = []
     if not obj_path.exists():
         return [f"Missing WASM object {obj_path}"]
@@ -854,6 +948,7 @@ def audit_wasm_obj(obj_path: Path, require_simd_ops: bool = True) -> List[str]:
     hdr = subprocess.run([objdump_bin, "-h", str(obj_path)], check=True, capture_output=True, text=True)
     if "wasm" not in hdr.stdout.lower():
         return [f"{obj_path}: expected wasm object format from {objdump_bin} -h"]
+    errors.extend(audit_su_for_obj(obj_path, max_stack_bytes=max_stack_bytes, require_su=require_su))
     errors.extend(audit_obj_hygiene(obj_path, use_llvm=True))
     res = subprocess.run([objdump_bin, "-d", str(obj_path)], check=True, capture_output=True, text=True)
     errors.extend(check_wasm_simd128_disassembly_rules(str(obj_path), res.stdout, require_simd_ops=require_simd_ops))
@@ -928,6 +1023,9 @@ def audit_compile_commands(build_dir: Path) -> Tuple[List[Path], Dict[Path, Set[
         if not lto_flags or lto_flags[-1] != "-fno-lto":
             errors.append(f"{f}: effective LTO flag is not -fno-lto ({lto_flags})")
 
+        if "-fstack-usage" not in tokens:
+            errors.append(f"{f}: missing required -fstack-usage flag in compile_commands.json")
+
         native_flags = [t for t in tokens if t.lower() in ("-march=native", "-mcpu=native")]
         if native_flags:
             errors.append(f"{f}: forbidden host-dependent flag {native_flags} (breaks per-TU ISA isolation)")
@@ -937,8 +1035,9 @@ def audit_compile_commands(build_dir: Path) -> Tuple[List[Path], Dict[Path, Set[
             bad_isa_flags = [
                 t for t in tokens
                 if t.startswith((
-                    "-mavx", "-msse3", "-mssse3", "-msse4", "-mgfni",
+                    "-mavx", "-msse3", "-mssse3", "-msse4", "-mgfni", "-mfma", "-mf16c",
                     "-mpclmul", "-mvpclmul", "-maes", "-mvaes", "-mpopcnt", "-mbmi", "-mlzcnt", "-madx",
+                    "-msimd128",
                 ))
                 or (
                     t.startswith("-march=")
@@ -1246,6 +1345,7 @@ def audit_objects(
     obj_flags: Dict[Path, Set[str]],
     *,
     max_stack_bytes: int = 12288,
+    allow_o0_debug: bool = False,
 ) -> Tuple[int, Dict[str, List[Path]], Dict[str, Set[str]], List[str]]:
     errors: List[str] = []
     discovered: Set[Path] = set()
@@ -1275,11 +1375,30 @@ def audit_objects(
         flags = obj_flags.get(obj, set())
         tier_flags.setdefault(tier, set()).update(flags)
 
-        errors.extend(audit_su_for_obj(obj, max_stack_bytes=max_stack_bytes))
+        opt_flags = {f for f in flags if f in ("-O1", "-O2", "-O3", "-Os", "-Oz", "-Ofast")}
+        if allow_o0_debug and opt_flags:
+            errors.append(f"{obj}: --allow-o0-debug cannot be used on optimized build ({sorted(opt_flags)})")
+        is_o0_relaxed = allow_o0_debug and not opt_flags
+
+        errors.extend(
+            audit_su_for_obj(
+                obj,
+                max_stack_bytes=max_stack_bytes,
+                require_su=True,
+                allow_size_overflow=is_o0_relaxed,
+            )
+        )
 
         raw_magic = obj.read_bytes()[:4]
         if raw_magic == b"\x00asm" or tier == "WASM_SIMD128":
-            errors.extend(audit_wasm_obj(obj, require_simd_ops=(tier == "WASM_SIMD128")))
+            errors.extend(
+                audit_wasm_obj(
+                    obj,
+                    require_simd_ops=(tier == "WASM_SIMD128"),
+                    max_stack_bytes=max_stack_bytes,
+                    require_su=False,  # already checked above
+                )
+            )
             continue
 
         obj_hdr = subprocess.run([objdump_hdr_bin, "-h", str(obj)], check=True, capture_output=True, text=True)
@@ -1289,7 +1408,10 @@ def audit_objects(
                 audit_arm64_obj(
                     obj,
                     allow_crypto_pmull_aes=(tier == "NEON_PMULL"),
-                    check_q_spills=True,
+                    check_q_spills=(not is_o0_relaxed),
+                    forbid_all_simd=(tier in ("BASELINE", "SCALAR")),
+                    max_stack_bytes=max_stack_bytes,
+                    require_su=False,  # already checked above
                 )
             )
             continue
@@ -1313,6 +1435,9 @@ def audit_objects(
                 allow_avx512_aesni=("-maes" in flags),
                 allow_avx512_vpclmul=("-mvpclmulqdq" in flags),
                 allow_avx512_cd=("-mavx512cd" in flags),
+                allow_fma=("-mfma" in flags),
+                allow_avx512_vnni=("-mavx512vnni" in flags),
+                check_zmm_spills=(not is_o0_relaxed),
             )
         )
     return len(objs), objs_by_tier, tier_flags, errors
@@ -1388,6 +1513,8 @@ def audit_disassembly_by_symbol_tier(
     allow_avx512_aesni = "-maes" in tf.get("AVX512", set())
     allow_avx512_vpclmul = "-mvpclmulqdq" in tf.get("AVX512", set())
     allow_avx512_cd = "-mavx512cd" in (tf.get("AVX512", set()) | tf.get("AVX512_GFNI", set()))
+    allow_fma_by_tier = {t: ("-mfma" in fl) for t, fl in tf.items()}
+    allow_vnni = "-mavx512vnni" in (tf.get("AVX512", set()) | tf.get("AVX512_GFNI", set()))
 
     cur_sec = ".text"
     cur_sym = ""
@@ -1432,6 +1559,8 @@ def audit_disassembly_by_symbol_tier(
             allow_avx512_aesni=allow_avx512_aesni,
             allow_avx512_vpclmul=allow_avx512_vpclmul,
             allow_avx512_cd=allow_avx512_cd,
+            allow_fma=allow_fma_by_tier.get(tier, False),
+            allow_avx512_vnni=allow_vnni,
         )
         if reason is not None:
             leaks += 1
@@ -1527,6 +1656,8 @@ def run_selftest() -> None:
         ("q_spill_sp", "0000000000000000 <f>:\n   0:\t3d8007e0\tstr\tq0, [sp, #16]\n"),
         ("q_spill_stnp", "0000000000000000 <f>:\n   0:\tac0007e0\tstnp\tq0, q1, [sp]\n"),
         ("q_spill_st1", "0000000000000000 <f>:\n   0:\t4c007fe0\tst1\t{ v0.16b }, [sp]\n"),
+        ("q_spill_macho_st1", "_f:\n       0:\t4c007fe0\tst1.16b\t{ v0 }, [sp]\n"),
+        ("q_spill_macho_ld1", "_f:\n       0:\t4c407fe1\tld1.16b\t{ v1 }, [sp]\n"),
         ("macho_eor3", "_f:\n       0:\tce020820\teor3.16b\tv0, v1, v2, v3\n"),
         ("sha3_xar", "0000000000000000 <f>:\n   0:\tce821c20\txar\tv0.2d, v1.2d, v2.2d, #7\n"),
         ("fp16_vec", "0000000000000000 <f>:\n   0:\t0e411400\tfadd\tv0.8h, v0.8h, v1.8h\n"),
@@ -1544,21 +1675,50 @@ def run_selftest() -> None:
         expect(bool(check_arm64_disassembly_rules(name, mn, asmt, allow_crypto_pmull_aes=True)),
                f"neon_pmull missed forbidden fixture '{name}'")
 
+    # Baseline -mgeneral-regs-only ARM64 must reject NEON vector arithmetic while accepting GPRs
+    arm_base_bad = "0000000000000000 <f>:\n   0:\t0e210400\teor\tv0.16b, v0.16b, v1.16b\n"
+    m_ab, a_ab, _ = parse_disassembly_text(arm_base_bad)
+    expect(bool(check_arm64_disassembly_rules("arm_base_bad", m_ab, a_ab, forbid_all_simd=True)),
+           "ARM64 baseline failed to reject NEON eor v0.16b")
+    arm_base_ok = (
+        "0000000000000000 <f>:\n"
+        "   0:\tca010000\teor\tx0, x0, x1\n"
+        "   4:\t14000002\tb\t0xc <f+0xc>\n"
+        "   8:\td65f03c0\tret\n"
+    )
+    m_ao, a_ao, _ = parse_disassembly_text(arm_base_ok)
+    expect(not check_arm64_disassembly_rules("arm_base_ok", m_ao, a_ao, forbid_all_simd=True),
+           "ARM64 baseline falsely rejected pure GPR eor/b/ret")
+
     # 2. x86-64 per-tier isolation (BASELINE, SCALAR, SSSE3, AVX2, AVX2_GFNI, AVX512, AVX512_GFNI)
     expect(check_x86_single_insn("BASELINE", "pshufb", "pshufb %xmm1, %xmm0", "66 0f 38 00 c1") is not None,
            "BASELINE missed pshufb")
+    expect(check_x86_single_insn("BASELINE", "pxor", "pxor %xmm0, %xmm0", "66 0f ef c0") is not None,
+           "BASELINE missed SSE2 pxor %xmm0")
+    expect(check_x86_single_insn("SCALAR", "pxor", "pxor %xmm0, %xmm0", "66 0f ef c0") is not None,
+           "SCALAR missed SSE2 pxor %xmm0")
     expect(check_x86_single_insn("SCALAR", "popcntq", "popcntq %rax, %rbx", "f3 48 0f b8 d8") is not None,
            "SCALAR missed popcntq")
     expect(check_x86_single_insn("SCALAR", "movq", "movq %rax, %rbx", "48 89 c3") is None,
            "SCALAR falsely rejected movq")
     expect(check_x86_single_insn("SSSE3", "pclmulqdq", "pclmulqdq $0x0, %xmm1, %xmm0", "66 0f 3a 44 c1 00") is None,
            "SSSE3 falsely rejected 128b pclmulqdq")
+    expect(check_x86_single_insn("SSSE3", "blendps", "blendps $0x5, %xmm1, %xmm0", "66 0f 3a 0c c1 05") is not None,
+           "SSSE3 missed SSE4.1 blendps")
+    expect(check_x86_single_insn("SSSE3", "blendvpd", "blendvpd %xmm0, %xmm2, %xmm1", "66 0f 38 15 ca") is not None,
+           "SSSE3 missed SSE4.1 blendvpd")
     expect(check_x86_single_insn("SSSE3", "aesenc", "aesenc %xmm1, %xmm0", "66 0f 38 dc c1") is not None,
            "SSSE3 missed aesenc")
     expect(check_x86_single_insn("SSSE3", "vpxor", "vpxor %xmm1, %xmm0, %xmm0", "c5 f9 ef c1") is not None,
            "SSSE3 missed VEX vpxor")
     expect(check_x86_single_insn("AVX2", "vpclmulqdq", "vpclmulqdq $0x0, %xmm1, %xmm0, %xmm2", "c4 e3 79 44 d1 00") is None,
            "AVX2 falsely rejected 128b vpclmulqdq")
+    expect(check_x86_single_insn("AVX2", "vfmadd132ps", "vfmadd132ps %ymm2, %ymm1, %ymm0", "c4 e2 75 98 c2", allow_fma=False) is not None,
+           "AVX2(-no-fma) missed FMA vfmadd132ps")
+    expect(check_x86_single_insn("AVX2_GFNI", "vfmadd231pd", "vfmadd231pd %ymm2, %ymm1, %ymm0", "c4 e2 f5 b8 c2", allow_fma=False) is not None,
+           "AVX2_GFNI(-no-fma) missed FMA vfmadd231pd")
+    expect(check_x86_single_insn("AVX2", "vpdpbusd", "vpdpbusd %ymm2, %ymm1, %ymm0", "c4 e2 75 50 c2") is not None,
+           "AVX2 missed VNNI vpdpbusd")
     expect(check_x86_single_insn("AVX2", "vpclmulqdq", "vpclmulqdq $0x0, %ymm1, %ymm0, %ymm2", "c4 e3 7d 44 d1 00") is not None,
            "AVX2 missed 256b vpclmulqdq")
     expect(check_x86_single_insn("AVX2", "vaesenc", "vaesenc %xmm1, %xmm0, %xmm0", "c4 e2 79 dc c1", allow_avx2_aesni=True) is None,
@@ -1589,6 +1749,12 @@ def run_selftest() -> None:
            "AVX512(-no-cd) missed vplzcntq")
     expect(check_x86_single_insn("AVX512", "vplzcntq", "vplzcntq %zmm0, %zmm1", "62 f2 fd 48 44 c8", allow_avx512_cd=True) is None,
            "AVX512+cd falsely rejected vplzcntq")
+    expect(check_x86_single_insn("AVX512", "vpdpbusd", "vpdpbusd %zmm2, %zmm1, %zmm0", "62 f2 75 48 50 c2", allow_avx512_vnni=False) is not None,
+           "AVX512(-no-vnni) missed AVX-512VNNI vpdpbusd")
+    expect(check_x86_single_insn("AVX512_GFNI", "vpdpbusd", "vpdpbusd %zmm2, %zmm1, %zmm0", "62 f2 75 48 50 c2", allow_avx512_vnni=False) is not None,
+           "AVX512_GFNI(-no-vnni) missed AVX-512VNNI vpdpbusd")
+    expect(check_x86_single_insn("AVX512", "vfmadd231pd", "vfmadd231pd %zmm2, %zmm1, %zmm0", "62 f2 f5 48 b8 c2", allow_fma=False) is not None,
+           "AVX512(-no-fma) missed FMA vfmadd231pd")
     expect(check_x86_single_insn("AVX512_GFNI", "vgf2p8affineinvqb", "vgf2p8affineinvqb $0x0, %zmm1, %zmm0, %zmm2", "62 f3 fd 48 cf d1 00") is not None,
            "AVX512_GFNI missed vgf2p8affineinvqb")
     expect(check_x86_single_insn("AVX512_GFNI", "vp2intersectd", "vp2intersectd %zmm1, %zmm0, %k0", "62 f2 7f 48 68 c1") is not None,
@@ -1620,7 +1786,17 @@ def run_selftest() -> None:
     expect(not scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(non_fp_rbp_dis)),
            "callee-save rbp stack-arg pointer store falsely flagged as ZMM spill")
 
-    # 4. WASM SIMD128 parser fixtures
+    one_op_zmm_loop = (
+        "0000000000000000 <one_op_zmm_spill>:\n"
+        "      10:\t62 f1 fe 48 7f 44 24 ff\tvmovdqu64 %zmm0,-0x40(%rsp)\n"
+        "      18:\t62 f1 fd 48 d4 c1\tvpaddq %zmm1,%zmm0,%zmm0\n"
+        "      20:\t62 f1 fe 48 6f 44 24 ff\tvmovdqu64 -0x40(%rsp),%zmm0\n"
+        "      28:\t75 e6\tjne 10 <one_op_zmm_spill+0x10>\n"
+    )
+    expect(len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(one_op_zmm_loop))) == 2,
+           "missed 1-compute-op ZMM loop spill/reload")
+
+    # 4. WASM SIMD128 & baseline WASM parser fixtures
     good_wasm = (
         "00000001 <wasm_gf64_mul>:\n"
         "       2: 20 00        \tlocal.get\t0\n"
@@ -1629,16 +1805,24 @@ def run_selftest() -> None:
         "       a: fd 51        \tv128.xor\n"
         "       c: 0b           \tend\n"
     )
-    expect(not check_wasm_simd128_disassembly_rules("good_wasm", good_wasm), "good_wasm falsely rejected")
-    no_simd_wasm = "00000001 <f>:\n   2: 20 00 \tlocal.get\t0\n   4: 0b \tend\n"
-    expect(bool(check_wasm_simd128_disassembly_rules("no_simd_wasm", no_simd_wasm)), "no_simd_wasm not caught")
+    expect(not check_wasm_simd128_disassembly_rules("good_wasm", good_wasm, require_simd_ops=True),
+           "good_wasm falsely rejected")
+    expect(bool(check_wasm_simd128_disassembly_rules("bad_wasm_base", good_wasm, require_simd_ops=False)),
+           "baseline non-SIMD WASM failed to reject v128.xor")
+    no_simd_wasm = "00000001 <f>:\n   2: 20 00 \tlocal.get\t0\n   4: 85 \ti64.xor\n   5: 0b \tend\n"
+    expect(bool(check_wasm_simd128_disassembly_rules("no_simd_wasm", no_simd_wasm, require_simd_ops=True)),
+           "no_simd_wasm not caught for SIMD128 TU")
+    expect(not check_wasm_simd128_disassembly_rules("good_wasm_base", no_simd_wasm, require_simd_ops=False),
+           "baseline non-SIMD WASM falsely rejected pure scalar i64.xor")
 
-    # 5. Stack-usage (.su) parser fixtures
+    # 5. Stack-usage (.su) parser fixtures (fail-closed on empty/missing/dynamic,unbounded)
     expect(not parse_su_text("ok.su", "src/a.cpp:10:1:void f()\t4096\tstatic\n", 12288), "4096 B .su falsely rejected")
     expect(not parse_su_text("ok_b.su", "src/a.cpp:10:1:void f()\t512\tdynamic,bounded\n", 12288), "512 B dynamic,bounded .su falsely rejected")
     expect(bool(parse_su_text("big.su", "src/a.cpp:10:1:void f()\t16384\tstatic\n", 12288)), "16384 B .su not caught")
     expect(bool(parse_su_text("big_b.su", "src/a.cpp:10:1:void f()\t16384\tdynamic,bounded\n", 12288)), "16384 B dynamic,bounded .su not caught")
     expect(bool(parse_su_text("dyn.su", "src/a.cpp:10:1:void f()\t128\tdynamic\n", 12288)), "unbounded dynamic .su not caught")
+    expect(bool(parse_su_text("dyn_unb.su", "src/a.cpp:10:1:void f()\t128\tdynamic,unbounded\n", 12288)), "dynamic,unbounded .su not caught")
+    expect(bool(parse_su_text("empty.su", "   \n\n", 12288)), "empty .su not caught")
 
     # 6. Frozen 30-export ELF readelf --dyn-syms / -V + Mach-O + ocelot.map fixtures
     sorted_30 = sorted(FROZEN_OCELOT_1_0_EXPORTS)
@@ -1700,6 +1884,9 @@ def run_selftest() -> None:
         )
         _, _, cc_errs = audit_compile_commands(td_p)
         expect(any("-march=native" in e for e in cc_errs), f"missed -march=native inside @rsp: {cc_errs}")
+        expect(any("-fstack-usage" in e for e in cc_errs), f"missed missing -fstack-usage in compile_commands: {cc_errs}")
+        expect(bool(audit_su_for_obj(td_p / "missing_su.o", 12288, require_su=True)),
+               "audit_su_for_obj did not fail closed on missing .su")
 
     # 7. Linked-ELF clone-suffix tier resolution fixture
     dis_linked = (
@@ -1753,7 +1940,7 @@ def run_selftest() -> None:
                 )
                 elf_p = Path(td_arm) / f"post_v80_neg_{idx_op}.o"
                 elf_p.write_bytes(ehdr + text_bytes + shstrtab_pad + strtab_pad + symtab + shdrs)
-                errs_elf = audit_arm64_obj(elf_p, allow_crypto_pmull_aes=False)
+                errs_elf = audit_arm64_obj(elf_p, allow_crypto_pmull_aes=False, require_su=False)
                 expect(bool(errs_elf), f"Encoded AArch64 ELF negative fixture #{idx_op} (0x{word:08x}) was NOT caught!")
 
     if failures:
@@ -1787,7 +1974,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--arm64-baseline-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A core/scalar .o to audit.")
     ap.add_argument("--arm64-pmull-obj", action="append", default=[], type=Path, help="Runtime-gated ARM64 +crypto PMULL/AES .o to audit.")
     ap.add_argument("--wasm-obj", action="append", default=[], type=Path, help="Cross-compiled wasm32 SIMD128 .o to audit.")
+    ap.add_argument("--wasm-baseline-obj", action="append", default=[], type=Path, help="Cross-compiled baseline non-SIMD wasm32 .o to audit.")
     ap.add_argument("--max-stack-bytes", default=12288, type=int, help="Maximum allowed .su stack frame bytes (default 12288).")
+    ap.add_argument(
+        "--allow-o0-debug",
+        action="store_true",
+        help="Allow -O0 Debug register-allocation stack/ZMM-spill relaxation (rejected if -O1/-O2/-O3/-Os/-Oz present; still enforces all ISA/COMDAT/ABI/non-empty-.su gates).",
+    )
     ap.add_argument("--selftest-only", "--self-test", dest="selftest_only", action="store_true", help="Run built-in self-tests only.")
     args = ap.parse_args(argv)
 
@@ -1806,6 +1999,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         and not args.arm64_baseline_obj
         and not args.arm64_pmull_obj
         and not args.wasm_obj
+        and not args.wasm_baseline_obj
         and args.shared_lib is None
     ):
         ap.error("must specify --build-dir (or positional build_dir), --shared-lib, --arm64-obj, --arm64-pmull-obj, and/or --wasm-obj")
@@ -1826,7 +2020,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         errs.extend(cc_errs)
         verified_cc = not cc_errs
         n_b, objs_by_tier, tier_flags, obj_errs = audit_objects(
-            build_dir, exp_objs, obj_flags, max_stack_bytes=args.max_stack_bytes
+            build_dir,
+            exp_objs,
+            obj_flags,
+            max_stack_bytes=args.max_stack_bytes,
+            allow_o0_debug=args.allow_o0_debug,
         )
         n_objs += n_b
         errs.extend(obj_errs)
@@ -1886,16 +2084,60 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     for arm_obj in args.arm64_obj:
         n_objs += 1
-        errs.extend(audit_arm64_obj(arm_obj, allow_crypto_pmull_aes=False, check_q_spills=True))
+        errs.extend(
+            audit_arm64_obj(
+                arm_obj,
+                allow_crypto_pmull_aes=False,
+                check_q_spills=True,
+                forbid_all_simd=False,
+                max_stack_bytes=args.max_stack_bytes,
+                require_su=True,
+            )
+        )
     for arm_base in args.arm64_baseline_obj:
         n_objs += 1
-        errs.extend(audit_arm64_obj(arm_base, allow_crypto_pmull_aes=False, check_q_spills=True))
+        errs.extend(
+            audit_arm64_obj(
+                arm_base,
+                allow_crypto_pmull_aes=False,
+                check_q_spills=True,
+                forbid_all_simd=True,
+                max_stack_bytes=args.max_stack_bytes,
+                require_su=True,
+            )
+        )
     for arm_pmull in args.arm64_pmull_obj:
         n_objs += 1
-        errs.extend(audit_arm64_obj(arm_pmull, allow_crypto_pmull_aes=True, check_q_spills=True))
+        errs.extend(
+            audit_arm64_obj(
+                arm_pmull,
+                allow_crypto_pmull_aes=True,
+                check_q_spills=True,
+                forbid_all_simd=False,
+                max_stack_bytes=args.max_stack_bytes,
+                require_su=True,
+            )
+        )
     for wasm_obj in args.wasm_obj:
         n_objs += 1
-        errs.extend(audit_wasm_obj(wasm_obj, require_simd_ops=True))
+        errs.extend(
+            audit_wasm_obj(
+                wasm_obj,
+                require_simd_ops=True,
+                max_stack_bytes=args.max_stack_bytes,
+                require_su=True,
+            )
+        )
+    for wasm_base in args.wasm_baseline_obj:
+        n_objs += 1
+        errs.extend(
+            audit_wasm_obj(
+                wasm_base,
+                require_simd_ops=False,
+                max_stack_bytes=args.max_stack_bytes,
+                require_su=True,
+            )
+        )
 
     if args.require_shared and not verified_shared:
         errs.append("--require-shared specified, but no shared library was audited")
