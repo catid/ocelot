@@ -118,6 +118,9 @@ static inline uint32_t ocelot_resolve_schedule(ocelot_profile_t profile, uint32_
 
 /* Pure GPR branchless clz64 (never emits lzcnt/bsr UB; u must be != 0) */
 static inline uint32_t clz64_gpr(uint64_t x) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<uint32_t>(__builtin_clzll(x));
+#else
     uint32_t n = 0u;
     if ((x >> 32) == 0ULL) { n += 32u; x <<= 32; }
     if ((x >> 48) == 0ULL) { n += 16u; x <<= 16; }
@@ -126,6 +129,7 @@ static inline uint32_t clz64_gpr(uint64_t x) noexcept {
     if ((x >> 62) == 0ULL) { n += 2u;  x <<= 2;  }
     if ((x >> 63) == 0ULL) { n += 1u; }
     return n;
+#endif
 }
 
 /* Portable 64x64 -> 128-bit unsigned multiply (zero __int128 requirement for 32-bit targets) */
@@ -285,6 +289,43 @@ static inline uint32_t next_cell_q24(
     return idx + static_cast<uint32_t>(step);
 }
 
+
+alignas(64) inline constexpr uint64_t kSchedE_Beta150Est[64] = {
+    0x0000000001000000ULL, 0x0000000001965FEAULL, 0x000000000285145FULL, 0x0000000004000000ULL,
+    0x0000000006597FA9ULL, 0x000000000A14517DULL, 0x0000000010000000ULL, 0x000000001965FEA5ULL,
+    0x00000000285145F3ULL, 0x0000000040000000ULL, 0x000000006597FA95ULL, 0x00000000A14517CCULL,
+    0x0000000100000000ULL, 0x00000001965FEA54ULL, 0x0000000285145F32ULL, 0x0000000400000000ULL,
+    0x00000006597FA94FULL, 0x0000000A14517CC7ULL, 0x0000001000000000ULL, 0x0000001965FEA53DULL,
+    0x000000285145F31BULL, 0x0000004000000000ULL, 0x0000006597FA94F6ULL, 0x000000A14517CC6CULL,
+    0x0000010000000000ULL, 0x000001965FEA53D7ULL, 0x00000285145F31AEULL, 0x0000040000000000ULL,
+    0x000006597FA94F5CULL, 0x00000A14517CC6B9ULL, 0x0000100000000000ULL, 0x00001965FEA53D6EULL,
+    0x0000285145F31AE5ULL, 0x0000400000000000ULL, 0x00006597FA94F5B9ULL, 0x0000800000000000ULL,
+    0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL,
+    0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL,
+    0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL,
+    0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL,
+    0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL,
+    0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL,
+    0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL, 0x0000800000000000ULL
+};
+alignas(64) inline constexpr uint16_t kSchedM_Beta150Est[256] = {
+    51948u, 51814u, 51680u, 51547u, 51415u, 51284u, 51154u, 51024u, 50896u, 50768u, 50641u, 50514u, 50389u, 50264u, 50140u, 50017u,
+    49894u, 49773u, 49652u, 49532u, 49412u, 49293u, 49175u, 49058u, 48941u, 48825u, 48710u, 48595u, 48481u, 48368u, 48256u, 48144u,
+    48032u, 47922u, 47812u, 47702u, 47593u, 47485u, 47378u, 47271u, 47164u, 47059u, 46953u, 46849u, 46745u, 46641u, 46539u, 46436u,
+    46335u, 46233u, 46133u, 46033u, 45933u, 45834u, 45736u, 45638u, 45540u, 45443u, 45347u, 45251u, 45156u, 45061u, 44967u, 44873u,
+    44779u, 44686u, 44594u, 44502u, 44411u, 44320u, 44229u, 44139u, 44049u, 43960u, 43871u, 43783u, 43695u, 43608u, 43521u, 43435u,
+    43348u, 43263u, 43177u, 43093u, 43008u, 42924u, 42841u, 42757u, 42675u, 42592u, 42510u, 42429u, 42348u, 42267u, 42186u, 42106u,
+    42027u, 41947u, 41868u, 41790u, 41712u, 41634u, 41556u, 41479u, 41402u, 41326u, 41250u, 41174u, 41099u, 41024u, 40949u, 40875u,
+    40801u, 40727u, 40654u, 40581u, 40508u, 40436u, 40364u, 40292u, 40221u, 40150u, 40079u, 40009u, 39939u, 39869u, 39799u, 39730u,
+    39661u, 39593u, 39524u, 39456u, 39388u, 39321u, 39254u, 39187u, 39120u, 39054u, 38988u, 38922u, 38857u, 38792u, 38727u, 38662u,
+    38598u, 38534u, 38470u, 38406u, 38343u, 38280u, 38217u, 38154u, 38092u, 38030u, 37968u, 37907u, 37845u, 37784u, 37724u, 37663u,
+    37603u, 37543u, 37483u, 37423u, 37364u, 37305u, 37246u, 37187u, 37129u, 37071u, 37013u, 36955u, 36897u, 36840u, 36783u, 36726u,
+    36670u, 36613u, 36557u, 36501u, 36445u, 36390u, 36334u, 36279u, 36224u, 36170u, 36115u, 36061u, 36007u, 35953u, 35899u, 35845u,
+    35792u, 35739u, 35686u, 35633u, 35581u, 35529u, 35476u, 35425u, 35373u, 35321u, 35270u, 35219u, 35168u, 35117u, 35066u, 35016u,
+    34965u, 34915u, 34865u, 34816u, 34766u, 34717u, 34668u, 34619u, 34570u, 34521u, 34472u, 34424u, 34376u, 34328u, 34280u, 34232u,
+    34185u, 34138u, 34090u, 34043u, 33996u, 33950u, 33903u, 33857u, 33811u, 33765u, 33719u, 33673u, 33627u, 33582u, 33537u, 33491u,
+    33446u, 33402u, 33357u, 33312u, 33268u, 33224u, 33180u, 33136u, 33092u, 33048u, 33005u, 32961u, 32918u, 32875u, 32832u, 32789u
+};
 
 alignas(64) inline constexpr uint32_t kFBeta150Small[4096] = {
     64u, 181u, 332u, 512u, 715u, 940u, 1185u, 1448u, 1728u, 2023u, 2334u, 2660u, 2999u, 3352u, 3718u, 4096u,
@@ -576,36 +617,33 @@ static inline uint32_t ocelot_next_cell(uint32_t idx, uint64_t u_rand, uint32_t 
     if (idx >= OCELOT_MAX_CELL || u_rand == 0ULL) return OCELOT_CELL_END;
     switch (sched_id) {
         case kSchedBeta150: {
-            /* Zero-division MULQ fastpath for j <= 4095 (covers > 99.5% of all hits, 100% bit-exact!) */
+            /*
+             * O(1) Q24*Q15 predictor + exact MULQ bracket adjustment for j <= 4095:
+             * Eliminates binary-search branch mispredictions while guaranteeing 100.000% bit-identity!
+             */
             if (idx < 4095u) {
                 const uint64_t fi = static_cast<uint64_t>(kFBeta150Small[idx]);
                 if (mul_hi64(u_rand, static_cast<uint64_t>(kFBeta150Small[idx + 1u])) >= fi) {
                     return idx + 1u;
                 }
-                if (idx < 511u && mul_hi64(u_rand, static_cast<uint64_t>(kFBeta150Small[511u])) >= fi) {
-                    uint32_t lo = idx + 2u, hi = 511u;
-                    while (lo < hi) {
-                        const uint32_t mid = (lo + hi) >> 1;
-                        if (mul_hi64(u_rand, static_cast<uint64_t>(kFBeta150Small[mid])) < fi) {
-                            lo = mid + 1u;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    return lo;
-                }
                 if (mul_hi64(u_rand, static_cast<uint64_t>(kFBeta150Small[4095u])) >= fi) {
-                    uint32_t lo = (idx < 511u) ? 512u : (idx + 2u);
-                    uint32_t hi = 4095u;
-                    while (lo < hi) {
-                        const uint32_t mid = (lo + hi) >> 1;
-                        if (mul_hi64(u_rand, static_cast<uint64_t>(kFBeta150Small[mid])) < fi) {
-                            lo = mid + 1u;
-                        } else {
-                            hi = mid;
-                        }
+                    const uint32_t e = clz64_gpr(u_rand);
+                    const uint32_t m = static_cast<uint32_t>(((u_rand << e) >> 55) & 0xFFULL);
+                    const uint64_t inv_q24 = (kSchedE_Beta150Est[e] * static_cast<uint64_t>(kSchedM_Beta150Est[m])) >> 15;
+                    uint64_t est = static_cast<uint64_t>(idx) + 2ULL;
+                    if (inv_q24 > (1ULL << 24)) {
+                        const uint64_t add = (static_cast<uint64_t>(idx + 1u) * (inv_q24 - (1ULL << 24))) >> 24;
+                        est = static_cast<uint64_t>(idx) + add + 1ULL;
                     }
-                    return lo;
+                    uint32_t j = (est < static_cast<uint64_t>(idx + 2u)) ? (idx + 2u)
+                               : (est > 4095ULL) ? 4095u : static_cast<uint32_t>(est);
+                    while (j > idx + 2u && mul_hi64(u_rand, static_cast<uint64_t>(kFBeta150Small[j - 1u])) >= fi) {
+                        --j;
+                    }
+                    while (j < 4095u && mul_hi64(u_rand, static_cast<uint64_t>(kFBeta150Small[j])) < fi) {
+                        ++j;
+                    }
+                    return j;
                 }
             }
             return next_cell_beta150_exact_div(idx, u_rand);

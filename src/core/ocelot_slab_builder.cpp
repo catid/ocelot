@@ -58,26 +58,50 @@ static void siphash24_128_commit(
     out_hi = v0 ^ v1 ^ v2 ^ v3;
 }
 
-static inline void accum_into_one_cell(
+__attribute__((always_inline)) static inline void accum_into_one_cell(
     uint8_t* cell,
     uint32_t cell_stride,
     const uint64_t* xor_words,
     uint32_t num_xor_words,
     uint32_t signed_tag,
     uint32_t signed_cnt) noexcept {
-    for (uint32_t w = 0; w < num_xor_words; ++w) {
-        uint64_t cur = 0ULL;
-        memcpy(&cur, cell + w * 8u, sizeof(uint64_t));
-        cur ^= xor_words[w];
-        memcpy(cell + w * 8u, &cur, sizeof(uint64_t));
+    uint64_t* wptr = reinterpret_cast<uint64_t*>(cell);
+    if (num_xor_words == 2u && cell_stride == 32u) {
+        wptr[0] ^= xor_words[0];
+        wptr[1] ^= xor_words[1];
+        uint32_t* tptr = reinterpret_cast<uint32_t*>(cell + 24u);
+        tptr[0] += signed_tag;
+        tptr[1] += signed_cnt;
+        return;
     }
-    uint32_t tag = 0u, cnt = 0u;
-    memcpy(&tag, cell + cell_stride - 8u, sizeof(uint32_t));
-    memcpy(&cnt, cell + cell_stride - 4u, sizeof(uint32_t));
-    tag += signed_tag;
-    cnt += signed_cnt;
-    memcpy(cell + cell_stride - 8u, &tag, sizeof(uint32_t));
-    memcpy(cell + cell_stride - 4u, &cnt, sizeof(uint32_t));
+    if (num_xor_words == 1u && cell_stride == 16u) {
+        wptr[0] ^= xor_words[0];
+        uint32_t* tptr = reinterpret_cast<uint32_t*>(cell + 8u);
+        tptr[0] += signed_tag;
+        tptr[1] += signed_cnt;
+        return;
+    }
+    if (num_xor_words == 4u && cell_stride == 48u) {
+        wptr[0] ^= xor_words[0];
+        wptr[1] ^= xor_words[1];
+        wptr[2] ^= xor_words[2];
+        wptr[3] ^= xor_words[3];
+        uint32_t* tptr = reinterpret_cast<uint32_t*>(cell + 40u);
+        tptr[0] += signed_tag;
+        tptr[1] += signed_cnt;
+        return;
+    }
+    if (num_xor_words == 8u && cell_stride == 80u) {
+        for (uint32_t w = 0; w < 8u; ++w) wptr[w] ^= xor_words[w];
+        uint32_t* tptr = reinterpret_cast<uint32_t*>(cell + 72u);
+        tptr[0] += signed_tag;
+        tptr[1] += signed_cnt;
+        return;
+    }
+    for (uint32_t w = 0; w < num_xor_words; ++w) wptr[w] ^= xor_words[w];
+    uint32_t* tptr = reinterpret_cast<uint32_t*>(cell + cell_stride - 8u);
+    tptr[0] += signed_tag;
+    tptr[1] += signed_cnt;
 }
 
 } // namespace
