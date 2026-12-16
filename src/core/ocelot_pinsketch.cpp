@@ -49,7 +49,7 @@ static inline void poly_make_monic(Poly32& p) noexcept {
 }
 
 /* R = A mod B (B must be monic with B.deg >= 1) */
-static void poly_mod_monic(const Poly32& a, const Poly32& b, Poly32& r) noexcept {
+static void poly_mod_monic(const OcelotKernelTable* kt, const Poly32& a, const Poly32& b, Poly32& r) noexcept {
     r = a;
     poly_trim(r);
     if (poly_is_zero(r) || r.deg < b.deg) return;
@@ -58,18 +58,14 @@ static void poly_mod_monic(const Poly32& a, const Poly32& b, Poly32& r) noexcept
         if (lead == 0ULL) continue;
         r.c[k] = 0ULL;
         const uint32_t shift = static_cast<uint32_t>(k) - b.deg;
-        for (uint32_t j = 0; j < b.deg; ++j) {
-            if (b.c[j] != 0ULL) {
-                r.c[shift + j] ^= gf64_mul(lead, b.c[j]);
-            }
-        }
+        kt->gf64_mul_scalar_xor_batch(lead, b.c, r.c + shift, b.deg);
     }
     r.deg = b.deg - 1u;
     poly_trim(r);
 }
 
 /* P = P^2 mod F (F monic with 3 <= F.deg <= 32, P.deg < F.deg) */
-static void poly_sq_mod_monic(Poly32& p, const Poly32& f) noexcept {
+static void poly_sq_mod_monic(const OcelotKernelTable* kt, Poly32& p, const Poly32& f) noexcept {
     uint64_t sq[65];
     memset(sq, 0, sizeof(sq));
     for (uint32_t i = 0; i <= p.deg; ++i) {
@@ -83,11 +79,7 @@ static void poly_sq_mod_monic(Poly32& p, const Poly32& f) noexcept {
         if (lead == 0ULL) continue;
         sq[k] = 0ULL;
         const uint32_t shift = static_cast<uint32_t>(k) - f.deg;
-        for (uint32_t j = 0; j < f.deg; ++j) {
-            if (f.c[j] != 0ULL) {
-                sq[shift + j] ^= gf64_mul(lead, f.c[j]);
-            }
-        }
+        kt->gf64_mul_scalar_xor_batch(lead, f.c, sq + shift, f.deg);
     }
     poly_zero(p);
     p.deg = f.deg - 1u;
@@ -98,7 +90,7 @@ static void poly_sq_mod_monic(Poly32& p, const Poly32& f) noexcept {
 }
 
 /* Monic GCD of A and B (A monic of deg >= 1, B arbitrary of deg <= 32) */
-static void poly_gcd_monic(Poly32 a, Poly32 b, Poly32& out_g) noexcept {
+static void poly_gcd_monic(const OcelotKernelTable* kt, Poly32 a, Poly32 b, Poly32& out_g) noexcept {
     poly_trim(b);
     while (!poly_is_zero(b)) {
         poly_make_monic(b);
@@ -108,7 +100,7 @@ static void poly_gcd_monic(Poly32 a, Poly32 b, Poly32& out_g) noexcept {
             return;
         }
         Poly32 r;
-        poly_mod_monic(a, b, r);
+        poly_mod_monic(kt, a, b, r);
         a = b;
         b = r;
     }
@@ -117,7 +109,7 @@ static void poly_gcd_monic(Poly32 a, Poly32 b, Poly32& out_g) noexcept {
 }
 
 /* Exact quotient Q = F / G for monic F, G with G | F */
-static bool poly_div_exact_monic(const Poly32& f, const Poly32& g, Poly32& q) noexcept {
+static bool poly_div_exact_monic(const OcelotKernelTable* kt, const Poly32& f, const Poly32& g, Poly32& q) noexcept {
     if (g.deg > f.deg || g.deg == 0u) return false;
     Poly32 rem = f;
     poly_zero(q);
@@ -128,11 +120,7 @@ static bool poly_div_exact_monic(const Poly32& f, const Poly32& g, Poly32& q) no
         q.c[q_idx] = coef;
         if (coef != 0ULL) {
             rem.c[k] = 0ULL;
-            for (uint32_t j = 0; j < g.deg; ++j) {
-                if (g.c[j] != 0ULL) {
-                    rem.c[q_idx + j] ^= gf64_mul(coef, g.c[j]);
-                }
-            }
+            kt->gf64_mul_scalar_xor_batch(coef, g.c, rem.c + q_idx, g.deg);
         }
     }
     rem.deg = g.deg - 1u;
@@ -210,11 +198,7 @@ bool ocelot_pinsketch_solve_d32(
             const uint32_t old_L = L;
             memcpy(T, C, (old_L + 1u) * sizeof(uint64_t));
             const uint64_t coef = gf64_mul(d, gf64_inv(b));
-            for (uint32_t i = 0; i <= 64u - m; ++i) {
-                if (B[i] != 0ULL) {
-                    C[i + m] ^= gf64_mul(coef, B[i]);
-                }
-            }
+            kt->gf64_mul_scalar_xor_batch(coef, B, C + m, 65u - m);
             if (2u * L <= n) {
                 L = n + 1u - L;
                 memset(B, 0, sizeof(B));
@@ -276,7 +260,7 @@ bool ocelot_pinsketch_solve_d32(
     if (poly_is_zero(dlam)) return false;
     {
         Poly32 g_sqf;
-        poly_gcd_monic(lam, dlam, g_sqf);
+        poly_gcd_monic(kt, lam, dlam, g_sqf);
         if (g_sqf.deg != 0u) return false;
     }
 
@@ -287,13 +271,13 @@ bool ocelot_pinsketch_solve_d32(
     p_pow.c[1] = 1ULL; /* x */
     tr0 = p_pow;
     for (uint32_t step = 1u; step < 64u; ++step) {
-        poly_sq_mod_monic(p_pow, lam);
+        poly_sq_mod_monic(kt, p_pow, lam);
         for (uint32_t i = 0; i <= p_pow.deg; ++i) tr0.c[i] ^= p_pow.c[i];
         if (p_pow.deg > tr0.deg) tr0.deg = p_pow.deg;
     }
     poly_trim(tr0);
     /* One more square gives x^(2^64) mod Lambda: MUST equal x iff Lambda splits over GF(2^64)! */
-    poly_sq_mod_monic(p_pow, lam);
+    poly_sq_mod_monic(kt, p_pow, lam);
     if (p_pow.deg != 1u || p_pow.c[0] != 0ULL || p_pow.c[1] != 1ULL) {
         return false;
     }
@@ -325,10 +309,10 @@ bool ocelot_pinsketch_solve_d32(
 
     /* Use already-computed tr0 for b = 0 split if non-trivial! */
     Poly32 g0;
-    poly_gcd_monic(lam, tr0, g0);
+    poly_gcd_monic(kt, lam, tr0, g0);
     if (g0.deg >= 1u && g0.deg < lam.deg) {
         Poly32 g1;
-        if (!poly_div_exact_monic(lam, g0, g1)) return false;
+        if (!poly_div_exact_monic(kt, lam, g0, g1)) return false;
         if (g0.deg >= g1.deg) {
             if (!handle_factor(g0, 1u)) return false;
             if (!handle_factor(g1, 1u)) return false;
@@ -350,16 +334,16 @@ bool ocelot_pinsketch_solve_d32(
             pw.c[1] = 1ULL << basis; /* T^basis * x */
             acc = pw;
             for (uint32_t step = 1u; step < 64u; ++step) {
-                poly_sq_mod_monic(pw, cur.f);
+                poly_sq_mod_monic(kt, pw, cur.f);
                 for (uint32_t i = 0; i <= pw.deg; ++i) acc.c[i] ^= pw.c[i];
                 if (pw.deg > acc.deg) acc.deg = pw.deg;
             }
             poly_trim(acc);
             Poly32 f0;
-            poly_gcd_monic(cur.f, acc, f0);
+            poly_gcd_monic(kt, cur.f, acc, f0);
             if (f0.deg >= 1u && f0.deg < cur.f.deg) {
                 Poly32 f1;
-                if (!poly_div_exact_monic(cur.f, f0, f1)) return false;
+                if (!poly_div_exact_monic(kt, cur.f, f0, f1)) return false;
                 if (f0.deg >= f1.deg) {
                     if (!handle_factor(f0, basis + 1u)) return false;
                     if (!handle_factor(f1, basis + 1u)) return false;

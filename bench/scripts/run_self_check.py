@@ -92,6 +92,20 @@ RUNS = [
     ("ocelot-bench-sorted-exchange",   "cold_bulk",          "erlay_d16",       "profile_a_erlay"),
     ("ocelot-bench-sorted-exchange",   "maintained_index",   "nostr_tail",      "profile_b_nostr"),
     ("ocelot-bench-sorted-exchange",   "cold_bulk",          "erlay_d0",        "profile_a_erlay"),
+    # 12. Ocelot native C++20 zero-alloc engine (Profiles A-D + Phase-0 ablations)
+    ("ocelot-bench-ocelot",            "pair3_aes",          "erlay_d16",       "profile_a_erlay"),
+    ("ocelot-bench-ocelot",            "pair3_pkt0_aes",     "erlay_d16",       "profile_a_erlay"),
+    ("ocelot-bench-ocelot",            "pair3_aes",          "erlay_d0",        "profile_a_erlay"),
+    ("ocelot-bench-ocelot",            "pair3_aes",          "nostr_tail",      "profile_b_nostr"),
+    ("ocelot-bench-ocelot",            "pair3_aes",          "nostr_holes",     "profile_b_nostr"),
+    ("ocelot-bench-ocelot",            "pair3_aes",          "nostr_uniform",   "profile_b_nostr"),
+    ("ocelot-bench-ocelot",            "pair3_aes",          "nostr_onesided",  "profile_b_nostr"),
+    ("ocelot-bench-ocelot",            "pair3_aes",          "mempool_d200",    "profile_c_mempool"),
+    ("ocelot-bench-ocelot",            "pair3_aes",          "mempool_d1000",   "profile_c_mempool"),
+    ("ocelot-bench-ocelot",            "pair3_sip",          "mempool_d1000",   "profile_c_mempool"),
+    ("ocelot-bench-ocelot",            "singleton_s3_aes",   "mempool_d1000",   "profile_c_mempool"),
+    ("ocelot-bench-ocelot",            "pair3_aes",          "crdt_bursts",     "profile_d_crdt"),
+    ("ocelot-bench-ocelot",            "pair3_aes",          "crdt_bimodal",    "profile_d_crdt"),
 ]
 
 

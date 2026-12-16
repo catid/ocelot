@@ -7,6 +7,7 @@ project(ocelot
 
 option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with OCELOT_1.0 version script" ON)
 option(OCELOT_BUILD_TESTS "Build C99 ABI & C++20 unit/differential test suite" ON)
+option(OCELOT_BUILD_BENCH "Build native OCELOT01 JSONL benchmark adapter (requires OpenSSL libcrypto)" OFF)
 option(OCELOT_ENABLE_PGO "Enable Profile-Guided Optimization (OFF by default per AGENTS.md)" OFF)
 option(OCELOT_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 
@@ -213,4 +214,18 @@ if(OCELOT_BUILD_TESTS)
             add_test(NAME ${_cxx_test} COMMAND ${_cxx_test})
         endif()
     endforeach()
+endif()
+
+if(OCELOT_BUILD_BENCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/adapters/bench_adapter_ocelot.cpp")
+    find_package(OpenSSL REQUIRED)
+    find_package(Threads REQUIRED)
+    add_executable(ocelot-bench-ocelot bench/adapters/bench_adapter_ocelot.cpp)
+    target_include_directories(ocelot-bench-ocelot PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/bench/common"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(ocelot-bench-ocelot PRIVATE -Wall -Wextra -Werror)
+    endif()
+    target_link_libraries(ocelot-bench-ocelot PRIVATE ocelot::ocelot OpenSSL::Crypto Threads::Threads)
 endif()

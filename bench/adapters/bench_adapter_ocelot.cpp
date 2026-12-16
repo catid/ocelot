@@ -1,0 +1,554 @@
+/*
+ * Ocelot Native Zero-FFI Benchmark Adapter (`bench/adapters/bench_adapter_ocelot.cpp`)
+ * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Consumes canonical `OCELOT01` binary workloads and emits unified schema-v1 JSONL records
+ * (`validate_results.py` clean) across all 4 production profiles + Phase-0 ablations:
+ *   - `pair3_aes`             : 3-core degree-2 PAIR3 (21B/37B/69B), AES-128-MMO, beta=1.50 (unknown-d streaming)
+ *   - `pair3_sip`             : 3-core degree-2 PAIR3, SipHash-2-4-128, beta=1.50 (unknown-d streaming)
+ *   - `pair3_20b_aes`         : 3-core degree-2 PAIR3_20B (20B packed tag24 on 4B/8B), AES-128-MMO
+ *   - `pair3_pkt0_aes`        : Packet-0 256B PinSketch (d<=32 1-RTT) + PAIR3 rateless escalation, AES-128-MMO
+ *   - `pair3_pkt0_sip`        : Packet-0 256B PinSketch + PAIR3 rateless escalation, SipHash-2-4-128
+ *   - `pair3_beta120_aes`     : PAIR3 with beta=1.20 Q24 skip schedule, AES-128-MMO
+ *   - `pair3_beta162_aes`     : PAIR3 with beta=1.62 Q24 skip schedule, AES-128-MMO
+ *   - `pair3_harmonic_aes`    : PAIR3 with beta=2.00 exact Yang isqrt schedule, AES-128-MMO
+ *   - `singleton_s3_aes`      : 2-core SINGLETON (13B/24B/40B) + global S_3 2-key escape, AES-128-MMO, beta=1.62
+ *   - `singleton_s3_sip`      : 2-core SINGLETON + global S_3 2-key escape, SipHash-2-4-128, beta=1.62
+ *   - `singleton_nos3_aes`    : 2-core SINGLETON without S_3 escape, AES-128-MMO, beta=1.62
+ *   - `singleton_harmonic_sip`: 2-core SINGLETON with beta=2.00 Yang harmonic schedule, SipHash-2-4-128
+ *   - `pair3_prefix_aes`      : Matched fixed-prefix PAIR3 1-frame sketch (apples-to-apples vs riblt_go/sketch)
+ *   - `singleton_prefix_aes`  : Matched fixed-prefix SINGLETON+S3 1-frame sketch
+ *   Append `@scalar`, `@ssse3`, `@avx2`, `@avx2_gfni`, `@avx512`, or `@avx512_gfni_vaes` to force ISA!
+ */
+
+#include "../common/measurement.h"
+#include "../common/workload.h"
+#include "ocelot.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace ocelot_bench;
+
+/* Hot-path zero-allocation tracker */
+static thread_local int g_bench_hot_guard = 0;
+static std::atomic<uint64_t> g_bench_hot_allocs{0};
+
+struct BenchHotGuard {
+    BenchHotGuard() noexcept { ++g_bench_hot_guard; }
+    ~BenchHotGuard() noexcept { --g_bench_hot_guard; }
+};
+
+void* operator new(std::size_t sz) {
+    if (g_bench_hot_guard > 0) g_bench_hot_allocs.fetch_add(1, std::memory_order_relaxed);
+    void* p = std::malloc(sz ? sz : 1u);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void* operator new[](std::size_t sz) {
+    if (g_bench_hot_guard > 0) g_bench_hot_allocs.fetch_add(1, std::memory_order_relaxed);
+    void* p = std::malloc(sz ? sz : 1u);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+namespace {
+
+struct AlignedArena {
+    void*  ptr = nullptr;
+    size_t bytes = 0;
+
+    void ensure(size_t need) {
+        const size_t aligned_need = (need + 63u) & ~size_t(63u);
+        if (aligned_need <= bytes && ptr) return;
+        std::free(ptr);
+        ptr = nullptr;
+        bytes = aligned_need ? aligned_need : 64u;
+        if (posix_memalign(&ptr, 64u, bytes) != 0 || !ptr) {
+            throw std::bad_alloc();
+        }
+    }
+    ~AlignedArena() { std::free(ptr); }
+};
+
+/* Persistent low-overhead std::thread pool for `--threads > 1` (`ocelot_encoder_ingest_batch_mt`) */
+class PersistentThreadPool {
+public:
+    explicit PersistentThreadPool(uint32_t n_threads) : n_threads_(n_threads) {
+        if (n_threads_ <= 1u) return;
+        workers_.reserve(n_threads_ - 1u);
+        for (uint32_t t = 1u; t < n_threads_; ++t) {
+            workers_.emplace_back([this, t]() { worker_loop(t); });
+        }
+    }
+    ~PersistentThreadPool() {
+        if (n_threads_ <= 1u) return;
+        stop_.store(true, std::memory_order_release);
+        epoch_.fetch_add(1u, std::memory_order_acq_rel);
+        for (auto& w : workers_) w.join();
+    }
+
+    static void dispatch_cb(void* raw_pool, uint32_t num_threads, ocelot_task_fn_t fn, void* ctx) {
+        static_cast<PersistentThreadPool*>(raw_pool)->run(num_threads, fn, ctx);
+    }
+
+    void run(uint32_t num_threads, ocelot_task_fn_t fn, void* ctx) {
+        const uint32_t eff = std::min(num_threads, n_threads_);
+        if (eff <= 1u) {
+            fn(ctx, 0u, 1u);
+            return;
+        }
+        task_fn_ = fn;
+        task_ctx_ = ctx;
+        active_threads_ = eff;
+        done_count_.store(0u, std::memory_order_relaxed);
+        epoch_.fetch_add(1u, std::memory_order_acq_rel);
+
+        fn(ctx, 0u, eff);
+
+        while (done_count_.load(std::memory_order_acquire) < (eff - 1u)) {
+            std::this_thread::yield();
+        }
+    }
+
+private:
+    void worker_loop(uint32_t tid) {
+        uint64_t seen = 0u;
+        for (;;) {
+            uint64_t cur = epoch_.load(std::memory_order_acquire);
+            while (cur == seen) {
+                std::this_thread::yield();
+                cur = epoch_.load(std::memory_order_acquire);
+            }
+            seen = cur;
+            if (stop_.load(std::memory_order_acquire)) return;
+            if (tid < active_threads_) {
+                task_fn_(task_ctx_, tid, active_threads_);
+                done_count_.fetch_add(1u, std::memory_order_release);
+            }
+        }
+    }
+
+    uint32_t n_threads_ = 1u;
+    std::vector<std::thread> workers_;
+    std::atomic<uint64_t> epoch_{0};
+    std::atomic<uint32_t> done_count_{0};
+    std::atomic<bool> stop_{false};
+    ocelot_task_fn_t task_fn_ = nullptr;
+    void* task_ctx_ = nullptr;
+    uint32_t active_threads_ = 1u;
+};
+
+struct ModeSpec {
+    ocelot_profile_t profile;
+    uint32_t         flags;
+    ocelot_isa_t     isa;
+    bool             fixed_prefix;
+    bool             pair3;
+};
+
+static ocelot_isa_t parse_isa_suffix(const std::string& s) {
+    if (s == "auto") return OCELOT_ISA_AUTO;
+    if (s == "scalar") return OCELOT_ISA_SCALAR;
+    if (s == "ssse3") return OCELOT_ISA_SSSE3;
+    if (s == "avx2") return OCELOT_ISA_AVX2;
+    if (s == "avx2_gfni") return OCELOT_ISA_AVX2_GFNI;
+    if (s == "avx512") return OCELOT_ISA_AVX512;
+    if (s == "avx512_gfni_vaes" || s == "avx512_gfni") return OCELOT_ISA_AVX512_GFNI_VAES;
+    if (s == "neon_v80" || s == "neon") return OCELOT_ISA_NEON_V80;
+    if (s == "neon_pmull") return OCELOT_ISA_NEON_PMULL;
+    if (s == "wasm_simd128" || s == "wasm") return OCELOT_ISA_WASM_SIMD128;
+    throw std::invalid_argument("unknown Ocelot ISA override: " + s);
+}
+
+static ModeSpec resolve_mode(const std::string& raw_mode, uint32_t kb) {
+    std::string base = raw_mode;
+    ocelot_isa_t isa = OCELOT_ISA_AUTO;
+    const size_t at = raw_mode.find('@');
+    if (at != std::string::npos) {
+        base = raw_mode.substr(0, at);
+        isa = parse_isa_suffix(raw_mode.substr(at + 1));
+    }
+
+    auto pair3_prof = [&](bool want_20b) -> ocelot_profile_t {
+        if (kb <= 8u) return want_20b ? OCELOT_PROFILE_PAIR3_20B : OCELOT_PROFILE_PAIR3_21B;
+        if (kb == 16u) return OCELOT_PROFILE_KEY128_PAIR3;
+        return OCELOT_PROFILE_KEY256_PAIR3;
+    };
+    auto sing_prof = [&]() -> ocelot_profile_t {
+        if (kb <= 8u) return OCELOT_PROFILE_SINGLETON_13B;
+        if (kb == 16u) return OCELOT_PROFILE_KEY128_24B;
+        return OCELOT_PROFILE_KEY256_40B;
+    };
+
+    const uint32_t pkt0_bit = (kb <= 8u) ? OCELOT_FLAG_PINSKETCH_D32 : 0u;
+
+    if (base == "pair3_aes" || base == "default") {
+        return {pair3_prof(false), OCELOT_FLAG_PRF_AES128_MMO | OCELOT_SCHED_AUTO, isa, false, true};
+    }
+    if (base == "pair3_sip") {
+        return {pair3_prof(false), OCELOT_SCHED_AUTO, isa, false, true};
+    }
+    if (base == "pair3_20b_aes") {
+        return {pair3_prof(true), OCELOT_FLAG_PRF_AES128_MMO | OCELOT_SCHED_AUTO, isa, false, true};
+    }
+    if (base == "pair3_pkt0_aes") {
+        return {pair3_prof(false), pkt0_bit | OCELOT_FLAG_PRF_AES128_MMO | OCELOT_SCHED_AUTO, isa, false, true};
+    }
+    if (base == "pair3_pkt0_sip") {
+        return {pair3_prof(false), pkt0_bit | OCELOT_SCHED_AUTO, isa, false, true};
+    }
+    if (base == "pair3_beta120_aes") {
+        return {pair3_prof(false), OCELOT_FLAG_PRF_AES128_MMO | OCELOT_SCHED_BETA_120, isa, false, true};
+    }
+    if (base == "pair3_beta162_aes") {
+        return {pair3_prof(false), OCELOT_FLAG_PRF_AES128_MMO | OCELOT_SCHED_BETA_162, isa, false, true};
+    }
+    if (base == "pair3_harmonic_aes") {
+        return {pair3_prof(false), OCELOT_FLAG_PRF_AES128_MMO | OCELOT_SCHED_HARMONIC, isa, false, true};
+    }
+    if (base == "singleton_s3_aes") {
+        return {sing_prof(), OCELOT_FLAG_S3_ESCAPE | OCELOT_FLAG_PRF_AES128_MMO | OCELOT_SCHED_AUTO, isa, false, false};
+    }
+    if (base == "singleton_s3_sip") {
+        return {sing_prof(), OCELOT_FLAG_S3_ESCAPE | OCELOT_SCHED_AUTO, isa, false, false};
+    }
+    if (base == "singleton_nos3_aes") {
+        return {sing_prof(), OCELOT_FLAG_PRF_AES128_MMO | OCELOT_SCHED_AUTO, isa, false, false};
+    }
+    if (base == "singleton_harmonic_aes") {
+        return {sing_prof(), OCELOT_FLAG_S3_ESCAPE | OCELOT_FLAG_PRF_AES128_MMO | OCELOT_SCHED_HARMONIC, isa, false, false};
+    }
+    if (base == "singleton_harmonic_sip") {
+        return {sing_prof(), OCELOT_FLAG_S3_ESCAPE | OCELOT_SCHED_HARMONIC, isa, false, false};
+    }
+    if (base == "pair3_prefix_aes") {
+        return {pair3_prof(false), OCELOT_FLAG_PRF_AES128_MMO | OCELOT_SCHED_AUTO, isa, true, true};
+    }
+    if (base == "singleton_prefix_aes") {
+        return {sing_prof(), OCELOT_FLAG_S3_ESCAPE | OCELOT_FLAG_PRF_AES128_MMO | OCELOT_SCHED_AUTO, isa, true, false};
+    }
+    throw std::invalid_argument("unknown ocelot mode: " + raw_mode);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const CliArgs args = parse_cli(argc, argv, "pair3_aes");
+        const Workload w = read_workload(args.workload_path);
+        const auto [want_a_only, want_b_only] = compute_ground_truth_diff(w);
+        const uint32_t kb = w.header.key_bytes;
+        const ModeSpec ms = resolve_mode(args.mode, kb);
+
+        ocelot_isa_t resolved_isa = OCELOT_ISA_SCALAR;
+        if (ocelot_active_isa(ms.isa, &resolved_isa) != OCELOT_OK) {
+            throw std::runtime_error("requested ISA override is not supported on this CPU");
+        }
+
+        /* Pack contiguous raw key buffers OUTSIDE timed region (same as riblt_go aSyms/bSyms) */
+        std::vector<uint8_t> raw_a(w.a.size() * kb);
+        std::vector<uint8_t> raw_b(w.b.size() * kb);
+        for (size_t i = 0; i < w.a.size(); ++i) {
+            std::memcpy(raw_a.data() + i * kb, w.a[i].key.bytes.data(), kb);
+        }
+        for (size_t i = 0; i < w.b.size(); ++i) {
+            std::memcpy(raw_b.data() + i * kb, w.b[i].key.bytes.data(), kb);
+        }
+
+        PersistentThreadPool tpool(std::max<uint32_t>(1u, args.threads));
+        AlignedArena enc_arena, dec_arena, mt_arena;
+        std::vector<uint8_t> wire_buf;
+        std::vector<uint8_t> out_rem_buf;
+        std::vector<uint8_t> out_loc_buf;
+
+        std::vector<JsonlRecord> records;
+        const uint32_t total_iters = args.warmup + args.repetitions;
+
+        for (uint32_t iter = 0; iter < total_iters; ++iter) {
+            JsonlRecord rec{};
+            rec.run_id = args.run_id;
+            rec.implementation = "ocelot";
+            rec.revision = "OCELOT_1.0";
+            rec.mode = args.mode;
+            rec.profile = args.profile;
+            rec.host = current_hostname();
+            rec.architecture = current_arch();
+            rec.threads = std::max<uint32_t>(1u, args.threads);
+            rec.trial = args.trial;
+            rec.repetition = (iter >= args.warmup) ? (iter - args.warmup) : 0u;
+            rec.seed = w.header.trial_seed;
+            rec.workload_sha256 = w.sha256_hex;
+            rec.distribution = distribution_name(w.header.distribution_id);
+            rec.n_a = w.a.size();
+            rec.n_b = w.b.size();
+            rec.d = want_a_only.size() + want_b_only.size();
+            rec.key_bytes = kb;
+            rec.short_id_bits = kb * 8u;
+
+            /*
+             * Unknown-d rateless mode starts with a fixed 2,048-cell L2-resident prefix (ZERO oracle d!)
+             * and only extends (`m *= 4`) if unknown d exceeds ~3,000 (PAIR3) / ~1,500 (SINGLETON).
+             * Fixed-prefix mode matches riblt_go/sketch & riblet/fixed_prefix sizing.
+             */
+            uint32_t m_cells = 2048u;
+            if (ms.fixed_prefix) {
+                const double mult = ms.pair3 ? 0.74 : 1.42;
+                const uint64_t d_ref = std::max<uint64_t>(1u, rec.d);
+                m_cells = static_cast<uint32_t>(std::max<uint64_t>(
+                    16u, static_cast<uint64_t>(std::ceil(mult * static_cast<double>(d_ref))) + 12u));
+            } else {
+                const uint64_t n_max = std::max<uint64_t>(w.a.size(), w.b.size());
+                if (n_max <= 512u) m_cells = 512u;
+            }
+
+            g_bench_hot_allocs.store(0ULL, std::memory_order_relaxed);
+            bool solved = false;
+            std::vector<Key> got_a_only, got_b_only;
+
+            for (int attempt = 0; attempt < 6; ++attempt) {
+                if (attempt > 0) {
+                    rec.extensions += 1;
+                    rec.bytes_b_to_a += 8;
+                    m_cells *= (ms.fixed_prefix ? 2u : 4u);
+                }
+
+                ocelot_config_t cfg{};
+                ocelot_config_init(&cfg, sizeof(cfg));
+                cfg.profile = ms.profile;
+                cfg.flags = ms.flags;
+                cfg.isa_override = ms.isa;
+                cfg.key_bytes = kb;
+                cfg.max_keys = 0u; /* Stateless O(m)-RAM L2-resident sketch mode! */
+                cfg.max_cells = m_cells;
+                cfg.max_diff = std::max<uint32_t>(m_cells * 2u, 64u);
+                std::memcpy(cfg.session_id, &w.header.trial_seed, 8u);
+                const uint64_t attempt_tag = static_cast<uint64_t>(attempt);
+                std::memcpy(cfg.session_id + 8u, &attempt_tag, 8u);
+
+                size_t enc_ws = 0u, dec_ws = 0u, frame_bound = 0u;
+                if (ocelot_encoder_workspace_bytes(&cfg, &enc_ws) != OCELOT_OK ||
+                    ocelot_decoder_workspace_bytes(&cfg, &dec_ws) != OCELOT_OK ||
+                    ocelot_frame_bytes_bound(ms.profile, ms.flags, 0u, m_cells, &frame_bound) != OCELOT_OK) {
+                    throw std::runtime_error("ocelot workspace sizing failed");
+                }
+
+                enc_arena.ensure(enc_ws);
+                dec_arena.ensure(dec_ws);
+                if (rec.threads > 1u) {
+                    mt_arena.ensure(enc_ws * rec.threads);
+                }
+                wire_buf.resize(frame_bound);
+                out_rem_buf.resize(static_cast<size_t>(cfg.max_diff) * kb);
+                out_loc_buf.resize(static_cast<size_t>(cfg.max_diff) * kb);
+                rec.allocator_peak_bytes = enc_ws + dec_ws + ((rec.threads > 1u) ? (enc_ws * rec.threads) : 0u);
+
+                ocelot_encoder_t* enc = nullptr;
+                ocelot_decoder_t* dec = nullptr;
+
+                {
+                    BenchHotGuard hg;
+
+                    const int64_t t0 = now_ns();
+                    if (ocelot_encoder_init(&cfg, enc_arena.ptr, enc_arena.bytes, &enc) != OCELOT_OK) {
+                        throw std::runtime_error("ocelot_encoder_init failed");
+                    }
+                    if (rec.threads > 1u && w.a.size() >= 64u) {
+                        if (ocelot_encoder_ingest_batch_mt(
+                                enc, raw_a.empty() ? nullptr : raw_a.data(), w.a.size(),
+                                rec.threads, PersistentThreadPool::dispatch_cb, &tpool,
+                                mt_arena.ptr, mt_arena.bytes) != OCELOT_OK) {
+                            throw std::runtime_error("ocelot_encoder_ingest_batch_mt failed");
+                        }
+                    } else {
+                        if (ocelot_encoder_ingest_batch(
+                                enc, raw_a.empty() ? nullptr : raw_a.data(), w.a.size()) != OCELOT_OK) {
+                            throw std::runtime_error("ocelot_encoder_ingest_batch failed");
+                        }
+                    }
+                    const int64_t t1 = now_ns();
+
+                    if (ocelot_decoder_init(&cfg, dec_arena.ptr, dec_arena.bytes, &dec) != OCELOT_OK) {
+                        throw std::runtime_error("ocelot_decoder_init failed");
+                    }
+                    if (ocelot_decoder_ingest_local_batch(
+                            dec, raw_b.empty() ? nullptr : raw_b.data(), w.b.size()) != OCELOT_OK) {
+                        throw std::runtime_error("ocelot_decoder_ingest_local_batch failed");
+                    }
+                    const int64_t t2 = now_ns();
+
+                    rec.build_a_ns += (t1 - t0);
+                    rec.build_b_ns += (t2 - t1);
+                    rec.cells_generated += m_cells;
+
+                    if (ms.fixed_prefix) {
+                        size_t written = 0u;
+                        const int64_t ts0 = now_ns();
+                        if (ocelot_encoder_emit_cells(enc, 0u, m_cells, wire_buf.data(), wire_buf.size(), &written) != OCELOT_OK) {
+                            throw std::runtime_error("ocelot_encoder_emit_cells failed");
+                        }
+                        const int64_t ts1 = now_ns();
+
+                        if (ocelot_decoder_ingest_remote_frame(dec, wire_buf.data(), written) != OCELOT_OK) {
+                            throw std::runtime_error("ocelot_decoder_ingest_remote_frame failed");
+                        }
+                        const int64_t td1 = now_ns();
+
+                        const ocelot_status_t pst = ocelot_decoder_step_peel(dec, UINT32_MAX);
+                        const int64_t tp1 = now_ns();
+
+                        rec.serialize_ns += (ts1 - ts0);
+                        rec.deserialize_ns += (td1 - ts1);
+                        rec.decode_ns += (tp1 - td1);
+                        rec.cells_transmitted += m_cells;
+                        rec.cells_consumed += m_cells;
+                        rec.bytes_a_to_b += written;
+                        rec.round_trips += 1;
+
+                        if (pst == OCELOT_OK) solved = true;
+                    } else {
+                        /* Rateless streaming: Packet 0 (16 cells) -> 16-cell (or 8-cell Erlay) OCLC frames */
+                        const uint32_t cont_batch = (kb == 4u) ? 8u : 16u;
+                        uint32_t sent = 0u;
+                        size_t written = 0u;
+
+                        const uint32_t p0_cells = std::min<uint32_t>(OCELOT_PACKET0_CELLS, m_cells);
+                        const int64_t ts0 = now_ns();
+                        if (ocelot_encoder_emit_cells(enc, 0u, p0_cells, wire_buf.data(), wire_buf.size(), &written) != OCELOT_OK) {
+                            throw std::runtime_error("emit packet0 failed");
+                        }
+                        const int64_t ts1 = now_ns();
+                        if (ocelot_decoder_ingest_remote_frame(dec, wire_buf.data(), written) != OCELOT_OK) {
+                            throw std::runtime_error("ingest packet0 failed");
+                        }
+                        const int64_t td1 = now_ns();
+                        ocelot_status_t pst = ocelot_decoder_try_packet0(dec);
+                        const int64_t tp1 = now_ns();
+
+                        rec.serialize_ns += (ts1 - ts0);
+                        rec.deserialize_ns += (td1 - ts1);
+                        rec.decode_ns += (tp1 - td1);
+                        sent += p0_cells;
+                        rec.cells_transmitted += p0_cells;
+                        rec.cells_consumed += p0_cells;
+                        rec.bytes_a_to_b += written;
+
+                        while (pst == OCELOT_NEED_MORE && sent < m_cells) {
+                            const uint32_t batch = std::min<uint32_t>(cont_batch, m_cells - sent);
+                            const int64_t cs0 = now_ns();
+                            if (ocelot_encoder_emit_cells(enc, sent, batch, wire_buf.data(), wire_buf.size(), &written) != OCELOT_OK) {
+                                throw std::runtime_error("emit cont failed");
+                            }
+                            const int64_t cs1 = now_ns();
+                            if (ocelot_decoder_ingest_remote_frame(dec, wire_buf.data(), written) != OCELOT_OK) {
+                                throw std::runtime_error("ingest cont failed");
+                            }
+                            const int64_t cd1 = now_ns();
+                            pst = ocelot_decoder_step_peel(dec, UINT32_MAX);
+                            const int64_t cp1 = now_ns();
+
+                            rec.serialize_ns += (cs1 - cs0);
+                            rec.deserialize_ns += (cd1 - cs1);
+                            rec.decode_ns += (cp1 - cd1);
+                            sent += batch;
+                            rec.cells_transmitted += batch;
+                            rec.cells_consumed += batch;
+                            rec.bytes_a_to_b += written;
+                        }
+
+                        rec.round_trips += 1;
+                        if (pst == OCELOT_OK) {
+                            if (sent > p0_cells) rec.bytes_b_to_a += 8; /* Stop ACK */
+                            solved = true;
+                        }
+                    }
+
+                    if (solved) {
+                        const int64_t tv0 = now_ns();
+                        size_t nr = 0u, nl = 0u;
+                        ocelot_decoder_diff_counts(dec, &nr, &nl);
+                        ocelot_decoder_extract_diff(dec, out_rem_buf.data(), nr, out_loc_buf.data(), nl);
+                        rec.verify_ns += (now_ns() - tv0);
+
+                        /* Churn measurement on live maintained sketch (exact parity with riblt_go & fixed_iblt) */
+                        if (!w.churn.empty()) {
+                            int64_t ins_ns = 0, del_ns = 0;
+                            uint64_t ins_c = 0, del_c = 0;
+                            for (const auto& op : w.churn) {
+                                if (op.operation == 0) {
+                                    const int64_t c0 = now_ns();
+                                    ocelot_encoder_add_key(enc, op.key.bytes.data());
+                                    ins_ns += (now_ns() - c0);
+                                    ++ins_c;
+                                } else {
+                                    const int64_t c0 = now_ns();
+                                    ocelot_encoder_remove_key(enc, op.key.bytes.data());
+                                    del_ns += (now_ns() - c0);
+                                    ++del_c;
+                                }
+                            }
+                            rec.insert_ns = ins_ns;
+                            rec.delete_ns = del_ns;
+                            rec.insert_count = ins_c;
+                            rec.delete_count = del_c;
+                        }
+                    }
+                } /* end BenchHotGuard */
+
+                if (solved) {
+                    size_t nr = 0u, nl = 0u;
+                    ocelot_decoder_diff_counts(dec, &nr, &nl);
+                    got_a_only.resize(nr);
+                    got_b_only.resize(nl);
+                    for (size_t i = 0; i < nr; ++i) {
+                        got_a_only[i].len = static_cast<uint8_t>(kb);
+                        std::memcpy(got_a_only[i].bytes.data(), out_rem_buf.data() + i * kb, kb);
+                    }
+                    for (size_t i = 0; i < nl; ++i) {
+                        got_b_only[i].len = static_cast<uint8_t>(kb);
+                        std::memcpy(got_b_only[i].bytes.data(), out_loc_buf.data() + i * kb, kb);
+                    }
+                    break;
+                }
+            }
+
+            rec.hot_allocations = g_bench_hot_allocs.load(std::memory_order_relaxed);
+            rec.application_bytes = (got_a_only.size() + got_b_only.size()) * kb;
+
+            if (solved && rec.hot_allocations.value_or(1) == 0ULL &&
+                verify_exact_diff(got_a_only, got_b_only, want_a_only, want_b_only)) {
+                rec.status = "ok";
+                rec.verification = "exact_match";
+            } else if (!solved) {
+                rec.status = "decode_failed";
+                rec.verification = "failed";
+            } else {
+                rec.status = "silent_mismatch";
+                rec.verification = "mismatch";
+            }
+            rec.peak_rss_bytes = peak_rss_bytes();
+            if (iter >= args.warmup) records.push_back(rec);
+        }
+
+        emit_jsonl(args.output_path, records);
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "ocelot adapter error: " << e.what() << "\n";
+        return 1;
+    }
+}

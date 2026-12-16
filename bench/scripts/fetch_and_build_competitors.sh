@@ -151,4 +151,10 @@ echo "=== [12/12] Building riblt_rust_stream adapter (RUSTFLAGS=-C target-cpu=na
 build_rust_adapter riblt_rust_stream ocelot-bench-riblt-rust-stream riblt_rust_stream
 
 echo "=== Built Binary Manifest (SHA-256) ==="
+
+echo "=== [13/13] Building native Ocelot benchmark adapter (multi-ISA CMake build) ==="
+cmake -S "$BENCH_DIR/.." -B "$BUILD/ocelot_native" -DCMAKE_BUILD_TYPE=Release -DOCELOT_BUILD_TESTS=OFF -DOCELOT_BUILD_BENCH=ON
+cmake --build "$BUILD/ocelot_native" -j8
+cp -f "$BUILD/ocelot_native/ocelot-bench-ocelot" "$BIN/ocelot-bench-ocelot"
+
 sha256sum "$BIN"/ocelot-* | sort

@@ -321,6 +321,206 @@ static ocelot_status_t try_vtc_and_commit(ocelot_decoder_t* dec) noexcept {
 }
 
 /* Try peeling one cell `c` (degree-1 singleton OR degree-2 PAIR3 algebraic cell) */
+
+/*
+ * Stateless PinSketch sign orienter when `dec->cfg.max_keys == 0` (0 local hash table!):
+ *   1. First runs standard coded-cell peeling (`ocelot_decoder_step_peel`) on Packet-0 cells `0..15`,
+ *      which typically peels 70-100% of `d <= 32` items directly with exact signs!
+ *   2. Filters the `n_roots` PinSketch roots (+ optional `key == 0`) down to the `R <= 33` remaining
+ *      unpeeled candidates, builds the `16 x R` cell-count linear system `sum_{j in S_c} b_j = (|S_c| - cnt[c])/2`
+ *      modulo prime P = 1000003, performs RREF to express pivot `b_j` in terms of `F` free binary variables,
+ *      and searches `{0, 1}^F` against the 128-bit Z/2^128Z `diff_vtc` sum (`< 5 us`, 0 heap allocs!).
+ */
+static ocelot_status_t try_pinsketch_stateless_orient(
+    ocelot_decoder_t* dec,
+    const uint64_t roots[32],
+    uint32_t n_roots) noexcept {
+    /* Peel everything Packet-0's 16 coded cells can already resolve directly */
+    {
+        const ocelot_status_t pst = ocelot_decoder_step_peel(dec, UINT32_MAX);
+        if (pst == OCELOT_OK || pst == OCELOT_CORRUPT || pst == OCELOT_CAPACITY) return pst;
+    }
+
+    uint8_t rem_keys[33][32];
+    uint64_t rem_plo[33] = {}, rem_phi[33] = {}, rem_wx0[33] = {}, rem_vlo[33] = {}, rem_vhi[33] = {};
+    uint32_t rem_tag[33];
+    uint32_t R = 0u;
+
+    for (uint32_t i = 0; i < n_roots; ++i) {
+        uint8_t rk[32];
+        if (!reconstruct_raw_key(dec, roots[i], nullptr, rk)) return OCELOT_NEED_MORE;
+        if (dec->peeled_set.contains(rk)) continue;
+        memcpy(rem_keys[R], rk, dec->cfg.key_bytes);
+        dec->kt->prf_eval_batch(
+            &dec->prf_ctx, rk, 1u,
+            &rem_plo[R], &rem_phi[R], &rem_tag[R], &rem_wx0[R], &rem_vlo[R], &rem_vhi[R], +1);
+        ++R;
+    }
+
+    /* Try with `key == 0` excluded (z_try = 0) and included (z_try = 1, if not already peeled) */
+    uint8_t zkey[32];
+    memset(zkey, 0, sizeof(zkey));
+    const bool z_can_try = !dec->peeled_set.contains(zkey) && (R < 33u);
+
+    static constexpr int64_t kModP = 1000003;
+    auto mod_p = [](int64_t x) noexcept -> int64_t {
+        int64_t r = x % kModP;
+        return (r < 0) ? (r + kModP) : r;
+    };
+    auto inv_p = [&](int64_t a) noexcept -> int64_t {
+        int64_t base = mod_p(a), exp = kModP - 2, res = 1;
+        while (exp > 0) {
+            if (exp & 1) res = (res * base) % kModP;
+            base = (base * base) % kModP;
+            exp >>= 1;
+        }
+        return res;
+    };
+
+    const uint32_t n_cells = (dec->max_rx_cell_plus1 < 16u) ? dec->max_rx_cell_plus1 : 16u;
+
+    for (int z_try = 0; z_try <= (z_can_try ? 1 : 0); ++z_try) {
+        uint32_t M = R;
+        if (z_try == 1) {
+            rem_vlo[M] = 0ULL; rem_vhi[M] = 0ULL;
+            memcpy(rem_keys[M], zkey, dec->cfg.key_bytes);
+            dec->kt->prf_eval_batch(
+                &dec->prf_ctx, zkey, 1u,
+                &rem_plo[M], &rem_phi[M], &rem_tag[M], &rem_wx0[M], &rem_vlo[M], &rem_vhi[M], +1);
+            ++M;
+        }
+
+        if (M == 0u) {
+            if (dec->diff_vtc_lo == 0ULL && dec->diff_vtc_hi == 0ULL) {
+                return try_vtc_and_commit(dec);
+            }
+            continue;
+        }
+
+        /* Build n_cells x (M + 1) linear system over F_P: sum_{j in S_c} b_j = (|S_c| - cnt[c]) / 2 */
+        int32_t mat[16][34];
+        memset(mat, 0, sizeof(mat));
+        uint32_t nrows = 0u;
+        bool bad_parity = false;
+
+        for (uint32_t c = 0; c < n_cells; ++c) {
+            if (!bitmap_get(dec->rx_bitmap, c)) continue;
+            const uint8_t* cell = dec->diff_cells + static_cast<size_t>(c) * dec->spec.ram_cell_stride;
+            const int32_t cnt = cell_effective_count(dec->spec, cell);
+            int32_t hit_cnt = 0;
+            for (uint32_t j = 0; j < M; ++j) {
+                if (ocelot_item_hits_cell(rem_plo[j], rem_phi[j], c, dec->sched_id)) {
+                    mat[nrows][j] = 1;
+                    ++hit_cnt;
+                }
+            }
+            const int32_t num = hit_cnt - cnt;
+            if ((num & 1) != 0 || num < 0 || num > 2 * hit_cnt) {
+                bad_parity = true;
+                break;
+            }
+            mat[nrows][M] = static_cast<int32_t>(mod_p(num / 2));
+            ++nrows;
+        }
+        if (bad_parity) continue;
+
+        /* RREF over F_P */
+        int32_t piv_col[16];
+        bool is_piv[33];
+        memset(is_piv, 0, sizeof(is_piv));
+        uint32_t rank = 0u;
+        for (uint32_t col = 0; col < M && rank < nrows; ++col) {
+            uint32_t sel = nrows;
+            for (uint32_t r = rank; r < nrows; ++r) {
+                if (mat[r][col] != 0) { sel = r; break; }
+            }
+            if (sel == nrows) continue;
+            if (sel != rank) {
+                for (uint32_t k = col; k <= M; ++k) {
+                    const int32_t t = mat[rank][k]; mat[rank][k] = mat[sel][k]; mat[sel][k] = t;
+                }
+            }
+            const int64_t inv = inv_p(mat[rank][col]);
+            for (uint32_t k = col; k <= M; ++k) {
+                mat[rank][k] = static_cast<int32_t>((static_cast<int64_t>(mat[rank][k]) * inv) % kModP);
+            }
+            for (uint32_t r = 0; r < nrows; ++r) {
+                if (r == rank || mat[r][col] == 0) continue;
+                const int64_t f = mat[r][col];
+                for (uint32_t k = col; k <= M; ++k) {
+                    mat[r][k] = static_cast<int32_t>(mod_p(mat[r][k] - f * mat[rank][k]));
+                }
+            }
+            piv_col[rank] = static_cast<int32_t>(col);
+            is_piv[col] = true;
+            ++rank;
+        }
+
+        bool inconsistent = false;
+        for (uint32_t r = rank; r < nrows; ++r) {
+            if (mat[r][M] != 0) { inconsistent = true; break; }
+        }
+        if (inconsistent) continue;
+
+        uint32_t free_cols[33];
+        uint32_t n_free = 0u;
+        for (uint32_t col = 0; col < M; ++col) {
+            if (!is_piv[col]) free_cols[n_free++] = col;
+        }
+        if (n_free > 20u) continue; /* Overload safety cap (typical n_free <= 4..12) */
+
+        const uint32_t combos = 1u << n_free;
+        int32_t solved_signs[33];
+        bool matched_vtc = false;
+
+        for (uint32_t mask = 0u; mask < combos; ++mask) {
+            uint8_t b_val[33];
+            for (uint32_t f = 0; f < n_free; ++f) {
+                b_val[free_cols[f]] = static_cast<uint8_t>((mask >> f) & 1u);
+            }
+            bool binary_ok = true;
+            for (uint32_t r = 0; r < rank; ++r) {
+                int64_t rhs = mat[r][M];
+                for (uint32_t f = 0; f < n_free; ++f) {
+                    const uint32_t fc = free_cols[f];
+                    if (b_val[fc] && mat[r][fc] != 0) {
+                        rhs -= mat[r][fc];
+                    }
+                }
+                rhs = mod_p(rhs);
+                if (rhs != 0 && rhs != 1) { binary_ok = false; break; }
+                b_val[piv_col[r]] = static_cast<uint8_t>(rhs);
+            }
+            if (!binary_ok) continue;
+
+            uint64_t t_lo = dec->diff_vtc_lo;
+            uint64_t t_hi = dec->diff_vtc_hi;
+            for (uint32_t j = 0; j < M; ++j) {
+                const int32_t sgn = b_val[j] ? -1 : +1;
+                core_vtc128_accum(t_lo, t_hi, rem_vlo[j], rem_vhi[j], -sgn);
+            }
+            if (t_lo == 0ULL && t_hi == 0ULL) {
+                for (uint32_t j = 0; j < M; ++j) solved_signs[j] = b_val[j] ? -1 : +1;
+                matched_vtc = true;
+                break;
+            }
+        }
+
+        if (matched_vtc) {
+            if (dec->peeled_set.num_keys + M > dec->cfg.max_diff) return OCELOT_CAPACITY;
+            for (uint32_t j = 0; j < M; ++j) {
+                const ocelot_status_t pst = apply_peeled_key(
+                    dec, rem_keys[j], solved_signs[j],
+                    rem_plo[j], rem_phi[j], rem_tag[j], rem_wx0[j], rem_vlo[j], rem_vhi[j]);
+                if (pst != OCELOT_OK) return pst;
+            }
+            return try_vtc_and_commit(dec);
+        }
+    }
+
+    return OCELOT_NEED_MORE;
+}
+
 static ocelot_status_t try_peel_one_cell(ocelot_decoder_t* dec, uint32_t c) noexcept {
     if (!bitmap_get(dec->rx_bitmap, c)) return OCELOT_OK;
     const ProfileSpec& spec = dec->spec;
@@ -351,8 +551,11 @@ static ocelot_status_t try_peel_one_cell(ocelot_decoder_t* dec, uint32_t c) noex
         if (!reconstruct_raw_key(dec, wx0, upper, raw_key)) return OCELOT_OK;
         if (dec->peeled_set.contains(raw_key)) return OCELOT_OK;
 
-        const int32_t expected_sign = dec->local_set.contains(raw_key) ? -1 : +1;
-        if (expected_sign != cnt) return OCELOT_OK;
+        int32_t expected_sign = cnt;
+        if (dec->cfg.max_keys > 0u) {
+            expected_sign = dec->local_set.contains(raw_key) ? -1 : +1;
+            if (expected_sign != cnt) return OCELOT_OK;
+        }
 
         uint64_t prng_lo = 0ULL, prng_hi = 0ULL, wx0_chk = 0ULL;
         uint64_t v_lo = 0ULL, v_hi = 0ULL;
@@ -398,10 +601,6 @@ static ocelot_status_t try_peel_one_cell(ocelot_decoder_t* dec, uint32_t c) noex
         if (memcmp(raw_a, raw_b, dec->cfg.key_bytes) == 0) return OCELOT_OK;
         if (dec->peeled_set.contains(raw_a) || dec->peeled_set.contains(raw_b)) return OCELOT_OK;
 
-        const int32_t sign_a = dec->local_set.contains(raw_a) ? -1 : +1;
-        const int32_t sign_b = dec->local_set.contains(raw_b) ? -1 : +1;
-        if (sign_a + sign_b != cnt) return OCELOT_OK;
-
         uint64_t prng_lo[2] = {0ULL, 0ULL};
         uint64_t prng_hi[2] = {0ULL, 0ULL};
         uint64_t wx0_chk[2] = {0ULL, 0ULL};
@@ -410,9 +609,33 @@ static ocelot_status_t try_peel_one_cell(ocelot_decoder_t* dec, uint32_t c) noex
             &dec->prf_ctx, raw_pair, 2u, prng_lo, prng_hi, tag32, wx0_chk, nullptr, nullptr, 0);
         if (wx0_chk[0] != wx0_a || wx0_chk[1] != wx0_b) return OCELOT_OK;
 
-        const uint32_t stag_a = (sign_a > 0) ? tag32[0] : (0u - tag32[0]);
-        const uint32_t stag_b = (sign_b > 0) ? tag32[1] : (0u - tag32[1]);
-        if ((((stag_a + stag_b) ^ ctag) & spec.tag_mask) != 0u) return OCELOT_OK;
+        int32_t sign_a = 0, sign_b = 0;
+        if (dec->cfg.max_keys > 0u) {
+            sign_a = dec->local_set.contains(raw_a) ? -1 : +1;
+            sign_b = dec->local_set.contains(raw_b) ? -1 : +1;
+            if (sign_a + sign_b != cnt) return OCELOT_OK;
+            const uint32_t stag_a = (sign_a > 0) ? tag32[0] : (0u - tag32[0]);
+            const uint32_t stag_b = (sign_b > 0) ? tag32[1] : (0u - tag32[1]);
+            if ((((stag_a + stag_b) ^ ctag) & spec.tag_mask) != 0u) return OCELOT_OK;
+        } else {
+            if (cnt == 2) {
+                sign_a = 1; sign_b = 1;
+                if ((((tag32[0] + tag32[1]) ^ ctag) & spec.tag_mask) != 0u) return OCELOT_OK;
+            } else if (cnt == -2) {
+                sign_a = -1; sign_b = -1;
+                if (((((0u - tag32[0]) + (0u - tag32[1])) ^ ctag) & spec.tag_mask) != 0u) return OCELOT_OK;
+            } else {
+                const uint32_t dab = (tag32[0] - tag32[1]) & spec.tag_mask;
+                const uint32_t dba = (tag32[1] - tag32[0]) & spec.tag_mask;
+                if (dab == ctag && dba != ctag) {
+                    sign_a = 1; sign_b = -1;
+                } else if (dba == ctag && dab != ctag) {
+                    sign_a = -1; sign_b = 1;
+                } else {
+                    return OCELOT_OK;
+                }
+            }
+        }
 
         /* Mandatory NextIndex self-membership purity check on BOTH roots! */
         if (!ocelot_item_hits_cell(prng_lo[0], prng_hi[0], c, dec->sched_id)) return OCELOT_OK;
@@ -695,19 +918,20 @@ ocelot_status_t ocelot_decoder_ingest_local_batch(
     if (decoder->peel_started || decoder->reconciled) return OCELOT_BAD_STATE;
     if (key_count == 0u) return OCELOT_OK;
     if (!keys) return OCELOT_INVALID_INPUT;
-    if (key_count > decoder->cfg.max_keys - decoder->local_set.num_keys) {
-        return OCELOT_CAPACITY;
-    }
-
-    const uint8_t* ptr = static_cast<const uint8_t*>(keys);
     const uint32_t kb = decoder->cfg.key_bytes;
-    const uint32_t prev_num = decoder->local_set.num_keys;
-    for (size_t i = 0; i < key_count; ++i) {
-        const ocelot_status_t ins = decoder->local_set.insert(ptr + i * kb);
-        if (ins != OCELOT_OK) {
-            decoder->local_set.num_keys = prev_num;
-            decoder->local_set.reindex_retained(decoder->local_set.hash_salt);
-            return ins;
+    if (decoder->cfg.max_keys > 0u) {
+        if (key_count > decoder->cfg.max_keys - decoder->local_set.num_keys) {
+            return OCELOT_CAPACITY;
+        }
+        const uint8_t* ptr = static_cast<const uint8_t*>(keys);
+        const uint32_t prev_num = decoder->local_set.num_keys;
+        for (size_t i = 0; i < key_count; ++i) {
+            const ocelot_status_t ins = decoder->local_set.insert(ptr + i * kb);
+            if (ins != OCELOT_OK) {
+                decoder->local_set.num_keys = prev_num;
+                decoder->local_set.reindex_retained(decoder->local_set.hash_salt);
+                return ins;
+            }
         }
     }
 
@@ -855,6 +1079,11 @@ ocelot_status_t ocelot_decoder_try_packet0(ocelot_decoder_t *decoder) {
         uint32_t n_roots = 0u;
         if (ocelot::ocelot_pinsketch_solve_d32(
                 decoder->kt, decoder->diff_pinsketch_odd, roots, n_roots)) {
+            if (decoder->cfg.max_keys == 0u) {
+                const ocelot_status_t sst = ocelot::try_pinsketch_stateless_orient(decoder, roots, n_roots);
+                if (sst == OCELOT_OK || sst == OCELOT_CORRUPT || sst == OCELOT_CAPACITY) return sst;
+                return OCELOT_NEED_MORE;
+            }
             uint8_t cand_keys[33 * 32];
             int32_t cand_signs[33];
             uint32_t n_cand = 0u;
@@ -979,33 +1208,44 @@ ocelot_status_t ocelot_decoder_try_s3_escape(ocelot_decoder_t *decoder) {
         return OCELOT_NEED_MORE;
     }
 
-    const int32_t sign_a = decoder->local_set.contains(raw_a) ? -1 : +1;
-    const int32_t sign_b = decoder->local_set.contains(raw_b) ? -1 : +1;
-    if (sign_a + sign_b != cnt0) return OCELOT_NEED_MORE;
-
     uint64_t prng_lo[2], prng_hi[2], wx0_chk[2];
     uint32_t tag32[2];
     decoder->kt->prf_eval_batch(
         &decoder->prf_ctx, raw_pair, 2u, prng_lo, prng_hi, tag32, wx0_chk, nullptr, nullptr, 0);
     if (wx0_chk[0] != wx0_a || wx0_chk[1] != wx0_b) return OCELOT_NEED_MORE;
 
-    const uint32_t stag_a = (sign_a > 0) ? tag32[0] : (0u - tag32[0]);
-    const uint32_t stag_b = (sign_b > 0) ? tag32[1] : (0u - tag32[1]);
-    const uint32_t ctag0 = ocelot::cell_tag32(decoder->spec, cell0);
-    if ((((stag_a + stag_b) ^ ctag0) & decoder->spec.tag_mask) != 0u) return OCELOT_NEED_MORE;
-
-    /* Non-destructively verify 128-bit VTC cancellation before mutating diff_cells! */
     uint64_t va_lo = 0ULL, va_hi = 0ULL, vb_lo = 0ULL, vb_hi = 0ULL;
     decoder->kt->prf_eval_batch(&decoder->prf_ctx, raw_a, 1u, nullptr, nullptr, nullptr, nullptr, &va_lo, &va_hi, +1);
     decoder->kt->prf_eval_batch(&decoder->prf_ctx, raw_b, 1u, nullptr, nullptr, nullptr, nullptr, &vb_lo, &vb_hi, +1);
 
-    uint64_t test_lo = decoder->diff_vtc_lo;
-    uint64_t test_hi = decoder->diff_vtc_hi;
-    ocelot::core_vtc128_accum(test_lo, test_hi, va_lo, va_hi, -sign_a);
-    ocelot::core_vtc128_accum(test_lo, test_hi, vb_lo, vb_hi, -sign_b);
-    if (test_lo != 0ULL || test_hi != 0ULL) {
-        return OCELOT_NEED_MORE; /* > 2 unpeeled items remain; do not mutate! */
+    const uint32_t ctag0 = ocelot::cell_tag32(decoder->spec, cell0);
+    int32_t sign_a = 0, sign_b = 0;
+    bool found_orient = false;
+    static const int32_t kCandSigns[4][2] = {{1, 1}, {-1, -1}, {1, -1}, {-1, 1}};
+    for (int ci = 0; ci < 4; ++ci) {
+        const int32_t sa = kCandSigns[ci][0];
+        const int32_t sb_s = kCandSigns[ci][1];
+        if (sa + sb_s != cnt0) continue;
+        if (decoder->cfg.max_keys > 0u) {
+            if (sa != (decoder->local_set.contains(raw_a) ? -1 : +1)) continue;
+            if (sb_s != (decoder->local_set.contains(raw_b) ? -1 : +1)) continue;
+        }
+        const uint32_t stag_a = (sa > 0) ? tag32[0] : (0u - tag32[0]);
+        const uint32_t stag_b = (sb_s > 0) ? tag32[1] : (0u - tag32[1]);
+        if ((((stag_a + stag_b) ^ ctag0) & decoder->spec.tag_mask) != 0u) continue;
+
+        uint64_t test_lo = decoder->diff_vtc_lo;
+        uint64_t test_hi = decoder->diff_vtc_hi;
+        ocelot::core_vtc128_accum(test_lo, test_hi, va_lo, va_hi, -sa);
+        ocelot::core_vtc128_accum(test_lo, test_hi, vb_lo, vb_hi, -sb_s);
+        if (test_lo == 0ULL && test_hi == 0ULL) {
+            sign_a = sa;
+            sign_b = sb_s;
+            found_orient = true;
+            break;
+        }
     }
+    if (!found_orient) return OCELOT_NEED_MORE;
 
     if (decoder->cfg.max_diff < 2u || decoder->peeled_set.num_keys > decoder->cfg.max_diff - 2u) {
         return OCELOT_CAPACITY;

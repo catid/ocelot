@@ -177,64 +177,109 @@ void ocelot_accum_keys_into_sketch(
             kt->gf64_pinsketch_accum_d32(wx0, chunk, io_pinsketch_odd);
         }
 
+        /* Precompute 16B/32B upper-limb cross-moments via SIMD kt->gf64_mul_batch! */
+        uint64_t upper_val[3][64];
+        uint64_t upper_mom[3][64];
+        for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
+            for (size_t i = 0; i < chunk; ++i) {
+                upper_val[l][i] = core_load_le64(cptr + i * kb + 8u * (1u + l));
+            }
+            if (spec.is_pair3 || want_global_s3) {
+                kt->gf64_mul_batch(wx0, upper_val[l], upper_mom[l], chunk);
+                if (want_global_s3) {
+                    uint64_t acc_m = io_global_s3[1u + l];
+                    for (size_t i = 0; i < chunk; ++i) acc_m ^= upper_mom[l][i];
+                    io_global_s3[1u + l] = acc_m;
+                }
+            }
+        }
+
         uint32_t n_far = 0u;
 
-        /* Pass 1: In-L1D Slab 0 (cells 0 .. min(max_cells, 512) - 1, ~86-88% of all hits!) */
-        for (size_t i = 0; i < chunk; ++i) {
-            const uint8_t* ikey = cptr + i * kb;
-            uint64_t words[8];
-            words[0] = wx0[i];
-            for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
-                words[1u + l] = core_load_le64(ikey + 8u * (1u + l));
-            }
-            if (spec.is_pair3) {
-                words[num_val_words] = wx0_cube[i];
+        /* Pass 1: In-L1D Slab 0 (8-way SIMD kt->splitmix64_step_batch over active cursors < slab0_end!) */
+        for (size_t base = 0; base < chunk; base += 8u) {
+            const size_t lanes = ((chunk - base) > 8u) ? 8u : (chunk - base);
+            uint64_t lane_words[8][8];
+            uint32_t lane_stag[8];
+            uint32_t lane_idx[8];
+            uint64_t lane_st[8];
+            uint64_t lane_inc[8];
+            uint8_t  active_ids[8];
+            size_t   n_act = lanes;
+
+            for (size_t k = 0; k < lanes; ++k) {
+                const size_t i = base + k;
+                lane_words[k][0] = wx0[i];
                 for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
-                    words[num_val_words + 1u + l] = gf64_mul(wx0[i], words[1u + l]);
+                    lane_words[k][1u + l] = upper_val[l][i];
                 }
-            } else if (want_global_s3) {
-                for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
-                    io_global_s3[1u + l] ^= gf64_mul(wx0[i], words[1u + l]);
+                if (spec.is_pair3) {
+                    lane_words[k][num_val_words] = wx0_cube[i];
+                    for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
+                        lane_words[k][num_val_words + 1u + l] = upper_mom[l][i];
+                    }
                 }
+                lane_stag[k] = (sign >= 0) ? tag32[i] : (0u - tag32[i]);
+                lane_idx[k] = 0u;
+                lane_st[k] = prng_lo[i];
+                lane_inc[k] = prng_hi[i];
+                active_ids[k] = static_cast<uint8_t>(k);
             }
 
-            const uint32_t stag = (sign >= 0) ? tag32[i] : (0u - tag32[i]);
-            uint64_t st = prng_lo[i];
-            const uint64_t inc = prng_hi[i];
-            uint32_t idx = 0u;
+            while (n_act > 0u) {
+                uint64_t st_b[8], inc_b[8], u_b[8];
+                for (size_t a = 0; a < n_act; ++a) {
+                    const uint8_t k = active_ids[a];
+                    accum_into_one_cell(
+                        io_cells + static_cast<size_t>(lane_idx[k]) * stride,
+                        stride,
+                        lane_words[k],
+                        num_xor_words,
+                        lane_stag[k],
+                        signed_cnt);
+                    st_b[a] = lane_st[k];
+                    inc_b[a] = lane_inc[k];
+                }
 
-            while (idx < slab0_end) {
-                accum_into_one_cell(
-                    io_cells + static_cast<size_t>(idx) * stride,
-                    stride,
-                    words,
-                    num_xor_words,
-                    stag,
-                    signed_cnt);
-                const uint64_t u = splitmix64_step_one(st, inc);
-                idx = ocelot_next_cell(idx, u, sched_id);
+                kt->splitmix64_step_batch(st_b, inc_b, u_b, n_act);
+
+                size_t next_act = 0u;
+                for (size_t a = 0; a < n_act; ++a) {
+                    const uint8_t k = active_ids[a];
+                    lane_st[k] = st_b[a];
+                    const uint32_t nxt = ocelot_next_cell(lane_idx[k], u_b[a], sched_id);
+                    lane_idx[k] = nxt;
+                    if (nxt < slab0_end) {
+                        active_ids[next_act++] = k;
+                    }
+                }
+                n_act = next_act;
             }
 
-            if (idx < max_cells) {
-                if (cursor_scratch64) {
-                    SlabCursor& cur = cursor_scratch64[n_far++];
-                    cur.prng_state = st;
-                    cur.prng_inc_odd = inc;
-                    for (uint32_t w = 0; w < num_xor_words; ++w) cur.words[w] = words[w];
-                    cur.tag32_odd = stag;
-                    cur.next_cell = idx;
-                } else {
-                    /* Fallback direct stepping when scratch is omitted */
-                    while (idx < max_cells) {
-                        accum_into_one_cell(
-                            io_cells + static_cast<size_t>(idx) * stride,
-                            stride,
-                            words,
-                            num_xor_words,
-                            stag,
-                            signed_cnt);
-                        const uint64_t u = splitmix64_step_one(st, inc);
-                        idx = ocelot_next_cell(idx, u, sched_id);
+            for (size_t k = 0; k < lanes; ++k) {
+                uint32_t idx = lane_idx[k];
+                if (idx < max_cells) {
+                    if (cursor_scratch64) {
+                        SlabCursor& cur = cursor_scratch64[n_far++];
+                        cur.prng_state = lane_st[k];
+                        cur.prng_inc_odd = lane_inc[k];
+                        for (uint32_t w = 0; w < num_xor_words; ++w) cur.words[w] = lane_words[k][w];
+                        cur.tag32_odd = lane_stag[k];
+                        cur.next_cell = idx;
+                    } else {
+                        uint64_t st = lane_st[k];
+                        const uint64_t inc = lane_inc[k];
+                        while (idx < max_cells) {
+                            accum_into_one_cell(
+                                io_cells + static_cast<size_t>(idx) * stride,
+                                stride,
+                                lane_words[k],
+                                num_xor_words,
+                                lane_stag[k],
+                                signed_cnt);
+                            const uint64_t u = splitmix64_step_one(st, inc);
+                            idx = ocelot_next_cell(idx, u, sched_id);
+                        }
                     }
                 }
             }
@@ -536,21 +581,20 @@ ocelot_status_t ocelot_encoder_ingest_batch(
     if (!encoder) return OCELOT_INVALID_INPUT;
     if (key_count == 0u) return OCELOT_OK;
     if (!keys) return OCELOT_INVALID_INPUT;
-    if (key_count > encoder->cfg.max_keys - encoder->key_set.num_keys) {
-        return OCELOT_CAPACITY;
-    }
-
-    const uint8_t* ptr = static_cast<const uint8_t*>(keys);
-    const uint32_t kb = encoder->cfg.key_bytes;
-    const uint32_t prev_num = encoder->key_set.num_keys;
-
-    /* Atomic duplicate check & key-store insertion before mutating sketch */
-    for (size_t i = 0; i < key_count; ++i) {
-        const ocelot_status_t ins = encoder->key_set.insert(ptr + i * kb);
-        if (ins != OCELOT_OK) {
-            encoder->key_set.num_keys = prev_num;
-            encoder->key_set.reindex_retained(encoder->key_set.hash_salt);
-            return ins;
+    if (encoder->cfg.max_keys > 0u) {
+        if (key_count > encoder->cfg.max_keys - encoder->key_set.num_keys) {
+            return OCELOT_CAPACITY;
+        }
+        const uint8_t* ptr = static_cast<const uint8_t*>(keys);
+        const uint32_t kb = encoder->cfg.key_bytes;
+        const uint32_t prev_num = encoder->key_set.num_keys;
+        for (size_t i = 0; i < key_count; ++i) {
+            const ocelot_status_t ins = encoder->key_set.insert(ptr + i * kb);
+            if (ins != OCELOT_OK) {
+                encoder->key_set.num_keys = prev_num;
+                encoder->key_set.reindex_retained(encoder->key_set.hash_salt);
+                return ins;
+            }
         }
     }
 
@@ -619,19 +663,20 @@ ocelot_status_t ocelot_encoder_ingest_batch_mt(
         if (slicer.overflow) return OCELOT_BUFFER_TOO_SMALL;
     }
 
-    if (key_count > encoder->cfg.max_keys - encoder->key_set.num_keys) {
-        return OCELOT_CAPACITY;
-    }
-
     const uint8_t* ptr = static_cast<const uint8_t*>(keys);
-    const uint32_t kb = encoder->cfg.key_bytes;
-    const uint32_t prev_num = encoder->key_set.num_keys;
-    for (size_t i = 0; i < key_count; ++i) {
-        const ocelot_status_t ins = encoder->key_set.insert(ptr + i * kb);
-        if (ins != OCELOT_OK) {
-            encoder->key_set.num_keys = prev_num;
-            encoder->key_set.reindex_retained(encoder->key_set.hash_salt);
-            return ins;
+    if (encoder->cfg.max_keys > 0u) {
+        if (key_count > encoder->cfg.max_keys - encoder->key_set.num_keys) {
+            return OCELOT_CAPACITY;
+        }
+        const uint32_t kb = encoder->cfg.key_bytes;
+        const uint32_t prev_num = encoder->key_set.num_keys;
+        for (size_t i = 0; i < key_count; ++i) {
+            const ocelot_status_t ins = encoder->key_set.insert(ptr + i * kb);
+            if (ins != OCELOT_OK) {
+                encoder->key_set.num_keys = prev_num;
+                encoder->key_set.reindex_retained(encoder->key_set.hash_salt);
+                return ins;
+            }
         }
     }
 
@@ -662,8 +707,10 @@ ocelot_status_t ocelot_encoder_ingest_batch_mt(
 
 ocelot_status_t ocelot_encoder_add_key(ocelot_encoder_t *encoder, const void *key) {
     if (!encoder || !key) return OCELOT_INVALID_INPUT;
-    const ocelot_status_t ins = encoder->key_set.insert(static_cast<const uint8_t*>(key));
-    if (ins != OCELOT_OK) return ins;
+    if (encoder->cfg.max_keys > 0u) {
+        const ocelot_status_t ins = encoder->key_set.insert(static_cast<const uint8_t*>(key));
+        if (ins != OCELOT_OK) return ins;
+    }
 
     ocelot::ocelot_accum_keys_into_sketch(
         &encoder->prf_ctx,
@@ -688,8 +735,10 @@ ocelot_status_t ocelot_encoder_add_key(ocelot_encoder_t *encoder, const void *ke
 
 ocelot_status_t ocelot_encoder_remove_key(ocelot_encoder_t *encoder, const void *key) {
     if (!encoder || !key) return OCELOT_INVALID_INPUT;
-    const ocelot_status_t er = encoder->key_set.erase(static_cast<const uint8_t*>(key));
-    if (er != OCELOT_OK) return er;
+    if (encoder->cfg.max_keys > 0u) {
+        const ocelot_status_t er = encoder->key_set.erase(static_cast<const uint8_t*>(key));
+        if (er != OCELOT_OK) return er;
+    }
 
     ocelot::ocelot_accum_keys_into_sketch(
         &encoder->prf_ctx,
@@ -725,20 +774,21 @@ ocelot_status_t ocelot_encoder_merge_partial(ocelot_encoder_t *dst, const ocelot
         return OCELOT_SESSION_MISMATCH;
     }
 
-    if (src->key_set.num_keys == 0u) return OCELOT_OK;
-    if (src->key_set.num_keys > dst->cfg.max_keys - dst->key_set.num_keys) {
-        return OCELOT_CAPACITY;
-    }
-
-    /* Check disjointness prior to any mutation */
-    const uint32_t kb = src->cfg.key_bytes;
-    for (uint32_t i = 0; i < src->key_set.num_keys; ++i) {
-        if (dst->key_set.contains(src->key_set.key_store + static_cast<size_t>(i) * kb)) {
-            return OCELOT_DUPLICATE_KEY;
+    if (dst->cfg.max_keys > 0u) {
+        if (src->cfg.max_keys == 0u) return OCELOT_SESSION_MISMATCH;
+        if (src->key_set.num_keys == 0u) return OCELOT_OK;
+        if (src->key_set.num_keys > dst->cfg.max_keys - dst->key_set.num_keys) {
+            return OCELOT_CAPACITY;
         }
-    }
-    for (uint32_t i = 0; i < src->key_set.num_keys; ++i) {
-        (void)dst->key_set.insert(src->key_set.key_store + static_cast<size_t>(i) * kb);
+        const uint32_t kb = src->cfg.key_bytes;
+        for (uint32_t i = 0; i < src->key_set.num_keys; ++i) {
+            if (dst->key_set.contains(src->key_set.key_store + static_cast<size_t>(i) * kb)) {
+                return OCELOT_DUPLICATE_KEY;
+            }
+        }
+        for (uint32_t i = 0; i < src->key_set.num_keys; ++i) {
+            (void)dst->key_set.insert(src->key_set.key_store + static_cast<size_t>(i) * kb);
+        }
     }
 
     dst->kt->cells_combine_homomorphic(
