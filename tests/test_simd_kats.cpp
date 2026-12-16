@@ -17,6 +17,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__linux__) && defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer)
+#      define OCELOT_KAT_HAS_SPARSE_MMAP 1
+#    endif
+#  else
+#    define OCELOT_KAT_HAS_SPARSE_MMAP 1
+#  endif
+#endif
+
+#ifdef OCELOT_KAT_HAS_SPARSE_MMAP
+#  include <sys/mman.h>
+#  include <unistd.h>
+#endif
+
 namespace {
 
 static int g_failures = 0;
@@ -769,6 +784,112 @@ static void test_ingest_q24_parity(
             return;
         }
     }
+
+    /* [Astra P1-12] Unaligned (+1 byte) cell buffers under UBSan for Slot #8 & Slot #9 */
+    {
+        static constexpr uint32_t kStrides[] = { 16u, 32u, 48u, 80u };
+        static constexpr uint32_t kKb[]      = {  8u,  8u, 16u, 32u };
+        static constexpr uint32_t kLimbs[]   = {  0u,  0u,  1u,  3u };
+        static constexpr uint32_t kP3[]      = {  0u,  1u,  1u,  1u };
+        for (size_t idx = 0; idx < 4u; ++idx) {
+            const uint32_t mc = 37u;
+            const size_t cb = static_cast<size_t>(mc) * kStrides[idx];
+            Buf<uint8_t> raw_ref(cb + 16u), raw_got(cb + 16u), raw_src(cb + 16u);
+            uint8_t* cr = raw_ref.data() + 1u;
+            uint8_t* cg = raw_got.data() + 1u;
+            uint8_t* cs = raw_src.data() + 1u;
+            rng.fill_bytes(cr, cb);
+            memcpy(cg, cr, cb);
+            rng.fill_bytes(cs, cb);
+
+            /* Slot #8 unaligned (+1) */
+            scalar->cells_combine_homomorphic(cr, cs, mc, kStrides[idx], +1);
+            kt->cells_combine_homomorphic(cg, cs, mc, kStrides[idx], +1);
+            if (memcmp(cr, cg, cb) != 0) {
+                fail_msg(kt->isa_name, "cells_combine_homomorphic unaligned+1", "mismatch vs SCALAR");
+                return;
+            }
+
+            /* Slot #9 unaligned (+1) */
+            ocelot::OcelotPrfCtx prf{};
+            ocelot::ocelot_prf_ctx_init(&prf, sid, exp, 32u, 1u, kKb[idx]);
+            const size_t nkeys = 73u;
+            Buf<uint8_t> raw_k(nkeys * kKb[idx] + 8u);
+            uint8_t* kp = raw_k.data() + 1u;
+            rng.fill_bytes(kp, nkeys * kKb[idx]);
+            uint64_t rvlo = 7, rvhi = 9, tvlo = 7, tvhi = 9;
+            scalar->ingest_q24_stream(&prf, kp, nkeys, +1, 0u, mc, kStrides[idx], kP3[idx], kLimbs[idx], 0u, 0u,
+                                      cr, &rvlo, &rvhi, nullptr, nullptr);
+            kt->ingest_q24_stream(&prf, kp, nkeys, +1, 0u, mc, kStrides[idx], kP3[idx], kLimbs[idx], 0u, 0u,
+                                  cg, &tvlo, &tvhi, nullptr, nullptr);
+            if (memcmp(cr, cg, cb) != 0 || rvlo != tvlo || rvhi != tvhi) {
+                fail_msg(kt->isa_name, "ingest_q24_stream unaligned+1", "mismatch vs SCALAR");
+                return;
+            }
+        }
+    }
+
+#ifdef OCELOT_KAT_HAS_SPARSE_MMAP
+    /* [Astra P0-2] High-index idx >= 0x7FFFFFFF (max_cells = 0xFFFFFFFEu) exact 64-bit mul regression */
+    {
+        const uint32_t hi_mc = OCELOT_MAX_CELL; /* 0xFFFFFFFEu */
+        const size_t stride = 16u;
+        const size_t map_bytes = static_cast<size_t>(hi_mc) * stride;
+        void* mem = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (mem != MAP_FAILED) {
+            uint8_t* cells = static_cast<uint8_t*>(mem);
+            const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+            const size_t n_pages = (map_bytes + page_sz - 1u) / page_sz;
+            Buf<unsigned char> vec(n_pages);
+
+            uint8_t zero_sid[16] = {};
+            uint8_t seq_keys[64 * 8] = {};
+            for (uint64_t k = 0; k < 64u; ++k) memcpy(seq_keys + k * 8u, &k, 8u);
+
+            for (uint32_t prf_mode = 0u; prf_mode <= 1u; ++prf_mode) {
+                ocelot::OcelotPrfCtx prf{};
+                ocelot::ocelot_prf_ctx_init(&prf, zero_sid, nullptr, 0u, prf_mode, 8u);
+                for (uint32_t sched_id = 0u; sched_id <= 2u; ++sched_id) {
+                    uint64_t vlo = 0ULL, vhi = 0ULL;
+                    /* +1 via SCALAR oracle, then -1 via candidate ISA on exact same sparse buffer */
+                    scalar->ingest_q24_stream(
+                        &prf, seq_keys, 64u, +1, sched_id, hi_mc, static_cast<uint32_t>(stride),
+                        0u, 0u, 0u, 0u, cells, &vlo, &vhi, nullptr, nullptr);
+                    kt->ingest_q24_stream(
+                        &prf, seq_keys, 64u, -1, sched_id, hi_mc, static_cast<uint32_t>(stride),
+                        0u, 0u, 0u, 0u, cells, &vlo, &vhi, nullptr, nullptr);
+                    if (vlo != 0ULL || vhi != 0ULL) {
+                        munmap(mem, map_bytes);
+                        fail_msg(kt->isa_name, "ingest_q24_stream high-index", "VTC mismatch at max_cells=0xFFFFFFFE");
+                        return;
+                    }
+                    if (mincore(mem, map_bytes, vec.data()) == 0) {
+                        for (size_t pg = 0; pg < n_pages; ++pg) {
+                            if ((vec[pg] & 1u) == 0u) continue;
+                            const uint8_t* p_pg = cells + pg * page_sz;
+                            const size_t lim = ((pg + 1u) * page_sz <= map_bytes) ? page_sz : (map_bytes - pg * page_sz);
+                            for (size_t b = 0; b < lim; ++b) {
+                                if (p_pg[b] != 0u) {
+                                    char msg[160];
+                                    snprintf(msg, sizeof(msg),
+                                             "high-index mismatch prf=%u sched=%u cell=0x%zx",
+                                             prf_mode, sched_id, (pg * page_sz + b) / stride);
+                                    munmap(mem, map_bytes);
+                                    fail_msg(kt->isa_name, "ingest_q24_stream high-index", msg);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    /* Release physical pages between iterations */
+                    madvise(mem, map_bytes, MADV_DONTNEED);
+                }
+            }
+            munmap(mem, map_bytes);
+        }
+    }
+#endif
 }
 
 /* --------------------------------------------------------------------------

@@ -17,6 +17,12 @@
 #  define OCELOT_GEN_NO_AUTOVEC
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define OCELOT_GEN_MEMCPY __builtin_memcpy
+#else
+#  define OCELOT_GEN_MEMCPY memcpy
+#endif
+
 static constexpr size_t kGenStage = 64u;
 
 struct GenStageBuf {
@@ -122,22 +128,34 @@ OCELOT_NOINLINE void gen_scatter_chunk(
         uint32_t idx = next_cell_q24(0u, splitmix64_step_one(ls, li), sched->E64, sched->M16, sched->two_c);
         while (idx < max_cells) {
             uint8_t* c = io_cells + static_cast<size_t>(idx) * Stride;
-            uint64_t* cw = reinterpret_cast<uint64_t*>(c);
             OCELOT_GEN_NO_AUTOVEC
-            for (uint32_t w = 0; w < NumWords; ++w) cw[w] ^= iw[w];
-            uint32_t* tp = reinterpret_cast<uint32_t*>(c + Stride - 8u);
+            for (uint32_t w = 0; w < NumWords; ++w) {
+                uint64_t v;
+                OCELOT_GEN_MEMCPY(&v, c + w * 8u, sizeof(v));
+                v ^= iw[w];
+                OCELOT_GEN_MEMCPY(c + w * 8u, &v, sizeof(v));
+            }
+            uint32_t tp[2];
+            OCELOT_GEN_MEMCPY(tp, c + Stride - 8u, sizeof(tp));
             tp[0] += stag;
             tp[1] += signed_cnt;
+            OCELOT_GEN_MEMCPY(c + Stride - 8u, tp, sizeof(tp));
             idx = next_cell_q24(idx, splitmix64_step_one(ls, li), sched->E64, sched->M16, sched->two_c);
         }
     }
     if (is_last) {
-        uint64_t* cw0 = reinterpret_cast<uint64_t*>(io_cells);
         OCELOT_GEN_NO_AUTOVEC
-        for (uint32_t w = 0; w < NumWords; ++w) cw0[w] ^= c0_words[w];
-        uint32_t* tp0 = reinterpret_cast<uint32_t*>(io_cells + Stride - 8u);
+        for (uint32_t w = 0; w < NumWords; ++w) {
+            uint64_t v;
+            OCELOT_GEN_MEMCPY(&v, io_cells + w * 8u, sizeof(v));
+            v ^= c0_words[w];
+            OCELOT_GEN_MEMCPY(io_cells + w * 8u, &v, sizeof(v));
+        }
+        uint32_t tp0[2];
+        OCELOT_GEN_MEMCPY(tp0, io_cells + Stride - 8u, sizeof(tp0));
         tp0[0] += c0_tag;
         tp0[1] += static_cast<uint32_t>(total_keys) * signed_cnt;
+        OCELOT_GEN_MEMCPY(io_cells + Stride - 8u, tp0, sizeof(tp0));
     } else {
         OCELOT_GEN_NO_AUTOVEC
         for (uint32_t w = 0; w < NumWords; ++w) sb->c0_words[w] = c0_words[w];
@@ -218,3 +236,4 @@ OCELOT_NOINLINE void tu_ingest_q24_stream(
 }
 
 #undef OCELOT_GEN_NO_AUTOVEC
+#undef OCELOT_GEN_MEMCPY

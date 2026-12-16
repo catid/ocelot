@@ -18,6 +18,23 @@
  *   - 100% bit-exact wire parity with `ocelot_get_kernels_scalar()` across all 9 profiles & 3 Q24 schedules
  */
 
+static OCELOT_A512_INGEST_INLINE void ingest_xor_u64_u(uint8_t* p, uint64_t rhs) noexcept {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    v ^= rhs;
+    memcpy(p, &v, sizeof(v));
+}
+
+static OCELOT_A512_INGEST_INLINE void ingest_add_u32x2_u(uint8_t* p, uint32_t d0, uint32_t d1) noexcept {
+    uint32_t t0, t1;
+    memcpy(&t0, p, sizeof(t0));
+    memcpy(&t1, p + 4u, sizeof(t1));
+    t0 += d0;
+    t1 += d1;
+    memcpy(p, &t0, sizeof(t0));
+    memcpy(p + 4u, &t1, sizeof(t1));
+}
+
 static OCELOT_A512_INGEST_INLINE uint64_t ingest_hxor_zmm_u64(__m512i v) noexcept {
     const __m256i x = _mm256_xor_si256(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1));
     const __m128i y = _mm_xor_si128(_mm256_castsi256_si128(x), _mm256_extracti128_si256(x, 1));
@@ -73,15 +90,17 @@ static OCELOT_A512_INGEST_INLINE void step16_q24_interleaved(
     const __m512i vMA = _mm512_i64gather_epi64(mA, m64, 8);
     const __m512i vMB = _mm512_i64gather_epi64(mB, m64, 8);
 
-    /* Branchless exact Q24*Q15 step (all E[0..7] < 2^30, inv_u < 2^31, 2i+c < 2^26 => zero 64b overflow!) */
+    /* Branchless exact Q24*Q15 step: for all e in [0..7], E[e] < 2^30, M[m] < 2^16 =>
+     * inv_u < 2^31, fac < 2^31; for ALL idx < OCELOT_MAX_CELL (< 2^32), 2*idx+two_c < 2^33,
+     * so full 64-bit VPMULLQ (AVX-512DQ) tic*fac < 2^64 is 100% exact with zero 32-bit truncation! */
     const __m512i invA = _mm512_srli_epi64(_mm512_mul_epu32(vEA, vMA), 15);
     const __m512i invB = _mm512_srli_epi64(_mm512_mul_epu32(vEB, vMB), 15);
     const __m512i facA = _mm512_sub_epi64(_mm512_max_epu64(invA, v_one_q24), v_one_q24);
     const __m512i facB = _mm512_sub_epi64(_mm512_max_epu64(invB, v_one_q24), v_one_q24);
     const __m512i ticA = _mm512_add_epi64(_mm512_slli_epi64(ixA, 1), v_two_c);
     const __m512i ticB = _mm512_add_epi64(_mm512_slli_epi64(ixB, 1), v_two_c);
-    const __m512i addA = _mm512_srli_epi64(_mm512_mul_epu32(ticA, facA), 25);
-    const __m512i addB = _mm512_srli_epi64(_mm512_mul_epu32(ticB, facB), 25);
+    const __m512i addA = _mm512_srli_epi64(_mm512_mullo_epi64(ticA, facA), 25);
+    const __m512i addB = _mm512_srli_epi64(_mm512_mullo_epi64(ticB, facB), 25);
     const __m512i v1 = _mm512_set1_epi64(1);
     __m512i nxA = _mm512_add_epi64(_mm512_add_epi64(ixA, addA), v1);
     __m512i nxB = _mm512_add_epi64(_mm512_add_epi64(ixB, addB), v1);
@@ -271,12 +290,9 @@ OCELOT_NOINLINE void v16_step_loop_narrow(
 
         for (unsigned l = 0; l < 16u; ++l) {
             uint8_t* c = cells + static_cast<size_t>(ix8[l]) * stride;
-            uint64_t* w = reinterpret_cast<uint64_t*>(c);
-            w[0] ^= s->act_x0[l];
-            if constexpr (IsPair3) w[1] ^= s->act_x3[l];
-            uint32_t* tp = reinterpret_cast<uint32_t*>(c + stride - 8u);
-            tp[0] += s->act_tag[l];
-            tp[1] += signed_cnt;
+            ingest_xor_u64_u(c, s->act_x0[l]);
+            if constexpr (IsPair3) ingest_xor_u64_u(c + 8u, s->act_x3[l]);
+            ingest_add_u32x2_u(c + stride - 8u, s->act_tag[l], signed_cnt);
         }
 
         const __mmask8 kA = _mm512_cmpge_epu64_mask(ixA, v_max);
@@ -397,12 +413,9 @@ OCELOT_NOINLINE void ingest_narrow_avx512(
             uint64_t ls = st.act_st[l], li = st.act_inc[l];
             while (idx < max_cells) {
                 uint8_t* c = io_cells + static_cast<size_t>(idx) * stride;
-                uint64_t* w = reinterpret_cast<uint64_t*>(c);
-                w[0] ^= st.act_x0[l];
-                if constexpr (IsPair3) w[1] ^= st.act_x3[l];
-                uint32_t* tp = reinterpret_cast<uint32_t*>(c + stride - 8u);
-                tp[0] += st.act_tag[l];
-                tp[1] += signed_cnt;
+                ingest_xor_u64_u(c, st.act_x0[l]);
+                if constexpr (IsPair3) ingest_xor_u64_u(c + 8u, st.act_x3[l]);
+                ingest_add_u32x2_u(c + stride - 8u, st.act_tag[l], signed_cnt);
                 idx = next_cell_q24(idx, splitmix64_step_one(ls, li), sched->E64, sched->M16, sched->two_c);
             }
         }
@@ -413,22 +426,16 @@ OCELOT_NOINLINE void ingest_narrow_avx512(
         uint64_t ls = st.q_st[i], li = st.q_inc[i];
         while (idx < max_cells) {
             uint8_t* c = io_cells + static_cast<size_t>(idx) * stride;
-            uint64_t* w = reinterpret_cast<uint64_t*>(c);
-            w[0] ^= st.q_x0[i];
-            if constexpr (IsPair3) w[1] ^= st.q_x3[i];
-            uint32_t* tp = reinterpret_cast<uint32_t*>(c + stride - 8u);
-            tp[0] += st.q_tag[i];
-            tp[1] += signed_cnt;
+            ingest_xor_u64_u(c, st.q_x0[i]);
+            if constexpr (IsPair3) ingest_xor_u64_u(c + 8u, st.q_x3[i]);
+            ingest_add_u32x2_u(c + stride - 8u, st.q_tag[i], signed_cnt);
             idx = next_cell_q24(idx, splitmix64_step_one(ls, li), sched->E64, sched->M16, sched->two_c);
         }
     }
     /* Flush linear Cell 0 */
-    uint64_t* w0 = reinterpret_cast<uint64_t*>(io_cells);
-    w0[0] ^= c0_x0;
-    if constexpr (IsPair3) w0[1] ^= c0_x3;
-    uint32_t* tp0 = reinterpret_cast<uint32_t*>(io_cells + stride - 8u);
-    tp0[0] += c0_tag;
-    tp0[1] += static_cast<uint32_t>(key_count) * signed_cnt;
+    ingest_xor_u64_u(io_cells, c0_x0);
+    if constexpr (IsPair3) ingest_xor_u64_u(io_cells + 8u, c0_x3);
+    ingest_add_u32x2_u(io_cells + stride - 8u, c0_tag, static_cast<uint32_t>(key_count) * signed_cnt);
 }
 
 /* ==========================================================================
@@ -622,9 +629,7 @@ static OCELOT_A512_INGEST_INLINE void accum_wide_cell_avx512(
             _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c)),
                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(words))));
     }
-    uint32_t* tp = reinterpret_cast<uint32_t*>(c + Stride - 8u);
-    tp[0] += stag;
-    tp[1] += scnt;
+    ingest_add_u32x2_u(c + Stride - 8u, stag, scnt);
 }
 
 template <uint32_t NumWords, uint32_t Stride>

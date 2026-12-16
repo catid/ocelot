@@ -158,7 +158,15 @@ struct Q24SchedSpec {
     uint32_t        two_c;
 };
 
-static inline Q24SchedSpec q24_sched_spec(uint32_t sched_id) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+#  define OCELOT_Q24_FORCE_INLINE __attribute__((always_inline)) inline
+#elif defined(_MSC_VER)
+#  define OCELOT_Q24_FORCE_INLINE __forceinline
+#else
+#  define OCELOT_Q24_FORCE_INLINE inline
+#endif
+
+static OCELOT_Q24_FORCE_INLINE Q24SchedSpec q24_sched_spec(uint32_t sched_id) noexcept {
     if (sched_id == kSchedBeta120) {
         return {kSchedE_Beta120, kSchedM_Beta120, kSchedM64_Beta120.tbl, 2u};
     }
@@ -169,7 +177,7 @@ static inline Q24SchedSpec q24_sched_spec(uint32_t sched_id) noexcept {
 }
 
 /* Pure GPR branchless clz64 (u must be != 0) */
-static inline uint32_t clz64_gpr(uint64_t x) noexcept {
+static OCELOT_Q24_FORCE_INLINE uint32_t clz64_gpr(uint64_t x) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
     return static_cast<uint32_t>(__builtin_clzll(x));
 #else
@@ -185,7 +193,7 @@ static inline uint32_t clz64_gpr(uint64_t x) noexcept {
 }
 
 /* Portable 64x64 -> 128-bit unsigned multiply */
-static inline void mul64x64_128(uint64_t a, uint64_t b, uint64_t& out_hi, uint64_t& out_lo) noexcept {
+static OCELOT_Q24_FORCE_INLINE void mul64x64_128(uint64_t a, uint64_t b, uint64_t& out_hi, uint64_t& out_lo) noexcept {
 #if defined(__SIZEOF_INT128__) && !defined(__wasm32__)
     const __uint128_t p = static_cast<__uint128_t>(a) * static_cast<__uint128_t>(b);
     out_lo = static_cast<uint64_t>(p);
@@ -203,7 +211,7 @@ static inline void mul64x64_128(uint64_t a, uint64_t b, uint64_t& out_hi, uint64
 #endif
 }
 
-static inline uint32_t next_cell_q24(
+static OCELOT_Q24_FORCE_INLINE uint32_t next_cell_q24(
     uint32_t idx,
     uint64_t u_rand,
     const uint64_t E[64],
@@ -229,13 +237,15 @@ static inline uint32_t next_cell_q24(
     return idx + static_cast<uint32_t>(step);
 }
 
-static inline uint64_t splitmix64_step_one(uint64_t& io_state, uint64_t inc_odd) noexcept {
+static OCELOT_Q24_FORCE_INLINE uint64_t splitmix64_step_one(uint64_t& io_state, uint64_t inc_odd) noexcept {
     const uint64_t s = io_state + inc_odd;
     io_state = s;
     uint64_t z = (s ^ (s >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     return z ^ (z >> 31);
 }
+
+#undef OCELOT_Q24_FORCE_INLINE
 
 } // namespace ocelot
 

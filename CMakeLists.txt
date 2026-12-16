@@ -125,10 +125,13 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     ocelot_try_add_simd_tu(ocelot_k_neon_pmull
         src/kernels/ocelot_kernels_neon_pmull.cpp OCELOT_HAS_KERNEL_NEON_PMULL
         -march=armv8-a+simd+crypto)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "wasm")
-    ocelot_try_add_simd_tu(ocelot_k_wasm_simd128
-        src/kernels/ocelot_kernels_wasm_simd128.cpp OCELOT_HAS_KERNEL_WASM_SIMD128
-        -msimd128)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "wasm" OR EMSCRIPTEN)
+    option(OCELOT_ENABLE_WASM_SIMD128 "Enable WebAssembly SIMD128 kernel TU on wasm targets" ON)
+    if(OCELOT_ENABLE_WASM_SIMD128)
+        ocelot_try_add_simd_tu(ocelot_k_wasm_simd128
+            src/kernels/ocelot_kernels_wasm_simd128.cpp OCELOT_HAS_KERNEL_WASM_SIMD128
+            -msimd128)
+    endif()
 endif()
 
 if(OCELOT_DISPATCH_DEFS)
