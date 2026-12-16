@@ -95,7 +95,7 @@ class BuildOcelotShared(build_ext):
 
         simd_table = X86_SIMD_TUS if is_x86 else (ARM64_SIMD_TUS if is_arm64 else [])
         baseline_flags = X86_BASELINE_FLAGS if is_x86 else (
-            ["-march=armv8-a+nosimd+nocrypto"] if is_arm64 else []
+            ["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"] if is_arm64 else []
         )
 
         objs = []

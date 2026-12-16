@@ -149,6 +149,7 @@ fn main() {
     let inc_dir = repo_root.join("include");
     println!("cargo:rerun-if-changed={}", inc_dir.join("ocelot.h").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("src/internal/ocelot_kernels.hpp").display());
+    println!("cargo:rerun-if-changed={}", repo_root.join("src/internal/ocelot_q24_tables.hpp").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("src/core/ocelot_core_internal.hpp").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("src/core/ocelot_gf64.hpp").display());
     println!("cargo:rerun-if-changed={}", repo_root.join("src/core/ocelot_sampler.hpp").display());
@@ -183,7 +184,7 @@ fn main() {
     // Core & scalar TUs compiled strictly with baseline ISA isolation flags!
     let baseline_flags: &[&str] = match target_arch.as_str() {
         "x86_64" => X86_BASELINE_FLAGS,
-        "aarch64" => &["-march=armv8-a+nosimd+nocrypto"],
+        "aarch64" => &["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"],
         _ => &[],
     };
 

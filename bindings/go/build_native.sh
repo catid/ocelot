@@ -31,7 +31,7 @@ case "$ARCH" in
     )
     ;;
   aarch64|arm64)
-    BASELINE_FLAGS=(-march=armv8-a+nosimd+nocrypto)
+    BASELINE_FLAGS=(-march=armv8-a+nosimd+nocrypto -mgeneral-regs-only)
     ;;
 esac
 

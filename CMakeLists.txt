@@ -203,6 +203,7 @@ if(OCELOT_BUILD_TESTS)
         add_test(NAME reconcile_demo COMMAND reconcile_demo)
     endif()
 
+    find_package(Threads REQUIRED)
     foreach(_cxx_test IN ITEMS
         test_scalar_core
         test_simd_kats
@@ -211,10 +212,17 @@ if(OCELOT_BUILD_TESTS)
             add_executable(${_cxx_test} "tests/${_cxx_test}.cpp")
             target_compile_options(${_cxx_test} PRIVATE ${OCELOT_COMMON_CXX_FLAGS})
             target_include_directories(${_cxx_test} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-            target_link_libraries(${_cxx_test} PRIVATE ocelot::ocelot)
+            target_link_libraries(${_cxx_test} PRIVATE ocelot::ocelot Threads::Threads)
             add_test(NAME ${_cxx_test} COMMAND ${_cxx_test})
         endif()
     endforeach()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_fuzz.cpp")
+        add_executable(test_adversarial_fuzz tests/test_adversarial_fuzz.cpp)
+        target_compile_options(test_adversarial_fuzz PRIVATE ${OCELOT_COMMON_CXX_FLAGS})
+        target_link_libraries(test_adversarial_fuzz PRIVATE ocelot::ocelot Threads::Threads)
+        add_test(NAME test_adversarial_fuzz COMMAND test_adversarial_fuzz --threads 4 --scale-div 10)
+    endif()
 endif()
 
 if(OCELOT_BUILD_BENCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/adapters/bench_adapter_ocelot.cpp")

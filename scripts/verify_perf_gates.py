@@ -67,7 +67,7 @@ EXPECTED_30_SYMBOLS: Tuple[str, ...] = (
     "ocelot_workspace_alignment",
 )
 
-EXPECTED_8_KERNEL_SLOTS: Tuple[str, ...] = (
+EXPECTED_9_KERNEL_SLOTS: Tuple[str, ...] = (
     "prf_eval_batch",
     "splitmix64_step_batch",
     "gf64_mul_batch",
@@ -76,6 +76,7 @@ EXPECTED_8_KERNEL_SLOTS: Tuple[str, ...] = (
     "gf64_pinsketch_accum_d32",
     "gf64_mul_scalar_xor_batch",
     "cells_combine_homomorphic",
+    "ingest_q24_stream",
 )
 
 EXPECTED_9_KERNEL_TUS: Tuple[str, ...] = (
@@ -328,9 +329,8 @@ def audit_source_tree(fs: FSView) -> List[str]:
         slots: List[str] = []
     else:
         slots = parse_kernel_table_slots(fs.read_text("src/internal/ocelot_kernels.hpp"))
-        expected_9 = EXPECTED_8_KERNEL_SLOTS + ("ingest_q24_stream",)
-        if tuple(slots) not in (EXPECTED_8_KERNEL_SLOTS, expected_9):
-            errors.append(f"S5: OcelotKernelTable slots {slots} != expected {list(EXPECTED_8_KERNEL_SLOTS)} (+ optional ingest_q24_stream)")
+        if tuple(slots) != EXPECTED_9_KERNEL_SLOTS:
+            errors.append(f"S5: OcelotKernelTable slots {slots} != expected {list(EXPECTED_9_KERNEL_SLOTS)}")
 
     for ktu in EXPECTED_9_KERNEL_TUS:
         if not fs.exists(ktu):
@@ -546,7 +546,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
     )
     files["src/internal/ocelot_kernels.hpp"] = (
         "struct OcelotKernelTable {\n"
-        + "".join(f"    void (*{sl})(int);\n" for sl in EXPECTED_8_KERNEL_SLOTS)
+        + "".join(f"    void (*{sl})(int);\n" for sl in EXPECTED_9_KERNEL_SLOTS)
         + "};\n"
     )
     for ktu in EXPECTED_9_KERNEL_TUS:
@@ -554,7 +554,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
 
     alg_defs = "\n".join(f"static void {fn}(int v) {{ (void)v; }}" for fn in DOCUMENTED_CORE_ALGORITHMS)
     alg_calls = "\n".join(f"    {fn}(1);" for fn in DOCUMENTED_CORE_ALGORITHMS)
-    slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_8_KERNEL_SLOTS)
+    slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_9_KERNEL_SLOTS)
     files["src/core/ocelot_engine.cpp"] = (
         f"{alg_defs}\nvoid run_core(OcelotKernelTable* kt) {{\n{alg_calls}\n{slot_calls}\n}}\n"
     )
@@ -672,7 +672,7 @@ def run_self_tests() -> int:
         expect(any("S4:" in e for e in audit_source_tree(mfs)), f"{label} not caught")
 
     # 29..32. Dead kernel-table slot & missing kernel TU checks
-    for sl in ("splitmix64_step_batch", "gf64_mul_scalar_xor_batch", "cells_combine_homomorphic"):
+    for sl in ("splitmix64_step_batch", "gf64_mul_scalar_xor_batch", "cells_combine_homomorphic", "ingest_q24_stream"):
         mfs = clean.clone()
         mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(f"kt->{sl}(0);", "")
         expect(any("S5:" in e and sl in e for e in audit_source_tree(mfs)), f"dead slot {sl} not caught")
@@ -797,7 +797,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             print(
                 f"PASS: --check-source {args.check_source} "
-                f"(Spec Anchor OK, 30/30 OCELOT_1.0 symbols, 8/8 live kernel slots across 9 TUs, "
+                f"(Spec Anchor OK, 30/30 OCELOT_1.0 symbols, 9/9 live kernel slots across 9 TUs, "
                 f"0 hot-path allocs/heaps/floats/exceptions, 0 root manifests, 9/9 40-hex competitor SHAs)"
             )
 
