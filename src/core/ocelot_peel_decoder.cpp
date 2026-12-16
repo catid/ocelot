@@ -66,23 +66,23 @@ static inline bool cell_is_zero(const ProfileSpec& spec, const uint8_t* cell) no
     return true;
 }
 
-static inline bool cell_is_candidate_peelable(const ProfileSpec& spec, const uint8_t* cell) noexcept {
-    const int32_t cnt = cell_effective_count(spec, cell);
-    if (cnt == 1 || cnt == -1) return true;
-    if (spec.is_pair3 && (cnt == 2 || cnt == -2 || cnt == 0)) {
-        return cell_word(cell, 0u) != 0ULL;
-    }
-    return false;
-}
-
 static inline void enqueue_cell_if_candidate(ocelot_decoder_t* dec, uint32_t idx) noexcept {
     if (!bitmap_get(dec->rx_bitmap, idx)) return;
-    if (bitmap_get(dec->in_queue_bitmap, idx)) return;
     const uint8_t* cell = dec->diff_cells + static_cast<size_t>(idx) * dec->spec.ram_cell_stride;
-    if (!cell_is_candidate_peelable(dec->spec, cell)) return;
-    bitmap_set(dec->in_queue_bitmap, idx);
-    dec->peel_queue[dec->q_tail] = idx;
-    dec->q_tail = (dec->q_tail + 1u) & (dec->q_cap - 1u);
+    const int32_t cnt = cell_effective_count(dec->spec, cell);
+    if (cnt == 1 || cnt == -1) {
+        if (!bitmap_get(dec->in_queue_bitmap, idx)) {
+            bitmap_set(dec->in_queue_bitmap, idx);
+            dec->peel_queue[dec->q_tail] = idx;
+            dec->q_tail = (dec->q_tail + 1u) & (dec->q_cap - 1u);
+        }
+    } else if (dec->spec.is_pair3 && (cnt == 2 || cnt == -2 || cnt == 0) && cell_word(cell, 0u) != 0ULL) {
+        if (!bitmap_get(dec->in_pair_bitmap, idx)) {
+            bitmap_set(dec->in_pair_bitmap, idx);
+            dec->pair_queue[dec->pq_tail] = idx;
+            dec->pq_tail = (dec->pq_tail + 1u) & (dec->q_cap - 1u);
+        }
+    }
 }
 
 /* Non-recursive O(N log N) heapsort of fixed-width `kb` byte records in unsigned memcmp order */
@@ -659,6 +659,148 @@ static ocelot_status_t try_peel_one_cell(ocelot_decoder_t* dec, uint32_t c) noex
     return OCELOT_OK;
 }
 
+
+/* Batch-solve up to 16 degree-2 PAIR3 candidate cells using 1 Montgomery batch inversion + SIMD Artin-Schreier! */
+static ocelot_status_t try_peel_pair3_batch(
+    ocelot_decoder_t* dec,
+    const uint32_t* cell_ids,
+    uint32_t n_cand) noexcept {
+    const ProfileSpec& spec = dec->spec;
+    const uint32_t num_val_words = 1u + spec.upper_limbs;
+
+    uint32_t valid_c[16];
+    int32_t  valid_cnt[16];
+    uint32_t valid_ctag[16];
+    uint64_t s1_arr[16];
+    uint64_t s3_arr[16];
+    uint32_t m = 0u;
+
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        const uint32_t c = cell_ids[i];
+        if (!bitmap_get(dec->rx_bitmap, c)) continue;
+        const uint8_t* cell = dec->diff_cells + static_cast<size_t>(c) * spec.ram_cell_stride;
+        const int32_t cnt = cell_effective_count(spec, cell);
+        if (cnt != 2 && cnt != -2 && cnt != 0) continue;
+        const uint64_t s1 = cell_word(cell, 0u);
+        if (s1 == 0ULL) continue;
+        valid_c[m] = c;
+        valid_cnt[m] = cnt;
+        valid_ctag[m] = cell_tag32(spec, cell);
+        s1_arr[m] = s1;
+        s3_arr[m] = cell_word(cell, num_val_words);
+        ++m;
+    }
+    if (m == 0u) return OCELOT_OK;
+
+    /* 1 Montgomery inversion for all `m` cells! */
+    uint64_t s1_inv[16], inv_scratch[16], s1_inv3[16], h_arr[16], u_arr[16];
+    uint8_t  as_valid[16];
+    gf64_batch_inv(s1_arr, s1_inv, inv_scratch, m);
+    dec->kt->gf64_cube_batch(s1_inv, s1_inv3, nullptr, m);
+    dec->kt->gf64_mul_batch(s3_arr, s1_inv3, h_arr, m);
+    for (uint32_t j = 0; j < m; ++j) h_arr[j] ^= 1ULL;
+    dec->kt->gf64_artin_schreier_batch(h_arr, u_arr, as_valid, m);
+
+    for (uint32_t j = 0; j < m; ++j) {
+        if (!as_valid[j]) continue;
+        const uint32_t c = valid_c[j];
+        /* Re-check cell hasn't been modified by an earlier peel in this mini-batch! */
+        const uint8_t* cell = dec->diff_cells + static_cast<size_t>(c) * spec.ram_cell_stride;
+        if (cell_word(cell, 0u) != s1_arr[j] ||
+            cell_word(cell, num_val_words) != s3_arr[j] ||
+            cell_effective_count(spec, cell) != valid_cnt[j]) {
+            /* Cell changed mid-batch -> re-enqueue so updated state is evaluated cleanly */
+            enqueue_cell_if_candidate(dec, c);
+            continue;
+        }
+
+        const uint64_t a0 = gf64_mul(s1_arr[j], u_arr[j]);
+        const uint64_t b0 = a0 ^ s1_arr[j];
+        if (a0 == b0) continue;
+        const uint64_t wx0_a = (a0 < b0) ? a0 : b0;
+        const uint64_t wx0_b = (a0 < b0) ? b0 : a0;
+
+        uint64_t upper_a[3] = {0ULL, 0ULL, 0ULL};
+        uint64_t upper_b[3] = {0ULL, 0ULL, 0ULL};
+        if (spec.upper_limbs > 0u) {
+            uint64_t delta[3], mom[3];
+            for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
+                delta[l] = cell_word(cell, 1u + l);
+                mom[l] = cell_word(cell, num_val_words + 1u + l);
+            }
+            gf64_recover_upper_limbs(s1_inv[j], wx0_a, wx0_b, delta, mom, spec.upper_limbs, upper_a, upper_b);
+        }
+
+        uint8_t raw_pair[64];
+        uint8_t* raw_a = raw_pair;
+        uint8_t* raw_b = raw_pair + dec->cfg.key_bytes;
+        if (!reconstruct_raw_key(dec, wx0_a, upper_a, raw_a)) continue;
+        if (!reconstruct_raw_key(dec, wx0_b, upper_b, raw_b)) continue;
+        if (memcmp(raw_a, raw_b, dec->cfg.key_bytes) == 0) continue;
+        if (dec->peeled_set.contains(raw_a) || dec->peeled_set.contains(raw_b)) continue;
+
+        uint64_t prng_lo[2] = {0ULL, 0ULL}, prng_hi[2] = {0ULL, 0ULL}, wx0_chk[2] = {0ULL, 0ULL};
+        uint32_t tag32[2] = {0u, 0u};
+        dec->kt->prf_eval_batch(
+            &dec->prf_ctx, raw_pair, 2u, prng_lo, prng_hi, tag32, wx0_chk, nullptr, nullptr, 0);
+        if (wx0_chk[0] != wx0_a || wx0_chk[1] != wx0_b) continue;
+
+        const int32_t cnt = valid_cnt[j];
+        const uint32_t ctag = valid_ctag[j];
+        int32_t sign_a = 0, sign_b = 0;
+        if (dec->cfg.max_keys > 0u) {
+            sign_a = dec->local_set.contains(raw_a) ? -1 : +1;
+            sign_b = dec->local_set.contains(raw_b) ? -1 : +1;
+            if (sign_a + sign_b != cnt) continue;
+            const uint32_t stag_a = (sign_a > 0) ? tag32[0] : (0u - tag32[0]);
+            const uint32_t stag_b = (sign_b > 0) ? tag32[1] : (0u - tag32[1]);
+            if ((((stag_a + stag_b) ^ ctag) & spec.tag_mask) != 0u) continue;
+        } else {
+            if (cnt == 2) {
+                sign_a = 1; sign_b = 1;
+                if ((((tag32[0] + tag32[1]) ^ ctag) & spec.tag_mask) != 0u) continue;
+            } else if (cnt == -2) {
+                sign_a = -1; sign_b = -1;
+                if (((((0u - tag32[0]) + (0u - tag32[1])) ^ ctag) & spec.tag_mask) != 0u) continue;
+            } else {
+                const uint32_t dab = (tag32[0] - tag32[1]) & spec.tag_mask;
+                const uint32_t dba = (tag32[1] - tag32[0]) & spec.tag_mask;
+                if (dab == ctag && dba != ctag) {
+                    sign_a = 1; sign_b = -1;
+                } else if (dba == ctag && dab != ctag) {
+                    sign_a = -1; sign_b = 1;
+                } else {
+                    continue;
+                }
+            }
+        }
+
+        if (!ocelot_item_hits_cell(prng_lo[0], prng_hi[0], c, dec->sched_id)) continue;
+        if (!ocelot_item_hits_cell(prng_lo[1], prng_hi[1], c, dec->sched_id)) continue;
+
+        if (dec->cfg.max_diff < 2u || dec->peeled_set.num_keys > dec->cfg.max_diff - 2u) {
+            return OCELOT_CAPACITY;
+        }
+
+        uint64_t va_lo = 0ULL, va_hi = 0ULL, vb_lo = 0ULL, vb_hi = 0ULL;
+        dec->kt->prf_eval_batch(&dec->prf_ctx, raw_a, 1u, nullptr, nullptr, nullptr, nullptr, &va_lo, &va_hi, +1);
+        dec->kt->prf_eval_batch(&dec->prf_ctx, raw_b, 1u, nullptr, nullptr, nullptr, nullptr, &vb_lo, &vb_hi, +1);
+
+        const ocelot_status_t st_a = apply_peeled_key(
+            dec, raw_a, sign_a, prng_lo[0], prng_hi[0], tag32[0], wx0_a, va_lo, va_hi);
+        if (st_a != OCELOT_OK) return st_a;
+        const ocelot_status_t st_b = apply_peeled_key(
+            dec, raw_b, sign_b, prng_lo[1], prng_hi[1], tag32[1], wx0_b, vb_lo, vb_hi);
+        if (st_b != OCELOT_OK) return st_b;
+        /* Break back to priority singleton queue immediately whenever a pair peels! */
+        for (uint32_t rem = j + 1u; rem < m; ++rem) {
+            enqueue_cell_if_candidate(dec, valid_c[rem]);
+        }
+        break;
+    }
+    return OCELOT_OK;
+}
+
 static bool layout_decoder_arena(
     const ocelot_config_t* cfg,
     const ProfileSpec& spec,
@@ -669,6 +811,7 @@ static bool layout_decoder_arena(
     const size_t bm_bytes = (static_cast<size_t>(cfg->max_cells) + 7u) / 8u;
     uint8_t* rx_bm = static_cast<uint8_t*>(slicer.alloc(bm_bytes, 1u));
     uint8_t* inq_bm = static_cast<uint8_t*>(slicer.alloc(bm_bytes, 1u));
+    uint8_t* inp_bm = static_cast<uint8_t*>(slicer.alloc(bm_bytes, 1u));
 
     const uint32_t q_cap = next_pow2_u32(cfg->max_cells + 1u);
     if (q_cap == 0u) {
@@ -676,6 +819,7 @@ static bool layout_decoder_arena(
         return false;
     }
     uint32_t* pqueue = static_cast<uint32_t*>(slicer.alloc(q_cap, sizeof(uint32_t)));
+    uint32_t* prqueue = static_cast<uint32_t*>(slicer.alloc(q_cap, sizeof(uint32_t)));
     SlabCursor* cursors = static_cast<SlabCursor*>(slicer.alloc(64u, sizeof(SlabCursor)));
 
     const size_t loc_ht_cap = ht_capacity_for(cfg->max_keys);
@@ -707,7 +851,9 @@ static bool layout_decoder_arena(
         out_dec->diff_cells = diff_cells;
         out_dec->rx_bitmap = rx_bm;
         out_dec->in_queue_bitmap = inq_bm;
+        out_dec->in_pair_bitmap = inp_bm;
         out_dec->peel_queue = pqueue;
+        out_dec->pair_queue = prqueue;
         out_dec->q_cap = q_cap;
         out_dec->cursor_scratch = cursors;
 
@@ -740,8 +886,11 @@ static void zero_decoder_session_state(ocelot_decoder_t* dec) noexcept {
     const size_t bm_bytes = (static_cast<size_t>(dec->cfg.max_cells) + 7u) / 8u;
     memset(dec->rx_bitmap, 0, bm_bytes);
     memset(dec->in_queue_bitmap, 0, bm_bytes);
+    memset(dec->in_pair_bitmap, 0, bm_bytes);
     dec->q_head = 0u;
     dec->q_tail = 0u;
+    dec->pq_head = 0u;
+    dec->pq_tail = 0u;
     dec->rx_cell_count = 0u;
     dec->max_rx_cell_plus1 = 0u;
     dec->peeled_set.hash_salt = dec->prf_ctx.sip_vtc_k0;
@@ -1267,17 +1416,35 @@ ocelot_status_t ocelot_decoder_step_peel(ocelot_decoder_t *decoder, uint32_t pop
     decoder->peel_started = true;
 
     uint32_t pops = 0u;
-    while (decoder->q_head != decoder->q_tail && pops < pop_budget) {
-        const uint32_t c = decoder->peel_queue[decoder->q_head];
-        decoder->q_head = (decoder->q_head + 1u) & (decoder->q_cap - 1u);
-        ocelot::bitmap_clear(decoder->in_queue_bitmap, c);
-        ++pops;
-
-        const ocelot_status_t pst = ocelot::try_peel_one_cell(decoder, c);
-        if (pst != OCELOT_OK) return pst;
+    while (pops < pop_budget) {
+        if (decoder->q_head != decoder->q_tail) {
+            /* Priority 0: O(1) degree-1 singletons (0 GF(2^64) inversions!) */
+            const uint32_t c = decoder->peel_queue[decoder->q_head];
+            decoder->q_head = (decoder->q_head + 1u) & (decoder->q_cap - 1u);
+            ocelot::bitmap_clear(decoder->in_queue_bitmap, c);
+            ++pops;
+            const ocelot_status_t pst = ocelot::try_peel_one_cell(decoder, c);
+            if (pst != OCELOT_OK) return pst;
+        } else if (decoder->pq_head != decoder->pq_tail) {
+            /* Priority 1: Batch up to 16 degree-2 PAIR3 candidates through 1 Montgomery inversion! */
+            uint32_t batch_c[16];
+            uint32_t nb = 0u;
+            const uint32_t max_b = ((pop_budget - pops) < 16u) ? (pop_budget - pops) : 16u;
+            while (decoder->pq_head != decoder->pq_tail && nb < max_b) {
+                const uint32_t c = decoder->pair_queue[decoder->pq_head];
+                decoder->pq_head = (decoder->pq_head + 1u) & (decoder->q_cap - 1u);
+                ocelot::bitmap_clear(decoder->in_pair_bitmap, c);
+                batch_c[nb++] = c;
+            }
+            pops += nb;
+            const ocelot_status_t pst = ocelot::try_peel_pair3_batch(decoder, batch_c, nb);
+            if (pst != OCELOT_OK) return pst;
+        } else {
+            break;
+        }
     }
 
-    if (decoder->q_head != decoder->q_tail) {
+    if (decoder->q_head != decoder->q_tail || decoder->pq_head != decoder->pq_tail) {
         return OCELOT_MORE_WORK;
     }
 

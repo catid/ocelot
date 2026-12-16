@@ -334,7 +334,8 @@ int main(int argc, char** argv) {
                 cfg.flags = ms.flags;
                 cfg.isa_override = ms.isa;
                 cfg.key_bytes = kb;
-                cfg.max_keys = 0u; /* Stateless O(m)-RAM L2-resident sketch mode! */
+                const bool small_pkt0 = ((ms.flags & OCELOT_FLAG_PINSKETCH_D32) != 0u) && (w.b.size() <= 16384u);
+                cfg.max_keys = 0u; /* Stateless O(m)-RAM encoder */
                 cfg.max_cells = m_cells;
                 cfg.max_diff = std::max<uint32_t>(m_cells * 2u, 64u);
                 std::memcpy(cfg.session_id, &w.header.trial_seed, 8u);
@@ -342,8 +343,10 @@ int main(int argc, char** argv) {
                 std::memcpy(cfg.session_id + 8u, &attempt_tag, 8u);
 
                 size_t enc_ws = 0u, dec_ws = 0u, frame_bound = 0u;
+                ocelot_config_t dec_sz_cfg = cfg;
+                if (small_pkt0) dec_sz_cfg.max_keys = static_cast<uint32_t>(w.b.size() + 8u);
                 if (ocelot_encoder_workspace_bytes(&cfg, &enc_ws) != OCELOT_OK ||
-                    ocelot_decoder_workspace_bytes(&cfg, &dec_ws) != OCELOT_OK ||
+                    ocelot_decoder_workspace_bytes(&dec_sz_cfg, &dec_ws) != OCELOT_OK ||
                     ocelot_frame_bytes_bound(ms.profile, ms.flags, 0u, m_cells, &frame_bound) != OCELOT_OK) {
                     throw std::runtime_error("ocelot workspace sizing failed");
                 }
@@ -383,7 +386,9 @@ int main(int argc, char** argv) {
                     }
                     const int64_t t1 = now_ns();
 
-                    if (ocelot_decoder_init(&cfg, dec_arena.ptr, dec_arena.bytes, &dec) != OCELOT_OK) {
+                    ocelot_config_t dec_cfg = cfg;
+                    if (small_pkt0) dec_cfg.max_keys = static_cast<uint32_t>(w.b.size() + 8u);
+                    if (ocelot_decoder_init(&dec_cfg, dec_arena.ptr, dec_arena.bytes, &dec) != OCELOT_OK) {
                         throw std::runtime_error("ocelot_decoder_init failed");
                     }
                     if (ocelot_decoder_ingest_local_batch(

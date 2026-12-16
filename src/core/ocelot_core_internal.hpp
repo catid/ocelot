@@ -420,9 +420,13 @@ struct alignas(64) ocelot_decoder_t {
     uint8_t*                          diff_cells;
     uint8_t*                          rx_bitmap;
     uint8_t*                          in_queue_bitmap;
+    uint8_t*                          in_pair_bitmap;
     uint32_t*                         peel_queue;
+    uint32_t*                         pair_queue;
     uint32_t                          q_head;
     uint32_t                          q_tail;
+    uint32_t                          pq_head;
+    uint32_t                          pq_tail;
     uint32_t                          q_cap;          /* power-of-2 >= max_cells + 1 */
     uint32_t                          rx_cell_count;
     uint32_t                          max_rx_cell_plus1;
