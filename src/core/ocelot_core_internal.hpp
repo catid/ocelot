@@ -1,0 +1,445 @@
+/*
+ * Ocelot Internal Zero-Alloc Arena Layout, Key Hash Table & Engine Structures
+ * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Pure POD structs, zero STL, zero floating-point, zero heap allocations.
+ */
+
+#ifndef OCELOT_CORE_INTERNAL_HPP
+#define OCELOT_CORE_INTERNAL_HPP
+
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "ocelot.h"
+#include "../internal/ocelot_kernels.hpp"
+#include "ocelot_gf64.hpp"
+#include "ocelot_sampler.hpp"
+
+namespace ocelot {
+
+static constexpr uint32_t kL1SlabCells = 512u;
+static constexpr uint32_t kMaxProvisionedCells = (1u << 24); /* 16,777,216 cells */
+
+/* Checked overflow-free 64-byte-aligned arena layout planner & slicer */
+struct ArenaSlicer {
+    uint8_t* base;
+    size_t   capacity;
+    size_t   offset;
+    bool     overflow;
+
+    static inline bool align_up_checked(size_t val, size_t align, size_t& out) noexcept {
+        const size_t mask = align - 1u;
+        if (val > SIZE_MAX - mask) return false;
+        out = (val + mask) & ~mask;
+        return true;
+    }
+
+    static inline bool mul_checked(size_t a, size_t b, size_t& out) noexcept {
+        if (a != 0u && b > SIZE_MAX / a) return false;
+        out = a * b;
+        return true;
+    }
+
+    void init_sizing() noexcept {
+        base = nullptr;
+        capacity = SIZE_MAX;
+        offset = 0u;
+        overflow = false;
+    }
+
+    void init_arena(void* ptr, size_t bytes) noexcept {
+        base = static_cast<uint8_t*>(ptr);
+        capacity = bytes;
+        offset = 0u;
+        overflow = false;
+    }
+
+    void* alloc(size_t count, size_t elem_bytes, size_t align = OCELOT_WORKSPACE_ALIGNMENT) noexcept {
+        if (overflow) return nullptr;
+        size_t aligned_off = 0u;
+        if (!align_up_checked(offset, align, aligned_off)) {
+            overflow = true;
+            return nullptr;
+        }
+        size_t total_bytes = 0u;
+        if (!mul_checked(count, elem_bytes, total_bytes)) {
+            overflow = true;
+            return nullptr;
+        }
+        if (total_bytes > capacity || aligned_off > capacity - total_bytes) {
+            overflow = true;
+            return nullptr;
+        }
+        offset = aligned_off + total_bytes;
+        return base ? (base + aligned_off) : nullptr;
+    }
+
+    bool finish_bytes(size_t& out_bytes) const noexcept {
+        if (overflow) return false;
+        return align_up_checked(offset, OCELOT_WORKSPACE_ALIGNMENT, out_bytes);
+    }
+};
+
+struct ProfileSpec {
+    uint32_t wire_cell_bytes;
+    uint32_t ram_cell_stride;
+    uint32_t key_bytes_min;
+    uint32_t key_bytes_max;
+    uint32_t upper_limbs;      /* 0 for 4B/8B, 1 for 16B, 3 for 32B */
+    uint32_t tag_mask;         /* 0x00FFFFFFu for PAIR3_20B, else 0xFFFFFFFFu */
+    bool     is_pair3;
+    bool     is_cnt8;
+};
+
+static inline bool get_profile_spec(ocelot_profile_t profile, ProfileSpec& out) noexcept {
+    switch (profile) {
+        case OCELOT_PROFILE_PAIR3_21B:
+            out = {21u, 32u, 4u, 8u, 0u, 0xFFFFFFFFu, true, true};
+            return true;
+        case OCELOT_PROFILE_PAIR3_20B:
+            out = {20u, 32u, 4u, 8u, 0u, 0x00FFFFFFu, true, true};
+            return true;
+        case OCELOT_PROFILE_PAIR3_24B:
+            out = {24u, 32u, 4u, 8u, 0u, 0xFFFFFFFFu, true, false};
+            return true;
+        case OCELOT_PROFILE_SINGLETON_13B:
+            out = {13u, 16u, 4u, 8u, 0u, 0xFFFFFFFFu, false, true};
+            return true;
+        case OCELOT_PROFILE_SINGLETON_16B:
+            out = {16u, 16u, 4u, 8u, 0u, 0xFFFFFFFFu, false, false};
+            return true;
+        case OCELOT_PROFILE_KEY128_24B:
+            out = {24u, 32u, 16u, 16u, 1u, 0xFFFFFFFFu, false, false};
+            return true;
+        case OCELOT_PROFILE_KEY128_PAIR3:
+            out = {37u, 48u, 16u, 16u, 1u, 0xFFFFFFFFu, true, true};
+            return true;
+        case OCELOT_PROFILE_KEY256_40B:
+            out = {40u, 48u, 32u, 32u, 3u, 0xFFFFFFFFu, false, false};
+            return true;
+        case OCELOT_PROFILE_KEY256_PAIR3:
+            out = {69u, 80u, 32u, 32u, 3u, 0xFFFFFFFFu, true, true};
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline uint32_t get_s3_trailer_bytes(const ProfileSpec& spec, uint32_t flags) noexcept {
+    if ((flags & OCELOT_FLAG_S3_ESCAPE) == 0u || spec.is_pair3) return 0u;
+    if (spec.upper_limbs == 1u) return 16u;
+    if (spec.upper_limbs == 3u) return 32u;
+    return 8u;
+}
+
+static inline ocelot_status_t validate_session_config(
+    const ocelot_config_t* cfg,
+    ProfileSpec* spec_out = nullptr,
+    const OcelotKernelTable** kt_out = nullptr) noexcept {
+    if (!cfg) return OCELOT_INVALID_INPUT;
+    if (cfg->struct_bytes != sizeof(ocelot_config_t)) return OCELOT_INVALID_SIZE;
+    if (cfg->api_version != OCELOT_API_VERSION) return OCELOT_UNSUPPORTED_VERSION;
+    if (cfg->reserved != 0u) return OCELOT_RESERVED_NONZERO;
+    if ((cfg->flags & ~OCELOT_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
+
+    ProfileSpec spec{};
+    if (!get_profile_spec(static_cast<ocelot_profile_t>(cfg->profile), spec)) {
+        return OCELOT_UNSUPPORTED_PROFILE;
+    }
+    if (cfg->key_bytes != 4u && cfg->key_bytes != 8u &&
+        cfg->key_bytes != 16u && cfg->key_bytes != 32u) {
+        return OCELOT_INVALID_SIZE;
+    }
+    if (cfg->key_bytes < spec.key_bytes_min || cfg->key_bytes > spec.key_bytes_max) {
+        return OCELOT_UNSUPPORTED_PROFILE;
+    }
+    if ((cfg->flags & OCELOT_FLAG_PINSKETCH_D32) != 0u && cfg->key_bytes > 8u) {
+        return OCELOT_UNSUPPORTED_FLAGS;
+    }
+    if (cfg->exporter_bytes != 0u && cfg->exporter_bytes != 32u) return OCELOT_INVALID_SIZE;
+    if (cfg->commitment_bytes != 0u && cfg->commitment_bytes != 32u) return OCELOT_INVALID_SIZE;
+    if (cfg->max_cells == 0u || cfg->max_cells > kMaxProvisionedCells) return OCELOT_INVALID_SIZE;
+    if (cfg->max_keys > 0x3FFFFFFFu || cfg->max_diff > 0x3FFFFFFFu) return OCELOT_INVALID_SIZE;
+
+    ocelot_status_t isa_st = OCELOT_OK;
+    const OcelotKernelTable* kt = ocelot_resolve_kernels(
+        static_cast<ocelot_isa_t>(cfg->isa_override), &isa_st);
+    if (!kt) return isa_st;
+
+    if (spec_out) *spec_out = spec;
+    if (kt_out) *kt_out = kt;
+    return OCELOT_OK;
+}
+
+/* Next power of two >= 2 * max_items (or 0 if max_items == 0), overflow-safe up to 2^31 */
+static inline size_t ht_capacity_for(uint32_t max_items) noexcept {
+    if (max_items == 0u) return 0u;
+    size_t need = static_cast<size_t>(max_items) * 2u;
+    if (need < 16u) need = 16u;
+    size_t cap = 16u;
+    while (cap < need) {
+        if (cap > (SIZE_MAX >> 1)) return 0u;
+        cap <<= 1;
+    }
+    return cap;
+}
+
+/* Fast local hash for arena open-addressed key table (salted with per-session sip_item_k0) */
+static inline uint64_t hash_key_local(const uint8_t* key, uint32_t key_bytes, uint64_t salt) noexcept {
+    uint64_t h = salt ^ (static_cast<uint64_t>(key_bytes) * 0x9E3779B97F4A7C15ULL);
+    if (key_bytes == 4u) {
+        h ^= static_cast<uint64_t>(core_load_le32(key));
+    } else if (key_bytes == 8u) {
+        h ^= core_load_le64(key);
+    } else if (key_bytes == 16u) {
+        h ^= core_load_le64(key);
+        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        h ^= core_load_le64(key + 8);
+    } else {
+        for (uint32_t off = 0; off < 32u; off += 8u) {
+            h ^= core_load_le64(key + off);
+            h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        }
+    }
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    return h ^ (h >> 31);
+}
+
+/* Open-addressed dense key set living entirely in caller arena (-1 = empty, -2 = tombstone) */
+struct ArenaKeySet {
+    uint8_t* key_store;
+    int32_t* slots;
+    uint32_t max_keys;
+    uint32_t num_keys;
+    uint32_t tombstones;
+    uint32_t key_bytes;
+    size_t   slot_mask;
+    uint64_t hash_salt;
+
+    void clear() noexcept {
+        num_keys = 0u;
+        tombstones = 0u;
+        if (slots && slot_mask > 0u) {
+            const size_t cap = slot_mask + 1u;
+            for (size_t i = 0; i < cap; ++i) slots[i] = -1;
+        }
+    }
+
+    void reindex_retained(uint64_t new_salt) noexcept {
+        hash_salt = new_salt;
+        tombstones = 0u;
+        if (!slots || slot_mask == 0u) return;
+        const size_t cap = slot_mask + 1u;
+        for (size_t i = 0; i < cap; ++i) slots[i] = -1;
+        for (uint32_t idx = 0; idx < num_keys; ++idx) {
+            const uint8_t* kp = key_store + static_cast<size_t>(idx) * key_bytes;
+            size_t pos = static_cast<size_t>(hash_key_local(kp, key_bytes, hash_salt)) & slot_mask;
+            while (slots[pos] >= 0) {
+                pos = (pos + 1u) & slot_mask;
+            }
+            slots[pos] = static_cast<int32_t>(idx);
+        }
+    }
+
+    int32_t find(const uint8_t* key) const noexcept {
+        if (!slots || num_keys == 0u) return -1;
+        size_t pos = static_cast<size_t>(hash_key_local(key, key_bytes, hash_salt)) & slot_mask;
+        for (;;) {
+            const int32_t v = slots[pos];
+            if (v == -1) return -1;
+            if (v >= 0) {
+                const uint8_t* cand = key_store + static_cast<size_t>(v) * key_bytes;
+                if (memcmp(cand, key, key_bytes) == 0) return v;
+            }
+            pos = (pos + 1u) & slot_mask;
+        }
+    }
+
+    bool contains(const uint8_t* key) const noexcept {
+        return find(key) >= 0;
+    }
+
+    ocelot_status_t insert(const uint8_t* key, uint32_t* out_idx = nullptr) noexcept {
+        if (num_keys >= max_keys || !slots) return OCELOT_CAPACITY;
+        /* Rehash clean if tombstones accumulated during heavy churn */
+        if ((static_cast<size_t>(num_keys) + static_cast<size_t>(tombstones)) * 4u >= (slot_mask + 1u) * 3u &&
+            tombstones > 0u) {
+            reindex_retained(hash_salt);
+        }
+        size_t pos = static_cast<size_t>(hash_key_local(key, key_bytes, hash_salt)) & slot_mask;
+        size_t first_tomb = SIZE_MAX;
+        for (;;) {
+            const int32_t v = slots[pos];
+            if (v == -1) {
+                const size_t dst_slot = (first_tomb != SIZE_MAX) ? first_tomb : pos;
+                if (first_tomb != SIZE_MAX) --tombstones;
+                const uint32_t idx = num_keys++;
+                memcpy(key_store + static_cast<size_t>(idx) * key_bytes, key, key_bytes);
+                slots[dst_slot] = static_cast<int32_t>(idx);
+                if (out_idx) *out_idx = idx;
+                return OCELOT_OK;
+            }
+            if (v == -2) {
+                if (first_tomb == SIZE_MAX) first_tomb = pos;
+            } else {
+                const uint8_t* cand = key_store + static_cast<size_t>(v) * key_bytes;
+                if (memcmp(cand, key, key_bytes) == 0) return OCELOT_DUPLICATE_KEY;
+            }
+            pos = (pos + 1u) & slot_mask;
+        }
+    }
+
+    ocelot_status_t erase(const uint8_t* key) noexcept {
+        if (!slots || num_keys == 0u) return OCELOT_MISSING_KEY;
+        size_t pos = static_cast<size_t>(hash_key_local(key, key_bytes, hash_salt)) & slot_mask;
+        for (;;) {
+            const int32_t v = slots[pos];
+            if (v == -1) return OCELOT_MISSING_KEY;
+            if (v >= 0) {
+                const uint8_t* cand = key_store + static_cast<size_t>(v) * key_bytes;
+                if (memcmp(cand, key, key_bytes) == 0) {
+                    const uint32_t del_idx = static_cast<uint32_t>(v);
+                    const uint32_t last_idx = num_keys - 1u;
+                    slots[pos] = -2;
+                    ++tombstones;
+                    if (del_idx != last_idx) {
+                        uint8_t* dst_k = key_store + static_cast<size_t>(del_idx) * key_bytes;
+                        const uint8_t* last_k = key_store + static_cast<size_t>(last_idx) * key_bytes;
+                        memcpy(dst_k, last_k, key_bytes);
+                        /* Update slot pointing to last_idx -> del_idx */
+                        size_t lpos = static_cast<size_t>(hash_key_local(dst_k, key_bytes, hash_salt)) & slot_mask;
+                        for (;;) {
+                            if (slots[lpos] == static_cast<int32_t>(last_idx)) {
+                                slots[lpos] = static_cast<int32_t>(del_idx);
+                                break;
+                            }
+                            lpos = (lpos + 1u) & slot_mask;
+                        }
+                    }
+                    --num_keys;
+                    return OCELOT_OK;
+                }
+            }
+            pos = (pos + 1u) & slot_mask;
+        }
+    }
+};
+
+/* Continuation cursor for L1D 512-cell slab builder (`max_cells > 512`) */
+struct alignas(64) SlabCursor {
+    uint64_t prng_state;
+    uint64_t prng_inc_odd;
+    uint64_t words[8];         /* precomputed cell XOR words (wx0, upper limbs, s3, m1..m3) */
+    uint32_t tag32_odd;
+    uint32_t next_cell;
+};
+
+/* Whole-set 256-bit order-independent commitment accumulator (used when commitment_bytes == 32) */
+void ocelot_commitment_accum_batch(
+    const void* keys,
+    size_t count,
+    uint32_t key_bytes,
+    int32_t sign,
+    uint64_t io_commit[4]) noexcept;
+
+/* Wire cell & frame serialization (`src/core/ocelot_wire.cpp`) */
+void ocelot_pack_cells_to_wire(
+    const ProfileSpec& spec,
+    const uint8_t* src_ram_cells,
+    uint32_t cell_count,
+    uint8_t* dst_wire) noexcept;
+
+void ocelot_unpack_and_accum_wire_cells(
+    const ProfileSpec& spec,
+    const uint8_t* src_wire,
+    uint32_t cell_count,
+    uint8_t* io_ram_cells) noexcept;
+
+/* Packet-0 PinSketch capacity-32 GF(2^64) BCH solver (`src/core/ocelot_pinsketch.cpp`) */
+bool ocelot_pinsketch_solve_d32(
+    const OcelotKernelTable* kt,
+    const uint64_t syndromes_odd[32],
+    uint64_t out_roots[32],
+    uint32_t& out_root_count) noexcept;
+
+/* Shared sketch accumulation engine (`src/core/ocelot_slab_builder.cpp`) */
+void ocelot_accum_keys_into_sketch(
+    const OcelotPrfCtx* prf_ctx,
+    const OcelotKernelTable* kt,
+    const ProfileSpec& spec,
+    uint32_t flags,
+    uint32_t sched_id,
+    uint32_t max_cells,
+    const void* keys,
+    size_t key_count,
+    int32_t sign,
+    uint8_t* io_cells,
+    uint64_t& io_vtc_lo,
+    uint64_t& io_vtc_hi,
+    uint64_t io_global_s3[4],
+    uint64_t io_pinsketch_odd[32],
+    uint64_t io_commit[4],
+    uint32_t commitment_bytes,
+    SlabCursor* cursor_scratch64) noexcept;
+
+} // namespace ocelot
+
+struct alignas(64) ocelot_encoder_t {
+    ocelot_config_t                   cfg;
+    ocelot::OcelotPrfCtx              prf_ctx;
+    const ocelot::OcelotKernelTable*  kt;
+    ocelot::ProfileSpec               spec;
+    uint32_t                          sched_id;
+    uint64_t                          vtc_lo;
+    uint64_t                          vtc_hi;
+    uint64_t                          global_s3[4];
+    uint64_t                          pinsketch_odd[32];
+    uint64_t                          commit_acc[4];
+    uint8_t*                          cells;
+    ocelot::SlabCursor*               cursor_scratch; /* 64 cursors in arena (4 KiB, 0 stack!) */
+    ocelot::ArenaKeySet               key_set;
+};
+
+struct alignas(64) ocelot_decoder_t {
+    ocelot_config_t                   cfg;
+    ocelot::OcelotPrfCtx              prf_ctx;
+    const ocelot::OcelotKernelTable*  kt;
+    ocelot::ProfileSpec               spec;
+    uint32_t                          sched_id;
+
+    uint64_t                          diff_vtc_lo;
+    uint64_t                          diff_vtc_hi;
+    uint64_t                          diff_s3[4];
+    uint64_t                          diff_pinsketch_odd[32];
+    uint64_t                          local_commit[4];
+
+    uint8_t*                          diff_cells;
+    uint8_t*                          rx_bitmap;
+    uint8_t*                          in_queue_bitmap;
+    uint32_t*                         peel_queue;
+    uint32_t                          q_head;
+    uint32_t                          q_tail;
+    uint32_t                          q_cap;          /* power-of-2 >= max_cells + 1 */
+    uint32_t                          rx_cell_count;
+    uint32_t                          max_rx_cell_plus1;
+
+    ocelot::SlabCursor*               cursor_scratch; /* 64 cursors in arena */
+    ocelot::ArenaKeySet               local_set;
+    ocelot::ArenaKeySet               peeled_set;
+    int8_t*                           peeled_signs;   /* +1 = only_remote (A\B), -1 = only_local (B\A) */
+
+    uint8_t*                          final_only_remote;
+    uint8_t*                          final_only_local;
+    uint32_t                          final_remote_count;
+    uint32_t                          final_local_count;
+
+    bool                              anchor_received;
+    bool                              peel_started;
+    bool                              reconciled;
+};
+
+#endif /* OCELOT_CORE_INTERNAL_HPP */

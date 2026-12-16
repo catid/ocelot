@@ -43,7 +43,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # Baseline TUs MUST NEVER emit VEX/EVEX/SIMD/BMI/Crypto instructions
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         list(APPEND OCELOT_BASELINE_ISA_FLAGS
-            -mno-ssse3 -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2
+            -mno-mmx -mno-sse -mno-sse2 -mno-ssse3 -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2
             -mno-avx512f -mno-pclmul -mno-aes -mno-gfni -mno-vpclmulqdq -mno-vaes
             -mno-bmi -mno-bmi2 -mno-lzcnt -mno-popcnt -mno-fma -mno-f16c -mno-movbe -mno-adx
         )
@@ -166,8 +166,10 @@ if(OCELOT_BUILD_SHARED)
         target_link_options(ocelot_shared PRIVATE
             "LINKER:--version-script=${OCELOT_VERSION_SCRIPT}"
             "LINKER:--no-undefined-version"
-            "LINKER:-z,defs"
         )
+        if(NOT "${CMAKE_CXX_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS}" MATCHES "fsanitize")
+            target_link_options(ocelot_shared PRIVATE "LINKER:-z,defs")
+        endif()
         set_property(TARGET ocelot_shared APPEND PROPERTY LINK_DEPENDS "${OCELOT_VERSION_SCRIPT}")
     endif()
 endif()
@@ -185,6 +187,19 @@ if(OCELOT_BUILD_TESTS)
         target_link_libraries(test_c99_abi PRIVATE ocelot::ocelot)
     endif()
     add_test(NAME test_c99_abi COMMAND test_c99_abi)
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/reconcile_demo.c")
+        add_executable(reconcile_demo examples/reconcile_demo.c)
+        if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(reconcile_demo PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        if(TARGET ocelot_shared)
+            target_link_libraries(reconcile_demo PRIVATE ocelot::ocelot_shared)
+        else()
+            target_link_libraries(reconcile_demo PRIVATE ocelot::ocelot)
+        endif()
+        add_test(NAME reconcile_demo COMMAND reconcile_demo)
+    endif()
 
     foreach(_cxx_test IN ITEMS
         test_scalar_core
