@@ -1,4 +1,4 @@
-//! Raw C99 FFI bindings to `libocelot` (`OCELOT_1.0`, exact 30 exports).
+//! Raw C99 FFI bindings to `libocelot` (`OCELOT_1.0`, exact 31 exports).
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
@@ -179,10 +179,15 @@ extern "C" {
         profile: ocelot_profile_t,
     ) -> u32;
 
-    // 2. Checked Workspace Requirements (4 exports)
+    // 2. Checked Workspace Requirements (5 exports)
     pub fn ocelot_workspace_alignment() -> usize;
     pub fn ocelot_encoder_workspace_bytes(
         config: *const ocelot_config_t,
+        bytes_out: *mut usize,
+    ) -> ocelot_status_t;
+    pub fn ocelot_encoder_mt_scratch_bytes(
+        config: *const ocelot_config_t,
+        num_threads: u32,
         bytes_out: *mut usize,
     ) -> ocelot_status_t;
     pub fn ocelot_decoder_workspace_bytes(

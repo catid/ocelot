@@ -8,7 +8,7 @@ Enforces AGENTS.md Section 3 Mandatory Anti-Regression Rules:
   1. --check-source <dir> [--build-dir <bdir>]:
      - Single flush-left column-0 `### Repo Spec Anchor` heading (0 duplicate, sub-level, or indented headings)
        matching the exact verbatim whitespace-normalized 2,102-character specification (`AGENTS.md:31-35`)
-     - Exact 30-symbol OCELOT_1.0 C99 ABI parity (cmake/ocelot.map <-> include/ocelot.h, 0 wildcards)
+     - Exact 31-symbol OCELOT_1.0 C99 ABI parity (cmake/ocelot.map <-> include/ocelot.h, 0 wildcards)
      - Zero root Rust/Go/Python manifests outside bindings/{rust,go,python}/ (and bench/adapters/)
      - CMakeLists.txt bracket-comment-safe (`#[[...]]`/`#[=[...]=]`) AST & `if/elseif/else/endif` reachability:
        `-fno-exceptions -fno-rtti -fno-lto`, PGO OFF, baseline & ARMv8.0-A `+nocrypto` flags, active per-ISA
@@ -95,6 +95,7 @@ EXPECTED_30_SYMBOLS: Tuple[str, ...] = (
     "ocelot_encoder_ingest_batch_mt",
     "ocelot_encoder_init",
     "ocelot_encoder_merge_partial",
+    "ocelot_encoder_mt_scratch_bytes",
     "ocelot_encoder_remove_key",
     "ocelot_encoder_reset",
     "ocelot_encoder_workspace_bytes",
@@ -198,9 +199,9 @@ FORBIDDEN_ROOT_MANIFESTS: Tuple[str, ...] = (
 
 EXPECTED_SPEC_ANCHOR_LINES: Tuple[str, ...] = (
     "### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)",
-    "- **Core Invariants:** BSD-3-Clause C++20 hybrid rateless set reconciliation behind a frozen `30`-symbol `OCELOT_1.0` C99 ABI (`include/ocelot.h`), reconciling unordered `4 B`, `8 B`, `16 B`, and `32 B` key sets with unknown difference `d`: pure-integer monotonic Q24*Q15 clz64 skip sampler (Beta150/120/162) + exact integer telescoping skip sampler (HARMONIC) + `SplitMix64` inner stepping, `SipHash-2-4-128` (`PRF 0`) & 10-round FIPS-197 sequential-chained `AES-128-MMO` (`PRF 1`), heap-free `512`-cell L1D radix-slab builder (`1T` & lock-free `MT`), `GF(2^64)` (`0x1B`) degree-2 3-core / `+8 B` `S_3` Artin-Schreier recovery (`H_AS`), odd-forced modular per-cell checksums + `NextIndex` self-membership purity, `Z/2^128Z` wrapping-addition Verify-Then-Commit (`G_vtc`), and Packet-0 `PinSketch` (`d <= 32`), across 7 ISA families (9 TUs incl. baseline `ARMv8.0-A` NEON, runtime-gated `ARM64_PMULL`, and `WASM_SIMD128`).",
+    "- **Core Invariants:** BSD-3-Clause C++20 hybrid rateless set reconciliation behind a frozen `31`-symbol `OCELOT_1.0` C99 ABI (`include/ocelot.h`), reconciling unordered `4 B`, `8 B`, `16 B`, and `32 B` key sets with unknown difference `d`: pure-integer monotonic Q24*Q15 clz64 skip sampler (Beta150/120/162) + exact integer telescoping skip sampler (HARMONIC) + `SplitMix64` inner stepping, `SipHash-2-4-128` (`PRF 0`) & 10-round FIPS-197 sequential-chained `AES-128-MMO` (`PRF 1`), heap-free `512`-cell L1D radix-slab builder (`1T` & lock-free `MT`), `GF(2^64)` (`0x1B`) degree-2 3-core / `+8 B` `S_3` Artin-Schreier recovery (`H_AS`), odd-forced modular per-cell checksums + `NextIndex` self-membership purity, `Z/2^128Z` wrapping-addition Verify-Then-Commit (`G_vtc`), and Packet-0 `PinSketch` (`d <= 32`), across 7 ISA families (9 TUs incl. baseline `ARMv8.0-A` NEON, runtime-gated `ARM64_PMULL`, and `WASM_SIMD128`).",
     "- **Banned Regressions:** Zero floating-point wire decisions, zero binary-heap bulk construction, zero `F_2`-XOR-only global checksums, zero weak non-cryptographic default wire PRFs, zero hot-path heap/VM allocations after arena init, zero speculative caller-output mutation on unverified decode, zero `%zmm` or ARM64 Q-register spills in hot loops, zero SVE/Crypto-PMULL64/AESE/SHA3 leaks in baseline `ARMv8.0-A` NEON TUs, zero root Rust/Go/Python package manifests outside `bindings/{rust,go,python}/`, zero exceptions/RTTI/LTO.",
-    "- **Primary Floors:** `0` silent false reconciliations across `>= 1,000,000` randomized & crafted adversarial trials; `0` cross-ISA golden-vector mismatches; `9980X` `1T` cold build `<= 60 ms` (`<= 100 ms` hard feasibility cap, `<= 25 ms` stretch) at `N = 1,000,000, d = 1,000` (`>= 5x` matched Go/Rust `RIBLT` cell throughput); serialized wire cost `<= 22.5 B/diff` (`SINGLETON`) / `<= 16.0 B/diff` (`PAIR3`) at `d >= 1,000` (`8 B` keys); exact `30`-symbol `@@OCELOT_1.0` C99 ABI (`scripts/audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).",
+    "- **Primary Floors:** `0` silent false reconciliations across `>= 1,000,000` randomized & crafted adversarial trials; `0` cross-ISA golden-vector mismatches; `9980X` `1T` cold build `<= 60 ms` (`<= 100 ms` hard feasibility cap, `<= 25 ms` stretch) at `N = 1,000,000, d = 1,000` (`>= 5x` matched Go/Rust `RIBLT` cell throughput); serialized wire cost `<= 22.5 B/diff` (`SINGLETON`) / `<= 16.0 B/diff` (`PAIR3`) at `d >= 1,000` (`8 B` keys); exact `31`-symbol `@@OCELOT_1.0` C99 ABI (`scripts/audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).",
 )
 EXPECTED_SPEC_ANCHOR_BLOCK_NORM: str = " ".join(" ".join(EXPECTED_SPEC_ANCHOR_LINES).split())
 
@@ -3197,8 +3198,8 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
                     "S1: AGENTS.md '### Repo Spec Anchor' block diverges from protected canonical specification"
                 )
 
-    # S2: 30-symbol OCELOT_1.0 ABI parity & frozen struct sizes
-    # S2: 30-symbol OCELOT_1.0 ABI parity & frozen struct sizes
+    # S2: 31-symbol OCELOT_1.0 ABI parity & frozen struct sizes
+    # S2: 31-symbol OCELOT_1.0 ABI parity & frozen struct sizes
     if not fs.exists("cmake/ocelot.map"):
         errors.append("S2: missing cmake/ocelot.map")
         map_syms: List[str] = []
@@ -4300,7 +4301,7 @@ def run_self_tests() -> int:
         ("(`1T` & lock-free `MT`)", "(`1T`)", "deleted lock-free MT requirement"),
         ("reconciling unordered `4 B`, `8 B`, `16 B`, and `32 B` key sets with unknown difference `d`",
          "reconciling `8 B` key sets", "deleted key-width / unknown-difference clause"),
-        ("frozen `30`-symbol `OCELOT_1.0` C99 ABI", "REMOVED", "missing 30-symbol ABI"),
+        ("frozen `31`-symbol `OCELOT_1.0` C99 ABI", "REMOVED", "missing 31-symbol ABI"),
         ("`GF(2^64)` (`0x1B`)", "REMOVED", "missing GF(2^64) 0x1B"),
         ("`Z/2^128Z` wrapping-addition Verify-Then-Commit (`G_vtc`)", "REMOVED", "missing G_vtc"),
         ("baseline `ARMv8.0-A` NEON", "REMOVED", "missing ARMv8.0-A"),
@@ -5431,7 +5432,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             b_msg = f" + build-dir {args.build_dir} 0 FP insns" if args.build_dir else ""
             print(
-                f"PASS: --check-source {src_root} (verbatim 2102-char Spec Anchor OK, 30/30 ABI-root reachable "
+                f"PASS: --check-source {src_root} (verbatim 2102-char Spec Anchor OK, 31/31 ABI-root reachable "
                 f"call-graph across 14/14 core algorithms + 9/9 SSA indirect kernel slots + 9/9 kernel getters OK, "
                 f"0 stray TUs/hot allocs/floats/heaps/dead-ifs, 9/9 pinned competitor SHAs{b_msg})"
             )

@@ -28,8 +28,11 @@
 #include <string.h>
 #include <time.h>
 
+#include <errno.h>
+
 #ifndef _WIN32
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 /* Exact C99 ABI function pointer typedefs matching include/ocelot.h */
@@ -281,6 +284,7 @@ typedef struct {
 #ifndef _WIN32
     pthread_mutex_t mu;
     int mu_init;
+    uint32_t lock_depth;
 #endif
     void *ptr;
     size_t bytes;
@@ -307,10 +311,19 @@ static void native_arena_close_locked(NativeArenaObject *self) {
 static void NativeArena_dealloc(NativeArenaObject *self) {
 #ifndef _WIN32
     if (self->mu_init) {
-        pthread_mutex_lock(&self->mu);
-        native_arena_close_locked(self);
-        pthread_mutex_unlock(&self->mu);
-        pthread_mutex_destroy(&self->mu);
+        if (pthread_mutex_trylock(&self->mu) == 0) {
+            uint32_t extra = self->lock_depth;
+            self->lock_depth = 0u;
+            native_arena_close_locked(self);
+            for (uint32_t i = 0u; i <= extra; ++i) {
+                pthread_mutex_unlock(&self->mu);
+            }
+            pthread_mutex_destroy(&self->mu);
+        } else {
+            /* Another thread abandoned an unbalanced __enter__ and dropped all Python refs:
+             * free the aligned arena without blocking under the GIL or destroying a locked mutex. */
+            native_arena_close_locked(self);
+        }
         self->mu_init = 0;
     } else {
         native_arena_close_locked(self);
@@ -351,6 +364,7 @@ static PyObject *NativeArena_new(PyTypeObject *type, PyObject *args, PyObject *k
 
 #ifndef _WIN32
     self->mu_init = 0;
+    self->lock_depth = 0u;
     if (init_recursive_mutex(&self->mu) != 0) {
         Py_DECREF(self);
         return PyErr_NoMemory();
@@ -385,6 +399,7 @@ static PyObject *NativeArena_enter(NativeArenaObject *self, PyObject *Py_UNUSED(
         pthread_mutex_unlock(&self->mu);
         return NULL;
     }
+    self->lock_depth += 1u;
 #endif
     Py_INCREF(self);
     return (PyObject *)self;
@@ -394,6 +409,17 @@ static PyObject *NativeArena_exit(NativeArenaObject *self, PyObject *const *args
     (void)args;
     (void)nargs;
 #ifndef _WIN32
+    if (pthread_mutex_trylock(&self->mu) != 0) {
+        PyErr_SetString(PyExc_RuntimeError, "NativeArena.__exit__ called from non-owning thread");
+        return NULL;
+    }
+    if (self->lock_depth == 0u) {
+        pthread_mutex_unlock(&self->mu);
+        PyErr_SetString(PyExc_RuntimeError, "unbalanced NativeArena.__exit__");
+        return NULL;
+    }
+    self->lock_depth -= 1u;
+    pthread_mutex_unlock(&self->mu);
     pthread_mutex_unlock(&self->mu);
 #endif
     Py_RETURN_FALSE;
@@ -540,6 +566,8 @@ struct NativeScratchObject {
 #ifndef _WIN32
     pthread_mutex_t op_mu;
     int op_mu_init;
+    uint32_t lock_depth;
+    pid_t owner_pid;
     pthread_mutex_t pool_mu;
     pthread_cond_t pool_cv;
     int pool_sync_init;
@@ -607,7 +635,8 @@ static void *ocelot_py_worker_main(void *arg) {
 static void native_scratch_close_locked(NativeScratchObject *p) {
     atomic_store_explicit(&p->closed, 1, memory_order_release);
 #ifndef _WIN32
-    if (p->pool_sync_init && p->worker_count > 0u && p->workers != NULL) {
+    const int same_pid = (p->owner_pid == getpid());
+    if (same_pid && p->pool_sync_init && p->worker_count > 0u && p->workers != NULL) {
         uint32_t cnt = p->worker_count;
         pthread_mutex_lock(&p->pool_mu);
         p->stop = 1;
@@ -617,6 +646,9 @@ static void native_scratch_close_locked(NativeScratchObject *p) {
             pthread_join(p->workers[i], NULL);
             atomic_fetch_sub_explicit(&g_live_workers, 1u, memory_order_relaxed);
         }
+    } else if (!same_pid && p->worker_count > 0u) {
+        /* Worker pthreads do not survive fork(); never join dead parent thread IDs. */
+        atomic_fetch_sub_explicit(&g_live_workers, p->worker_count, memory_order_relaxed);
     }
     free(p->workers);
     free(p->worker_args);
@@ -635,20 +667,32 @@ static void native_scratch_close_locked(NativeScratchObject *p) {
 
 static void NativeScratch_dealloc(NativeScratchObject *self) {
 #ifndef _WIN32
+    const int same_pid = (self->owner_pid == getpid());
     if (self->op_mu_init) {
-        Py_BEGIN_ALLOW_THREADS
-        pthread_mutex_lock(&self->op_mu);
-        native_scratch_close_locked(self);
-        pthread_mutex_unlock(&self->op_mu);
-        Py_END_ALLOW_THREADS
-        pthread_mutex_destroy(&self->op_mu);
+        if (pthread_mutex_trylock(&self->op_mu) == 0) {
+            uint32_t extra = self->lock_depth;
+            self->lock_depth = 0u;
+            Py_BEGIN_ALLOW_THREADS
+            native_scratch_close_locked(self);
+            for (uint32_t i = 0u; i <= extra; ++i) {
+                pthread_mutex_unlock(&self->op_mu);
+            }
+            Py_END_ALLOW_THREADS
+            if (same_pid) {
+                pthread_mutex_destroy(&self->op_mu);
+            }
+        } else {
+            native_scratch_close_locked(self);
+        }
         self->op_mu_init = 0;
     } else {
         native_scratch_close_locked(self);
     }
     if (self->pool_sync_init) {
-        pthread_cond_destroy(&self->pool_cv);
-        pthread_mutex_destroy(&self->pool_mu);
+        if (same_pid) {
+            pthread_cond_destroy(&self->pool_cv);
+            pthread_mutex_destroy(&self->pool_mu);
+        }
         self->pool_sync_init = 0;
     }
 #else
@@ -673,7 +717,7 @@ static void ocelot_py_mt_dispatch(
         task_fn(task_ctx, tid, n_threads);
     }
 #else
-    if (!p || n_threads == 1u || p->sync_only || p->worker_count < (n_threads - 1u)) {
+    if (!p || n_threads == 1u || p->sync_only || p->owner_pid != getpid() || p->worker_count < (n_threads - 1u)) {
         for (uint32_t tid = 0; tid < n_threads; ++tid) {
             task_fn(task_ctx, tid, n_threads);
         }
@@ -738,6 +782,8 @@ static PyObject *NativeScratch_new(PyTypeObject *type, PyObject *args, PyObject 
     p->max_threads = max_threads;
 
 #ifndef _WIN32
+    p->lock_depth = 0u;
+    p->owner_pid = getpid();
     if (init_recursive_mutex(&p->op_mu) != 0) {
         Py_DECREF(p);
         return PyErr_NoMemory();
@@ -839,6 +885,7 @@ static PyObject *NativeScratch_enter(NativeScratchObject *self, PyObject *Py_UNU
         pthread_mutex_unlock(&self->op_mu);
         return NULL;
     }
+    self->lock_depth += 1u;
 #endif
     Py_INCREF(self);
     return (PyObject *)self;
@@ -848,6 +895,17 @@ static PyObject *NativeScratch_exit(NativeScratchObject *self, PyObject *const *
     (void)args;
     (void)nargs;
 #ifndef _WIN32
+    if (pthread_mutex_trylock(&self->op_mu) != 0) {
+        PyErr_SetString(PyExc_RuntimeError, "NativeScratch.__exit__ called from non-owning thread");
+        return NULL;
+    }
+    if (self->lock_depth == 0u) {
+        pthread_mutex_unlock(&self->op_mu);
+        PyErr_SetString(PyExc_RuntimeError, "unbalanced NativeScratch.__exit__");
+        return NULL;
+    }
+    self->lock_depth -= 1u;
+    pthread_mutex_unlock(&self->op_mu);
     pthread_mutex_unlock(&self->op_mu);
 #endif
     Py_RETURN_FALSE;
@@ -1001,11 +1059,17 @@ static PyObject *py_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const *ar
     long long rc = (long long)OCELOT_OK;
     int overflow = 0;
 
+    int locked_scratch_mu = 0;
     Py_BEGIN_ALLOW_THREADS
 #ifndef _WIN32
     pthread_mutex_lock(&enc->mu);
     if (scratch) {
-        pthread_mutex_lock(&scratch->op_mu);
+        if (scratch->owner_pid == getpid()) {
+            pthread_mutex_lock(&scratch->op_mu);
+            locked_scratch_mu = 1;
+        } else if (pthread_mutex_trylock(&scratch->op_mu) == 0) {
+            locked_scratch_mu = 1;
+        }
     }
 #endif
     if (enc->closed || enc->poisoned || !enc->handle) {
@@ -1022,10 +1086,11 @@ static PyObject *py_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const *ar
             rc = (long long)st_fn((ocelot_encoder_t *)enc->handle, ptr, count);
         } else {
             uint32_t eff_threads = (count < (size_t)num_threads) ? (uint32_t)count : num_threads;
-            if (enc->ws_bytes > 0u && (size_t)eff_threads > (SIZE_MAX / enc->ws_bytes)) {
+            size_t aux = (size_t)(eff_threads - 1u);
+            if (enc->ws_bytes > 0u && aux > (SIZE_MAX / enc->ws_bytes)) {
                 overflow = 1;
             } else {
-                size_t need = enc->ws_bytes * (size_t)eff_threads;
+                size_t need = enc->ws_bytes * aux;
                 if (!scratch || scratch->closed || !scratch->arena_ptr ||
                     scratch->arena_bytes < need || scratch->max_threads < eff_threads) {
                     if (allow_need_scratch != 0u) {
@@ -1051,7 +1116,7 @@ static PyObject *py_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const *ar
         }
     }
 #ifndef _WIN32
-    if (scratch) {
+    if (locked_scratch_mu) {
         pthread_mutex_unlock(&scratch->op_mu);
     }
     pthread_mutex_unlock(&enc->mu);

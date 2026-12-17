@@ -188,29 +188,62 @@ static inline size_t ht_capacity_for(uint32_t max_items) noexcept {
     return cap;
 }
 
-/* Fast local hash for arena open-addressed key table (salted with per-session sip_item_k0) */
-static inline uint64_t hash_key_local(const uint8_t* key, uint32_t key_bytes, uint64_t salt) noexcept {
-    uint64_t h = salt ^ (static_cast<uint64_t>(key_bytes) * 0x9E3779B97F4A7C15ULL);
-    if (key_bytes == 4u) {
-        h ^= static_cast<uint64_t>(core_load_le32(key));
-    } else if (key_bytes == 8u) {
-        h ^= core_load_le64(key);
+/* Per-instance 128-bit CSPRNG local hash salt generator (`src/core/ocelot_dispatch.cpp`) [C1] */
+void ocelot_next_local_hash_salt(uint64_t& out_k0, uint64_t& out_k1) noexcept;
+
+static inline uint64_t core_rotl64_local(uint64_t x, unsigned r) noexcept {
+    return (x << r) | (x >> (64u - r));
+}
+
+static inline void sipround_local(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
+    v0 += v1; v1 = core_rotl64_local(v1, 13); v1 ^= v0; v0 = core_rotl64_local(v0, 32);
+    v2 += v3; v3 = core_rotl64_local(v3, 16); v3 ^= v2;
+    v0 += v3; v3 = core_rotl64_local(v3, 21); v3 ^= v0;
+    v2 += v1; v1 = core_rotl64_local(v1, 17); v1 ^= v2; v2 = core_rotl64_local(v2, 32);
+}
+
+/* Non-invertible 128-bit-keyed fixed-width SipHash-1-3 for local open-addressed key tables [C1] */
+__attribute__((always_inline)) static inline uint64_t hash_key_local(
+    const uint8_t* key,
+    uint32_t key_bytes,
+    uint64_t k0,
+    uint64_t k1) noexcept {
+    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
+    uint64_t v2 = 0x6c7967656e657261ULL ^ k0 ^ (static_cast<uint64_t>(key_bytes) << 56);
+    uint64_t v3 = 0x7465646279746573ULL ^ k1;
+    if (key_bytes == 8u) {
+        const uint64_t m0 = core_load_le64(key);
+        v3 ^= m0; sipround_local(v0, v1, v2, v3); v0 ^= m0;
+    } else if (key_bytes == 4u) {
+        const uint64_t m0 = static_cast<uint64_t>(core_load_le32(key));
+        v3 ^= m0; sipround_local(v0, v1, v2, v3); v0 ^= m0;
     } else if (key_bytes == 16u) {
-        h ^= core_load_le64(key);
-        h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        h ^= core_load_le64(key + 8);
+        const uint64_t m0 = core_load_le64(key);
+        const uint64_t m1 = core_load_le64(key + 8u);
+        v3 ^= m0; sipround_local(v0, v1, v2, v3); v0 ^= m0;
+        v3 ^= m1; sipround_local(v0, v1, v2, v3); v0 ^= m1;
     } else {
-        for (uint32_t off = 0; off < 32u; off += 8u) {
-            h ^= core_load_le64(key + off);
-            h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        }
+        const uint64_t m0 = core_load_le64(key);
+        const uint64_t m1 = core_load_le64(key + 8u);
+        const uint64_t m2 = core_load_le64(key + 16u);
+        const uint64_t m3 = core_load_le64(key + 24u);
+        v3 ^= m0; sipround_local(v0, v1, v2, v3); v0 ^= m0;
+        v3 ^= m1; sipround_local(v0, v1, v2, v3); v0 ^= m1;
+        v3 ^= m2; sipround_local(v0, v1, v2, v3); v0 ^= m2;
+        v3 ^= m3; sipround_local(v0, v1, v2, v3); v0 ^= m3;
     }
-    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
-    return h ^ (h >> 31);
+    v2 ^= 0xFFULL;
+    sipround_local(v0, v1, v2, v3);
+    sipround_local(v0, v1, v2, v3);
+    sipround_local(v0, v1, v2, v3);
+    return v0 ^ v1 ^ v2 ^ v3;
 }
 
 /* Open-addressed dense key set living entirely in caller arena (-1 = empty, -2 = tombstone) */
 struct ArenaKeySet {
+    static constexpr size_t kMaxProbeLimit = 256u;
+
     uint8_t* key_store;
     int32_t* slots;
     uint32_t max_keys;
@@ -218,37 +251,86 @@ struct ArenaKeySet {
     uint32_t tombstones;
     uint32_t key_bytes;
     size_t   slot_mask;
-    uint64_t hash_salt;
+    uint64_t hash_salt_k0;
+    uint64_t hash_salt_k1;
+    size_t   max_probe_seen;
+    bool     emergency_resalted;
+
+    __attribute__((always_inline)) inline void init_random_salt() noexcept {
+        ocelot_next_local_hash_salt(hash_salt_k0, hash_salt_k1);
+        max_probe_seen = 0u;
+        emergency_resalted = false;
+    }
 
     __attribute__((always_inline)) inline void clear() noexcept {
         num_keys = 0u;
         tombstones = 0u;
+        max_probe_seen = 0u;
         if (slots && slot_mask > 0u) {
             const size_t cap = slot_mask + 1u;
             for (size_t i = 0; i < cap; ++i) slots[i] = -1;
         }
     }
 
-    __attribute__((always_inline)) inline void reindex_retained(uint64_t new_salt) noexcept {
-        hash_salt = new_salt;
-        tombstones = 0u;
-        if (!slots || slot_mask == 0u) return;
-        const size_t cap = slot_mask + 1u;
-        for (size_t i = 0; i < cap; ++i) slots[i] = -1;
-        for (uint32_t idx = 0; idx < num_keys; ++idx) {
-            const uint8_t* kp = key_store + static_cast<size_t>(idx) * key_bytes;
-            size_t pos = static_cast<size_t>(hash_key_local(kp, key_bytes, hash_salt)) & slot_mask;
-            while (slots[pos] >= 0) {
-                pos = (pos + 1u) & slot_mask;
-            }
-            slots[pos] = static_cast<int32_t>(idx);
+    __attribute__((always_inline)) inline bool reindex_retained(uint64_t new_k0, uint64_t new_k1) noexcept {
+        if (!slots || slot_mask == 0u) {
+            hash_salt_k0 = new_k0;
+            hash_salt_k1 = new_k1;
+            tombstones = 0u;
+            max_probe_seen = 0u;
+            return true;
         }
+        const size_t cap = slot_mask + 1u;
+        uint64_t try_k0 = new_k0;
+        uint64_t try_k1 = new_k1;
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (size_t i = 0; i < cap; ++i) slots[i] = -1;
+            size_t new_max_p = 0u;
+            bool exceeded = false;
+            for (uint32_t idx = 0; idx < num_keys; ++idx) {
+                const uint8_t* kp = key_store + static_cast<size_t>(idx) * key_bytes;
+                size_t pos = static_cast<size_t>(hash_key_local(kp, key_bytes, try_k0, try_k1)) & slot_mask;
+                size_t probes = 0u;
+                while (slots[pos] >= 0) {
+                    if (++probes > kMaxProbeLimit && pass == 0u) {
+                        exceeded = true;
+                        break;
+                    }
+                    pos = (pos + 1u) & slot_mask;
+                }
+                if (exceeded) break;
+                if (probes > new_max_p) new_max_p = probes;
+                slots[pos] = static_cast<int32_t>(idx);
+            }
+            if (!exceeded) {
+                hash_salt_k0 = try_k0;
+                hash_salt_k1 = try_k1;
+                tombstones = 0u;
+                max_probe_seen = new_max_p;
+                return (pass == 0u);
+            }
+            if (try_k0 == hash_salt_k0 && try_k1 == hash_salt_k1) {
+                return false;
+            }
+            try_k0 = hash_salt_k0;
+            try_k1 = hash_salt_k1;
+        }
+        return false;
     }
 
-    __attribute__((always_inline)) inline int32_t find(const uint8_t* key) const noexcept {
+    __attribute__((always_inline)) inline void reindex_retained() noexcept {
+        (void)reindex_retained(hash_salt_k0, hash_salt_k1);
+    }
+
+    __attribute__((always_inline)) inline uint64_t hash_of(const uint8_t* key) const noexcept {
+        return hash_key_local(key, key_bytes, hash_salt_k0, hash_salt_k1);
+    }
+
+    __attribute__((always_inline)) inline int32_t find_with_hash(const uint8_t* key, uint64_t h) const noexcept {
         if (!slots || num_keys == 0u) return -1;
-        size_t pos = static_cast<size_t>(hash_key_local(key, key_bytes, hash_salt)) & slot_mask;
-        for (;;) {
+        size_t pos = static_cast<size_t>(h) & slot_mask;
+        const size_t limit = (max_probe_seen < slot_mask) ? max_probe_seen : slot_mask;
+        for (size_t probes = 0u; probes <= limit; ++probes) {
             const int32_t v = slots[pos];
             if (v == -1) return -1;
             if (v >= 0) {
@@ -257,46 +339,98 @@ struct ArenaKeySet {
             }
             pos = (pos + 1u) & slot_mask;
         }
+        return -1;
+    }
+
+    __attribute__((always_inline)) inline int32_t find(const uint8_t* key) const noexcept {
+        if (!slots || num_keys == 0u) return -1;
+        return find_with_hash(key, hash_of(key));
+    }
+
+    __attribute__((always_inline)) inline bool contains_with_hash(const uint8_t* key, uint64_t h) const noexcept {
+        return find_with_hash(key, h) >= 0;
     }
 
     __attribute__((always_inline)) inline bool contains(const uint8_t* key) const noexcept {
         return find(key) >= 0;
     }
 
-    __attribute__((always_inline)) inline ocelot_status_t insert(const uint8_t* key, uint32_t* out_idx = nullptr) noexcept {
+    __attribute__((always_inline)) inline ocelot_status_t insert_with_hash(
+        const uint8_t* key,
+        uint64_t h_init,
+        uint32_t* out_idx = nullptr) noexcept {
         if (num_keys >= max_keys || !slots) return OCELOT_CAPACITY;
-        /* Rehash clean if tombstones accumulated during heavy churn */
         if ((static_cast<size_t>(num_keys) + static_cast<size_t>(tombstones)) * 4u >= (slot_mask + 1u) * 3u &&
             tombstones > 0u) {
-            reindex_retained(hash_salt);
+            reindex_retained();
         }
-        size_t pos = static_cast<size_t>(hash_key_local(key, key_bytes, hash_salt)) & slot_mask;
-        size_t first_tomb = SIZE_MAX;
-        for (;;) {
-            const int32_t v = slots[pos];
-            if (v == -1) {
-                const size_t dst_slot = (first_tomb != SIZE_MAX) ? first_tomb : pos;
-                if (first_tomb != SIZE_MAX) --tombstones;
-                const uint32_t idx = num_keys++;
-                memcpy(key_store + static_cast<size_t>(idx) * key_bytes, key, key_bytes);
-                slots[dst_slot] = static_cast<int32_t>(idx);
-                if (out_idx) *out_idx = idx;
-                return OCELOT_OK;
+        for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+            const uint64_t h = (attempt == 0u) ? h_init : hash_of(key);
+            size_t pos = static_cast<size_t>(h) & slot_mask;
+            size_t first_tomb = SIZE_MAX;
+            size_t tomb_probes = 0u;
+            const size_t max_steps = (kMaxProbeLimit < slot_mask) ? kMaxProbeLimit : slot_mask;
+            bool cap_hit = false;
+            for (size_t probes = 0u;; ++probes) {
+                const int32_t v = slots[pos];
+                if (v == -1) {
+                    const size_t dst_slot = (first_tomb != SIZE_MAX) ? first_tomb : pos;
+                    const size_t placed_dist = (first_tomb != SIZE_MAX) ? tomb_probes : probes;
+                    if (first_tomb != SIZE_MAX) --tombstones;
+                    const uint32_t idx = num_keys++;
+                    memcpy(key_store + static_cast<size_t>(idx) * key_bytes, key, key_bytes);
+                    slots[dst_slot] = static_cast<int32_t>(idx);
+                    if (placed_dist > max_probe_seen) max_probe_seen = placed_dist;
+                    if (out_idx) *out_idx = idx;
+                    return OCELOT_OK;
+                }
+                if (v == -2) {
+                    if (first_tomb == SIZE_MAX) {
+                        first_tomb = pos;
+                        tomb_probes = probes;
+                    } else if (probes >= max_probe_seen) {
+                        /* No live duplicate can sit farther than max_probe_seen from its home slot */
+                        --tombstones;
+                        const uint32_t idx = num_keys++;
+                        memcpy(key_store + static_cast<size_t>(idx) * key_bytes, key, key_bytes);
+                        slots[first_tomb] = static_cast<int32_t>(idx);
+                        if (tomb_probes > max_probe_seen) max_probe_seen = tomb_probes;
+                        if (out_idx) *out_idx = idx;
+                        return OCELOT_OK;
+                    }
+                } else {
+                    const uint8_t* cand = key_store + static_cast<size_t>(v) * key_bytes;
+                    if (memcmp(cand, key, key_bytes) == 0) return OCELOT_DUPLICATE_KEY;
+                }
+                if (probes >= max_steps) {
+                    cap_hit = true;
+                    break;
+                }
+                pos = (pos + 1u) & slot_mask;
             }
-            if (v == -2) {
-                if (first_tomb == SIZE_MAX) first_tomb = pos;
-            } else {
-                const uint8_t* cand = key_store + static_cast<size_t>(v) * key_bytes;
-                if (memcmp(cand, key, key_bytes) == 0) return OCELOT_DUPLICATE_KEY;
+            if (cap_hit && attempt == 0u && !emergency_resalted) {
+                emergency_resalted = true;
+                uint64_t nk0 = 0ULL, nk1 = 0ULL;
+                ocelot_next_local_hash_salt(nk0, nk1);
+                if (reindex_retained(nk0, nk1)) {
+                    continue;
+                }
             }
-            pos = (pos + 1u) & slot_mask;
+            return OCELOT_CORRUPT;
         }
+        return OCELOT_CORRUPT;
+    }
+
+    __attribute__((always_inline)) inline ocelot_status_t insert(const uint8_t* key, uint32_t* out_idx = nullptr) noexcept {
+        if (num_keys >= max_keys || !slots) return OCELOT_CAPACITY;
+        return insert_with_hash(key, hash_of(key), out_idx);
     }
 
     __attribute__((always_inline)) inline ocelot_status_t erase(const uint8_t* key) noexcept {
         if (!slots || num_keys == 0u) return OCELOT_MISSING_KEY;
-        size_t pos = static_cast<size_t>(hash_key_local(key, key_bytes, hash_salt)) & slot_mask;
-        for (;;) {
+        size_t pos = static_cast<size_t>(hash_key_local(key, key_bytes, hash_salt_k0, hash_salt_k1)) & slot_mask;
+        const size_t limit = (max_probe_seen < slot_mask) ? max_probe_seen : slot_mask;
+        for (size_t probes = 0u; probes <= limit; ++probes) {
             const int32_t v = slots[pos];
             if (v == -1) return OCELOT_MISSING_KEY;
             if (v >= 0) {
@@ -311,8 +445,9 @@ struct ArenaKeySet {
                         const uint8_t* last_k = key_store + static_cast<size_t>(last_idx) * key_bytes;
                         memcpy(dst_k, last_k, key_bytes);
                         /* Update slot pointing to last_idx -> del_idx */
-                        size_t lpos = static_cast<size_t>(hash_key_local(dst_k, key_bytes, hash_salt)) & slot_mask;
-                        for (;;) {
+                        size_t lpos = static_cast<size_t>(
+                            hash_key_local(dst_k, key_bytes, hash_salt_k0, hash_salt_k1)) & slot_mask;
+                        for (size_t lp = 0u; lp <= slot_mask; ++lp) {
                             if (slots[lpos] == static_cast<int32_t>(last_idx)) {
                                 slots[lpos] = static_cast<int32_t>(del_idx);
                                 break;
@@ -326,6 +461,7 @@ struct ArenaKeySet {
             }
             pos = (pos + 1u) & slot_mask;
         }
+        return OCELOT_MISSING_KEY;
     }
 };
 
@@ -445,6 +581,13 @@ struct alignas(64) ocelot_decoder_t {
     uint32_t                          init_max_cells;
     uint32_t                          init_max_diff;
     size_t                            init_cell_arena_bytes;
+
+    uint32_t                          pair_peels_applied;
+    uint32_t                          first_pair_cell;
+    uint32_t                          banned_pair_cell;
+    uint32_t                          last_undo_rx_cells;
+    uint32_t                          max_peeled_seen;
+    uint32_t                          frames_since_progress;
 
     bool                              anchor_received;
     bool                              peel_started;

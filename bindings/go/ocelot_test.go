@@ -516,3 +516,31 @@ func TestResetReducedMaxCellsAndSmallMT(t *testing.T) {
 		t.Fatalf("IngestBatchMT after Reset(64->32) failed: %v", err)
 	}
 }
+
+
+func TestC8StatefulMtScratchSizing(t *testing.T) {
+	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 1_000_000, 2048, 1024)
+	ws, err := cfg.EncoderWorkspaceBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws <= 15_000_000 {
+		t.Fatalf("expected stateful encoder workspace > 15 MB, got %d", ws)
+	}
+	mt1, err := cfg.EncoderMtScratchBytes(1)
+	if err != nil || mt1 != 0 {
+		t.Fatalf("EncoderMtScratchBytes(1) = (%d, %v), want (0, nil)", mt1, err)
+	}
+	mt8, err := cfg.EncoderMtScratchBytes(8)
+	if err != nil || mt8 != 518784 {
+		t.Fatalf("EncoderMtScratchBytes(8) = (%d, %v), want (518784, nil)", mt8, err)
+	}
+	scratch, err := ocelot.NewMtScratch(cfg, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scratch.Close()
+	if scratch.ByteLen() != mt8 {
+		t.Fatalf("scratch.ByteLen() = %d, want %d", scratch.ByteLen(), mt8)
+	}
+}

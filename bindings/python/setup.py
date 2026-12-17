@@ -1,4 +1,4 @@
-"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot.so (exact 30 OCELOT_1.0 exports)."""
+"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot.so (exact 31 OCELOT_1.0 exports)."""
 import os
 import pathlib
 import platform

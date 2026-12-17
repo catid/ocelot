@@ -1,5 +1,5 @@
 /*
- * Strict C99 Public ABI & 30-Symbol Link Verification Test (`-std=c99 -Wall -Wextra -Wpedantic -Werror`)
+ * Strict C99 Public ABI & 31-Symbol Link Verification Test (`-std=c99 -Wall -Wextra -Wpedantic -Werror`)
  */
 
 #include <ocelot.h>
@@ -51,8 +51,8 @@ int main(void) {
     CHECK(offsetof(ocelot_wire_cont_header_t, session_tag32) == 8u);
     CHECK(offsetof(ocelot_wire_cont_header_t, cell_start) == 12u);
 
-    /* 2. Reference all 30 OCELOT_1.0 symbols so linker verifies every versioned export */
-    const void *fn_ptrs[30];
+    /* 2. Reference all 31 OCELOT_1.0 symbols so linker verifies every versioned export */
+    const void *fn_ptrs[31];
     fn_ptrs[0]  = (const void *)(uintptr_t)&ocelot_api_version;
     fn_ptrs[1]  = (const void *)(uintptr_t)&ocelot_status_string;
     fn_ptrs[2]  = (const void *)(uintptr_t)&ocelot_active_isa;
@@ -60,30 +60,31 @@ int main(void) {
     fn_ptrs[4]  = (const void *)(uintptr_t)&ocelot_recommended_max_diff;
     fn_ptrs[5]  = (const void *)(uintptr_t)&ocelot_workspace_alignment;
     fn_ptrs[6]  = (const void *)(uintptr_t)&ocelot_encoder_workspace_bytes;
-    fn_ptrs[7]  = (const void *)(uintptr_t)&ocelot_decoder_workspace_bytes;
-    fn_ptrs[8]  = (const void *)(uintptr_t)&ocelot_pinsketch_workspace_bytes;
-    fn_ptrs[9]  = (const void *)(uintptr_t)&ocelot_encoder_init;
-    fn_ptrs[10] = (const void *)(uintptr_t)&ocelot_encoder_reset;
-    fn_ptrs[11] = (const void *)(uintptr_t)&ocelot_encoder_ingest_batch;
-    fn_ptrs[12] = (const void *)(uintptr_t)&ocelot_encoder_ingest_batch_mt;
-    fn_ptrs[13] = (const void *)(uintptr_t)&ocelot_encoder_add_key;
-    fn_ptrs[14] = (const void *)(uintptr_t)&ocelot_encoder_remove_key;
-    fn_ptrs[15] = (const void *)(uintptr_t)&ocelot_encoder_merge_partial;
-    fn_ptrs[16] = (const void *)(uintptr_t)&ocelot_encoder_emit_cells;
-    fn_ptrs[17] = (const void *)(uintptr_t)&ocelot_encoder_emit_packet0;
-    fn_ptrs[18] = (const void *)(uintptr_t)&ocelot_decoder_init;
-    fn_ptrs[19] = (const void *)(uintptr_t)&ocelot_decoder_reset;
-    fn_ptrs[20] = (const void *)(uintptr_t)&ocelot_decoder_ingest_local_batch;
-    fn_ptrs[21] = (const void *)(uintptr_t)&ocelot_decoder_ingest_remote_frame;
-    fn_ptrs[22] = (const void *)(uintptr_t)&ocelot_decoder_try_packet0;
-    fn_ptrs[23] = (const void *)(uintptr_t)&ocelot_decoder_step_peel;
-    fn_ptrs[24] = (const void *)(uintptr_t)&ocelot_decoder_try_s3_escape;
-    fn_ptrs[25] = (const void *)(uintptr_t)&ocelot_decoder_diff_counts;
-    fn_ptrs[26] = (const void *)(uintptr_t)&ocelot_decoder_extract_diff;
-    fn_ptrs[27] = (const void *)(uintptr_t)&ocelot_wire_header_encode;
-    fn_ptrs[28] = (const void *)(uintptr_t)&ocelot_wire_header_decode;
-    fn_ptrs[29] = (const void *)(uintptr_t)&ocelot_frame_bytes_bound;
-    for (size_t i = 0; i < 30u; ++i) {
+    fn_ptrs[7]  = (const void *)(uintptr_t)&ocelot_encoder_mt_scratch_bytes;
+    fn_ptrs[8]  = (const void *)(uintptr_t)&ocelot_decoder_workspace_bytes;
+    fn_ptrs[9]  = (const void *)(uintptr_t)&ocelot_pinsketch_workspace_bytes;
+    fn_ptrs[10] = (const void *)(uintptr_t)&ocelot_encoder_init;
+    fn_ptrs[11] = (const void *)(uintptr_t)&ocelot_encoder_reset;
+    fn_ptrs[12] = (const void *)(uintptr_t)&ocelot_encoder_ingest_batch;
+    fn_ptrs[13] = (const void *)(uintptr_t)&ocelot_encoder_ingest_batch_mt;
+    fn_ptrs[14] = (const void *)(uintptr_t)&ocelot_encoder_add_key;
+    fn_ptrs[15] = (const void *)(uintptr_t)&ocelot_encoder_remove_key;
+    fn_ptrs[16] = (const void *)(uintptr_t)&ocelot_encoder_merge_partial;
+    fn_ptrs[17] = (const void *)(uintptr_t)&ocelot_encoder_emit_cells;
+    fn_ptrs[18] = (const void *)(uintptr_t)&ocelot_encoder_emit_packet0;
+    fn_ptrs[19] = (const void *)(uintptr_t)&ocelot_decoder_init;
+    fn_ptrs[20] = (const void *)(uintptr_t)&ocelot_decoder_reset;
+    fn_ptrs[21] = (const void *)(uintptr_t)&ocelot_decoder_ingest_local_batch;
+    fn_ptrs[22] = (const void *)(uintptr_t)&ocelot_decoder_ingest_remote_frame;
+    fn_ptrs[23] = (const void *)(uintptr_t)&ocelot_decoder_try_packet0;
+    fn_ptrs[24] = (const void *)(uintptr_t)&ocelot_decoder_step_peel;
+    fn_ptrs[25] = (const void *)(uintptr_t)&ocelot_decoder_try_s3_escape;
+    fn_ptrs[26] = (const void *)(uintptr_t)&ocelot_decoder_diff_counts;
+    fn_ptrs[27] = (const void *)(uintptr_t)&ocelot_decoder_extract_diff;
+    fn_ptrs[28] = (const void *)(uintptr_t)&ocelot_wire_header_encode;
+    fn_ptrs[29] = (const void *)(uintptr_t)&ocelot_wire_header_decode;
+    fn_ptrs[30] = (const void *)(uintptr_t)&ocelot_frame_bytes_bound;
+    for (size_t i = 0; i < 31u; ++i) {
         CHECK(fn_ptrs[i] != NULL);
     }
 
@@ -168,6 +169,6 @@ int main(void) {
         CHECK(memcmp(&dec, &sentinel, sizeof(sentinel)) == 0 && bad_hbytes == 777u);
     }
 
-    printf("test_c99_abi: 30/30 OCELOT_1.0 symbols & wire header KATs PASS\n");
+    printf("test_c99_abi: 31/31 OCELOT_1.0 symbols & wire header KATs PASS\n");
     return 0;
 }

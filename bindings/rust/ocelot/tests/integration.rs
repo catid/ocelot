@@ -163,7 +163,7 @@ fn mt_scratch_reuse_and_default_flag_parity() {
     // P0-11: Reusable caller-owned MtScratch & internal reserve_mt_scratch
     let mut scratch = ocelot::MtScratch::new(cfg, 4).unwrap();
     assert_eq!(scratch.max_threads(), 4);
-    assert!(scratch.byte_len() >= cfg.encoder_workspace_bytes().unwrap() * 4);
+    assert!(scratch.byte_len() >= cfg.encoder_mt_scratch_bytes(4).unwrap());
 
     let mut keys = Vec::with_capacity(200 * 8);
     for i in 1u64..=200 {
@@ -196,4 +196,17 @@ fn mt_scratch_reuse_and_default_flag_parity() {
     let mut dec = Decoder::new(cfg).unwrap();
     let err = dec.ingest_remote_frame(&[]).unwrap_err();
     assert_eq!(err.code(), ocelot_sys::OCELOT_INCOMPLETE);
+}
+
+
+#[test]
+fn c8_stateful_mt_scratch_bytes_255x_reduction() {
+    let cfg = Config::new(Profile::Pair3_21B, 8, 1_000_000, 2048, 1024).unwrap();
+    let ws = cfg.encoder_workspace_bytes().unwrap();
+    assert!(ws > 15_000_000);
+    assert_eq!(cfg.encoder_mt_scratch_bytes(1).unwrap(), 0);
+    let mt8 = cfg.encoder_mt_scratch_bytes(8).unwrap();
+    assert_eq!(mt8, 518784);
+    let scratch = ocelot::MtScratch::new(cfg, 8).unwrap();
+    assert_eq!(scratch.byte_len(), mt8);
 }

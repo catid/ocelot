@@ -8,6 +8,7 @@ OCELOT_1.0 {
 
         ocelot_workspace_alignment;
         ocelot_encoder_workspace_bytes;
+        ocelot_encoder_mt_scratch_bytes;
         ocelot_decoder_workspace_bytes;
         ocelot_pinsketch_workspace_bytes;
 

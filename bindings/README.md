@@ -1,6 +1,6 @@
 # Ocelot Language Bindings (`bindings/{rust,go,python}/`)
 
-Self-contained bindings for **`catid/ocelot` (`OCELOT_1.0`, exact `30/30` C99 ABI exports)** with **zero** Rust/Go/Python manifests in the repository root and strict per-TU baseline ISA isolation (`-fno-exceptions -fno-rtti -fno-lto`, `-mno-mmx -mno-sse -mno-sse2 ...` on core/scalar TUs, automatic optional detection of `src/kernels/ocelot_kernels_*.cpp` SIMD TUs).
+Self-contained bindings for **`catid/ocelot` (`OCELOT_1.0`, exact `31/31` C99 ABI exports)** with **zero** Rust/Go/Python manifests in the repository root and strict per-TU baseline ISA isolation (`-fno-exceptions -fno-rtti -fno-lto`, `-mno-mmx -mno-sse -mno-sse2 ...` on core/scalar TUs, automatic optional detection of `src/kernels/ocelot_kernels_*.cpp` SIMD TUs).
 
 ## Rust (`bindings/rust/`)
 
@@ -28,7 +28,7 @@ go run ./cmd/demo
 
 ## Python (`bindings/python/`)
 
-Self-contained `setuptools` shared extension (`-fvisibility=hidden -Wl,--version-script=cmake/ocelot.map`, exact `30/30` `@@OCELOT_1.0` exports) + `ctypes` safe wrapper:
+Self-contained `setuptools` shared extension (`-fvisibility=hidden -Wl,--version-script=cmake/ocelot.map`, exact `31/31` `@@OCELOT_1.0` exports) + `ctypes` safe wrapper:
 
 ```bash
 cd bindings/python

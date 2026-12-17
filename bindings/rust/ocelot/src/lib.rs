@@ -1,4 +1,4 @@
-//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0`, all 30 exports).
+//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0`, all 31 exports).
 //!
 //! All workspaces are 64-byte aligned, owned by RAII [`Encoder`] / [`Decoder`] / [`MtScratch`]
 //! handles, and freed deterministically on [`Drop`]. All handle types implement [`Send`] and
@@ -282,6 +282,16 @@ impl Config {
     pub fn encoder_workspace_bytes(&self) -> Result<usize> {
         let mut out = 0usize;
         check(unsafe { sys::ocelot_encoder_workspace_bytes(&self.raw, &mut out) })?;
+        Ok(out)
+    }
+
+    /// Required 64-byte-aligned MT scratch bytes for `num_threads` workers (`0` for `1` thread;
+    /// scales strictly with `max_cells` rather than `max_keys` on stateful encoders).
+    pub fn encoder_mt_scratch_bytes(&self, num_threads: u32) -> Result<usize> {
+        let mut out = 0usize;
+        check(unsafe {
+            sys::ocelot_encoder_mt_scratch_bytes(&self.raw, num_threads, &mut out)
+        })?;
         Ok(out)
     }
 
@@ -613,14 +623,11 @@ impl MtScratch {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
-        let ws = config.encoder_workspace_bytes()?;
-        Self::from_ws(ws, max_threads)
+        let total = config.encoder_mt_scratch_bytes(max_threads)?;
+        Self::from_bytes(total, max_threads)
     }
 
-    fn from_ws(ws: usize, max_threads: u32) -> Result<Self> {
-        let total = ws.checked_mul(max_threads as usize).ok_or(Error {
-            code: sys::OCELOT_INVALID_SIZE,
-        })?;
+    fn from_bytes(total: usize, max_threads: u32) -> Result<Self> {
         let arena = AlignedArena::new(total, workspace_alignment())?;
         let pool = PersistentWorkerPool::new(max_threads);
         Ok(Self {
@@ -649,7 +656,7 @@ pub struct Encoder {
     handle: NonNull<sys::ocelot_encoder_t>,
     _arena: AlignedArena,
     config: Config,
-    ws_bytes: usize,
+    mt_unit_bytes: usize,
     mt_scratch: Option<MtScratch>,
 }
 
@@ -661,6 +668,7 @@ impl Encoder {
     /// Allocates a 64-byte-aligned workspace and initializes an encoder.
     pub fn new(config: Config) -> Result<Self> {
         let ws = config.encoder_workspace_bytes()?;
+        let mt_unit = config.encoder_mt_scratch_bytes(2)?;
         let align = workspace_alignment();
         let mut arena = AlignedArena::new(ws, align)?;
         let mut raw_ptr: *mut sys::ocelot_encoder_t = core::ptr::null_mut();
@@ -674,7 +682,7 @@ impl Encoder {
             handle,
             _arena: arena,
             config,
-            ws_bytes: ws,
+            mt_unit_bytes: mt_unit,
             mt_scratch: None,
         })
     }
@@ -689,8 +697,8 @@ impl Encoder {
             });
         }
         let need = self
-            .ws_bytes
-            .checked_mul(max_threads as usize)
+            .mt_unit_bytes
+            .checked_mul((max_threads - 1) as usize)
             .ok_or(Error {
                 code: sys::OCELOT_INVALID_SIZE,
             })?;
@@ -699,19 +707,20 @@ impl Encoder {
             .as_ref()
             .is_some_and(|s| s.arena.len() >= need && s.max_threads >= max_threads);
         if !enough {
-            self.mt_scratch = Some(MtScratch::from_ws(self.ws_bytes, max_threads)?);
+            self.mt_scratch = Some(MtScratch::from_bytes(need, max_threads)?);
         }
         Ok(())
     }
 
     /// Resets the encoder (optionally retaining ingested keys when `keep_keys` is `true`).
     pub fn reset(&mut self, config: Config, keep_keys: bool) -> Result<()> {
-        let new_ws = config.encoder_workspace_bytes()?;
+        let _new_ws = config.encoder_workspace_bytes()?;
+        let new_mt_unit = config.encoder_mt_scratch_bytes(2)?;
         check(unsafe {
             sys::ocelot_encoder_reset(self.handle.as_ptr(), config.as_raw(), u32::from(keep_keys))
         })?;
         self.config = config;
-        self.ws_bytes = new_ws;
+        self.mt_unit_bytes = new_mt_unit;
         Ok(())
     }
 
@@ -762,8 +771,8 @@ impl Encoder {
         }
         let eff_threads = num_threads.min(u32::try_from(count).unwrap_or(u32::MAX));
         let need = self
-            .ws_bytes
-            .checked_mul(eff_threads as usize)
+            .mt_unit_bytes
+            .checked_mul((eff_threads - 1) as usize)
             .ok_or(Error {
                 code: sys::OCELOT_INVALID_SIZE,
             })?;

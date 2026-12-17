@@ -30,9 +30,10 @@ FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = frozenset({
     "ocelot_active_isa",
     "ocelot_config_init",
     "ocelot_recommended_max_diff",
-    # Checked Workspace Sizing (4)
+    # Checked Workspace Sizing (5)
     "ocelot_workspace_alignment",
     "ocelot_encoder_workspace_bytes",
+    "ocelot_encoder_mt_scratch_bytes",
     "ocelot_decoder_workspace_bytes",
     "ocelot_pinsketch_workspace_bytes",
     # Encoder Lifecycle, Live Maintenance & MT Slab Build (9)
@@ -61,7 +62,7 @@ FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = frozenset({
     "ocelot_frame_bytes_bound",
 })
 
-if len(FROZEN_OCELOT_1_0_EXPORTS) != 30:
+if len(FROZEN_OCELOT_1_0_EXPORTS) != 31:
     raise RuntimeError(f"Corrupted FROZEN_OCELOT_1_0_EXPORTS count: {len(FROZEN_OCELOT_1_0_EXPORTS)}")
 
 # ============================================================================
@@ -213,7 +214,7 @@ READELF_VERDEF_RE = re.compile(
     r"Rev:\s+\d+\s+Flags:\s+(\S+)\s+Index:\s+(\d+)\s+Cnt:\s+(\d+)\s+Name:\s+(\S+)"
 )
 READELF_VERSYM_ROW_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s*(.*)$")
-READELF_VERSYM_ENTRY_RE = re.compile(r"(\d+)(h?)\s*\(([^)]*)\)")
+READELF_VERSYM_ENTRY_RE = re.compile(r"([0-9a-fA-F]+)(h?)\s*\(([^)]*)\)")
 
 ALLOWED_CXA_UNDEF = frozenset({"__cxa_finalize", "__cxa_atexit"})
 FORBIDDEN_SHARED_UNDEF_EXACT = frozenset({
@@ -1169,7 +1170,7 @@ def parse_shared_readelf(
                 base_idx = int(mr.group(1), 16)
                 for offset, me in enumerate(READELF_VERSYM_ENTRY_RE.finditer(mr.group(2))):
                     versym[base_idx + offset] = (
-                        int(me.group(1)),
+                        int(me.group(1), 16),
                         me.group(2) == "h",
                         me.group(3).strip(),
                     )
@@ -1285,7 +1286,7 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     errors.extend(map_errs)
     if exp_map != FROZEN_OCELOT_1_0_EXPORTS:
         errors.append(
-            f"{map_path}: OCELOT_1.0 manifest drift vs frozen 30-symbol ABI! "
+            f"{map_path}: OCELOT_1.0 manifest drift vs frozen 31-symbol ABI! "
             f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - exp_map)}, "
             f"extra={sorted(exp_map - FROZEN_OCELOT_1_0_EXPORTS)}"
         )
@@ -1293,7 +1294,7 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     hdr_syms = parse_header_c_exports(hdr_path)
     if hdr_syms != FROZEN_OCELOT_1_0_EXPORTS:
         errors.append(
-            f"{hdr_path}: OCELOT_1.0 header drift vs frozen 30-symbol ABI! "
+            f"{hdr_path}: OCELOT_1.0 header drift vs frozen 31-symbol ABI! "
             f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - hdr_syms)}, "
             f"extra={sorted(hdr_syms - FROZEN_OCELOT_1_0_EXPORTS)}"
         )
@@ -1955,7 +1956,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_selftest()
 
     ap = argparse.ArgumentParser(
-        description="Audit Ocelot 7-ISA per-TU isolation, .su stack ceiling, Hooks-OFF, linked ELFs & 30-symbol OCELOT_1.0 ABI."
+        description="Audit Ocelot 7-ISA per-TU isolation, .su stack ceiling, Hooks-OFF, linked ELFs & 31-symbol OCELOT_1.0 ABI."
     )
     ap.add_argument("build_dir_pos", nargs="?", type=Path, help="Optional positional CMake build directory.")
     ap.add_argument("--build-dir", default=None, type=Path, help="CMake build directory.")
@@ -1988,7 +1989,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             "PASS: audit_isa.py 7-ISA (x86-64/ARMv8.0-A/ARM64-PMULL/WASM-SIMD128), EVEX/VEX/opmask, "
             "ZMM/Q-spill, pure-binary GFNI, .su stack ceiling, linked-ELF, @rsp/-march=native & "
-            "frozen 30-export OCELOT_1.0 ELF/Mach-O ABI self-tests passed."
+            "frozen 31-export OCELOT_1.0 ELF/Mach-O ABI self-tests passed."
         )
         return 0
 
@@ -2155,7 +2156,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if verified_hooks > 0:
         parts.append(f"hooks-off verified ({verified_hooks} artifact(s))")
     if verified_shared:
-        parts.append(f"shared-lib ABI verified ({n_exports}/30 @@OCELOT_1.0 exports)")
+        parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_OCELOT_1_0_EXPORTS)} @@OCELOT_1.0 exports)")
     if verified_linked > 0:
         parts.append(f"linked-ELF per-symbol ISA verified ({verified_linked} binary/binaries)")
 

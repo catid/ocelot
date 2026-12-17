@@ -457,12 +457,17 @@ OCELOT_NOINLINE void prf_aesni(
         __m128i h0, h1, h2, h3;
         aes128_mmo_4x_xmm(ctx->aes_rk1, m0, m1, m2, m3, h0, h1, h2, h3);
         if (kb == 32u) {
+            const __m128i t0 = h0, t1 = h1, t2 = h2, t3 = h3;
             aes128_mmo_4x_xmm(ctx->aes_rk2,
-                              _mm_xor_si128(h0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + 16))),
-                              _mm_xor_si128(h1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + 16))),
-                              _mm_xor_si128(h2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + 16))),
-                              _mm_xor_si128(h3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + 16))),
+                              _mm_xor_si128(t0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + 16))),
+                              _mm_xor_si128(t1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + 16))),
+                              _mm_xor_si128(t2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + 16))),
+                              _mm_xor_si128(t3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + 16))),
                               h0, h1, h2, h3);
+            h0 = _mm_xor_si128(h0, t0);
+            h1 = _mm_xor_si128(h1, t1);
+            h2 = _mm_xor_si128(h2, t2);
+            h3 = _mm_xor_si128(h3, t3);
         }
         const __m128i hs[4] = {h0, h1, h2, h3};
         const uint8_t* ps[4] = {p0, p1, p2, p3};
@@ -530,7 +535,10 @@ OCELOT_NOINLINE void prf_aesni(
         const uint8_t* p = ptr + i * kb;
         const __m128i m0 = load1(p);
         __m128i hb = aes128_mmo_1x(ctx->aes_rk1, m0);
-        if (kb == 32u) hb = aes128_mmo_1x(ctx->aes_rk2, _mm_xor_si128(hb, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16))));
+        if (kb == 32u) {
+            const __m128i t0 = hb;
+            hb = _mm_xor_si128(aes128_mmo_1x(ctx->aes_rk2, _mm_xor_si128(t0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)))), t0);
+        }
         const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hb));
         const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hb, 8)));
         if (out_prng_lo) out_prng_lo[i] = h_lo;

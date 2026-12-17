@@ -147,7 +147,7 @@ void ocelot_prf_ctx_init(
  *                      `whitened_x0 = load_le64(p) ^ load_le64(hw)`.
  *          * For 32B (`m1 = p[16..31]`):
  *              `t0 = AES128_Enc(aes_rk1, m0) ^ m0`; `in1 = t0 ^ m1`;
- *              `H_item = AES128_Enc(aes_rk2, in1) ^ in1` -> `(h_lo, h_hi)` (LE)
+ *              `H_item = AES128_Enc(aes_rk2, in1) ^ m1` -> `(h_lo, h_hi)` (LE)
  *              `v0 = AES128_Enc(aes_rk_vtc, m0) ^ m0`; `vin1 = v0 ^ m1 ^ [kVtcChainXorLo, kVtcChainXorHi]`;
  *              `H_vtc  = AES128_Enc(aes_rk_vtc, vin1) ^ vin1` -> `(v_lo, v_hi)` (LE)
  *              `bw0 = p[8..23]`; `w0 = AES128_Enc(aes_rk_vtc, bw0) ^ bw0`;

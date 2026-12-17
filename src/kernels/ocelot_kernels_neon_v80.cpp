@@ -605,14 +605,17 @@ OCELOT_NOINLINE void prf_aes_v80(
         const uint8_t* p = ptr + i * kb;
         if (out_prng_lo || out_prng_hi || out_tag32_odd) {
             uint8x16_t hb = aes128_mmo_v80(ctx->aes_rk1, load_m0_1x(p, kb));
+            uint64x2_t hu = vreinterpretq_u64_u8(hb);
+            uint64_t h_lo = vgetq_lane_u64(hu, 0), h_hi = vgetq_lane_u64(hu, 1);
             if (kb == 32u) {
 #if defined(__GNUC__) || defined(__clang__)
-                __asm__("" : "+r"(p));
+                __asm__("" : "+r"(p), "+r"(h_lo), "+r"(h_hi));
 #endif
                 hb = aes128_mmo_v80(ctx->aes_rk2, neon_xor128(hb, vld1q_u8(p + 16)));
+                hu = vreinterpretq_u64_u8(hb);
+                h_lo ^= vgetq_lane_u64(hu, 0);
+                h_hi ^= vgetq_lane_u64(hu, 1);
             }
-            const uint64x2_t hu = vreinterpretq_u64_u8(hb);
-            const uint64_t h_lo = vgetq_lane_u64(hu, 0), h_hi = vgetq_lane_u64(hu, 1);
             if (out_prng_lo) out_prng_lo[i] = h_lo;
             if (out_prng_hi) out_prng_hi[i] = h_hi | 1ULL;
             if (out_tag32_odd) out_tag32_odd[i] = static_cast<uint32_t>(h_hi >> 32) | 1u;

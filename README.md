@@ -15,7 +15,7 @@ On a verified `N = 1,000,000` `8-byte` key workload with `d = 1,000` uniform dif
 
 1. **Sub-Millisecond Degree-2 Collision Solving (`PAIR3` 3-Core Cells):** Classical Rateless IBLTs only peel cells holding 1 unknown item. Each Ocelot `PAIR3` cell carries a cubic power sum $`s_3 = \bigoplus \tilde{x}^3`$ over $`\mathbb{F}_{2^{64}}`$, solving **2-item collisions in 24-cell / 48-key Montgomery + Itoh–Tsujii SIMD batches** via a `512 B` Artin–Schreier linear solver (`8` `VGF2P8AFFINEQB` instructions per `8` solves on `AVX-512+GFNI`). On `N = 1,000,000, d = 1,000` (`9980X`), `PAIR3` decodes in **`0.34 ms`** (`8 B`, **`13.77 B/diff`** / **`13.14 B/diff`** with `PAIR3_20B`) and **`0.42 ms`** (`32 B`, **`45.96 B/diff`**) — **`2.43×` smaller than `RIBLT-Go` streaming (`8 B`)** and **`1.90×` smaller than `RIBLT-Go` fixed sketch (`32 B`)**.
 2. **Cache-Hot SIMD Ingestion (`AES-128-MMO` & `SipHash-2-4-128`):** Combines opt-in 10-round FIPS-197 `AES-128-MMO` (or default portable `SipHash-2-4-128`), pure-integer skip schedules, and dual zero-allocation ingestion: a 16-lane AVX-512 fused streaming kernel (`ingest_q24_stream`) for L2-resident sketches ($`\le 512\,\text{KiB}`$) backed by a two-pass 512-cell L1D radix slab for larger sketches.
-3. **Verify-Then-Commit ($`\mathbb{Z}/2^{128}\mathbb{Z}`$ `G_vtc` Barrier):** Frame 0 carries a 128-bit wrapping modular-addition accumulator $`\sum H_{\mathrm{vtc}}(x) \pmod{2^{128}}`$ checked inside a 6-step zero-mutation barrier — rejecting forged or corrupted frames with `OCELOT_CORRUPT` before touching caller outputs. Supply a 32-byte `channel_exporter` and/or trusted `remote_commitment` against active adversaries.
+3. **Verify-Then-Commit ($`\mathbb{Z}/2^{128}\mathbb{Z}`$ `G_vtc` Barrier):** Frame 0 carries a 128-bit wrapping modular-addition accumulator $`\sum H_{\mathrm{vtc}}(x) \pmod{2^{128}}`$ checked inside a 6-step zero-mutation barrier — rejecting corrupted or mismatched frames with `OCELOT_CORRUPT` before touching caller outputs. Supply a 32-byte secret `channel_exporter` (from TLS/QUIC/Noise) against active adversaries; optional `remote_commitment` is an unkeyed 256-bit whole-set consistency check against accidental set drift.
 
 ---
 
@@ -108,7 +108,7 @@ Ocelot compiles **9 isolated per-ISA translation units** (`scalar`, `ssse3`, `av
 
 ## Building & Linking
 
-Ocelot has **zero runtime dependencies** (only CMake `>= 3.22` and a C99 + C++20 compiler) and exports an exact **`30`-symbol `OCELOT_1.0` C99 ABI** (`cmake/ocelot.map`).
+Ocelot has **zero runtime dependencies** (only CMake `>= 3.22` and a C99 + C++20 compiler) and exports an exact **`31`-symbol `OCELOT_1.0` C99 ABI** (`cmake/ocelot.map`).
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

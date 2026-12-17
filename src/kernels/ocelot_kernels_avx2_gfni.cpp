@@ -303,10 +303,15 @@ OCELOT_NOINLINE void avx2_gfni_prf_eval_batch(
             __m256i h0, h1, h2, h3;
             aes128_mmo_8x(ctx->aes_rk1, m0, m1, m2, m3, h0, h1, h2, h3);
             if (kb == 32u) {
+                const __m256i t0 = h0, t1 = h1, t2 = h2, t3 = h3;
                 aes128_mmo_8x(ctx->aes_rk2,
-                              _mm256_xor_si256(h0, n0), _mm256_xor_si256(h1, n1),
-                              _mm256_xor_si256(h2, n2), _mm256_xor_si256(h3, n3),
+                              _mm256_xor_si256(t0, n0), _mm256_xor_si256(t1, n1),
+                              _mm256_xor_si256(t2, n2), _mm256_xor_si256(t3, n3),
                               h0, h1, h2, h3);
+                h0 = _mm256_xor_si256(h0, t0);
+                h1 = _mm256_xor_si256(h1, t1);
+                h2 = _mm256_xor_si256(h2, t2);
+                h3 = _mm256_xor_si256(h3, t3);
             }
             emit_2x128_ymm(i + 0u, h0, out_prng_lo, out_prng_hi, out_tag32_odd);
             emit_2x128_ymm(i + 2u, h1, out_prng_lo, out_prng_hi, out_tag32_odd);
@@ -385,7 +390,10 @@ OCELOT_NOINLINE void avx2_gfni_prf_eval_batch(
                        : (kb == 8u) ? _mm_cvtsi64_si128(static_cast<long long>(load_le64(p)))
                                     : _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
             __m128i hb = aes128_mmo_1x(ctx->aes_rk1, m0);
-            if (kb == 32u) hb = aes128_mmo_1x(ctx->aes_rk2, _mm_xor_si128(hb, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16))));
+            if (kb == 32u) {
+                const __m128i t0 = hb;
+                hb = _mm_xor_si128(aes128_mmo_1x(ctx->aes_rk2, _mm_xor_si128(t0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)))), t0);
+            }
             const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hb));
             const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hb, 8)));
             if (out_prng_lo) out_prng_lo[i] = h_lo;

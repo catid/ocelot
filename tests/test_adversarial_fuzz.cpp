@@ -900,7 +900,7 @@ static void run_worker(
                 if (cst == OCELOT_OK) {
                     ++st.silent_false_recon;
                 } else {
-                    FCHECK(cst == OCELOT_CORRUPT || cst == OCELOT_NEED_MORE);
+                    FCHECK(cst == OCELOT_CORRUPT || cst == OCELOT_NEED_MORE || cst == OCELOT_EXHAUSTED);
                 }
             }
 

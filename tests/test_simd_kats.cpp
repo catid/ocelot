@@ -190,6 +190,53 @@ static void test_crypto_standard_kats(const ocelot::OcelotKernelTable* kt) noexc
         if (vtc_lo != ref_vlo || vtc_hi != ref_vhi) {
             fail_msg(kt->isa_name, "FIPS-197 AES-128-MMO KAT", "VTC 128-bit sum mismatch");
         }
+
+        /* 1a-2. 32 B AES-128-MMO 2-Block Feed-Forward NIST FIPS-197 KAT & t0^m1 Collision Separation [C5]:
+         *   For k32_a = kPt || kCt with rk1 = rk2 = rk_vtc = expand(kKey):
+         *     t0_a = MMO_{kKey}(kPt) = kCt ^ kPt
+         *     t0_a ^ m1_a = (kCt ^ kPt) ^ kCt = kPt
+         *     H_item(k32_a) = E_{kKey}(t0_a ^ m1_a) ^ m1_a = kCt ^ kCt = 0 (odd-forced hi = 1, tag = 1)!
+         *   And for distinct k32_b = kCt || (t0_b ^ kPt) where t0_b = MMO_{kKey}(kCt):
+         *     t0_b ^ m1_b == kPt == t0_a ^ m1_a (identical second-block AES input!),
+         *     yet feed-forward XOR with m1_b != m1_a separates H_item(k32_b) != H_item(k32_a)! */
+        ocelot::OcelotPrfCtx ctx32 = ctx;
+        ctx32.key_bytes = 32u;
+
+        uint8_t k32_a[32];
+        memcpy(k32_a + 0u,  kPt, 16u);
+        memcpy(k32_a + 16u, kCt, 16u);
+
+        uint8_t batch32[17 * 32];
+        for (unsigned i = 0; i < 17u; ++i) memcpy(batch32 + i * 32u, k32_a, 32u);
+        uint64_t lo32[17] = {}, hi32[17] = {};
+        uint32_t tag32[17] = {};
+        kt->prf_eval_batch(&ctx32, batch32, 17u, lo32, hi32, tag32, nullptr, nullptr, nullptr, 0);
+        for (unsigned i = 0; i < 17u; ++i) {
+            if (lo32[i] != 0ULL || hi32[i] != 1ULL || tag32[i] != 1u) {
+                fail_msg(kt->isa_name, "FIPS-197 32B AES-128-MMO KAT", "2-block feed-forward E(t0^m1)^m1 mismatch");
+                return;
+            }
+        }
+
+        uint64_t t0_b_lo = 0ULL, t0_b_hi = 0ULL;
+        kt->prf_eval_batch(&ctx, kCt, 1u, nullptr, nullptr, nullptr, nullptr, &t0_b_lo, &t0_b_hi, +1);
+        const uint64_t m1_b_lo = t0_b_lo ^ load_le64(kPt + 0u);
+        const uint64_t m1_b_hi = t0_b_hi ^ load_le64(kPt + 8u);
+        uint8_t k32_b[32];
+        memcpy(k32_b + 0u,  kCt, 16u);
+        memcpy(k32_b + 16u, &m1_b_lo, 8u);
+        memcpy(k32_b + 24u, &m1_b_hi, 8u);
+
+        uint8_t pair32[2 * 32];
+        memcpy(pair32 + 0u,  k32_a, 32u);
+        memcpy(pair32 + 32u, k32_b, 32u);
+        uint64_t plo[2] = {}, phi[2] = {};
+        uint32_t ptag[2] = {};
+        kt->prf_eval_batch(&ctx32, pair32, 2u, plo, phi, ptag, nullptr, nullptr, nullptr, 0);
+        if (memcmp(k32_a, k32_b, 32u) == 0 || (plo[0] == plo[1] && phi[0] == phi[1])) {
+            fail_msg(kt->isa_name, "FIPS-197 32B AES-128-MMO C5", "t0^m1 collision pair was not separated");
+            return;
+        }
     }
 
     /* 1b. Official SipHash-2-4-128 Reference KAT (Aumasson & Bernstein)

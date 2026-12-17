@@ -647,6 +647,34 @@ ocelot_status_t ocelot_encoder_workspace_bytes(const ocelot_config_t *config, si
     return OCELOT_OK;
 }
 
+ocelot_status_t ocelot_encoder_mt_scratch_bytes(
+    const ocelot_config_t *config,
+    uint32_t num_threads,
+    size_t *bytes_out) {
+    if (!config || !bytes_out) return OCELOT_INVALID_INPUT;
+    *bytes_out = 0u;
+    if (num_threads == 0u) return OCELOT_INVALID_SIZE;
+    ocelot::ProfileSpec spec{};
+    const ocelot_status_t st = ocelot::validate_session_config(config, &spec, nullptr);
+    if (st != OCELOT_OK) return st;
+    if (num_threads == 1u) return OCELOT_OK;
+
+    const uint32_t aux_workers = num_threads - 1u;
+    ocelot::ArenaSlicer slicer{};
+    slicer.init_sizing();
+    (void)slicer.alloc(aux_workers, sizeof(ocelot::MtWorkerSlice));
+    if (slicer.overflow) return OCELOT_INVALID_SIZE;
+    for (uint32_t w = 0u; w < aux_workers; ++w) {
+        (void)slicer.alloc(config->max_cells, spec.ram_cell_stride);
+        (void)slicer.alloc(64u, sizeof(ocelot::SlabCursor));
+        if (slicer.overflow) return OCELOT_INVALID_SIZE;
+    }
+    size_t total = 0u;
+    if (!slicer.finish_bytes(total)) return OCELOT_INVALID_SIZE;
+    *bytes_out = total;
+    return OCELOT_OK;
+}
+
 ocelot_status_t ocelot_encoder_init(
     const ocelot_config_t *config,
     void *arena,
@@ -688,7 +716,7 @@ ocelot_status_t ocelot_encoder_init(
         (config->flags & OCELOT_FLAG_PRF_AES128_MMO) ? 1u : 0u,
         config->key_bytes);
 
-    enc->key_set.hash_salt = enc->prf_ctx.sip_item_k0;
+    enc->key_set.init_random_salt();
     enc->key_set.clear();
     ocelot::zero_encoder_sketch(enc);
     *encoder_out = enc;
@@ -731,12 +759,14 @@ ocelot_status_t ocelot_encoder_reset(
 
     ocelot::zero_encoder_sketch(encoder);
     if (keep_keys == 0u) {
-        encoder->key_set.hash_salt = encoder->prf_ctx.sip_item_k0;
+        encoder->key_set.init_random_salt();
         encoder->key_set.clear();
         return OCELOT_OK;
     }
 
-    encoder->key_set.reindex_retained(encoder->prf_ctx.sip_item_k0);
+    if (encoder->key_set.tombstones > 0u) {
+        encoder->key_set.reindex_retained();
+    }
     if (encoder->key_set.num_keys > 0u) {
         ocelot::ocelot_accum_keys_into_sketch(
             &encoder->prf_ctx,
@@ -778,7 +808,7 @@ ocelot_status_t ocelot_encoder_ingest_batch(
             const ocelot_status_t ins = encoder->key_set.insert(ptr + i * kb);
             if (ins != OCELOT_OK) {
                 encoder->key_set.num_keys = prev_num;
-                encoder->key_set.reindex_retained(encoder->key_set.hash_salt);
+                encoder->key_set.reindex_retained();
                 return ins;
             }
         }
@@ -861,7 +891,7 @@ ocelot_status_t ocelot_encoder_ingest_batch_mt(
             const ocelot_status_t ins = encoder->key_set.insert(ptr + i * kb);
             if (ins != OCELOT_OK) {
                 encoder->key_set.num_keys = prev_num;
-                encoder->key_set.reindex_retained(encoder->key_set.hash_salt);
+                encoder->key_set.reindex_retained();
                 return ins;
             }
         }
@@ -901,7 +931,7 @@ ocelot_status_t ocelot_encoder_ingest_batch_mt(
         }
         if (encoder->cfg.max_keys > 0u) {
             encoder->key_set.num_keys = prev_num;
-            encoder->key_set.reindex_retained(encoder->key_set.hash_salt);
+            encoder->key_set.reindex_retained();
         }
         return OCELOT_BAD_STATE;
     }

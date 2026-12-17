@@ -235,13 +235,18 @@ OCELOT_API uint32_t ocelot_recommended_max_diff(
     ocelot_profile_t profile);
 
 /* --------------------------------------------------------------------------
- * 2. Checked Workspace Requirements (4 exports)
+ * 2. Checked Workspace Requirements (5 exports)
  * -------------------------------------------------------------------------- */
 
 OCELOT_API size_t ocelot_workspace_alignment(void);
 
 OCELOT_API ocelot_status_t ocelot_encoder_workspace_bytes(
     const ocelot_config_t *config,
+    size_t *bytes_out);
+
+OCELOT_API ocelot_status_t ocelot_encoder_mt_scratch_bytes(
+    const ocelot_config_t *config,
+    uint32_t num_threads,
     size_t *bytes_out);
 
 OCELOT_API ocelot_status_t ocelot_decoder_workspace_bytes(

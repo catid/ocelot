@@ -175,17 +175,23 @@ OCELOT_NOINLINE void prf_aes_hw_item_chunk(
         aes128_mmo_hw_4x(ctx->aes_rk1, load_m0_1x(p0, kb), load_m0_1x(p1, kb),
                          load_m0_1x(p2, kb), load_m0_1x(p3, kb), h0, h1, h2, h3);
         if (kb == 32u) {
+            const uint8x16_t t0 = h0, t1 = h1, t2 = h2, t3 = h3;
             aes128_mmo_hw_4x(ctx->aes_rk2,
-                             neon_xor128(h0, vld1q_u8(p0 + 16)), neon_xor128(h1, vld1q_u8(p1 + 16)),
-                             neon_xor128(h2, vld1q_u8(p2 + 16)), neon_xor128(h3, vld1q_u8(p3 + 16)),
+                             neon_xor128(t0, vld1q_u8(p0 + 16)), neon_xor128(t1, vld1q_u8(p1 + 16)),
+                             neon_xor128(t2, vld1q_u8(p2 + 16)), neon_xor128(t3, vld1q_u8(p3 + 16)),
                              h0, h1, h2, h3);
+            h0 = neon_xor128(h0, t0); h1 = neon_xor128(h1, t1);
+            h2 = neon_xor128(h2, t2); h3 = neon_xor128(h3, t3);
         }
         emit_h(i + 0u, h0); emit_h(i + 1u, h1); emit_h(i + 2u, h2); emit_h(i + 3u, h3);
     }
     for (; i < n; ++i) {
         const uint8_t* p = ptr + i * kb;
         uint8x16_t hb = aes128_mmo_hw_1x(ctx->aes_rk1, load_m0_1x(p, kb));
-        if (kb == 32u) hb = aes128_mmo_hw_1x(ctx->aes_rk2, neon_xor128(hb, vld1q_u8(p + 16)));
+        if (kb == 32u) {
+            const uint8x16_t t0 = hb;
+            hb = neon_xor128(aes128_mmo_hw_1x(ctx->aes_rk2, neon_xor128(t0, vld1q_u8(p + 16))), t0);
+        }
         emit_h(i, hb);
     }
 }

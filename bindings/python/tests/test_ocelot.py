@@ -21,8 +21,8 @@ def _pack_u64s(vals):
     return b"".join(struct.pack("<Q", v) for v in vals)
 
 
-def test_exact_30_ocelot_1_0_exports_in_shared_library():
-    """P1-27: Assert exact 30 @@OCELOT_1.0 versioned exports (never strip version tags)."""
+def test_exact_31_ocelot_1_0_exports_in_shared_library():
+    """P1-27 / C8: Assert exact 31 @@OCELOT_1.0 versioned exports (never strip version tags)."""
     out = subprocess.check_output(
         ["nm", "-D", "--defined-only", str(ocelot.LIB_PATH)], text=True
     )
@@ -31,9 +31,10 @@ def test_exact_30_ocelot_1_0_exports_in_shared_library():
         parts = line.split()
         if len(parts) >= 3 and parts[1] == "T":
             exported.add(parts[2])
-    expected = {f"{sym}@@OCELOT_1.0" for sym in ocelot.EXPORTS_30}
+    expected = {f"{sym}@@OCELOT_1.0" for sym in ocelot.EXPORTS_31}
+    assert ocelot.EXPORTS_30 == ocelot.EXPORTS_31
     assert exported == expected, f"mismatch: {exported ^ expected}"
-    assert len(exported) == 30
+    assert len(exported) == 31
 
 
 def test_diagnostics_defaults_and_wire_header():
@@ -940,3 +941,115 @@ def test_r6_p2_extract_diff_passes_key_capacities_and_max_diff_boundary(monkeypa
         assert seen_caps == [(10, 6)], f"expected key counts (10, 6), got {seen_caps}"
         assert diff.remote_keys() == [struct.pack("<Q", x) for x in only_a]
         assert diff.local_keys() == [struct.pack("<Q", x) for x in only_b]
+
+
+
+def test_c8_stateful_mt_scratch_sizing_vs_encoder_workspace():
+    """C8: Stateful N=1,000,000, 8B, max_cells=2048, 8T MtScratch allocates ~505 KiB instead of 125.6 MiB."""
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=1_000_000,
+        max_cells=2048,
+        max_diff=1024,
+        session_id=b"\x71" * 16,
+    )
+    ws = cfg.encoder_workspace_bytes()
+    assert ws > 15_000_000
+    assert cfg.encoder_mt_scratch_bytes(1) == 0
+    mt8 = cfg.encoder_mt_scratch_bytes(8)
+    assert mt8 == 518784
+    with ocelot.MtScratch(cfg, 8) as scratch:
+        assert scratch.byte_len == mt8
+        assert scratch.byte_len < 600_000
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX os.fork() required")
+def test_rank13_fork_safety_after_mt_pool_warmup():
+    """Rank 13: Forked child after parent MtScratch worker pool dispatch must fall back synchronously without hanging."""
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=256,
+        max_cells=64,
+        max_diff=32,
+        session_id=b"\x72" * 16,
+    )
+    keys = _pack_u64s(range(1, 65))
+    enc = ocelot.Encoder(cfg)
+    scratch = ocelot.MtScratch(cfg, 4)
+    try:
+        enc.ingest_batch_mt_with_scratch(keys, num_threads=4, scratch=scratch)
+        expected_frame = enc.emit_cells(0, 32)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                enc.reset(cfg, keep_keys=False)
+                enc.ingest_batch_mt_with_scratch(keys, num_threads=4, scratch=scratch)
+                child_frame = enc.emit_cells(0, 32)
+                ok = (child_frame == expected_frame)
+                scratch.close()
+                enc.close()
+                os._exit(0 if ok else 2)
+            except BaseException:
+                os._exit(3)
+        else:
+            deadline = time.monotonic() + 5.0
+            done_pid = 0
+            status = 0
+            while time.monotonic() < deadline:
+                done_pid, status = os.waitpid(pid, os.WNOHANG)
+                if done_pid == pid:
+                    break
+                time.sleep(0.01)
+            if done_pid != pid:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                pytest.fail("forked child hung during post-fork MtScratch ingest/close!")
+            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    finally:
+        scratch.close()
+        enc.close()
+
+
+def test_rank13_unbalanced_enter_dealloc_never_freezes():
+    """Rank 13: Unbalanced manual __enter__() on same thread or abandoned background thread must never freeze GC/dealloc."""
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=32,
+        max_diff=16,
+        session_id=b"\x73" * 16,
+    )
+    # 1. Same-thread unbalanced __enter__() followed by GC dealloc
+    arena_same = _py_mt.NativeArena(1024, 64)
+    _ = arena_same.__enter__()
+    del _
+    del arena_same
+    gc.collect()
+
+    # 2. Cross-thread unbalanced __enter__(): worker enters mutex and drops ref; main thread runs dealloc
+    holder = [_py_mt.NativeArena(1024, 64)]
+    entered_evt = threading.Event()
+    release_thread_evt = threading.Event()
+
+    def abandon_lock():
+        obj = holder[0]
+        _ = obj.__enter__()
+        del _
+        del obj
+        entered_evt.set()
+        release_thread_evt.wait(timeout=2.0)
+
+    t = threading.Thread(target=abandon_lock, daemon=True)
+    t.start()
+    assert entered_evt.wait(timeout=2.0)
+    t0 = time.monotonic()
+    holder.clear()
+    gc.collect()
+    elapsed = time.monotonic() - t0
+    release_thread_evt.set()
+    t.join(timeout=2.0)
+    assert elapsed < 0.5, f"NativeArena_dealloc blocked for {elapsed:.3f}s on abandoned cross-thread lock"

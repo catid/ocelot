@@ -1,4 +1,4 @@
-// Package ocelot provides safe, idiomatic Go bindings for catid/ocelot (OCELOT_1.0, all 30 exports).
+// Package ocelot provides safe, idiomatic Go bindings for catid/ocelot (OCELOT_1.0, all 31 exports).
 package ocelot
 
 /*
@@ -458,6 +458,19 @@ func (c Config) EncoderWorkspaceBytes() (int, error) {
 	return checkedSizeToInt(out)
 }
 
+// EncoderMtScratchBytes queries the required 64-byte-aligned MT scratch size for numThreads workers.
+func (c Config) EncoderMtScratchBytes(numThreads uint32) (int, error) {
+	raw, err := c.toC()
+	if err != nil {
+		return 0, err
+	}
+	var out C.size_t
+	if err := checkStatus(C.ocelot_encoder_mt_scratch_bytes(&raw, C.uint32_t(numThreads), &out)); err != nil {
+		return 0, err
+	}
+	return checkedSizeToInt(out)
+}
+
 // DecoderWorkspaceBytes queries the required 64-byte-aligned decoder workspace size.
 func (c Config) DecoderWorkspaceBytes() (int, error) {
 	raw, err := c.toC()
@@ -636,18 +649,17 @@ func NewMtScratch(cfg Config, maxThreads uint32) (*MtScratch, error) {
 	if err != nil {
 		return nil, err
 	}
-	var ws C.size_t
-	if err := checkStatus(C.ocelot_encoder_workspace_bytes(&raw, &ws)); err != nil {
+	var total C.size_t
+	if err := checkStatus(C.ocelot_encoder_mt_scratch_bytes(&raw, C.uint32_t(maxThreads), &total)); err != nil {
 		return nil, err
 	}
-	return newMtScratchFromWs(ws, maxThreads)
+	if _, err := checkedSizeToInt(total); err != nil {
+		return nil, err
+	}
+	return newMtScratchFromBytes(total, maxThreads)
 }
 
-func newMtScratchFromWs(ws C.size_t, maxThreads uint32) (*MtScratch, error) {
-	total, err := checkedMulSize(ws, maxThreads)
-	if err != nil {
-		return nil, err
-	}
+func newMtScratchFromBytes(total C.size_t, maxThreads uint32) (*MtScratch, error) {
 	arena := C.ocelot_go_alloc_aligned(C.ocelot_workspace_alignment(), total)
 	if arena == nil {
 		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
@@ -691,17 +703,33 @@ func (s *MtScratch) MaxThreads() uint32 {
 	return st.maxThreads
 }
 
+// ByteLen returns the logical MT scratch byte capacity (0 when closed or for 1-thread scratch).
+func (s *MtScratch) ByteLen() int {
+	if s == nil || s.state == nil {
+		return 0
+	}
+	st := s.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	defer runtime.KeepAlive(st)
+	if st.closed {
+		return 0
+	}
+	return int(st.arenaBytes)
+}
+
 // encoderState is the single private pointer-backed owner of an ocelot_encoder_t
 // workspace, mutex, and cached MT scratch. Finalizers attach exclusively to
 // encoderState so accidental value copies of Encoder share one synchronized owner.
 type encoderState struct {
-	mu        sync.Mutex
-	handle    *C.ocelot_encoder_t
-	arena     unsafe.Pointer
-	wsBytes   C.size_t
-	cfg       Config
-	mtScratch *MtScratch
-	closed    bool
+	mu          sync.Mutex
+	handle      *C.ocelot_encoder_t
+	arena       unsafe.Pointer
+	wsBytes     C.size_t
+	mtUnitBytes C.size_t
+	cfg         Config
+	mtScratch   *MtScratch
+	closed      bool
 }
 
 func (st *encoderState) close() {
@@ -725,6 +753,7 @@ func (st *encoderState) close() {
 	}
 	st.handle = nil
 	st.wsBytes = 0
+	st.mtUnitBytes = 0
 	runtime.SetFinalizer(st, nil)
 }
 
@@ -736,9 +765,16 @@ func (st *encoderState) ensureOpenLocked() error {
 }
 
 func (st *encoderState) ensureMtScratchLocked(numThreads uint32) error {
-	need, err := checkedMulSize(st.wsBytes, numThreads)
-	if err != nil {
-		return err
+	if numThreads == 0 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	var need C.size_t
+	if numThreads > 1 {
+		var err error
+		need, err = checkedMulSize(st.mtUnitBytes, numThreads-1)
+		if err != nil {
+			return err
+		}
 	}
 	if st.mtScratch != nil && st.mtScratch.state != nil {
 		sst := st.mtScratch.state
@@ -753,7 +789,7 @@ func (st *encoderState) ensureMtScratchLocked(numThreads uint32) error {
 		st.mtScratch.Close()
 		st.mtScratch = nil
 	}
-	s, err := newMtScratchFromWs(st.wsBytes, numThreads)
+	s, err := newMtScratchFromBytes(need, numThreads)
 	if err != nil {
 		return err
 	}
@@ -774,8 +810,11 @@ func NewEncoder(cfg Config) (*Encoder, error) {
 	if err != nil {
 		return nil, err
 	}
-	var ws C.size_t
+	var ws, mtUnit C.size_t
 	if err := checkStatus(C.ocelot_encoder_workspace_bytes(&raw, &ws)); err != nil {
+		return nil, err
+	}
+	if err := checkStatus(C.ocelot_encoder_mt_scratch_bytes(&raw, 2, &mtUnit)); err != nil {
 		return nil, err
 	}
 	if _, err := checkedSizeToInt(ws); err != nil {
@@ -791,7 +830,7 @@ func NewEncoder(cfg Config) (*Encoder, error) {
 		C.free(arena)
 		return nil, err
 	}
-	st := &encoderState{handle: enc, arena: arena, wsBytes: ws, cfg: cfg}
+	st := &encoderState{handle: enc, arena: arena, wsBytes: ws, mtUnitBytes: mtUnit, cfg: cfg}
 	runtime.SetFinalizer(st, (*encoderState).close)
 	return &Encoder{state: st}, nil
 }
@@ -838,8 +877,11 @@ func (e *Encoder) Reset(cfg Config, keepKeys bool) error {
 	if err != nil {
 		return err
 	}
-	var newWs C.size_t
+	var newWs, newMtUnit C.size_t
 	if err := checkStatus(C.ocelot_encoder_workspace_bytes(&raw, &newWs)); err != nil {
+		return err
+	}
+	if err := checkStatus(C.ocelot_encoder_mt_scratch_bytes(&raw, 2, &newMtUnit)); err != nil {
 		return err
 	}
 	kk := C.uint32_t(0)
@@ -851,6 +893,7 @@ func (e *Encoder) Reset(cfg Config, keepKeys bool) error {
 	}
 	st.cfg = cfg
 	st.wsBytes = newWs
+	st.mtUnitBytes = newMtUnit
 	return nil
 }
 
@@ -922,7 +965,7 @@ func (e *Encoder) IngestBatchMTWithScratch(keys []byte, numThreads uint32, scrat
 	if uint64(effThreads) > uint64(count) {
 		effThreads = uint32(count)
 	}
-	need, err := checkedMulSize(st.wsBytes, effThreads)
+	need, err := checkedMulSize(st.mtUnitBytes, effThreads-1)
 	if err != nil {
 		sst.mu.Unlock()
 		return err

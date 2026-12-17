@@ -1,4 +1,4 @@
-"""Low-level ctypes bindings for all 30 OCELOT_1.0 C99 exports."""
+"""Low-level ctypes bindings for all 31 OCELOT_1.0 C99 exports."""
 import ctypes
 import ctypes.util
 import os
@@ -150,17 +150,18 @@ def free_aligned(ptr: ctypes.c_void_p) -> None:
         _libc.free(ptr)
 
 
-# Exact 30 OCELOT_1.0 C99 ABI function signatures
-EXPORTS_30 = [
+# Exact 31 OCELOT_1.0 C99 ABI function signatures
+EXPORTS_31 = [
     # 1. Version, Diagnostics & Configuration (5)
     "ocelot_api_version",
     "ocelot_status_string",
     "ocelot_active_isa",
     "ocelot_config_init",
     "ocelot_recommended_max_diff",
-    # 2. Checked Workspace Requirements (4)
+    # 2. Checked Workspace Requirements (5)
     "ocelot_workspace_alignment",
     "ocelot_encoder_workspace_bytes",
+    "ocelot_encoder_mt_scratch_bytes",
     "ocelot_decoder_workspace_bytes",
     "ocelot_pinsketch_workspace_bytes",
     # 3. Encoder Construction, Live Maintenance & Frame Emission (9)
@@ -188,9 +189,10 @@ EXPORTS_30 = [
     "ocelot_wire_header_decode",
     "ocelot_frame_bytes_bound",
 ]
-assert len(EXPORTS_30) == 30
+assert len(EXPORTS_31) == 31
+EXPORTS_30 = EXPORTS_31
 
-# Bind all 30 functions
+# Bind all 31 functions
 _lib.ocelot_api_version.argtypes = []
 _lib.ocelot_api_version.restype = ctypes.c_uint32
 
@@ -211,6 +213,13 @@ _lib.ocelot_workspace_alignment.restype = ctypes.c_size_t
 
 _lib.ocelot_encoder_workspace_bytes.argtypes = [ctypes.POINTER(OcelotConfigC), ctypes.POINTER(ctypes.c_size_t)]
 _lib.ocelot_encoder_workspace_bytes.restype = ctypes.c_int32
+
+_lib.ocelot_encoder_mt_scratch_bytes.argtypes = [
+    ctypes.POINTER(OcelotConfigC),
+    ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_lib.ocelot_encoder_mt_scratch_bytes.restype = ctypes.c_int32
 
 _lib.ocelot_decoder_workspace_bytes.argtypes = [ctypes.POINTER(OcelotConfigC), ctypes.POINTER(ctypes.c_size_t)]
 _lib.ocelot_decoder_workspace_bytes.restype = ctypes.c_int32

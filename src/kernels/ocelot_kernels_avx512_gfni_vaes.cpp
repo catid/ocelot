@@ -645,8 +645,10 @@ OCELOT_NOINLINE void prf_aes32_pass_item(
         __m512i a0, a1, b0, b1;
         load4_pair_32(ptr + (i + 0u) * 32u, a0, a1);
         load4_pair_32(ptr + (i + 4u) * 32u, b0, b1);
-        const __m512i ha = aes128_mmo_4x(ctx->aes_rk2, _mm512_xor_si512(aes128_mmo_4x(ctx->aes_rk1, a0), a1));
-        const __m512i hb = aes128_mmo_4x(ctx->aes_rk2, _mm512_xor_si512(aes128_mmo_4x(ctx->aes_rk1, b0), b1));
+        const __m512i ta = aes128_mmo_4x(ctx->aes_rk1, a0);
+        const __m512i ha = _mm512_xor_si512(aes128_mmo_4x(ctx->aes_rk2, _mm512_xor_si512(ta, a1)), ta);
+        const __m512i tb = aes128_mmo_4x(ctx->aes_rk1, b0);
+        const __m512i hb = _mm512_xor_si512(aes128_mmo_4x(ctx->aes_rk2, _mm512_xor_si512(tb, b1)), tb);
         __m512i h_lo, h_hi;
         deinterleave_8x128_to_lohi(ha, hb, h_lo, h_hi);
         emit_8_prf_outputs(i, 0xFFu, h_lo, h_hi, _mm512_setzero_si512(),
@@ -730,7 +732,8 @@ OCELOT_NOINLINE void prf_aes_32(
         const uint8_t* p = ptr + i * 32u;
         const __m128i m0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
         const __m128i m1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
-        const __m128i hb = aes128_mmo_1x(ctx->aes_rk2, _mm_xor_si128(aes128_mmo_1x(ctx->aes_rk1, m0), m1));
+        const __m128i t0 = aes128_mmo_1x(ctx->aes_rk1, m0);
+        const __m128i hb = _mm_xor_si128(aes128_mmo_1x(ctx->aes_rk2, _mm_xor_si128(t0, m1)), t0);
         const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hb));
         const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hb, 8)));
         if (out_prng_lo) out_prng_lo[i] = h_lo;

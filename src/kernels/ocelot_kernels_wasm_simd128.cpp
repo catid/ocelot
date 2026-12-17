@@ -330,7 +330,10 @@ OCELOT_NOINLINE void wasm_simd128_prf_eval_batch(
                             : (kb == 8u) ? wasm_u64x2_make(load_le64(p), 0ULL)
                                          : wasm_v128_load(p);
             v128_t hb = aes128_mmo_wasm(ctx->aes_rk1, m0);
-            if (kb == 32u) hb = aes128_mmo_wasm(ctx->aes_rk2, wasm_v128_xor(hb, wasm_v128_load(p + 16)));
+            if (kb == 32u) {
+                const v128_t t0 = hb;
+                hb = wasm_v128_xor(aes128_mmo_wasm(ctx->aes_rk2, wasm_v128_xor(t0, wasm_v128_load(p + 16))), t0);
+            }
             const uint64_t h_lo = wasm_u64x2_extract_lane(hb, 0);
             const uint64_t h_hi = wasm_u64x2_extract_lane(hb, 1);
             if (out_prng_lo) out_prng_lo[i] = h_lo;

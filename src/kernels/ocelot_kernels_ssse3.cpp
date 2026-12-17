@@ -270,7 +270,10 @@ OCELOT_NOINLINE void ssse3_prf_eval_batch(
                                           : _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
             __m128i hb = aes128_mmo_ssse3(ctx->aes_rk1, m0);
             if (kb == 32u) {
-                hb = aes128_mmo_ssse3(ctx->aes_rk2, _mm_xor_si128(hb, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16))));
+                const __m128i t0 = hb;
+                hb = _mm_xor_si128(
+                    aes128_mmo_ssse3(ctx->aes_rk2, _mm_xor_si128(t0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)))),
+                    t0);
             }
             const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hb));
             const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hb, 8)));

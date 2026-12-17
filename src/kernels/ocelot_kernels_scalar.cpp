@@ -355,11 +355,12 @@ OCELOT_NOINLINE void scalar_prf_eval_batch(
                     wx0 = load_le64(ptr) ^ load_le64(hw);
                 }
             } else {
-                /* kb == 32u: Sequential 2-block chained MMO */
+                /* kb == 32u: Sequential 2-block chained MMO (feed-forward m1 only [C5]) */
                 uint8_t t0[16], in1[16], h_blk[16];
                 aes128_mmo_block(ctx->aes_rk1, m0, t0);
                 for (unsigned b = 0; b < 16; ++b) in1[b] = t0[b] ^ ptr[16 + b];
                 aes128_mmo_block(ctx->aes_rk2, in1, h_blk);
+                for (unsigned b = 0; b < 16; ++b) h_blk[b] ^= t0[b];
                 h_lo = load_le64(h_blk + 0);
                 h_hi = load_le64(h_blk + 8);
 
