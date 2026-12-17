@@ -581,3 +581,172 @@ def test_r3_p0_11_zero_alloc_tracemalloc_and_256kib_readonly_memoryview(monkeypa
         dec.ingest_remote_frame(enc_exp.emit_cells(0, 32))
         assert dec.peel_all() == ocelot.DecodeProgress.SOLVED
         assert dec.extract_diff().remote_keys() == [struct.pack("<Q", 0xCAFEBABE12345678)]
+
+
+def test_r4_p0_15_closed_encoder_and_decoder_reject_all_operations():
+    """R4 P0-15 regression: Decoder.close() and Encoder.close() must clear _handle_addr == 0
+    and reject every subsequent operation with OCELOT_BAD_STATE (zero native UAF).
+    """
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=64,
+        max_diff=32,
+        session_id=b"\x15" * 16,
+    )
+    keys = _pack_u64s([1, 2, 3, 4])
+    with ocelot.Encoder(cfg) as src_enc:
+        src_enc.ingest_batch(keys)
+        valid_frame = src_enc.emit_cells(0, 32)
+
+    enc = ocelot.Encoder(cfg)
+    dec = ocelot.Decoder(cfg)
+    enc.close()
+    enc.close()  # idempotent double close
+    dec.close()
+    dec.close()  # idempotent double close
+
+    assert enc._arena is None and enc._handle is None and enc._handle_addr == 0
+    assert dec._arena is None and dec._handle is None and dec._handle_addr == 0
+
+    with ocelot.MtScratch(cfg, 2) as scratch:
+        for fn in (
+            lambda: enc.ingest_batch(keys),
+            lambda: enc.ingest_batch_mt(keys, 2),
+            lambda: enc.ingest_batch_mt_with_scratch(keys, 2, scratch),
+            lambda: enc.add_key(keys[:8]),
+            lambda: enc.remove_key(keys[:8]),
+            lambda: enc.emit_cells(0, 16),
+            lambda: enc.emit_packet0(),
+            lambda: enc.reset(cfg, keep_keys=False),
+        ):
+            with pytest.raises(ocelot.OcelotError) as exc:
+                fn()
+            assert exc.value.code == ocelot._ffi.OCELOT_BAD_STATE
+
+    for fn in (
+        lambda: dec.ingest_local_batch(keys),
+        lambda: dec.ingest_remote_frame(valid_frame),
+        lambda: dec.try_packet0(),
+        lambda: dec.step_peel(16),
+        lambda: dec.peel_all(),
+        lambda: dec.try_s3_escape(),
+        lambda: dec.diff_counts(),
+        lambda: dec.extract_diff(),
+        lambda: dec.reset(cfg, keep_keys=False),
+    ):
+        with pytest.raises(ocelot.OcelotError) as exc:
+            fn()
+        assert exc.value.code == ocelot._ffi.OCELOT_BAD_STATE
+
+
+def test_r4_p0_16_py_mt_strict_baseline_zero_simd_leaks():
+    """R4 P0-16 regression: _py_mt extension must contain 0 SSE/SSE2/AVX/XMM/YMM/ZMM instructions."""
+    import re
+
+    out = subprocess.check_output(["objdump", "-d", _py_mt.__file__], text=True)
+    # Match any XMM/YMM/ZMM/MM register or SIMD/BMI mnemonic in disassembled instructions
+    simd_hits = []
+    for line in out.splitlines():
+        if "\t" not in line:
+            continue
+        if re.search(
+            r"\b(xmm|ymm|zmm|mm[0-7]|vpclmul|pclmul|vaes|aesenc|aesdec|vgf2|gf2p8|popcnt|lzcnt|tzcnt|blsr|shlx|shrx|sarx|rorx)\b",
+            line,
+        ):
+            simd_hits.append(line.strip())
+    assert simd_hits == [], f"baseline SIMD leak in _py_mt.so ({len(simd_hits)} hits): {simd_hits[:5]}"
+
+
+def test_r4_p0_7b_interrupted_construct_and_close_leak_zero_workers(monkeypatch):
+    """R4 P0-7b regression:
+    1) KeyboardInterrupt arriving right after pool_create (before weakref.finalize registration)
+       destroys the PyCapsule-owned pthread pool and frees the aligned arena (0 leaked workers).
+    2) KeyboardInterrupt arriving during MtScratch.close() leaves the finalizer armed so both
+       explicit retry and GC reclamation destroy 100% of workers and arena.
+    """
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=64,
+        max_diff=32,
+        session_id=b"\x7b" * 16,
+    )
+    gc.collect()
+    baseline_workers = _py_mt.live_worker_count()
+
+    # Case 1a: Interrupt between pool_create() and pool_addr() inside _MtPoolState.__init__
+    orig_pool_addr = _py_mt.pool_addr
+    freed_arenas = []
+    orig_free = ocelot._ffi.free_aligned
+
+    def spy_free(ptr):
+        freed_arenas.append(int(ptr.value) if ptr and ptr.value else 0)
+        return orig_free(ptr)
+
+    monkeypatch.setattr(ocelot._ffi, "free_aligned", spy_free)
+    monkeypatch.setattr(_py_mt, "pool_addr", lambda _cap: (_ for _ in ()).throw(KeyboardInterrupt("ctor mid-state")))
+    with pytest.raises(KeyboardInterrupt):
+        ocelot.MtScratch(cfg, 4)
+    gc.collect()
+    assert _py_mt.live_worker_count() == baseline_workers
+    assert len(freed_arenas) == 1
+
+    # Case 1b: Interrupt right before weakref.finalize inside MtScratch.__init__
+    monkeypatch.setattr(_py_mt, "pool_addr", orig_pool_addr)
+    orig_finalize = ocelot.weakref.finalize
+    monkeypatch.setattr(
+        ocelot.weakref, "finalize", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt("ctor pre-finalize"))
+    )
+    with pytest.raises(KeyboardInterrupt):
+        ocelot.MtScratch(cfg, 4)
+    gc.collect()
+    assert _py_mt.live_worker_count() == baseline_workers
+    assert len(freed_arenas) == 2
+
+    # Restore normal construction
+    monkeypatch.setattr(ocelot.weakref, "finalize", orig_finalize)
+    monkeypatch.setattr(ocelot._ffi, "free_aligned", orig_free)
+
+    # Case 2a: KeyboardInterrupt during MtScratch.close() leaves finalizer armed; retry cleans 100%
+    scratch_retry = ocelot.MtScratch(cfg, 4)
+    assert _py_mt.live_worker_count() == baseline_workers + 3
+    orig_acquire = scratch_retry._state.acquire
+
+    def fail_acquire_once():
+        scratch_retry._state.acquire = orig_acquire
+        raise KeyboardInterrupt("close interrupted before lock")
+
+    scratch_retry._state.acquire = fail_acquire_once
+    with pytest.raises(KeyboardInterrupt):
+        scratch_retry.close()
+    assert scratch_retry._finalizer.alive is True
+    assert _py_mt.live_worker_count() == baseline_workers + 3
+
+    # Retry close() succeeds cleanly and joins all 3 workers
+    scratch_retry.close()
+    assert scratch_retry._finalizer.alive is False
+    assert scratch_retry.byte_len == 0
+    assert _py_mt.live_worker_count() == baseline_workers
+
+    # Case 2b: KeyboardInterrupt during MtScratch.close() without retry; GC still reclaims 100%
+    scratch_gc = ocelot.MtScratch(cfg, 4)
+    scratch_ref = weakref.ref(scratch_gc)
+    assert _py_mt.live_worker_count() == baseline_workers + 3
+    orig_acq2 = scratch_gc._state.acquire
+
+    def fail_acq2():
+        scratch_gc._state.acquire = orig_acq2
+        raise KeyboardInterrupt("close interrupted before lock (gc path)")
+
+    scratch_gc._state.acquire = fail_acq2
+    with pytest.raises(KeyboardInterrupt):
+        scratch_gc.close()
+    assert scratch_gc._finalizer.alive is True
+
+    del scratch_gc
+    gc.collect()
+    assert scratch_ref() is None
+    assert _py_mt.live_worker_count() == baseline_workers

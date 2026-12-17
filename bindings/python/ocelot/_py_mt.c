@@ -1,17 +1,23 @@
 /* Binding-local native CPython extension for catid/ocelot Python bindings.
  *
  * Provides:
- *   1. Zero-copy stack Py_buffer borrowing (PyBUF_SIMPLE) with 0 B tracemalloc
+ *   1. Exact C99 ABI indirect-call wrappers verified at compile time via
+ *      C11 _Static_assert(_Generic(...)) against include/ocelot.h (0 C11 UB).
+ *   2. Zero-copy stack Py_buffer borrowing (PyBUF_SIMPLE) with 0 B tracemalloc
  *      overhead for contiguous bytes, bytearray, and read-only memoryview inputs.
- *   2. Persistent generation-barrier pthread pool whose dispatch barrier runs
- *      100% in C with the GIL released, immune to KeyboardInterrupt / BaseException
- *      mid-dispatch (closing P0-7a/b and P0-11 without touching libocelot.so).
+ *   3. PyCapsule-owned persistent generation-barrier pthread pool whose
+ *      dispatch barrier runs 100% in C with the GIL released and whose C
+ *      destructor guarantees 0 leaked worker pthreads even under SIGINT during
+ *      construction or close().
  */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
+#include "ocelot.h"
+
 #include <limits.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,21 +27,17 @@
 #include <pthread.h>
 #endif
 
-#define OCELOT_STATUS_OK 0
-#define OCELOT_STATUS_INVALID_SIZE 3
-#define OCELOT_STATUS_BUFFER_TOO_SMALL 7
-#define OCELOT_STATUS_BAD_STATE 12
+#define OCELOT_PY_MT_CAPSULE_OPEN "ocelot._py_mt.pool"
+#define OCELOT_PY_MT_CAPSULE_CLOSED "ocelot._py_mt.pool.closed"
 
-typedef void (*ocelot_task_fn_t)(void *task_ctx, uint32_t thread_idx, uint32_t num_threads);
-typedef void (*ocelot_thread_fn_t)(
-    void *pool_ctx,
-    uint32_t num_threads,
-    ocelot_task_fn_t task_fn,
-    void *task_ctx
+/* Exact C99 ABI function pointer typedefs matching include/ocelot.h */
+typedef ocelot_status_t (*ocelot_encoder_ingest_batch_fn_t)(
+    ocelot_encoder_t *encoder,
+    const void *keys,
+    size_t key_count
 );
-typedef int32_t (*ocelot_ingest_st_fn_t)(void *enc, const void *keys, size_t key_count);
-typedef int32_t (*ocelot_ingest_mt_fn_t)(
-    void *enc,
+typedef ocelot_status_t (*ocelot_encoder_ingest_batch_mt_fn_t)(
+    ocelot_encoder_t *encoder,
     const void *keys,
     size_t key_count,
     uint32_t num_threads,
@@ -44,13 +46,59 @@ typedef int32_t (*ocelot_ingest_mt_fn_t)(
     void *mt_scratch,
     size_t mt_scratch_bytes
 );
-typedef int32_t (*ocelot_buf_bytes_fn_t)(void *handle, const void *buf, size_t len);
-typedef int32_t (*ocelot_key_fn_t)(void *handle, const void *key);
-typedef int32_t (*ocelot_hdr_decode_fn_t)(
-    const void *buf,
-    size_t len,
-    void *out_hdr,
-    size_t *out_consumed
+typedef ocelot_status_t (*ocelot_encoder_add_key_fn_t)(
+    ocelot_encoder_t *encoder,
+    const void *key
+);
+typedef ocelot_status_t (*ocelot_encoder_remove_key_fn_t)(
+    ocelot_encoder_t *encoder,
+    const void *key
+);
+typedef ocelot_status_t (*ocelot_decoder_ingest_local_batch_fn_t)(
+    ocelot_decoder_t *decoder,
+    const void *keys,
+    size_t key_count
+);
+typedef ocelot_status_t (*ocelot_decoder_ingest_remote_frame_fn_t)(
+    ocelot_decoder_t *decoder,
+    const void *frame,
+    size_t frame_bytes
+);
+typedef ocelot_status_t (*ocelot_wire_header_decode_fn_t)(
+    const void *src,
+    size_t src_bytes,
+    ocelot_wire_header_t *header_out,
+    size_t *header_bytes_out
+);
+
+/* Compile-time C11 _Generic proof of exact ABI signature compatibility (7/7, zero link deps). */
+_Static_assert(
+    _Generic(&ocelot_encoder_ingest_batch, ocelot_encoder_ingest_batch_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_encoder_ingest_batch"
+);
+_Static_assert(
+    _Generic(&ocelot_encoder_ingest_batch_mt, ocelot_encoder_ingest_batch_mt_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_encoder_ingest_batch_mt"
+);
+_Static_assert(
+    _Generic(&ocelot_encoder_add_key, ocelot_encoder_add_key_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_encoder_add_key"
+);
+_Static_assert(
+    _Generic(&ocelot_encoder_remove_key, ocelot_encoder_remove_key_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_encoder_remove_key"
+);
+_Static_assert(
+    _Generic(&ocelot_decoder_ingest_local_batch, ocelot_decoder_ingest_local_batch_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_decoder_ingest_local_batch"
+);
+_Static_assert(
+    _Generic(&ocelot_decoder_ingest_remote_frame, ocelot_decoder_ingest_remote_frame_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_decoder_ingest_remote_frame"
+);
+_Static_assert(
+    _Generic(&ocelot_wire_header_decode, ocelot_wire_header_decode_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_wire_header_decode"
 );
 
 typedef struct ocelot_py_mt_pool ocelot_py_mt_pool_t;
@@ -79,6 +127,7 @@ struct ocelot_py_mt_pool {
     void *task_ctx;
 };
 
+static _Atomic uint64_t g_live_workers = 0;
 static uint32_t g_last_probe_completed = 0;
 static uint32_t g_last_probe_expected = 0;
 
@@ -224,6 +273,64 @@ static void *ocelot_py_worker_main(void *arg) {
 }
 #endif
 
+/* Unconditional C teardown (interrupt-immune, idempotent once called by owner). */
+static void ocelot_py_mt_pool_destroy_ptr(ocelot_py_mt_pool_t *p, int release_gil) {
+    if (!p) {
+        return;
+    }
+#ifndef _WIN32
+    if (p->worker_count > 0u && p->workers != NULL) {
+        uint32_t cnt = p->worker_count;
+        if (release_gil) {
+            Py_BEGIN_ALLOW_THREADS
+            pthread_mutex_lock(&p->mu);
+            p->stop = 1;
+            pthread_cond_broadcast(&p->cv);
+            pthread_mutex_unlock(&p->mu);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                pthread_join(p->workers[i], NULL);
+                atomic_fetch_sub_explicit(&g_live_workers, 1u, memory_order_relaxed);
+            }
+            Py_END_ALLOW_THREADS
+        } else {
+            pthread_mutex_lock(&p->mu);
+            p->stop = 1;
+            pthread_cond_broadcast(&p->cv);
+            pthread_mutex_unlock(&p->mu);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                pthread_join(p->workers[i], NULL);
+                atomic_fetch_sub_explicit(&g_live_workers, 1u, memory_order_relaxed);
+            }
+        }
+    }
+    free(p->workers);
+    free(p->worker_args);
+    p->workers = NULL;
+    p->worker_args = NULL;
+    p->worker_count = 0u;
+    pthread_cond_destroy(&p->cv);
+    pthread_mutex_destroy(&p->mu);
+#else
+    (void)release_gil;
+#endif
+    free(p);
+}
+
+/* C-level PyCapsule destructor: guarantees 0 leaked pthreads even if SIGINT interrupts
+ * Python bytecode before weakref.finalize registration or during close().
+ */
+static void ocelot_py_mt_capsule_destructor(PyObject *capsule) {
+    if (!PyCapsule_IsValid(capsule, OCELOT_PY_MT_CAPSULE_OPEN)) {
+        return;
+    }
+    ocelot_py_mt_pool_t *p = (ocelot_py_mt_pool_t *)PyCapsule_GetPointer(
+        capsule, OCELOT_PY_MT_CAPSULE_OPEN
+    );
+    if (p) {
+        ocelot_py_mt_pool_destroy_ptr(p, 1);
+    }
+}
+
 /* Hard interrupt-immune epoch-barrier dispatch callback invoked by libocelot. */
 static void ocelot_py_mt_dispatch(
     void *pool_ctx,
@@ -340,6 +447,7 @@ static PyObject *py_pool_create(PyObject *self, PyObject *const *args, Py_ssize_
                         pthread_mutex_unlock(&p->mu);
                         for (uint32_t j = 0; j < i; ++j) {
                             pthread_join(p->workers[j], NULL);
+                            atomic_fetch_sub_explicit(&g_live_workers, 1u, memory_order_relaxed);
                         }
                         pthread_mutex_lock(&p->mu);
                         p->stop = 0;
@@ -354,67 +462,89 @@ static PyObject *py_pool_create(PyObject *self, PyObject *const *args, Py_ssize_
                 }
                 p->worker_count = i + 1u;
                 p->spawn_count += 1u;
+                atomic_fetch_add_explicit(&g_live_workers, 1u, memory_order_relaxed);
             }
             Py_END_ALLOW_THREADS
         }
     }
 #endif
 
+    /* If SIGINT arrived while spawning workers, tear down every worker in C before returning. */
+    if (PyErr_CheckSignals() != 0) {
+        ocelot_py_mt_pool_destroy_ptr(p, 1);
+        return NULL;
+    }
+
+    PyObject *cap = PyCapsule_New(p, OCELOT_PY_MT_CAPSULE_OPEN, ocelot_py_mt_capsule_destructor);
+    if (!cap) {
+        ocelot_py_mt_pool_destroy_ptr(p, 1);
+        return NULL;
+    }
+    return cap;
+}
+
+static PyObject *py_pool_addr(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 1) {
+        PyErr_SetString(PyExc_TypeError, "pool_addr(capsule) expects 1 argument");
+        return NULL;
+    }
+    if (!PyCapsule_IsValid(args[0], OCELOT_PY_MT_CAPSULE_OPEN)) {
+        return PyLong_FromUnsignedLongLong(0ULL);
+    }
+    void *p = PyCapsule_GetPointer(args[0], OCELOT_PY_MT_CAPSULE_OPEN);
     return PyLong_FromUnsignedLongLong((unsigned long long)(uintptr_t)p);
 }
 
 static PyObject *py_pool_destroy(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 1) {
-        PyErr_SetString(PyExc_TypeError, "pool_destroy(pool_addr) expects 1 argument");
+        PyErr_SetString(PyExc_TypeError, "pool_destroy(capsule) expects 1 argument");
         return NULL;
     }
-    uintptr_t addr = 0;
-    if (parse_uintptr(args[0], &addr) != 0) {
-        return NULL;
-    }
-    if (addr == 0u) {
+    if (args[0] == Py_None) {
         Py_RETURN_NONE;
     }
-    ocelot_py_mt_pool_t *p = (ocelot_py_mt_pool_t *)addr;
-#ifndef _WIN32
-    if (p->worker_count > 0u && p->workers != NULL) {
-        Py_BEGIN_ALLOW_THREADS
-        pthread_mutex_lock(&p->mu);
-        p->stop = 1;
-        pthread_cond_broadcast(&p->cv);
-        pthread_mutex_unlock(&p->mu);
-        for (uint32_t i = 0; i < p->worker_count; ++i) {
-            pthread_join(p->workers[i], NULL);
+    if (PyCapsule_CheckExact(args[0])) {
+        if (!PyCapsule_IsValid(args[0], OCELOT_PY_MT_CAPSULE_OPEN)) {
+            Py_RETURN_NONE;
         }
-        Py_END_ALLOW_THREADS
+        ocelot_py_mt_pool_t *p = (ocelot_py_mt_pool_t *)PyCapsule_GetPointer(
+            args[0], OCELOT_PY_MT_CAPSULE_OPEN
+        );
+        /* Disarm destructor and mark closed atomically before joining so re-entry is a no-op. */
+        if (PyCapsule_SetDestructor(args[0], NULL) != 0 ||
+            PyCapsule_SetName(args[0], OCELOT_PY_MT_CAPSULE_CLOSED) != 0) {
+            PyErr_Clear();
+        }
+        ocelot_py_mt_pool_destroy_ptr(p, 1);
+        Py_RETURN_NONE;
     }
-    free(p->workers);
-    free(p->worker_args);
-    p->workers = NULL;
-    p->worker_args = NULL;
-    p->worker_count = 0u;
-    pthread_cond_destroy(&p->cv);
-    pthread_mutex_destroy(&p->mu);
-#endif
-    free(p);
-    Py_RETURN_NONE;
+    PyErr_SetString(PyExc_TypeError, "pool_destroy expects a pool capsule or None");
+    return NULL;
 }
 
 static PyObject *py_pool_stats(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 1) {
-        PyErr_SetString(PyExc_TypeError, "pool_stats(pool_addr) expects 1 argument");
+        PyErr_SetString(PyExc_TypeError, "pool_stats(capsule_or_addr) expects 1 argument");
         return NULL;
     }
-    uintptr_t addr = 0;
-    if (parse_uintptr(args[0], &addr) != 0) {
-        return NULL;
+    ocelot_py_mt_pool_t *p = NULL;
+    if (PyCapsule_CheckExact(args[0])) {
+        if (PyCapsule_IsValid(args[0], OCELOT_PY_MT_CAPSULE_OPEN)) {
+            p = (ocelot_py_mt_pool_t *)PyCapsule_GetPointer(args[0], OCELOT_PY_MT_CAPSULE_OPEN);
+        }
+    } else {
+        uintptr_t addr = 0;
+        if (parse_uintptr(args[0], &addr) != 0) {
+            return NULL;
+        }
+        p = (ocelot_py_mt_pool_t *)addr;
     }
-    if (addr == 0u) {
+    if (!p) {
         return Py_BuildValue("(KKO)", 0ULL, 0ULL, Py_False);
     }
-    ocelot_py_mt_pool_t *p = (ocelot_py_mt_pool_t *)addr;
     return Py_BuildValue(
         "(KKO)",
         (unsigned long long)p->worker_count,
@@ -423,13 +553,19 @@ static PyObject *py_pool_stats(PyObject *self, PyObject *const *args, Py_ssize_t
     );
 }
 
+static PyObject *py_live_worker_count(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    (void)self;
+    uint64_t live = atomic_load_explicit(&g_live_workers, memory_order_relaxed);
+    return PyLong_FromUnsignedLongLong((unsigned long long)live);
+}
+
 /* Hot-path MT batch ingest: zero-copy stack Py_buffer + native pthread pool dispatch.
  * Allocates strictly 0 B in tracemalloc on all contiguous inputs (including 256 KiB RO memoryview).
  */
-static PyObject *py_ingest_batch_mt_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+static PyObject *py_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 12) {
-        PyErr_SetString(PyExc_TypeError, "ingest_batch_mt_fast expects 12 arguments");
+        PyErr_SetString(PyExc_TypeError, "enc_ingest_batch_mt_fast expects 12 arguments");
         return NULL;
     }
     uintptr_t st_fn_addr = 0, mt_fn_addr = 0, handle_addr = 0, pool_addr = 0, scratch_addr = 0;
@@ -451,7 +587,7 @@ static PyObject *py_ingest_batch_mt_fast(PyObject *self, PyObject *const *args, 
     }
 
     if (st_fn_addr == 0u || mt_fn_addr == 0u || handle_addr == 0u) {
-        return PyLong_FromLong(OCELOT_STATUS_BAD_STATE);
+        return PyLong_FromLong((long)OCELOT_BAD_STATE);
     }
 
     Py_buffer view;
@@ -464,25 +600,25 @@ static PyObject *py_ingest_batch_mt_fast(PyObject *self, PyObject *const *args, 
 
     if (key_bytes == 0u || (nbytes % key_bytes) != 0u || num_threads == 0u) {
         unpin_ro_buffer(&view, tmp_buf);
-        return PyLong_FromLong(OCELOT_STATUS_INVALID_SIZE);
+        return PyLong_FromLong((long)OCELOT_INVALID_SIZE);
     }
 
     size_t count = nbytes / key_bytes;
     if (count == 0u) {
         unpin_ro_buffer(&view, tmp_buf);
-        return PyLong_FromLong(OCELOT_STATUS_OK);
+        return PyLong_FromLong((long)OCELOT_OK);
     }
 
-    ocelot_ingest_st_fn_t st_fn = NULL;
-    ocelot_ingest_mt_fn_t mt_fn = NULL;
+    ocelot_encoder_ingest_batch_fn_t st_fn = NULL;
+    ocelot_encoder_ingest_batch_mt_fn_t mt_fn = NULL;
     memcpy(&st_fn, &st_fn_addr, sizeof(st_fn));
     memcpy(&mt_fn, &mt_fn_addr, sizeof(mt_fn));
-    void *handle = (void *)handle_addr;
+    ocelot_encoder_t *encoder = (ocelot_encoder_t *)handle_addr;
 
     if (count == 1u || num_threads == 1u) {
-        int32_t st = OCELOT_STATUS_OK;
+        ocelot_status_t st = OCELOT_OK;
         Py_BEGIN_ALLOW_THREADS
-        st = st_fn(handle, ptr, count);
+        st = st_fn(encoder, ptr, count);
         Py_END_ALLOW_THREADS
         unpin_ro_buffer(&view, tmp_buf);
         if (PyErr_CheckSignals() != 0) {
@@ -505,15 +641,15 @@ static PyObject *py_ingest_batch_mt_fast(PyObject *self, PyObject *const *args, 
             return PyLong_FromLongLong(-(long long)eff_threads);
         }
         if (pool_addr == 0u || scratch_addr == 0u) {
-            return PyLong_FromLong(OCELOT_STATUS_BAD_STATE);
+            return PyLong_FromLong((long)OCELOT_BAD_STATE);
         }
-        return PyLong_FromLong(OCELOT_STATUS_BUFFER_TOO_SMALL);
+        return PyLong_FromLong((long)OCELOT_BUFFER_TOO_SMALL);
     }
 
-    int32_t st = OCELOT_STATUS_OK;
+    ocelot_status_t st = OCELOT_OK;
     Py_BEGIN_ALLOW_THREADS
     st = mt_fn(
-        handle,
+        encoder,
         ptr,
         count,
         eff_threads,
@@ -531,21 +667,21 @@ static PyObject *py_ingest_batch_mt_fast(PyObject *self, PyObject *const *args, 
     return PyLong_FromLong((long)st);
 }
 
-static PyObject *py_call_buf_count_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+static PyObject *py_enc_ingest_batch_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 4) {
-        PyErr_SetString(PyExc_TypeError, "call_buf_count_fast expects 4 arguments");
+        PyErr_SetString(PyExc_TypeError, "enc_ingest_batch_fast expects 4 arguments");
         return NULL;
     }
     uintptr_t fn_addr = 0, handle_addr = 0;
-    size_t elem_bytes = 0;
+    size_t key_bytes = 0;
     if (parse_uintptr(args[0], &fn_addr) != 0 ||
         parse_uintptr(args[1], &handle_addr) != 0 ||
-        parse_size_t(args[3], &elem_bytes) != 0) {
+        parse_size_t(args[3], &key_bytes) != 0) {
         return NULL;
     }
     if (fn_addr == 0u || handle_addr == 0u) {
-        return PyLong_FromLong(OCELOT_STATUS_BAD_STATE);
+        return PyLong_FromLong((long)OCELOT_BAD_STATE);
     }
     Py_buffer view;
     const void *ptr = NULL;
@@ -554,15 +690,15 @@ static PyObject *py_call_buf_count_fast(PyObject *self, PyObject *const *args, P
     if (pin_ro_buffer(args[2], &view, &ptr, &nbytes, &tmp_buf) != 0) {
         return NULL;
     }
-    if (elem_bytes == 0u || (nbytes % elem_bytes) != 0u) {
+    if (key_bytes == 0u || (nbytes % key_bytes) != 0u) {
         unpin_ro_buffer(&view, tmp_buf);
-        return PyLong_FromLong(OCELOT_STATUS_INVALID_SIZE);
+        return PyLong_FromLong((long)OCELOT_INVALID_SIZE);
     }
-    ocelot_ingest_st_fn_t fn = NULL;
+    ocelot_encoder_ingest_batch_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
-    int32_t st = OCELOT_STATUS_OK;
+    ocelot_status_t st = OCELOT_OK;
     Py_BEGIN_ALLOW_THREADS
-    st = fn((void *)handle_addr, ptr, nbytes / elem_bytes);
+    st = fn((ocelot_encoder_t *)handle_addr, ptr, nbytes / key_bytes);
     Py_END_ALLOW_THREADS
     unpin_ro_buffer(&view, tmp_buf);
     if (PyErr_CheckSignals() != 0) {
@@ -571,44 +707,10 @@ static PyObject *py_call_buf_count_fast(PyObject *self, PyObject *const *args, P
     return PyLong_FromLong((long)st);
 }
 
-static PyObject *py_call_buf_bytes_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
-    (void)self;
-    if (nargs != 3) {
-        PyErr_SetString(PyExc_TypeError, "call_buf_bytes_fast expects 3 arguments");
-        return NULL;
-    }
-    uintptr_t fn_addr = 0, handle_addr = 0;
-    if (parse_uintptr(args[0], &fn_addr) != 0 ||
-        parse_uintptr(args[1], &handle_addr) != 0) {
-        return NULL;
-    }
-    if (fn_addr == 0u || handle_addr == 0u) {
-        return PyLong_FromLong(OCELOT_STATUS_BAD_STATE);
-    }
-    Py_buffer view;
-    const void *ptr = NULL;
-    size_t nbytes = 0;
-    void *tmp_buf = NULL;
-    if (pin_ro_buffer(args[2], &view, &ptr, &nbytes, &tmp_buf) != 0) {
-        return NULL;
-    }
-    ocelot_buf_bytes_fn_t fn = NULL;
-    memcpy(&fn, &fn_addr, sizeof(fn));
-    int32_t st = OCELOT_STATUS_OK;
-    Py_BEGIN_ALLOW_THREADS
-    st = fn((void *)handle_addr, ptr, nbytes);
-    Py_END_ALLOW_THREADS
-    unpin_ro_buffer(&view, tmp_buf);
-    if (PyErr_CheckSignals() != 0) {
-        return NULL;
-    }
-    return PyLong_FromLong((long)st);
-}
-
-static PyObject *py_call_key_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+static PyObject *py_enc_key_op_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 4) {
-        PyErr_SetString(PyExc_TypeError, "call_key_fast expects 4 arguments");
+        PyErr_SetString(PyExc_TypeError, "enc_key_op_fast expects 4 arguments");
         return NULL;
     }
     uintptr_t fn_addr = 0, handle_addr = 0;
@@ -619,7 +721,7 @@ static PyObject *py_call_key_fast(PyObject *self, PyObject *const *args, Py_ssiz
         return NULL;
     }
     if (fn_addr == 0u || handle_addr == 0u) {
-        return PyLong_FromLong(OCELOT_STATUS_BAD_STATE);
+        return PyLong_FromLong((long)OCELOT_BAD_STATE);
     }
     Py_buffer view;
     const void *ptr = NULL;
@@ -630,13 +732,87 @@ static PyObject *py_call_key_fast(PyObject *self, PyObject *const *args, Py_ssiz
     }
     if (nbytes != expected_bytes) {
         unpin_ro_buffer(&view, tmp_buf);
-        return PyLong_FromLong(OCELOT_STATUS_INVALID_SIZE);
+        return PyLong_FromLong((long)OCELOT_INVALID_SIZE);
     }
-    ocelot_key_fn_t fn = NULL;
+    ocelot_encoder_add_key_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
-    int32_t st = OCELOT_STATUS_OK;
+    ocelot_status_t st = OCELOT_OK;
     Py_BEGIN_ALLOW_THREADS
-    st = fn((void *)handle_addr, ptr);
+    st = fn((ocelot_encoder_t *)handle_addr, ptr);
+    Py_END_ALLOW_THREADS
+    unpin_ro_buffer(&view, tmp_buf);
+    if (PyErr_CheckSignals() != 0) {
+        return NULL;
+    }
+    return PyLong_FromLong((long)st);
+}
+
+static PyObject *py_dec_ingest_local_batch_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 4) {
+        PyErr_SetString(PyExc_TypeError, "dec_ingest_local_batch_fast expects 4 arguments");
+        return NULL;
+    }
+    uintptr_t fn_addr = 0, handle_addr = 0;
+    size_t key_bytes = 0;
+    if (parse_uintptr(args[0], &fn_addr) != 0 ||
+        parse_uintptr(args[1], &handle_addr) != 0 ||
+        parse_size_t(args[3], &key_bytes) != 0) {
+        return NULL;
+    }
+    if (fn_addr == 0u || handle_addr == 0u) {
+        return PyLong_FromLong((long)OCELOT_BAD_STATE);
+    }
+    Py_buffer view;
+    const void *ptr = NULL;
+    size_t nbytes = 0;
+    void *tmp_buf = NULL;
+    if (pin_ro_buffer(args[2], &view, &ptr, &nbytes, &tmp_buf) != 0) {
+        return NULL;
+    }
+    if (key_bytes == 0u || (nbytes % key_bytes) != 0u) {
+        unpin_ro_buffer(&view, tmp_buf);
+        return PyLong_FromLong((long)OCELOT_INVALID_SIZE);
+    }
+    ocelot_decoder_ingest_local_batch_fn_t fn = NULL;
+    memcpy(&fn, &fn_addr, sizeof(fn));
+    ocelot_status_t st = OCELOT_OK;
+    Py_BEGIN_ALLOW_THREADS
+    st = fn((ocelot_decoder_t *)handle_addr, ptr, nbytes / key_bytes);
+    Py_END_ALLOW_THREADS
+    unpin_ro_buffer(&view, tmp_buf);
+    if (PyErr_CheckSignals() != 0) {
+        return NULL;
+    }
+    return PyLong_FromLong((long)st);
+}
+
+static PyObject *py_dec_ingest_remote_frame_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "dec_ingest_remote_frame_fast expects 3 arguments");
+        return NULL;
+    }
+    uintptr_t fn_addr = 0, handle_addr = 0;
+    if (parse_uintptr(args[0], &fn_addr) != 0 ||
+        parse_uintptr(args[1], &handle_addr) != 0) {
+        return NULL;
+    }
+    if (fn_addr == 0u || handle_addr == 0u) {
+        return PyLong_FromLong((long)OCELOT_BAD_STATE);
+    }
+    Py_buffer view;
+    const void *ptr = NULL;
+    size_t nbytes = 0;
+    void *tmp_buf = NULL;
+    if (pin_ro_buffer(args[2], &view, &ptr, &nbytes, &tmp_buf) != 0) {
+        return NULL;
+    }
+    ocelot_decoder_ingest_remote_frame_fn_t fn = NULL;
+    memcpy(&fn, &fn_addr, sizeof(fn));
+    ocelot_status_t st = OCELOT_OK;
+    Py_BEGIN_ALLOW_THREADS
+    st = fn((ocelot_decoder_t *)handle_addr, ptr, nbytes);
     Py_END_ALLOW_THREADS
     unpin_ro_buffer(&view, tmp_buf);
     if (PyErr_CheckSignals() != 0) {
@@ -657,7 +833,7 @@ static PyObject *py_wire_header_decode_fast(PyObject *self, PyObject *const *arg
         return NULL;
     }
     if (fn_addr == 0u || out_hdr_addr == 0u) {
-        return Py_BuildValue("(iK)", OCELOT_STATUS_BAD_STATE, 0ULL);
+        return Py_BuildValue("(iK)", (int)OCELOT_BAD_STATE, 0ULL);
     }
     Py_buffer view;
     const void *ptr = NULL;
@@ -666,10 +842,10 @@ static PyObject *py_wire_header_decode_fast(PyObject *self, PyObject *const *arg
     if (pin_ro_buffer(args[1], &view, &ptr, &nbytes, &tmp_buf) != 0) {
         return NULL;
     }
-    ocelot_hdr_decode_fn_t fn = NULL;
+    ocelot_wire_header_decode_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
     size_t consumed = 0;
-    int32_t st = fn(ptr, nbytes, (void *)out_hdr_addr, &consumed);
+    ocelot_status_t st = fn(ptr, nbytes, (ocelot_wire_header_t *)out_hdr_addr, &consumed);
     unpin_ro_buffer(&view, tmp_buf);
     return Py_BuildValue("(iK)", (int)st, (unsigned long long)consumed);
 }
@@ -698,10 +874,6 @@ static void sigint_probe_task(void *task_ctx, uint32_t tid, uint32_t n_threads) 
     }
 }
 
-/* Regression test helper: fires SIGINT on tid=0 while worker tid=1 sleeps inside
- * native task_fn, verifying that the C epoch barrier waits until ALL workers finish
- * writing to stack-allocated `probe` BEFORE returning and ONLY THEN delivers KeyboardInterrupt.
- */
 static PyObject *py_test_barrier_sigint(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 3) {
@@ -753,19 +925,25 @@ static PyObject *py_last_barrier_probe_counts(PyObject *self, PyObject *Py_UNUSE
 
 static PyMethodDef g_py_mt_methods[] = {
     {"pool_create", (PyCFunction)(void (*)(void))py_pool_create, METH_FASTCALL,
-     "Create a persistent native pthread worker pool."},
+     "Create a PyCapsule-owned persistent native pthread worker pool."},
+    {"pool_addr", (PyCFunction)(void (*)(void))py_pool_addr, METH_FASTCALL,
+     "Return raw uintptr_t address for an open pool capsule (0 if closed)."},
     {"pool_destroy", (PyCFunction)(void (*)(void))py_pool_destroy, METH_FASTCALL,
-     "Stop, join, and destroy a native pthread worker pool."},
+     "Idempotently stop, join, and destroy a pool capsule."},
     {"pool_stats", (PyCFunction)(void (*)(void))py_pool_stats, METH_FASTCALL,
      "Return (worker_count, spawn_count, sync_only) for a native pool."},
-    {"ingest_batch_mt_fast", (PyCFunction)(void (*)(void))py_ingest_batch_mt_fast, METH_FASTCALL,
-     "Zero-copy, zero-alloc MT batch ingest via native pthread epoch barrier."},
-    {"call_buf_count_fast", (PyCFunction)(void (*)(void))py_call_buf_count_fast, METH_FASTCALL,
-     "Zero-copy, zero-alloc buffer-by-element-count C API invocation."},
-    {"call_buf_bytes_fast", (PyCFunction)(void (*)(void))py_call_buf_bytes_fast, METH_FASTCALL,
-     "Zero-copy, zero-alloc buffer-by-byte-length C API invocation."},
-    {"call_key_fast", (PyCFunction)(void (*)(void))py_call_key_fast, METH_FASTCALL,
-     "Zero-copy, zero-alloc fixed-width single-key C API invocation."},
+    {"live_worker_count", py_live_worker_count, METH_NOARGS,
+     "Return total live persistent worker pthreads across all open pools."},
+    {"enc_ingest_batch_mt_fast", (PyCFunction)(void (*)(void))py_enc_ingest_batch_mt_fast, METH_FASTCALL,
+     "Zero-copy, zero-alloc MT encoder batch ingest via native pthread epoch barrier."},
+    {"enc_ingest_batch_fast", (PyCFunction)(void (*)(void))py_enc_ingest_batch_fast, METH_FASTCALL,
+     "Zero-copy, zero-alloc single-thread encoder batch ingest."},
+    {"enc_key_op_fast", (PyCFunction)(void (*)(void))py_enc_key_op_fast, METH_FASTCALL,
+     "Zero-copy, zero-alloc encoder add_key / remove_key."},
+    {"dec_ingest_local_batch_fast", (PyCFunction)(void (*)(void))py_dec_ingest_local_batch_fast, METH_FASTCALL,
+     "Zero-copy, zero-alloc decoder ingest_local_batch."},
+    {"dec_ingest_remote_frame_fast", (PyCFunction)(void (*)(void))py_dec_ingest_remote_frame_fast, METH_FASTCALL,
+     "Zero-copy, zero-alloc decoder ingest_remote_frame."},
     {"wire_header_decode_fast", (PyCFunction)(void (*)(void))py_wire_header_decode_fast, METH_FASTCALL,
      "Zero-copy wire header decode over any contiguous buffer."},
     {"test_barrier_sigint", (PyCFunction)(void (*)(void))py_test_barrier_sigint, METH_FASTCALL,
@@ -778,7 +956,7 @@ static PyMethodDef g_py_mt_methods[] = {
 static struct PyModuleDef g_py_mt_module = {
     PyModuleDef_HEAD_INIT,
     "_py_mt",
-    "Zero-allocation native buffer pin and persistent pthread pool for ocelot Python bindings.",
+    "Zero-allocation native buffer pin and PyCapsule-owned pthread pool for ocelot Python bindings.",
     -1,
     g_py_mt_methods,
     NULL,

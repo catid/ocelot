@@ -104,13 +104,12 @@ class BuildOcelotShared(build_ext):
             "-shared",
         ]
         if arch in ("x86_64", "amd64"):
-            cmd.extend([
-                "-mno-avx", "-mno-avx2", "-mno-avx512f",
-                "-mno-gfni", "-mno-vaes", "-mno-vpclmulqdq",
-                "-mno-bmi", "-mno-bmi2", "-mno-fma",
-            ])
+            cmd.extend(X86_BASELINE_FLAGS)
+        elif arch in ("aarch64", "arm64"):
+            cmd.extend(["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"])
         if sys.platform == "darwin":
             cmd.extend(["-undefined", "dynamic_lookup"])
+        cmd.append(f"-I{REPO_ROOT / 'include'}")
         for inc in inc_dirs:
             cmd.append(f"-I{inc}")
         cmd.extend([str(src), "-o", str(out_path)])

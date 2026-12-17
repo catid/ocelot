@@ -339,14 +339,25 @@ class ReconcileDiff:
 
 
 class _MtPoolState:
-    """Internal ref-cycle-free native pthread pool + aligned arena owner for `MtScratch`.
+    """Internal ref-cycle-free PyCapsule-owned pthread pool + aligned arena for `MtScratch`.
 
-    Zero Python threads, zero Python callbacks, and zero stored exceptions: dropping
-    `MtScratch` without calling `close()` immediately invokes `weakref.finalize` to
-    join all native worker pthreads and free the 64-byte-aligned scratch arena.
+    Zero Python threads, zero Python callbacks, and zero stored exceptions:
+    - The native `ocelot_py_mt_pool_t` is owned by a C `PyCapsule` whose C destructor
+      unconditionally joins and destroys all worker pthreads, so even `SIGINT` /
+      `KeyboardInterrupt` arriving mid-constructor or mid-`close()` leaks 0 workers.
     """
 
-    __slots__ = ("lock", "acquire", "release", "arena", "arena_addr", "arena_bytes", "max_threads", "pool_addr")
+    __slots__ = (
+        "lock",
+        "acquire",
+        "release",
+        "arena",
+        "arena_addr",
+        "arena_bytes",
+        "max_threads",
+        "pool_capsule",
+        "pool_addr",
+    )
 
     def __init__(self, total_bytes: int, n_thr: int, fail_after: int = -1) -> None:
         lock = threading.RLock()
@@ -357,33 +368,51 @@ class _MtPoolState:
         self.arena_addr: int = 0
         self.arena_bytes: int = 0
         self.max_threads: int = 0
+        self.pool_capsule = None
         self.pool_addr: int = 0
 
         arena = _ffi.alloc_aligned(total_bytes, workspace_alignment())
+        cap = None
         try:
-            pool_addr = _py_mt.pool_create(n_thr, fail_after)
+            cap = _py_mt.pool_create(n_thr, fail_after)
+            pool_addr = int(_py_mt.pool_addr(cap))
+            self.arena = arena
+            self.arena_addr = int(arena.value)
+            self.arena_bytes = total_bytes
+            self.max_threads = n_thr
+            self.pool_capsule = cap
+            self.pool_addr = pool_addr
         except BaseException:
-            _ffi.free_aligned(arena)
-            raise
-        self.arena = arena
-        self.arena_addr = int(arena.value)
-        self.arena_bytes = total_bytes
-        self.max_threads = n_thr
-        self.pool_addr = int(pool_addr)
-
-    def shutdown(self) -> None:
-        with self.lock:
-            pool_addr = self.pool_addr
             self.pool_addr = 0
-            if pool_addr:
-                _py_mt.pool_destroy(pool_addr)
-            arena = self.arena
+            self.pool_capsule = None
+            if cap is not None:
+                _py_mt.pool_destroy(cap)
             self.arena = None
             self.arena_addr = 0
             self.arena_bytes = 0
             self.max_threads = 0
-            if arena and arena.value:
-                _ffi.free_aligned(arena)
+            _ffi.free_aligned(arena)
+            raise
+
+    def shutdown(self) -> None:
+        self.acquire()
+        try:
+            cap = self.pool_capsule
+            if cap is not None:
+                self.pool_addr = 0
+                self.pool_capsule = None
+                _py_mt.pool_destroy(cap)
+        finally:
+            try:
+                arena = self.arena
+                self.arena = None
+                self.arena_addr = 0
+                self.arena_bytes = 0
+                self.max_threads = 0
+                if arena and arena.value:
+                    _ffi.free_aligned(arena)
+            finally:
+                self.release()
 
 
 class MtScratch:
@@ -402,25 +431,40 @@ class MtScratch:
         ws = config.encoder_workspace_bytes()
         total = _size_mul(ws, n_thr, "mt_scratch_bytes")
         state = _MtPoolState(total, n_thr, _fail_after)
-        self._state = state
-        self._finalizer = weakref.finalize(self, state.shutdown)
+        try:
+            self._state = state
+            self._finalizer = weakref.finalize(self, state.shutdown)
+        except BaseException:
+            state.shutdown()
+            raise
 
     @property
     def max_threads(self) -> int:
         st = self._state
-        with st.lock:
+        st.acquire()
+        try:
             return st.max_threads
+        finally:
+            st.release()
 
     @property
     def byte_len(self) -> int:
         st = self._state
-        with st.lock:
+        st.acquire()
+        try:
             return st.arena_bytes
+        finally:
+            st.release()
 
     def close(self) -> None:
+        # P0-7b: Run shutdown() FIRST and detach the finalizer ONLY after shutdown
+        # completes cleanly, so SIGINT during close() leaves the finalizer armed.
+        st = getattr(self, "_state", None)
+        if st is not None:
+            st.shutdown()
         fin = getattr(self, "_finalizer", None)
         if fin is not None:
-            fin()
+            fin.detach()
 
     def __enter__(self) -> "MtScratch":
         return self
@@ -463,7 +507,7 @@ class Encoder:
         handle = ctypes.c_void_p(0)
         try:
             _check(_ffi.lib.ocelot_encoder_init(ctypes.byref(raw), self._arena, self._ws_bytes, ctypes.byref(handle)))
-        except Exception:
+        except BaseException:
             self.close()
             raise
         self._handle = handle
@@ -475,18 +519,19 @@ class Encoder:
         if lock is None:
             return
         with lock:
-            ms = getattr(self, "_mt_scratch", None)
-            if ms is not None:
-                ms.close()
-                self._mt_scratch = None
-            arena = getattr(self, "_arena", None)
-            if arena and arena.value:
-                _ffi.free_aligned(arena)
-            self._arena = None
-            self._handle = None
-            self._handle_addr = 0
-            self._handle_addr = 0
-            self._poisoned = False
+            try:
+                ms = getattr(self, "_mt_scratch", None)
+                if ms is not None:
+                    ms.close()
+                    self._mt_scratch = None
+            finally:
+                arena = getattr(self, "_arena", None)
+                self._arena = None
+                self._handle = None
+                self._handle_addr = 0
+                self._poisoned = False
+                if arena and arena.value:
+                    _ffi.free_aligned(arena)
 
     def __enter__(self) -> "Encoder":
         return self
@@ -510,7 +555,7 @@ class Encoder:
         raise TypeError("Encoder cannot be pickled")
 
     def _ensure_open_locked(self) -> _FrozenConfig:
-        if self._poisoned or self._handle_addr == 0 or self._cfg is None:
+        if self._poisoned or self._handle is None or self._handle_addr == 0 or self._cfg is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         return self._cfg
 
@@ -548,7 +593,7 @@ class Encoder:
 
     def reset(self, config: Config, keep_keys: bool = False) -> None:
         with self._lock:
-            if not self._handle or not self._handle.value:
+            if self._handle is None or self._handle_addr == 0:
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
             if self._poisoned and keep_keys:
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
@@ -567,7 +612,7 @@ class Encoder:
         self._acquire()
         try:
             cfg = self._ensure_open_locked()
-            st = _py_mt.call_buf_count_fast(_FN_ENC_INGEST_ST, self._handle_addr, keys, cfg.key_bytes)
+            st = _py_mt.enc_ingest_batch_fast(_FN_ENC_INGEST_ST, self._handle_addr, keys, cfg.key_bytes)
             if st != 0:
                 raise OcelotError(st)
         finally:
@@ -587,7 +632,7 @@ class Encoder:
             try:
                 if state.arena_addr == 0 or state.pool_addr == 0:
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
-                st = _py_mt.ingest_batch_mt_fast(
+                st = _py_mt.enc_ingest_batch_mt_fast(
                     _FN_ENC_INGEST_ST,
                     _FN_ENC_INGEST_MT,
                     self._handle_addr,
@@ -620,7 +665,7 @@ class Encoder:
                 state = scratch._state
                 state.acquire()
                 try:
-                    st = _py_mt.ingest_batch_mt_fast(
+                    st = _py_mt.enc_ingest_batch_mt_fast(
                         _FN_ENC_INGEST_ST,
                         _FN_ENC_INGEST_MT,
                         self._handle_addr,
@@ -637,7 +682,7 @@ class Encoder:
                 finally:
                     state.release()
             else:
-                st = _py_mt.ingest_batch_mt_fast(
+                st = _py_mt.enc_ingest_batch_mt_fast(
                     _FN_ENC_INGEST_ST,
                     _FN_ENC_INGEST_MT,
                     self._handle_addr,
@@ -659,7 +704,7 @@ class Encoder:
                 state = scratch._state
                 state.acquire()
                 try:
-                    st = _py_mt.ingest_batch_mt_fast(
+                    st = _py_mt.enc_ingest_batch_mt_fast(
                         _FN_ENC_INGEST_ST,
                         _FN_ENC_INGEST_MT,
                         self._handle_addr,
@@ -684,7 +729,7 @@ class Encoder:
         self._acquire()
         try:
             cfg = self._ensure_open_locked()
-            st = _py_mt.call_key_fast(_FN_ENC_ADD_KEY, self._handle_addr, key, cfg.key_bytes)
+            st = _py_mt.enc_key_op_fast(_FN_ENC_ADD_KEY, self._handle_addr, key, cfg.key_bytes)
             if st != 0:
                 raise OcelotError(st)
         finally:
@@ -694,7 +739,7 @@ class Encoder:
         self._acquire()
         try:
             cfg = self._ensure_open_locked()
-            st = _py_mt.call_key_fast(_FN_ENC_REMOVE_KEY, self._handle_addr, key, cfg.key_bytes)
+            st = _py_mt.enc_key_op_fast(_FN_ENC_REMOVE_KEY, self._handle_addr, key, cfg.key_bytes)
             if st != 0:
                 raise OcelotError(st)
         finally:
@@ -752,7 +797,7 @@ class Decoder:
         handle = ctypes.c_void_p(0)
         try:
             _check(_ffi.lib.ocelot_decoder_init(ctypes.byref(raw), self._arena, self._ws_bytes, ctypes.byref(handle)))
-        except Exception:
+        except BaseException:
             self.close()
             raise
         self._handle = handle
@@ -765,10 +810,11 @@ class Decoder:
             return
         with lock:
             arena = getattr(self, "_arena", None)
-            if arena and arena.value:
-                _ffi.free_aligned(arena)
             self._arena = None
             self._handle = None
+            self._handle_addr = 0
+            if arena and arena.value:
+                _ffi.free_aligned(arena)
 
     def __enter__(self) -> "Decoder":
         return self
@@ -792,7 +838,7 @@ class Decoder:
         raise TypeError("Decoder cannot be pickled")
 
     def _ensure_open_locked(self) -> _FrozenConfig:
-        if self._handle_addr == 0 or self._cfg is None:
+        if self._handle is None or self._handle_addr == 0 or self._cfg is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         return self._cfg
 
@@ -811,7 +857,7 @@ class Decoder:
         self._acquire()
         try:
             cfg = self._ensure_open_locked()
-            st = _py_mt.call_buf_count_fast(_FN_DEC_INGEST_LOCAL, self._handle_addr, keys, cfg.key_bytes)
+            st = _py_mt.dec_ingest_local_batch_fast(_FN_DEC_INGEST_LOCAL, self._handle_addr, keys, cfg.key_bytes)
             if st != 0:
                 raise OcelotError(st)
         finally:
@@ -821,7 +867,7 @@ class Decoder:
         self._acquire()
         try:
             self._ensure_open_locked()
-            st = _py_mt.call_buf_bytes_fast(_FN_DEC_INGEST_FRAME, self._handle_addr, frame)
+            st = _py_mt.dec_ingest_remote_frame_fast(_FN_DEC_INGEST_FRAME, self._handle_addr, frame)
             if st != 0:
                 raise OcelotError(st)
         finally:

@@ -1,5 +1,8 @@
 # Ocelot
 
+> [!WARNING]
+> **Work in Progress:** Ocelot is under active development — we are actively researching next-generation algorithms targeting `<= 8 B/diff` wire efficiency and sub-millisecond decode speeds alongside final release hardening. APIs and wire profiles may evolve before `v1.0.0` is tagged.
+
 **Zero-allocation, SIMD-accelerated rateless set reconciliation in C99 / C++20.**
 
 Two servers hold nearly identical sets of fixed-width IDs. **Ocelot** discovers which IDs each server is missing without sending both complete sets, streaming small coded summaries until the receiver has enough information — even when neither side knows how many IDs differ.
