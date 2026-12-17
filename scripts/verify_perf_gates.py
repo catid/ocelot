@@ -6,35 +6,41 @@ SPDX-License-Identifier: BSD-3-Clause
 
 Enforces AGENTS.md Section 3 Mandatory Anti-Regression Rules:
   1. --check-source <dir> [--build-dir <bdir>]:
-     - Exact verbatim whitespace-normalized `### Repo Spec Anchor` block verification (`AGENTS.md:31-35`)
+     - Single `### Repo Spec Anchor` heading (0 duplicate/sub-level headings) matching the exact
+       verbatim whitespace-normalized 2,102-character specification (`AGENTS.md:31-35`)
      - Exact 30-symbol OCELOT_1.0 C99 ABI parity (cmake/ocelot.map <-> include/ocelot.h, 0 wildcards)
      - Zero root Rust/Go/Python manifests outside bindings/{rust,go,python}/ (and bench/adapters/)
-     - CMakeLists.txt -fno-exceptions -fno-rtti -fno-lto, PGO OFF, baseline & ARMv8.0-A +nocrypto flags
+     - CMakeLists.txt -fno-exceptions -fno-rtti -fno-lto, PGO OFF, baseline & ARMv8.0-A +nocrypto flags,
+       plus 100% registration of all `src/core/*.cpp` and `src/kernels/*.cpp` files (0 stray unbuilt TUs)
      - 9/9 OcelotKernelTable slots across all 9 non-empty kernel TUs: every slot must resolve to a local
-       function definition, every getter must return &<table_var>, dispatch must wire all 9 getters,
-       and src/core/ must invoke all 9 slots actively
+       function definition, every getter must return &<table_var>, and every slot & getter must be
+       reachable along live compiled execution paths from the 30 exported OCELOT_1.0 C99 ABI entry points
      - Zero heap allocations, STL dynamic containers, binary heaps, floating-point types/literals/macros/builtins,
        constant-false `#if` or `if / if constexpr` dead blocks, or exceptions/RTTI in src/
-     - >= 1 non-test function definition, >= 1 active lexical in-body call expression, AND >= 1 actual emitted
-       machine `call` instruction in zero-disk `g++ -x c++ -std=c++20 -O0 -fno-inline -S` lowered assembly
-       for every documented core algorithm (`S7-ASM`, catches arbitrary named-`constexpr` / `consteval` dead guards)
-     - Optional `--build-dir` `objdump -d` compiled-object audit banning floating-point instructions
-     - Immutable 40-hex Git commit SHAs for all 9 external OSS competitors in bench/competitors.lock
+     - Zero-disk lowered C++20 `-O0 -fno-inline -fverbose-asm -S` directed inter-TU call-graph BFS
+       starting strictly at the 30 exported `OCELOT_1.0` ABI entry points across CMake-registered core TUs:
+         * All 14/14 documented core algorithms reachable via live emitted calls (`S7-ASM`)
+         * All 9/9 OcelotKernelTable slots invoked via SSA-linked indirect `call *` inside reachable functions (`S5-ASM`)
+         * All 9/9 ISA kernel getters reachable via live emitted calls from `ocelot_dispatch.cpp` (`S5-ASM`)
+     - Optional `--build-dir` `objdump -d` compiled-object audit banning floating-point instructions (`S9`)
+     - Immutable 40-hex Git commit SHAs for all 9 external OSS competitors in bench/competitors.lock (`S8`)
   2. --results-jsonl / (--baseline-jsonl + --candidate-jsonl):
-     - Full 44-field canonical `bench/common/result.schema.json` validation (`additionalProperties = False`,
-       strict ints rejecting bool/float/NaN/Inf, `build_a_ns > 0` & `build_b_ns > 0` on `ok` rows)
+     - Full 46-field canonical `bench/common/result.schema.json` validation (`additionalProperties = False`,
+       strict ints rejecting bool/float/NaN/Inf, `build_a_ns > 0`, `build_b_ns > 0`, `decode_ns > 0` on `ok` rows)
      - Closed Ocelot mode & `@<isa>` allowlist with canonicalization (`default` -> `pair3_aes`,
        `default@<isa>` -> `pair3_aes@<isa>`, `@auto` -> base mode)
-     - Strict run-wide `(host, architecture)` homogeneity, per-workload `(n_b, workload_sha256, seed_hex)`
-       homogeneity, and duplicate `(trial, repetition)` rejection within every measurement group
+     - Strict run-wide `(run_id, host, architecture)` homogeneity, per-workload `(n_b, workload_sha256, seed_hex)`
+       homogeneity, single-`trial` contiguous `0..R-1` (`R in {1, 3, 5}`) repetition schedule per group,
+       and exact competitor-vs-Ocelot repetition count parity (`len(comp_grp) == len(oc_grp)`) on 8 B primary speedups
      - Per-record wire floors on every 8 B, d >= 1,000 Ocelot record after alias canonicalization
        (PAIR3/default <= 16.0 B/diff, SINGLETON <= 22.5 B/diff, zero RTT exemptions, >= 10% PAIR3 win)
      - <= 60.0 ms 1T build floor, >= 5.0x Sender (b+e) speedup for BOTH `pair3_aes` and `pair3_prefix_aes`,
        and >= 5.0x matched-table cell throughput (`cells_generated / sec`) for `pair3_aes` and `singleton_s3_aes`
        vs Go/Rust/C++ RIBLT sketch baselines at N=1,000,000, d=1,000
-     - Fail-closed <= 5% non-regression ratchet across `build_a_ns + encode_ns`, `build_b_ns`,
-       `decode_ns + deserialize_ns`, and wire bytes requiring bidirectional cell, `(trial, repetition)`,
-       and `(host, architecture, workload_sha256, seed_hex, n_a, n_b, d, key_bytes)` parity
+     - Fail-closed <= 5% non-regression ratchet (tight 500 ns clock-quantization guard) across all timing stages
+       (`build_a_ns + encode_ns`, `build_b_ns`, `decode_ns`, `serialize_ns`, `deserialize_ns`,
+       `decode_ns + deserialize_ns`, `verify_ns`) and wire bytes, requiring bidirectional full-group &
+       `(trial, repetition)` parity across BOTH Ocelot and all competitor groups
   3. --self-test / --selftest-only:
      - Assert-free zero-disk in-memory VirtualFS test suite (works identically under python3 -B and python3 -B -O).
 """
@@ -137,8 +143,6 @@ FORBIDDEN_ROOT_MANIFESTS: Tuple[str, ...] = (
     "requirements.txt",
 )
 
-# Exact verbatim whitespace-normalized `### Repo Spec Anchor` block (`AGENTS.md:31-35`).
-# Any edit, deletion, or numerical weakening anywhere in this block requires explicit user instruction.
 EXPECTED_SPEC_ANCHOR_LINES: Tuple[str, ...] = (
     "### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)",
     "- **Core Invariants:** BSD-3-Clause C++20 hybrid rateless set reconciliation behind a frozen `30`-symbol `OCELOT_1.0` C99 ABI (`include/ocelot.h`), reconciling unordered `4 B`, `8 B`, `16 B`, and `32 B` key sets with unknown difference `d`: pure-integer monotonic Q24*Q15 clz64 skip sampler (Beta150/120/162) + exact integer telescoping skip sampler (HARMONIC) + `SplitMix64` inner stepping, `SipHash-2-4-128` (`PRF 0`) & 10-round FIPS-197 sequential-chained `AES-128-MMO` (`PRF 1`), heap-free `512`-cell L1D radix-slab builder (`1T` & lock-free `MT`), `GF(2^64)` (`0x1B`) degree-2 3-core / `+8 B` `S_3` Artin-Schreier recovery (`H_AS`), odd-forced modular per-cell checksums + `NextIndex` self-membership purity, `Z/2^128Z` wrapping-addition Verify-Then-Commit (`G_vtc`), and Packet-0 `PinSketch` (`d <= 32`), across 7 ISA families (9 TUs incl. baseline `ARMv8.0-A` NEON, runtime-gated `ARM64_PMULL`, and `WASM_SIMD128`).",
@@ -164,7 +168,6 @@ DOCUMENTED_CORE_ALGORITHMS: Tuple[str, ...] = (
     "try_vtc_and_commit",
 )
 
-# Closed allowlist of Ocelot benchmark modes & ISA suffixes (`bench/adapters/bench_adapter_ocelot.cpp:165-247`)
 VALID_OCELOT_PAIR3_MODES: Set[str] = {
     "pair3_aes",
     "pair3_sip",
@@ -202,7 +205,6 @@ CANONICAL_OCELOT_ISA_MAP: Dict[str, str] = {
     "wasm": "wasm_simd128",
 }
 
-# Full-matrix mandatory primary benchmark cells (impl, mode, profile, dist, key_bytes, n_a, d, threads)
 MANDATORY_PRIMARY_CELLS: Tuple[Tuple[str, str, str, str, int, int, int, int], ...] = (
     ("ocelot", "pair3_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1),
     ("ocelot", "pair3_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 8),
@@ -237,10 +239,6 @@ MANDATORY_PRIMARY_CELLS: Tuple[Tuple[str, str, str, str, int, int, int, int], ..
 
 
 def canonicalize_ocelot_mode(raw_mode: str) -> Optional[Tuple[str, str, bool]]:
-    """
-    Validate and canonicalize an Ocelot mode string against `bench_adapter_ocelot.cpp:165-247`.
-    Returns `(canonical_mode, canonical_base_mode, is_pair3)` or `None` if invalid.
-    """
     if not isinstance(raw_mode, str) or not raw_mode.strip():
         return None
     parts = raw_mode.split("@")
@@ -334,11 +332,6 @@ def strip_comments_and_strings(code: str) -> str:
         return "\n" if "\n" in s else " "
     return _COMMENT_STR_RE.sub(_repl, code)
 
-
-# ---------------------------------------------------------------------------
-# Short-circuiting C/C++ constant integer/boolean expression evaluator
-# (Supports optional symbol table `const_env` for named `constexpr`/`const` vars)
-# ---------------------------------------------------------------------------
 
 _CEX_TOK_RE = re.compile(
     r"\s*(?:(&&|\|\||==|!=|<=|>=|<<|>>)|([()!~+\-*/%&|^<>?:])|(0[xX][0-9a-fA-F]+[uUlL]*|\d+[uUlL]*)|([A-Za-z_]\w*)|(.))"
@@ -606,9 +599,7 @@ _CONST_DECL_RE = re.compile(
 
 
 def extract_named_const_env(code: str) -> Dict[str, int]:
-    """Collect simple `constexpr`/`const` scalar integer/bool bindings (unless reassigned/mutated)."""
     env: Dict[str, int] = {}
-    # Two passes allow chained `constexpr bool a = false; constexpr bool b = a;`
     for _ in range(2):
         for m in _CONST_DECL_RE.finditer(code):
             name, rhs = m.group(1), m.group(2)
@@ -619,7 +610,6 @@ def extract_named_const_env(code: str) -> Dict[str, int]:
 
 
 def strip_disabled_pp_blocks(clean_code: str) -> Tuple[str, bool]:
-    """Strip `#if <const-false> ...` dead preprocessor blocks and report whether any were found."""
     out_lines: List[str] = []
     stack: List[Tuple[bool, bool]] = []
     found_const_false_if = False
@@ -685,10 +675,6 @@ _IF_KW_RE = re.compile(r"\bif\s*(?:constexpr\s*)?\(")
 
 
 def strip_dead_runtime_if_blocks(code: str) -> Tuple[str, bool]:
-    """
-    Strip dead `if (false) ...` / `if constexpr (use_batch) ...` controlled branches
-    (evaluating named `constexpr`/`const` bindings!) and report whether any were found.
-    """
     const_env = extract_named_const_env(code)
     found_dead = False
     out: List[str] = []
@@ -805,8 +791,38 @@ def parse_kernel_table_slots(khpp_text: str) -> List[str]:
     return re.findall(r"\(\s*\*\s*([a-z0-9_]+)\s*\)\s*\(", body)
 
 
+def parse_cmake_registered_sources(cm_no_comments: str, fs: FSView) -> Tuple[List[str], List[str]]:
+    """
+    Extract the exact `src/core/*.cpp` and `src/kernels/*.cpp` production source lists
+    registered in `CMakeLists.txt` (`OCELOT_CORE_SOURCES` + `ocelot_try_add_simd_tu`).
+    Unregistered stray `.cpp` files under `src/` are never trusted!
+    """
+    core_candidates: List[str] = []
+    kernel_candidates: List[str] = []
+
+    m_set = re.search(r"set\s*\(\s*OCELOT_CORE_SOURCES\b(.*?)\)", cm_no_comments, re.DOTALL)
+    if m_set:
+        for p in re.findall(r"src/[A-Za-z0-9_/]+\.cpp\b", m_set.group(1)):
+            if p.startswith("src/core/"):
+                core_candidates.append(p)
+            elif p.startswith("src/kernels/"):
+                kernel_candidates.append(p)
+
+    m_opt = re.search(r"foreach\s*\(\s*_opt_core\s+IN\s+ITEMS\b(.*?)\)", cm_no_comments, re.DOTALL)
+    if m_opt:
+        for p in re.findall(r"src/core/[A-Za-z0-9_/]+\.cpp\b", m_opt.group(1)):
+            core_candidates.append(p)
+
+    for m_simd in re.finditer(r"ocelot_try_add_simd_tu\s*\((.*?)\)", cm_no_comments, re.DOTALL):
+        for p in re.findall(r"src/kernels/[A-Za-z0-9_/]+\.cpp\b", m_simd.group(1)):
+            kernel_candidates.append(p)
+
+    reg_core = [p for p in dict.fromkeys(core_candidates) if fs.exists(p)]
+    reg_kernels = [p for p in dict.fromkeys(kernel_candidates) if fs.exists(p)]
+    return reg_core, reg_kernels
+
+
 def expand_local_kernel_includes(fs: FSView, ktu_path: str, raw_code: str) -> str:
-    """Inline local `#include "ocelot_*_impl.hpp"` headers from src/kernels/ so TU function defs are visible."""
     parent = str(pathlib.PurePosixPath(ktu_path).parent)
     out_lines: List[str] = []
     for line in raw_code.splitlines():
@@ -821,7 +837,6 @@ def expand_local_kernel_includes(fs: FSView, ktu_path: str, raw_code: str) -> st
 
 
 def scan_defined_function_names(active_code: str) -> Set[str]:
-    """Collect every function name that has a `{ ... }` body definition in `active_code`."""
     no_pp = "\n".join(line for line in active_code.splitlines() if not line.lstrip().startswith("#"))
     tok_re = re.compile(r"[A-Za-z_]\w*|[{}();]")
     tokens = [m.group(0) for m in tok_re.finditer(no_pp)]
@@ -896,11 +911,6 @@ def verify_kernel_tu_initializer(
 
 
 def scan_defs_and_inbody_calls(active_files: Dict[str, str], target_fns: Tuple[str, ...]) -> Tuple[Set[str], Set[str]]:
-    """
-    Distinguish outer-scope function definitions `fn(...) ... {` from genuine in-body call
-    expressions `fn(...)` / `ns::fn(...)` occurring inside an executable `{ ... }` function body.
-    Rejects BOTH outer prototypes `void fn(...);` AND block-scope declarations `void fn();`!
-    """
     defined: Set[str] = set()
     called_in_body: Set[str] = set()
     fn_set = set(target_fns)
@@ -998,16 +1008,17 @@ def scan_defs_and_inbody_calls(active_files: Dict[str, str], target_fns: Tuple[s
 
 
 # ---------------------------------------------------------------------------
-# Zero-Disk Lowered C++20 Assembly Call-Graph Backstop (`S7-ASM`)
-# Runs `g++ -x c++ -std=c++20 -O0 -fno-inline -S - -o -` via pure stdin/stdout
-# pipes directly from `FSView` (works identically on VirtualFS & DiskFS with 0 disk writes!).
+# Zero-Disk Lowered C++20 Directed Inter-TU Call-Graph & Indirect-Slot Backstop
+# (`S5-ASM` & `S7-ASM`)
 # ---------------------------------------------------------------------------
 
-_ASM_CALL_CACHE: Dict[str, Tuple[int, str, Set[str]]] = {}
+_PARSED_TU_ASM_CACHE: Dict[
+    str,
+    Tuple[int, str, Set[str], Set[str], Dict[str, Tuple[Set[str], Set[str], Set[str]]]],
+] = {}
 
 
 def _bundle_fs_tu_in_memory(fs: FSView, rel_path: str, seen_pragma_once: Optional[Set[str]] = None) -> str:
-    """Recursively expand local `"..."` `#include` directives from `fs` in memory (0 disk access)."""
     if seen_pragma_once is None:
         seen_pragma_once = set()
     if rel_path in seen_pragma_once:
@@ -1026,7 +1037,6 @@ def _bundle_fs_tu_in_memory(fs: FSView, rel_path: str, seen_pragma_once: Optiona
             resolved: Optional[str] = None
             for pref in search_prefixes:
                 cand = str(pathlib.PurePosixPath(pref) / inc) if pref and pref != "." else inc
-                # Normalize any `..` segments cleanly
                 parts: List[str] = []
                 for seg in cand.split("/"):
                     if seg in ("", "."):
@@ -1046,35 +1056,89 @@ def _bundle_fs_tu_in_memory(fs: FSView, rel_path: str, seen_pragma_once: Optiona
     return "\n".join(out)
 
 
-_ASM_CALL_INSN_RE = re.compile(r"^\s*(?:callq?|bl)\s+([A-Za-z0-9_.$@]+)", re.M)
+_ASM_DIRECT_CALL_RE = re.compile(r"^\s*(?:callq?|bl)\s+([A-Za-z0-9_.$@]+)", re.M)
+_ASM_FNPTR_LEA_RE = re.compile(r"\bleaq\s+([A-Za-z0-9_.$]+)\(%rip\)")
+_ASM_VERBOSE_SLOT_SSA_RE = re.compile(r"#[^\n]*->([a-z0-9_]+),\s*([A-Za-z0-9_.]+)")
+_ASM_INDIRECT_CALL_SSA_RE = re.compile(r"^\s*callq?\s+\*[^\n#]*#\s*([A-Za-z0-9_.]+)", re.M)
 
 
-def _compile_tu_to_asm_calls(cxx: str, bundled_cpp: str) -> Tuple[int, str, Set[str]]:
-    digest = hashlib.sha256(f"{cxx}\0{bundled_cpp}".encode("utf-8")).hexdigest()
-    cached = _ASM_CALL_CACHE.get(digest)
+def _lower_tu_call_structure(
+    cxx: str,
+    bundled_cpp: str,
+    extra_flags: Tuple[str, ...],
+) -> Tuple[int, str, Set[str], Set[str], Dict[str, Tuple[Set[str], Set[str], Set[str]]]]:
+    """
+    Compile `bundled_cpp` via zero-disk stdin/stdout `-O0 -fno-inline -fverbose-asm -S` and return:
+      `(returncode, stderr_snippet, local_fn_syms, global_fn_syms, per_fn_info)`
+    where `per_fn_info[fn_sym] = (direct_callees, rip_fn_refs, ssa_called_kernel_slots)`.
+    """
+    key_material = f"{cxx}\0{' '.join(extra_flags)}\0{bundled_cpp}"
+    digest = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
+    cached = _PARSED_TU_ASM_CACHE.get(digest)
     if cached is not None:
         return cached
 
-    cmd = [cxx, "-x", "c++", "-std=c++20", "-O0", "-fno-inline", "-fno-exceptions", "-fno-rtti", "-S", "-", "-o", "-"]
+    cmd = [
+        cxx, "-x", "c++", "-std=c++20", "-O0", "-fno-inline",
+        "-fno-exceptions", "-fno-rtti", "-fverbose-asm",
+        *extra_flags, "-S", "-", "-o", "-",
+    ]
     r = subprocess.run(cmd, input=bundled_cpp, capture_output=True, text=True)
-    calls: Set[str] = set()
-    if r.returncode == 0:
-        for m in _ASM_CALL_INSN_RE.finditer(r.stdout):
+    if r.returncode != 0:
+        res = (r.returncode, r.stderr.strip()[:240], set(), set(), {})
+        _PARSED_TU_ASM_CACHE[digest] = res
+        return res
+
+    asm = r.stdout
+    globs = set(re.findall(r"^\s*\.globl\s+([A-Za-z0-9_.$]+)", asm, re.M))
+    fn_syms = set(re.findall(r"^\s*\.type\s+([A-Za-z0-9_.$]+),\s*@function", asm, re.M))
+    global_fns = globs & fn_syms
+
+    fn_lines: Dict[str, List[str]] = {}
+    cur_fn: Optional[str] = None
+    for line in asm.splitlines():
+        m_lbl = re.match(r"^([A-Za-z0-9_.$]+):", line)
+        if m_lbl and m_lbl.group(1) in fn_syms:
+            cur_fn = m_lbl.group(1)
+            fn_lines[cur_fn] = []
+            continue
+        if cur_fn is not None:
+            if re.match(r"^\s*\.cfi_endproc\b", line) or re.match(rf"^\s*\.size\s+{re.escape(cur_fn)}\b", line):
+                cur_fn = None
+            else:
+                fn_lines[cur_fn].append(line)
+
+    slot_allow = set(EXPECTED_9_KERNEL_SLOTS)
+    per_fn: Dict[str, Tuple[Set[str], Set[str], Set[str]]] = {}
+    for fn, lines in fn_lines.items():
+        body = "\n".join(lines)
+        d_calls: Set[str] = set()
+        for m in _ASM_DIRECT_CALL_RE.finditer(body):
             sym = m.group(1)
-            # Strip trailing `@PLT` / Mach-O leading `_` normalization handled at match time
             if sym.endswith("@PLT"):
                 sym = sym[:-4]
-            calls.add(sym)
-    res = (r.returncode, r.stderr.strip()[:240], calls)
-    _ASM_CALL_CACHE[digest] = res
+            d_calls.add(sym)
+        fn_refs = {m.group(1) for m in _ASM_FNPTR_LEA_RE.finditer(body)}
+
+        slot_by_ssa: Dict[str, str] = {}
+        for m in _ASM_VERBOSE_SLOT_SSA_RE.finditer(body):
+            sl_name, ssa_var = m.group(1), m.group(2)
+            if sl_name in slot_allow:
+                slot_by_ssa[ssa_var] = sl_name
+        called_slots: Set[str] = set()
+        for m in _ASM_INDIRECT_CALL_SSA_RE.finditer(body):
+            ssa_var = m.group(1)
+            if ssa_var in slot_by_ssa:
+                called_slots.add(slot_by_ssa[ssa_var])
+
+        per_fn[fn] = (d_calls, fn_refs, called_slots)
+
+    res = (0, "", fn_syms, global_fns, per_fn)
+    _PARSED_TU_ASM_CACHE[digest] = res
     return res
 
 
 def _symbol_matches_target_fn(sym: str, fn_name: str) -> bool:
-    """
-    Match direct C (`fn` / `_fn`) or Itanium C++ mangled (`_ZN...{len}{fn}...` / `__ZN...`) function calls,
-    while rejecting `_ZZ...` local-lambda closure symbols nested inside `fn_name` itself!
-    """
     s = sym[1:] if sym.startswith("__Z") else sym
     if s.startswith("_ZZ"):
         return False
@@ -1085,45 +1149,123 @@ def _symbol_matches_target_fn(sym: str, fn_name: str) -> bool:
     return False
 
 
-def verify_lowered_asm_reachability(fs: FSView, core_cpp_files: List[str]) -> List[str]:
+def verify_lowered_asm_reachability(fs: FSView, registered_core_cpp_files: List[str]) -> List[str]:
     """
-    Compile every `src/core/*.cpp` TU via zero-disk stdin/stdout `-O0 -fno-inline -S` and verify
-    that the real C++20 compiler frontend emits >= 1 machine `call` instruction to every
-    `DOCUMENTED_CORE_ALGORITHMS` target and every `EXPECTED_9_KERNEL_TUS` getter.
+    Build the full inter-TU directed call graph across `registered_core_cpp_files` via zero-disk
+    `g++ -O0 -fno-inline -fverbose-asm -S`, run BFS strictly from the 30 exported `OCELOT_1.0`
+    C99 ABI entry points, and verify reachability of:
+      - all 14/14 `DOCUMENTED_CORE_ALGORITHMS` (`S7-ASM`)
+      - all 9/9 SSA-linked indirect `kt->slot(...)` calls (`S5-ASM`)
+      - all 9/9 `EXPECTED_9_KERNEL_TUS` getters via `ocelot_dispatch.cpp` (`S5-ASM`)
     """
-    cxx = shutil.which("g++") or shutil.which("clang++-20") or shutil.which("clang++") or shutil.which("c++")
+    cxx = shutil.which("g++")
     if not cxx:
-        return ["S7-ASM: no C++20 compiler (g++/clang++) found on PATH for lowered call-graph verification"]
-    if not core_cpp_files:
-        return []
+        return ["S7-ASM: g++ not found on PATH for lowered call-graph & SSA indirect-slot verification"]
+    if not registered_core_cpp_files:
+        return ["S7-ASM: 0 registered src/core/*.cpp files found in CMakeLists.txt"]
+
+    dispatch_flags: List[str] = [
+        "-D__aarch64__=1", "-D__wasm32__=1",
+        "-DOCELOT_HAS_KERNEL_SSSE3=1",
+        "-DOCELOT_HAS_KERNEL_AVX2=1",
+        "-DOCELOT_HAS_KERNEL_AVX2_GFNI=1",
+        "-DOCELOT_HAS_KERNEL_AVX512=1",
+        "-DOCELOT_HAS_KERNEL_AVX512_GFNI_VAES=1",
+        "-DOCELOT_HAS_KERNEL_NEON_V80=1",
+        "-DOCELOT_HAS_KERNEL_NEON_PMULL=1",
+        "-DOCELOT_HAS_KERNEL_WASM_SIMD128=1",
+    ]
+    if sys.platform.startswith("linux"):
+        dispatch_flags = ["-include", "sys/auxv.h", "-DHWCAP_PMULL=16", "-DHWCAP_AES=8"] + dispatch_flags
 
     errs: List[str] = []
-    all_called_syms: Set[str] = set()
-    dispatch_called_syms: Set[str] = set()
+    tu_local_defs: Dict[str, Set[str]] = {}
+    global_defs: Dict[str, Tuple[str, str]] = {}
+    tu_per_fn: Dict[Tuple[str, str], Tuple[Set[str], Set[str], Set[str]]] = {}
 
-    for cpp_rel in core_cpp_files:
+    for cpp_rel in registered_core_cpp_files:
         bundled = _bundle_fs_tu_in_memory(fs, cpp_rel)
-        rc, err_msg, syms = _compile_tu_to_asm_calls(cxx, bundled)
+        ef = tuple(dispatch_flags) if cpp_rel.endswith("ocelot_dispatch.cpp") else ()
+        rc, err_msg, fn_syms, global_fns, per_fn = _lower_tu_call_structure(cxx, bundled, ef)
         if rc != 0:
             errs.append(f"S7-ASM: C++20 lowering failed on {cpp_rel}: {err_msg}")
             continue
-        all_called_syms |= syms
-        if cpp_rel == "src/core/ocelot_dispatch.cpp":
-            dispatch_called_syms |= syms
+        tu_local_defs[cpp_rel] = fn_syms
+        for gf in global_fns:
+            global_defs[gf] = (cpp_rel, gf)
+        for fn, info in per_fn.items():
+            tu_per_fn[(cpp_rel, fn)] = info
 
     if errs:
         return errs
 
+    Node = Tuple[str, str]
+    edges: Dict[Node, Set[Node]] = {node: set() for node in tu_per_fn}
+    node_called_slots: Dict[Node, Set[str]] = {node: info[2] for node, info in tu_per_fn.items()}
+
+    for (tu, fn), (d_calls, fn_refs, _) in tu_per_fn.items():
+        targets = set(d_calls)
+        for cand_ref in fn_refs:
+            if cand_ref in tu_local_defs.get(tu, set()) or cand_ref in global_defs:
+                targets.add(cand_ref)
+        for tgt in targets:
+            if tgt in tu_local_defs.get(tu, set()) and (tu, tgt) in tu_per_fn:
+                edges[(tu, fn)].add((tu, tgt))
+            elif tgt in global_defs:
+                edges[(tu, fn)].add(global_defs[tgt])
+            else:
+                ext_node: Node = ("EXT", tgt)
+                edges.setdefault(ext_node, set())
+                edges[(tu, fn)].add(ext_node)
+
+    roots: List[Node] = []
+    for abi_sym in EXPECTED_30_SYMBOLS:
+        if abi_sym in global_defs:
+            roots.append(global_defs[abi_sym])
+        elif f"_{abi_sym}" in global_defs:
+            roots.append(global_defs[f"_{abi_sym}"])
+        else:
+            errs.append(f"S7-ASM: exported OCELOT_1.0 ABI symbol {abi_sym!r} missing from lowered core TUs")
+
+    # BFS strictly from the 30 exported OCELOT_1.0 C99 ABI entry points!
+    reachable: Set[Node] = set(roots)
+    queue: List[Node] = list(roots)
+    while queue:
+        u = queue.pop()
+        for v in edges.get(u, ()):
+            if v not in reachable:
+                reachable.add(v)
+                queue.append(v)
+
+    reachable_nonroot_callees: Set[str] = set()
+    for u in reachable:
+        for (_, callee_sym) in edges.get(u, ()):
+            reachable_nonroot_callees.add(callee_sym)
+
     for fn_name in DOCUMENTED_CORE_ALGORITHMS:
-        if not any(_symbol_matches_target_fn(sym, fn_name) for sym in all_called_syms):
+        if not any(_symbol_matches_target_fn(sym, fn_name) for sym in reachable_nonroot_callees):
             errs.append(
-                f"S7-ASM: lowered -O0 -fno-inline assembly for src/core/ has 0 emitted call instructions to {fn_name!r}"
+                f"S7-ASM: documented algorithm {fn_name!r} is unreachable from the 30 exported OCELOT_1.0 ABI entry points"
             )
 
-    if "src/core/ocelot_dispatch.cpp" in core_cpp_files:
-        if not any(_symbol_matches_target_fn(sym, "ocelot_get_kernels_scalar") for sym in dispatch_called_syms):
+    reachable_slots: Set[str] = set()
+    for node in reachable:
+        reachable_slots |= node_called_slots.get(node, set())
+    for sl in EXPECTED_9_KERNEL_SLOTS:
+        if sl not in reachable_slots:
             errs.append(
-                "S5-ASM: lowered -O0 -fno-inline assembly for src/core/ocelot_dispatch.cpp has 0 emitted calls to 'ocelot_get_kernels_scalar'"
+                f"S5-ASM: OcelotKernelTable slot '->{sl}(...)' has 0 reachable indirect calls from OCELOT_1.0 ABI entry points"
+            )
+
+    dispatch_reachable_callees: Set[str] = set()
+    for (tu, fn) in reachable:
+        if tu.endswith("ocelot_dispatch.cpp"):
+            for (_, callee_sym) in edges.get((tu, fn), ()):
+                dispatch_reachable_callees.add(callee_sym)
+    for _, getter in EXPECTED_9_KERNEL_TUS:
+        if not any(_symbol_matches_target_fn(sym, getter) for sym in dispatch_reachable_callees):
+            errs.append(
+                f"S5-ASM: kernel getter '{getter}()' is unreachable from OCELOT_1.0 ABI entry points via ocelot_dispatch.cpp"
             )
 
     return errs
@@ -1146,7 +1288,6 @@ _BANNED_X86_FP_MNEMONIC_RE = re.compile(
 
 
 def scan_disassembly_for_fp_insns(disasm_text: str, label: str) -> List[str]:
-    """Inspect `objdump -d` disassembly text for banned x86 floating-point arithmetic/conversion mnemonics."""
     errs: List[str] = []
     cur_sym = "<unknown>"
     for line in disasm_text.splitlines():
@@ -1196,12 +1337,17 @@ def audit_build_dir_no_fp(build_dir: pathlib.Path) -> List[str]:
 def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> List[str]:
     errors: List[str] = []
 
-    # S1: Complete verbatim whitespace-normalized `### Repo Spec Anchor` block verification
+    # S1: Single `Repo Spec Anchor` heading + verbatim whitespace-normalized 2,102-char block match
     if not fs.exists("AGENTS.md"):
         errors.append("S1: missing AGENTS.md")
     else:
         ag = fs.read_text("AGENTS.md")
-        m_sec = re.search(r"(### Repo Spec Anchor.*?)(?=\n### |\n## |\Z)", ag, re.DOTALL)
+        anchor_headings = re.findall(r"(?m)^#{1,6}\s+Repo Spec Anchor\b[^\n]*", ag)
+        if len(anchor_headings) != 1:
+            errors.append(
+                f"S1: AGENTS.md must contain exactly 1 '### Repo Spec Anchor' heading (found {len(anchor_headings)})"
+            )
+        m_sec = re.search(r"(### Repo Spec Anchor\b.*?)(?=\n#{1,6}\s+|\Z)", ag, re.DOTALL)
         if not m_sec:
             errors.append("S1: AGENTS.md missing '### Repo Spec Anchor' section")
         else:
@@ -1257,7 +1403,9 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         ):
             errors.append(f"S3: package manifest {path!r} outside bindings/{{rust,go,python}}/")
 
-    # S4: CMakeLists.txt flags, PGO OFF by default, and ARMv8.0-A +nocrypto isolation
+    # S4: CMakeLists.txt flags, PGO OFF, ARMv8.0-A +nocrypto, and strict registration of all src/ .cpp TUs
+    registered_core_cpp: List[str] = []
+    registered_kernel_cpp: List[str] = []
     if not fs.exists("CMakeLists.txt"):
         errors.append("S4: missing CMakeLists.txt")
     else:
@@ -1273,9 +1421,15 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         m_v80 = re.search(r"ocelot_try_add_simd_tu\s*\(\s*ocelot_k_neon_v80\b(.*?)\)", cm, re.DOTALL)
         if not m_v80 or "+crypto" in m_v80.group(1):
             errors.append("S4: ocelot_k_neon_v80 must not enable +crypto")
+        registered_core_cpp, registered_kernel_cpp = parse_cmake_registered_sources(cm, fs)
+
+    src_files = [f for f in fs.list_files("src") if f.endswith((".cpp", ".hpp", ".h"))]
+    registered_all_cpp = set(registered_core_cpp) | set(registered_kernel_cpp)
+    for sf in src_files:
+        if sf.endswith(".cpp") and sf not in registered_all_cpp:
+            errors.append(f"S4: stray unbuilt C++ source file {sf!r} not registered in CMakeLists.txt")
 
     # Pre-clean all src/ files, rejecting constant-false `#if` and `if / if constexpr` dead blocks
-    src_files = [f for f in fs.list_files("src") if f.endswith((".cpp", ".hpp", ".h"))]
     raw_clean_by_file: Dict[str, str] = {}
     active_by_file: Dict[str, str] = {}
     for sf in src_files:
@@ -1289,6 +1443,13 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         if has_false_if:
             errors.append(f"S6: {sf}: forbidden constant-false 'if / if constexpr' dead-code block in production src/")
 
+    # Built production files ONLY (headers + CMake-registered .cpp TUs — never unbuilt stray .cpp files!)
+    built_active_files: Dict[str, str] = {
+        sf: active_by_file[sf]
+        for sf in src_files
+        if (not sf.endswith(".cpp")) or (sf in registered_all_cpp)
+    }
+
     # S5: 9/9 OcelotKernelTable slots, 9/9 verified kernel TUs + getters, dispatch wiring, and active core callers
     if not fs.exists("src/internal/ocelot_kernels.hpp"):
         errors.append("S5: missing src/internal/ocelot_kernels.hpp")
@@ -1298,16 +1459,16 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         if tuple(slots) != EXPECTED_9_KERNEL_SLOTS:
             errors.append(f"S5: OcelotKernelTable slots {slots} != expected {list(EXPECTED_9_KERNEL_SLOTS)}")
 
-    dispatch_active = active_by_file.get("src/core/ocelot_dispatch.cpp", "")
+    dispatch_active = built_active_files.get("src/core/ocelot_dispatch.cpp", "")
     if not dispatch_active:
-        errors.append("S5: missing or empty src/core/ocelot_dispatch.cpp")
+        errors.append("S5: missing or unbuilt src/core/ocelot_dispatch.cpp")
     _, dispatch_inbody_calls = scan_defs_and_inbody_calls(
         {"dispatch": dispatch_active}, tuple(g for _, g in EXPECTED_9_KERNEL_TUS)
     )
 
     for ktu, getter in EXPECTED_9_KERNEL_TUS:
-        if not fs.exists(ktu):
-            errors.append(f"S5: missing isolated SIMD/scalar kernel TU {ktu!r}")
+        if not fs.exists(ktu) or ktu not in registered_all_cpp:
+            errors.append(f"S5: missing or unbuilt isolated SIMD/scalar kernel TU {ktu!r}")
             continue
         tu_active = active_by_file.get(ktu, "")
         expanded_raw = expand_local_kernel_includes(fs, ktu, fs.read_text(ktu))
@@ -1318,16 +1479,19 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         if dispatch_active and getter not in dispatch_inbody_calls:
             errors.append(f"S5: src/core/ocelot_dispatch.cpp never calls kernel getter {getter}()")
 
-    core_files = [f for f in src_files if f.startswith("src/core/")]
-    if not core_files:
-        errors.append("S5: no source files found under src/core/")
-    core_active_concat = "\n".join(active_by_file[f] for f in core_files)
+    built_core_files = [
+        f for f in src_files
+        if f.startswith("src/core/") and ((not f.endswith(".cpp")) or (f in registered_core_cpp))
+    ]
+    if not registered_core_cpp:
+        errors.append("S5: no registered src/core/*.cpp files found in CMakeLists.txt")
+    core_active_concat = "\n".join(active_by_file[f] for f in built_core_files)
 
     for slot in slots:
         if not re.search(rf"->\s*{re.escape(slot)}\s*\(", core_active_concat):
-            errors.append(f"S5: dead kernel-table slot {slot!r} (0 active callers via ->{slot}(...) in src/core/)")
+            errors.append(f"S5: dead kernel-table slot {slot!r} (0 active callers via ->{slot}(...) in built src/core/)")
 
-    # S6: Zero heap allocations, STL dynamic containers, binary heaps, floats (types, literals, #define macros, builtins), or exceptions
+    # S6: Zero heap allocations, STL dynamic containers, binary heaps, floats, or exceptions
     banned_patterns: List[Tuple[str, str]] = [
         (r"\b(malloc|calloc|realloc|free|posix_memalign|aligned_alloc|valloc|mmap)\s*\(", "heap/VM allocation call"),
         (r"\boperator\s+new\b|\bnew\s+[A-Za-z_]", "C++ heap 'new' expression"),
@@ -1352,17 +1516,16 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
             if mf:
                 errors.append(f"S6: {sf}: banned {fp_desc} ({mf.group(0)!r})")
 
-    # S7: >= 1 real function definition AND >= 1 active lexical call expression
-    defined_fns, called_fns = scan_defs_and_inbody_calls(active_by_file, DOCUMENTED_CORE_ALGORITHMS)
+    # S7: >= 1 real function definition AND >= 1 active lexical call in BUILT production files only!
+    defined_fns, called_fns = scan_defs_and_inbody_calls(built_active_files, DOCUMENTED_CORE_ALGORITHMS)
     for fn_name in DOCUMENTED_CORE_ALGORITHMS:
         if fn_name not in defined_fns:
-            errors.append(f"S7: documented algorithm {fn_name!r} has no function body definition in src/")
+            errors.append(f"S7: documented algorithm {fn_name!r} has no function body definition in built src/")
         if fn_name not in called_fns:
-            errors.append(f"S7: documented algorithm {fn_name!r} has no active in-body production caller in src/")
+            errors.append(f"S7: documented algorithm {fn_name!r} has no active in-body production caller in built src/")
 
-    # S7-ASM: Zero-disk lowered C++20 `-O0 -fno-inline -S` call-graph verification (runs on VirtualFS & DiskFS!)
-    core_cpp_files = [f for f in core_files if f.endswith(".cpp")]
-    errors.extend(verify_lowered_asm_reachability(fs, core_cpp_files))
+    # S5-ASM & S7-ASM: Directed inter-TU reachability from the 30 exported OCELOT_1.0 ABI entry points!
+    errors.extend(verify_lowered_asm_reachability(fs, registered_core_cpp))
 
     # S8: bench/competitors.lock 9 pinned OSS competitors with immutable 40-hex commit SHAs
     if not fs.exists("bench/competitors.lock"):
@@ -1392,7 +1555,7 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
 
 
 # ---------------------------------------------------------------------------
-# Full 44-field canonical `bench/common/result.schema.json` validator & gates
+# Full 46-field canonical `bench/common/result.schema.json` validator & gates
 # ---------------------------------------------------------------------------
 
 CANONICAL_STR_NONEMPTY: Tuple[str, ...] = (
@@ -1421,12 +1584,14 @@ CANONICAL_VERIFICATION_ENUM: Set[str] = {
     "exact_match", "mismatch", "skipped", "failed", "unmeasured",
 }
 
-CANONICAL_44_KEYS: Set[str] = (
+CANONICAL_46_KEYS: Set[str] = (
     {"schema", "threads", "key_bytes", "seed_hex", "workload_sha256", "status", "verification", "transcript_id"}
     | set(CANONICAL_STR_NONEMPTY)
     | set(CANONICAL_INT_NONNEG)
     | set(CANONICAL_NULLABLE_INT_NONNEG)
 )
+
+ALLOWED_REP_COUNTS: Set[int] = {1, 3, 5}
 
 CellKey = Tuple[str, str, str, int, int, int, int]
 FullGroupKey = Tuple[str, str, str, str, int, int, int, int]
@@ -1451,10 +1616,10 @@ def validate_record_schema(rec: Any, label: str) -> List[str]:
         return [f"{label}: record is not a JSON object"]
     errs: List[str] = []
 
-    missing = sorted(CANONICAL_44_KEYS - set(rec.keys()))
+    missing = sorted(CANONICAL_46_KEYS - set(rec.keys()))
     if missing:
         errs.append(f"{label}: missing canonical schema field(s) {missing}")
-    extra = sorted(set(rec.keys()) - CANONICAL_44_KEYS)
+    extra = sorted(set(rec.keys()) - CANONICAL_46_KEYS)
     if extra:
         errs.append(f"{label}: unexpected extra schema field(s) {extra}")
     if errs:
@@ -1513,6 +1678,8 @@ def validate_record_schema(rec: Any, label: str) -> List[str]:
                 f"{label}: status=='ok' with zero build latency "
                 f"(build_a_ns={rec['build_a_ns']}, build_b_ns={rec['build_b_ns']})"
             )
+        if rec["decode_ns"] <= 0:
+            errs.append(f"{label}: status=='ok' with zero decode_ns={rec['decode_ns']!r}")
 
     return errs
 
@@ -1558,11 +1725,15 @@ def _workload_meta(rec: dict) -> WorkloadMeta:
 
 def _verify_dataset_homogeneity(recs: List[dict], prefix_label: str) -> List[str]:
     """
-    Enforce strict run-wide `(host, architecture)` homogeneity, per-workload-point
-    `(n_b, workload_sha256, seed_hex)` homogeneity, and unique `(trial, repetition)`
-    within every measurement group so mixed-host or mixed-workload rep injection fails closed!
+    Enforce strict run-wide `(run_id, host, architecture)` homogeneity, per-workload-point
+    `(n_b, workload_sha256, seed_hex)` homogeneity, and single-`trial` contiguous `0..R-1`
+    (`R in {1, 3, 5}`) repetition coverage on every measurement group!
     """
     errs: List[str] = []
+    run_ids = sorted({str(r["run_id"]) for r in recs})
+    if len(run_ids) > 1:
+        errs.append(f"{prefix_label}: heterogeneous run_id in dataset: {run_ids}")
+
     hosts = sorted({(str(r["host"]), str(r["architecture"])) for r in recs})
     if len(hosts) > 1:
         errs.append(f"{prefix_label}: heterogeneous (host, architecture) in dataset: {hosts}")
@@ -1577,14 +1748,25 @@ def _verify_dataset_homogeneity(recs: List[dict], prefix_label: str) -> List[str
                 f"at grid point {wgk}: {sorted(metas)}"
             )
 
-    seen_reps: Dict[FullGroupKey, Set[Tuple[int, int]]] = {}
+    grouped_recs: Dict[FullGroupKey, List[Tuple[int, int, int]]] = {}
     for idx, r in enumerate(recs):
         gk = _full_group_key(r)
-        tr = (int(r["trial"]), int(r["repetition"]))
-        s = seen_reps.setdefault(gk, set())
-        if tr in s:
-            errs.append(f"{prefix_label}: duplicate (trial, repetition)={tr} at record #{idx} in group {gk}")
-        s.add(tr)
+        grouped_recs.setdefault(gk, []).append((idx, int(r["trial"]), int(r["repetition"])))
+
+    for gk, items in sorted(grouped_recs.items()):
+        trials = sorted({t for _, t, _ in items})
+        if len(trials) != 1:
+            errs.append(f"{prefix_label}: heterogeneous trial IDs {trials} in measurement group {gk}")
+        reps_list = [rep for _, _, rep in items]
+        if len(reps_list) != len(set(reps_list)):
+            errs.append(f"{prefix_label}: duplicate (trial, repetition) in measurement group {gk}: {reps_list}")
+            continue
+        sorted_reps = sorted(reps_list)
+        if len(sorted_reps) not in ALLOWED_REP_COUNTS or sorted_reps != list(range(len(sorted_reps))):
+            errs.append(
+                f"{prefix_label}: non-canonical repetition schedule {sorted_reps} in group {gk} "
+                f"(must be contiguous 0..R-1 with R in {sorted(ALLOWED_REP_COUNTS)})"
+            )
 
     return errs
 
@@ -1685,6 +1867,18 @@ def audit_jsonl_records(
         ("riblet", "fixed_prefix"),
     )
 
+    # Enforce exact competitor-vs-Ocelot repetition count parity on 8 B primary comparisons (`len(cg) == len(oc_grp)`)!
+    oc_ref_8b = by_group.get(("ocelot", "pair3_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1))
+    if oc_ref_8b:
+        exp_8b_reps = len(oc_ref_8b)
+        for comp_impl, comp_mode in riblt_sketch_competitors:
+            cg = by_group.get((comp_impl, comp_mode, "profile_c_mempool", "uniform", 8, 1000000, 1000, 1))
+            if cg and len(cg) != exp_8b_reps:
+                errors.append(
+                    f"P2 (G1-REPS): competitor {comp_impl}/{comp_mode} 8 B N=1M has {len(cg)} repetition(s), "
+                    f"expected {exp_8b_reps} matching ocelot pair3_aes"
+                )
+
     for oc_mode in ("pair3_aes", "pair3_prefix_aes"):
         oc_grp = by_group.get(("ocelot", oc_mode, "profile_c_mempool", "uniform", 8, 1000000, 1000, 1))
         if oc_grp:
@@ -1766,6 +1960,24 @@ def audit_jsonl_records(
                 if req_gk not in base_by_group:
                     errors.append(f"P4: baseline JSONL missing mandatory primary shootout cell {req_gk}")
 
+        # Bidirectional full-group & (trial, repetition) parity across ALL groups (Ocelot AND competitors!)
+        for gk in sorted(set(by_group.keys()) - set(base_by_group.keys())):
+            errors.append(f"P4: candidate group missing from baseline JSONL: {gk}")
+        for gk in sorted(set(base_by_group.keys()) - set(by_group.keys())):
+            errors.append(f"P4: missing baseline group in candidate JSONL: {gk}")
+        for gk in sorted(set(by_group.keys()) & set(base_by_group.keys())):
+            bg, cg = base_by_group[gk], by_group[gk]
+            if _workload_meta(cg[0]) != _workload_meta(bg[0]):
+                errors.append(
+                    f"P4: candidate workload metadata {_workload_meta(cg[0])} != baseline {_workload_meta(bg[0])} on {gk}"
+                )
+            b_tr = {(int(r["trial"]), int(r["repetition"])) for r in bg}
+            c_tr = {(int(r["trial"]), int(r["repetition"])) for r in cg}
+            if c_tr != b_tr:
+                errors.append(
+                    f"P4: candidate (trial, repetition) set {sorted(c_tr)} != baseline {sorted(b_tr)} on {gk}"
+                )
+
         base_cells: Dict[CellKey, List[dict]] = {}
         cand_cells: Dict[CellKey, List[dict]] = {}
         for br in base_ocelot_all:
@@ -1783,7 +1995,7 @@ def audit_jsonl_records(
             errors.append(f"P4: candidate cell missing from baseline JSONL (partial baseline rejected): {ck}")
 
         limit_mult = 1.0 + (float(max_regression_pct) / 100.0)
-        noise_floor_ns = 15_000.0
+        noise_floor_ns = 500.0  # Tight 0.5 us clock-quantization guard
 
         for ck, brecs in sorted(base_cells.items()):
             crecs = cand_cells.get(ck)
@@ -1791,39 +2003,23 @@ def audit_jsonl_records(
                 errors.append(f"P4: missing baseline cell in candidate JSONL: {ck}")
                 continue
 
-            # Require exact workload metadata & `(trial, repetition)` set parity vs baseline!
-            b_wmeta = _workload_meta(brecs[0])
-            c_wmeta = _workload_meta(crecs[0])
-            if c_wmeta != b_wmeta:
-                errors.append(
-                    f"P4: candidate workload metadata (n_b, workload_sha256, seed_hex)={c_wmeta} "
-                    f"!= baseline {b_wmeta} on {ck}"
-                )
-
-            b_treps = {(int(r["trial"]), int(r["repetition"])) for r in brecs}
-            c_treps = {(int(r["trial"]), int(r["repetition"])) for r in crecs}
-            if c_treps != b_treps:
-                errors.append(
-                    f"P4: candidate (trial, repetition) set {sorted(c_treps)} != baseline {sorted(b_treps)} on {ck}"
-                )
-
-            b_build = statistics.median((float(r["build_a_ns"]) + float(r["encode_ns"])) for r in brecs)
-            c_build = statistics.median((float(r["build_a_ns"]) + float(r["encode_ns"])) for r in crecs)
-            if c_build > max(b_build * limit_mult, b_build + noise_floor_ns):
-                pct = ((c_build - b_build) / max(1.0, b_build)) * 100.0
-                errors.append(f"P4: build_a_ns regression +{pct:.2f}% (> {max_regression_pct:.1f}%) on {ck}")
-
-            b_build_b = statistics.median(float(r["build_b_ns"]) for r in brecs)
-            c_build_b = statistics.median(float(r["build_b_ns"]) for r in crecs)
-            if c_build_b > max(b_build_b * limit_mult, b_build_b + noise_floor_ns):
-                pct = ((c_build_b - b_build_b) / max(1.0, b_build_b)) * 100.0
-                errors.append(f"P4: build_b_ns regression +{pct:.2f}% (> {max_regression_pct:.1f}%) on {ck}")
-
-            b_dec = statistics.median((float(r["decode_ns"]) + float(r["deserialize_ns"])) for r in brecs)
-            c_dec = statistics.median((float(r["decode_ns"]) + float(r["deserialize_ns"])) for r in crecs)
-            if c_dec > max(b_dec * limit_mult, b_dec + noise_floor_ns):
-                pct = ((c_dec - b_dec) / max(1.0, b_dec)) * 100.0
-                errors.append(f"P4: decode_ns regression +{pct:.2f}% (> {max_regression_pct:.1f}%) on {ck}")
+            stage_metrics = (
+                ("build_a_ns", lambda r: float(r["build_a_ns"]) + float(r["encode_ns"])),
+                ("build_b_ns", lambda r: float(r["build_b_ns"])),
+                ("decode_ns", lambda r: float(r["decode_ns"])),
+                ("serialize_ns", lambda r: float(r["serialize_ns"])),
+                ("deserialize_ns", lambda r: float(r["deserialize_ns"])),
+                ("rx_decode_deserialize_ns", lambda r: float(r["decode_ns"]) + float(r["deserialize_ns"])),
+                ("verify_ns", lambda r: float(r["verify_ns"])),
+            )
+            for m_label, fn_metric in stage_metrics:
+                b_val = statistics.median(fn_metric(r) for r in brecs)
+                c_val = statistics.median(fn_metric(r) for r in crecs)
+                if c_val > max(b_val * limit_mult, b_val + noise_floor_ns):
+                    pct = ((c_val - b_val) / max(1.0, b_val)) * 100.0
+                    errors.append(
+                        f"P4: {m_label} regression +{pct:.2f}% ({b_val:.0f} -> {c_val:.0f} ns, > {max_regression_pct:.1f}%) on {ck}"
+                    )
 
             b_wire_min = min(float(r["bytes_a_to_b"] + r["bytes_b_to_a"]) for r in brecs)
             c_wire_max = max(float(r["bytes_a_to_b"] + r["bytes_b_to_a"]) for r in crecs)
@@ -1838,7 +2034,7 @@ def audit_jsonl_records(
 # ---------------------------------------------------------------------------
 
 def _make_clean_virtual_repo() -> VirtualFS:
-    """Construct a minimal, 100% compilable & compliant VirtualFS snapshot for 0-disk self-testing."""
+    """Construct a minimal, 100% compilable & ABI-reachable VirtualFS snapshot for 0-disk self-testing."""
     files: Dict[str, str] = {}
     files["AGENTS.md"] = (
         "# Agent Instructions (`catid/ocelot`)\n\n"
@@ -1854,19 +2050,32 @@ def _make_clean_virtual_repo() -> VirtualFS:
     files["include/ocelot.h"] = (
         "#ifndef OCELOT_H\n#define OCELOT_H\n"
         "#define OCELOT_API\n"
+        '#ifdef __cplusplus\nextern "C" {\n#endif\n'
         "typedef struct { unsigned char _b[128]; } ocelot_config_t;\n"
         "typedef struct { unsigned char _b[48]; } ocelot_wire_header_t;\n"
         "typedef struct { unsigned char _b[16]; } ocelot_wire_cont_header_t;\n"
         "typedef char chk[(sizeof(ocelot_config_t) == 128 && "
         "sizeof(ocelot_wire_header_t) == 48 && sizeof(ocelot_wire_cont_header_t) == 16) ? 1 : -1];\n"
         + "".join(f"OCELOT_API int {s}(int x);\n" for s in EXPECTED_30_SYMBOLS)
-        + "#endif\n"
+        + "#ifdef __cplusplus\n}\n#endif\n#endif\n"
     )
+    simd_cmake_lines = []
+    for idx, (ktu, _) in enumerate(EXPECTED_9_KERNEL_TUS[1:], 1):
+        base_id = ktu.rsplit("ocelot_kernels_", 1)[1].removesuffix(".cpp")
+        extra_f = "-march=armv8-a+simd+nocrypto" if base_id == "neon_v80" else f"-D_SIMD_{idx}=1"
+        simd_cmake_lines.append(
+            f"ocelot_try_add_simd_tu(ocelot_k_{base_id} {ktu} OCELOT_HAS_KERNEL_{base_id.upper()} {extra_f})"
+        )
     files["CMakeLists.txt"] = (
         'option(OCELOT_ENABLE_PGO "Enable PGO (OFF by default)" OFF)\n'
         'set(FLAGS -fno-exceptions -fno-rtti -fno-lto -mno-sse2 -mno-avx -mno-avx512f)\n'
-        'ocelot_try_add_simd_tu(ocelot_k_neon_v80 src/kernels/ocelot_kernels_neon_v80.cpp '
-        'OCELOT_HAS_KERNEL_NEON_V80 -march=armv8-a+simd+nocrypto)\n'
+        "set(OCELOT_CORE_SOURCES\n"
+        "    src/core/ocelot_dispatch.cpp\n"
+        "    src/core/ocelot_engine.cpp\n"
+        "    src/kernels/ocelot_kernels_scalar.cpp\n"
+        ")\n"
+        + "\n".join(simd_cmake_lines)
+        + "\n"
     )
     files["src/internal/ocelot_kernels.hpp"] = (
         "#ifndef OCELOT_INTERNAL_KERNELS_HPP\n#define OCELOT_INTERNAL_KERNELS_HPP\n"
@@ -1877,6 +2086,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "    const char* isa_name;\n"
         + "".join(f"    void (*{sl})(int);\n" for sl in EXPECTED_9_KERNEL_SLOTS)
         + "};\n"
+        "const OcelotKernelTable* ocelot_resolve_kernels(int sel) noexcept;\n"
         "}\n#endif\n"
     )
     for ktu, getter in EXPECTED_9_KERNEL_TUS:
@@ -1896,17 +2106,47 @@ def _make_clean_virtual_repo() -> VirtualFS:
     files["src/core/ocelot_dispatch.cpp"] = (
         '#include "internal/ocelot_kernels.hpp"\n'
         "namespace ocelot {\n"
-        f"{getter_decls}\nconst OcelotKernelTable* pick(int sel) {{\n{getter_calls}\n    return nullptr;\n}}\n"
+        f"{getter_decls}\n"
+        "const OcelotKernelTable* ocelot_resolve_kernels(int sel) noexcept {\n"
+        f"{getter_calls}\n"
+        "    return ocelot_get_kernels_scalar();\n"
+        "}\n"
         "}\n"
     )
 
     alg_defs = "\n".join(f"static int {fn}(int v) {{ return v; }}" for fn in DOCUMENTED_CORE_ALGORITHMS)
-    alg_calls = "\n".join(f"    if (!{fn}(1)) acc += ocelot::{fn}(2);" for fn in DOCUMENTED_CORE_ALGORITHMS)
+    alg_calls_no_batch = "\n".join(
+        f"    if (!{fn}(1)) acc += ocelot::{fn}(2);"
+        for fn in DOCUMENTED_CORE_ALGORITHMS
+        if fn != "gf64_batch_inv"
+    )
     slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_9_KERNEL_SLOTS)
+    abi_defs = [
+        'extern "C" int ocelot_api_version(int x) {\n'
+        "    return ocelot::run_core(ocelot::ocelot_resolve_kernels(x));\n"
+        "}"
+    ] + [
+        f'extern "C" int {sym}(int x) {{ return x; }}'
+        for sym in EXPECTED_30_SYMBOLS
+        if sym != "ocelot_api_version"
+    ]
     files["src/core/ocelot_engine.cpp"] = (
         '#include "internal/ocelot_kernels.hpp"\n'
-        f"namespace ocelot {{\n{alg_defs}\nint run_core(OcelotKernelTable* kt) {{\n"
-        f"    int acc = 0;\n{alg_calls}\n{slot_calls}\n    return acc;\n}}\n}}\n"
+        "namespace ocelot {\n"
+        f"{alg_defs}\n"
+        "static int try_peel_pair3_batch(int x) {\n"
+        "    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);\n"
+        "}\n"
+        "int run_core(const OcelotKernelTable* kt) {\n"
+        "    int acc = 0;\n"
+        f"{alg_calls_no_batch}\n"
+        "    acc += try_peel_pair3_batch(1);\n"
+        f"{slot_calls}\n"
+        "    return acc;\n"
+        "}\n"
+        "}\n"
+        + "\n".join(abi_defs)
+        + "\n"
     )
 
     sha40 = "a" * 40
@@ -1938,6 +2178,7 @@ def _make_sample_rec(
     arch: str = "x86_64",
     w_sha: Optional[str] = None,
     n_b: Optional[int] = None,
+    run_id: str = "selftest_9980x",
 ) -> dict:
     if cells_gen is None:
         if impl == "ocelot":
@@ -1948,7 +2189,7 @@ def _make_sample_rec(
         w_sha = hashlib.sha256(f"{prof}:{dist}:{kb}:{n_a}:{d}".encode("utf-8")).hexdigest()
     return {
         "schema": 1,
-        "run_id": "selftest_9980x",
+        "run_id": run_id,
         "implementation": impl,
         "revision": "OCELOT_1.0",
         "mode": mode,
@@ -1996,17 +2237,18 @@ def _make_sample_rec(
     }
 
 
-def _make_full_matrix_sample() -> List[dict]:
+def _make_full_matrix_sample(reps: int = 1) -> List[dict]:
     recs: List[dict] = []
     for impl, mode, prof, dist, kb, na, d, th in MANDATORY_PRIMARY_CELLS:
-        if impl == "ocelot":
-            b_ms = 18.3 if (kb == 8 and th == 1) else (2.4 if kb == 8 else (32.5 if th == 1 else 4.2))
-            if mode == "pair3_prefix_aes" and kb == 8 and th == 1:
-                b_ms = 16.1
-            w_b = 13768 if (kb == 8 and mode.startswith("pair3")) else (18864 if kb == 8 else (45960 if mode.startswith("pair3") else 55176))
-            recs.append(_make_sample_rec(impl, mode, prof, dist, kb, na, d, th, b_ms, 2.5, w_b))
-        else:
-            recs.append(_make_sample_rec(impl, mode, prof, dist, kb, na, d, th, 280.0, 5.0, 43584, hot_allocs=12))
+        for rep_i in range(reps):
+            if impl == "ocelot":
+                b_ms = 18.3 if (kb == 8 and th == 1) else (2.4 if kb == 8 else (32.5 if th == 1 else 4.2))
+                if mode == "pair3_prefix_aes" and kb == 8 and th == 1:
+                    b_ms = 16.1
+                w_b = 13768 if (kb == 8 and mode.startswith("pair3")) else (18864 if kb == 8 else (45960 if mode.startswith("pair3") else 55176))
+                recs.append(_make_sample_rec(impl, mode, prof, dist, kb, na, d, th, b_ms, 2.5, w_b, rep=rep_i))
+            else:
+                recs.append(_make_sample_rec(impl, mode, prof, dist, kb, na, d, th, 280.0, 5.0, 43584, hot_allocs=12, rep=rep_i))
     return recs
 
 
@@ -2021,12 +2263,12 @@ def run_self_tests() -> int:
             raise RuntimeError(f"SELF-TEST FAIL [{total}]: {msg}")
         passed += 1
 
-    # 1. Clean compilable VirtualFS baseline must pass with 0 errors (incl. S7-ASM!)
+    # 1. Clean compilable & ABI-reachable VirtualFS baseline must pass with 0 errors
     clean = _make_clean_virtual_repo()
     errs = audit_source_tree(clean)
     expect(errs == [], f"clean repo had unexpected errors: {errs}")
 
-    # 2..17. Verbatim Spec Anchor mutations (incl. ALL 4 Astra R3 P0-14 #1 mutations!)
+    # 2..19. Verbatim Spec Anchor mutations + [R4 P2] duplicate/sub-level Repo Spec Anchor headings!
     for old_sub, new_sub, label in (
         ("### Repo Spec Anchor", "### Removed Heading", "missing Spec Anchor heading"),
         ("pure-integer monotonic Q24*Q15 clz64 skip sampler (Beta150/120/162)", "REMOVED", "missing Q24*Q15 sampler"),
@@ -2050,7 +2292,12 @@ def run_self_tests() -> int:
         mfs.files["AGENTS.md"] = mfs.files["AGENTS.md"].replace(old_sub, new_sub)
         expect(any("S1:" in e for e in audit_source_tree(mfs)), f"Spec Anchor mutation ({label}) not caught")
 
-    # 18..21. ABI map & header parity mutations
+    for dup_hd in ("\n### Repo Spec Anchor (Weakened Copy)\n- fake\n", "\n#### Repo Spec Anchor\n- fake\n"):
+        mfs = clean.clone()
+        mfs.files["AGENTS.md"] += dup_hd
+        expect(any("S1:" in e for e in audit_source_tree(mfs)), f"duplicate heading {dup_hd.strip()!r} not caught")
+
+    # 20..23. ABI map & header parity mutations
     mfs = clean.clone()
     mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"].replace("ocelot_api_version;", "ocelot_*;")
     expect(any("wildcard" in e for e in audit_source_tree(mfs)), "wildcard in ocelot.map not caught")
@@ -2060,14 +2307,17 @@ def run_self_tests() -> int:
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "29-symbol ocelot.map not caught")
 
     mfs = clean.clone()
-    mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("#endif\n", "OCELOT_API int ocelot_extra_unmapped(void);\n#endif\n")
+    mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace(
+        "OCELOT_API int ocelot_workspace_alignment(int x);\n",
+        "OCELOT_API int ocelot_workspace_alignment(int x);\nOCELOT_API int ocelot_extra_unmapped(void);\n",
+    )
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "31-symbol ocelot.h not caught")
 
     mfs = clean.clone()
     mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("== 128", "== 64")
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "broken sizeof(ocelot_config_t) not caught")
 
-    # 22..27. Forbidden root manifests vs allowed bindings/
+    # 24..29. Forbidden root manifests vs allowed bindings/
     for root_man in ("Cargo.toml", "go.mod", "pyproject.toml", "setup.py", "package.json"):
         mfs = clean.clone()
         mfs.files[root_man] = "# bad root manifest\n"
@@ -2079,7 +2329,7 @@ def run_self_tests() -> int:
     mfs.files["bindings/python/pyproject.toml"] = "[build-system]\n"
     expect(audit_source_tree(mfs) == [], "manifests inside bindings/ should pass")
 
-    # 28..33. CMakeLists.txt flag & ARMv8.0-A +crypto leak checks
+    # 30..35. CMakeLists.txt flag & ARMv8.0-A +crypto leak checks
     for bad_flag_edit, label in [
         (("-fno-exceptions", ""), "missing -fno-exceptions"),
         (("-fno-rtti", ""), "missing -fno-rtti"),
@@ -2092,11 +2342,44 @@ def run_self_tests() -> int:
         mfs.files["CMakeLists.txt"] = mfs.files["CMakeLists.txt"].replace(*bad_flag_edit)
         expect(any("S4:" in e for e in audit_source_tree(mfs)), f"{label} not caught")
 
-    # 34..44. Kernel-table slot, TU, `(nullptr)` slot, undeclared slot, `return nullptr;` getter
+    # 36..49. Kernel-table slot, TU, `(nullptr)` slot, `return nullptr;` getter, AND [R4 P0-14] indirect slot & AVX-512 getter consteval guards!
     for sl in ("splitmix64_step_batch", "gf64_mul_scalar_xor_batch", "cells_combine_homomorphic", "ingest_q24_stream"):
         mfs = clean.clone()
         mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(f"kt->{sl}(0);", "")
-        expect(any("S5:" in e and sl in e for e in audit_source_tree(mfs)), f"dead slot {sl} not caught")
+        sl_errs = audit_source_tree(mfs)
+        expect(
+            any("S5:" in e and sl in e for e in sl_errs) and any("S5-ASM:" in e and sl in e for e in sl_errs),
+            f"dead slot {sl} not caught",
+        )
+
+    # [Astra R4 P0-14 #2a] Wrapping `kt->ingest_q24_stream(0);` in `consteval` (even keeping `kt->ingest_q24_stream != nullptr`!) MUST fail S5-ASM!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "int run_core(const OcelotKernelTable* kt) {",
+        "consteval bool never_stream() { return false; }\nint run_core(const OcelotKernelTable* kt) {",
+    ).replace(
+        "    kt->ingest_q24_stream(0);",
+        "    if (kt->ingest_q24_stream != nullptr) { if constexpr (never_stream()) { kt->ingest_q24_stream(0); } }",
+    )
+    expect(
+        any("S5-ASM:" in e and "ingest_q24_stream" in e for e in audit_source_tree(mfs)),
+        "consteval-guarded indirect kt->ingest_q24_stream call not caught by S5-ASM",
+    )
+
+    # [Astra R4 P0-14 #2b] Wrapping `ocelot_get_kernels_avx512()` in `consteval` inside `ocelot_dispatch.cpp` MUST fail S5-ASM!
+    for guarded_getter in ("ocelot_get_kernels_avx512", "ocelot_get_kernels_neon_v80", "ocelot_get_kernels_wasm_simd128"):
+        mfs = clean.clone()
+        mfs.files["src/core/ocelot_dispatch.cpp"] = mfs.files["src/core/ocelot_dispatch.cpp"].replace(
+            "const OcelotKernelTable* ocelot_resolve_kernels(int sel) noexcept {",
+            "consteval bool never_isa() { return false; }\nconst OcelotKernelTable* ocelot_resolve_kernels(int sel) noexcept {",
+        ).replace(
+            f"return {guarded_getter}();",
+            f"if constexpr (never_isa()) return {guarded_getter}();",
+        )
+        expect(
+            any("S5-ASM:" in e and guarded_getter in e for e in audit_source_tree(mfs)),
+            f"consteval-guarded {guarded_getter}() in ocelot_dispatch.cpp not caught by S5-ASM",
+        )
 
     mfs = clean.clone()
     del mfs.files["src/kernels/ocelot_kernels_wasm_simd128.cpp"]
@@ -2130,11 +2413,11 @@ def run_self_tests() -> int:
            "kernel getter returning nullptr not caught")
 
     mfs = clean.clone()
-    mfs.files["src/core/ocelot_dispatch.cpp"] = mfs.files["src/core/ocelot_dispatch.cpp"].replace("return ocelot_get_kernels_scalar();", "return nullptr;")
+    mfs.files["src/core/ocelot_dispatch.cpp"] = mfs.files["src/core/ocelot_dispatch.cpp"].replace("if (sel == 1) return ocelot_get_kernels_ssse3();", "if (sel == 1) return nullptr;")
     d_errs = audit_source_tree(mfs)
     expect(any("S5:" in e for e in d_errs) and any("S5-ASM:" in e for e in d_errs), f"uncalled kernel getter not caught ({d_errs})")
 
-    # 45..60. Allocations, heaps, floats (incl. `#define FP 1.5` + `auto f = FP`), objdump FP scan
+    # 50..66. Allocations, heaps, floats (incl. `#define FP 1.5` + `auto f = FP`), objdump FP scan
     mfs = clean.clone()
     mfs.files["src/core/ocelot_engine.cpp"] += "\n// comment mentioning malloc(1) and 1.5 and double and std::priority_queue\n"
     expect(audit_source_tree(mfs) == [], "comments in src/ must not trigger false positives")
@@ -2165,7 +2448,7 @@ def run_self_tests() -> int:
     expect(any("S9:" in e and "mulsd" in e for e in scan_disassembly_for_fp_insns(fake_disasm_fp, "bad.o")),
            "mulsd FP instruction in disassembly not caught")
 
-    # 61..68. Dead-guard & named-`constexpr` / `consteval` reachability bypasses ([Astra R2 & R3 P0-14 #2])
+    # 67..79. Dead-guard, named-`constexpr`, `consteval`, parent-`consteval`, AND unbuilt `src/core/batch_test.cpp`!
     for wrap_open, wrap_close, label in [
         ("#if 0\n", "\n#endif", "#if 0"),
         ("#if 0 && 1\n", "\n#endif", "#if 0 && 1"),
@@ -2177,8 +2460,8 @@ def run_self_tests() -> int:
     ]:
         mfs = clean.clone()
         mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-            "    if (!gf64_batch_inv(1)) acc += ocelot::gf64_batch_inv(2);",
-            f"    {wrap_open}    if (!gf64_batch_inv(1)) acc += ocelot::gf64_batch_inv(2);{wrap_close}",
+            "    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);",
+            f"    {wrap_open}    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);{wrap_close}\n    return 0;",
         )
         g_errs = audit_source_tree(mfs)
         expect(
@@ -2187,26 +2470,59 @@ def run_self_tests() -> int:
             f"{label} hidden caller not caught ({g_errs})",
         )
 
-    # Non-trivial `consteval` function guard that ONLY real C++20 `-O0 -fno-inline -S` lowering can evaluate!
+    # Direct `consteval` guard around `gf64_batch_inv`
     mfs = clean.clone()
     mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-        "int run_core(OcelotKernelTable* kt) {",
-        "consteval bool never_batch() { return (6 * 7) != 42; }\nint run_core(OcelotKernelTable* kt) {",
+        "static int try_peel_pair3_batch(int x) {",
+        "consteval bool never_batch() { return (6 * 7) != 42; }\nstatic int try_peel_pair3_batch(int x) {",
     ).replace(
-        "    if (!gf64_batch_inv(1)) acc += ocelot::gf64_batch_inv(2);",
-        "    if constexpr (never_batch()) { if (!gf64_batch_inv(1)) acc += ocelot::gf64_batch_inv(2); }",
+        "    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);",
+        "    if constexpr (never_batch()) { return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1); }\n    return 0;",
     )
     expect(
         any("S7-ASM:" in e and "gf64_batch_inv" in e for e in audit_source_tree(mfs)),
-        "consteval function dead if-constexpr guard not caught by S7-ASM",
+        "direct consteval dead guard not caught by S7-ASM",
     )
 
-    # 69..71. Block-scope declarations (`void gf64_batch_inv();`, etc.) MUST fail both S7 and S7-ASM!
+    # [Astra R4 P0-14 #1a] Guarding PARENT `try_peel_pair3_batch` with false `consteval` (leaving `gf64_batch_inv` inside uncalled parent!) MUST fail S7-ASM!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "int run_core(const OcelotKernelTable* kt) {",
+        "consteval bool never_parent() { return false; }\nint run_core(const OcelotKernelTable* kt) {",
+    ).replace(
+        "    acc += try_peel_pair3_batch(1);",
+        "    if constexpr (never_parent()) { acc += try_peel_pair3_batch(1); }",
+    )
+    expect(
+        any("S7-ASM:" in e and "gf64_batch_inv" in e for e in audit_source_tree(mfs)),
+        "parent try_peel_pair3_batch consteval guard leaving gf64_batch_inv unreachable from ABI roots not caught",
+    )
+
+    # [Astra R4 P0-14 #1b] Deleting `gf64_batch_inv` caller from built TU and adding a dummy caller in unbuilt `src/core/batch_test.cpp` MUST fail S4, S7, AND S7-ASM!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);",
+        "    return x;",
+    )
+    mfs.files["src/core/batch_test.cpp"] = (
+        "namespace ocelot {\n"
+        "static int gf64_batch_inv(int v) { return v; }\n"
+        "int fake_entry() { return gf64_batch_inv(1); }\n"
+        "}\n"
+    )
+    ub_errs = audit_source_tree(mfs)
+    expect(
+        any("S4:" in e and "batch_test.cpp" in e for e in ub_errs)
+        and any("S7:" in e and "gf64_batch_inv" in e for e in ub_errs)
+        and any("S7-ASM:" in e and "gf64_batch_inv" in e for e in ub_errs),
+        f"unbuilt src/core/batch_test.cpp caller spoof not caught ({ub_errs})",
+    )
+
     for block_decl in ("void gf64_batch_inv();", "int* gf64_batch_inv(int v);"):
         mfs = clean.clone()
         mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-            "    if (!gf64_batch_inv(1)) acc += ocelot::gf64_batch_inv(2);",
-            f"    {block_decl}",
+            "    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);",
+            f"    {block_decl}\n    return 0;",
         )
         b_errs = audit_source_tree(mfs)
         expect(
@@ -2219,11 +2535,65 @@ def run_self_tests() -> int:
     mfs.files["bench/competitors.lock"] = mfs.files["bench/competitors.lock"].replace("a" * 40, "main")
     expect(any("S8:" in e for e in audit_source_tree(mfs)), "floating branch in competitors.lock not caught")
 
-    # 73..112. Performance, Mode Aliases, Homogeneity & Non-Regression JSONL Ratchet self-tests ([Astra R1..R3 P0-13])
-    full_recs = _make_full_matrix_sample()
-    expect(audit_jsonl_records(full_recs, full_recs) == [], f"clean full-matrix JSONL failed: {audit_jsonl_records(full_recs, full_recs)}")
+    # 83..132. Performance, Mode Aliases, Competitor Rep Parity, Timing Completeness & Ratchet self-tests ([Astra R1..R4])
+    full_recs = _make_full_matrix_sample(reps=1)
+    expect(audit_jsonl_records(full_recs, full_recs) == [], f"clean 1-rep full-matrix JSONL failed: {audit_jsonl_records(full_recs, full_recs)}")
 
-    # [Astra R3 P0-13 #1] Over-budget `16.212 B/diff` (`d=2000`, `32424 B`) using `mode="default"` and `mode="default@avx512"` MUST FAIL!
+    full_recs_5 = _make_full_matrix_sample(reps=5)
+    expect(audit_jsonl_records(full_recs_5, full_recs_5) == [], f"clean 5-rep full-matrix JSONL failed: {audit_jsonl_records(full_recs_5, full_recs_5)}")
+
+    # [Astra R4 P0-13] 5 slow Go reps (`70 ms`, `< 5.0x`) diluted with +1 (`rep=5`) OR +6 (`rep=5..10`) fast `170 ms` Go reps MUST FAIL BOTH `--results-jsonl` AND `--candidate-jsonl`!
+    for extra_count in (1, 6):
+        diluted_go = copy.deepcopy(full_recs_5)
+        for r in diluted_go:
+            if r["implementation"] == "riblt_go" and r["mode"] == "sketch" and r["key_bytes"] == 8:
+                r["build_a_ns"] = int(70.0 * 1e6)
+        for extra_rep in range(5, 5 + extra_count):
+            diluted_go.append(
+                _make_sample_rec("riblt_go", "sketch", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1,
+                                 170.0, 5.0, 43584, hot_allocs=12, rep=extra_rep)
+            )
+        expect(
+            len(audit_jsonl_records(diluted_go)) > 0
+            and len(audit_jsonl_records(diluted_go, full_recs_5)) > 0,
+            f"competitor Go repetition dilution (+{extra_count} extra rep(s)) not caught",
+        )
+
+    # Dropping 2 slow Go reps (`5 -> 3`, even though `3 in {1, 3, 5}`) when Ocelot has `5` reps MUST ALSO FAIL!
+    dropped_go = [
+        r for r in copy.deepcopy(full_recs_5)
+        if not (r["implementation"] == "riblt_go" and r["mode"] == "sketch" and r["key_bytes"] == 8 and r["repetition"] >= 3)
+    ]
+    expect(
+        any("G1-REPS" in e for e in audit_jsonl_records(dropped_go))
+        and any("P4:" in e for e in audit_jsonl_records(dropped_go, full_recs_5)),
+        "competitor Go 5->3 repetition truncation not caught",
+    )
+
+    # [Astra R4 P1] Mixed `run_id` within a single dataset MUST FAIL!
+    mixed_runid = copy.deepcopy(full_recs_5)
+    mixed_runid[0]["run_id"] = "other_run_id"
+    expect(any("heterogeneous run_id" in e for e in audit_jsonl_records(mixed_runid)),
+           "mixed run_id in dataset not caught")
+
+    # [Astra R4 P1] `decode_ns == 0` on `status == "ok"` MUST FAIL; `+1 s` on `serialize_ns` MUST FAIL; `4,616 -> 19,616 ns` small-cell regression MUST FAIL!
+    zero_dec = copy.deepcopy(full_recs)
+    zero_dec[0]["decode_ns"] = 0
+    expect(any("zero decode_ns" in e for e in audit_jsonl_records(zero_dec)), "zero decode_ns not caught")
+
+    bad_ser = copy.deepcopy(full_recs)
+    bad_ser[0]["serialize_ns"] += 1_000_000_000  # +1 s
+    expect(any("P4:" in e and "serialize_ns" in e for e in audit_jsonl_records(bad_ser, full_recs)),
+           "+1s serialize_ns regression not caught")
+
+    tiny_base = copy.deepcopy(full_recs)
+    tiny_base[0]["build_a_ns"] = 4616
+    tiny_cand = copy.deepcopy(tiny_base)
+    tiny_cand[0]["build_a_ns"] = 19616
+    expect(any("P4:" in e and "build_a_ns" in e for e in audit_jsonl_records(tiny_cand, tiny_base)),
+           "4,616 -> 19,616 ns micro-cell regression not caught after tightening noise guard")
+
+    # [Astra R3 P0-13] Mode aliases, bogus modes, mixed host, mixed workload_sha256, extra Ocelot reps, duplicate reps
     for alias_mode in ("default", "default@avx512", "default@auto", "pair3_aes@avx512"):
         bad_alias = copy.deepcopy(full_recs) + [
             _make_sample_rec("ocelot", alias_mode, "profile_c_mempool", "churn", 8, 250000, 2000, 1, 5.0, 2.5, 32424)
@@ -2233,19 +2603,17 @@ def run_self_tests() -> int:
             f"over-budget 16.212 B/diff row under alias {alias_mode!r} not caught",
         )
 
-    # Unknown Ocelot mode or bogus `@isa` suffix MUST FAIL P1!
     for bogus_mode in ("bogus_mode", "pair3_aes@bogus_isa", "default@unknown"):
         bad_m = copy.deepcopy(full_recs) + [
             _make_sample_rec("ocelot", bogus_mode, "profile_c_mempool", "churn", 8, 250000, 2000, 1, 5.0, 2.5, 27144)
         ]
         expect(any("P1:" in e and "mode" in e for e in audit_jsonl_records(bad_m)), f"bogus mode {bogus_mode!r} not caught")
 
-    # [Astra R3 P0-13 #2] Matched Go sketch failure (70 ms = 4.13x) mixed with 3 x 170 ms Go reps from another host MUST FAIL!
     mixed_host_go = copy.deepcopy(full_recs)
     for r in mixed_host_go:
         if r["implementation"] == "riblt_go" and r["mode"] == "sketch" and r["key_bytes"] == 8:
             r["build_a_ns"] = int(70.0 * 1e6)
-    for extra_rep in (1, 2, 3):
+    for extra_rep in (1, 2):
         mixed_host_go.append(
             _make_sample_rec("riblt_go", "sketch", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1,
                              170.0, 5.0, 43584, hot_allocs=12, rep=extra_rep, host="other-host")
@@ -2253,39 +2621,34 @@ def run_self_tests() -> int:
     expect(any("heterogeneous (host, architecture)" in e for e in audit_jsonl_records(mixed_host_go)),
            "matched Go failure diluted with reps from another host not caught")
 
-    # [Astra R3 P0-13 #3] 8T candidate at 1,000 ms mixed with 3 x 2 ms reps from another workload (`workload_sha256` / `n_b`) MUST FAIL!
-    regr_8t_base = copy.deepcopy(full_recs)
     regr_8t_mixed_w = copy.deepcopy(full_recs)
     for r in regr_8t_mixed_w:
         if r["implementation"] == "ocelot" and r["mode"] == "pair3_aes" and r["key_bytes"] == 8 and r["threads"] == 8:
             r["build_a_ns"] = int(1000.0 * 1e6)
-    for extra_rep in (1, 2, 3):
+    for extra_rep in (1, 2):
         regr_8t_mixed_w.append(
             _make_sample_rec("ocelot", "pair3_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 8,
                              2.0, 2.5, 13768, rep=extra_rep, w_sha="c" * 64)
         )
-    expect(any("heterogeneous workload metadata" in e for e in audit_jsonl_records(regr_8t_mixed_w, regr_8t_base)),
+    expect(any("heterogeneous workload metadata" in e for e in audit_jsonl_records(regr_8t_mixed_w, full_recs)),
            "8T regression diluted with reps from another workload_sha256 not caught")
 
-    # Even with same host & same workload_sha256, injecting 3 extra `2 ms` reps into candidate (`rep=1,2,3` vs baseline `rep=0`) MUST FAIL P4!
     regr_8t_extra_reps = copy.deepcopy(full_recs)
     for r in regr_8t_extra_reps:
         if r["implementation"] == "ocelot" and r["mode"] == "pair3_aes" and r["key_bytes"] == 8 and r["threads"] == 8:
             r["build_a_ns"] = int(1000.0 * 1e6)
-    for extra_rep in (1, 2, 3):
+    for extra_rep in (1, 2):
         regr_8t_extra_reps.append(
             _make_sample_rec("ocelot", "pair3_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 8,
                              2.0, 2.5, 13768, rep=extra_rep)
         )
-    expect(any("P4:" in e and "(trial, repetition)" in e for e in audit_jsonl_records(regr_8t_extra_reps, regr_8t_base)),
+    expect(any("P4:" in e and "(trial, repetition)" in e for e in audit_jsonl_records(regr_8t_extra_reps, full_recs)),
            "8T regression diluted with extra synthetic repetitions vs baseline not caught")
 
-    # Duplicate `(trial, repetition)` within a measurement group MUST FAIL P1!
     dup_rep = copy.deepcopy(full_recs) + [copy.deepcopy(full_recs[0])]
     expect(any("duplicate (trial, repetition)" in e for e in audit_jsonl_records(dup_rep)),
            "duplicate (trial, repetition) not caught")
 
-    # [Astra R3 P1 Bonus] `build_a_ns == 0` on `ok` record MUST FAIL P1, and `+10%` `build_b_ns` regression MUST FAIL P4!
     zero_ba = copy.deepcopy(full_recs)
     zero_ba[0]["build_a_ns"] = 0
     expect(any("P1:" in e and "zero build latency" in e for e in audit_jsonl_records(zero_ba)),
@@ -2296,7 +2659,7 @@ def run_self_tests() -> int:
     expect(any("P4:" in e and "build_b_ns" in e for e in audit_jsonl_records(bad_build_b, full_recs)),
            "+10% receiver build_b_ns regression not caught")
 
-    # R2 P0-13 regression checks
+    # R1/R2 P0-13 regression checks
     expect(any("P4:" in e for e in audit_jsonl_records(full_recs, [])), "empty baseline not caught")
     comp_only_base = [r for r in full_recs if r["implementation"] != "ocelot"]
     expect(any("P4:" in e for e in audit_jsonl_records(full_recs, comp_only_base)), "competitor-only baseline not caught")
@@ -2382,14 +2745,17 @@ def run_self_tests() -> int:
     expect(any("P2" in e and "riblet/fixed_prefix" in e for e in audit_jsonl_records(bad_riblet_speedup)),
            "< 5.0x speedup vs riblet/fixed_prefix not caught")
 
-    order_a = copy.deepcopy(full_recs) + [
-        _make_sample_rec("ocelot", "pair3_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1, 18.3, 2.5, 18000, rep=1)
-    ]
-    order_b = [
-        _make_sample_rec("ocelot", "pair3_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1, 18.3, 2.5, 18000, rep=1)
-    ] + copy.deepcopy(full_recs)
-    expect(any("P3" in e for e in audit_jsonl_records(order_a)) and any("P3" in e for e in audit_jsonl_records(order_b)),
-           "order-dependent wire check bug not caught")
+    order_a = copy.deepcopy(full_recs_5)
+    order_a_cand = copy.deepcopy(order_a)
+    for r in order_a_cand:
+        if r["implementation"] == "ocelot" and r["mode"] == "pair3_aes" and r["key_bytes"] == 8 and r["threads"] == 1 and r["repetition"] == 4:
+            r["bytes_a_to_b"] = 18000
+    order_b_cand = list(reversed(copy.deepcopy(order_a_cand)))
+    expect(
+        any("P3" in e for e in audit_jsonl_records(order_a_cand))
+        and any("P3" in e for e in audit_jsonl_records(order_b_cand)),
+        "order-dependent wire check bug not caught",
+    )
 
     expect(any("P0:" in e for e in audit_jsonl_records(full_recs, full_recs, max_regression_pct=float("nan"))),
            "NaN max_regression_pct not caught")
@@ -2423,17 +2789,15 @@ def run_self_tests() -> int:
     expect(any("P4:" in e and "build_a_ns" in e for e in audit_jsonl_records(bad_regr, full_recs)),
            "+7% build regression not caught")
 
-    base_2rep = copy.deepcopy(full_recs) + [
-        _make_sample_rec("ocelot", "pair3_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1, 18.3, 2.5, 13768, rep=1)
-    ]
-    bad_wire_regr = copy.deepcopy(full_recs) + [
-        _make_sample_rec("ocelot", "pair3_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1, 18.3, 2.5, 13769, rep=1)
-    ]
-    expect(any("P4:" in e and "wire byte" in e for e in audit_jsonl_records(bad_wire_regr, base_2rep)),
-           "+1B second-rep wire regression not caught")
+    bad_wire_regr = copy.deepcopy(full_recs_5)
+    for r in bad_wire_regr:
+        if r["implementation"] == "ocelot" and r["mode"] == "pair3_aes" and r["key_bytes"] == 8 and r["threads"] == 1 and r["repetition"] == 4:
+            r["bytes_a_to_b"] = 13769
+    expect(any("P4:" in e and "wire byte" in e for e in audit_jsonl_records(bad_wire_regr, full_recs_5)),
+           "+1B fifth-rep wire regression not caught")
 
-    missing_cell = copy.deepcopy(full_recs[1:])
-    expect(any("P4:" in e and "missing baseline cell" in e for e in audit_jsonl_records(missing_cell, full_recs, require_full_matrix=False)),
+    missing_cell = [r for r in copy.deepcopy(full_recs) if not (r["implementation"] == "ocelot" and r["mode"] == "pair3_sip")]
+    expect(any("P4:" in e and "missing baseline" in e for e in audit_jsonl_records(missing_cell, full_recs, require_full_matrix=False)),
            "deleted grid row not caught")
 
     print(f"PASS: verify_perf_gates.py VirtualFS self-test ({passed}/{total} checks passed, 0 disk writes)")
@@ -2504,9 +2868,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             b_msg = f" + build-dir {args.build_dir} 0 FP insns" if args.build_dir else ""
             print(
-                f"PASS: --check-source {src_root} (verbatim 2102-char Spec Anchor OK, 30/30 OCELOT_1.0 symbols, "
-                f"9/9 verified kernel TUs & getters, 0 hot allocs/floats/heaps/dead-ifs, lowered -O0 -fno-inline -S "
-                f"call-graph OK, 9/9 pinned competitor SHAs{b_msg})"
+                f"PASS: --check-source {src_root} (verbatim 2102-char Spec Anchor OK, 30/30 ABI-root reachable "
+                f"call-graph across 14/14 core algorithms + 9/9 SSA indirect kernel slots + 9/9 kernel getters OK, "
+                f"0 stray TUs/hot allocs/floats/heaps/dead-ifs, 9/9 pinned competitor SHAs{b_msg})"
             )
 
     if args.results_jsonl is not None:
