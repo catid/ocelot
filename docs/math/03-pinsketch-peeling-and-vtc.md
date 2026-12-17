@@ -1,0 +1,114 @@
+# Chapter 3 — Packet-0 `PinSketch`, Peeling, `S_3` Escape & $`\mathbb{Z}/2^{128}\mathbb{Z}`$ VTC
+
+*[Back to `math_details.md`](../../math_details.md) | [Prev: Chapter 2](02-gf64-pair3-and-artin-schreier.md) | [Next: Chapter 4](04-lean4-theorems-isa-and-references.md)*
+
+---
+
+## 3.1 Packet-0 Capacity-32 `PinSketch` (`OCELOT_FLAG_PINSKETCH_D32`)
+
+On `4 B` and `8 B` keys, enabling `OCELOT_FLAG_PINSKETCH_D32` embeds a **`256 B` BCH odd-syndrome block** ([Dodis–Reyzin–Smith 2004](04-lean4-theorems-isa-and-references.md#ref-drs04); [Dodis–Ostrovsky–Reyzin–Smith 2008](04-lean4-theorems-isa-and-references.md#ref-dors08); [Naumenko–Maxwell–Wuille et al. 2019](04-lean4-theorems-isa-and-references.md#ref-erlay19)) at byte offset `48` of Frame 0, followed by the optional `global_s3` extension and up to `min(16, max_cells)` rateless coded cells (`640 B` total for `PAIR3_21B` with `16` cells).
+
+When the symmetric difference contains at most `32` nonzero keys (up to **`33`** total differences if `key == 0` is present) and fits within configured `cfg.max_diff`, `ocelot_decoder_try_packet0()` (called after `ocelot_decoder_ingest_remote_frame()`) resolves the entire reconciliation in one datagram. If `try_packet0()` returns `OCELOT_NEED_MORE`, the caller resumes streaming continuation frames starting at `cell_start = min(16, max_cells)` without restarting; if recovered count exceeds `max_diff`, it returns `OCELOT_CAPACITY`.
+
+### Odd Power Sums & Frobenius Expansion
+
+Over $`\mathbb{F}_{2^{64}}`$ (`0x1B`), Ocelot accumulates `32` odd power-sum syndromes:
+
+```math
+S_{2j+1}(A) = \bigoplus_{x \in A} x^{2j+1}, \qquad j = 0, 1, \dots, 31 \quad (32 \times 8 = 256\text{ bytes}).
+```
+
+**Theorem 3.1 (Syndrome Cancellation, Even Squaring & BCH Key Equation; Lean `pinsketch_odd_sum_cancel_and_even_square`, `pinsketch_distinct_roots_unique`, `pinsketch_bch_key_equation`).**
+*For finite sets $`A, B \subset \mathbb{F}_{2^{64}}`$ with nonzero difference support $`R = (A \bigtriangleup B) \setminus \{0\}`$ and $`d' = \lvert R \rvert \le 32`$:*
+
+1. *Odd syndromes cancel $`A \cap B`$ identically: $`S_{2j+1}(A) \oplus S_{2j+1}(B) = S_{2j+1}(R)`$.*
+2. *Because Frobenius squaring is additive in characteristic 2, all `32` even syndromes reconstruct in zero extra wire bytes: $`S_{2k}(R) = S_k(R)^2`$ for $`k = 1, \dots, 32`$.*
+3. *The reciprocal connection polynomial $`C(z) = \prod_{r \in R} (1 \oplus r z) = 1 \oplus \sum_{i=1}^{d'} C_i z^i`$ has roots $`r^{-1}`$ for $`r \in R`$, and its reversal is the monic locator polynomial $`\Lambda_R(x) = x^{d'} C(x^{-1}) = x^{d'} \oplus \sum_{k=0}^{d'-1} \lambda_k x^k`$ (with $`\lambda_{d'-i} = C_i`$, stored in `lam.c[L - i] = C[i]`). Setting $`C_0 = 1`$, $`C`$ satisfies the Newton/BCH linear recurrence for all $`s \ge 0`$:*
+
+```math
+\bigoplus_{j=0}^{d'} C_j\, S_{s + 1 + d' - j}(R) = 0.
+```
+
+### Deterministic Zero-RNG Decoding (`src/core/ocelot_pinsketch.cpp`)
+
+1. **64-Step Berlekamp–Massey:** Recovers the minimal-degree reciprocal connection polynomial $`C(z)`$ of degree $`L \le 32`$ over $`S_1, \dots, S_{64}`$ via `gf64_mul_scalar_xor_batch`, then reverses it into monic $`\Lambda(x)`$ (`lam.c[L] = 1`, `lam.c[L - i] = C[i]`).
+2. **Closed-Form Fastpaths ($`L = 1, 2`$):** $`L = 1`$ verifies $`\lambda_0 = S_1`$; $`L = 2`$ solves $`x^2 \oplus \lambda_1 x \oplus \lambda_0 = 0`$ directly via `gf64_solve_quadratic` (`H_AS`). Both re-accumulate all `32` odd syndromes to reject overloaded sketches masquerading as low degree.
+3. **Square-Free Split-Field Gate ($`L \ge 3`$):** Computes $`x^{2^{64}} \bmod \Lambda(x)`$ in `64` modular squarings (`poly_sq_mod_monic`). By Fermat's Little Theorem in $`\mathbb{F}_{2^{64}}`$, $`\Lambda(x)`$ splits into $`L`$ distinct roots in $`\mathbb{F}_{2^{64}}`$ if and only if $`x^{2^{64}} \equiv x \pmod{\Lambda(x)}`$. Note that this verifies a property of the candidate locator $`\Lambda(x)`$ (it does not prove $`d' \le 32`$ on every overloaded input; full 32-syndrome re-accumulation and the `VTC` barrier perform the final rejection).
+4. **Deterministic Descending Berlekamp Trace Splitting (`0` RNG):** Iterates basis exponents **`b = 63` down to `0`** (`ocelot_pinsketch.cpp:310-315`), evaluates $`g_b(x) = \sum_{k=0}^{63} (T^b x)^{2^k} \bmod f(x)`$, and splits $`f(x)`$ via $`\gcd(f, g_b)`$ using a bounded DFS task array (stack depth $`\le 6`$, DFS array `< 3 KiB`; full compiled `ocelot_pinsketch_solve_d32` `.su` stack frame is `7,824 B`), terminating at `H_AS` base cases (`deg <= 2`).
+
+### Resolving `key == 0` Invisibility (Stateful vs Stateless)
+
+Because $`0^k = 0`$ for every $`k \ge 1`$, the zero key `0x0000000000000000` contributes zero to all positive power sums $`S_1, \dots, S_{64}`$.
+
+**Theorem 3.2 (Abstract `key == 0` Signed-Count Identity & `cnt8` Unit Injectivity; Lean `pinsketch_zero_key_and_cell0_crosscheck`, `cnt8_signed_unit_injective`).**
+*In the exact signed-count model, once all nonzero roots $`R = (A \bigtriangleup B) \setminus \{0\}`$ are oriented, the signed multiplicity of `0` in $`A \bigtriangleup B`$ satisfies $`D(0) = \mathrm{cell}[0].\mathrm{count} - \sum_{z \in R} \epsilon(z) \in \{-1, 0, +1\}`$, and `BitVec.ofInt 8` is injective on $`\{-1, 0, +1\}`$ so `D(0)` remains uniquely identified even on packed `cnt8` wire profiles.*
+
+In production (`ocelot_peel_decoder.cpp`), **stateful decoders (`max_keys > 0`)** orient every nonzero root directly against the local hash set $`B`$ and resolve `key == 0` via local-set membership and the residual 128-bit `VTC` check (including residual `PinSketch` solves after partial peeling), whereas **stateless decoders (`max_keys == 0`)** apply iterative forced `{0, 1}` cell-sum propagation before RREF over cell tags/counts and fall through to `OCELOT_NEED_MORE` if insufficient coded cells are provisioned to orient the roots uniquely.
+
+---
+
+## 3.2 Priority Peeling, Odd-Forced Modular Tags & Global `S_3` Escape
+
+Subtracting local cells $`B`$ from received remote cells $`A`$ cancels $`A \cap B`$ across every cell field, `globalS3`, `PinSketch`, and `globalVtc` (Lean `sketch_difference_cancel`, modeled on the abstract projected sketch).
+
+### Modular Counts & Odd-Forced Tag Orientation
+
+Compact wire profiles (`PAIR3_21B`, `PAIR3_20B`, `SINGLETON_13B`, `KEY128_PAIR3`, `KEY256_PAIR3`) serialize signed cell counts as `int8_t` (**modulo `256`**, so a net count of `256` wraps to `0` on wire; use `PAIR3_24B` / `SINGLETON_16B` for full `32`-bit counts).
+
+When a `PAIR3` cell holds two opposite-sign keys $`+a \in A \setminus B`$ and $`-b \in B \setminus A`$, their count cancels to `0` and XOR is symmetric ($`a \oplus b = b \oplus a`$). Ocelot forces bit `0` of each item tag to `1`: $`t(x) = \mathrm{hi32}(H_{\mathrm{item}}(x)) \mathbin{\mid} 1 \in \mathbb{Z}/2^{32}\mathbb{Z}`$ (masked to `24` bits in `PAIR3_20B`).
+
+**Theorem 3.3 (Modular Swap Symmetry Breaking; Lean `additive_checksum_breaks_swap_symmetry`).**
+*For any two item tags $`t_a, t_b \in \mathbb{Z}/2^{32}\mathbb{Z}`$:*
+
+```math
+t_a - t_b \not\equiv t_b - t_a \pmod{2^{32}} \quad \Longleftrightarrow \quad 2(t_a - t_b) \not\equiv 0 \pmod{2^{32}} \quad \Longleftrightarrow \quad t_a - t_b \notin \{0,\; 2^{31}\}.
+```
+
+*Analogously, for 24-bit tags in `PAIR3_20B`, orientation is ambiguous precisely when $`t_a - t_b \in \{0, 2^{23}\} \pmod{2^{24}}`$.*
+
+Under an independent uniform odd-tag model, $`t_a - t_b`$ is even and falls outside the two ambiguous values with probability $`1 - 2^{-30}`$ (`1 - 2^{-22}` in `PAIR3_20B`). In **stateful mode (`max_keys > 0`)**, local-set membership in $`B`$ deterministically resolves signs even if a tag ambiguity occurs; in **stateless mode (`max_keys == 0`)**, local-membership lookup is unavailable and ambiguous cells are skipped until sibling cells peel one of the two keys.
+
+### Priority Queue & Peeling Invariants
+
+`ocelot_decoder_step_peel()` maintains two lock-free arena ring queues:
+1. **Priority 0 (`peel_queue`):** Candidate singleton cells with `cnt` $`\equiv \pm 1`$ (modulo `256` on `cnt8` profiles). Verifies candidate key $`x`$ against `tagSum` and self-membership (`ocelot_item_hits_cell`), then subtracts $`(x, \epsilon)`$ from all cells on $`x`$'s cursor path (Lean `peel_singleton_preserves_residual`, assuming a valid signed residual item).
+2. **Priority 1 (`pair_queue`, `PAIR3` profiles):** Batches up to `16` cells with `cnt` $`\equiv \{-2, 0, +2\}`$ and `s1 != 0` through `try_peel_pair3_batch` (one Montgomery batch inversion + vectorized `gf64_artin_schreier_batch`), verifies tags + self-membership + direction, and peels both items together (Lean `peel_pair_preserves_residual`).
+3. **Global `S_3` Escape (`OCELOT_FLAG_S3_ESCAPE` on `SINGLETON` profiles):** If singleton peeling stalls on a 2-key 2-core cycle, `cell[0]` holds $`s_1 = \tilde{a}_0 \oplus \tilde{b}_0`$ (and $`\Delta_\ell`$) while the Frame-0 global `S_3` extension block (preceding `cells[]`) holds $`S_3 = \tilde{a}_0^3 \oplus \tilde{b}_0^3`$ (`8 B` for `4 B`/`8 B` keys, `16 B` with `M_1` for `KEY128_24B`, `32 B` with `M_1..M_3` for `KEY256_40B`), solving the residual pair directly via Theorems 2.2–2.3.
+
+---
+
+## 3.3 Integrity Verification: $`\mathbb{Z}/2^{128}\mathbb{Z}`$ `G_vtc`, Lean Scope & 6-Step Barrier
+
+In pure-XOR RIBLT checksums (`yangl1996/riblt#3`), four distinct digests can satisfy $`v_1 \oplus v_2 \oplus v_3 \oplus v_4 = 0`$ over $`\mathbb{F}_2`$ and cancel an XOR checksum simultaneously. Ocelot replaces XOR aggregation with a **128-bit wrapping modular sum over $`\mathbb{Z}/2^{128}\mathbb{Z}`$** in the `48 B` Frame-0 anchor (`vtc_sum128[16]`), carrying Peer A's aggregate $`G_{\mathrm{vtc}}(A)`$ while Peer B subtracts $`G_{\mathrm{vtc}}(B)`$ locally:
+
+```math
+G_{\mathrm{vtc}}(A) = \sum_{x \in A} H_{\mathrm{vtc}}(x) \pmod{2^{128}}, \qquad G_{\mathrm{vtc}}(\text{diff}) = G_{\mathrm{vtc}}(A) - G_{\mathrm{vtc}}(B) \pmod{2^{128}}.
+```
+
+**Theorem 3.4 (Modular Rejection of XOR-Kernel Witness & Abstract Commit Soundness; Lean `vtc128_breaks_f2_kernel`, `zero_residual_complete`, `candDiffWeight_eq_iff_exact_sets`, `decoder_commit_exact_or_collision`).**
+*Over $`\mathbb{Z}/2^{128}\mathbb{Z}`$, four distinct field/integer values whose XOR vanishes — for example the explicit Lean witness $`(4, 7, 9, 10)`$ ($`4 \oplus 7 \oplus 9 \oplus 10 = 0`$) — yield a strictly nonzero wrapping sum modulo $`2^{128}`$ across all `16` sign assignments $`(\pm 4 \pm 7 \pm 9 \pm 10 \not\equiv 0 \pmod{2^{128}})`$. In the abstract Lean residual-sketch model, any accepted candidate satisfying `WellFormedDiffLists` (duplicate-free, disjoint, contained in $`U`$) and zero residual sketch either matches exact directional set membership ($`\mathrm{candAOnly} = A \setminus B`$, $`\mathrm{candBOnly} = B \setminus A`$, certified under separation hypothesis $`\operatorname{Sep}_H`$) or exhibits an explicit nonzero signed collision in 128-bit $`G_{\mathrm{vtc}}`$ (`decoder_commit_exact_or_collision`).*
+
+**Probability & Security Scope:**
+- Under independent uniform 128-bit digests, a fixed nonzero discrepancy containing at least one odd multiplicity collides in $`\mathbb{Z}/2^{128}\mathbb{Z}`$ with probability $`2^{-128}`$, whereas a discrepancy consisting solely of coefficients $`\pm 2`$ collides with probability $`2^{-127}`$.
+- Public `session_id` inputs provide **accidental/integrity verification**, not cryptographic authentication against an active adversary who knows the public session keys. For authenticated sessions against adaptive adversaries, supply a secret 32-byte `channel_exporter` (`exporter_bytes = 32`, never placed on wire) derived from an authenticated channel (e.g., TLS/Noise) and/or a trusted 32-byte `remote_commitment` (`commitment_bytes = 32`).
+- The Lean formalization proves the abstract mathematical residual-sketch theorems; concrete C++ memory behavior, wire parsing, optional commitment checks, and status-code transitions (`OCELOT_INCOMPLETE`, `OCELOT_CORRUPT`, `OCELOT_NEED_MORE`, `OCELOT_CAPACITY`, etc.) are verified by `ctest` (`0` silent false reconciliations across `1,000,000` adversarial fuzz trials).
+
+### The 6-Step Zero-Mutation VTC Barrier (`try_vtc_and_commit`)
+
+Caller output buffers are **never mutated** until all six checks pass atomically (`src/core/ocelot_peel_decoder.cpp:255-320`):
+
+1. **Anchor Present:** Frame 0 (`"OCL1"`, `cell_start == 0`) has arrived (else `OCELOT_NEED_MORE`).
+2. **All Received Cells Zero:** Every cell `c` in `rx_bitmap` has all XOR words `== 0`, `tagSum == 0`, and `count == 0` (else `OCELOT_NEED_MORE`).
+3. **Frame-0 Global `S_3` Extension Block Zero:** When `OCELOT_FLAG_S3_ESCAPE` is active on a singleton profile, residual `diff_s3` words equal `0` (else `OCELOT_NEED_MORE`).
+4. **Packet-0 `PinSketch` Syndromes Zero:** When `OCELOT_FLAG_PINSKETCH_D32` is active, all `32` residual odd syndromes equal `0` (else `OCELOT_CORRUPT`).
+5. **128-Bit Modular VTC Check:** `diff_vtc_lo == 0 && diff_vtc_hi == 0` over $`\mathbb{Z}/2^{128}\mathbb{Z}`$ (vanishing cells with non-zero `diff_vtc` return **`OCELOT_CORRUPT`**).
+6. **Optional 256-Bit Set Commitment:** If `config->commitment_bytes == 32`, reconstructed `Commit(A)` (two independent 128-bit wrapping SipHash-2-4-128 sums) matches `config->remote_commitment[32]` byte-for-byte (else `OCELOT_CORRUPT`).
+
+---
+
+## 3.4 Session KDF & PRFs (`SipHash-2-4-128` Default & Opt-In `AES-128-MMO`)
+
+`ocelot_prf_ctx_init()` (`src/kernels/ocelot_kernels_scalar.cpp:559-606`) derives four independent 128-bit subkeys once per session (`0` per-item key expansion) using `SipHash-2-4-128` keyed by `master = (le64(session_id[0..7]) ^ 0x4F43454C4F543031, le64(session_id[8..15]) ^ 0x56315F4B44465F30)` over the domain-separated buffer `session_id[16] || channel_exporter[0 or 32] || le32(key_bytes) || le32(domain_tag)` with the four ASCII tags **`"ITM1"`** (`0x314D5449`), **`"ITM2"`** (`0x324D5449`), **`"VTC1"`** (`0x31435456`), and **`"MIX1"`** (`0x3158494D`):
+
+- **Default Portable `SipHash-2-4-128` (`prf_mode = 0`):** Standard Aumasson–Bernstein ([2012](04-lean4-theorems-isa-and-references.md#ref-siphash12)) 128-bit `SipHash-2-4` (`v1 ^= 0xEE`) using `"ITM1"`, `"VTC1"`, and 64-bit `"MIX1"` keys.
+- **Opt-In `AES-128-MMO` (`OCELOT_FLAG_PRF_AES128_MMO`, `prf_mode = 1`):** 10-round FIPS-197 `AES-128` ([FIPS 197](04-lean4-theorems-isa-and-references.md#ref-fips197)) in Matyas–Meyer–Oseas feed-forward compression mode ([Matyas–Meyer–Oseas 1985](04-lean4-theorems-isa-and-references.md#ref-mmo85)) $`\mathrm{MMO}_K(m) = E_K(m) \oplus m`$ with pre-expanded round keys `aes_rk1` (`ITM1`), `aes_rk2` (`ITM2`), and `aes_rk_vtc` (`VTC1`). On `32 B` keys (`m0 || m1`), `H_item` and `H_vtc` use a sequential 2-block chain: $`t_0 = \mathrm{MMO}_{K_1}(m_0)`$, $`H_{\mathrm{item}} = \mathrm{MMO}_{K_2}(t_0 \oplus m_1)`$, and `H_vtc` chains via XOR mask `[0x6A09E667F3BCC908, 0xBB67AE8584CAA73B]`.
