@@ -195,7 +195,7 @@ static inline void t0_gf64_inv_h_mont64_avx512(
     const __m512i vlut = gf64_vlut_512();
     const __m512i ones = _mm512_set1_epi64(1LL);
     const uint32_t nb  = (m + 7u) >> 3;
-    __m512i v1[8], v3[8], pref[8];
+    __m512i v1[8] = {}, v3[8] = {}, pref[8] = {};
     for (uint32_t b = 0; b < nb; ++b) {
         alignas(64) uint64_t l1[8] = {1,1,1,1,1,1,1,1}, l3[8] = {};
         uint32_t cnt = std::min<uint32_t>(8u, m - 8u * b);

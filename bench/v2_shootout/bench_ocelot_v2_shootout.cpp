@@ -33,6 +33,7 @@
 #include "v2_t1_t2_moment.hpp"
 #include "v2_t2_slpb8.hpp"
 #include "v2_t3_t5_32b.hpp"
+#include "v2_waveb_harness.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -579,9 +580,9 @@ static void run_forced_collision_verification(GlobalWorkspaces& ws) noexcept {
             HotPathNoAllocScope sc;
             t5a_build_1t(prp, 1000, ds.keys_a, ds.n_a, *ws.t5a_a, ws.main_arena);
             t5a_build_1t(prp, 1000, ds.keys_b, ds.n_b, *ws.t5a_b, ws.main_arena);
-            size_t wl = t5a_encode_wire(*ws.t5a_a, 1000, ws.wire_buf, 12);
+            size_t wl = t5a_encode_wire(prp, *ws.t5a_a, 1000, ws.wire_buf, 12);
             size_t nr = 0, nl = 0;
-            bool ok = t5a_decode_wire(prp, *ws.t5a_b, 1000, ws.wire_buf, wl, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
+            bool ok = t5a_decode_wire(prp, *ws.t5a_b, ws.wire_buf, wl, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
             V2_CHECK(ok, "T5A adversarial 9-way K.w[0] collision 1-RTT decode failed");
             V2_CHECK(sc.delta() == 0ULL, "T5A hotpath alloc");
             verify_exact32(ds, ws.out32_rem, nr, ws.out32_loc, nl, "T5A_9WAY_H0_COLL");
@@ -595,15 +596,15 @@ static void run_forced_collision_verification(GlobalWorkspaces& ws) noexcept {
             HotPathNoAllocScope sc;
             t5b_build_1t(prp, 1000, ds.keys_a, ds.n_a, *ws.t5b_a, ws.main_arena);
             t5b_build_1t(prp, 1000, ds.keys_b, ds.n_b, *ws.t5b_b, ws.main_arena);
-            size_t wl1 = t5b_encode_pooled_1rtt(*ws.t5b_a, 1000, ws.wire_buf);
+            size_t wl1 = t5b_encode_pooled_1rtt(prp, *ws.t5b_a, 1000, ws.wire_buf);
             size_t nr = 0, nl = 0;
-            bool ok1 = t5b_decode_pooled_1rtt(prp, *ws.t5b_b, 1000, ws.wire_buf, wl1, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
+            bool ok1 = t5b_decode_pooled_1rtt(prp, *ws.t5b_b, ws.wire_buf, wl1, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
             V2_CHECK(ok1, "T5B-Pooled-1RTT adversarial 9-way K.w[0] collision failed");
             verify_exact32(ds, ws.out32_rem, nr, ws.out32_loc, nl, "T5B_1RTT_9WAY_H0_COLL");
 
             size_t wl2 = t5b_encode_known_2rtt(prp, *ws.t5b_a, *ws.t5b_b, 1000, ws.wire_buf2, ws.main_arena);
             nr = 0; nl = 0;
-            bool ok2 = t5b_decode_known_2rtt(prp, *ws.t5b_b, 1000, ws.wire_buf2, wl2, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
+            bool ok2 = t5b_decode_known_2rtt(prp, *ws.t5b_b, ws.wire_buf2, wl2, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
             V2_CHECK(ok2, "T5B-Known-2RTT adversarial 9-way K.w[0] collision failed");
             V2_CHECK(sc.delta() == 0ULL, "T5B hotpath alloc");
             verify_exact32(ds, ws.out32_rem, nr, ws.out32_loc, nl, "T5B_2RTT_9WAY_H0_COLL");
@@ -659,9 +660,9 @@ static void run_forced_collision_verification(GlobalWorkspaces& ws) noexcept {
             HotPathNoAllocScope sc;
             t5c_build_1t(prp, 1000, ds.keys_a, ds.n_a, *ws.t5c_a, ws.main_arena);
             t5c_build_1t(prp, 1000, ds.keys_b, ds.n_b, *ws.t5c_b, ws.main_arena);
-            size_t wl = t5c_encode_wire(*ws.t5c_a, 1000, ws.wire_buf);
+            size_t wl = t5c_encode_wire(prp, *ws.t5c_a, 1000, ws.wire_buf);
             size_t nr = 0, nl = 0;
-            int rc = t5c_decode_wire(prp, *ws.t5c_b, ws.caller_db, 1000, ws.wire_buf, wl,
+            int rc = t5c_decode_wire(prp, *ws.t5c_b, ws.caller_db, ws.wire_buf, wl,
                                      ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
             V2_CHECK(rc == 0, "T5C Subcase C (A\\B vs A\\cap B K.w[0] collision) did not heal in 1-RTT");
             V2_CHECK(sc.delta() == 0ULL, "T5C Subcase C hotpath alloc");
@@ -674,9 +675,9 @@ static void run_forced_collision_verification(GlobalWorkspaces& ws) noexcept {
         {
             HotPathNoAllocScope sc;
             t5c_build_1t(prp, 1000, ds.keys_a, ds.n_a, *ws.t5c_a, ws.main_arena);
-            size_t wl = t5c_encode_wire(*ws.t5c_a, 1000, ws.wire_buf);
+            size_t wl = t5c_encode_wire(prp, *ws.t5c_a, 1000, ws.wire_buf);
             size_t nr = 0, nl = 0;
-            int rc = t5c_decode_wire(prp, *ws.t5c_b, ws.caller_db, 1000, ws.wire_buf, wl,
+            int rc = t5c_decode_wire(prp, *ws.t5c_b, ws.caller_db, ws.wire_buf, wl,
                                      ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
             V2_CHECK(rc == 1, "T5C Subcase B (A\\B vs B\\A K.w[0] collision) was not caught fail-closed");
             V2_CHECK(sc.delta() == 0ULL, "T5C Subcase B hotpath alloc");
@@ -741,9 +742,9 @@ static void run_forced_collision_verification(GlobalWorkspaces& ws) noexcept {
             HotPathNoAllocScope sc;
             t3_build_1t(prp, 1000, ds.keys_a, ds.n_a, *ws.t3_a, ws.main_arena);
             t3_build_1t(prp, 1000, ds.keys_b, ds.n_b, *ws.t3_b, ws.main_arena);
-            size_t wl = t3_encode_wire(*ws.t3_a, 1000, ws.wire_buf);
+            size_t wl = t3_encode_wire(prp, *ws.t3_a, 1000, ws.wire_buf);
             size_t nr = 0, nl = 0;
-            bool ok = t3_decode_wire(prp, *ws.t3_b, ht, 1000, ws.wire_buf, wl, ws.out8_rem, nr, ws.out8_loc, nl, ws.main_arena);
+            bool ok = t3_decode_wire(prp, *ws.t3_b, ht, ws.wire_buf, wl, ws.out8_rem, nr, ws.out8_loc, nl, ws.main_arena);
             V2_CHECK(ok, "T3-Indexed-46b forced 46b locator collision (B\\A vs A\\cap B) failed");
             V2_CHECK(sc.delta() == 0ULL, "T3 collision hotpath alloc");
             verify_exact8(ds, ws.out8_rem, nr, ws.out8_loc, nl, "T3_FORCED_46B_DB_COLL");
@@ -781,9 +782,9 @@ static void run_forced_collision_verification(GlobalWorkspaces& ws) noexcept {
             HotPathNoAllocScope sc;
             t3_build_1t(prp, 64, ds.keys_a, ds.n_a, *ws.t3_a, ws.main_arena);
             t3_build_1t(prp, 64, ds.keys_b, ds.n_b, *ws.t3_b, ws.main_arena);
-            size_t wl = t3_encode_wire(*ws.t3_a, 64, ws.wire_buf);
+            size_t wl = t3_encode_wire(prp, *ws.t3_a, 64, ws.wire_buf);
             size_t nr = 0, nl = 0;
-            bool ok = t3_decode_wire(prp, *ws.t3_b, ht, 64, ws.wire_buf, wl, ws.out8_rem, nr, ws.out8_loc, nl, ws.main_arena);
+            bool ok = t3_decode_wire(prp, *ws.t3_b, ht, ws.wire_buf, wl, ws.out8_rem, nr, ws.out8_loc, nl, ws.main_arena);
             V2_CHECK(ok, "T3-Indexed-46b 16B GF(2^64) (S1,S3) birthday cancellation healer failed");
             V2_CHECK(sc.delta() == 0ULL, "T3 healer hotpath alloc");
             verify_exact8(ds, ws.out8_rem, nr, ws.out8_loc, nl, "T3_16B_GF64_BIRTHDAY_HEALER");
@@ -805,7 +806,7 @@ static void run_8b_scenario(
     const char* skew_name,
     bool smoke_10m) noexcept
 {
-    const FeistelPrp64 prp(0x3141592653589793ULL ^ (static_cast<uint64_t>(d) << 16));
+    const FeistelPrp64 prp(0x3141592653589793ULL ^ 0xA5A5F0F012345678ULL);
     const uint32_t build_reps_1t = (N >= 10000000ULL) ? 1u : (N >= 1000000ULL) ? 3u : 7u;
     const uint32_t build_reps_8t = (N >= 10000000ULL) ? 3u : (N >= 1000000ULL) ? 5u : 11u;
     const uint32_t n_seeds       = smoke_10m ? 2u : (d >= 10000u ? 3u : 5u);
@@ -1033,7 +1034,7 @@ static void run_8b_scenario(
             }
             moment_build_8t(prp, geom, ds.keys_b, ds.n_b, *ws.mom_b, ws.mom_part7, pool);
 
-            size_t wl = moment_encode_wire(*ws.mom_a, d, nullptr, ws.wire_buf);
+            size_t wl = moment_encode_wire(prp, *ws.mom_a, d, nullptr, ws.wire_buf);
             // Pre-prepare progressive delta frame only if 1-RTT blind schedule ever needs +24 IRS rows
             uint32_t ext_rows[10] = {};
             moment_get_1rtt_rows_per_subblock(geom, std::max<uint32_t>(64u, d), ext_rows);
@@ -1057,7 +1058,7 @@ static void run_8b_scenario(
                 auto t0 = Clock::now();
                 bool ok = moment_decode_wire(prp, *ws.mom_b, ws.wire_buf, wl, ws.out8_rem, nr, ws.out8_loc, nl, ws.main_arena);
                 if (!ok && d > 24u) {
-                    if (wl_ext == 0) wl_ext = moment_encode_wire(*ws.mom_a, d, ext_rows, ws.wire_buf2);
+                    if (wl_ext == 0) wl_ext = moment_encode_wire(prp, *ws.mom_a, d, ext_rows, ws.wire_buf2);
                     ok = moment_decode_wire(prp, *ws.mom_b, ws.wire_buf2, wl_ext, ws.out8_rem, nr, ws.out8_loc, nl, ws.main_arena);
                     rtt_this = 2.0;
                     wire_this = wl + delta_extra_bytes;
@@ -1130,7 +1131,7 @@ static void run_8b_scenario(
                 slpb8_build_8t(prp, m10k, ds.keys_a, ds.n_a, *ws.slpb_a, ws.slpb_part7, pool);
             }
             slpb8_build_8t(prp, m10k, ds.keys_b, ds.n_b, *ws.slpb_b, ws.slpb_part7, pool);
-            size_t wl = slpb8_encode_wire(*ws.slpb_a, d, ws.wire_buf);
+            size_t wl = slpb8_encode_wire(prp, *ws.slpb_a, d, ws.wire_buf);
 
             uint32_t reps_seed = std::max<uint32_t>(1u, dec_reps_fast / n_seeds);
             for (uint32_t r = 0; r < reps_seed; ++r) {
@@ -1138,7 +1139,7 @@ static void run_8b_scenario(
                 size_t nr = 0, nl = 0;
                 HotPathNoAllocScope sc;
                 auto t0 = Clock::now();
-                bool ok = slpb8_decode_wire(prp, *ws.slpb_b, d, ws.wire_buf, wl, ws.out8_rem, nr, ws.out8_loc, nl, ws.main_arena);
+                bool ok = slpb8_decode_wire(prp, *ws.slpb_b, ws.wire_buf, wl, ws.out8_rem, nr, ws.out8_loc, nl, ws.main_arena);
                 auto t1 = Clock::now();
                 alloc_delta += sc.delta();
                 V2_CHECK(ok, "T2_SLPB8 decode failed");
@@ -1225,7 +1226,7 @@ static void run_8b_scenario(
                 t3_build_8t(prp, d, ds.keys_a, ds.n_a, *ws.t3_a, ws.t3_part7, ws.worker_arenas, pool);
             }
             t3_build_8t(prp, d, ds.keys_b, ds.n_b, *ws.t3_b, ws.t3_part7, ws.worker_arenas, pool);
-            size_t wl = t3_encode_wire(*ws.t3_a, d, ws.wire_buf);
+            size_t wl = t3_encode_wire(prp, *ws.t3_a, d, ws.wire_buf);
 
             uint32_t reps_seed = std::max<uint32_t>(1u, dec_reps_fast / n_seeds);
             for (uint32_t r = 0; r < reps_seed; ++r) {
@@ -1233,7 +1234,7 @@ static void run_8b_scenario(
                 size_t nr = 0, nl = 0;
                 HotPathNoAllocScope sc;
                 auto t0 = Clock::now();
-                bool ok = t3_decode_wire(prp, *ws.t3_b, ht, d, ws.wire_buf, wl, ws.out8_rem, nr, ws.out8_loc, nl, ws.main_arena);
+                bool ok = t3_decode_wire(prp, *ws.t3_b, ht, ws.wire_buf, wl, ws.out8_rem, nr, ws.out8_loc, nl, ws.main_arena);
                 auto t1 = Clock::now();
                 alloc_delta += sc.delta();
                 V2_CHECK(ok, "T3_INDEXED_46B decode failed");
@@ -1271,7 +1272,7 @@ static void run_32b_scenario(
     const char* skew_name,
     bool smoke_10m) noexcept
 {
-    const FeistelPrp64 prp(0x2718281828459045ULL ^ (static_cast<uint64_t>(d) << 16));
+    const FeistelPrp64 prp(0x2718281828459045ULL ^ 0x5A5A0F0F87654321ULL);
     const uint32_t build_reps_1t = (N >= 10000000ULL) ? 1u : (N >= 1000000ULL) ? 3u : 7u;
     const uint32_t build_reps_8t = (N >= 10000000ULL) ? 3u : (N >= 1000000ULL) ? 5u : 11u;
     const uint32_t n_seeds       = smoke_10m ? 2u : (d >= 10000u ? 3u : 5u);
@@ -1426,7 +1427,7 @@ static void run_32b_scenario(
                 t5a_build_8t(prp, d, ds.keys_a, ds.n_a, *ws.t5a_a, ws.t5a_part7, ws.worker_arenas, pool);
             }
             t5a_build_8t(prp, d, ds.keys_b, ds.n_b, *ws.t5a_b, ws.t5a_part7, ws.worker_arenas, pool);
-            size_t wl8  = t5a_encode_wire(*ws.t5a_a, d, ws.wire_buf, 8);
+            size_t wl8  = t5a_encode_wire(prp, *ws.t5a_a, d, ws.wire_buf, 8);
             size_t wl12 = 0;
 
             uint32_t reps_seed = std::max<uint32_t>(1u, dec_reps_fast / n_seeds);
@@ -1437,10 +1438,10 @@ static void run_32b_scenario(
                 double rtt_this  = 1.0;
                 HotPathNoAllocScope sc;
                 auto t0 = Clock::now();
-                bool ok = t5a_decode_wire(prp, *ws.t5a_b, d, ws.wire_buf, wl8, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
+                bool ok = t5a_decode_wire(prp, *ws.t5a_b, ws.wire_buf, wl8, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
                 if (!ok && d > 0u && d <= 2000u) {
-                    if (wl12 == 0) wl12 = t5a_encode_wire(*ws.t5a_a, d, ws.wire_buf2, 12);
-                    ok = t5a_decode_wire(prp, *ws.t5a_b, d, ws.wire_buf2, wl12, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
+                    if (wl12 == 0) wl12 = t5a_encode_wire(prp, *ws.t5a_a, d, ws.wire_buf2, 12);
+                    ok = t5a_decode_wire(prp, *ws.t5a_b, ws.wire_buf2, wl12, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
                     wire_this = wl8 + 96ULL; // +4 delta heavy rows * 24B
                     rtt_this  = 2.0;
                 }
@@ -1522,7 +1523,7 @@ static void run_32b_scenario(
             }
             t5b_build_8t(prp, d, ds.keys_b, ds.n_b, *ws.t5b_b, ws.t5b_part7, ws.worker_arenas, pool);
 
-            size_t wl1 = t5b_encode_pooled_1rtt(*ws.t5b_a, d, ws.wire_buf);
+            size_t wl1 = t5b_encode_pooled_1rtt(prp, *ws.t5b_a, d, ws.wire_buf);
             ws.main_arena.reset();
             size_t wl2 = smoke_10m ? 0ULL : t5b_encode_known_2rtt(prp, *ws.t5b_a, *ws.t5b_b, d, ws.wire_buf2, ws.main_arena);
 
@@ -1532,7 +1533,7 @@ static void run_32b_scenario(
                 size_t nr = 0, nl = 0;
                 HotPathNoAllocScope sc;
                 auto t0 = Clock::now();
-                bool ok = t5b_decode_pooled_1rtt(prp, *ws.t5b_b, d, ws.wire_buf, wl1, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
+                bool ok = t5b_decode_pooled_1rtt(prp, *ws.t5b_b, ws.wire_buf, wl1, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
                 auto t1 = Clock::now();
                 alloc_delta += sc.delta();
                 V2_CHECK(ok, "T5B_LTCP_GF64_POOLED_1RTT decode failed");
@@ -1548,7 +1549,7 @@ static void run_32b_scenario(
                     size_t nr = 0, nl = 0;
                     HotPathNoAllocScope sc;
                     auto t0 = Clock::now();
-                    bool ok = t5b_decode_known_2rtt(prp, *ws.t5b_b, d, ws.wire_buf2, wl2, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
+                    bool ok = t5b_decode_known_2rtt(prp, *ws.t5b_b, ws.wire_buf2, wl2, ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
                     auto t1 = Clock::now();
                     alloc_delta += sc.delta();
                     V2_CHECK(ok, "T5B_LTCP_GF64_KNOWN_2RTT decode failed");
@@ -1646,7 +1647,7 @@ static void run_32b_scenario(
                 t5c_build_8t(prp, d, ds.keys_a, ds.n_a, *ws.t5c_a, ws.t5c_part7, ws.worker_arenas, pool);
             }
             t5c_build_8t(prp, d, ds.keys_b, ds.n_b, *ws.t5c_b, ws.t5c_part7, ws.worker_arenas, pool);
-            size_t wl = t5c_encode_wire(*ws.t5c_a, d, ws.wire_buf);
+            size_t wl = t5c_encode_wire(prp, *ws.t5c_a, d, ws.wire_buf);
 
             size_t nf = 0;
             for (size_t i = 0; i < ds.n_loc && nf < 16384ULL; ++i) flush_h0s[nf++] = ds.gt_loc[i].w[0];
@@ -1659,7 +1660,7 @@ static void run_32b_scenario(
                 size_t nr = 0, nl = 0;
                 HotPathNoAllocScope sc;
                 auto t0 = Clock::now();
-                int rc = t5c_decode_wire(prp, *ws.t5c_b, ws.caller_db, d, ws.wire_buf, wl,
+                int rc = t5c_decode_wire(prp, *ws.t5c_b, ws.caller_db, ws.wire_buf, wl,
                                          ws.out32_rem, nr, ws.out32_loc, nl, ws.main_arena);
                 auto t1 = Clock::now();
                 alloc_delta += sc.delta();
@@ -1736,6 +1737,10 @@ int main(int argc, char** argv) {
     const char* csv_path = "/tmp/wave3_plan/ocelot_sub8b/v2_shootout_ripper.csv";
     bool skip_10m = false;
     bool self_test_only = false;
+    bool waveb_cliff = false;
+    bool waveb_jr_ab = false;
+    bool waveb_fuzz  = false;
+    bool waveb_20k   = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--csv") == 0 && i + 1 < argc) {
             csv_path = argv[++i];
@@ -1744,7 +1749,27 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--self-test-only") == 0) {
             self_test_only = true;
             skip_10m = true;
+        } else if (std::strcmp(argv[i], "--waveb-slpb8-cliff") == 0) {
+            waveb_cliff = true;
+        } else if (std::strcmp(argv[i], "--waveb-jr-ab") == 0) {
+            waveb_jr_ab = true;
+        } else if (std::strcmp(argv[i], "--waveb-fuzz-wire") == 0) {
+            waveb_fuzz = true;
+        } else if (std::strcmp(argv[i], "--waveb-20k-shootout") == 0) {
+            waveb_20k = true;
         }
+    }
+
+    if (waveb_cliff || waveb_jr_ab || waveb_fuzz || waveb_20k) {
+        BumpArena arena, init_a;
+        arena.init(128ULL * 1024ULL * 1024ULL);
+        init_a.init(128ULL * 1024ULL * 1024ULL);
+        int rc = 0;
+        if (waveb_cliff) rc |= run_waveb_slpb8_cliff(arena);
+        if (waveb_jr_ab) rc |= run_waveb_jr_ab(arena, init_a);
+        if (waveb_fuzz)  rc |= run_waveb_fuzz_wire(arena, init_a);
+        if (waveb_20k)   rc |= run_waveb_20k_shootout(csv_path, arena, init_a);
+        return rc;
     }
 
     int cores[8] = {};

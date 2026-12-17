@@ -141,7 +141,17 @@ static inline uint64_t mix64(uint64_t z) noexcept {
 
 /* Discover 8 uncontested physical cores sharing one L3 CCD on Linux */
 inline void discover_idle_ccd_8cores(int out_cores[8]) noexcept {
-    // Sample /proc/stat twice 30 ms apart to identify idle logical CPUs
+    // Strictly respect process CPU affinity (e.g. taskset -c 16-31) so we never escape our pinned core slice!
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    int allowed_list[256];
+    int n_allowed = 0;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        for (int c = 0; c < 256; ++c) {
+            if (CPU_ISSET(c, &allowed)) allowed_list[n_allowed++] = c;
+        }
+    }
+
     static constexpr int MAX_CPUS = 256;
     uint64_t busy0[MAX_CPUS] = {}, tot0[MAX_CPUS] = {};
     uint64_t busy1[MAX_CPUS] = {}, tot1[MAX_CPUS] = {};
@@ -172,13 +182,34 @@ inline void discover_idle_ccd_8cores(int out_cores[8]) noexcept {
     nanosleep(&req, nullptr);
     sample_stat(busy1, tot1);
 
+    if (n_allowed > 0 && (max_cpu == 0 || n_allowed < max_cpu)) {
+        // Stay strictly inside taskset affinity mask!
+        if (n_allowed <= 8) {
+            for (int k = 0; k < 8; ++k) out_cores[k] = allowed_list[k % n_allowed];
+            return;
+        }
+        int best_off = 0;
+        uint64_t best_busy = ~0ULL;
+        for (int off = 0; off + 8 <= n_allowed; off += 8) {
+            uint64_t bsum = 0;
+            for (int k = 0; k < 8; ++k) {
+                int c0 = allowed_list[off + k];
+                bsum += (busy1[c0] - busy0[c0]);
+            }
+            if (bsum < best_busy) {
+                best_busy = bsum;
+                best_off = off;
+            }
+        }
+        for (int k = 0; k < 8; ++k) out_cores[k] = allowed_list[best_off + k];
+        return;
+    }
+
     if (max_cpu < 8) {
         for (int i = 0; i < 8; ++i) out_cores[i] = i;
         return;
     }
 
-    // Physical core count on dual-SMT Threadripper PRO 9985WX (96 phys / 192 threads):
-    // CPUs [0..phys-1] are primary physical threads, [phys..2*phys-1] are SMT siblings.
     int phys = max_cpu;
     {
         FILE* f = std::fopen("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", "r");
@@ -190,7 +221,6 @@ inline void discover_idle_ccd_8cores(int out_cores[8]) noexcept {
     }
     if (phys < 8) phys = max_cpu;
 
-    // Score each 8-core CCD block [8*ccd .. 8*ccd + 7] by sum of busy ticks on BOTH SMT siblings
     int n_ccds = phys / 8;
     int best_ccd = 0;
     uint64_t best_busy = ~0ULL;
@@ -214,8 +244,11 @@ struct SpinPool8 {
 
     int                   cores[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     pthread_t             threads[7]{};
+    pthread_mutex_t       mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t        cv = PTHREAD_COND_INITIALIZER;
     std::atomic<uint32_t> gen{0};
     std::atomic<uint32_t> done_cnt{0};
+    std::atomic<uint32_t> sleeping{0};
     std::atomic<bool>     stop{false};
     TaskFn                cur_fn  = nullptr;
     void*                 cur_ctx = nullptr;
@@ -236,7 +269,26 @@ struct SpinPool8 {
         while (!pool->stop.load(std::memory_order_acquire)) {
             uint32_t g = pool->gen.load(std::memory_order_acquire);
             if (g == last_g) {
-                _mm_pause();
+                // Short spin for back-to-back 8T bursts, then sleep on condvar so 1T runs see 0% sibling spin!
+                bool woke = false;
+                for (int sp = 0; sp < 4000; ++sp) {
+                    _mm_pause();
+                    g = pool->gen.load(std::memory_order_acquire);
+                    if (g != last_g || pool->stop.load(std::memory_order_acquire)) {
+                        woke = true;
+                        break;
+                    }
+                }
+                if (!woke) {
+                    pthread_mutex_lock(&pool->mu);
+                    pool->sleeping.fetch_add(1u, std::memory_order_release);
+                    while (!pool->stop.load(std::memory_order_acquire) &&
+                           pool->gen.load(std::memory_order_acquire) == last_g) {
+                        pthread_cond_wait(&pool->cv, &pool->mu);
+                    }
+                    pool->sleeping.fetch_sub(1u, std::memory_order_release);
+                    pthread_mutex_unlock(&pool->mu);
+                }
                 continue;
             }
             if (pool->stop.load(std::memory_order_relaxed)) break;
@@ -259,6 +311,7 @@ struct SpinPool8 {
 
         stop.store(false, std::memory_order_relaxed);
         gen.store(0, std::memory_order_relaxed);
+        sleeping.store(0, std::memory_order_relaxed);
         for (uint32_t t = 1; t < 8; ++t) {
             args[t - 1] = {this, t};
             pthread_create(&threads[t - 1], nullptr, worker_main, &args[t - 1]);
@@ -268,8 +321,11 @@ struct SpinPool8 {
 
     void shutdown() noexcept {
         if (!started) return;
+        pthread_mutex_lock(&mu);
         stop.store(true, std::memory_order_release);
         gen.fetch_add(1, std::memory_order_release);
+        pthread_cond_broadcast(&cv);
+        pthread_mutex_unlock(&mu);
         for (int t = 1; t < 8; ++t) pthread_join(threads[t - 1], nullptr);
         started = false;
     }
@@ -286,7 +342,14 @@ struct SpinPool8 {
         cur_ctx = ctx;
         cur_nt  = nt;
         done_cnt.store(0, std::memory_order_relaxed);
-        gen.fetch_add(1, std::memory_order_release);
+        if (sleeping.load(std::memory_order_acquire) != 0u) {
+            pthread_mutex_lock(&mu);
+            gen.fetch_add(1, std::memory_order_release);
+            pthread_cond_broadcast(&cv);
+            pthread_mutex_unlock(&mu);
+        } else {
+            gen.fetch_add(1, std::memory_order_release);
+        }
         fn(ctx, 0, nt);
         while (done_cnt.load(std::memory_order_acquire) != 7u) _mm_pause();
     }
@@ -608,6 +671,47 @@ struct alignas(64) FeistelPrp64 {
         return x;
     }
 
+    /* 4-way %zmm AES-NI batched inverse Feistel PRP + VTC hash (mirror of eval_16_fwd_vtc) */
+    inline void eval_4_inv_vtc(
+        const uint64_t in_y[4],
+        uint64_t out_x[4],
+        uint64_t out_hlo[4],
+        uint64_t out_hhi[4],
+        uint32_t out_h32[4]) const noexcept
+    {
+        const __m512i mask32 = _mm512_set_epi32(0,0,0,-1, 0,0,0,-1, 0,0,0,-1, 0,0,0,-1);
+        __m512i vL = _mm512_set_epi32(
+            0,0,0, static_cast<int>(in_y[3]),       0,0,0, static_cast<int>(in_y[2]),
+            0,0,0, static_cast<int>(in_y[1]),       0,0,0, static_cast<int>(in_y[0]));
+        __m512i vR = _mm512_set_epi32(
+            0,0,0, static_cast<int>(in_y[3] >> 32), 0,0,0, static_cast<int>(in_y[2] >> 32),
+            0,0,0, static_cast<int>(in_y[1] >> 32), 0,0,0, static_cast<int>(in_y[0] >> 32));
+        const __m512i vy = _mm512_or_si512(_mm512_slli_epi64(vR, 32), vL);
+
+        for (int r = 3; r >= 0; --r) {
+            __m512i a1 = _mm512_aesenc_epi128(vL, rk512[r]);
+            __m512i f  = _mm512_and_si512(_mm512_aesenc_epi128(a1, rk512[(r + 1) & 3]), mask32);
+            __m512i oldL = _mm512_xor_si512(vR, f);
+            vR = vL;
+            vL = oldL;
+        }
+        __m512i vx  = _mm512_or_si512(_mm512_slli_epi64(vR, 32), vL);
+        __m512i vin = _mm512_or_si512(vy, _mm512_bslli_epi128(vx, 8));
+        __m512i vh  = _mm512_xor_si512(_mm512_aesenc_epi128(_mm512_aesenc_epi128(vin, rk512[4]), rk512[5]), vin);
+
+        alignas(64) uint64_t x_arr[8], h_arr[8];
+        _mm512_store_si512(x_arr, vx);
+        _mm512_store_si512(h_arr, vh);
+        for (int q = 0; q < 4; ++q) {
+            out_x[q]   = x_arr[2 * q];
+            uint64_t hlo = h_arr[2 * q] | 1ULL;
+            uint64_t hhi = h_arr[2 * q + 1];
+            out_hlo[q] = hlo;
+            out_hhi[q] = hhi;
+            out_h32[q] = static_cast<uint32_t>((hlo ^ (hhi >> 32)) | 1ULL);
+        }
+    }
+
     /* Full 32-byte key odd-forced 128b + 32b VTC hash (covers all 256 bits of Key32!) */
     inline void hash_key32(const Key32& k, uint64_t& hlo_out, uint64_t& hhi_out, uint32_t& h32_out) const noexcept {
         __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&k.w[0]));
@@ -629,6 +733,180 @@ struct alignas(64) FeistelPrp64 {
         return static_cast<uint64_t>(_mm_cvtsi128_si64(m)) ^ static_cast<uint64_t>(_mm_extract_epi64(m, 1));
     }
 };
+
+/* ============================================================================
+ * 3B. Explicit 48-Byte Authenticated OC20 Wire Protocol Header & Request Frames
+ *     Zero-oracle self-describing framing (every wire byte accounted in B/d).
+ * ============================================================================ */
+static constexpr uint32_t OC20_MAGIC     = 0x3032434Fu; // "OC20"
+static constexpr uint32_t OC20_REQ_MAGIC = 0x3032524Fu; // "OR20"
+
+enum Oc20Profile : uint8_t {
+    OC20_PROF_T0_OCELOT10 = 0u,
+    OC20_PROF_T1_TURBO    = 1u,
+    OC20_PROF_T2_MOMENT   = 2u,
+    OC20_PROF_T2_SLPB8    = 3u,
+    OC20_PROF_T3_INDEXED  = 4u,
+    OC20_PROF_T5A_CYCLIC  = 5u,
+    OC20_PROF_T5B_LTCP    = 6u,
+    OC20_PROF_T5C_COLD_DB = 7u,
+    OC20_PROF_SLPB8_JR    = 8u,
+    OC20_PROF_T5C_JR      = 9u
+};
+
+enum Oc20FlightFlags : uint8_t {
+    OC20_FLIGHT_MASK      = 0x03u,
+    OC20_FLIGHT_1RTT      = 0x00u,
+    OC20_FLIGHT_1         = 0x01u,
+    OC20_FLIGHT_2         = 0x02u,
+    OC20_FLIGHT_CONT      = 0x03u,
+    OC20_FLAG_MODE_10K    = 1u << 2,
+    OC20_FLAG_JR_IRS      = 1u << 3,
+    OC20_FLAG_PS24_ONLY   = 1u << 4,
+    OC20_FLAG_ANCHOR_ONLY = 1u << 5
+};
+
+struct alignas(8) Oc20Header48 {
+    uint32_t magic;          //  0..3  "OC20"
+    uint8_t  version_major;  //  4     2
+    uint8_t  version_minor;  //  5     0
+    uint8_t  profile_id;     //  6     Oc20Profile
+    uint8_t  flight_flags;   //  7     Oc20FlightFlags
+    uint32_t param_u32;      //  8..11 self-describing tier / R_band | (n_cube<<16) | (n_lay<<24)
+    uint32_t payload_bytes;  // 12..15 exact payload byte count following this 48 B header
+    uint64_t sender_count;   // 16..23 exact sender set cardinality |A|
+    uint32_t g32;            // 24..27 odd-forced Z/2^32Z guard sum
+    uint32_t session_tag32;  // 28..31 exporter-keyed AES header authentication tag
+    uint64_t vtc_lo;         // 32..39 odd-forced Z/2^128Z wrapping VTC lo64
+    uint64_t vtc_hi;         // 40..47 Z/2^128Z wrapping VTC hi64
+};
+static_assert(sizeof(Oc20Header48) == 48, "Oc20Header48 == 48B");
+
+struct alignas(8) Oc20Request16 {
+    uint32_t magic;          //  0..3  "OR20"
+    uint8_t  profile_id;     //  4
+    uint8_t  req_flags;      //  5     bit0=need_10k, bit1=jr_irs, bit2=stage1_delta, bit3=band_req
+    uint16_t aux_u16;        //  6..7  requested n_cube / H_rows / tier_idx
+    uint32_t req_param_u32;  //  8..11 exact requested R_band / a_dir / cell_count
+    uint32_t req_mac32;      // 12..15 exporter-keyed authentication tag
+};
+static_assert(sizeof(Oc20Request16) == 16, "Oc20Request16 == 16B");
+
+struct alignas(8) Oc20Request32 {
+    Oc20Request16 base;      //  0..15
+    uint16_t      r_e[8];    // 16..31 exact per-eighth band rows for 10k 2-flight mode
+};
+static_assert(sizeof(Oc20Request32) == 32, "Oc20Request32 == 32B");
+
+static inline uint32_t oc20_header_tag32(const FeistelPrp64& prp, const Oc20Header48& hdr) noexcept {
+    uint8_t raw[48];
+    std::memcpy(raw, &hdr, 48);
+    raw[28] = raw[29] = raw[30] = raw[31] = 0u;
+    __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw + 0));
+    __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw + 16));
+    __m128i b2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw + 32));
+    __m128i s  = _mm_aesenc_si128(_mm_xor_si128(b0, prp.rk[4]), prp.rk[5]);
+    s = _mm_aesenc_si128(_mm_xor_si128(s, b1), prp.rk[0]);
+    s = _mm_aesenc_si128(_mm_xor_si128(s, b2), prp.rk[1]);
+    s = _mm_aesenc_si128(s, prp.rk[2]);
+    uint64_t lo = static_cast<uint64_t>(_mm_cvtsi128_si64(s));
+    uint64_t hi = static_cast<uint64_t>(_mm_extract_epi64(s, 1));
+    return static_cast<uint32_t>((lo ^ (lo >> 32) ^ hi ^ (hi >> 32)) & 0xFFFFFFFFu);
+}
+
+static inline uint32_t oc20_req16_mac32(const FeistelPrp64& prp, const Oc20Request16& req) noexcept {
+    uint8_t raw[16];
+    std::memcpy(raw, &req, 16);
+    raw[12] = raw[13] = raw[14] = raw[15] = 0u;
+    __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(raw));
+    __m128i s  = _mm_aesenc_si128(_mm_aesenc_si128(_mm_xor_si128(b0, prp.rk[5]), prp.rk[3]), prp.rk[4]);
+    uint64_t lo = static_cast<uint64_t>(_mm_cvtsi128_si64(s));
+    uint64_t hi = static_cast<uint64_t>(_mm_extract_epi64(s, 1));
+    return static_cast<uint32_t>((lo ^ (lo >> 32) ^ hi ^ (hi >> 32)) & 0xFFFFFFFFu);
+}
+
+static inline void pack_oc20_header48(
+    const FeistelPrp64& prp,
+    const DualVtcAcc& acc,
+    uint8_t profile_id,
+    uint8_t flight_flags,
+    uint32_t param_u32,
+    uint32_t payload_bytes,
+    uint8_t dst[48]) noexcept
+{
+    Oc20Header48 hdr{};
+    hdr.magic         = OC20_MAGIC;
+    hdr.version_major = 2u;
+    hdr.version_minor = 0u;
+    hdr.profile_id    = profile_id;
+    hdr.flight_flags  = flight_flags;
+    hdr.param_u32     = param_u32;
+    hdr.payload_bytes = payload_bytes;
+    hdr.sender_count  = static_cast<uint64_t>(acc.cnt);
+    hdr.g32           = acc.g32;
+    hdr.vtc_lo        = acc.lo;
+    hdr.vtc_hi        = acc.hi;
+    hdr.session_tag32 = oc20_header_tag32(prp, hdr);
+    std::memcpy(dst, &hdr, 48);
+}
+
+static inline bool unpack_oc20_header48(
+    const FeistelPrp64& prp,
+    const uint8_t* wire_in,
+    size_t wire_len,
+    uint8_t expected_profile,
+    const DualVtcAcc& local_b,
+    Oc20Header48& out_hdr,
+    DualVtcAcc& out_dvtc) noexcept
+{
+    if (!wire_in || wire_len < 48ULL) return false;
+    std::memcpy(&out_hdr, wire_in, 48);
+    if (out_hdr.magic != OC20_MAGIC) return false;
+    if (out_hdr.version_major != 2u || out_hdr.version_minor != 0u) return false;
+    if (out_hdr.profile_id != expected_profile) return false;
+    if (static_cast<size_t>(out_hdr.payload_bytes) + 48ULL != wire_len) return false;
+    if (out_hdr.session_tag32 != oc20_header_tag32(prp, out_hdr)) return false;
+
+    DualVtcAcc rem{};
+    rem.lo  = out_hdr.vtc_lo;
+    rem.hi  = out_hdr.vtc_hi;
+    rem.g32 = out_hdr.g32;
+    rem.cnt = static_cast<int64_t>(out_hdr.sender_count);
+    out_dvtc = DualVtcAcc::diff(rem, local_b);
+    return true;
+}
+
+static inline void pack_oc20_req16(
+    const FeistelPrp64& prp,
+    uint8_t profile_id,
+    uint8_t req_flags,
+    uint16_t aux_u16,
+    uint32_t req_param_u32,
+    uint8_t dst[16]) noexcept
+{
+    Oc20Request16 req{};
+    req.magic         = OC20_REQ_MAGIC;
+    req.profile_id    = profile_id;
+    req.req_flags     = req_flags;
+    req.aux_u16       = aux_u16;
+    req.req_param_u32 = req_param_u32;
+    req.req_mac32     = oc20_req16_mac32(prp, req);
+    std::memcpy(dst, &req, 16);
+}
+
+static inline bool unpack_oc20_req16(
+    const FeistelPrp64& prp,
+    const uint8_t* src,
+    size_t len,
+    uint8_t expected_profile,
+    Oc20Request16& out_req) noexcept
+{
+    if (!src || len < 16ULL) return false;
+    std::memcpy(&out_req, src, 16);
+    if (out_req.magic != OC20_REQ_MAGIC || out_req.profile_id != expected_profile) return false;
+    if (out_req.req_mac32 != oc20_req16_mac32(prp, out_req)) return false;
+    return true;
+}
 
 /* ============================================================================
  * 4. GF(256) (0x11B VGF2P8MULB), Pay24, AdditiveFft256, VandTables512, SSB-BM
@@ -945,6 +1223,249 @@ static inline int ssb_bm_avx512(const uint8_t St_lanes[][256], int L, int dm, ui
  *   Note on x_255 == 0: x_255^0 = 1 (contributes ONLY to Sig[0]!) and x_255^r = 0 for all r >= 1!
  *   So shifting to Sig[1 .. m-1] completely removes u=255 during nonzero locator search, and at the end
  *   out_D[255] = Sig[0] ^ sum_{u < 255} out_D[u] whenever u=255 is active (or checks Sig[0] == sum if inactive)! */
+/* Sparse A-entry 1-byte Extended RS(256) syndrome check (0 full-256 scan, <= 4 %zmm regs, 0 spills) */
+static inline bool irs1_verify_sparse(
+    const uint8_t* out_D,
+    const uint32_t* nz_u,
+    uint32_t n_nz,
+    bool has_255,
+    uint32_t m,
+    const uint8_t* Sig) noexcept
+{
+    if (m == 0u) return true;
+    const uint32_t nblk = (m + 63u) >> 6;
+    __m512i acc0 = _mm512_setzero_si512();
+    __m512i acc1 = _mm512_setzero_si512();
+    __m512i acc2 = _mm512_setzero_si512();
+    __m512i acc3 = _mm512_setzero_si512();
+    for (uint32_t i = 0; i < n_nz; ++i) {
+        uint32_t u = nz_u[i];
+        uint8_t val = out_D[u];
+        if (!val) continue;
+        __m512i vv = _mm512_set1_epi8(static_cast<char>(val));
+        const __m512i* vr = VT512.vrow1[u];
+        acc0 = _mm512_xor_si512(acc0, _mm512_gf2p8mul_epi8(vv, vr[0]));
+        if (nblk > 1u) acc1 = _mm512_xor_si512(acc1, _mm512_gf2p8mul_epi8(vv, vr[1]));
+        if (nblk > 2u) acc2 = _mm512_xor_si512(acc2, _mm512_gf2p8mul_epi8(vv, vr[2]));
+        if (nblk > 3u) acc3 = _mm512_xor_si512(acc3, _mm512_gf2p8mul_epi8(vv, vr[3]));
+    }
+    if (has_255 && out_D[255] != 0u) {
+        __m512i vv = _mm512_set1_epi8(static_cast<char>(out_D[255]));
+        acc0 = _mm512_xor_si512(acc0, _mm512_gf2p8mul_epi8(vv, VT512.vrow1[255][0]));
+    }
+    alignas(64) uint8_t tmp[256];
+    _mm512_store_si512(tmp + 0, acc0);
+    if (nblk > 1u) _mm512_store_si512(tmp + 64, acc1);
+    if (nblk > 2u) _mm512_store_si512(tmp + 128, acc2);
+    if (nblk > 3u) _mm512_store_si512(tmp + 192, acc3);
+    return std::memcmp(tmp, Sig, m) == 0;
+}
+
+/* Dedicated 1-byte GF(256) Extended RS(256) SSB/Forney decoder (SLPB-8 Stage 1b fastpath: ~10x faster, 0 %zmm spills!) */
+static inline bool irs1_decode_layer256_ssb(
+    const uint8_t* Sig, uint32_t m,
+    const uint32_t* known_e, uint32_t ke,
+    const uint32_t* cand_u, uint32_t nc,
+    uint8_t out_D[256]) noexcept
+{
+    std::memset(out_D, 0, 256);
+    if (m == 0u) return (ke == 0u);
+    if (m > 256u) return false;
+    if (m == 256u) {
+        uint8_t in1[256] = {};
+        in1[0] = Sig[255];
+        for (uint32_t r = 1u; r < 255u; ++r) in1[r] = Sig[r];
+        uint8_t dft1[256] = {};
+        irs1_encode_layer256(in1, 255u, dft1);
+        uint8_t sum_nz = 0u;
+        for (uint32_t u = 0u; u < 255u; ++u) {
+            uint8_t v = dft1[(255u - u) % 255u];
+            out_D[u] = v;
+            sum_nz ^= v;
+        }
+        out_D[255] = Sig[0] ^ sum_nz;
+        return true;
+    }
+
+    bool ke_has_255 = false, cand_has_255 = false;
+    uint32_t ke_nz[256], cand_nz[256];
+    uint32_t n_ke_nz = 0u, n_cand_nz = 0u;
+    for (uint32_t i = 0u; i < ke; ++i) {
+        if (known_e[i] == 255u) ke_has_255 = true;
+        else if (known_e[i] < 255u) ke_nz[n_ke_nz++] = known_e[i];
+    }
+    for (uint32_t i = 0u; i < nc; ++i) {
+        if (cand_u[i] == 255u) cand_has_255 = true;
+        else if (cand_u[i] < 255u) cand_nz[n_cand_nz++] = cand_u[i];
+    }
+
+    auto try_solve1 = [&](bool drop_r0) noexcept -> bool {
+        std::memset(out_D, 0, 256);
+        const uint8_t* Sig_wk = drop_r0 ? (Sig + 1) : Sig;
+        const uint32_t m_wk   = drop_r0 ? (m - 1u)  : m;
+        if (n_ke_nz > m_wk) return false;
+
+        alignas(64) uint8_t Gamma[320] = {1};
+        for (uint32_t idx = 0u; idx < n_ke_nz; ++idx) {
+            const __m256i vxu = _mm256_set1_epi8(static_cast<char>(G256.exp[ke_nz[idx]]));
+            const uint32_t n32 = (idx + 32u) >> 5;
+            __m256i prev[10];
+            for (uint32_t b = 0u; b < n32; ++b) prev[b] = _mm256_load_si256(reinterpret_cast<const __m256i*>(Gamma + 32 * b));
+            for (uint32_t b = 0u; b < n32; ++b) {
+                __m256i dst = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(Gamma + 1 + 32 * b));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(Gamma + 1 + 32 * b),
+                                    _mm256_xor_si256(dst, _mm256_gf2p8mul_epi8(prev[b], vxu)));
+            }
+        }
+
+        const uint32_t dm = m_wk - n_ke_nz;
+        alignas(64) uint8_t St[256] = {};
+        uint8_t st_or = 0u;
+        if (dm > 0u) {
+            alignas(64) uint8_t Sig_buf[320] = {};
+            std::memcpy(Sig_buf, Sig_wk, m_wk);
+            const uint32_t n64 = (dm + 63u) >> 6;
+            __m512i acc0 = _mm512_setzero_si512();
+            __m512i acc1 = _mm512_setzero_si512();
+            __m512i acc2 = _mm512_setzero_si512();
+            __m512i acc3 = _mm512_setzero_si512();
+            for (uint32_t i = 0u; i <= n_ke_nz; ++i) {
+                uint8_t g = Gamma[i];
+                if (!g) continue;
+                const __m512i vg = _mm512_set1_epi8(static_cast<char>(g));
+                const uint8_t* sp = Sig_buf + (n_ke_nz - i);
+                acc0 = _mm512_xor_si512(acc0, _mm512_gf2p8mul_epi8(_mm512_loadu_si512(sp + 0), vg));
+                if (n64 > 1u) acc1 = _mm512_xor_si512(acc1, _mm512_gf2p8mul_epi8(_mm512_loadu_si512(sp + 64), vg));
+                if (n64 > 2u) acc2 = _mm512_xor_si512(acc2, _mm512_gf2p8mul_epi8(_mm512_loadu_si512(sp + 128), vg));
+                if (n64 > 3u) acc3 = _mm512_xor_si512(acc3, _mm512_gf2p8mul_epi8(_mm512_loadu_si512(sp + 192), vg));
+            }
+            _mm512_store_si512(St + 0, acc0);
+            if (n64 > 1u) _mm512_store_si512(St + 64, acc1);
+            if (n64 > 2u) _mm512_store_si512(St + 128, acc2);
+            if (n64 > 3u) _mm512_store_si512(St + 192, acc3);
+            for (uint32_t t = 0u; t < dm; ++t) st_or |= St[t];
+        }
+
+        uint8_t Lambda[256] = {1};
+        uint32_t deg_L = 0u;
+        uint32_t ue_locs[256];
+        uint32_t n_ue = 0u;
+
+        if (st_or != 0u) {
+            if (dm < 2u || n_cand_nz == 0u) return false;
+            alignas(64) uint8_t St_lanes[1][256];
+            std::memcpy(St_lanes[0], St, dm);
+            int dl = ssb_bm_avx512(St_lanes, 1, static_cast<int>(dm), Lambda);
+            if (dl <= 0 || 2 * dl > static_cast<int>(dm) || dl >= static_cast<int>(dm)) return false;
+            deg_L = static_cast<uint32_t>(dl);
+
+            for (uint32_t ci = 0u; ci < n_cand_nz; ci += 64u) {
+                const uint32_t cnt = std::min<uint32_t>(64u, n_cand_nz - ci);
+                alignas(64) uint8_t xv[64] = {};
+                for (uint32_t k = 0u; k < cnt; ++k) xv[k] = G256.exp[(255u - cand_nz[ci + k]) % 255u];
+                __m512i vx = _mm512_load_si512(xv);
+                __m512i va = _mm512_set1_epi8(static_cast<char>(Lambda[deg_L]));
+                for (int j = static_cast<int>(deg_L) - 1; j >= 0; --j) {
+                    va = _mm512_xor_si512(_mm512_gf2p8mul_epi8(va, vx), _mm512_set1_epi8(static_cast<char>(Lambda[j])));
+                }
+                __mmask64 valid = (cnt == 64u) ? ~0ULL : ((1ULL << cnt) - 1ULL);
+                __mmask64 m0 = _mm512_cmpeq_epi8_mask(va, _mm512_setzero_si512()) & valid;
+                while (m0) {
+                    int b = __builtin_ctzll(m0); m0 &= m0 - 1ULL;
+                    ue_locs[n_ue++] = cand_nz[ci + static_cast<uint32_t>(b)];
+                }
+            }
+            if (n_ue != deg_L) return false;
+        }
+
+        const uint32_t A = n_ke_nz + n_ue;
+        uint32_t all_u[255];
+        uint8_t sum_nz = 0u;
+        if (A > 0u) {
+            if (A > m_wk) return false;
+            alignas(64) uint8_t Psi[320] = {};
+            std::memcpy(Psi, Gamma, n_ke_nz + 1u);
+            for (uint32_t idx = 0u; idx < n_ue; ++idx) {
+                const __m256i vxu = _mm256_set1_epi8(static_cast<char>(G256.exp[ue_locs[idx]]));
+                const uint32_t deg_cur = n_ke_nz + idx;
+                const uint32_t n32 = (deg_cur + 32u) >> 5;
+                __m256i prev[10];
+                for (uint32_t b = 0u; b < n32; ++b) prev[b] = _mm256_load_si256(reinterpret_cast<const __m256i*>(Psi + 32 * b));
+                for (uint32_t b = 0u; b < n32; ++b) {
+                    __m256i dst = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(Psi + 1 + 32 * b));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(Psi + 1 + 32 * b),
+                                        _mm256_xor_si256(dst, _mm256_gf2p8mul_epi8(prev[b], vxu)));
+                }
+            }
+
+            alignas(64) uint8_t Sig_pad[576] = {};
+            std::memcpy(Sig_pad + 256, Sig_wk, A);
+            alignas(64) uint8_t Omega[256] = {};
+            const uint32_t n64 = (A + 63u) >> 6;
+            __m512i o0 = _mm512_setzero_si512();
+            __m512i o1 = _mm512_setzero_si512();
+            __m512i o2 = _mm512_setzero_si512();
+            __m512i o3 = _mm512_setzero_si512();
+            for (uint32_t i = 0u; i < A; ++i) {
+                uint8_t p = Psi[i];
+                if (!p) continue;
+                const __m512i vp = _mm512_set1_epi8(static_cast<char>(p));
+                const uint8_t* sp = Sig_pad + 256 - i;
+                o0 = _mm512_xor_si512(o0, _mm512_gf2p8mul_epi8(_mm512_loadu_si512(sp + 0), vp));
+                if (n64 > 1u) o1 = _mm512_xor_si512(o1, _mm512_gf2p8mul_epi8(_mm512_loadu_si512(sp + 64), vp));
+                if (n64 > 2u) o2 = _mm512_xor_si512(o2, _mm512_gf2p8mul_epi8(_mm512_loadu_si512(sp + 128), vp));
+                if (n64 > 3u) o3 = _mm512_xor_si512(o3, _mm512_gf2p8mul_epi8(_mm512_loadu_si512(sp + 192), vp));
+            }
+            _mm512_store_si512(Omega + 0, o0);
+            if (n64 > 1u) _mm512_store_si512(Omega + 64, o1);
+            if (n64 > 2u) _mm512_store_si512(Omega + 128, o2);
+            if (n64 > 3u) _mm512_store_si512(Omega + 192, o3);
+
+            for (uint32_t i = 0u; i < n_ke_nz; ++i) all_u[i] = ke_nz[i];
+            for (uint32_t i = 0u; i < n_ue; ++i) all_u[n_ke_nz + i] = ue_locs[i];
+
+            uint8_t Psi_d[320] = {};
+            for (uint32_t i = 1u; i <= A; i += 2u) Psi_d[i - 1u] = Psi[i];
+
+            for (uint32_t idx = 0u; idx < A; idx += 64u) {
+                const uint32_t cnt = std::min<uint32_t>(64u, A - idx);
+                alignas(64) uint8_t xv[64] = {}, nv[64], dv[64];
+                for (uint32_t k = 0u; k < cnt; ++k) xv[k] = G256.exp[(255u - all_u[idx + k]) % 255u];
+                __m512i vx = _mm512_load_si512(xv);
+                __m512i vnum = _mm512_set1_epi8(static_cast<char>(Omega[A - 1u]));
+                __m512i vden = _mm512_set1_epi8(static_cast<char>(Psi_d[A - 1u]));
+                for (int j = static_cast<int>(A) - 2; j >= 0; --j) {
+                    vnum = _mm512_xor_si512(_mm512_gf2p8mul_epi8(vnum, vx), _mm512_set1_epi8(static_cast<char>(Omega[j])));
+                    vden = _mm512_xor_si512(_mm512_gf2p8mul_epi8(vden, vx), _mm512_set1_epi8(static_cast<char>(Psi_d[j])));
+                }
+                _mm512_store_si512(nv, vnum);
+                _mm512_store_si512(dv, vden);
+                for (uint32_t k = 0u; k < cnt; ++k) {
+                    if (!dv[k]) return false;
+                    uint32_t u = all_u[idx + k];
+                    uint8_t sc = drop_r0 ? G256.inv[dv[k]] : G256.mul(G256.exp[u], G256.inv[dv[k]]);
+                    uint8_t val = G256.mul(nv[k], sc);
+                    out_D[u] = val;
+                    sum_nz ^= val;
+                }
+            }
+        }
+
+        if (drop_r0) {
+            out_D[255] = Sig[0] ^ sum_nz;
+        } else {
+            if ((Sig[0] ^ sum_nz) != 0u) return false;
+        }
+
+        return irs1_verify_sparse(out_D, all_u, A, drop_r0, m, Sig);
+    };
+
+    if (ke_has_255) return try_solve1(true);
+    if (try_solve1(false)) return true;
+    if (cand_has_255 && m >= 2u) return try_solve1(true);
+    return false;
+}
+
 template <int LANES>
 static inline bool irs_decode_layer256_ssb(
     const uint64_t* Sig, uint32_t m,
@@ -953,58 +1474,48 @@ static inline bool irs_decode_layer256_ssb(
     uint64_t out_D[256]) noexcept
 {
     static_assert(LANES >= 1 && LANES <= 7, "LANES in 1..7");
+    if constexpr (LANES == 1) {
+        uint8_t sig1[256] = {};
+        uint32_t mc = (m <= 256u) ? m : 256u;
+        for (uint32_t r = 0u; r < mc; ++r) sig1[r] = static_cast<uint8_t>(Sig[r] & 0xFFULL);
+        uint8_t d1[256];
+        bool ok = irs1_decode_layer256_ssb(sig1, m, known_e, ke, cand_u, nc, d1);
+        for (uint32_t u = 0u; u < 256u; ++u) out_D[u] = d1[u];
+        return ok;
+    }
+
     const uint64_t lane_mask = (LANES == 8) ? ~0ULL : ((1ULL << (8 * LANES)) - 1ULL);
     std::memset(out_D, 0, 256 * sizeof(uint64_t));
-    if (m == 0) return (ke == 0);
-    if (m == 256) {
-        // Full 256-row dense Extended RS(256): exact %zmm DFT_255 inverse for all 256 positions!
-        // sum_{r=1..255} Sig[r] * (exp[w])^r == irs_encode([Sig[255], Sig[1..254], 0], 255)[w] at w = (255 - u) % 255!
+    if (m == 0u) return (ke == 0u);
+    if (m > 256u) return false;
+    if (m == 256u) {
         uint64_t sum_nz = 0ULL;
-        if constexpr (LANES == 1) {
-            uint8_t in1[256] = {};
-            in1[0] = static_cast<uint8_t>(Sig[255] & 0xFFULL);
-            for (uint32_t r = 1; r < 255u; ++r) in1[r] = static_cast<uint8_t>(Sig[r] & 0xFFULL);
-            uint8_t dft1[256] = {};
-            irs1_encode_layer256(in1, 255u, dft1);
-            for (uint32_t u = 0; u < 255u; ++u) {
-                uint64_t v = dft1[(255u - u) % 255u];
-                out_D[u] = v;
-                sum_nz ^= v;
-            }
-        } else {
-            uint64_t in64[256] = {};
-            in64[0] = Sig[255] & lane_mask;
-            for (uint32_t r = 1; r < 255u; ++r) in64[r] = Sig[r] & lane_mask;
-            uint64_t dft64[256] = {};
-            irs_encode_layer256(in64, 255u, dft64);
-            for (uint32_t u = 0; u < 255u; ++u) {
-                uint64_t v = dft64[(255u - u) % 255u] & lane_mask;
-                out_D[u] = v;
-                sum_nz ^= v;
-            }
+        uint64_t in64[256] = {};
+        in64[0] = Sig[255] & lane_mask;
+        for (uint32_t r = 1u; r < 255u; ++r) in64[r] = Sig[r] & lane_mask;
+        uint64_t dft64[256] = {};
+        irs_encode_layer256(in64, 255u, dft64);
+        for (uint32_t u = 0u; u < 255u; ++u) {
+            uint64_t v = dft64[(255u - u) % 255u] & lane_mask;
+            out_D[u] = v;
+            sum_nz ^= v;
         }
         out_D[255] = (Sig[0] & lane_mask) ^ sum_nz;
         return true;
     }
 
-    // Separate u == 255 (x_255 = 0) from nonzero evaluation points u in [0..254]!
     bool ke_has_255 = false, cand_has_255 = false;
     uint32_t ke_nz[256], cand_nz[256];
-    uint32_t n_ke_nz = 0, n_cand_nz = 0;
-    for (uint32_t i = 0; i < ke; ++i) {
+    uint32_t n_ke_nz = 0u, n_cand_nz = 0u;
+    for (uint32_t i = 0u; i < ke; ++i) {
         if (known_e[i] == 255u) ke_has_255 = true;
-        else ke_nz[n_ke_nz++] = known_e[i];
+        else if (known_e[i] < 255u) ke_nz[n_ke_nz++] = known_e[i];
     }
-    for (uint32_t i = 0; i < nc; ++i) {
+    for (uint32_t i = 0u; i < nc; ++i) {
         if (cand_u[i] == 255u) cand_has_255 = true;
-        else cand_nz[n_cand_nz++] = cand_u[i];
+        else if (cand_u[i] < 255u) cand_nz[n_cand_nz++] = cand_u[i];
     }
 
-    // Exact Extended-RS(256) MDS two-attempt solver:
-    //   - If ke_has_255 == true: drop_r0 = true uses m_wk = m - 1 on n_ke_nz = ke - 1 (dm = m - ke, 0 checks lost!).
-    //   - If ke_has_255 == false: try drop_r0 = false FIRST (full m_wk = m checks when D[255] == 0, covering m=1/ke=1
-    //     and m=64/ke+2e=64 with 0 checks lost!) and verify all m syndrome rows; if D[255] != 0 (unknown error at 255),
-    //     fall back to drop_r0 = true (which only needs ke + 2*e_nz <= m - 1, always satisfied when ke + 2*(1+e_nz) <= m!).
     auto try_solve = [&](bool drop_r0) noexcept -> bool {
         std::memset(out_D, 0, 256 * sizeof(uint64_t));
         const uint64_t* Sig_wk = drop_r0 ? (Sig + 1) : Sig;
@@ -1012,12 +1523,12 @@ static inline bool irs_decode_layer256_ssb(
         if (n_ke_nz > m_wk) return false;
 
         alignas(64) uint8_t Gamma[320] = {1};
-        for (uint32_t idx = 0; idx < n_ke_nz; ++idx) {
+        for (uint32_t idx = 0u; idx < n_ke_nz; ++idx) {
             const __m256i vxu = _mm256_set1_epi8(static_cast<char>(G256.exp[ke_nz[idx]]));
             const uint32_t n32 = (idx + 32u) >> 5;
             __m256i prev[10];
-            for (uint32_t b = 0; b < n32; ++b) prev[b] = _mm256_load_si256(reinterpret_cast<const __m256i*>(Gamma + 32 * b));
-            for (uint32_t b = 0; b < n32; ++b) {
+            for (uint32_t b = 0u; b < n32; ++b) prev[b] = _mm256_load_si256(reinterpret_cast<const __m256i*>(Gamma + 32 * b));
+            for (uint32_t b = 0u; b < n32; ++b) {
                 __m256i dst = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(Gamma + 1 + 32 * b));
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(Gamma + 1 + 32 * b),
                                     _mm256_xor_si256(dst, _mm256_gf2p8mul_epi8(prev[b], vxu)));
@@ -1027,67 +1538,67 @@ static inline bool irs_decode_layer256_ssb(
         const uint32_t dm = m_wk - n_ke_nz;
         alignas(64) uint64_t St[264] = {};
         uint64_t st_or = 0ULL;
-        if (dm > 0) {
+        if (dm > 0u) {
             const uint32_t nblk = (dm + 7u) >> 3;
             __m512i vacc[33];
-            for (uint32_t b = 0; b < nblk; ++b) vacc[b] = _mm512_setzero_si512();
-            for (uint32_t i = 0; i <= n_ke_nz; ++i) {
+            for (uint32_t b = 0u; b < nblk; ++b) vacc[b] = _mm512_setzero_si512();
+            for (uint32_t i = 0u; i <= n_ke_nz; ++i) {
                 if (!Gamma[i]) continue;
                 const __m512i vg = _mm512_set1_epi8(static_cast<char>(Gamma[i]));
                 const uint64_t* sp = Sig_wk + (n_ke_nz - i);
-                for (uint32_t b = 0; b < nblk; ++b) {
+                for (uint32_t b = 0u; b < nblk; ++b) {
                     __m512i vs = _mm512_loadu_si512(sp + 8 * b);
                     vacc[b] = _mm512_xor_si512(vacc[b], _mm512_gf2p8mul_epi8(vs, vg));
                 }
             }
-            for (uint32_t b = 0; b < nblk; ++b) _mm512_store_si512(St + 8 * b, vacc[b]);
-            for (uint32_t t = 0; t < dm; ++t) {
+            for (uint32_t b = 0u; b < nblk; ++b) _mm512_store_si512(St + 8 * b, vacc[b]);
+            for (uint32_t t = 0u; t < dm; ++t) {
                 St[t] &= lane_mask;
                 st_or |= St[t];
             }
         }
 
         uint8_t Lambda[256] = {1};
-        uint32_t deg_L = 0;
+        uint32_t deg_L = 0u;
         uint32_t ue_locs[256];
-        uint32_t n_ue = 0;
+        uint32_t n_ue = 0u;
 
         if (st_or != 0ULL) {
             if (dm < 2u || n_cand_nz == 0u) return false;
             alignas(64) uint8_t St_lanes[8][256];
-            for (uint32_t t = 0; t < dm; ++t) {
+            for (uint32_t t = 0u; t < dm; ++t) {
                 uint64_t w = St[t];
                 for (int l = 0; l < LANES; ++l) St_lanes[l][t] = static_cast<uint8_t>((w >> (8 * l)) & 0xFFu);
             }
             int dl = ssb_bm_avx512(St_lanes, LANES, static_cast<int>(dm), Lambda);
             if (dl <= 0) return false;
-            if (LANES == 1 && 2 * dl > static_cast<int>(dm)) return false;
             if (dl >= static_cast<int>(dm)) return false;
             deg_L = static_cast<uint32_t>(dl);
 
-            for (uint32_t i = 0; i < n_cand_nz; ++i) {
+            for (uint32_t i = 0u; i < n_cand_nz; ++i) {
                 uint32_t u = cand_nz[i];
                 uint8_t xinv = G256.exp[(255u - u) % 255u];
                 uint8_t acc = Lambda[deg_L];
                 for (int j = static_cast<int>(deg_L) - 1; j >= 0; --j) acc = G256.mul(acc, xinv) ^ Lambda[j];
-                if (acc == 0) ue_locs[n_ue++] = u;
+                if (acc == 0u) ue_locs[n_ue++] = u;
             }
             if (n_ue != deg_L) return false;
         }
 
         const uint32_t A = n_ke_nz + n_ue;
+        uint32_t all_u[255];
         uint64_t sum_nz = 0ULL;
-        if (A > 0) {
+        if (A > 0u) {
             if (A > m_wk) return false;
             alignas(64) uint8_t Psi[320] = {};
-            std::memcpy(Psi, Gamma, n_ke_nz + 1);
-            for (uint32_t idx = 0; idx < n_ue; ++idx) {
+            std::memcpy(Psi, Gamma, n_ke_nz + 1u);
+            for (uint32_t idx = 0u; idx < n_ue; ++idx) {
                 const __m256i vxu = _mm256_set1_epi8(static_cast<char>(G256.exp[ue_locs[idx]]));
                 const uint32_t deg_cur = n_ke_nz + idx;
                 const uint32_t n32 = (deg_cur + 32u) >> 5;
                 __m256i prev[10];
-                for (uint32_t b = 0; b < n32; ++b) prev[b] = _mm256_load_si256(reinterpret_cast<const __m256i*>(Psi + 32 * b));
-                for (uint32_t b = 0; b < n32; ++b) {
+                for (uint32_t b = 0u; b < n32; ++b) prev[b] = _mm256_load_si256(reinterpret_cast<const __m256i*>(Psi + 32 * b));
+                for (uint32_t b = 0u; b < n32; ++b) {
                     __m256i dst = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(Psi + 1 + 32 * b));
                     _mm256_storeu_si256(reinterpret_cast<__m256i*>(Psi + 1 + 32 * b),
                                         _mm256_xor_si256(dst, _mm256_gf2p8mul_epi8(prev[b], vxu)));
@@ -1097,33 +1608,32 @@ static inline bool irs_decode_layer256_ssb(
             alignas(64) uint64_t Omega[264] = {};
             const uint32_t nblk = (A + 7u) >> 3;
             __m512i vacc[33];
-            for (uint32_t b = 0; b < nblk; ++b) vacc[b] = _mm512_setzero_si512();
+            for (uint32_t b = 0u; b < nblk; ++b) vacc[b] = _mm512_setzero_si512();
             alignas(64) uint64_t Sig_pad[528] = {};
             std::memcpy(Sig_pad + 256, Sig_wk, A * sizeof(uint64_t));
-            for (uint32_t i = 0; i < A; ++i) {
+            for (uint32_t i = 0u; i < A; ++i) {
                 if (!Psi[i]) continue;
                 const __m512i vp = _mm512_set1_epi8(static_cast<char>(Psi[i]));
                 const uint64_t* sp = Sig_pad + 256 - i;
-                for (uint32_t b = 0; b < nblk; ++b) {
+                for (uint32_t b = 0u; b < nblk; ++b) {
                     vacc[b] = _mm512_xor_si512(vacc[b], _mm512_gf2p8mul_epi8(_mm512_loadu_si512(sp + 8 * b), vp));
                 }
             }
-            for (uint32_t b = 0; b < nblk; ++b) _mm512_store_si512(Omega + 8 * b, vacc[b]);
-            for (uint32_t t = 0; t < A; ++t) Omega[t] &= lane_mask;
+            for (uint32_t b = 0u; b < nblk; ++b) _mm512_store_si512(Omega + 8 * b, vacc[b]);
+            for (uint32_t t = 0u; t < A; ++t) Omega[t] &= lane_mask;
 
-            uint32_t all_u[255];
-            for (uint32_t i = 0; i < n_ke_nz; ++i) all_u[i] = ke_nz[i];
-            for (uint32_t i = 0; i < n_ue; ++i) all_u[n_ke_nz + i] = ue_locs[i];
+            for (uint32_t i = 0u; i < n_ke_nz; ++i) all_u[i] = ke_nz[i];
+            for (uint32_t i = 0u; i < n_ue; ++i) all_u[n_ke_nz + i] = ue_locs[i];
 
             uint8_t Psi_d[320] = {};
-            for (uint32_t i = 1; i <= A; i += 2) Psi_d[i - 1] = Psi[i];
+            for (uint32_t i = 1u; i <= A; i += 2u) Psi_d[i - 1u] = Psi[i];
 
-            for (uint32_t idx = 0; idx < A; ++idx) {
+            for (uint32_t idx = 0u; idx < A; ++idx) {
                 uint32_t u = all_u[idx];
                 uint8_t xinv = G256.exp[(255u - u) % 255u];
-                uint64_t num = Omega[A - 1];
+                uint64_t num = Omega[A - 1u];
                 for (int j = static_cast<int>(A) - 2; j >= 0; --j) num = gf256_scale_u56(num, xinv) ^ Omega[j];
-                uint8_t den = Psi_d[A - 1];
+                uint8_t den = Psi_d[A - 1u];
                 for (int j = static_cast<int>(A) - 2; j >= 0; --j) den = G256.mul(den, xinv) ^ Psi_d[j];
                 if (!den) return false;
                 uint8_t scale = drop_r0 ? G256.inv[den] : G256.mul(G256.exp[u], G256.inv[den]);
@@ -1139,10 +1649,22 @@ static inline bool irs_decode_layer256_ssb(
             if (((Sig[0] & lane_mask) ^ sum_nz) != 0ULL) return false;
         }
 
-        // Exact full-syndrome check across all m rows (eliminates any false BM/Forney solve!)
-        uint64_t chk_sig[256];
-        irs_encode_layer256(out_D, m, chk_sig);
-        for (uint32_t r = 0; r < m; ++r) {
+        const uint32_t nblk = (m + 7u) >> 3;
+        alignas(64) uint64_t chk_sig[256] = {};
+        for (uint32_t b = 0u; b < nblk; ++b) {
+            __m512i acc = _mm512_setzero_si512();
+            for (uint32_t idx = 0u; idx < A; ++idx) {
+                uint32_t u = all_u[idx];
+                uint64_t val = out_D[u];
+                if (!val) continue;
+                acc = _mm512_xor_si512(acc, _mm512_gf2p8mul_epi8(_mm512_set1_epi64(static_cast<long long>(val)), VT512.vrow[u][b]));
+            }
+            if (b == 0u && drop_r0 && out_D[255] != 0ULL) {
+                acc = _mm512_xor_si512(acc, _mm512_gf2p8mul_epi8(_mm512_set1_epi64(static_cast<long long>(out_D[255])), VT512.vrow[255][0]));
+            }
+            _mm512_store_si512(chk_sig + 8 * b, acc);
+        }
+        for (uint32_t r = 0u; r < m; ++r) {
             if (((chk_sig[r] ^ Sig[r]) & lane_mask) != 0ULL) return false;
         }
         return true;
@@ -1442,22 +1964,27 @@ static inline int pinsketch64_decode(const uint64_t* S_odd, int cap, uint64_t* o
     int has_zero = (expected_parity >= 0 && ((L & 1) != (expected_parity & 1))) ? 1 : 0;
     if (L + has_zero > cap) return -1;
 
-    Poly33 f{};
-    f.deg = L;
-    f.c[L] = 1ULL;
-    for (int i = 1; i <= L; ++i) f.c[L - i] = C[i];
-    if (f.c[0] == 0ULL) return -1;
-
-    // Splitting check: X^{2^64} == X mod f
-    {
-        Poly33 cur{}; cur.deg = 1; cur.c[1] = 1ULL;
-        for (int i = 0; i < 64; ++i) cur = p64_sqr_mod(cur, f);
-        if (cur.deg != 1 || cur.c[1] != 1ULL || cur.c[0] != 0ULL) return -1;
-    }
-
-    uint64_t rng = 0xCAFEBABE12345678ULL ^ S_odd[0];
     int pos = 0;
-    if (!p64_factor(f, out_roots, pos, rng) || pos != L) return -1;
+    if (L == 1) {
+        if (C[1] == 0ULL) return -1;
+        out_roots[pos++] = C[1];
+    } else {
+        Poly33 f{};
+        f.deg = L;
+        f.c[L] = 1ULL;
+        for (int i = 1; i <= L; ++i) f.c[L - i] = C[i];
+        if (f.c[0] == 0ULL) return -1;
+
+        // Splitting check: X^{2^64} == X mod f (valid for deg >= 2!)
+        {
+            Poly33 cur{}; cur.deg = 1; cur.c[1] = 1ULL;
+            for (int i = 0; i < 64; ++i) cur = p64_sqr_mod(cur, f);
+            if (cur.deg != 1 || cur.c[1] != 1ULL || cur.c[0] != 0ULL) return -1;
+        }
+
+        uint64_t rng = 0xCAFEBABE12345678ULL ^ S_odd[0];
+        if (!p64_factor(f, out_roots, pos, rng) || pos != L) return -1;
+    }
 
     // Verify all odd syndromes match!
     for (int r = 0; r < cap; ++r) {

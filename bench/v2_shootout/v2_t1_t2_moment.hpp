@@ -436,41 +436,46 @@ static inline uint64_t unpack_u48_le(const uint8_t* src) noexcept {
     return v & 0xFFFFFFFFFFFFULL;
 }
 
-/* Serialize sender MomentSketch A into exact wire frame (supports d=0 32B anchor, d<=24 Packet-0 PS, and full 1-RTT frame!) */
+/* Serialize sender MomentSketch A into authenticated 48B OC20-framed wire frame (zero decoder oracles!) */
 inline size_t moment_encode_wire(
+    const FeistelPrp64& prp,
     const MomentSketch& sk_a,
-    uint32_t d_scale,
-    const uint32_t custom_rows[10], // nullptr -> default 1-RTT schedule
+    uint32_t tier_budget,           // caller tier schedule (NEVER passed to decoder!)
+    const uint32_t custom_rows[10], // nullptr -> default tier schedule
     uint8_t* wire_out) noexcept
 {
-    size_t pos = 0;
-    // 1. 32 B Session Anchor
-    pack_anchor32(sk_a.vtc, wire_out + pos);
-    pos += 32;
+    const uint8_t prof_id = (sk_a.geom.var == MomentVariant::T1_TURBO_512x4)
+                            ? OC20_PROF_T1_TURBO : OC20_PROF_T2_MOMENT;
+    size_t pos = 48;
 
-    if (d_scale == 0u) {
-        wire_out[pos++] = 0u; // mode 0: anchor-only
-        return 32;            // exact 32 B when caller emits anchor-only probe (mode inferred from len == 32!)
+    if (tier_budget == 0u) {
+        pack_oc20_header48(prp, sk_a.vtc, prof_id,
+                           static_cast<uint8_t>(OC20_FLIGHT_1RTT | OC20_FLAG_ANCHOR_ONLY),
+                           static_cast<uint32_t>(sk_a.geom.var), 0u, wire_out);
+        return 48ULL;
     }
 
-    if (d_scale <= 24u) {
-        // Mode 1: Packet-0 Progressive PinSketch (d_scale odd power sums in GF(2^64)) + mini/coarse Mod-4 Sign Code!
-        uint32_t cap = std::min<uint32_t>(24u, std::max<uint32_t>(16u, d_scale));
+    if (tier_budget <= 24u) {
+        // Mode 1: Packet-0 Progressive PinSketch + Mod-4 Sign Code
+        uint32_t cap = std::min<uint32_t>(24u, std::max<uint32_t>(16u, tier_budget));
         wire_out[pos++] = 1u;
         wire_out[pos++] = static_cast<uint8_t>(cap);
         std::memcpy(wire_out + pos, sk_a.ps24, cap * sizeof(uint64_t));
         pos += cap * sizeof(uint64_t);
         sk_a.sign_sk.serialize_168(wire_out + pos);
         pos += 168;
+        pack_oc20_header48(prp, sk_a.vtc, prof_id,
+                           static_cast<uint8_t>(OC20_FLIGHT_1RTT | OC20_FLAG_PS24_ONLY),
+                           static_cast<uint32_t>(sk_a.geom.var), static_cast<uint32_t>(pos - 48ULL), wire_out);
         return pos;
     }
 
     const MomentGeom& g = sk_a.geom;
     uint32_t rows[10];
     if (custom_rows) std::memcpy(rows, custom_rows, 10 * sizeof(uint32_t));
-    else moment_get_1rtt_rows_per_subblock(g, d_scale, rows);
+    else moment_get_1rtt_rows_per_subblock(g, tier_budget, rows);
 
-    // Frame header: 12 bytes (mode=2, kmax, subblocks, sub_M, E_cbs, rows[0..9])
+    // Frame header: mode=2, kmax, subblocks, sub_M, E_cbs, flags, rows[0..kmax-1]
     wire_out[pos++] = 2u;
     wire_out[pos++] = static_cast<uint8_t>(g.kmax);
     wire_out[pos++] = static_cast<uint8_t>(g.subblocks);
@@ -566,6 +571,9 @@ inline size_t moment_encode_wire(
         sk_a.sign_sk.serialize_168(wire_out + pos);
         pos += 168;
     }
+    uint8_t ff = static_cast<uint8_t>(OC20_FLIGHT_1RTT | (g.fine_10k ? static_cast<uint32_t>(OC20_FLAG_MODE_10K) : 0u));
+    pack_oc20_header48(prp, sk_a.vtc, prof_id, ff,
+                       static_cast<uint32_t>(sk_a.geom.var), static_cast<uint32_t>(pos - 48ULL), wire_out);
     return pos;
 }
 
@@ -584,19 +592,24 @@ inline bool moment_decode_wire(
     size_t& out_loc_cnt,
     BumpArena& arena) noexcept
 {
-    if (wire_len < 32ULL) return false;
-    DualVtcAcc dvtc = unpack_anchor32_diff(wire_in, local_b.vtc);
+    Oc20Header48 hdr{};
+    DualVtcAcc dvtc{};
+    const uint8_t prof_id = (local_b.geom.var == MomentVariant::T1_TURBO_512x4)
+                            ? OC20_PROF_T1_TURBO : OC20_PROF_T2_MOMENT;
+    if (!unpack_oc20_header48(prp, wire_in, wire_len, prof_id, local_b.vtc, hdr, dvtc)) return false;
     if (dvtc.is_zero()) {
         out_rem_cnt = 0;
         out_loc_cnt = 0;
         return true;
     }
-    if (wire_len == 32ULL) return false; // non-empty diff on 32B anchor probe -> need continuation
+    if ((hdr.flight_flags & OC20_FLAG_ANCHOR_ONLY) || wire_len == 48ULL) return false;
 
-    size_t pos = 32;
+    size_t pos = 48;
+    if (pos + 1ULL > wire_len) return false;
     uint8_t mode = wire_in[pos++];
 
     auto finalize_from_y_set = [&](const uint64_t* y_set, uint32_t d_rec, const uint8_t* sign_wire, bool fine10k) noexcept -> bool {
+        if (d_rec > 16384u) return false;
         size_t m = arena.mark();
         uint64_t* y_sorted = arena.alloc<uint64_t>(std::max<uint32_t>(1u, d_rec), 64);
         std::memcpy(y_sorted, y_set, d_rec * sizeof(uint64_t));
@@ -640,9 +653,9 @@ inline bool moment_decode_wire(
     };
 
     if (mode == 1u) {
-        // Packet-0 Progressive PinSketch fastpath (d <= 24)!
+        if (pos + 1ULL > wire_len) return false;
         uint32_t cap = wire_in[pos++];
-        if (cap > 24u || pos + cap * 8ULL + 168ULL > wire_len) return false;
+        if (cap == 0u || cap > 24u || pos + cap * 8ULL + 168ULL != wire_len) return false;
         uint64_t s_odd[24];
         for (uint32_t r = 0; r < cap; ++r) {
             uint64_t rem_s = 0;
@@ -659,6 +672,7 @@ inline bool moment_decode_wire(
     }
 
     if (mode != 2u) return false;
+    if (pos + 6ULL > wire_len) return false;
     uint32_t kmax      = wire_in[pos++];
     uint32_t subblocks = wire_in[pos++];
     uint32_t raw_subM  = wire_in[pos++];
@@ -672,13 +686,30 @@ inline bool moment_decode_wire(
     bool pg_irs_s1 = (flags & 4u) != 0u;
     bool fine_10k  = (flags & 8u) != 0u;
 
-    if (M != local_b.geom.M || kmax != local_b.geom.kmax || E_cbs != local_b.geom.E_cbs) return false;
+    if (kmax == 0u || kmax > 10u || subblocks != local_b.geom.subblocks || sub_M != local_b.geom.sub_M ||
+        M != local_b.geom.M || E_cbs != local_b.geom.E_cbs ||
+        dense_s3 != local_b.geom.dense_s3 || s3_pilot != local_b.geom.s3_pilot ||
+        pg_irs_s1 != local_b.geom.pg_irs_s1 || fine_10k != local_b.geom.fine_10k) return false;
+    if (pos + static_cast<size_t>(kmax) * 2ULL > wire_len) return false;
 
     uint32_t rows[10] = {};
     for (uint32_t r = 0; r < kmax; ++r) {
         uint16_t rv = 0; std::memcpy(&rv, wire_in + pos, 2); pos += 2;
+        if (rv > 256u) return false;
         rows[r] = rv;
     }
+
+    // Strict pre-read total wire length validation (0 OOB reads on crafted/truncated wires!)
+    size_t exp_bytes = pos + static_cast<size_t>(M >> 3) + static_cast<size_t>(M >> 2)
+                     + (s3_pilot ? static_cast<size_t>(M) : 0ULL);
+    for (uint32_t r = 0; r < kmax; ++r) {
+        bool is_dense = (!pg_irs_s1 && r == 0u) || (dense_s3 && r == 1u);
+        if (is_dense)                  exp_bytes += static_cast<size_t>(M) * 7ULL;
+        else if (r == 1u && s3_pilot)  exp_bytes += static_cast<size_t>(subblocks) * static_cast<size_t>(rows[1]) * 6ULL;
+        else                           exp_bytes += static_cast<size_t>(subblocks) * static_cast<size_t>(rows[r]) * 7ULL;
+    }
+    exp_bytes += static_cast<size_t>(E_cbs) * 10ULL + 192ULL + (fine_10k ? 1639ULL : 168ULL);
+    if (exp_bytes != wire_len) return false;
 
     size_t mark = arena.mark();
 
