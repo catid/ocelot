@@ -1,6 +1,4 @@
-<img src="docs/logo.svg" alt="Ocelot logo" width="96" height="96" align="right">
-
-# Ocelot
+# <img src="docs/logo.svg" alt="Ocelot logo" width="64" height="64" align="absmiddle">&nbsp; Ocelot
 
 > [!WARNING]
 > **Work in Progress:** Ocelot is under active development — we are actively researching next-generation `OCELOT_2.0` algorithms targeting `<= 8 B/diff` wire efficiency alongside final release hardening. APIs and wire profiles may evolve before `v1.0.0` is tagged.
