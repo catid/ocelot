@@ -29,7 +29,8 @@ def main() -> None:
         dec.ingest_local_batch(pack_u64s(shared + only_b))
         pkt0 = enc.emit_packet0()
         dec.ingest_remote_frame(pkt0)
-        assert dec.try_packet0() == ocelot.DecodeProgress.SOLVED
+        if dec.try_packet0() != ocelot.DecodeProgress.SOLVED:
+            raise RuntimeError("Packet-0 solve failed")
         diff = dec.extract_diff()
         print(
             f"  [1-RTT Packet-0] |A\\B|={len(diff.remote_keys())}, "

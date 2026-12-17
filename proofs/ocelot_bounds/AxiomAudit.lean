@@ -66,12 +66,17 @@ def expected613SupplementTheorems : List Name := [
   `OcelotBounds.candDiffWeight_eq_iff_exact_sets
 ]
 
+def expectedAll28Theorems : List Name :=
+  expected25Theorems ++ expected613SupplementTheorems
+
 elab "#run_ocelot_axiom_audit" : command => do
   verifyTheoremList expected25Theorems (some 25)
   verifyTheoremList expected613SupplementTheorems (some 3)
+  verifyTheoremList expectedAll28Theorems (some 28)
 
 #run_ocelot_axiom_audit
 
 theorem all_25_public_theorems_verified : True := trivial
+theorem all_28_audited_theorems_verified : True := trivial
 
 end OcelotBounds.AxiomAudit

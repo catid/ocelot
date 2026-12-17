@@ -19,6 +19,17 @@ func u64SliceToBytes(vals []uint64) []byte {
 	return out
 }
 
+func assertStatusCode(t *testing.T, err error, want int32) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected status %d, got nil", want)
+	}
+	var se ocelot.StatusError
+	if !errors.As(err, &se) || se.Code != want {
+		t.Fatalf("expected status %d, got %v", want, err)
+	}
+}
+
 func TestDiagnosticsAndWireHeader(t *testing.T) {
 	if ocelot.APIVersion() != ocelot.APIVersionConst {
 		t.Fatalf("unexpected API version")
@@ -46,14 +57,8 @@ func TestDiagnosticsAndWireHeader(t *testing.T) {
 	}
 
 	// P2-05: empty DecodeWireHeader returns OCELOT_INCOMPLETE (15)
-	if _, _, err := ocelot.DecodeWireHeader(nil); err == nil {
-		t.Fatalf("expected error on empty wire header")
-	} else {
-		var se ocelot.StatusError
-		if !errors.As(err, &se) || se.Code != ocelot.StatusIncomplete {
-			t.Fatalf("expected OCELOT_INCOMPLETE (%d), got %v", ocelot.StatusIncomplete, err)
-		}
-	}
+	_, _, err = ocelot.DecodeWireHeader(nil)
+	assertStatusCode(t, err, ocelot.StatusIncomplete)
 
 	hdr := ocelot.WireHeader{
 		Magic:        ocelot.WireMagicAnchor,
@@ -109,14 +114,7 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 	defer dec.Close()
 
 	// P2-05: empty remote frame returns OCELOT_INCOMPLETE (15)
-	if err := dec.IngestRemoteFrame(nil); err == nil {
-		t.Fatalf("expected error on empty remote frame")
-	} else {
-		var se ocelot.StatusError
-		if !errors.As(err, &se) || se.Code != ocelot.StatusIncomplete {
-			t.Fatalf("expected OCELOT_INCOMPLETE (%d), got %v", ocelot.StatusIncomplete, err)
-		}
-	}
+	assertStatusCode(t, dec.IngestRemoteFrame(nil), ocelot.StatusIncomplete)
 
 	aBytes := u64SliceToBytes(aIDs)
 	bBytes := u64SliceToBytes(bIDs)
@@ -302,5 +300,219 @@ func TestConcurrentCloseAndGCFinalizerSafety(t *testing.T) {
 			enc.Close()
 		}()
 		wg.Wait()
+	}
+}
+
+// Regression test for P0-10: accidental value copies of Encoder, Decoder, and MtScratch
+// share a single private pointer-backed owner with synchronized Close and finalizer lifetime.
+func TestValueCopyCloseSafety(t *testing.T) {
+	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 256, 128, 64)
+	keys := u64SliceToBytes([]uint64{10, 20, 30, 40})
+
+	// 1. Encoder value copy: closing copy invalidates original with zero double-free / UAF.
+	enc, err := ocelot.NewEncoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encCopy := *enc
+	encCopy.Close()
+	enc.Close() // idempotent second close on original
+	assertStatusCode(t, enc.IngestBatch(keys), ocelot.StatusBadState)
+	assertStatusCode(t, encCopy.IngestBatch(keys), ocelot.StatusBadState)
+
+	// 2. Value copy outliving original *Encoder across GC cycles (finalizer is on state, not *Encoder).
+	encLive, err := ocelot.NewEncoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encCopyLive := *encLive
+	encLive = nil
+	for i := 0; i < 4; i++ {
+		runtime.GC()
+	}
+	if err := encCopyLive.IngestBatch(keys); err != nil {
+		t.Fatalf("value copy failed after original pointer collected: %v", err)
+	}
+	encCopyLive.Close()
+
+	// 3. Decoder value copy close safety.
+	dec, err := ocelot.NewDecoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decCopy := *dec
+	decCopy.Close()
+	dec.Close()
+	assertStatusCode(t, dec.IngestLocalBatch(keys), ocelot.StatusBadState)
+	if _, err := decCopy.PeelAll(); err == nil {
+		t.Fatalf("expected error on closed decoder copy")
+	} else {
+		assertStatusCode(t, err, ocelot.StatusBadState)
+	}
+
+	// 4. MtScratch value copy close safety.
+	enc2, err := ocelot.NewEncoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc2.Close()
+	scratch, err := ocelot.NewMtScratch(cfg, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratchCopy := *scratch
+	scratchCopy.Close()
+	scratch.Close()
+	if scratch.MaxThreads() != 0 || scratchCopy.MaxThreads() != 0 {
+		t.Fatalf("expected MaxThreads == 0 after close")
+	}
+	assertStatusCode(t, enc2.IngestBatchMTWithScratch(keys, 4, scratch), ocelot.StatusBadState)
+	assertStatusCode(t, enc2.IngestBatchMTWithScratch(keys, 4, &scratchCopy), ocelot.StatusBadState)
+
+	// 5. Concurrent value-copy Close + Ingest under -race.
+	for round := 0; round < 16; round++ {
+		e, err := ocelot.NewEncoder(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp1 := *e
+		cp2 := *e
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_ = e.IngestBatch(keys)
+		}()
+		go func() {
+			defer wg.Done()
+			cp1.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			cp2.Close()
+		}()
+		wg.Wait()
+	}
+
+	// 6. Zero-value structs fail closed without panicking.
+	var zeroEnc ocelot.Encoder
+	var zeroDec ocelot.Decoder
+	var zeroScratch ocelot.MtScratch
+	zeroEnc.Close()
+	zeroDec.Close()
+	zeroScratch.Close()
+	assertStatusCode(t, zeroEnc.IngestBatch(keys), ocelot.StatusBadState)
+	assertStatusCode(t, zeroDec.IngestLocalBatch(keys), ocelot.StatusBadState)
+	if zeroScratch.MaxThreads() != 0 {
+		t.Fatalf("expected 0 MaxThreads for zero MtScratch")
+	}
+}
+
+// Regression test for P0-10: MergePartial rejects identical owners (direct and via value copy)
+// and orders locks by owner pointer identity across concurrent cross-merges.
+func TestMergePartialSelfAndCopyRejection(t *testing.T) {
+	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 0, 128, 64)
+	encA, err := ocelot.NewEncoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encA.Close()
+	encB, err := ocelot.NewEncoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encB.Close()
+
+	// Self-merge directly and via value copy must return OCELOT_INVALID_INPUT without deadlocking.
+	assertStatusCode(t, encA.MergePartial(encA), ocelot.StatusInvalidInput)
+	copyA := *encA
+	assertStatusCode(t, encA.MergePartial(&copyA), ocelot.StatusInvalidInput)
+	assertStatusCode(t, copyA.MergePartial(encA), ocelot.StatusInvalidInput)
+
+	// Concurrent bidirectional cross-merges across original and value-copy handles must not deadlock.
+	copyB := *encB
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 64; i++ {
+			if err := encA.MergePartial(&copyB); err != nil {
+				t.Errorf("A<-copyB failed: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 64; i++ {
+			if err := encB.MergePartial(&copyA); err != nil {
+				t.Errorf("B<-copyA failed: %v", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+// Regression test for Reset reducing max_cells (64 -> 32) followed by MT ingest,
+// plus small batches where key_count < num_threads (e.g. 2 keys with 4 threads).
+func TestResetReducedMaxCellsAndSmallMT(t *testing.T) {
+	cfg64 := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 256, 64, 32)
+	cfg32 := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 256, 32, 16)
+	cfg32.SessionID[0] = 0x77
+
+	enc, err := ocelot.NewEncoder(cfg64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+
+	if err := enc.Reset(cfg32, false); err != nil {
+		t.Fatal(err)
+	}
+	scratch32, err := ocelot.NewMtScratch(cfg32, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scratch32.Close()
+
+	twoKeys := u64SliceToBytes([]uint64{0x1111, 0x2222})
+	if err := enc.IngestBatchMTWithScratch(twoKeys, 4, scratch32); err != nil {
+		t.Fatalf("IngestBatchMTWithScratch after Reset(64->32) failed: %v", err)
+	}
+
+	// Reconcile against Decoder to verify exact sketch fidelity.
+	dec, err := ocelot.NewDecoder(cfg32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	frameCap, err := ocelot.FrameBytesBound(cfg32.Profile, cfg32.Flags, 0, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := make([]byte, frameCap)
+	n, err := enc.EmitCells(0, 32, frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.IngestRemoteFrame(frame[:n]); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := dec.PeelAll()
+	if err != nil || prog != ocelot.ProgressSolved {
+		t.Fatalf("PeelAll = (%v, %v)", prog, err)
+	}
+	onlyA, onlyB, err := dec.ExtractDiff()
+	if err != nil || !bytes.Equal(onlyA, twoKeys) || len(onlyB) != 0 {
+		t.Fatalf("diff mismatch after Reset(64->32) MT ingest: err=%v lenA=%d lenB=%d", err, len(onlyA), len(onlyB))
+	}
+
+	// Default IngestBatchMT after Reset(64->32) with 2 keys / 4 threads.
+	if err := enc.Reset(cfg32, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.IngestBatchMT(twoKeys, 4); err != nil {
+		t.Fatalf("IngestBatchMT after Reset(64->32) failed: %v", err)
 	}
 }

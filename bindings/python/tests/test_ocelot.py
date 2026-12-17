@@ -277,3 +277,172 @@ def test_singleton_s3_escape_and_errors():
         diff = dec.extract_diff()
         assert diff.only_remote == ka
         assert diff.only_local == kb
+
+
+def test_r2_p0_7_no_lingering_callback_across_batches_and_two_keys_four_threads(monkeypatch):
+    """R2 P0-7 regression:
+    1) After simulated Thread.start failure on batch 1, batch 2 must NOT re-execute batch 1's partition!
+    2) 2 keys with 4 requested threads (eff_threads = 2) must succeed cleanly without poisoning encoder!
+    """
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=64,
+        max_diff=32,
+        session_id=b"\x72" * 16,
+    )
+    batch1 = _pack_u64s([0x101, 0x202, 0x303, 0x404])
+    batch2 = _pack_u64s([0x505, 0x606, 0x707, 0x808])
+
+    orig_start = threading.Thread.start
+    calls = {"n": 0}
+
+    def fail_on_second_thread(self):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise RuntimeError("simulated partial OS thread exhaustion")
+        return orig_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_on_second_thread)
+
+    with ocelot.Encoder(cfg) as enc, ocelot.Decoder(cfg) as dec:
+        # Batch 1: partial thread spawn failure tears down cleanly & runs synchronously
+        enc.ingest_batch_mt(batch1, num_threads=4)
+        # Restore Thread.start before batch 2 and verify ZERO lingering tasks from batch 1
+        monkeypatch.setattr(threading.Thread, "start", orig_start)
+        enc.reset(cfg, keep_keys=False)
+        enc.ingest_batch_mt(batch2, num_threads=4)
+
+        frame = enc.emit_cells(0, 32)
+        dec.ingest_local_batch(b"")
+        dec.ingest_remote_frame(frame)
+        assert dec.peel_all() == ocelot.DecodeProgress.SOLVED
+        diff = dec.extract_diff()
+        assert diff.remote_keys() == [struct.pack("<Q", x) for x in [0x505, 0x606, 0x707, 0x808]]
+        assert diff.local_keys() == []
+
+    # 2 keys with 4 requested threads (C++ runs eff_threads=2; must NOT poison encoder!)
+    two_keys = _pack_u64s([0x901, 0x902])
+    with ocelot.Encoder(cfg) as enc2, ocelot.Decoder(cfg) as dec2, ocelot.MtScratch(cfg, 4) as scratch:
+        enc2.ingest_batch_mt(two_keys, num_threads=4)
+        frame1 = enc2.emit_cells(0, 32)
+        enc2.reset(cfg, keep_keys=False)
+        enc2.ingest_batch_mt_with_scratch(two_keys, num_threads=4, scratch=scratch)
+        frame2 = enc2.emit_cells(0, 32)
+        assert frame1 == frame2
+
+        dec2.ingest_local_batch(b"")
+        dec2.ingest_remote_frame(frame2)
+        assert dec2.peel_all() == ocelot.DecodeProgress.SOLVED
+        diff2 = dec2.extract_diff()
+        assert diff2.remote_keys() == [struct.pack("<Q", 0x901), struct.pack("<Q", 0x902)]
+
+
+def test_r2_p1_reset_shrink_64_to_32_then_default_mt_ingest():
+    """R2 Python P1 regression: reset(max_cells 64 -> 32) then default ingest_batch_mt must succeed."""
+    cfg64 = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=128,
+        max_cells=64,
+        max_diff=32,
+        session_id=b"\x64" * 16,
+    )
+    cfg32 = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=128,
+        max_cells=32,
+        max_diff=16,
+        session_id=b"\x32" * 16,
+    )
+    keys = _pack_u64s([1, 2, 3, 4, 5, 6, 7, 8])
+    with ocelot.Encoder(cfg64) as enc, ocelot.Decoder(cfg32) as dec:
+        enc.reset(cfg32, keep_keys=False)
+        enc.ingest_batch_mt(keys, num_threads=4)
+        frame = enc.emit_cells(0, 32)
+        # External MtScratch sized for the shrunk cfg32 must also succeed after reset
+        with ocelot.MtScratch(cfg32, 4) as scratch32:
+            enc.reset(cfg32, keep_keys=False)
+            enc.ingest_batch_mt_with_scratch(keys, num_threads=4, scratch=scratch32)
+            assert enc.emit_cells(0, 32) == frame
+        dec.ingest_local_batch(b"")
+        dec.ingest_remote_frame(frame)
+        assert dec.peel_all() == ocelot.DecodeProgress.SOLVED
+        assert len(dec.extract_diff().remote_keys()) == 8
+
+
+def test_r2_p0_11_zero_and_single_key_allocate_zero_mt_scratch_and_reuse_workers(monkeypatch):
+    """R2 P0-11 regression:
+    1) 0-key and 1-key ingest_batch_mt allocate 0 B of MT scratch (never 65 MiB!).
+    2) Repeated steady-state ingest_batch_mt_with_scratch spawns 0 threads and calls alloc_aligned 0 times.
+    """
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=64,
+        max_diff=32,
+        session_id=b"\x11" * 16,
+    )
+    alloc_calls = []
+    orig_alloc = ocelot._ffi.alloc_aligned
+
+    def spy_alloc(size, align=64):
+        alloc_calls.append(size)
+        return orig_alloc(size, align)
+
+    with ocelot.Encoder(cfg) as enc:
+        monkeypatch.setattr(ocelot._ffi, "alloc_aligned", spy_alloc)
+        # 0 keys -> 0 allocations, no MtScratch created
+        enc.ingest_batch_mt(b"", num_threads=4)
+        assert alloc_calls == []
+        assert enc._mt_scratch is None
+
+        # 1 key -> 0 allocations, no MtScratch created
+        enc.ingest_batch_mt(_pack_u64s([42]), num_threads=4)
+        assert alloc_calls == []
+        assert enc._mt_scratch is None
+
+        # Multi-key with num_threads=1 -> 0 allocations, no MtScratch created
+        enc.ingest_batch_mt(_pack_u64s([43, 44, 45, 46]), num_threads=1)
+        assert alloc_calls == []
+        assert enc._mt_scratch is None
+
+    # Closed MtScratch must still be rejected even on <= 1 key fast-path
+    monkeypatch.setattr(ocelot._ffi, "alloc_aligned", orig_alloc)
+    closed_scratch = ocelot.MtScratch(cfg, 4)
+    closed_scratch.close()
+    with ocelot.Encoder(cfg) as enc_c:
+        with pytest.raises(ocelot.OcelotError) as exc:
+            enc_c.ingest_batch_mt_with_scratch(_pack_u64s([7]), num_threads=4, scratch=closed_scratch)
+        assert exc.value.code == ocelot._ffi.OCELOT_BAD_STATE
+
+    # Dropping MtScratch without close() must immediately stop workers via weakref.finalize (no ref cycle)
+    import gc
+    scratch_gc = ocelot.MtScratch(cfg, 4)
+    workers_ref = list(scratch_gc._state.workers)
+    assert len(workers_ref) == 3 and all(t.is_alive() for t in workers_ref)
+    del scratch_gc
+    gc.collect()
+    assert all(not t.is_alive() for t in workers_ref)
+
+    # Steady-state MtScratch reuse: 0 alloc_aligned calls and 0 Thread.start calls across 10 batches
+    monkeypatch.setattr(ocelot._ffi, "alloc_aligned", orig_alloc)
+    batch = _pack_u64s(list(range(100, 132)))
+    with ocelot.Encoder(cfg) as enc, ocelot.MtScratch(cfg, 4) as scratch:
+        monkeypatch.setattr(ocelot._ffi, "alloc_aligned", spy_alloc)
+        spawn_calls = []
+        orig_start = threading.Thread.start
+
+        def spy_start(self):
+            spawn_calls.append(self.name)
+            return orig_start(self)
+
+        monkeypatch.setattr(threading.Thread, "start", spy_start)
+        for _ in range(10):
+            enc.reset(cfg, keep_keys=False)
+            enc.ingest_batch_mt_with_scratch(batch, num_threads=4, scratch=scratch)
+        assert alloc_calls == [], f"unexpected hot-path allocs: {alloc_calls}"
+        assert spawn_calls == [], f"unexpected hot-path thread spawns: {spawn_calls}"

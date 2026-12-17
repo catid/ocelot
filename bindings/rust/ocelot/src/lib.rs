@@ -12,6 +12,8 @@ use core::ptr::NonNull;
 use ocelot_sys as sys;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 pub use sys::{
     OCELOT_API_VERSION, OCELOT_FLAG_PINSKETCH_D32, OCELOT_FLAG_PRF_AES128_MMO,
@@ -387,19 +389,224 @@ impl Drop for AlignedArena {
     }
 }
 
-/// Reusable 64-byte-aligned multi-threaded scratch buffer for zero-allocation MT ingestion.
+struct PoolState {
+    generation: u64,
+    stop: bool,
+    task_fn: sys::ocelot_task_fn_t,
+    task_ctx: usize,
+    active_threads: u32,
+    pending: usize,
+}
+
+struct PoolShared {
+    mu: Mutex<PoolState>,
+    cv: Condvar,
+}
+
+/// Pre-spawned persistent worker pool with hard epoch barriers.
+///
+/// Steady-state dispatch performs zero heap allocations and spawns zero OS threads.
+/// If OS thread creation fails during construction, started threads are torn down
+/// cleanly and the pool runs partitions synchronously on the calling thread.
+struct PersistentWorkerPool {
+    shared: Arc<PoolShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl PersistentWorkerPool {
+    fn new(max_threads: u32) -> Self {
+        let shared = Arc::new(PoolShared {
+            mu: Mutex::new(PoolState {
+                generation: 0,
+                stop: false,
+                task_fn: None,
+                task_ctx: 0,
+                active_threads: 0,
+                pending: 0,
+            }),
+            cv: Condvar::new(),
+        });
+        let aux = max_threads.saturating_sub(1) as usize;
+        let mut workers = Vec::with_capacity(aux);
+        for tid in 1..max_threads {
+            let s = Arc::clone(&shared);
+            let res = std::thread::Builder::new().spawn(move || {
+                let mut seen_gen = 0u64;
+                loop {
+                    let (task_fn, task_ctx, n_thr) = {
+                        let mut st = match s.mu.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while !st.stop && st.generation == seen_gen {
+                            st = match s.cv.wait(st) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        if st.stop {
+                            return;
+                        }
+                        seen_gen = st.generation;
+                        (st.task_fn, st.task_ctx, st.active_threads)
+                    };
+
+                    if tid < n_thr {
+                        if let Some(f) = task_fn {
+                            let _ = catch_unwind(AssertUnwindSafe(|| {
+                                // SAFETY: Caller holds epoch barrier until `pending == 0`.
+                                unsafe { f(task_ctx as *mut c_void, tid, n_thr) };
+                            }));
+                        }
+                    }
+
+                    let mut st = match s.mu.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    st.pending = st.pending.saturating_sub(1);
+                    if st.pending == 0 {
+                        s.cv.notify_all();
+                    }
+                }
+            });
+            match res {
+                Ok(h) => workers.push(h),
+                Err(_) => {
+                    // Tear down started threads cleanly and run synchronously
+                    {
+                        let mut st = match shared.mu.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        st.stop = true;
+                        shared.cv.notify_all();
+                    }
+                    for h in workers.drain(..) {
+                        let _ = h.join();
+                    }
+                    {
+                        let mut st = match shared.mu.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        st.stop = false;
+                    }
+                    break;
+                }
+            }
+        }
+        Self { shared, workers }
+    }
+
+    fn dispatch(&self, n_threads: u32, task_fn: sys::ocelot_task_fn_t, task_ctx: *mut c_void) {
+        let Some(f) = task_fn else {
+            return;
+        };
+        if n_threads <= 1 || self.workers.len() < (n_threads - 1) as usize {
+            for tid in 0..n_threads {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    unsafe { f(task_ctx, tid, n_threads) };
+                }));
+            }
+            return;
+        }
+
+        let worker_count = self.workers.len();
+        {
+            let mut st = match self.shared.mu.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            st.task_fn = Some(f);
+            st.task_ctx = task_ctx as usize;
+            st.active_threads = n_threads;
+            st.pending = worker_count;
+            st.generation = st.generation.wrapping_add(1);
+            self.shared.cv.notify_all();
+        }
+
+        // Calling thread executes partition 0 concurrently with persistent workers 1..n-1
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            unsafe { f(task_ctx, 0, n_threads) };
+        }));
+
+        // Hard epoch barrier: wait for every worker before returning to C++
+        let mut st = match self.shared.mu.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        while st.pending > 0 {
+            st = match self.shared.cv.wait(st) {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+        }
+        st.task_fn = None;
+        st.task_ctx = 0;
+        st.active_threads = 0;
+    }
+}
+
+impl Drop for PersistentWorkerPool {
+    fn drop(&mut self) {
+        if self.workers.is_empty() {
+            return;
+        }
+        {
+            let mut st = match self.shared.mu.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            st.stop = true;
+            self.shared.cv.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Panic-safe `extern "C"` runner dispatching through a pre-spawned [`PersistentWorkerPool`].
+///
+/// Performs strictly zero heap allocations and zero OS thread spawns on the hot path.
+unsafe extern "C" fn persistent_pool_runner(
+    pool_ctx: *mut c_void,
+    n_threads: u32,
+    task_fn: sys::ocelot_task_fn_t,
+    task_ctx: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if pool_ctx.is_null() {
+            if let Some(f) = task_fn {
+                for tid in 0..n_threads {
+                    unsafe { f(task_ctx, tid, n_threads) };
+                }
+            }
+            return;
+        }
+        // SAFETY: `pool_ctx` points to the caller's `&PersistentWorkerPool` alive for the C call.
+        let pool = unsafe { &*(pool_ctx as *const PersistentWorkerPool) };
+        pool.dispatch(n_threads, task_fn, task_ctx);
+    }));
+}
+
+/// Reusable 64-byte-aligned multi-threaded scratch buffer and persistent worker pool
+/// for strictly zero-allocation, zero-thread-spawn MT ingestion on the hot path.
 ///
 /// Implements [`Send`] and intentionally does **not** implement [`Sync`].
 pub struct MtScratch {
     arena: AlignedArena,
+    pool: PersistentWorkerPool,
     max_threads: u32,
 }
 
-// SAFETY: `MtScratch` exclusively owns its `AlignedArena`.
+// SAFETY: `MtScratch` exclusively owns its `AlignedArena` and `PersistentWorkerPool`.
 unsafe impl Send for MtScratch {}
 
 impl MtScratch {
-    /// Allocates a reusable 64-byte-aligned scratch buffer sized for `config` and `max_threads`.
+    /// Allocates a reusable 64-byte-aligned scratch buffer and persistent worker pool
+    /// sized for `config` and `max_threads`.
     pub fn new(config: Config, max_threads: u32) -> Result<Self> {
         if max_threads == 0 {
             return Err(Error {
@@ -407,11 +614,20 @@ impl MtScratch {
             });
         }
         let ws = config.encoder_workspace_bytes()?;
+        Self::from_ws(ws, max_threads)
+    }
+
+    fn from_ws(ws: usize, max_threads: u32) -> Result<Self> {
         let total = ws.checked_mul(max_threads as usize).ok_or(Error {
             code: sys::OCELOT_INVALID_SIZE,
         })?;
         let arena = AlignedArena::new(total, workspace_alignment())?;
-        Ok(Self { arena, max_threads })
+        let pool = PersistentWorkerPool::new(max_threads);
+        Ok(Self {
+            arena,
+            pool,
+            max_threads,
+        })
     }
 
     /// Maximum thread count this scratch buffer can serve without reallocating.
@@ -425,49 +641,6 @@ impl MtScratch {
     }
 }
 
-/// Panic-safe, fallible `extern "C"` scoped thread runner.
-///
-/// Never unwinds across C FFI (`catch_unwind`) and never panics on OS thread-creation failure:
-/// any partition whose thread fails to spawn executes synchronously on the calling thread.
-unsafe extern "C" fn fallible_scoped_runner(
-    _pool_ctx: *mut c_void,
-    n_threads: u32,
-    task_fn: sys::ocelot_task_fn_t,
-    task_ctx: *mut c_void,
-) {
-    let Some(f) = task_fn else {
-        return;
-    };
-    if n_threads <= 1 {
-        let _ = catch_unwind(AssertUnwindSafe(|| unsafe { f(task_ctx, 0, 1) }));
-        return;
-    }
-    let ctx_addr = task_ctx as usize;
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        std::thread::scope(|s| {
-            let mut sync_fallback_start = n_threads;
-            for tid in 0..n_threads {
-                let res = std::thread::Builder::new().spawn_scoped(s, move || {
-                    let _ = catch_unwind(AssertUnwindSafe(|| {
-                        // SAFETY: `ocelot_encoder_ingest_batch_mt` guarantees disjoint worker slices.
-                        unsafe { f(ctx_addr as *mut c_void, tid, n_threads) };
-                    }));
-                });
-                if res.is_err() {
-                    sync_fallback_start = tid;
-                    break;
-                }
-            }
-            // Execute any unspawned partitions synchronously so every partition runs exactly once.
-            for tid in sync_fallback_start..n_threads {
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    unsafe { f(ctx_addr as *mut c_void, tid, n_threads) };
-                }));
-            }
-        });
-    }));
-}
-
 /// Owned, 64-byte-aligned Ocelot encoder session.
 ///
 /// Implements [`Send`] (safe to transfer between threads) and intentionally does **not**
@@ -477,7 +650,7 @@ pub struct Encoder {
     _arena: AlignedArena,
     config: Config,
     ws_bytes: usize,
-    mt_scratch: Option<AlignedArena>,
+    mt_scratch: Option<MtScratch>,
 }
 
 // SAFETY: `Encoder` owns both its opaque C handle and backing arenas exclusively.
@@ -506,8 +679,9 @@ impl Encoder {
         })
     }
 
-    /// Pre-allocates internal reusable MT scratch for up to `max_threads` so subsequent
-    /// [`Encoder::ingest_batch_mt`] calls perform zero heap allocations.
+    /// Pre-allocates internal reusable MT scratch and persistent worker pool for up to
+    /// `max_threads` so subsequent [`Encoder::ingest_batch_mt`] calls perform zero heap
+    /// allocations and spawn zero OS threads.
     pub fn reserve_mt_scratch(&mut self, max_threads: u32) -> Result<()> {
         if max_threads == 0 {
             return Err(Error {
@@ -523,19 +697,21 @@ impl Encoder {
         let enough = self
             .mt_scratch
             .as_ref()
-            .is_some_and(|a| a.len() >= need);
+            .is_some_and(|s| s.arena.len() >= need && s.max_threads >= max_threads);
         if !enough {
-            self.mt_scratch = Some(AlignedArena::new(need, workspace_alignment())?);
+            self.mt_scratch = Some(MtScratch::from_ws(self.ws_bytes, max_threads)?);
         }
         Ok(())
     }
 
     /// Resets the encoder (optionally retaining ingested keys when `keep_keys` is `true`).
     pub fn reset(&mut self, config: Config, keep_keys: bool) -> Result<()> {
+        let new_ws = config.encoder_workspace_bytes()?;
         check(unsafe {
             sys::ocelot_encoder_reset(self.handle.as_ptr(), config.as_raw(), u32::from(keep_keys))
         })?;
         self.config = config;
+        self.ws_bytes = new_ws;
         Ok(())
     }
 
@@ -557,7 +733,7 @@ impl Encoder {
     }
 
     /// Lock-free multi-threaded batch ingestion using a caller-owned reusable [`MtScratch`]
-    /// (strictly zero heap allocations on the hot path).
+    /// (strictly zero heap allocations and zero OS thread spawns on the hot path).
     pub fn ingest_batch_mt_with_scratch(
         &mut self,
         keys: &[u8],
@@ -570,31 +746,41 @@ impl Encoder {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
+        let count = keys.len() / kb;
+        // P0-11: short-circuit <= 1 key or 1 thread directly without waking workers
+        if count == 0 {
+            return Ok(());
+        }
+        if count == 1 || num_threads == 1 {
+            return check(unsafe {
+                sys::ocelot_encoder_ingest_batch(
+                    self.handle.as_ptr(),
+                    keys.as_ptr().cast::<c_void>(),
+                    count,
+                )
+            });
+        }
+        let eff_threads = num_threads.min(u32::try_from(count).unwrap_or(u32::MAX));
         let need = self
             .ws_bytes
-            .checked_mul(num_threads as usize)
+            .checked_mul(eff_threads as usize)
             .ok_or(Error {
                 code: sys::OCELOT_INVALID_SIZE,
             })?;
-        if scratch.arena.len() < need {
+        if scratch.arena.len() < need || scratch.max_threads < eff_threads {
             return Err(Error {
                 code: sys::OCELOT_BUFFER_TOO_SMALL,
             });
         }
-        let count = keys.len() / kb;
-        let ptr = if count == 0 {
-            core::ptr::null()
-        } else {
-            keys.as_ptr().cast::<c_void>()
-        };
+        let pool_ptr = (&scratch.pool as *const PersistentWorkerPool) as *mut c_void;
         check(unsafe {
             sys::ocelot_encoder_ingest_batch_mt(
                 self.handle.as_ptr(),
-                ptr,
+                keys.as_ptr().cast::<c_void>(),
                 count,
-                num_threads,
-                Some(fallible_scoped_runner),
-                core::ptr::null_mut(),
+                eff_threads,
+                Some(persistent_pool_runner),
+                pool_ptr,
                 scratch.arena.as_mut_ptr(),
                 scratch.arena.len(),
             )
@@ -602,7 +788,8 @@ impl Encoder {
     }
 
     /// Lock-free multi-threaded batch ingestion reusing an internal cached scratch arena
-    /// (zero allocations after initial [`Encoder::reserve_mt_scratch`] or first call).
+    /// and persistent worker pool (short-circuits `<= 1` key or `1` thread with `0 B`
+    /// scratch allocation; zero hot-path allocations after [`Encoder::reserve_mt_scratch`]).
     pub fn ingest_batch_mt(&mut self, keys: &[u8], num_threads: u32) -> Result<()> {
         let kb = self.config.key_bytes();
         if keys.len().checked_rem(kb) != Some(0) || num_threads == 0 {
@@ -610,24 +797,34 @@ impl Encoder {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
-        self.reserve_mt_scratch(num_threads)?;
         let count = keys.len() / kb;
-        let ptr = if count == 0 {
-            core::ptr::null()
-        } else {
-            keys.as_ptr().cast::<c_void>()
-        };
+        // P0-11: short-circuit <= 1 key or 1 thread BEFORE reserving MT scratch (0 B allocated!)
+        if count == 0 {
+            return Ok(());
+        }
+        if count == 1 || num_threads == 1 {
+            return check(unsafe {
+                sys::ocelot_encoder_ingest_batch(
+                    self.handle.as_ptr(),
+                    keys.as_ptr().cast::<c_void>(),
+                    count,
+                )
+            });
+        }
+        let eff_threads = num_threads.min(u32::try_from(count).unwrap_or(u32::MAX));
+        self.reserve_mt_scratch(eff_threads)?;
         let scratch = self.mt_scratch.as_mut().expect("reserved above");
+        let pool_ptr = (&scratch.pool as *const PersistentWorkerPool) as *mut c_void;
         check(unsafe {
             sys::ocelot_encoder_ingest_batch_mt(
                 self.handle.as_ptr(),
-                ptr,
+                keys.as_ptr().cast::<c_void>(),
                 count,
-                num_threads,
-                Some(fallible_scoped_runner),
-                core::ptr::null_mut(),
-                scratch.as_mut_ptr(),
-                scratch.len(),
+                eff_threads,
+                Some(persistent_pool_runner),
+                pool_ptr,
+                scratch.arena.as_mut_ptr(),
+                scratch.arena.len(),
             )
         })
     }

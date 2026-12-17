@@ -17,9 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__linux__) && defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__)
+#if defined(__linux__) && defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 #  if defined(__has_feature)
-#    if !__has_feature(address_sanitizer)
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
 #      define OCELOT_KAT_HAS_SPARSE_MMAP 1
 #    endif
 #  else
@@ -837,57 +837,72 @@ static void test_ingest_q24_parity(
         const size_t map_bytes = static_cast<size_t>(hi_mc) * stride;
         void* mem = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (mem != MAP_FAILED) {
-            uint8_t* cells = static_cast<uint8_t*>(mem);
-            const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-            const size_t n_pages = (map_bytes + page_sz - 1u) / page_sz;
-            Buf<unsigned char> vec(n_pages);
+        if (mem == MAP_FAILED) {
+            fail_msg(kt->isa_name, "ingest_q24_stream high-index",
+                     "mmap(64 GiB MAP_NORESERVE) failed; refusing to skip high-index KAT");
+            return;
+        }
+        uint8_t* cells = static_cast<uint8_t*>(mem);
+        const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        const size_t n_pages = (map_bytes + page_sz - 1u) / page_sz;
+        Buf<unsigned char> vec(n_pages);
 
-            uint8_t zero_sid[16] = {};
-            uint8_t seq_keys[64 * 8] = {};
-            for (uint64_t k = 0; k < 64u; ++k) memcpy(seq_keys + k * 8u, &k, 8u);
+        uint8_t zero_sid[16] = {};
+        uint8_t seq_keys[64 * 8] = {};
+        for (uint64_t k = 0; k < 64u; ++k) memcpy(seq_keys + k * 8u, &k, 8u);
 
-            for (uint32_t prf_mode = 0u; prf_mode <= 1u; ++prf_mode) {
-                ocelot::OcelotPrfCtx prf{};
-                ocelot::ocelot_prf_ctx_init(&prf, zero_sid, nullptr, 0u, prf_mode, 8u);
-                for (uint32_t sched_id = 0u; sched_id <= 2u; ++sched_id) {
-                    uint64_t vlo = 0ULL, vhi = 0ULL;
-                    /* +1 via SCALAR oracle, then -1 via candidate ISA on exact same sparse buffer */
-                    scalar->ingest_q24_stream(
-                        &prf, seq_keys, 64u, +1, sched_id, hi_mc, static_cast<uint32_t>(stride),
-                        0u, 0u, 0u, 0u, cells, &vlo, &vhi, nullptr, nullptr);
-                    kt->ingest_q24_stream(
-                        &prf, seq_keys, 64u, -1, sched_id, hi_mc, static_cast<uint32_t>(stride),
-                        0u, 0u, 0u, 0u, cells, &vlo, &vhi, nullptr, nullptr);
-                    if (vlo != 0ULL || vhi != 0ULL) {
-                        munmap(mem, map_bytes);
-                        fail_msg(kt->isa_name, "ingest_q24_stream high-index", "VTC mismatch at max_cells=0xFFFFFFFE");
-                        return;
-                    }
-                    if (mincore(mem, map_bytes, vec.data()) == 0) {
-                        for (size_t pg = 0; pg < n_pages; ++pg) {
-                            if ((vec[pg] & 1u) == 0u) continue;
-                            const uint8_t* p_pg = cells + pg * page_sz;
-                            const size_t lim = ((pg + 1u) * page_sz <= map_bytes) ? page_sz : (map_bytes - pg * page_sz);
-                            for (size_t b = 0; b < lim; ++b) {
-                                if (p_pg[b] != 0u) {
-                                    char msg[160];
-                                    snprintf(msg, sizeof(msg),
-                                             "high-index mismatch prf=%u sched=%u cell=0x%zx",
-                                             prf_mode, sched_id, (pg * page_sz + b) / stride);
-                                    munmap(mem, map_bytes);
-                                    fail_msg(kt->isa_name, "ingest_q24_stream high-index", msg);
-                                    return;
-                                }
-                            }
+        for (uint32_t prf_mode = 0u; prf_mode <= 1u; ++prf_mode) {
+            ocelot::OcelotPrfCtx prf{};
+            ocelot::ocelot_prf_ctx_init(&prf, zero_sid, nullptr, 0u, prf_mode, 8u);
+            for (uint32_t sched_id = 0u; sched_id <= 2u; ++sched_id) {
+                uint64_t vlo = 0ULL, vhi = 0ULL;
+                /* +1 via SCALAR oracle, then -1 via candidate ISA on exact same sparse buffer */
+                scalar->ingest_q24_stream(
+                    &prf, seq_keys, 64u, +1, sched_id, hi_mc, static_cast<uint32_t>(stride),
+                    0u, 0u, 0u, 0u, cells, &vlo, &vhi, nullptr, nullptr);
+                kt->ingest_q24_stream(
+                    &prf, seq_keys, 64u, -1, sched_id, hi_mc, static_cast<uint32_t>(stride),
+                    0u, 0u, 0u, 0u, cells, &vlo, &vhi, nullptr, nullptr);
+                if (vlo != 0ULL || vhi != 0ULL) {
+                    munmap(mem, map_bytes);
+                    fail_msg(kt->isa_name, "ingest_q24_stream high-index", "VTC mismatch at max_cells=0xFFFFFFFE");
+                    return;
+                }
+                if (mincore(mem, map_bytes, vec.data()) != 0) {
+                    munmap(mem, map_bytes);
+                    fail_msg(kt->isa_name, "ingest_q24_stream high-index",
+                             "mincore() failed; refusing to skip resident-page comparison");
+                    return;
+                }
+                size_t resident_pages = 0u;
+                for (size_t pg = 0; pg < n_pages; ++pg) {
+                    if ((vec[pg] & 1u) == 0u) continue;
+                    ++resident_pages;
+                    const uint8_t* p_pg = cells + pg * page_sz;
+                    const size_t lim = ((pg + 1u) * page_sz <= map_bytes) ? page_sz : (map_bytes - pg * page_sz);
+                    for (size_t b = 0; b < lim; ++b) {
+                        if (p_pg[b] != 0u) {
+                            char msg[160];
+                            snprintf(msg, sizeof(msg),
+                                     "high-index mismatch prf=%u sched=%u cell=0x%zx",
+                                     prf_mode, sched_id, (pg * page_sz + b) / stride);
+                            munmap(mem, map_bytes);
+                            fail_msg(kt->isa_name, "ingest_q24_stream high-index", msg);
+                            return;
                         }
                     }
-                    /* Release physical pages between iterations */
-                    madvise(mem, map_bytes, MADV_DONTNEED);
                 }
+                if (resident_pages == 0u) {
+                    munmap(mem, map_bytes);
+                    fail_msg(kt->isa_name, "ingest_q24_stream high-index",
+                             "mincore() reported 0 resident pages after 64-key high-index scatter");
+                    return;
+                }
+                /* Release physical pages between iterations */
+                madvise(mem, map_bytes, MADV_DONTNEED);
             }
-            munmap(mem, map_bytes);
         }
+        munmap(mem, map_bytes);
     }
 #endif
 }

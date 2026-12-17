@@ -1135,7 +1135,7 @@ static void test_sampler_fastpath_and_stateless_om_mode() {
         }
     }
     TCHECK(g_hot_heap_violations.load() == 0ULL);
-    std::printf("[PASS] test_sampler_fastpath_and_stateless_om_mode (100k MULQ==div bit-exact & O(m) max_keys==0)\n");
+    std::printf("[PASS] test_sampler_fastpath_and_stateless_om_mode (16384-bucket Q24*Q15 monotonicity, 100k HARMONIC 128b exact-div & O(m) max_keys==0)\n");
 }
 
 static void incomplete_thread_runner(void*, uint32_t num_threads, ocelot_task_fn_t fn, void* task_ctx) {

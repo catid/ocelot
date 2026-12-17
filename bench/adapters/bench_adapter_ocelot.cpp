@@ -276,6 +276,9 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> wire_buf;
         std::vector<uint8_t> out_rem_buf;
         std::vector<uint8_t> out_loc_buf;
+        std::vector<uint8_t> rx_hist_buf;
+        std::vector<size_t>  rx_hist_offs;
+        std::vector<size_t>  rx_hist_lens;
 
         std::vector<JsonlRecord> records;
         const uint32_t total_iters = args.warmup + args.repetitions;
@@ -320,6 +323,9 @@ int main(int argc, char** argv) {
             g_bench_hot_allocs.store(0ULL, std::memory_order_relaxed);
             bool solved = false;
             std::vector<Key> got_a_only, got_b_only;
+            uint32_t prev_sent = 0u;
+            size_t rx_hist_bytes = 0u;
+            size_t rx_hist_count = 0u;
 
             for (int attempt = 0; attempt < 6; ++attempt) {
                 if (attempt > 0) {
@@ -339,7 +345,8 @@ int main(int argc, char** argv) {
                 cfg.max_cells = m_cells;
                 cfg.max_diff = std::max<uint32_t>(m_cells * 2u, 64u);
                 std::memcpy(cfg.session_id, &w.header.trial_seed, 8u);
-                const uint64_t attempt_tag = static_cast<uint64_t>(attempt);
+                /* Fixed-prefix retries rotate session_id; rateless streaming preserves session_id and continues from prev_sent */
+                const uint64_t attempt_tag = ms.fixed_prefix ? static_cast<uint64_t>(attempt) : 0ULL;
                 std::memcpy(cfg.session_id + 8u, &attempt_tag, 8u);
 
                 size_t enc_ws = 0u, dec_ws = 0u, frame_bound = 0u;
@@ -359,6 +366,13 @@ int main(int argc, char** argv) {
                 wire_buf.resize(frame_bound);
                 out_rem_buf.resize(static_cast<size_t>(cfg.max_diff) * kb);
                 out_loc_buf.resize(static_cast<size_t>(cfg.max_diff) * kb);
+                if (!ms.fixed_prefix) {
+                    const size_t max_frames_cap = static_cast<size_t>(m_cells / 8u) + 32u;
+                    const size_t max_hist_bytes = frame_bound + max_frames_cap * 32u;
+                    if (rx_hist_buf.size() < max_hist_bytes) rx_hist_buf.resize(max_hist_bytes);
+                    if (rx_hist_offs.size() < max_frames_cap) rx_hist_offs.resize(max_frames_cap);
+                    if (rx_hist_lens.size() < max_frames_cap) rx_hist_lens.resize(max_frames_cap);
+                }
                 rec.allocator_peak_bytes = enc_ws + dec_ws + ((rec.threads > 1u) ? (enc_ws * rec.threads) : 0u);
 
                 ocelot_encoder_t* enc = nullptr;
@@ -427,31 +441,52 @@ int main(int argc, char** argv) {
 
                         if (pst == OCELOT_OK) solved = true;
                     } else {
-                        /* Rateless streaming: Packet 0 (16 cells) -> 16-cell (or 8-cell Erlay) OCLC frames */
+                        /* Rateless streaming: Packet 0 (16 cells) -> 16-cell (or 8-cell Erlay) OCLC frames,
+                         * continuing seamlessly from `prev_sent` on the same `session_id` if `m_cells` extends. */
                         const uint32_t cont_batch = (kb == 4u) ? 8u : 16u;
-                        uint32_t sent = 0u;
-                        size_t written = 0u;
-
                         const uint32_t p0_cells = std::min<uint32_t>(OCELOT_PACKET0_CELLS, m_cells);
-                        const int64_t ts0 = now_ns();
-                        if (ocelot_encoder_emit_cells(enc, 0u, p0_cells, wire_buf.data(), wire_buf.size(), &written) != OCELOT_OK) {
-                            throw std::runtime_error("emit packet0 failed");
-                        }
-                        const int64_t ts1 = now_ns();
-                        if (ocelot_decoder_ingest_remote_frame(dec, wire_buf.data(), written) != OCELOT_OK) {
-                            throw std::runtime_error("ingest packet0 failed");
-                        }
-                        const int64_t td1 = now_ns();
-                        ocelot_status_t pst = ocelot_decoder_try_packet0(dec);
-                        const int64_t tp1 = now_ns();
+                        uint32_t sent = prev_sent;
+                        size_t written = 0u;
+                        ocelot_status_t pst = OCELOT_NEED_MORE;
 
-                        rec.serialize_ns += (ts1 - ts0);
-                        rec.deserialize_ns += (td1 - ts1);
-                        rec.decode_ns += (tp1 - td1);
-                        sent += p0_cells;
-                        rec.cells_transmitted += p0_cells;
-                        rec.cells_consumed += p0_cells;
-                        rec.bytes_a_to_b += written;
+                        if (sent == 0u) {
+                            const int64_t ts0 = now_ns();
+                            if (ocelot_encoder_emit_cells(enc, 0u, p0_cells, wire_buf.data(), wire_buf.size(), &written) != OCELOT_OK) {
+                                throw std::runtime_error("emit packet0 failed");
+                            }
+                            const int64_t ts1 = now_ns();
+                            if (ocelot_decoder_ingest_remote_frame(dec, wire_buf.data(), written) != OCELOT_OK) {
+                                throw std::runtime_error("ingest packet0 failed");
+                            }
+                            const int64_t td1 = now_ns();
+                            pst = ocelot_decoder_try_packet0(dec);
+                            const int64_t tp1 = now_ns();
+
+                            std::memcpy(rx_hist_buf.data() + rx_hist_bytes, wire_buf.data(), written);
+                            rx_hist_offs[rx_hist_count] = rx_hist_bytes;
+                            rx_hist_lens[rx_hist_count] = written;
+                            rx_hist_bytes += written;
+                            ++rx_hist_count;
+
+                            rec.serialize_ns += (ts1 - ts0);
+                            rec.deserialize_ns += (td1 - ts1);
+                            rec.decode_ns += (tp1 - td1);
+                            sent += p0_cells;
+                            rec.cells_transmitted += p0_cells;
+                            rec.cells_consumed += p0_cells;
+                            rec.bytes_a_to_b += written;
+                        } else {
+                            /* Replay already-received prefix frames [0 .. prev_sent) into widened decoder arena (0 network bytes re-sent) */
+                            const int64_t tr0 = now_ns();
+                            for (size_t fi = 0u; fi < rx_hist_count; ++fi) {
+                                if (ocelot_decoder_ingest_remote_frame(
+                                        dec, rx_hist_buf.data() + rx_hist_offs[fi], rx_hist_lens[fi]) != OCELOT_OK) {
+                                    throw std::runtime_error("replay prefix frame failed");
+                                }
+                            }
+                            const int64_t tr1 = now_ns();
+                            rec.deserialize_ns += (tr1 - tr0);
+                        }
 
                         while (pst == OCELOT_NEED_MORE && sent < m_cells) {
                             const uint32_t batch = std::min<uint32_t>(cont_batch, m_cells - sent);
@@ -467,6 +502,12 @@ int main(int argc, char** argv) {
                             pst = ocelot_decoder_step_peel(dec, UINT32_MAX);
                             const int64_t cp1 = now_ns();
 
+                            std::memcpy(rx_hist_buf.data() + rx_hist_bytes, wire_buf.data(), written);
+                            rx_hist_offs[rx_hist_count] = rx_hist_bytes;
+                            rx_hist_lens[rx_hist_count] = written;
+                            rx_hist_bytes += written;
+                            ++rx_hist_count;
+
                             rec.serialize_ns += (cs1 - cs0);
                             rec.deserialize_ns += (cd1 - cs1);
                             rec.decode_ns += (cp1 - cd1);
@@ -476,6 +517,7 @@ int main(int argc, char** argv) {
                             rec.bytes_a_to_b += written;
                         }
 
+                        prev_sent = sent;
                         rec.round_trips += 1;
                         if (pst == OCELOT_OK) {
                             if (sent > p0_cells) rec.bytes_b_to_a += 8; /* Stop ACK */
