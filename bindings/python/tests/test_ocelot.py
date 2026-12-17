@@ -1,3 +1,4 @@
+import os
 import copy
 import gc
 import importlib.util
@@ -5,6 +6,7 @@ import pathlib
 import signal
 import struct
 import subprocess
+import sys
 import threading
 import time
 import tracemalloc
@@ -789,26 +791,38 @@ def test_r5_p0_7b_real_sigint_contention_close_and_zero_arena_leaks(monkeypatch)
     interrupted = False
     stop_ev = threading.Event()
     ready_ev = threading.Event()
+    in_ctor = False
+    attempt_id = 0
 
     def killer_loop():
+        last_fired_attempt = -1
         ready_ev.set()
         while not stop_ev.is_set():
-            if _py_mt.live_worker_count() > base_workers:
+            cur_attempt = attempt_id
+            if in_ctor and cur_attempt != last_fired_attempt and _py_mt.live_worker_count() > base_workers:
+                last_fired_attempt = cur_attempt
                 signal.pthread_kill(main_tid, signal.SIGINT)
-                return
-            time.sleep(0.0001)
+                continue
+            os.sched_yield()
 
     kt = threading.Thread(target=killer_loop)
     kt.start()
     ready_ev.wait()
     try:
-        for _ in range(200):
+        for step_idx in range(1, 201):
+            attempt_id = step_idx
+            in_ctor = True
             try:
                 s_tmp = ocelot.MtScratch(cfg, 16)
-                s_tmp.close()
             except KeyboardInterrupt:
                 interrupted = True
                 break
+            finally:
+                in_ctor = False
+            try:
+                s_tmp.close()
+            except KeyboardInterrupt:
+                s_tmp.close()
     finally:
         stop_ev.set()
         kt.join()
@@ -822,6 +836,10 @@ def test_r5_p0_7b_real_sigint_contention_close_and_zero_arena_leaks(monkeypatch)
     assert _py_mt.live_arena_bytes() == base_bytes
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="PEP 688 Python-level __buffer__ protocol requires Python >= 3.12",
+)
 def test_r6_p1_cold_mt_custom_buffer_exporter_never_deadlocks():
     """R6 P1 regression: cold Encoder.ingest_batch_mt() must NEVER hold self._native while
     acquiring the caller's buffer (a custom __buffer__ awaiting another thread on the same
