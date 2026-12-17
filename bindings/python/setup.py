@@ -5,6 +5,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
 
 from setuptools import Extension, find_packages, setup
 from setuptools.command.build_ext import build_ext
@@ -75,7 +76,50 @@ CORE_SOURCES = [
 
 
 class BuildOcelotShared(build_ext):
+    def _build_py_mt(self, ext):
+        cc = os.environ.get("CC", "cc")
+        arch = os.environ.get("OCELOT_TARGET_ARCH", platform.machine()).lower()
+        out_path = pathlib.Path(self.get_ext_fullpath(ext.name)).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        src = HERE / "ocelot" / "_py_mt.c"
+        inc_dirs = []
+        for key in ("include", "platinclude"):
+            p = sysconfig.get_path(key)
+            if p and p not in inc_dirs:
+                inc_dirs.append(p)
+        cmd = [
+            cc,
+            "-std=c11",
+            "-O3",
+            "-DNDEBUG",
+            "-fPIC",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Wvla",
+            "-Werror",
+            "-fno-lto",
+            "-fvisibility=hidden",
+            "-pthread",
+            "-shared",
+        ]
+        if arch in ("x86_64", "amd64"):
+            cmd.extend([
+                "-mno-avx", "-mno-avx2", "-mno-avx512f",
+                "-mno-gfni", "-mno-vaes", "-mno-vpclmulqdq",
+                "-mno-bmi", "-mno-bmi2", "-mno-fma",
+            ])
+        if sys.platform == "darwin":
+            cmd.extend(["-undefined", "dynamic_lookup"])
+        for inc in inc_dirs:
+            cmd.append(f"-I{inc}")
+        cmd.extend([str(src), "-o", str(out_path)])
+        subprocess.run(cmd, check=True)
+
     def build_extension(self, ext):
+        if ext.name == "ocelot._py_mt":
+            self._build_py_mt(ext)
+            return
         cxx = os.environ.get("CXX", "c++")
         arch = os.environ.get("OCELOT_TARGET_ARCH", platform.machine()).lower()
         is_x86 = arch in ("x86_64", "amd64")
@@ -145,6 +189,9 @@ class BuildOcelotShared(build_ext):
 
 setup(
     packages=find_packages(include=["ocelot*"]),
-    ext_modules=[Extension("ocelot._libocelot", sources=[])],
+    ext_modules=[
+        Extension("ocelot._libocelot", sources=[]),
+        Extension("ocelot._py_mt", sources=["ocelot/_py_mt.c"]),
+    ],
     cmdclass={"build_ext": BuildOcelotShared},
 )

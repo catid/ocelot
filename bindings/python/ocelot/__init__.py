@@ -1,14 +1,20 @@
 """Safe Python bindings for catid/ocelot (OCELOT_1.0, all 30 C99 exports)."""
-from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 import sys
 import threading
-from typing import Iterator, List, Optional, Tuple
+from typing import Optional, Tuple
 import weakref
 
 from . import _ffi
+try:
+    from . import _py_mt
+except ImportError as _exc:
+    raise RuntimeError(
+        "ocelot._py_mt extension not found; build bindings/python with "
+        "`python3 setup.py build_ext --inplace`"
+    ) from _exc
 from ._ffi import (
     EXPORTS_30,
     LIB_PATH,
@@ -81,6 +87,10 @@ def _u8(v: int, name: str) -> int:
 
 
 def _u32(v: int, name: str) -> int:
+    if type(v) is int:
+        if 0 <= v <= 0xFFFFFFFF:
+            return v
+        raise OverflowError(f"{name} out of uint32 range [0, 2^32-1]: {v!r}")
     if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 0xFFFFFFFF:
         raise OverflowError(f"{name} out of uint32 range [0, 2^32-1]: {v!r}")
     return int(v)
@@ -99,46 +109,20 @@ def _size_mul(a: int, b: int, name: str) -> int:
     return prod
 
 
-@contextmanager
-def _borrowed_buffer(data) -> Iterator[Tuple[ctypes.c_void_p, int]]:
-    """Borrow a contiguous byte pointer with deterministic release (zero ctypes.cast cycle)."""
-    mv = memoryview(data)
-    arr = None
-    tmp_bytes = None
-    try:
-        if not mv.c_contiguous:
-            tmp_bytes = mv.tobytes()
-            n = len(tmp_bytes)
-            if n == 0:
-                yield ctypes.c_void_p(0), 0
-            else:
-                buf = ctypes.c_char_p(tmp_bytes)
-                yield ctypes.cast(buf, ctypes.c_void_p), n
-                del buf
-            return
-        n = mv.nbytes
-        if n == 0:
-            yield ctypes.c_void_p(0), 0
-            return
-        if not mv.readonly:
-            arr = (ctypes.c_uint8 * n).from_buffer(mv)
-            addr = ctypes.addressof(arr)
-            yield ctypes.c_void_p(addr), n
-            return
-        if isinstance(data, bytes):
-            buf = ctypes.c_char_p(data)
-            yield ctypes.cast(buf, ctypes.c_void_p), n
-            del buf
-            return
-        tmp_bytes = mv.tobytes()
-        buf = ctypes.c_char_p(tmp_bytes)
-        yield ctypes.cast(buf, ctypes.c_void_p), n
-        del buf
-    finally:
-        arr = None
-        tmp_bytes = None
-        mv.release()
+def _fn_addr(fn) -> int:
+    addr = ctypes.cast(fn, ctypes.c_void_p).value
+    if not addr:
+        raise RuntimeError(f"failed to resolve native symbol address for {fn!r}")
+    return int(addr)
 
+
+_FN_ENC_INGEST_ST: int = _fn_addr(_ffi.lib.ocelot_encoder_ingest_batch)
+_FN_ENC_INGEST_MT: int = _fn_addr(_ffi.lib.ocelot_encoder_ingest_batch_mt)
+_FN_ENC_ADD_KEY: int = _fn_addr(_ffi.lib.ocelot_encoder_add_key)
+_FN_ENC_REMOVE_KEY: int = _fn_addr(_ffi.lib.ocelot_encoder_remove_key)
+_FN_DEC_INGEST_LOCAL: int = _fn_addr(_ffi.lib.ocelot_decoder_ingest_local_batch)
+_FN_DEC_INGEST_FRAME: int = _fn_addr(_ffi.lib.ocelot_decoder_ingest_remote_frame)
+_FN_WIRE_HDR_DECODE: int = _fn_addr(_ffi.lib.ocelot_wire_header_decode)
 
 def api_version() -> int:
     return int(_ffi.lib.ocelot_api_version())
@@ -323,9 +307,8 @@ class WireHeader:
     @classmethod
     def decode(cls, data) -> Tuple["WireHeader", int]:
         raw = _ffi.OcelotWireHeaderC()
-        consumed = ctypes.c_size_t(0)
-        with _borrowed_buffer(data) as (ptr, n):
-            _check(_ffi.lib.ocelot_wire_header_decode(ptr, n, ctypes.byref(raw), ctypes.byref(consumed)))
+        st, consumed = _py_mt.wire_header_decode_fast(_FN_WIRE_HDR_DECODE, data, ctypes.addressof(raw))
+        _check(st)
         return (
             cls(
                 magic=int(raw.magic),
@@ -338,7 +321,7 @@ class WireHeader:
                 session_id=bytes(raw.session_id),
                 vtc_sum128=bytes(raw.vtc_sum128),
             ),
-            int(consumed.value),
+            int(consumed),
         )
 
 
@@ -356,187 +339,70 @@ class ReconcileDiff:
 
 
 class _MtPoolState:
-    """Internal ref-cycle-free worker pool + aligned arena state for `MtScratch`.
+    """Internal ref-cycle-free native pthread pool + aligned arena owner for `MtScratch`.
 
-    Worker threads and the `ctypes` callback reference ONLY `_MtPoolState`, never
-    `MtScratch`, so dropping `MtScratch` without calling `close()` immediately
-    triggers `weakref.finalize` to stop/join all workers and free native memory.
+    Zero Python threads, zero Python callbacks, and zero stored exceptions: dropping
+    `MtScratch` without calling `close()` immediately invokes `weakref.finalize` to
+    join all native worker pthreads and free the 64-byte-aligned scratch arena.
     """
 
-    def __init__(self, total_bytes: int, n_thr: int) -> None:
-        self.lock = threading.RLock()
-        self.cond = threading.Condition(threading.Lock())
-        self.arena: Optional[ctypes.c_void_p] = _ffi.alloc_aligned(total_bytes, workspace_alignment())
-        self.arena_bytes: int = total_bytes
-        self.max_threads: int = n_thr
-        self.workers: List[threading.Thread] = []
-        self.stop: bool = False
-        self.sync_only: bool = False
-        self.gen: int = 0
-        self.pending: int = 0
-        self.active_task_fn = None
-        self.active_task_ctx = None
-        self.active_n_threads: int = 0
-        self.completed: List[bool] = [False] * n_thr
-        self.worker_error: Optional[BaseException] = None
-        self.invoked: bool = False
-        self.actual_count: int = 0
+    __slots__ = ("lock", "acquire", "release", "arena", "arena_addr", "arena_bytes", "max_threads", "pool_addr")
 
-        # Pre-spawn persistent workers for tid = 1 .. n_thr - 1 (caller runs tid = 0).
-        if n_thr > 1:
-            started: List[threading.Thread] = []
-            try:
-                for tid in range(1, n_thr):
-                    t = threading.Thread(
-                        target=self._worker_loop,
-                        args=(tid,),
-                        name=f"ocelot-mt-{tid}",
-                        daemon=True,
-                    )
-                    t.start()
-                    started.append(t)
-                self.workers = started
-            except (RuntimeError, OSError):
-                # OS thread creation failure: tear down started workers cleanly and run sync
-                self.sync_only = True
-                with self.cond:
-                    self.stop = True
-                    self.cond.notify_all()
-                for t in started:
-                    t.join()
-                with self.cond:
-                    self.stop = False
-                self.workers = []
-            except BaseException:
-                with self.cond:
-                    self.stop = True
-                    self.cond.notify_all()
-                for t in started:
-                    t.join()
-                self.workers = []
-                if self.arena and self.arena.value:
-                    _ffi.free_aligned(self.arena)
-                self.arena = None
-                self.arena_bytes = 0
-                self.max_threads = 0
-                raise
+    def __init__(self, total_bytes: int, n_thr: int, fail_after: int = -1) -> None:
+        lock = threading.RLock()
+        self.lock = lock
+        self.acquire = lock.acquire
+        self.release = lock.release
+        self.arena: Optional[ctypes.c_void_p] = None
+        self.arena_addr: int = 0
+        self.arena_bytes: int = 0
+        self.max_threads: int = 0
+        self.pool_addr: int = 0
 
-    def _worker_loop(self, tid: int) -> None:
-        seen_gen = 0
-        cond = self.cond
-        while True:
-            with cond:
-                while not self.stop and self.gen == seen_gen:
-                    cond.wait()
-                if self.stop:
-                    return
-                seen_gen = self.gen
-                n = self.active_n_threads
-                task_fn = self.active_task_fn
-                task_ctx = self.active_task_ctx
-
-            if tid < n and task_fn is not None:
-                try:
-                    task_fn(task_ctx, tid, n)
-                    self.completed[tid] = True
-                except BaseException as exc:
-                    with cond:
-                        if self.worker_error is None:
-                            self.worker_error = exc
-
-            with cond:
-                self.pending -= 1
-                if self.pending == 0:
-                    cond.notify_all()
-
-    def dispatch_cb(self, _pool_ctx, count_threads, task_fn, task_ctx) -> None:
-        n = int(count_threads)
-        self.invoked = True
-        self.actual_count = n
-        self.worker_error = None
-        if n <= 0:
-            return
-        completed = self.completed
-        for i in range(n):
-            completed[i] = False
-
-        # Synchronous path for n <= 1 or when pre-spawn fell back to sync_only
-        if n == 1 or self.sync_only or len(self.workers) < n - 1:
-            for tid in range(n):
-                try:
-                    task_fn(task_ctx, tid, n)
-                    completed[tid] = True
-                except BaseException as exc:
-                    if self.worker_error is None:
-                        self.worker_error = exc
-            return
-
-        cond = self.cond
-        worker_count = len(self.workers)
-        with cond:
-            self.active_task_fn = task_fn
-            self.active_task_ctx = task_ctx
-            self.active_n_threads = n
-            self.pending = worker_count
-            self.gen += 1
-            cond.notify_all()
-
-        # Calling thread runs partition 0 concurrently with persistent workers 1..n-1
+        arena = _ffi.alloc_aligned(total_bytes, workspace_alignment())
         try:
-            task_fn(task_ctx, 0, n)
-            completed[0] = True
-        except BaseException as exc:
-            with cond:
-                if self.worker_error is None:
-                    self.worker_error = exc
-
-        # Hard epoch barrier: no worker can touch native task_ctx after this returns
-        with cond:
-            while self.pending > 0:
-                cond.wait()
-            self.active_task_fn = None
-            self.active_task_ctx = None
-            self.active_n_threads = 0
+            pool_addr = _py_mt.pool_create(n_thr, fail_after)
+        except BaseException:
+            _ffi.free_aligned(arena)
+            raise
+        self.arena = arena
+        self.arena_addr = int(arena.value)
+        self.arena_bytes = total_bytes
+        self.max_threads = n_thr
+        self.pool_addr = int(pool_addr)
 
     def shutdown(self) -> None:
         with self.lock:
-            workers = self.workers
-            if workers:
-                with self.cond:
-                    self.stop = True
-                    self.cond.notify_all()
-                cur = threading.current_thread()
-                for t in workers:
-                    if t is not cur:
-                        t.join()
-                self.workers = []
+            pool_addr = self.pool_addr
+            self.pool_addr = 0
+            if pool_addr:
+                _py_mt.pool_destroy(pool_addr)
             arena = self.arena
-            if arena and arena.value:
-                _ffi.free_aligned(arena)
             self.arena = None
+            self.arena_addr = 0
             self.arena_bytes = 0
             self.max_threads = 0
+            if arena and arena.value:
+                _ffi.free_aligned(arena)
 
 
 class MtScratch:
-    """Reusable 64-byte-aligned MT scratch buffer + persistent epoch-barrier worker pool.
+    """Reusable 64-byte-aligned MT scratch buffer + native persistent pthread pool.
 
-    Pre-spawns `max_threads - 1` persistent daemon threads and pre-allocates the native
-    scratch arena, completion slots, and `ctypes` callback once at construction time so
-    steady-state MT ingestion spawns zero threads, queues zero lingering futures, and
-    never allows any worker task to outlive the native `ocelot_encoder_ingest_batch_mt` call.
+    Pre-spawns `max_threads - 1` persistent native pthreads and pre-allocates the
+    aligned scratch arena once at construction time. Dispatch runs 100% in C with
+    the GIL released and an interrupt-immune epoch barrier, giving strictly 0 B
+    `tracemalloc` overhead and 0 thread spawns on warmed hot-path MT calls.
     """
 
-    def __init__(self, config: Config, max_threads: int) -> None:
+    def __init__(self, config: Config, max_threads: int, *, _fail_after: int = -1) -> None:
         n_thr = _u32(max_threads, "max_threads")
         if n_thr < 1:
             raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
         ws = config.encoder_workspace_bytes()
         total = _size_mul(ws, n_thr, "mt_scratch_bytes")
-        state = _MtPoolState(total, n_thr)
+        state = _MtPoolState(total, n_thr, _fail_after)
         self._state = state
-        # Pre-allocate single ctypes callback bound to `_state` (no cycle back to `self`)
-        self._c_runner = _ffi.THREAD_FN_TYPE(state.dispatch_cb)
         self._finalizer = weakref.finalize(self, state.shutdown)
 
     @property
@@ -555,7 +421,6 @@ class MtScratch:
         fin = getattr(self, "_finalizer", None)
         if fin is not None:
             fin()
-        self._c_runner = None
 
     def __enter__(self) -> "MtScratch":
         return self
@@ -577,9 +442,13 @@ class MtScratch:
 
 class Encoder:
     def __init__(self, config: Config) -> None:
-        self._lock = threading.RLock()
+        lock = threading.RLock()
+        self._lock = lock
+        self._acquire = lock.acquire
+        self._release = lock.release
         self._arena: Optional[ctypes.c_void_p] = None
         self._handle: Optional[ctypes.c_void_p] = None
+        self._handle_addr: int = 0
         self._mt_scratch: Optional[MtScratch] = None
         self._poisoned: bool = False
         self._ws_bytes: int = 0
@@ -598,6 +467,7 @@ class Encoder:
             self.close()
             raise
         self._handle = handle
+        self._handle_addr = int(handle.value)
         self._cfg = frozen
 
     def close(self) -> None:
@@ -614,6 +484,8 @@ class Encoder:
                 _ffi.free_aligned(arena)
             self._arena = None
             self._handle = None
+            self._handle_addr = 0
+            self._handle_addr = 0
             self._poisoned = False
 
     def __enter__(self) -> "Encoder":
@@ -638,7 +510,7 @@ class Encoder:
         raise TypeError("Encoder cannot be pickled")
 
     def _ensure_open_locked(self) -> _FrozenConfig:
-        if self._poisoned or not self._handle or not self._handle.value or self._cfg is None:
+        if self._poisoned or self._handle_addr == 0 or self._cfg is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         return self._cfg
 
@@ -651,7 +523,8 @@ class Encoder:
             need = _size_mul(self._ws_bytes, n_thr, "mt_scratch_bytes")
             if (
                 self._mt_scratch is not None
-                and self._mt_scratch._state.arena is not None
+                and self._mt_scratch._state.arena_addr != 0
+                and self._mt_scratch._state.pool_addr != 0
                 and self._mt_scratch._state.arena_bytes >= need
                 and self._mt_scratch._state.max_threads >= n_thr
             ):
@@ -691,58 +564,14 @@ class Encoder:
                 self._poisoned = False
 
     def ingest_batch(self, keys) -> None:
-        with self._lock:
+        self._acquire()
+        try:
             cfg = self._ensure_open_locked()
-            kb = cfg.key_bytes
-            with _borrowed_buffer(keys) as (ptr, nbytes):
-                if kb == 0 or nbytes % kb != 0:
-                    raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
-                _check(_ffi.lib.ocelot_encoder_ingest_batch(self._handle, ptr, nbytes // kb))
-
-    def _run_mt_locked(self, ptr: ctypes.c_void_p, key_count: int, n_thr: int, scratch: MtScratch) -> None:
-        eff_threads = min(n_thr, key_count)
-        need = _size_mul(self._ws_bytes, eff_threads, "mt_scratch_bytes")
-        state = scratch._state
-        with state.lock:
-            runner = scratch._c_runner
-            if state.arena is None or not state.arena.value or runner is None:
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            if state.arena_bytes < need or state.max_threads < eff_threads:
-                raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL)
-
-            state.invoked = False
-            state.actual_count = 0
-            state.worker_error = None
-
-            st = _ffi.lib.ocelot_encoder_ingest_batch_mt(
-                self._handle,
-                ptr,
-                key_count,
-                eff_threads,
-                runner,
-                None,
-                state.arena,
-                state.arena_bytes,
-            )
-
-            if state.invoked:
-                actual = state.actual_count
-                completed = state.completed
-                all_done = 0 < actual <= len(completed)
-                if all_done:
-                    for i in range(actual):
-                        if not completed[i]:
-                            all_done = False
-                            break
-                if not all_done:
-                    self._poisoned = True
-                    if state.worker_error is not None:
-                        raise state.worker_error
-                    raise RuntimeError("ocelot MT worker partition failed to complete")
-            if state.worker_error is not None:
-                self._poisoned = True
-                raise state.worker_error
-            _check(st)
+            st = _py_mt.call_buf_count_fast(_FN_ENC_INGEST_ST, self._handle_addr, keys, cfg.key_bytes)
+            if st != 0:
+                raise OcelotError(st)
+        finally:
+            self._release()
 
     def ingest_batch_mt_with_scratch(self, keys, num_threads: int, scratch: MtScratch) -> None:
         if not isinstance(scratch, MtScratch):
@@ -750,64 +579,126 @@ class Encoder:
         n_thr = _u32(num_threads, "num_threads")
         if n_thr < 1:
             raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
-        with self._lock:
+        self._acquire()
+        try:
             cfg = self._ensure_open_locked()
-            kb = cfg.key_bytes
-            with _borrowed_buffer(keys) as (ptr, nbytes):
-                if kb == 0 or nbytes % kb != 0:
-                    raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
-                key_count = nbytes // kb
-                # P0-11: short-circuit <= 1 key or 1 thread directly without waking workers
-                if key_count <= 1 or n_thr == 1:
-                    state = scratch._state
-                    with state.lock:
-                        if state.arena is None or not state.arena.value or scratch._c_runner is None:
-                            raise OcelotError(_ffi.OCELOT_BAD_STATE)
-                    if key_count == 1 or (key_count > 1 and n_thr == 1):
-                        _check(_ffi.lib.ocelot_encoder_ingest_batch(self._handle, ptr, key_count))
-                    return
-                self._run_mt_locked(ptr, key_count, n_thr, scratch)
+            state = scratch._state
+            state.acquire()
+            try:
+                if state.arena_addr == 0 or state.pool_addr == 0:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                st = _py_mt.ingest_batch_mt_fast(
+                    _FN_ENC_INGEST_ST,
+                    _FN_ENC_INGEST_MT,
+                    self._handle_addr,
+                    keys,
+                    cfg.key_bytes,
+                    n_thr,
+                    self._ws_bytes,
+                    state.pool_addr,
+                    state.arena_addr,
+                    state.arena_bytes,
+                    state.max_threads,
+                    0,
+                )
+            finally:
+                state.release()
+            if st != 0:
+                raise OcelotError(st)
+        finally:
+            self._release()
 
     def ingest_batch_mt(self, keys, num_threads: int = 4) -> None:
         n_thr = _u32(num_threads, "num_threads")
         if n_thr < 1:
             raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
-        with self._lock:
+        self._acquire()
+        try:
             cfg = self._ensure_open_locked()
-            kb = cfg.key_bytes
-            with _borrowed_buffer(keys) as (ptr, nbytes):
-                if kb == 0 or nbytes % kb != 0:
-                    raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
-                key_count = nbytes // kb
-                # P0-11: short-circuit <= 1 key or 1 thread BEFORE reserving MT scratch (0 B allocated!)
-                if key_count == 0:
-                    return
-                if key_count == 1 or n_thr == 1:
-                    _check(_ffi.lib.ocelot_encoder_ingest_batch(self._handle, ptr, key_count))
-                    return
-                eff_threads = min(n_thr, key_count)
-                self.reserve_mt_scratch(eff_threads)
+            scratch = self._mt_scratch
+            if scratch is not None:
+                state = scratch._state
+                state.acquire()
+                try:
+                    st = _py_mt.ingest_batch_mt_fast(
+                        _FN_ENC_INGEST_ST,
+                        _FN_ENC_INGEST_MT,
+                        self._handle_addr,
+                        keys,
+                        cfg.key_bytes,
+                        n_thr,
+                        self._ws_bytes,
+                        state.pool_addr,
+                        state.arena_addr,
+                        state.arena_bytes,
+                        state.max_threads,
+                        1,
+                    )
+                finally:
+                    state.release()
+            else:
+                st = _py_mt.ingest_batch_mt_fast(
+                    _FN_ENC_INGEST_ST,
+                    _FN_ENC_INGEST_MT,
+                    self._handle_addr,
+                    keys,
+                    cfg.key_bytes,
+                    n_thr,
+                    self._ws_bytes,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                )
+            if st < 0:
+                self.reserve_mt_scratch(-st)
                 scratch = self._mt_scratch
                 if scratch is None:
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
-                self._run_mt_locked(ptr, key_count, eff_threads, scratch)
+                state = scratch._state
+                state.acquire()
+                try:
+                    st = _py_mt.ingest_batch_mt_fast(
+                        _FN_ENC_INGEST_ST,
+                        _FN_ENC_INGEST_MT,
+                        self._handle_addr,
+                        keys,
+                        cfg.key_bytes,
+                        n_thr,
+                        self._ws_bytes,
+                        state.pool_addr,
+                        state.arena_addr,
+                        state.arena_bytes,
+                        state.max_threads,
+                        0,
+                    )
+                finally:
+                    state.release()
+            if st != 0:
+                raise OcelotError(st)
+        finally:
+            self._release()
 
     def add_key(self, key) -> None:
-        with self._lock:
+        self._acquire()
+        try:
             cfg = self._ensure_open_locked()
-            with _borrowed_buffer(key) as (ptr, nbytes):
-                if nbytes != cfg.key_bytes:
-                    raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
-                _check(_ffi.lib.ocelot_encoder_add_key(self._handle, ptr))
+            st = _py_mt.call_key_fast(_FN_ENC_ADD_KEY, self._handle_addr, key, cfg.key_bytes)
+            if st != 0:
+                raise OcelotError(st)
+        finally:
+            self._release()
 
     def remove_key(self, key) -> None:
-        with self._lock:
+        self._acquire()
+        try:
             cfg = self._ensure_open_locked()
-            with _borrowed_buffer(key) as (ptr, nbytes):
-                if nbytes != cfg.key_bytes:
-                    raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
-                _check(_ffi.lib.ocelot_encoder_remove_key(self._handle, ptr))
-
+            st = _py_mt.call_key_fast(_FN_ENC_REMOVE_KEY, self._handle_addr, key, cfg.key_bytes)
+            if st != 0:
+                raise OcelotError(st)
+        finally:
+            self._release()
     def merge_partial(self, src: "Encoder") -> None:
         if not isinstance(src, Encoder):
             raise TypeError("src must be an Encoder instance")
@@ -842,9 +733,13 @@ class Encoder:
 
 class Decoder:
     def __init__(self, config: Config) -> None:
-        self._lock = threading.RLock()
+        lock = threading.RLock()
+        self._lock = lock
+        self._acquire = lock.acquire
+        self._release = lock.release
         self._arena: Optional[ctypes.c_void_p] = None
         self._handle: Optional[ctypes.c_void_p] = None
+        self._handle_addr: int = 0
         self._ws_bytes: int = 0
         self._cfg: Optional[_FrozenConfig] = None
 
@@ -861,6 +756,7 @@ class Decoder:
             self.close()
             raise
         self._handle = handle
+        self._handle_addr = int(handle.value)
         self._cfg = frozen
 
     def close(self) -> None:
@@ -896,7 +792,7 @@ class Decoder:
         raise TypeError("Decoder cannot be pickled")
 
     def _ensure_open_locked(self) -> _FrozenConfig:
-        if not self._handle or not self._handle.value or self._cfg is None:
+        if self._handle_addr == 0 or self._cfg is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         return self._cfg
 
@@ -912,19 +808,24 @@ class Decoder:
             self._ws_bytes = int(ws.value)
 
     def ingest_local_batch(self, keys) -> None:
-        with self._lock:
+        self._acquire()
+        try:
             cfg = self._ensure_open_locked()
-            kb = cfg.key_bytes
-            with _borrowed_buffer(keys) as (ptr, nbytes):
-                if kb == 0 or nbytes % kb != 0:
-                    raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
-                _check(_ffi.lib.ocelot_decoder_ingest_local_batch(self._handle, ptr, nbytes // kb))
+            st = _py_mt.call_buf_count_fast(_FN_DEC_INGEST_LOCAL, self._handle_addr, keys, cfg.key_bytes)
+            if st != 0:
+                raise OcelotError(st)
+        finally:
+            self._release()
 
     def ingest_remote_frame(self, frame) -> None:
-        with self._lock:
+        self._acquire()
+        try:
             self._ensure_open_locked()
-            with _borrowed_buffer(frame) as (ptr, nbytes):
-                _check(_ffi.lib.ocelot_decoder_ingest_remote_frame(self._handle, ptr, nbytes))
+            st = _py_mt.call_buf_bytes_fast(_FN_DEC_INGEST_FRAME, self._handle_addr, frame)
+            if st != 0:
+                raise OcelotError(st)
+        finally:
+            self._release()
 
     def try_packet0(self) -> DecodeProgress:
         with self._lock:
