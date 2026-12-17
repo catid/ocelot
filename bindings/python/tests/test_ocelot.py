@@ -1,8 +1,12 @@
 import copy
 import gc
+import importlib.util
+import pathlib
+import signal
 import struct
 import subprocess
 import threading
+import time
 import tracemalloc
 import weakref
 import pytest
@@ -155,13 +159,13 @@ def test_p0_7_mt_thread_start_failure_never_silently_reconciles_empty(monkeypatc
     )
     remote_keys = _pack_u64s([0x101, 0x202, 0x303, 0x404])
 
-    orig_create = _py_mt.pool_create
-    monkeypatch.setattr(_py_mt, "pool_create", lambda n, _fa=-1: orig_create(n, 0))
+    orig_scratch = _py_mt.NativeScratch
+    monkeypatch.setattr(_py_mt, "NativeScratch", lambda b, a, n, _fa=-1: orig_scratch(b, a, n, 0))
 
     with ocelot.Encoder(cfg) as enc, ocelot.Decoder(cfg) as dec:
         enc.ingest_batch_mt(remote_keys, num_threads=4)
         assert enc._mt_scratch is not None
-        assert _py_mt.pool_stats(enc._mt_scratch._state.pool_addr) == (0, 0, True)
+        assert enc._mt_scratch._native.stats() == (0, 0, True)
         frame = enc.emit_cells(0, 32)
         dec.ingest_local_batch(b"")
         dec.ingest_remote_frame(frame)
@@ -283,7 +287,7 @@ def test_singleton_s3_escape_and_errors():
 
 
 def test_r2_p0_7_no_lingering_callback_across_batches_and_two_keys_four_threads(monkeypatch):
-    """R2/R3 P0-7 regression:
+    """R2/R3/R5 P0-7 regression:
     1) Partial pthread_create failures (fail_after=0,1,2) cleanly join started workers, switch to
        sync fallback with 0 live leaked workers, and reconcile exact parity across consecutive batches.
     2) 2 keys with 4 requested threads (eff_threads = 2) succeeds cleanly without poisoning encoder.
@@ -298,18 +302,19 @@ def test_r2_p0_7_no_lingering_callback_across_batches_and_two_keys_four_threads(
     )
     batch1 = _pack_u64s([0x101, 0x202, 0x303, 0x404])
     batch2 = _pack_u64s([0x505, 0x606, 0x707, 0x808])
-    orig_create = _py_mt.pool_create
+    orig_scratch = _py_mt.NativeScratch
 
     for fail_after in (0, 1, 2):
         with ocelot.Encoder(cfg) as enc, ocelot.Decoder(cfg) as dec:
-            monkeypatch.setattr(_py_mt, "pool_create", lambda n, _fa=-1, fa=fail_after: orig_create(n, fa))
+            monkeypatch.setattr(
+                _py_mt, "NativeScratch", lambda b, a, n, _fa=-1, fa=fail_after: orig_scratch(b, a, n, fa)
+            )
             enc.ingest_batch_mt(batch1, num_threads=4)
             assert enc._mt_scratch is not None
-            w_cnt, spawn_cnt, sync_only = _py_mt.pool_stats(enc._mt_scratch._state.pool_addr)
+            w_cnt, spawn_cnt, sync_only = enc._mt_scratch._native.stats()
             assert w_cnt == 0 and spawn_cnt == fail_after and sync_only is True
 
-            # Restore normal pool_create and verify 10 consecutive batches stay exact with 0 lingering tasks
-            monkeypatch.setattr(_py_mt, "pool_create", orig_create)
+            monkeypatch.setattr(_py_mt, "NativeScratch", orig_scratch)
             for _ in range(5):
                 enc.reset(cfg, keep_keys=False)
                 enc.ingest_batch_mt(batch2, num_threads=4)
@@ -387,15 +392,16 @@ def test_r3_p0_7a_sigint_barrier_immunity_and_p0_7b_exception_gc():
         session_id=b"\x7a" * 16,
     )
     keys = _pack_u64s(list(range(1, 33)))
+    gc.collect()
+    base_workers = _py_mt.live_worker_count()
+    base_bytes = _py_mt.live_arena_bytes()
 
     with ocelot.Encoder(cfg) as enc, ocelot.Decoder(cfg) as dec, ocelot.MtScratch(cfg, 4) as scratch:
-        assert _py_mt.pool_stats(scratch._state.pool_addr) == (3, 3, False)
+        assert scratch._native.stats() == (3, 3, False)
         with pytest.raises(KeyboardInterrupt):
-            _py_mt.test_barrier_sigint(scratch._state.pool_addr, 4, 20)
-        # All 4 native workers completed writing stack slots BEFORE dispatch returned
+            _py_mt.test_barrier_sigint(scratch._native, 4, 20)
         assert _py_mt.last_barrier_probe_counts() == (4, 4)
-        # Same persistent pool stays completely healthy with 0 extra threads spawned
-        assert _py_mt.pool_stats(scratch._state.pool_addr) == (3, 3, False)
+        assert scratch._native.stats() == (3, 3, False)
 
         enc.ingest_batch_mt_with_scratch(keys, num_threads=4, scratch=scratch)
         frame = enc.emit_cells(0, 64)
@@ -404,7 +410,7 @@ def test_r3_p0_7a_sigint_barrier_immunity_and_p0_7b_exception_gc():
         assert dec.peel_all() == ocelot.DecodeProgress.SOLVED
         assert len(dec.extract_diff().remote_keys()) == 32
 
-    # P0-7b: Exceptional paths + missing close() must reclaim Encoder & MtScratch on gc.collect()
+    # P0-7b: Exceptional paths + missing close() must reclaim Encoder, MtScratch, workers, and arenas
     enc_gc = ocelot.Encoder(cfg)
     scratch_gc = ocelot.MtScratch(cfg, 4)
     small_scratch = ocelot.MtScratch(cfg, 2)
@@ -417,20 +423,22 @@ def test_r3_p0_7a_sigint_barrier_immunity_and_p0_7b_exception_gc():
     with pytest.raises(ocelot.OcelotError):
         enc_gc.ingest_batch_mt_with_scratch(keys, num_threads=4, scratch=small_scratch)
     with pytest.raises(KeyboardInterrupt):
-        _py_mt.test_barrier_sigint(scratch_gc._state.pool_addr, 4, 5)
+        _py_mt.test_barrier_sigint(scratch_gc._native, 4, 5)
 
     del enc_gc, scratch_gc, small_scratch
     gc.collect()
     assert enc_ref() is None
     assert scratch_ref() is None
     assert small_ref() is None
+    assert _py_mt.live_worker_count() == base_workers
+    assert _py_mt.live_arena_bytes() == base_bytes
 
 
-def test_r3_p0_11_zero_alloc_tracemalloc_and_256kib_readonly_memoryview(monkeypatch):
+def test_r3_p0_11_zero_alloc_tracemalloc_and_256kib_readonly_memoryview():
     """R3 P0-11 regression:
-    1) 0-key, 1-key, and 1-thread ingest_batch_mt allocate 0 B MT scratch & 0 B tracemalloc.
+    1) 0-key, 1-key, and 1-thread ingest_batch_mt allocate 0 B native scratch & 0 B tracemalloc.
     2) Warmed 4T default & explicit MtScratch ingest over a contiguous 256 KiB read-only
-       memoryview allocates strictly 0 B in tracemalloc (zero mv.tobytes copy, zero Condition lock
+       memoryview allocates strictly 0 B in tracemalloc (zero mv.tobytes copy, zero lock
        allocs, zero OS thread spawns) and reconciles bit-exact.
     3) Non-contiguous strided memoryview still works cleanly via cold fallback, and writable
        bytearray remains immediately resizable after both success and error paths.
@@ -475,16 +483,9 @@ def test_r3_p0_11_zero_alloc_tracemalloc_and_256kib_readonly_memoryview(monkeypa
             warm_d.reset(cfg, keep_keys=False)
             warm_d.ingest_local_batch(ro_mv_256k[:64])
 
-    alloc_calls = []
-    orig_alloc = ocelot._ffi.alloc_aligned
-
-    def spy_alloc(size, align=64):
-        alloc_calls.append(size)
-        return orig_alloc(size, align)
-
     # 1. 0-key, 1-key, and 1T over 256 KiB RO memoryview: 0 B native scratch AND 0 B tracemalloc!
     with ocelot.Encoder(cfg) as enc:
-        monkeypatch.setattr(ocelot._ffi, "alloc_aligned", spy_alloc)
+        allocs_before = _py_mt.total_arena_allocs()
         for keys_arg, thr in ((b"", 4), (one_key, 4), (ro_mv_256k, 1)):
             enc.reset(cfg, keep_keys=False)
             gc.collect()
@@ -494,20 +495,19 @@ def test_r3_p0_11_zero_alloc_tracemalloc_and_256kib_readonly_memoryview(monkeypa
             tracemalloc.stop()
             assert cur == 0, f"leaked {cur} B for thr={thr}"
             assert peak == 0, f"unexpected peak {peak} B for thr={thr}"
-        assert alloc_calls == []
+        assert _py_mt.total_arena_allocs() == allocs_before
         assert enc._mt_scratch is None
 
     # 2. Warmed 4T default & explicit MtScratch + 1T ingest over 256 KiB RO memoryview:
-    #    literally 0 B tracemalloc current & peak, 0 alloc_aligned, 0 extra pthread spawns!
-    monkeypatch.setattr(ocelot._ffi, "alloc_aligned", orig_alloc)
+    #    literally 0 B tracemalloc current & peak, 0 native allocs, 0 extra pthread spawns!
     with ocelot.Encoder(cfg) as enc_def, ocelot.Encoder(cfg) as enc_exp, ocelot.Decoder(cfg) as dec, ocelot.MtScratch(cfg, 4) as scratch:
         enc_def.ingest_batch_mt(ro_mv_256k, 4)
         enc_exp.ingest_batch_mt_with_scratch(ro_mv_256k, 4, scratch)
         assert enc_def._mt_scratch is not None
-        assert _py_mt.pool_stats(enc_def._mt_scratch._state.pool_addr) == (3, 3, False)
-        assert _py_mt.pool_stats(scratch._state.pool_addr) == (3, 3, False)
+        assert enc_def._mt_scratch._native.stats() == (3, 3, False)
+        assert scratch._native.stats() == (3, 3, False)
 
-        monkeypatch.setattr(ocelot._ffi, "alloc_aligned", spy_alloc)
+        allocs_before = _py_mt.total_arena_allocs()
         for _ in range(10):
             enc_def.reset(cfg, keep_keys=False)
             gc.collect()
@@ -541,13 +541,12 @@ def test_r3_p0_11_zero_alloc_tracemalloc_and_256kib_readonly_memoryview(monkeypa
             tracemalloc.stop()
             assert cur == 0 and peak == 0, f"decoder ingest_local alloc: cur={cur} peak={peak}"
 
-        # Re-ingest 4T explicit for bit-exact parity check below
+        assert _py_mt.total_arena_allocs() == allocs_before
+        assert enc_def._mt_scratch._native.stats() == (3, 3, False)
+        assert scratch._native.stats() == (3, 3, False)
+
         enc_exp.reset(cfg, keep_keys=False)
         enc_exp.ingest_batch_mt_with_scratch(ro_mv_256k, 4, scratch)
-
-        assert alloc_calls == [], f"unexpected native allocs: {alloc_calls}"
-        assert _py_mt.pool_stats(enc_def._mt_scratch._state.pool_addr) == (3, 3, False)
-        assert _py_mt.pool_stats(scratch._state.pool_addr) == (3, 3, False)
 
         # Bit-exact parity between 4T default, 4T explicit scratch, and 1T over 256 KiB RO memoryview
         f_def = enc_def.emit_cells(0, 64)
@@ -603,9 +602,9 @@ def test_r4_p0_15_closed_encoder_and_decoder_reject_all_operations():
     enc = ocelot.Encoder(cfg)
     dec = ocelot.Decoder(cfg)
     enc.close()
-    enc.close()  # idempotent double close
+    enc.close()
     dec.close()
-    dec.close()  # idempotent double close
+    dec.close()
 
     assert enc._arena is None and enc._handle is None and enc._handle_addr == 0
     assert dec._arena is None and dec._handle is None and dec._handle_addr == 0
@@ -642,29 +641,44 @@ def test_r4_p0_15_closed_encoder_and_decoder_reject_all_operations():
 
 
 def test_r4_p0_16_py_mt_strict_baseline_zero_simd_leaks():
-    """R4 P0-16 regression: _py_mt extension must contain 0 SSE/SSE2/AVX/XMM/YMM/ZMM instructions."""
-    import re
+    """R4 P0-16 + R5 P2 regression: audit _py_mt.so using scripts/audit_isa.py's real baseline
+    classifier (with a negative fixture proving %xmm0/%ymm0/%zmm0/vzeroupper are caught).
+    """
+    audit_path = pathlib.Path(__file__).resolve().parents[3] / "scripts" / "audit_isa.py"
+    spec = importlib.util.spec_from_file_location("ocelot_audit_isa", str(audit_path))
+    assert spec is not None and spec.loader is not None
+    audit_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit_mod)
 
-    out = subprocess.check_output(["objdump", "-d", _py_mt.__file__], text=True)
-    # Match any XMM/YMM/ZMM/MM register or SIMD/BMI mnemonic in disassembled instructions
-    simd_hits = []
-    for line in out.splitlines():
-        if "\t" not in line:
-            continue
-        if re.search(
-            r"\b(xmm|ymm|zmm|mm[0-7]|vpclmul|pclmul|vaes|aesenc|aesdec|vgf2|gf2p8|popcnt|lzcnt|tzcnt|blsr|shlx|shrx|sarx|rorx)\b",
-            line,
-        ):
-            simd_hits.append(line.strip())
-    assert simd_hits == [], f"baseline SIMD leak in _py_mt.so ({len(simd_hits)} hits): {simd_hits[:5]}"
+    dis_text = subprocess.check_output(["objdump", "-d", _py_mt.__file__], text=True)
+    errs = []
+    insns, bad = audit_mod.audit_disassembly_by_symbol_tier(
+        _py_mt.__file__, dis_text, {}, errs, default_unmapped_tier="BASELINE"
+    )
+    assert insns > 0
+    assert bad == 0 and errs == [], f"baseline SIMD leak in _py_mt.so ({bad}): {errs[:5]}"
+
+    # Negative fixture: prove numbered XMM/YMM/ZMM registers and vzeroupper fail the classifier
+    fake_dis = (
+        "0000000000001000 <fake_fn>:\n"
+        "  1000:\t66 0f ef c0          \tpxor   %xmm0,%xmm0\n"
+        "  1004:\tc5 fd ef c0          \tvpxor  %ymm0,%ymm0,%ymm0\n"
+        "  1008:\t62 f1 7d 48 ef c0    \tvpxord %zmm0,%zmm0,%zmm0\n"
+        "  100e:\tc5 f8 77             \tvzeroupper\n"
+    )
+    neg_errs = []
+    _, neg_bad = audit_mod.audit_disassembly_by_symbol_tier(
+        "synthetic_leak", fake_dis, {}, neg_errs, default_unmapped_tier="BASELINE"
+    )
+    assert neg_bad == 4 and len(neg_errs) == 4
 
 
-def test_r4_p0_7b_interrupted_construct_and_close_leak_zero_workers(monkeypatch):
-    """R4 P0-7b regression:
-    1) KeyboardInterrupt arriving right after pool_create (before weakref.finalize registration)
-       destroys the PyCapsule-owned pthread pool and frees the aligned arena (0 leaked workers).
-    2) KeyboardInterrupt arriving during MtScratch.close() leaves the finalizer armed so both
-       explicit retry and GC reclamation destroy 100% of workers and arena.
+def test_r5_p0_7b_real_sigint_contention_close_and_zero_arena_leaks(monkeypatch):
+    """R5 P0-7b + P1 regression:
+    1) Real SIGINT (signal.pthread_kill) delivered while main thread contends on NativeScratch
+       mutex during close() can NEVER strand the mutex, leak workers, or deadlock retry close().
+    2) Interrupted construction & close across MtScratch, Encoder, and Decoder leak 0 workers
+       and 0 B of native aligned arenas (verified via _py_mt.live_worker_count & live_arena_bytes).
     """
     cfg = ocelot.Config(
         profile=ocelot.Profile.PAIR3_21B,
@@ -675,78 +689,110 @@ def test_r4_p0_7b_interrupted_construct_and_close_leak_zero_workers(monkeypatch)
         session_id=b"\x7b" * 16,
     )
     gc.collect()
-    baseline_workers = _py_mt.live_worker_count()
+    base_workers = _py_mt.live_worker_count()
+    base_bytes = _py_mt.live_arena_bytes()
+    main_tid = threading.get_ident()
 
-    # Case 1a: Interrupt between pool_create() and pool_addr() inside _MtPoolState.__init__
-    orig_pool_addr = _py_mt.pool_addr
-    freed_arenas = []
-    orig_free = ocelot._ffi.free_aligned
+    # 1. Exact reproduction of Astra R5 P0-7b.2: helper holds scratch mutex while main calls close(),
+    #    then releases mutex and fires real SIGINT (pthread_kill) at main thread — 5/5 runs!
+    for _ in range(5):
+        scratch = ocelot.MtScratch(cfg, 4)
+        assert _py_mt.live_worker_count() == base_workers + 3
+        locked_ev = threading.Event()
 
-    def spy_free(ptr):
-        freed_arenas.append(int(ptr.value) if ptr and ptr.value else 0)
-        return orig_free(ptr)
+        def helper():
+            with scratch._native:
+                locked_ev.set()
+                time.sleep(0.01)
+            signal.pthread_kill(main_tid, signal.SIGINT)
 
-    monkeypatch.setattr(ocelot._ffi, "free_aligned", spy_free)
-    monkeypatch.setattr(_py_mt, "pool_addr", lambda _cap: (_ for _ in ()).throw(KeyboardInterrupt("ctor mid-state")))
-    with pytest.raises(KeyboardInterrupt):
-        ocelot.MtScratch(cfg, 4)
-    gc.collect()
-    assert _py_mt.live_worker_count() == baseline_workers
-    assert len(freed_arenas) == 1
+        t = threading.Thread(target=helper)
+        t.start()
+        locked_ev.wait()
+        try:
+            scratch.close()
+        except KeyboardInterrupt:
+            pass
+        t.join()
 
-    # Case 1b: Interrupt right before weakref.finalize inside MtScratch.__init__
-    monkeypatch.setattr(_py_mt, "pool_addr", orig_pool_addr)
-    orig_finalize = ocelot.weakref.finalize
+        # Verify lock is NOT stranded: a separate thread can acquire/close immediately without blocking!
+        retry_done = threading.Event()
+
+        def cross_thread_retry():
+            scratch.close()
+            retry_done.set()
+
+        rt = threading.Thread(target=cross_thread_retry)
+        rt.start()
+        assert retry_done.wait(timeout=2.0), "retry close() deadlocked on stranded lock!"
+        rt.join()
+        del scratch
+        gc.collect()
+        assert _py_mt.live_worker_count() == base_workers
+        assert _py_mt.live_arena_bytes() == base_bytes
+
+    # 2. Real SIGINT during Encoder.close() and Decoder.close() under lock contention: 0 B leaked, 0 deadlock!
+    for cls in (ocelot.Encoder, ocelot.Decoder):
+        obj = cls(cfg)
+        assert _py_mt.live_arena_bytes() > base_bytes
+        locked_ev = threading.Event()
+
+        def helper_handle(target=obj, ev=locked_ev):
+            with target._native:
+                ev.set()
+                time.sleep(0.01)
+            signal.pthread_kill(main_tid, signal.SIGINT)
+
+        t = threading.Thread(target=helper_handle)
+        t.start()
+        locked_ev.wait()
+        try:
+            obj.close()
+        except KeyboardInterrupt:
+            pass
+        t.join()
+
+        retry_done = threading.Event()
+        rt = threading.Thread(target=lambda: (obj.close(), retry_done.set()))
+        rt.start()
+        assert retry_done.wait(timeout=2.0), f"{cls.__name__}.close() deadlocked after SIGINT!"
+        rt.join()
+        del obj
+        gc.collect()
+        assert _py_mt.live_arena_bytes() == base_bytes
+
+    # 3. Interrupted construction after NativeArena/NativeScratch allocation: 0 workers, 0 B leaked!
+    orig_enc_init = ocelot._ffi.lib.ocelot_encoder_init
+    orig_dec_init = ocelot._ffi.lib.ocelot_decoder_init
     monkeypatch.setattr(
-        ocelot.weakref, "finalize", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt("ctor pre-finalize"))
+        ocelot._ffi.lib,
+        "ocelot_encoder_init",
+        lambda *a: (_ for _ in ()).throw(KeyboardInterrupt("enc ctor interrupted")),
     )
     with pytest.raises(KeyboardInterrupt):
-        ocelot.MtScratch(cfg, 4)
-    gc.collect()
-    assert _py_mt.live_worker_count() == baseline_workers
-    assert len(freed_arenas) == 2
+        ocelot.Encoder(cfg)
+    monkeypatch.setattr(ocelot._ffi.lib, "ocelot_encoder_init", orig_enc_init)
 
-    # Restore normal construction
-    monkeypatch.setattr(ocelot.weakref, "finalize", orig_finalize)
-    monkeypatch.setattr(ocelot._ffi, "free_aligned", orig_free)
-
-    # Case 2a: KeyboardInterrupt during MtScratch.close() leaves finalizer armed; retry cleans 100%
-    scratch_retry = ocelot.MtScratch(cfg, 4)
-    assert _py_mt.live_worker_count() == baseline_workers + 3
-    orig_acquire = scratch_retry._state.acquire
-
-    def fail_acquire_once():
-        scratch_retry._state.acquire = orig_acquire
-        raise KeyboardInterrupt("close interrupted before lock")
-
-    scratch_retry._state.acquire = fail_acquire_once
+    monkeypatch.setattr(
+        ocelot._ffi.lib,
+        "ocelot_decoder_init",
+        lambda *a: (_ for _ in ()).throw(KeyboardInterrupt("dec ctor interrupted")),
+    )
     with pytest.raises(KeyboardInterrupt):
-        scratch_retry.close()
-    assert scratch_retry._finalizer.alive is True
-    assert _py_mt.live_worker_count() == baseline_workers + 3
+        ocelot.Decoder(cfg)
+    monkeypatch.setattr(ocelot._ffi.lib, "ocelot_decoder_init", orig_dec_init)
 
-    # Retry close() succeeds cleanly and joins all 3 workers
-    scratch_retry.close()
-    assert scratch_retry._finalizer.alive is False
-    assert scratch_retry.byte_len == 0
-    assert _py_mt.live_worker_count() == baseline_workers
+    # Real SIGINT firing during large 8T MtScratch allocation/spawn (C PyErr_CheckSignals cleans up!)
+    orig_new = _py_mt.NativeScratch
+    def sigint_during_scratch(b, a, n, fa=-1):
+        signal.pthread_kill(main_tid, signal.SIGINT)
+        return orig_new(b, a, n, fa)
 
-    # Case 2b: KeyboardInterrupt during MtScratch.close() without retry; GC still reclaims 100%
-    scratch_gc = ocelot.MtScratch(cfg, 4)
-    scratch_ref = weakref.ref(scratch_gc)
-    assert _py_mt.live_worker_count() == baseline_workers + 3
-    orig_acq2 = scratch_gc._state.acquire
-
-    def fail_acq2():
-        scratch_gc._state.acquire = orig_acq2
-        raise KeyboardInterrupt("close interrupted before lock (gc path)")
-
-    scratch_gc._state.acquire = fail_acq2
+    monkeypatch.setattr(_py_mt, "NativeScratch", sigint_during_scratch)
     with pytest.raises(KeyboardInterrupt):
-        scratch_gc.close()
-    assert scratch_gc._finalizer.alive is True
+        ocelot.MtScratch(cfg, 8)
+    monkeypatch.setattr(_py_mt, "NativeScratch", orig_new)
 
-    del scratch_gc
     gc.collect()
-    assert scratch_ref() is None
-    assert _py_mt.live_worker_count() == baseline_workers
+    assert _py_mt.live_worker_count() == base_workers
+    assert _py_mt.live_arena_bytes() == base_bytes
