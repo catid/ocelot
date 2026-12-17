@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Strict Per-TU 7-ISA Isolation, Pure-Binary GFNI, ARM64 NEON/PMULL, WASM SIMD128,
-.su Stack Ceiling, -fno-lto, Hooks-OFF, Linked-ELF & Frozen 30-Symbol OCELOT_1.0 ABI Auditor."""
+.su Stack Ceiling, -fno-lto, Hooks-OFF, Linked-ELF & Frozen 31-Symbol OCELOT_1.0 ABI Auditor."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 # ============================================================================
-# 1. Frozen 30-Symbol OCELOT_1.0 C99 ABI Manifest (Zero Drift Allowed)
+# 1. Frozen 31-Symbol OCELOT_1.0 C99 ABI Manifest (Zero Drift Allowed)
 # ============================================================================
 
 EXPECTED_ELF_VERSION_NODE = "OCELOT_1.0"
@@ -1071,7 +1071,7 @@ def audit_hooks_off_symbols(artifacts: Iterable[Path]) -> Tuple[int, List[str]]:
 
 
 # ============================================================================
-# 6. Frozen 30-Symbol OCELOT_1.0 Shared-Library & Header/Map ABI Verification
+# 6. Frozen 31-Symbol OCELOT_1.0 Shared-Library & Header/Map ABI Verification
 # ============================================================================
 
 def parse_expected_map_symbols(map_path: Path) -> Tuple[Set[str], List[str]]:
@@ -1825,15 +1825,15 @@ def run_selftest() -> None:
     expect(bool(parse_su_text("dyn_unb.su", "src/a.cpp:10:1:void f()\t128\tdynamic,unbounded\n", 12288)), "dynamic,unbounded .su not caught")
     expect(bool(parse_su_text("empty.su", "   \n\n", 12288)), "empty .su not caught")
 
-    # 6. Frozen 30-export ELF readelf --dyn-syms / -V + Mach-O + ocelot.map fixtures
-    sorted_30 = sorted(FROZEN_OCELOT_1_0_EXPORTS)
+    # 6. Frozen 31-export ELF readelf --dyn-syms / -V + Mach-O + ocelot.map fixtures
+    sorted_31 = sorted(FROZEN_OCELOT_1_0_EXPORTS)
     dynsym_lines = ["   0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND "]
     versym_entries = ["0 (*local*)"]
-    for idx, s in enumerate(sorted_30, start=1):
+    for idx, s in enumerate(sorted_31, start=1):
         dynsym_lines.append(f"   {idx}: 0000000000001000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_1.0")
         versym_entries.append(f"2 (OCELOT_1.0)")
     ver_lines = [
-        "Version symbols section '.gnu.version' contains 31 entries:",
+        "Version symbols section '.gnu.version' contains 32 entries:",
         " Addr: 0x0000000000000500  Offset: 0x000500  Link: 4 (.dynsym)",
     ]
     for off in range(0, len(versym_entries), 4):
@@ -1845,7 +1845,7 @@ def run_selftest() -> None:
     ])
     got, non_oc, bad_u, ok_vd, v_errs = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(ver_lines))
     expect(got == FROZEN_OCELOT_1_0_EXPORTS and not non_oc and not bad_u and ok_vd and not v_errs,
-           f"valid 30-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
+           f"valid 31-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
 
     # Missing verdef must fail
     _, _, _, ok_vd_no, v_errs_no = parse_shared_readelf("\n".join(dynsym_lines), "")
@@ -1860,7 +1860,7 @@ def run_selftest() -> None:
     expect(bool(non_oc_b) and "__cxa_throw" in bad_u_b, "hidden export / __cxa_throw not rejected")
 
     # Mach-O nm -gU
-    macho_txt = "\n".join(f"0000000000001000 T _{s}" for s in sorted_30)
+    macho_txt = "\n".join(f"0000000000001000 T _{s}" for s in sorted_31)
     mo_syms, mo_errs = parse_macho_nm_exports(macho_txt)
     expect(not mo_errs and mo_syms == FROZEN_OCELOT_1_0_EXPORTS, f"Mach-O export parser failed: {mo_errs}")
 

@@ -146,7 +146,9 @@ fn main() {
         }
         if target_os == "macos" {
             println!("cargo:rustc-link-lib=c++");
-        } else if target_os != "windows" {
+        } else if target_os == "windows" {
+            println!("cargo:rustc-link-lib=bcrypt");
+        } else {
             println!("cargo:rustc-link-lib=stdc++");
         }
         return;
@@ -239,7 +241,9 @@ fn main() {
     println!("cargo:rustc-link-lib=static=ocelot");
     if target_os == "macos" {
         println!("cargo:rustc-link-lib=c++");
-    } else if target_os != "windows" {
+    } else if target_os == "windows" {
+        println!("cargo:rustc-link-lib=bcrypt");
+    } else {
         println!("cargo:rustc-link-lib=stdc++");
     }
 }

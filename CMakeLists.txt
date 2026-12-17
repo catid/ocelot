@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(ocelot
-    VERSION 1.0.0
+    VERSION 1.0.1
     LANGUAGES C CXX
 )
 
@@ -147,8 +147,11 @@ target_include_directories(ocelot PUBLIC
     $<INSTALL_INTERFACE:include>
 )
 target_compile_definitions(ocelot PUBLIC OCELOT_STATIC)
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
+    target_link_libraries(ocelot PUBLIC bcrypt)
+endif()
 
-# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with frozen 30-export OCELOT_1.0 map)
+# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with frozen 31-export OCELOT_1.0 map)
 if(OCELOT_BUILD_SHARED)
     add_library(ocelot_shared SHARED ${OCELOT_OBJ_TARGETS})
     add_library(ocelot::ocelot_shared ALIAS ocelot_shared)
@@ -176,6 +179,9 @@ if(OCELOT_BUILD_SHARED)
             target_link_options(ocelot_shared PRIVATE "LINKER:-z,defs")
         endif()
         set_property(TARGET ocelot_shared APPEND PROPERTY LINK_DEPENDS "${OCELOT_VERSION_SCRIPT}")
+    endif()
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        target_link_libraries(ocelot_shared PRIVATE bcrypt)
     endif()
 endif()
 

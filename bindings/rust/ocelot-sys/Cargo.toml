@@ -1,6 +1,6 @@
 [package]
 name = "ocelot-sys"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "BSD-3-Clause"
 description = "Low-level C99 FFI bindings to libocelot (OCELOT_1.0)"

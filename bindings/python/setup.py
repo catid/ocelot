@@ -182,6 +182,8 @@ class BuildOcelotShared(build_ext):
                 raise RuntimeError(f"missing required version script: {version_script}")
             link_cmd.extend([f"-Wl,--version-script={version_script}", "-Wl,-Bsymbolic"])
         link_cmd.extend(objs)
+        if sys.platform == "win32":
+            link_cmd.append("-lbcrypt")
         link_cmd.extend(["-o", str(out_path)])
         subprocess.run(link_cmd, check=True)
 

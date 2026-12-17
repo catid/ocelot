@@ -1053,3 +1053,215 @@ def test_rank13_unbalanced_enter_dealloc_never_freezes():
     release_thread_evt.set()
     t.join(timeout=2.0)
     assert elapsed < 0.5, f"NativeArena_dealloc blocked for {elapsed:.3f}s on abandoned cross-thread lock"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork() only")
+def test_r2_p1_06_nonquiescent_fork_with_held_locks_active_workers_and_concurrent_child_scratch():
+    """R2 P1-06: Fork while parent threads actively hold Encoder._native, MtScratch._native, and
+    dispatch persistent workers; verify child never deadlocks and concurrent child threads
+    sharing an inherited MtScratch serialize exclusively without corrupting output frames."""
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=512,
+        max_cells=64,
+        max_diff=32,
+        session_id=b"\x76" * 16,
+    )
+    enc_held = ocelot.Encoder(cfg)
+    scratch_held = ocelot.MtScratch(cfg, 4)
+    enc_active = ocelot.Encoder(cfg)
+    scratch_shared = ocelot.MtScratch(cfg, 4)
+
+    key_sets = [_pack_u64s(range(1 + 100 * i, 65 + 100 * i)) for i in range(4)]
+    expected_frames = []
+    for ks in key_sets:
+        e_ref = ocelot.Encoder(cfg)
+        e_ref.ingest_batch_mt_with_scratch(ks, num_threads=4, scratch=scratch_shared)
+        expected_frames.append(e_ref.emit_cells(0, 32))
+        e_ref.close()
+
+    ev_enc_locked = threading.Event()
+    ev_scr_locked = threading.Event()
+    ev_worker_running = threading.Event()
+    ev_release_parent = threading.Event()
+
+    def hold_enc():
+        with enc_held._native:
+            ev_enc_locked.set()
+            ev_release_parent.wait(timeout=5.0)
+
+    def hold_scr():
+        with scratch_held._native:
+            ev_scr_locked.set()
+            ev_release_parent.wait(timeout=5.0)
+
+    def spin_workers():
+        while not ev_release_parent.is_set():
+            enc_active.reset(cfg, keep_keys=False)
+            enc_active.ingest_batch_mt_with_scratch(key_sets[0], num_threads=4, scratch=scratch_shared)
+            ev_worker_running.set()
+
+    t1 = threading.Thread(target=hold_enc, daemon=True)
+    t2 = threading.Thread(target=hold_scr, daemon=True)
+    t3 = threading.Thread(target=spin_workers, daemon=True)
+    t1.start()
+    t2.start()
+    t3.start()
+    try:
+        assert ev_enc_locked.wait(timeout=2.0)
+        assert ev_scr_locked.wait(timeout=2.0)
+        assert ev_worker_running.wait(timeout=2.0)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                # 1. Held mutexes from dead parent threads must repair cleanly without deadlocking!
+                enc_held.reset(cfg, keep_keys=False)
+                enc_held.ingest_batch_mt_with_scratch(key_sets[0], num_threads=4, scratch=scratch_held)
+                if enc_held.emit_cells(0, 32) != expected_frames[0]:
+                    os._exit(2)
+                _wc, _sc, so = scratch_held._native.stats()
+                if not so:
+                    os._exit(3)
+
+                # 2. Four concurrent child threads sharing ONE inherited scratch_shared must lock op_mu exclusively!
+                child_encs = [ocelot.Encoder(cfg) for _ in range(4)]
+                child_errs = []
+
+                def child_worker(idx: int):
+                    try:
+                        e = child_encs[idx]
+                        for _ in range(12):
+                            e.reset(cfg, keep_keys=False)
+                            e.ingest_batch_mt_with_scratch(key_sets[idx], num_threads=4, scratch=scratch_shared)
+                            if e.emit_cells(0, 32) != expected_frames[idx]:
+                                child_errs.append(f"frame mismatch on child thread {idx}")
+                                return
+                    except BaseException as exc:
+                        child_errs.append(repr(exc))
+
+                cthreads = [threading.Thread(target=child_worker, args=(i,)) for i in range(4)]
+                for ct in cthreads:
+                    ct.start()
+                for ct in cthreads:
+                    ct.join(timeout=4.0)
+                    if ct.is_alive():
+                        os._exit(4)
+                if child_errs:
+                    os._exit(5)
+
+                for ce in child_encs:
+                    ce.close()
+                scratch_held.close()
+                scratch_shared.close()
+                enc_held.close()
+                enc_active.close()
+                os._exit(0)
+            except BaseException:
+                os._exit(6)
+        else:
+            ev_release_parent.set()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+            t3.join(timeout=2.0)
+
+            deadline = time.monotonic() + 6.0
+            done_pid = 0
+            status = 0
+            while time.monotonic() < deadline:
+                done_pid, status = os.waitpid(pid, os.WNOHANG)
+                if done_pid == pid:
+                    break
+                time.sleep(0.01)
+            if done_pid != pid:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                pytest.fail("forked child hung under non-quiescent parent mutex/worker state!")
+            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child failed status={status}"
+    finally:
+        ev_release_parent.set()
+        scratch_held.close()
+        scratch_shared.close()
+        enc_held.close()
+        enc_active.close()
+
+
+def test_r2_p1_07_public_wrapper_finalization_and_deferred_reclamation_under_abandoned_enter():
+    """R2 P1-07: Public Encoder, Decoder, and MtScratch GC finalization (__del__ + tp_dealloc)
+    must never block when another thread holds an abandoned _native.__enter__(), and deferred
+    reclamation must free 100% of arena bytes + workers once the final acquisition exits."""
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=32,
+        max_diff=16,
+        session_id=b"\x77" * 16,
+    )
+    gc.collect()
+    base_bytes = _py_mt.live_arena_bytes()
+    base_workers = _py_mt.live_worker_count()
+
+    # 1. Public Encoder, Decoder, and MtScratch: another thread holds _native.__enter__() across
+    #    wrapper GC finalization (__del__), then later calls __exit__() -> 0 block + 0 B leaked!
+    for factory in (
+        lambda: ocelot.Encoder(cfg),
+        lambda: ocelot.Decoder(cfg),
+        lambda: ocelot.MtScratch(cfg, 4),
+    ):
+        box = [factory()]
+        entered = threading.Event()
+        allow_exit = threading.Event()
+
+        def hold_then_exit():
+            nat = box[0]._native
+            ctx = nat.__enter__()
+            del nat
+            entered.set()
+            assert allow_exit.wait(timeout=3.0)
+            ctx.__exit__(None, None, None)
+            del ctx
+
+        th = threading.Thread(target=hold_then_exit, daemon=True)
+        th.start()
+        assert entered.wait(timeout=2.0)
+
+        t0 = time.monotonic()
+        box.clear()
+        gc.collect()
+        dt = time.monotonic() - t0
+        assert dt < 0.4, f"Public wrapper __del__ blocked for {dt:.3f}s on cross-thread __enter__!"
+
+        # Underlying arena/workers stay safely alive until the owning thread releases its acquisition
+        assert _py_mt.live_arena_bytes() > base_bytes
+        allow_exit.set()
+        th.join(timeout=2.0)
+        gc.collect()
+        assert _py_mt.live_arena_bytes() == base_bytes
+        assert _py_mt.live_worker_count() == base_workers
+
+    # 2. Permanent abandonment (owning thread never calls __exit__) on public Encoder wrapper:
+    #    GC finalization still completes non-blockingly without crashing or destroying a locked mutex.
+    perm_box = [ocelot.Encoder(cfg)]
+    perm_entered = threading.Event()
+    perm_done = threading.Event()
+
+    def abandon_forever():
+        obj = perm_box[0]
+        _ = obj._native.__enter__()
+        del _
+        del obj
+        perm_entered.set()
+        perm_done.wait(timeout=2.0)
+
+    pth = threading.Thread(target=abandon_forever, daemon=True)
+    pth.start()
+    assert perm_entered.wait(timeout=2.0)
+    t0 = time.monotonic()
+    perm_box.clear()
+    gc.collect()
+    dt_perm = time.monotonic() - t0
+    perm_done.set()
+    pth.join(timeout=2.0)
+    assert dt_perm < 0.4, f"Encoder __del__ blocked for {dt_perm:.3f}s on permanently abandoned lock!"

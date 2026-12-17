@@ -189,7 +189,7 @@ static inline size_t ht_capacity_for(uint32_t max_items) noexcept {
 }
 
 /* Per-instance 128-bit CSPRNG local hash salt generator (`src/core/ocelot_dispatch.cpp`) [C1] */
-void ocelot_next_local_hash_salt(uint64_t& out_k0, uint64_t& out_k1) noexcept;
+bool ocelot_next_local_hash_salt(uint64_t& out_k0, uint64_t& out_k1) noexcept;
 
 static inline uint64_t core_rotl64_local(uint64_t x, unsigned r) noexcept {
     return (x << r) | (x >> (64u - r));
@@ -223,7 +223,7 @@ __attribute__((always_inline)) static inline uint64_t hash_key_local(
         const uint64_t m1 = core_load_le64(key + 8u);
         v3 ^= m0; sipround_local(v0, v1, v2, v3); v0 ^= m0;
         v3 ^= m1; sipround_local(v0, v1, v2, v3); v0 ^= m1;
-    } else {
+    } else if (key_bytes == 32u) {
         const uint64_t m0 = core_load_le64(key);
         const uint64_t m1 = core_load_le64(key + 8u);
         const uint64_t m2 = core_load_le64(key + 16u);
@@ -243,6 +243,7 @@ __attribute__((always_inline)) static inline uint64_t hash_key_local(
 /* Open-addressed dense key set living entirely in caller arena (-1 = empty, -2 = tombstone) */
 struct ArenaKeySet {
     static constexpr size_t kMaxProbeLimit = 256u;
+    static constexpr uint32_t kDefaultResaltAttempts = 4u;
 
     uint8_t* key_store;
     int32_t* slots;
@@ -254,12 +255,29 @@ struct ArenaKeySet {
     uint64_t hash_salt_k0;
     uint64_t hash_salt_k1;
     size_t   max_probe_seen;
+    size_t   probe_limit_override; /* 0 = kMaxProbeLimit (256); >0 = deterministic probe-cap test limit */
+    uint32_t salt_epoch;           /* monotonic salt generation counter (never 0 once initialized) [P0-02] */
+    bool     disable_resalt;       /* false (default) = up to 4 CSPRNG re-salt attempts on probe cap */
     bool     emergency_resalted;
 
-    __attribute__((always_inline)) inline void init_random_salt() noexcept {
-        ocelot_next_local_hash_salt(hash_salt_k0, hash_salt_k1);
+    __attribute__((always_inline)) inline void bump_salt_epoch() noexcept {
+        ++salt_epoch;
+        if (salt_epoch == 0u) salt_epoch = 1u;
+    }
+
+    __attribute__((always_inline)) inline size_t effective_probe_limit() const noexcept {
+        const size_t lim = (probe_limit_override > 0u) ? probe_limit_override : kMaxProbeLimit;
+        return (lim < slot_mask) ? lim : slot_mask;
+    }
+
+    __attribute__((always_inline)) inline bool init_random_salt() noexcept {
+        const bool ok = ocelot_next_local_hash_salt(hash_salt_k0, hash_salt_k1);
         max_probe_seen = 0u;
+        probe_limit_override = 0u;
+        disable_resalt = false;
         emergency_resalted = false;
+        bump_salt_epoch();
+        return ok;
     }
 
     __attribute__((always_inline)) inline void clear() noexcept {
@@ -272,54 +290,77 @@ struct ArenaKeySet {
         }
     }
 
-    __attribute__((always_inline)) inline bool reindex_retained(uint64_t new_k0, uint64_t new_k1) noexcept {
+    __attribute__((always_inline)) inline bool reindex_try_salt(
+        uint64_t try_k0,
+        uint64_t try_k1,
+        size_t max_steps,
+        bool allow_unbounded) noexcept {
         if (!slots || slot_mask == 0u) {
-            hash_salt_k0 = new_k0;
-            hash_salt_k1 = new_k1;
+            if (try_k0 != hash_salt_k0 || try_k1 != hash_salt_k1) {
+                hash_salt_k0 = try_k0;
+                hash_salt_k1 = try_k1;
+                bump_salt_epoch();
+            }
             tombstones = 0u;
             max_probe_seen = 0u;
             return true;
         }
         const size_t cap = slot_mask + 1u;
-        uint64_t try_k0 = new_k0;
-        uint64_t try_k1 = new_k1;
-        for (uint32_t pass = 0u; pass < 2u; ++pass) {
-            for (size_t i = 0; i < cap; ++i) slots[i] = -1;
-            size_t new_max_p = 0u;
-            bool exceeded = false;
-            for (uint32_t idx = 0; idx < num_keys; ++idx) {
-                const uint8_t* kp = key_store + static_cast<size_t>(idx) * key_bytes;
-                size_t pos = static_cast<size_t>(hash_key_local(kp, key_bytes, try_k0, try_k1)) & slot_mask;
-                size_t probes = 0u;
-                while (slots[pos] >= 0) {
-                    if (++probes > kMaxProbeLimit && pass == 0u) {
-                        exceeded = true;
-                        break;
-                    }
-                    pos = (pos + 1u) & slot_mask;
+        for (size_t i = 0; i < cap; ++i) slots[i] = -1;
+        size_t new_max_p = 0u;
+        for (uint32_t idx = 0; idx < num_keys; ++idx) {
+            const uint8_t* kp = key_store + static_cast<size_t>(idx) * key_bytes;
+            size_t pos = static_cast<size_t>(hash_key_local(kp, key_bytes, try_k0, try_k1)) & slot_mask;
+            size_t probes = 0u;
+            while (slots[pos] >= 0) {
+                if (!allow_unbounded && ++probes > max_steps) {
+                    return false;
                 }
-                if (exceeded) break;
-                if (probes > new_max_p) new_max_p = probes;
-                slots[pos] = static_cast<int32_t>(idx);
+                if (allow_unbounded) ++probes;
+                pos = (pos + 1u) & slot_mask;
             }
-            if (!exceeded) {
-                hash_salt_k0 = try_k0;
-                hash_salt_k1 = try_k1;
-                tombstones = 0u;
-                max_probe_seen = new_max_p;
-                return (pass == 0u);
-            }
-            if (try_k0 == hash_salt_k0 && try_k1 == hash_salt_k1) {
-                return false;
-            }
-            try_k0 = hash_salt_k0;
-            try_k1 = hash_salt_k1;
+            if (probes > new_max_p) new_max_p = probes;
+            slots[pos] = static_cast<int32_t>(idx);
         }
-        return false;
+        if (try_k0 != hash_salt_k0 || try_k1 != hash_salt_k1) {
+            hash_salt_k0 = try_k0;
+            hash_salt_k1 = try_k1;
+            bump_salt_epoch();
+        }
+        tombstones = 0u;
+        max_probe_seen = new_max_p;
+        return true;
     }
 
-    __attribute__((always_inline)) inline void reindex_retained() noexcept {
-        (void)reindex_retained(hash_salt_k0, hash_salt_k1);
+    /*
+     * Rebuild slots[] across all retained keys 0 .. num_keys - 1 [P1-01]:
+     *   1. Try current salt within `effective_probe_limit()`.
+     *   2. If order changes (e.g. after swap-with-last erase) exceed the probe bound under the
+     *      current salt, try up to `max_resalt_attempts` fresh CSPRNG salts (`bump_salt_epoch()`).
+     *   3. If all bounded attempts fail (e.g. deterministic probe-cap test with `max_resalt_attempts == 0`),
+     *      run a complete unbounded pass so `slots[]` is 100% guaranteed complete on EVERY exit path!
+     */
+    __attribute__((always_inline)) inline bool reindex_retained() noexcept {
+        if (!slots || slot_mask == 0u) {
+            tombstones = 0u;
+            max_probe_seen = 0u;
+            return true;
+        }
+        const size_t max_steps = effective_probe_limit();
+        if (reindex_try_salt(hash_salt_k0, hash_salt_k1, max_steps, false)) {
+            return true;
+        }
+        const uint32_t n_att = disable_resalt ? 0u : kDefaultResaltAttempts;
+        for (uint32_t att = 0u; att < n_att; ++att) {
+            uint64_t nk0 = 0ULL, nk1 = 0ULL;
+            if (!ocelot_next_local_hash_salt(nk0, nk1)) break;
+            if (reindex_try_salt(nk0, nk1, max_steps, false)) {
+                emergency_resalted = true;
+                return true;
+            }
+        }
+        (void)reindex_try_salt(hash_salt_k0, hash_salt_k1, slot_mask, true);
+        return false;
     }
 
     __attribute__((always_inline)) inline uint64_t hash_of(const uint8_t* key) const noexcept {
@@ -360,17 +401,20 @@ struct ArenaKeySet {
         uint64_t h_init,
         uint32_t* out_idx = nullptr) noexcept {
         if (num_keys >= max_keys || !slots) return OCELOT_CAPACITY;
+        const uint32_t entry_epoch = salt_epoch;
+        const size_t max_steps = effective_probe_limit();
         if ((static_cast<size_t>(num_keys) + static_cast<size_t>(tombstones)) * 4u >= (slot_mask + 1u) * 3u &&
             tombstones > 0u) {
-            reindex_retained();
+            if (!reindex_retained()) {
+                return OCELOT_CORRUPT;
+            }
         }
-        for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
-            const uint64_t h = (attempt == 0u) ? h_init : hash_of(key);
+        const uint32_t total_attempts = 1u + (disable_resalt ? 0u : kDefaultResaltAttempts);
+        for (uint32_t attempt = 0u; attempt < total_attempts; ++attempt) {
+            const uint64_t h = (attempt == 0u && salt_epoch == entry_epoch) ? h_init : hash_of(key);
             size_t pos = static_cast<size_t>(h) & slot_mask;
             size_t first_tomb = SIZE_MAX;
             size_t tomb_probes = 0u;
-            const size_t max_steps = (kMaxProbeLimit < slot_mask) ? kMaxProbeLimit : slot_mask;
-            bool cap_hit = false;
             for (size_t probes = 0u;; ++probes) {
                 const int32_t v = slots[pos];
                 if (v == -1) {
@@ -403,20 +447,33 @@ struct ArenaKeySet {
                     if (memcmp(cand, key, key_bytes) == 0) return OCELOT_DUPLICATE_KEY;
                 }
                 if (probes >= max_steps) {
-                    cap_hit = true;
                     break;
                 }
                 pos = (pos + 1u) & slot_mask;
             }
-            if (cap_hit && attempt == 0u && !emergency_resalted) {
-                emergency_resalted = true;
-                uint64_t nk0 = 0ULL, nk1 = 0ULL;
-                ocelot_next_local_hash_salt(nk0, nk1);
-                if (reindex_retained(nk0, nk1)) {
-                    continue;
+            if (max_probe_seen > max_steps) {
+                size_t dpos = (pos + 1u) & slot_mask;
+                const size_t dlim = (max_probe_seen < slot_mask) ? max_probe_seen : slot_mask;
+                for (size_t probes = max_steps + 1u; probes <= dlim; ++probes) {
+                    const int32_t v = slots[dpos];
+                    if (v == -1) break;
+                    if (v >= 0) {
+                        const uint8_t* cand = key_store + static_cast<size_t>(v) * key_bytes;
+                        if (memcmp(cand, key, key_bytes) == 0) return OCELOT_DUPLICATE_KEY;
+                    }
+                    dpos = (dpos + 1u) & slot_mask;
                 }
             }
-            return OCELOT_CORRUPT;
+            if (attempt + 1u < total_attempts) {
+                uint64_t nk0 = 0ULL, nk1 = 0ULL;
+                if (!ocelot_next_local_hash_salt(nk0, nk1)) break;
+                emergency_resalted = true;
+                if (reindex_try_salt(nk0, nk1, max_steps, false)) {
+                    continue;
+                }
+                /* Restore complete index of existing keys before next attempt or failure return [P1-01] */
+                (void)reindex_try_salt(hash_salt_k0, hash_salt_k1, slot_mask, true);
+            }
         }
         return OCELOT_CORRUPT;
     }
@@ -444,7 +501,6 @@ struct ArenaKeySet {
                         uint8_t* dst_k = key_store + static_cast<size_t>(del_idx) * key_bytes;
                         const uint8_t* last_k = key_store + static_cast<size_t>(last_idx) * key_bytes;
                         memcpy(dst_k, last_k, key_bytes);
-                        /* Update slot pointing to last_idx -> del_idx */
                         size_t lpos = static_cast<size_t>(
                             hash_key_local(dst_k, key_bytes, hash_salt_k0, hash_salt_k1)) & slot_mask;
                         for (size_t lp = 0u; lp <= slot_mask; ++lp) {
@@ -588,6 +644,15 @@ struct alignas(64) ocelot_decoder_t {
     uint32_t                          last_undo_rx_cells;
     uint32_t                          max_peeled_seen;
     uint32_t                          frames_since_progress;
+
+    uint32_t                          recovery_bad_cell;
+    uint32_t                          recovery_pure_singletons;
+    uint32_t                          recovery_cursor;
+    uint8_t                           recovery_phase;
+    bool                              recovery_pre_corrupt;
+    bool                              recovery_saw_corrupt;
+    bool                              needs_requeue_on_rx;
+    bool                              last_vtc_commit_mismatch;
 
     bool                              anchor_received;
     bool                              peel_started;

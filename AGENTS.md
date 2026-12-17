@@ -24,7 +24,7 @@ Require `exit == 0` with `local_errs=0, gfm_errs=0, mathjax_tex_errs=0`.
 
 ## 2. Build, ISA Isolation & Push Hygiene
 - **Non-interactive shell commands:** Always pass `-f` / `-rf` for `cp`/`mv`/`rm` and `-o BatchMode=yes` for `ssh`/`scp`.
-- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and `python3 -B scripts/audit_isa.py --hooks-off --require-shared --check-linked-elfs` (`0` baseline SIMD leaks, `-fno-exceptions -fno-rtti -fno-lto`, `30` `OCELOT_1.0` C99 ABI exports, `0` hot-path allocations, `0` root Rust/Go/Python manifests). Keep PGO OFF by default (`OCELOT_ENABLE_PGO=OFF`).
+- **Strict ISA & ABI audit:** After code edits, run `ctest --test-dir build --output-on-failure` and `python3 -B scripts/audit_isa.py --hooks-off --require-shared --check-linked-elfs` (`0` baseline SIMD leaks, `-fno-exceptions -fno-rtti -fno-lto`, `31` `OCELOT_1.0` C99 ABI exports, `0` hot-path allocations, `0` root Rust/Go/Python manifests). Keep PGO OFF by default (`OCELOT_ENABLE_PGO=OFF`).
 
 ## 3. Spec Fidelity, Performance Non-Regression & Release Gates
 

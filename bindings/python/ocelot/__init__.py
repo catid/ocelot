@@ -101,6 +101,14 @@ def _i32(v: int, name: str) -> int:
     return int(v)
 
 
+def _slice_c_u8_array(buf, n: int) -> bytes:
+    if n <= 0:
+        return b""
+    if n > len(buf):
+        raise OcelotError(_ffi.OCELOT_CORRUPT)
+    return ctypes.string_at(buf, n) if n <= 0x7FFFFFFF else memoryview(buf).cast("B")[:n].tobytes()
+
+
 def _size_mul(a: int, b: int, name: str) -> int:
     prod = a * b
     if prod < 0 or prod > sys.maxsize:
@@ -309,7 +317,7 @@ class WireHeader:
         written = ctypes.c_size_t(0)
         _check(_ffi.lib.ocelot_wire_header_encode(ctypes.byref(raw), dst, 64, ctypes.byref(written)))
         n = int(written.value)
-        return ctypes.string_at(dst, n) if n else b""
+        return _slice_c_u8_array(dst, n)
 
     @classmethod
     def decode(cls, data) -> Tuple["WireHeader", int]:
@@ -374,6 +382,11 @@ class MtScratch:
         if native is not None:
             native.close()
 
+    def __del__(self) -> None:
+        native = getattr(self, "_native", None)
+        if native is not None:
+            native.finalize()
+
     def __enter__(self) -> "MtScratch":
         return self
 
@@ -433,20 +446,19 @@ class Encoder:
         native = getattr(self, "_native", None)
         if native is None:
             return
-        with native:
+        try:
+            native.close()
+        finally:
             ms = getattr(self, "_mt_scratch", None)
             self._mt_scratch = None
             try:
                 if ms is not None:
                     ms.close()
             finally:
-                try:
-                    native.close()
-                finally:
-                    self._arena = None
-                    self._handle = None
-                    self._handle_addr = 0
-                    self._poisoned = False
+                self._arena = None
+                self._handle = None
+                self._handle_addr = 0
+                self._poisoned = False
 
     def __enter__(self) -> "Encoder":
         return self
@@ -455,7 +467,18 @@ class Encoder:
         self.close()
 
     def __del__(self) -> None:
-        self.close()
+        ms = getattr(self, "_mt_scratch", None)
+        self._mt_scratch = None
+        if ms is not None:
+            ms_nat = getattr(ms, "_native", None)
+            if ms_nat is not None:
+                ms_nat.finalize()
+        native = getattr(self, "_native", None)
+        if native is not None:
+            native.finalize()
+        self._arena = None
+        self._handle = None
+        self._handle_addr = 0
 
     def __copy__(self):
         raise TypeError("Encoder cannot be copied")
@@ -621,7 +644,7 @@ class Encoder:
             written = ctypes.c_size_t(0)
             _check(_ffi.lib.ocelot_encoder_emit_cells(self._handle, cs, cc, dst, cap, ctypes.byref(written)))
             n = int(written.value)
-            return ctypes.string_at(dst, n) if n else b""
+            return _slice_c_u8_array(dst, n)
 
     def emit_packet0(self) -> bytes:
         native = self._native
@@ -634,7 +657,7 @@ class Encoder:
             written = ctypes.c_size_t(0)
             _check(_ffi.lib.ocelot_encoder_emit_packet0(self._handle, dst, cap, ctypes.byref(written)))
             n = int(written.value)
-            return ctypes.string_at(dst, n) if n else b""
+            return _slice_c_u8_array(dst, n)
 
 
 class Decoder:
@@ -671,13 +694,12 @@ class Decoder:
         native = getattr(self, "_native", None)
         if native is None:
             return
-        with native:
-            try:
-                native.close()
-            finally:
-                self._arena = None
-                self._handle = None
-                self._handle_addr = 0
+        try:
+            native.close()
+        finally:
+            self._arena = None
+            self._handle = None
+            self._handle_addr = 0
 
     def __enter__(self) -> "Decoder":
         return self
@@ -686,7 +708,12 @@ class Decoder:
         self.close()
 
     def __del__(self) -> None:
-        self.close()
+        native = getattr(self, "_native", None)
+        if native is not None:
+            native.finalize()
+        self._arena = None
+        self._handle = None
+        self._handle_addr = 0
 
     def __copy__(self):
         raise TypeError("Decoder cannot be copied")
@@ -825,8 +852,8 @@ class Decoder:
                 )
             )
             return ReconcileDiff(
-                only_remote=ctypes.string_at(rem_buf, rem_bytes) if rem_bytes else b"",
-                only_local=ctypes.string_at(loc_buf, loc_bytes) if loc_bytes else b"",
+                only_remote=_slice_c_u8_array(rem_buf, rem_bytes),
+                only_local=_slice_c_u8_array(loc_buf, loc_bytes),
                 key_bytes=kb,
             )
 

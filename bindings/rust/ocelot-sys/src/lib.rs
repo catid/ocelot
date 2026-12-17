@@ -6,7 +6,7 @@ use core::ffi::{c_char, c_void};
 
 pub const OCELOT_VERSION_MAJOR: u32 = 1;
 pub const OCELOT_VERSION_MINOR: u32 = 0;
-pub const OCELOT_VERSION_PATCH: u32 = 0;
+pub const OCELOT_VERSION_PATCH: u32 = 1;
 pub const OCELOT_API_VERSION: u32 = 1;
 
 pub const OCELOT_WIRE_MAGIC_ANCHOR: u32 = 0x314C_434F; // "OCL1" LE

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ocelot-fec-reconcile"
-version = "1.0.0"
+version = "1.0.1"
 description = "Safe Python bindings for catid/ocelot (OCELOT_1.0) zero-allocation SIMD hybrid rateless set reconciliation"
 license = { text = "BSD-3-Clause" }
 requires-python = ">=3.9"

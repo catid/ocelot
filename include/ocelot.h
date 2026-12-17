@@ -34,7 +34,7 @@ extern "C" {
 
 #define OCELOT_VERSION_MAJOR            1u
 #define OCELOT_VERSION_MINOR            0u
-#define OCELOT_VERSION_PATCH            0u
+#define OCELOT_VERSION_PATCH            1u
 #define OCELOT_API_VERSION              1u
 
 #define OCELOT_WIRE_MAGIC_ANCHOR        0x314C434Fu /* "OCL1" LE */

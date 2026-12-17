@@ -892,7 +892,8 @@ static void run_worker(
                 frameA[0] ^= 0xFFu;
                 FCHECK(ocelot_decoder_ingest_remote_frame(dec, frameA.data(), w) == OCELOT_CORRUPT);
             } else {
-                /* Tampered remote_commitment[32] rejection (never commits OCELOT_OK!) */
+                /* Tampered remote_commitment[32] rejection (never commits OCELOT_OK, and MUST return
+                 * OCELOT_CORRUPT whenever 16 cells solve the 3-key diff [P1-03]!) */
                 size_t w16 = 0u;
                 FCHECK(ocelot_encoder_emit_cells(enc, 0u, 16u, frameB.data(), frameB.size(), &w16) == OCELOT_OK);
                 FCHECK(ocelot_decoder_ingest_remote_frame(dec, frameB.data(), w16) == OCELOT_OK);
@@ -900,7 +901,23 @@ static void run_worker(
                 if (cst == OCELOT_OK) {
                     ++st.silent_false_recon;
                 } else {
-                    FCHECK(cst == OCELOT_CORRUPT || cst == OCELOT_NEED_MORE || cst == OCELOT_EXHAUSTED);
+                    FCHECK(cst == OCELOT_CORRUPT || cst == OCELOT_EXHAUSTED || cst == OCELOT_NEED_MORE);
+                }
+
+                /* Zero-mutation canary check BEFORE any untampered stopping-set cross-check */
+                size_t dummy_r = 999u, dummy_l = 999u;
+                FCHECK(ocelot_decoder_diff_counts(dec, &dummy_r, &dummy_l) != OCELOT_OK);
+                std::memcpy(outRem.data(), canary.data(), 128u);
+                std::memcpy(outLoc.data(), canary.data() + 128u, 128u);
+                FCHECK(ocelot_decoder_extract_diff(dec, outRem.data(), 4u, outLoc.data(), 4u) == OCELOT_BAD_STATE);
+                FCHECK(std::memcmp(outRem.data(), canary.data(), 128u) == 0);
+                FCHECK(std::memcmp(outLoc.data(), canary.data() + 128u, 128u) == 0);
+
+                if (cst != OCELOT_OK && cst != OCELOT_CORRUPT) {
+                    /* Prove via untampered reset that non-CORRUPT occurred ONLY on a genuine 16-cell stopping set! */
+                    FCHECK(ocelot_decoder_reset(dec, &ecfg, 1u) == OCELOT_OK);
+                    FCHECK(ocelot_decoder_ingest_remote_frame(dec, frameB.data(), w16) == OCELOT_OK);
+                    FCHECK(ocelot_decoder_step_peel(dec, UINT32_MAX) != OCELOT_OK);
                 }
             }
 
