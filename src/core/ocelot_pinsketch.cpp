@@ -37,14 +37,17 @@ static inline bool poly_is_zero(const Poly32& p) noexcept {
     return p.deg == 0u && p.c[0] == 0ULL;
 }
 
-static inline void poly_make_monic(Poly32& p) noexcept {
+static inline void poly_make_monic(const OcelotKernelTable* kt, Poly32& p) noexcept {
     poly_trim(p);
     if (poly_is_zero(p)) return;
     const uint64_t lead = p.c[p.deg];
     if (lead == 1ULL) return;
-    const uint64_t inv = gf64_inv(lead);
-    for (uint32_t i = 0; i < p.deg; ++i) {
-        if (p.c[i] != 0ULL) p.c[i] = gf64_mul(p.c[i], inv);
+    const uint64_t inv = gf64_inv_hw(kt, lead);
+    if (p.deg > 0u) {
+        uint64_t scaled[32];
+        memset(scaled, 0, p.deg * sizeof(uint64_t));
+        kt->gf64_mul_scalar_xor_batch(inv, p.c, scaled, p.deg);
+        memcpy(p.c, scaled, p.deg * sizeof(uint64_t));
     }
     p.c[p.deg] = 1ULL;
 }
@@ -94,7 +97,7 @@ static void poly_sq_mod_monic(const OcelotKernelTable* kt, Poly32& p, const Poly
 static void poly_gcd_monic(const OcelotKernelTable* kt, Poly32 a, Poly32 b, Poly32& out_g) noexcept {
     poly_trim(b);
     while (!poly_is_zero(b)) {
-        poly_make_monic(b);
+        poly_make_monic(kt, b);
         if (b.deg == 0u) {
             poly_zero(out_g);
             out_g.c[0] = 1ULL;
@@ -105,7 +108,7 @@ static void poly_gcd_monic(const OcelotKernelTable* kt, Poly32 a, Poly32 b, Poly
         a = b;
         b = r;
     }
-    poly_make_monic(a);
+    poly_make_monic(kt, a);
     out_g = a;
 }
 
@@ -188,9 +191,20 @@ bool ocelot_pinsketch_solve_d32(
 
     for (uint32_t n = 0; n < 64u; ++n) {
         uint64_t d = S[n + 1u];
-        for (uint32_t i = 1u; i <= L; ++i) {
-            if (C[i] != 0ULL && S[n + 1u - i] != 0ULL) {
-                d ^= gf64_mul(C[i], S[n + 1u - i]);
+        if (L >= 4u) {
+            uint64_t s_rev[64], prod[64];
+            for (uint32_t i = 1u; i <= L; ++i) {
+                s_rev[i - 1u] = S[n + 1u - i];
+            }
+            kt->gf64_mul_batch(C + 1, s_rev, prod, L);
+            for (uint32_t i = 0; i < L; ++i) {
+                d ^= prod[i];
+            }
+        } else {
+            for (uint32_t i = 1u; i <= L; ++i) {
+                if (C[i] != 0ULL && S[n + 1u - i] != 0ULL) {
+                    d ^= gf64_mul(C[i], S[n + 1u - i]);
+                }
             }
         }
         if (d == 0ULL) {
@@ -198,7 +212,9 @@ bool ocelot_pinsketch_solve_d32(
         } else {
             const uint32_t old_L = L;
             memcpy(T, C, (old_L + 1u) * sizeof(uint64_t));
-            const uint64_t coef = gf64_mul(d, gf64_inv(b));
+            const uint64_t inv_b = gf64_inv_hw(kt, b);
+            uint64_t coef = 0ULL;
+            kt->gf64_mul_batch(&d, &inv_b, &coef, 1u);
             kt->gf64_mul_scalar_xor_batch(coef, B, C + m, 65u - m);
             if (2u * L <= n) {
                 L = n + 1u - L;

@@ -79,16 +79,145 @@ static inline void enqueue_cell_if_candidate(ocelot_decoder_t* dec, uint32_t idx
     } else if (dec->spec.is_pair3 && (cnt == 2 || cnt == -2 || cnt == 0) && cell_word(cell, 0u) != 0ULL) {
         if (!bitmap_get(dec->in_pair_bitmap, idx)) {
             bitmap_set(dec->in_pair_bitmap, idx);
-            dec->pair_queue[dec->pq_tail] = idx;
-            dec->pq_tail = (dec->pq_tail + 1u) & (dec->q_cap - 1u);
+            if (cnt != 0) {
+                /* Prioritize definite-sign cnt == +-2 pairs ahead of cnt == 0 cells */
+                dec->pq_head = (dec->pq_head - 1u) & (dec->q_cap - 1u);
+                dec->pair_queue[dec->pq_head] = idx;
+            } else {
+                dec->pair_queue[dec->pq_tail] = idx;
+                dec->pq_tail = (dec->pq_tail + 1u) & (dec->q_cap - 1u);
+            }
         }
     }
 }
 
-/* Non-recursive O(N log N) heapsort of fixed-width `kb` byte records in unsigned memcmp order */
+static inline uint32_t core_load_be32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+static inline void core_store_be32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v >> 24);
+    p[1] = static_cast<uint8_t>(v >> 16);
+    p[2] = static_cast<uint8_t>(v >> 8);
+    p[3] = static_cast<uint8_t>(v);
+}
+
+static inline uint64_t core_load_be64(const uint8_t* p) noexcept {
+    return (static_cast<uint64_t>(core_load_be32(p)) << 32) |
+           static_cast<uint64_t>(core_load_be32(p + 4u));
+}
+
+static inline void core_store_be64(uint8_t* p, uint64_t v) noexcept {
+    core_store_be32(p, static_cast<uint32_t>(v >> 32));
+    core_store_be32(p + 4u, static_cast<uint32_t>(v));
+}
+
+/* Non-recursive O(N log N) register-specialized heapsort of `kb`-byte records in unsigned memcmp order */
 static void heapsort_keys_lex(uint8_t* arr, uint32_t n, uint32_t kb) noexcept {
     if (n <= 1u) return;
+
+    if (kb == 8u) {
+        auto rd = [arr](uint32_t i) noexcept -> uint64_t {
+            uint64_t v = 0ULL;
+            memcpy(&v, arr + static_cast<size_t>(i) * 8u, sizeof(uint64_t));
+            return v;
+        };
+        auto wr = [arr](uint32_t i, uint64_t v) noexcept {
+            memcpy(arr + static_cast<size_t>(i) * 8u, &v, sizeof(uint64_t));
+        };
+        for (uint32_t i = 0; i < n; ++i) {
+            wr(i, core_load_be64(arr + static_cast<size_t>(i) * 8u));
+        }
+        auto sift = [&](uint32_t start, uint32_t end) noexcept {
+            uint32_t root = start;
+            const uint64_t rv = rd(root);
+            for (;;) {
+                uint32_t child = 2u * root + 1u;
+                if (child >= end) break;
+                uint64_t cv = rd(child);
+                if (child + 1u < end) {
+                    const uint64_t cv1 = rd(child + 1u);
+                    if (cv < cv1) {
+                        ++child;
+                        cv = cv1;
+                    }
+                }
+                if (!(rv < cv)) break;
+                wr(root, cv);
+                root = child;
+            }
+            wr(root, rv);
+        };
+        for (uint32_t idx = n / 2u; idx > 0u; --idx) sift(idx - 1u, n);
+        for (uint32_t end = n - 1u; end > 0u; --end) {
+            const uint64_t top = rd(0u);
+            wr(0u, rd(end));
+            wr(end, top);
+            sift(0u, end);
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            core_store_be64(arr + static_cast<size_t>(i) * 8u, rd(i));
+        }
+        return;
+    }
+
+    if (kb == 4u) {
+        auto rd = [arr](uint32_t i) noexcept -> uint32_t {
+            uint32_t v = 0u;
+            memcpy(&v, arr + static_cast<size_t>(i) * 4u, sizeof(uint32_t));
+            return v;
+        };
+        auto wr = [arr](uint32_t i, uint32_t v) noexcept {
+            memcpy(arr + static_cast<size_t>(i) * 4u, &v, sizeof(uint32_t));
+        };
+        for (uint32_t i = 0; i < n; ++i) {
+            wr(i, core_load_be32(arr + static_cast<size_t>(i) * 4u));
+        }
+        auto sift = [&](uint32_t start, uint32_t end) noexcept {
+            uint32_t root = start;
+            const uint32_t rv = rd(root);
+            for (;;) {
+                uint32_t child = 2u * root + 1u;
+                if (child >= end) break;
+                uint32_t cv = rd(child);
+                if (child + 1u < end) {
+                    const uint32_t cv1 = rd(child + 1u);
+                    if (cv < cv1) {
+                        ++child;
+                        cv = cv1;
+                    }
+                }
+                if (!(rv < cv)) break;
+                wr(root, cv);
+                root = child;
+            }
+            wr(root, rv);
+        };
+        for (uint32_t idx = n / 2u; idx > 0u; --idx) sift(idx - 1u, n);
+        for (uint32_t end = n - 1u; end > 0u; --end) {
+            const uint32_t top = rd(0u);
+            wr(0u, rd(end));
+            wr(end, top);
+            sift(0u, end);
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            core_store_be32(arr + static_cast<size_t>(i) * 4u, rd(i));
+        }
+        return;
+    }
+
     uint8_t tmp[32];
+    auto less_lex = [kb](const uint8_t* a, const uint8_t* b) noexcept -> bool {
+        for (uint32_t off = 0u; off < kb; off += 8u) {
+            const uint64_t wa = core_load_be64(a + off);
+            const uint64_t wb = core_load_be64(b + off);
+            if (wa != wb) return wa < wb;
+        }
+        return false;
+    };
 
     auto swap_idx = [&](uint32_t i, uint32_t j) noexcept {
         uint8_t* pi = arr + static_cast<size_t>(i) * kb;
@@ -104,13 +233,13 @@ static void heapsort_keys_lex(uint8_t* arr, uint32_t n, uint32_t kb) noexcept {
             uint32_t child = 2u * root + 1u;
             if (child >= end) break;
             uint32_t best = root;
-            if (memcmp(arr + static_cast<size_t>(best) * kb,
-                       arr + static_cast<size_t>(child) * kb, kb) < 0) {
+            if (less_lex(arr + static_cast<size_t>(best) * kb,
+                         arr + static_cast<size_t>(child) * kb)) {
                 best = child;
             }
             if (child + 1u < end &&
-                memcmp(arr + static_cast<size_t>(best) * kb,
-                       arr + static_cast<size_t>(child + 1u) * kb, kb) < 0) {
+                less_lex(arr + static_cast<size_t>(best) * kb,
+                         arr + static_cast<size_t>(child + 1u) * kb)) {
                 best = child + 1u;
             }
             if (best == root) break;
@@ -715,19 +844,616 @@ static ocelot_status_t try_peel_one_cell(ocelot_decoder_t* dec, uint32_t c) noex
 }
 
 
-/* Batch-solve up to 16 degree-2 PAIR3 candidate cells using 1 Montgomery batch inversion + SIMD Artin-Schreier! */
-static ocelot_status_t try_peel_pair3_batch(
+/*
+ * CB-5 Zero-Wire Turbo Peeling Engine:
+ *   1. Single-walk `VisitedWalk` cache (eliminates redundant SplitMix64 + clz64 re-walk on pure keys).
+ *   2. 16-wide SIMD batch key reconstruction (unmasks 16B/32B Feistel lane 0 in 1 kt->prf_eval_batch call).
+ *   3. Specialized cell scatter `<Stride, NumXorWords, IsPair3, IsCnt8>` with in-register candidate enqueue.
+ *   4. 16-wide batched singleton solver (`try_peel_singleton_batch`) + 24-pair / 48-key batched PAIR3 solver
+ *      (`try_peel_pair3_batch`) without discarding solved pairs on first peel.
+ *   5. Deferred 16-way SIMD VTC + PinSketch flush at end of `ocelot_decoder_step_peel`.
+ */
+struct VisitedWalk {
+    uint32_t cells[28];
+    uint32_t n_vis;
+    uint32_t tail_idx;
+    uint64_t tail_st;
+};
+
+/*
+ * 8-lane SIMD-parallel Montgomery + Itoh-Tsujii batch inversion for count <= 64
+ * dispatching strictly through kt->gf64_mul_batch (zero SIMD intrinsics in core TU).
+ */
+__attribute__((noinline)) static void gf64_batch_inv_simd64(
+    const OcelotKernelTable* kt,
+    const uint64_t* in,
+    uint64_t* out,
+    uint32_t count) noexcept {
+    if (count == 0u) return;
+    if (count == 1u || kt->isa_id == OCELOT_ISA_SCALAR) {
+        uint64_t scratch[64];
+        gf64_batch_inv(in, out, scratch, count);
+        return;
+    }
+
+    const uint32_t nb = (count + 7u) >> 3;
+    if (nb == 0u || nb > 8u) return;
+    alignas(64) uint64_t v[8][8] = {};
+    alignas(64) uint64_t pref[8][8] = {};
+
+    for (uint32_t b = 0; b < nb; ++b) {
+        for (uint32_t k = 0; k < 8u; ++k) {
+            const uint32_t idx = b * 8u + k;
+            const uint64_t val = (idx < count) ? in[idx] : 1ULL;
+            v[b][k] = (val != 0ULL) ? val : 1ULL;
+        }
+    }
+
+    for (uint32_t k = 0; k < 8u; ++k) pref[0][k] = v[0][k];
+    for (uint32_t b = 1u; b < nb; ++b) {
+        kt->gf64_mul_batch(pref[b - 1u], v[b], pref[b], 8u);
+    }
+
+    auto sq8_n = [kt](const uint64_t src[8], uint64_t dst[8], int reps) noexcept {
+        alignas(64) uint64_t tmp[8];
+        kt->gf64_mul_batch(src, src, dst, 8u);
+        for (int r = 1; r < reps; ++r) {
+            for (uint32_t k = 0; k < 8u; ++k) tmp[k] = dst[k];
+            kt->gf64_mul_batch(tmp, tmp, dst, 8u);
+        }
+    };
+
+    const uint64_t* a1 = pref[nb - 1u];
+    alignas(64) uint64_t t[8], acc[8], a3[8], a7[8], a15[8], a31[8], inv_acc[8];
+
+    sq8_n(a1, t, 1);
+    kt->gf64_mul_batch(t, a1, acc, 8u);      /* a2 */
+
+    sq8_n(acc, t, 1);
+    kt->gf64_mul_batch(t, a1, a3, 8u);       /* a3 */
+
+    sq8_n(a3, t, 3);
+    kt->gf64_mul_batch(t, a3, acc, 8u);      /* a6 */
+
+    sq8_n(acc, t, 1);
+    kt->gf64_mul_batch(t, a1, a7, 8u);       /* a7 */
+
+    sq8_n(a7, t, 7);
+    kt->gf64_mul_batch(t, a7, acc, 8u);      /* a14 */
+
+    sq8_n(acc, t, 1);
+    kt->gf64_mul_batch(t, a1, a15, 8u);      /* a15 */
+
+    sq8_n(a15, t, 15);
+    kt->gf64_mul_batch(t, a15, acc, 8u);     /* a30 */
+
+    sq8_n(acc, t, 1);
+    kt->gf64_mul_batch(t, a1, a31, 8u);      /* a31 */
+
+    sq8_n(a31, t, 31);
+    kt->gf64_mul_batch(t, a31, acc, 8u);     /* a62 */
+
+    sq8_n(acc, t, 1);
+    kt->gf64_mul_batch(t, a1, acc, 8u);      /* a63 */
+
+    sq8_n(acc, inv_acc, 1);                  /* 2^64 - 2 */
+
+    for (int b = static_cast<int>(nb) - 1; b >= 1; --b) {
+        alignas(64) uint64_t blk_inv[8], next_inv[8];
+        kt->gf64_mul_batch(inv_acc, pref[b - 1], blk_inv, 8u);
+        kt->gf64_mul_batch(inv_acc, v[b], next_inv, 8u);
+        for (uint32_t k = 0; k < 8u; ++k) {
+            inv_acc[k] = next_inv[k];
+            const uint32_t idx = static_cast<uint32_t>(b) * 8u + k;
+            if (idx < count) {
+                out[idx] = (in[idx] == 0ULL) ? 0ULL : blk_inv[k];
+            }
+        }
+    }
+    for (uint32_t k = 0; k < 8u; ++k) {
+        if (k < count) {
+            out[k] = (in[k] == 0ULL) ? 0ULL : inv_acc[k];
+        }
+    }
+}
+
+template <uint32_t SchedId>
+static inline uint32_t step_next_cell_fast(uint32_t idx, uint64_t u_rand) noexcept {
+    if (idx >= OCELOT_MAX_CELL || u_rand == 0ULL) return OCELOT_CELL_END;
+    if constexpr (SchedId == kSchedBeta150) {
+        return next_cell_q24(idx, u_rand, kSchedE_Beta150Est, kSchedM_Beta150Est, 2u);
+    } else if constexpr (SchedId == kSchedBeta120) {
+        return next_cell_q24(idx, u_rand, kSchedE_Beta120, kSchedM_Beta120, 2u);
+    } else if constexpr (SchedId == kSchedBeta162) {
+        return next_cell_q24(idx, u_rand, kSchedE_Beta162, kSchedM_Beta162, 3u);
+    } else {
+        return ocelot_next_cell(idx, u_rand, kSchedHarmonic);
+    }
+}
+
+template <uint32_t SchedId>
+static bool walk_and_check_hit_sched(
+    uint64_t prng_lo,
+    uint64_t prng_hi_odd,
+    uint32_t target_c,
+    uint32_t max_cells,
+    VisitedWalk& out_w) noexcept {
+    if (target_c >= max_cells) return false;
+    uint64_t st = prng_lo;
+    const uint64_t inc = prng_hi_odd | 1ULL;
+    uint32_t idx = 0u;
+    uint32_t nv = 0u;
+    bool tail_saved = false;
+
+    for (;;) {
+        if (nv < 28u) {
+            out_w.cells[nv++] = idx;
+        } else if (!tail_saved) {
+            out_w.tail_idx = idx;
+            out_w.tail_st = st;
+            tail_saved = true;
+        }
+        if (idx == target_c) {
+            if (!tail_saved) {
+                const uint64_t u = splitmix64_step_one(st, inc);
+                out_w.tail_idx = step_next_cell_fast<SchedId>(idx, u);
+                out_w.tail_st = st;
+            }
+            out_w.n_vis = nv;
+            return true;
+        }
+        const uint64_t u = splitmix64_step_one(st, inc);
+        idx = step_next_cell_fast<SchedId>(idx, u);
+        if (idx > target_c) {
+            return false;
+        }
+    }
+}
+
+static inline bool walk_and_check_hit(
+    uint64_t prng_lo,
+    uint64_t prng_hi_odd,
+    uint32_t target_c,
+    uint32_t max_cells,
+    uint32_t sched_id,
+    VisitedWalk& out_w) noexcept {
+    switch (sched_id) {
+        case kSchedBeta150:
+            return walk_and_check_hit_sched<kSchedBeta150>(prng_lo, prng_hi_odd, target_c, max_cells, out_w);
+        case kSchedBeta162:
+            return walk_and_check_hit_sched<kSchedBeta162>(prng_lo, prng_hi_odd, target_c, max_cells, out_w);
+        case kSchedBeta120:
+            return walk_and_check_hit_sched<kSchedBeta120>(prng_lo, prng_hi_odd, target_c, max_cells, out_w);
+        default:
+            return walk_and_check_hit_sched<kSchedHarmonic>(prng_lo, prng_hi_odd, target_c, max_cells, out_w);
+    }
+}
+
+static void reconstruct_raw_keys_batch(
+    const ocelot_decoder_t* dec,
+    const uint64_t* wx0_arr,
+    const uint64_t (*upper_arr)[3],
+    uint32_t count,
+    uint8_t* out_packed_keys,
+    uint8_t* out_ok) noexcept {
+    const uint32_t kb = dec->cfg.key_bytes;
+    if (kb == 8u) {
+        for (uint32_t i = 0; i < count; ++i) {
+            core_store_le64(out_packed_keys + static_cast<size_t>(i) * 8u, wx0_arr[i]);
+            out_ok[i] = 1u;
+        }
+        return;
+    }
+    if (kb == 4u) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if ((wx0_arr[i] >> 32) != 0ULL) {
+                core_store_le32(out_packed_keys + static_cast<size_t>(i) * 4u, 0u);
+                out_ok[i] = 0u;
+            } else {
+                core_store_le32(out_packed_keys + static_cast<size_t>(i) * 4u, static_cast<uint32_t>(wx0_arr[i]));
+                out_ok[i] = 1u;
+            }
+        }
+        return;
+    }
+
+    /* 16B or 32B: pack [0, upper_1..3] and compute all `count` Feistel lane-0 masks in 1 SIMD PRF call! */
+    const uint32_t n_up = dec->spec.upper_limbs;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t* dst = out_packed_keys + static_cast<size_t>(i) * kb;
+        core_store_le64(dst, 0ULL);
+        for (uint32_t l = 0; l < n_up; ++l) {
+            core_store_le64(dst + 8u * (1u + l), upper_arr[i][l]);
+        }
+        out_ok[i] = 1u;
+    }
+    uint64_t masks[64];
+    dec->kt->prf_eval_batch(
+        &dec->prf_ctx, out_packed_keys, count, nullptr, nullptr, nullptr, masks, nullptr, nullptr, 0);
+    for (uint32_t i = 0; i < count; ++i) {
+        core_store_le64(out_packed_keys + static_cast<size_t>(i) * kb, wx0_arr[i] ^ masks[i]);
+    }
+}
+
+template <uint32_t Stride, uint32_t NumXorWords, bool IsPair3, bool IsCnt8>
+static inline void xor_one_cell_fast(
+    ocelot_decoder_t* dec,
+    uint32_t idx,
+    const uint64_t words[8],
+    uint32_t sub_tag,
+    uint32_t sub_cnt) noexcept {
+    uint8_t* cell = dec->diff_cells + static_cast<size_t>(idx) * Stride;
+    uint64_t w0 = 0ULL;
+    {
+        memcpy(&w0, cell, sizeof(uint64_t));
+        w0 ^= words[0];
+        memcpy(cell, &w0, sizeof(uint64_t));
+    }
+    if constexpr (NumXorWords > 1u) {
+        for (uint32_t w = 1u; w < NumXorWords; ++w) {
+            uint64_t cur = 0ULL;
+            memcpy(&cur, cell + w * 8u, sizeof(uint64_t));
+            cur ^= words[w];
+            memcpy(cell + w * 8u, &cur, sizeof(uint64_t));
+        }
+    }
+    uint32_t ctag = 0u, ccnt = 0u;
+    memcpy(&ctag, cell + Stride - 8u, sizeof(uint32_t));
+    memcpy(&ccnt, cell + Stride - 4u, sizeof(uint32_t));
+    ctag += sub_tag;
+    ccnt += sub_cnt;
+    memcpy(cell + Stride - 8u, &ctag, sizeof(uint32_t));
+    memcpy(cell + Stride - 4u, &ccnt, sizeof(uint32_t));
+
+    if (idx >= dec->max_rx_cell_plus1 || !bitmap_get(dec->rx_bitmap, idx)) return;
+
+    const int32_t cnt = IsCnt8
+                            ? static_cast<int32_t>(static_cast<int8_t>(static_cast<uint8_t>(ccnt & 0xFFu)))
+                            : static_cast<int32_t>(ccnt);
+    if (cnt == 1 || cnt == -1) {
+        if (!bitmap_get(dec->in_queue_bitmap, idx)) {
+            bitmap_set(dec->in_queue_bitmap, idx);
+            dec->peel_queue[dec->q_tail] = idx;
+            dec->q_tail = (dec->q_tail + 1u) & (dec->q_cap - 1u);
+        }
+    } else if constexpr (IsPair3) {
+        if ((cnt == 2 || cnt == -2 || cnt == 0) && w0 != 0ULL) {
+            if (!bitmap_get(dec->in_pair_bitmap, idx)) {
+                bitmap_set(dec->in_pair_bitmap, idx);
+                if (cnt != 0) {
+                    dec->pq_head = (dec->pq_head - 1u) & (dec->q_cap - 1u);
+                    dec->pair_queue[dec->pq_head] = idx;
+                } else {
+                    dec->pair_queue[dec->pq_tail] = idx;
+                    dec->pq_tail = (dec->pq_tail + 1u) & (dec->q_cap - 1u);
+                }
+            }
+        }
+    }
+}
+
+template <uint32_t Stride, uint32_t NumXorWords, bool IsPair3, bool IsCnt8, uint32_t SchedId>
+static void scatter_walk_specialized(
+    ocelot_decoder_t* dec,
+    const uint64_t words[8],
+    uint32_t sub_tag,
+    uint32_t sub_cnt,
+    uint64_t prng_hi_odd,
+    const VisitedWalk& walk) noexcept {
+    const uint32_t nv = walk.n_vis;
+    for (uint32_t j = 0u; j < nv; ++j) {
+        xor_one_cell_fast<Stride, NumXorWords, IsPair3, IsCnt8>(dec, walk.cells[j], words, sub_tag, sub_cnt);
+    }
+    uint64_t st = walk.tail_st;
+    const uint64_t inc = prng_hi_odd | 1ULL;
+    uint32_t idx = walk.tail_idx;
+    const uint32_t max_c = dec->cfg.max_cells;
+    while (idx < max_c) {
+        xor_one_cell_fast<Stride, NumXorWords, IsPair3, IsCnt8>(dec, idx, words, sub_tag, sub_cnt);
+        const uint64_t u = splitmix64_step_one(st, inc);
+        idx = step_next_cell_fast<SchedId>(idx, u);
+    }
+}
+
+template <uint32_t Stride, uint32_t NumXorWords, bool IsPair3, bool IsCnt8>
+static inline void scatter_walk_by_sched(
+    ocelot_decoder_t* dec,
+    const uint64_t words[8],
+    uint32_t sub_tag,
+    uint32_t sub_cnt,
+    uint64_t prng_hi_odd,
+    const VisitedWalk& walk) noexcept {
+    switch (dec->sched_id) {
+        case kSchedBeta150:
+            scatter_walk_specialized<Stride, NumXorWords, IsPair3, IsCnt8, kSchedBeta150>(
+                dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+            break;
+        case kSchedBeta162:
+            scatter_walk_specialized<Stride, NumXorWords, IsPair3, IsCnt8, kSchedBeta162>(
+                dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+            break;
+        case kSchedBeta120:
+            scatter_walk_specialized<Stride, NumXorWords, IsPair3, IsCnt8, kSchedBeta120>(
+                dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+            break;
+        default:
+            scatter_walk_specialized<Stride, NumXorWords, IsPair3, IsCnt8, kSchedHarmonic>(
+                dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+            break;
+    }
+}
+
+static void scatter_peeled_key_from_walk(
+    ocelot_decoder_t* dec,
+    const uint64_t words[8],
+    int32_t item_sign,
+    uint64_t prng_hi_odd,
+    uint32_t tag32,
+    const VisitedWalk& walk) noexcept {
+    const uint32_t sub_tag = (item_sign > 0) ? (0u - tag32) : tag32;
+    const uint32_t sub_cnt = (item_sign > 0) ? UINT32_C(0xFFFFFFFF) : 1u;
+    const ProfileSpec& spec = dec->spec;
+
+    if (spec.ram_cell_stride == 32u) {
+        if (spec.is_pair3) {
+            if (spec.is_cnt8) scatter_walk_by_sched<32u, 2u, true, true>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+            else              scatter_walk_by_sched<32u, 2u, true, false>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+        } else {
+            if (spec.is_cnt8) scatter_walk_by_sched<32u, 2u, false, true>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+            else              scatter_walk_by_sched<32u, 2u, false, false>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+        }
+        return;
+    }
+    if (spec.ram_cell_stride == 16u) {
+        if (spec.is_cnt8) scatter_walk_by_sched<16u, 1u, false, true>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+        else              scatter_walk_by_sched<16u, 1u, false, false>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+        return;
+    }
+    if (spec.ram_cell_stride == 80u) {
+        if (spec.is_cnt8) scatter_walk_by_sched<80u, 8u, true, true>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+        else              scatter_walk_by_sched<80u, 8u, true, false>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+        return;
+    }
+    if (spec.is_pair3) {
+        if (spec.is_cnt8) scatter_walk_by_sched<48u, 4u, true, true>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+        else              scatter_walk_by_sched<48u, 4u, true, false>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+    } else {
+        if (spec.is_cnt8) scatter_walk_by_sched<48u, 4u, false, true>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+        else              scatter_walk_by_sched<48u, 4u, false, false>(dec, words, sub_tag, sub_cnt, prng_hi_odd, walk);
+    }
+}
+
+/* Flush deferred Z/2^128Z VTC and optional PinSketch syndromes for newly peeled keys [start_idx .. num_keys) in 16-lane SIMD */
+__attribute__((noinline)) static void flush_deferred_vtc_and_pinsketch(
+    ocelot_decoder_t* dec,
+    uint32_t start_idx) noexcept {
+    const uint32_t end_idx = dec->peeled_set.num_keys;
+    if (start_idx >= end_idx) return;
+
+    const uint32_t kb = dec->cfg.key_bytes;
+    const bool want_pin = (dec->cfg.flags & OCELOT_FLAG_PINSKETCH_D32) != 0u;
+    uint8_t plus_buf[16 * 32];
+    uint8_t minus_buf[16 * 32];
+    uint64_t wx0_buf[16];
+    uint32_t n_plus = 0u;
+    uint32_t n_minus = 0u;
+
+    auto flush_plus = [&]() noexcept {
+        dec->kt->prf_eval_batch(
+            &dec->prf_ctx, plus_buf, n_plus,
+            nullptr, nullptr, nullptr, want_pin ? wx0_buf : nullptr,
+            &dec->diff_vtc_lo, &dec->diff_vtc_hi, -1);
+        if (want_pin) {
+            dec->kt->gf64_pinsketch_accum_d32(wx0_buf, n_plus, dec->diff_pinsketch_odd);
+        }
+        n_plus = 0u;
+    };
+
+    auto flush_minus = [&]() noexcept {
+        dec->kt->prf_eval_batch(
+            &dec->prf_ctx, minus_buf, n_minus,
+            nullptr, nullptr, nullptr, want_pin ? wx0_buf : nullptr,
+            &dec->diff_vtc_lo, &dec->diff_vtc_hi, +1);
+        if (want_pin) {
+            dec->kt->gf64_pinsketch_accum_d32(wx0_buf, n_minus, dec->diff_pinsketch_odd);
+        }
+        n_minus = 0u;
+    };
+
+    for (uint32_t idx = start_idx; idx < end_idx; ++idx) {
+        const uint8_t* kp = dec->peeled_set.key_store + static_cast<size_t>(idx) * kb;
+        if (dec->peeled_signs[idx] > 0) {
+            memcpy(plus_buf + static_cast<size_t>(n_plus) * kb, kp, kb);
+            if (++n_plus == 16u) flush_plus();
+        } else {
+            memcpy(minus_buf + static_cast<size_t>(n_minus) * kb, kp, kb);
+            if (++n_minus == 16u) flush_minus();
+        }
+    }
+    if (n_plus > 0u) flush_plus();
+    if (n_minus > 0u) flush_minus();
+}
+
+/* Batch-solve up to 16 degree-1 singleton candidates via 16-way SIMD cube + Feistel + PRF + VisitedWalk! */
+__attribute__((noinline)) static ocelot_status_t try_peel_singleton_batch(
     ocelot_decoder_t* dec,
     const uint32_t* cell_ids,
     uint32_t n_cand) noexcept {
     const ProfileSpec& spec = dec->spec;
-    const uint32_t num_val_words = 1u + spec.upper_limbs;
+    const uint32_t kb = dec->cfg.key_bytes;
+    const uint32_t n_up = spec.upper_limbs;
+    const uint32_t num_val_words = 1u + n_up;
+    const bool want_global_s3 = (!spec.is_pair3) && ((dec->cfg.flags & OCELOT_FLAG_S3_ESCAPE) != 0u);
 
     uint32_t valid_c[16];
     int32_t  valid_cnt[16];
     uint32_t valid_ctag[16];
-    uint64_t s1_arr[16];
+    uint64_t wx0_arr[16];
+    uint64_t upper_arr[16][3];
     uint64_t s3_arr[16];
+    uint64_t mom_arr[16][3];
+    uint32_t m = 0u;
+
+    for (uint32_t i = 0; i < n_cand; ++i) {
+        const uint32_t c = cell_ids[i];
+        if (!bitmap_get(dec->rx_bitmap, c)) continue;
+        const uint8_t* cell = dec->diff_cells + static_cast<size_t>(c) * spec.ram_cell_stride;
+        const int32_t cnt = cell_effective_count(spec, cell);
+        if (cnt != 1 && cnt != -1) continue;
+
+        valid_c[m] = c;
+        valid_cnt[m] = cnt;
+        valid_ctag[m] = cell_tag32(spec, cell);
+        wx0_arr[m] = cell_word(cell, 0u);
+        for (uint32_t l = 0; l < n_up; ++l) {
+            upper_arr[m][l] = cell_word(cell, 1u + l);
+        }
+        if (spec.is_pair3) {
+            s3_arr[m] = cell_word(cell, num_val_words);
+            for (uint32_t l = 0; l < n_up; ++l) {
+                mom_arr[m][l] = cell_word(cell, num_val_words + 1u + l);
+            }
+        }
+        ++m;
+    }
+    if (m == 0u) return OCELOT_OK;
+
+    if (spec.is_pair3) {
+        uint64_t cube_chk[16];
+        uint8_t alg_ok[16];
+        dec->kt->gf64_cube_batch(wx0_arr, cube_chk, nullptr, m);
+        for (uint32_t j = 0; j < m; ++j) {
+            alg_ok[j] = (cube_chk[j] == s3_arr[j]) ? 1u : 0u;
+        }
+        for (uint32_t l = 0; l < n_up; ++l) {
+            uint64_t up_col[16], prod_col[16];
+            for (uint32_t j = 0; j < m; ++j) up_col[j] = upper_arr[j][l];
+            dec->kt->gf64_mul_batch(wx0_arr, up_col, prod_col, m);
+            for (uint32_t j = 0; j < m; ++j) {
+                if (prod_col[j] != mom_arr[j][l]) alg_ok[j] = 0u;
+            }
+        }
+        uint32_t w = 0u;
+        for (uint32_t j = 0; j < m; ++j) {
+            if (!alg_ok[j]) continue;
+            if (w != j) {
+                valid_c[w] = valid_c[j];
+                valid_cnt[w] = valid_cnt[j];
+                valid_ctag[w] = valid_ctag[j];
+                wx0_arr[w] = wx0_arr[j];
+                s3_arr[w] = s3_arr[j];
+                for (uint32_t l = 0; l < n_up; ++l) {
+                    upper_arr[w][l] = upper_arr[j][l];
+                    mom_arr[w][l] = mom_arr[j][l];
+                }
+            }
+            ++w;
+        }
+        m = w;
+        if (m == 0u) return OCELOT_OK;
+    }
+
+    uint8_t packed_keys[16 * 32];
+    uint8_t key_ok[16];
+    reconstruct_raw_keys_batch(dec, wx0_arr, upper_arr, m, packed_keys, key_ok);
+
+    uint32_t w = 0u;
+    for (uint32_t j = 0; j < m; ++j) {
+        if (!key_ok[j]) continue;
+        const uint8_t* kp = packed_keys + static_cast<size_t>(j) * kb;
+        if (dec->peeled_set.contains(kp)) continue;
+        if (dec->cfg.max_keys > 0u) {
+            const int32_t exp_sgn = dec->local_set.contains(kp) ? -1 : +1;
+            if (exp_sgn != valid_cnt[j]) continue;
+        }
+        if (w != j) {
+            memcpy(packed_keys + static_cast<size_t>(w) * kb, kp, kb);
+            valid_c[w] = valid_c[j];
+            valid_cnt[w] = valid_cnt[j];
+            valid_ctag[w] = valid_ctag[j];
+            wx0_arr[w] = wx0_arr[j];
+            if (spec.is_pair3) s3_arr[w] = s3_arr[j];
+            for (uint32_t l = 0; l < n_up; ++l) {
+                upper_arr[w][l] = upper_arr[j][l];
+                if (spec.is_pair3) mom_arr[w][l] = mom_arr[j][l];
+            }
+        }
+        ++w;
+    }
+    m = w;
+    if (m == 0u) return OCELOT_OK;
+
+    uint64_t plo[16], phi[16], wx0_chk[16];
+    uint32_t t32[16];
+    dec->kt->prf_eval_batch(&dec->prf_ctx, packed_keys, m, plo, phi, t32, wx0_chk, nullptr, nullptr, 0);
+
+    uint64_t global_cubes[16];
+    uint64_t global_moms[3][16];
+    if (want_global_s3) {
+        dec->kt->gf64_cube_batch(wx0_arr, global_cubes, nullptr, m);
+        for (uint32_t l = 0; l < n_up; ++l) {
+            uint64_t up_col[16];
+            for (uint32_t j = 0; j < m; ++j) up_col[j] = upper_arr[j][l];
+            dec->kt->gf64_mul_batch(wx0_arr, up_col, global_moms[l], m);
+        }
+    }
+
+    for (uint32_t j = 0; j < m; ++j) {
+        const uint32_t c = valid_c[j];
+        const int32_t sgn = valid_cnt[j];
+        const uint8_t* cell = dec->diff_cells + static_cast<size_t>(c) * spec.ram_cell_stride;
+        if (cell_effective_count(spec, cell) != sgn || cell_word(cell, 0u) != wx0_arr[j]) {
+            enqueue_cell_if_candidate(dec, c);
+            continue;
+        }
+        if (wx0_chk[j] != wx0_arr[j]) continue;
+        const uint32_t stag = (sgn > 0) ? t32[j] : (0u - t32[j]);
+        if (((stag ^ valid_ctag[j]) & spec.tag_mask) != 0u) continue;
+
+        const uint8_t* kp = packed_keys + static_cast<size_t>(j) * kb;
+        if (dec->peeled_set.contains(kp)) continue;
+
+        VisitedWalk walk;
+        if (!walk_and_check_hit(plo[j], phi[j], c, dec->cfg.max_cells, dec->sched_id, walk)) continue;
+
+        if (dec->peeled_set.num_keys >= dec->cfg.max_diff) return OCELOT_CAPACITY;
+        uint32_t p_idx = 0u;
+        const ocelot_status_t ins = dec->peeled_set.insert(kp, &p_idx);
+        if (ins != OCELOT_OK) return ins;
+        dec->peeled_signs[p_idx] = static_cast<int8_t>(sgn);
+
+        uint64_t words[8] = {};
+        words[0] = wx0_arr[j];
+        for (uint32_t l = 0; l < n_up; ++l) words[1u + l] = upper_arr[j][l];
+        if (spec.is_pair3) {
+            words[num_val_words] = s3_arr[j];
+            for (uint32_t l = 0; l < n_up; ++l) words[num_val_words + 1u + l] = mom_arr[j][l];
+        } else if (want_global_s3) {
+            dec->diff_s3[0] ^= global_cubes[j];
+            for (uint32_t l = 0; l < n_up; ++l) dec->diff_s3[1u + l] ^= global_moms[l][j];
+        }
+
+        scatter_peeled_key_from_walk(dec, words, sgn, phi[j], t32[j], walk);
+    }
+
+    return OCELOT_OK;
+}
+
+/* Batch-solve up to 24 degree-2 PAIR3 candidate cells (48 keys = 3x16 SIMD!) without discarding remaining pairs! */
+__attribute__((noinline)) static ocelot_status_t try_peel_pair3_batch(
+    ocelot_decoder_t* dec,
+    const uint32_t* cell_ids,
+    uint32_t n_cand) noexcept {
+    const ProfileSpec& spec = dec->spec;
+    const uint32_t kb = dec->cfg.key_bytes;
+    const uint32_t n_up = spec.upper_limbs;
+    const uint32_t num_val_words = 1u + n_up;
+
+    uint32_t valid_c[24];
+    int32_t  valid_cnt[24];
+    uint32_t valid_ctag[24];
+    uint64_t s1_arr[24];
+    uint64_t s3_arr[24];
     uint32_t m = 0u;
 
     for (uint32_t i = 0; i < n_cand; ++i) {
@@ -747,79 +1473,159 @@ static ocelot_status_t try_peel_pair3_batch(
     }
     if (m == 0u) return OCELOT_OK;
 
-    /* 1 Montgomery inversion for all `m` cells! */
-    uint64_t s1_inv[16], inv_scratch[16], s1_inv3[16], h_arr[16], u_arr[16];
-    uint8_t  as_valid[16];
-    gf64_batch_inv(s1_arr, s1_inv, inv_scratch, m);
-    dec->kt->gf64_cube_batch(s1_inv, s1_inv3, nullptr, m);
-    dec->kt->gf64_mul_batch(s3_arr, s1_inv3, h_arr, m);
+    uint64_t s1_inv[24], tmp_vec[24], h_arr[24], u_arr[24], a0_arr[24];
+    uint8_t  as_valid[24];
+    gf64_batch_inv_simd64(dec->kt, s1_arr, s1_inv, m);
+    dec->kt->gf64_cube_batch(s1_inv, tmp_vec, nullptr, m);
+    dec->kt->gf64_mul_batch(s3_arr, tmp_vec, h_arr, m);
     for (uint32_t j = 0; j < m; ++j) h_arr[j] ^= 1ULL;
     dec->kt->gf64_artin_schreier_batch(h_arr, u_arr, as_valid, m);
+    dec->kt->gf64_mul_batch(s1_arr, u_arr, a0_arr, m);
+
+    uint32_t pair_j[24];
+    uint64_t pair_s1_inv[24];
+    uint64_t cand_wx0[48];
+    uint64_t cand_upper[48][3];
+    uint32_t np = 0u;
 
     for (uint32_t j = 0; j < m; ++j) {
         if (!as_valid[j]) continue;
+        const uint64_t a0 = a0_arr[j];
+        const uint64_t b0 = a0 ^ s1_arr[j];
+        if (a0 == b0) continue;
+        pair_j[np] = j;
+        pair_s1_inv[np] = s1_inv[j];
+        cand_wx0[2u * np]      = (a0 < b0) ? a0 : b0;
+        cand_wx0[2u * np + 1u] = (a0 < b0) ? b0 : a0;
+        ++np;
+    }
+    if (np == 0u) return OCELOT_OK;
+
+    if (n_up > 0u) {
+        if (np == 1u || dec->kt->isa_id == OCELOT_ISA_SCALAR) {
+            for (uint32_t p = 0; p < np; ++p) {
+                const uint32_t j = pair_j[p];
+                const uint8_t* cell = dec->diff_cells + static_cast<size_t>(valid_c[j]) * spec.ram_cell_stride;
+                uint64_t delta[3], mom[3];
+                for (uint32_t l = 0; l < n_up; ++l) {
+                    delta[l] = cell_word(cell, 1u + l);
+                    mom[l] = cell_word(cell, num_val_words + 1u + l);
+                }
+                gf64_recover_upper_limbs(
+                    pair_s1_inv[p], cand_wx0[2u * p], cand_wx0[2u * p + 1u],
+                    delta, mom, n_up, cand_upper[2u * p], cand_upper[2u * p + 1u]);
+            }
+        } else {
+            uint64_t wxb_col[24], delta_col[24], mom_col[24], al_col[24];
+            for (uint32_t p = 0; p < np; ++p) wxb_col[p] = cand_wx0[2u * p + 1u];
+            for (uint32_t l = 0; l < n_up; ++l) {
+                for (uint32_t p = 0; p < np; ++p) {
+                    const uint8_t* cell = dec->diff_cells + static_cast<size_t>(valid_c[pair_j[p]]) * spec.ram_cell_stride;
+                    delta_col[p] = cell_word(cell, 1u + l);
+                    mom_col[p]   = cell_word(cell, num_val_words + 1u + l);
+                }
+                dec->kt->gf64_mul_batch(wxb_col, delta_col, tmp_vec, np);
+                for (uint32_t p = 0; p < np; ++p) tmp_vec[p] ^= mom_col[p];
+                dec->kt->gf64_mul_batch(tmp_vec, pair_s1_inv, al_col, np);
+                for (uint32_t p = 0; p < np; ++p) {
+                    cand_upper[2u * p][l]      = al_col[p];
+                    cand_upper[2u * p + 1u][l] = al_col[p] ^ delta_col[p];
+                }
+            }
+        }
+    }
+
+    uint8_t cand_raw[48 * 32];
+    uint8_t raw_ok[48];
+    reconstruct_raw_keys_batch(dec, cand_wx0, cand_upper, 2u * np, cand_raw, raw_ok);
+
+    /* Filter out invalid / duplicate / already-peeled pairs in-place before running 48-key SIMD verification PRF */
+    uint32_t np2 = 0u;
+    for (uint32_t p = 0; p < np; ++p) {
+        if (!raw_ok[2u * p] || !raw_ok[2u * p + 1u]) continue;
+        const uint8_t* ra = cand_raw + static_cast<size_t>(2u * p) * kb;
+        const uint8_t* rb = cand_raw + static_cast<size_t>(2u * p + 1u) * kb;
+        if (memcmp(ra, rb, kb) == 0) continue;
+        if (dec->peeled_set.contains(ra) || dec->peeled_set.contains(rb)) continue;
+        if (dec->cfg.max_keys > 0u) {
+            const int32_t sa = dec->local_set.contains(ra) ? -1 : +1;
+            const int32_t sb = dec->local_set.contains(rb) ? -1 : +1;
+            if (sa + sb != valid_cnt[pair_j[p]]) continue;
+        }
+        if (np2 != p) {
+            pair_j[np2] = pair_j[p];
+            cand_wx0[2u * np2]      = cand_wx0[2u * p];
+            cand_wx0[2u * np2 + 1u] = cand_wx0[2u * p + 1u];
+            for (uint32_t l = 0; l < n_up; ++l) {
+                cand_upper[2u * np2][l]      = cand_upper[2u * p][l];
+                cand_upper[2u * np2 + 1u][l] = cand_upper[2u * p + 1u][l];
+            }
+            memcpy(cand_raw + static_cast<size_t>(2u * np2) * kb, ra, kb);
+            memcpy(cand_raw + static_cast<size_t>(2u * np2 + 1u) * kb, rb, kb);
+        }
+        ++np2;
+    }
+    if (np2 == 0u) return OCELOT_OK;
+
+    uint64_t plo[48], phi[48], wx0_chk[48];
+    uint32_t t32[48];
+    dec->kt->prf_eval_batch(&dec->prf_ctx, cand_raw, 2u * np2, plo, phi, t32, wx0_chk, nullptr, nullptr, 0);
+
+    /* Precompute wx0_a^3 (and wx0_a * upper_a[l]) in 1 SIMD pass; root b gets wx0_b^3 = wx0_a^3 ^ s3 for FREE! */
+    uint64_t wxa_col[24], cube_a_col[24];
+    uint64_t mom_a_col[3][24];
+    for (uint32_t p = 0; p < np2; ++p) wxa_col[p] = cand_wx0[2u * p];
+    dec->kt->gf64_cube_batch(wxa_col, cube_a_col, nullptr, np2);
+    for (uint32_t l = 0; l < n_up; ++l) {
+        uint64_t upa_col[24];
+        for (uint32_t p = 0; p < np2; ++p) upa_col[p] = cand_upper[2u * p][l];
+        dec->kt->gf64_mul_batch(wxa_col, upa_col, mom_a_col[l], np2);
+    }
+
+    for (uint32_t p = 0; p < np2; ++p) {
+        const uint32_t j = pair_j[p];
         const uint32_t c = valid_c[j];
-        /* Re-check cell hasn't been modified by an earlier peel in this mini-batch! */
         const uint8_t* cell = dec->diff_cells + static_cast<size_t>(c) * spec.ram_cell_stride;
+
+        /* Re-check cell hasn't been modified by an earlier peel in this batch! */
         if (cell_word(cell, 0u) != s1_arr[j] ||
             cell_word(cell, num_val_words) != s3_arr[j] ||
             cell_effective_count(spec, cell) != valid_cnt[j]) {
-            /* Cell changed mid-batch -> re-enqueue so updated state is evaluated cleanly */
             enqueue_cell_if_candidate(dec, c);
             continue;
         }
 
-        const uint64_t a0 = gf64_mul(s1_arr[j], u_arr[j]);
-        const uint64_t b0 = a0 ^ s1_arr[j];
-        if (a0 == b0) continue;
-        const uint64_t wx0_a = (a0 < b0) ? a0 : b0;
-        const uint64_t wx0_b = (a0 < b0) ? b0 : a0;
+        const uint64_t wx0_a = cand_wx0[2u * p];
+        const uint64_t wx0_b = cand_wx0[2u * p + 1u];
+        if (wx0_chk[2u * p] != wx0_a || wx0_chk[2u * p + 1u] != wx0_b) continue;
 
-        uint64_t upper_a[3] = {0ULL, 0ULL, 0ULL};
-        uint64_t upper_b[3] = {0ULL, 0ULL, 0ULL};
-        if (spec.upper_limbs > 0u) {
-            uint64_t delta[3], mom[3];
-            for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
-                delta[l] = cell_word(cell, 1u + l);
-                mom[l] = cell_word(cell, num_val_words + 1u + l);
-            }
-            gf64_recover_upper_limbs(s1_inv[j], wx0_a, wx0_b, delta, mom, spec.upper_limbs, upper_a, upper_b);
-        }
-
-        uint8_t raw_pair[64];
-        uint8_t* raw_a = raw_pair;
-        uint8_t* raw_b = raw_pair + dec->cfg.key_bytes;
-        if (!reconstruct_raw_key(dec, wx0_a, upper_a, raw_a)) continue;
-        if (!reconstruct_raw_key(dec, wx0_b, upper_b, raw_b)) continue;
-        if (memcmp(raw_a, raw_b, dec->cfg.key_bytes) == 0) continue;
+        const uint8_t* raw_a = cand_raw + static_cast<size_t>(2u * p) * kb;
+        const uint8_t* raw_b = cand_raw + static_cast<size_t>(2u * p + 1u) * kb;
         if (dec->peeled_set.contains(raw_a) || dec->peeled_set.contains(raw_b)) continue;
-
-        uint64_t prng_lo[2] = {0ULL, 0ULL}, prng_hi[2] = {0ULL, 0ULL}, wx0_chk[2] = {0ULL, 0ULL};
-        uint32_t tag32[2] = {0u, 0u};
-        dec->kt->prf_eval_batch(
-            &dec->prf_ctx, raw_pair, 2u, prng_lo, prng_hi, tag32, wx0_chk, nullptr, nullptr, 0);
-        if (wx0_chk[0] != wx0_a || wx0_chk[1] != wx0_b) continue;
 
         const int32_t cnt = valid_cnt[j];
         const uint32_t ctag = valid_ctag[j];
+        const uint32_t ta = t32[2u * p];
+        const uint32_t tb = t32[2u * p + 1u];
         int32_t sign_a = 0, sign_b = 0;
+
         if (dec->cfg.max_keys > 0u) {
             sign_a = dec->local_set.contains(raw_a) ? -1 : +1;
             sign_b = dec->local_set.contains(raw_b) ? -1 : +1;
             if (sign_a + sign_b != cnt) continue;
-            const uint32_t stag_a = (sign_a > 0) ? tag32[0] : (0u - tag32[0]);
-            const uint32_t stag_b = (sign_b > 0) ? tag32[1] : (0u - tag32[1]);
+            const uint32_t stag_a = (sign_a > 0) ? ta : (0u - ta);
+            const uint32_t stag_b = (sign_b > 0) ? tb : (0u - tb);
             if ((((stag_a + stag_b) ^ ctag) & spec.tag_mask) != 0u) continue;
         } else {
             if (cnt == 2) {
                 sign_a = 1; sign_b = 1;
-                if ((((tag32[0] + tag32[1]) ^ ctag) & spec.tag_mask) != 0u) continue;
+                if ((((ta + tb) ^ ctag) & spec.tag_mask) != 0u) continue;
             } else if (cnt == -2) {
                 sign_a = -1; sign_b = -1;
-                if (((((0u - tag32[0]) + (0u - tag32[1])) ^ ctag) & spec.tag_mask) != 0u) continue;
+                if (((((0u - ta) + (0u - tb)) ^ ctag) & spec.tag_mask) != 0u) continue;
             } else {
-                const uint32_t dab = (tag32[0] - tag32[1]) & spec.tag_mask;
-                const uint32_t dba = (tag32[1] - tag32[0]) & spec.tag_mask;
+                const uint32_t dab = (ta - tb) & spec.tag_mask;
+                const uint32_t dba = (tb - ta) & spec.tag_mask;
                 if (dab == ctag && dba != ctag) {
                     sign_a = 1; sign_b = -1;
                 } else if (dba == ctag && dab != ctag) {
@@ -830,29 +1636,44 @@ static ocelot_status_t try_peel_pair3_batch(
             }
         }
 
-        if (!ocelot_item_hits_cell(prng_lo[0], prng_hi[0], c, dec->sched_id)) continue;
-        if (!ocelot_item_hits_cell(prng_lo[1], prng_hi[1], c, dec->sched_id)) continue;
+        VisitedWalk walk_a, walk_b;
+        if (!walk_and_check_hit(plo[2u * p],      phi[2u * p],      c, dec->cfg.max_cells, dec->sched_id, walk_a)) continue;
+        if (!walk_and_check_hit(plo[2u * p + 1u], phi[2u * p + 1u], c, dec->cfg.max_cells, dec->sched_id, walk_b)) continue;
 
         if (dec->cfg.max_diff < 2u || dec->peeled_set.num_keys > dec->cfg.max_diff - 2u) {
             return OCELOT_CAPACITY;
         }
 
-        uint64_t va_lo = 0ULL, va_hi = 0ULL, vb_lo = 0ULL, vb_hi = 0ULL;
-        dec->kt->prf_eval_batch(&dec->prf_ctx, raw_a, 1u, nullptr, nullptr, nullptr, nullptr, &va_lo, &va_hi, +1);
-        dec->kt->prf_eval_batch(&dec->prf_ctx, raw_b, 1u, nullptr, nullptr, nullptr, nullptr, &vb_lo, &vb_hi, +1);
-
-        const ocelot_status_t st_a = apply_peeled_key(
-            dec, raw_a, sign_a, prng_lo[0], prng_hi[0], tag32[0], wx0_a, va_lo, va_hi);
-        if (st_a != OCELOT_OK) return st_a;
-        const ocelot_status_t st_b = apply_peeled_key(
-            dec, raw_b, sign_b, prng_lo[1], prng_hi[1], tag32[1], wx0_b, vb_lo, vb_hi);
-        if (st_b != OCELOT_OK) return st_b;
-        /* Break back to priority singleton queue immediately whenever a pair peels! */
-        for (uint32_t rem = j + 1u; rem < m; ++rem) {
-            enqueue_cell_if_candidate(dec, valid_c[rem]);
+        uint64_t cell_moms[3] = {0ULL, 0ULL, 0ULL};
+        for (uint32_t l = 0; l < n_up; ++l) {
+            cell_moms[l] = cell_word(cell, num_val_words + 1u + l);
         }
-        break;
+
+        uint32_t idx_a = 0u, idx_b = 0u;
+        const ocelot_status_t ins_a = dec->peeled_set.insert(raw_a, &idx_a);
+        if (ins_a != OCELOT_OK) return ins_a;
+        dec->peeled_signs[idx_a] = static_cast<int8_t>(sign_a);
+
+        const ocelot_status_t ins_b = dec->peeled_set.insert(raw_b, &idx_b);
+        if (ins_b != OCELOT_OK) return ins_b;
+        dec->peeled_signs[idx_b] = static_cast<int8_t>(sign_b);
+
+        uint64_t words_a[8] = {}, words_b[8] = {};
+        words_a[0] = wx0_a;
+        words_b[0] = wx0_b;
+        words_a[num_val_words] = cube_a_col[p];
+        words_b[num_val_words] = cube_a_col[p] ^ s3_arr[j];
+        for (uint32_t l = 0; l < n_up; ++l) {
+            words_a[1u + l] = cand_upper[2u * p][l];
+            words_b[1u + l] = cand_upper[2u * p + 1u][l];
+            words_a[num_val_words + 1u + l] = mom_a_col[l][p];
+            words_b[num_val_words + 1u + l] = mom_a_col[l][p] ^ cell_moms[l];
+        }
+
+        scatter_peeled_key_from_walk(dec, words_a, sign_a, phi[2u * p],      ta, walk_a);
+        scatter_peeled_key_from_walk(dec, words_b, sign_b, phi[2u * p + 1u], tb, walk_b);
     }
+
     return OCELOT_OK;
 }
 
@@ -1489,24 +2310,32 @@ ocelot_status_t ocelot_decoder_step_peel(ocelot_decoder_t *decoder, uint32_t pop
     if (decoder->capacity_exceeded) return OCELOT_CAPACITY;
     decoder->peel_started = true;
 
+    const uint32_t vtc_start_idx = decoder->peeled_set.num_keys;
     uint32_t pops = 0u;
     while (pops < pop_budget) {
         if (decoder->q_head != decoder->q_tail) {
-            /* Priority 0: O(1) degree-1 singletons (0 GF(2^64) inversions!) */
-            const uint32_t c = decoder->peel_queue[decoder->q_head];
-            decoder->q_head = (decoder->q_head + 1u) & (decoder->q_cap - 1u);
-            ocelot::bitmap_clear(decoder->in_queue_bitmap, c);
-            ++pops;
-            const ocelot_status_t pst = ocelot::try_peel_one_cell(decoder, c);
+            /* Priority 0: Batch up to 16 degree-1 singletons through 16-way SIMD PRF & VisitedWalk! */
+            uint32_t batch_s[16];
+            uint32_t ns = 0u;
+            const uint32_t max_s = ((pop_budget - pops) < 16u) ? (pop_budget - pops) : 16u;
+            while (decoder->q_head != decoder->q_tail && ns < max_s) {
+                const uint32_t c = decoder->peel_queue[decoder->q_head];
+                decoder->q_head = (decoder->q_head + 1u) & (decoder->q_cap - 1u);
+                ocelot::bitmap_clear(decoder->in_queue_bitmap, c);
+                batch_s[ns++] = c;
+            }
+            pops += ns;
+            const ocelot_status_t pst = ocelot::try_peel_singleton_batch(decoder, batch_s, ns);
             if (pst != OCELOT_OK) {
+                ocelot::flush_deferred_vtc_and_pinsketch(decoder, vtc_start_idx);
                 if (pst == OCELOT_CAPACITY) decoder->capacity_exceeded = true;
                 return pst;
             }
         } else if (decoder->pq_head != decoder->pq_tail) {
-            /* Priority 1: Batch up to 16 degree-2 PAIR3 candidates through 1 Montgomery inversion! */
-            uint32_t batch_c[16];
+            /* Priority 1: Batch up to 24 degree-2 PAIR3 candidates (48 keys) through 8-lane SIMD Montgomery + 16-lane PRF! */
+            uint32_t batch_c[24];
             uint32_t nb = 0u;
-            const uint32_t max_b = ((pop_budget - pops) < 16u) ? (pop_budget - pops) : 16u;
+            const uint32_t max_b = ((pop_budget - pops) < 24u) ? (pop_budget - pops) : 24u;
             while (decoder->pq_head != decoder->pq_tail && nb < max_b) {
                 const uint32_t c = decoder->pair_queue[decoder->pq_head];
                 decoder->pq_head = (decoder->pq_head + 1u) & (decoder->q_cap - 1u);
@@ -1516,6 +2345,7 @@ ocelot_status_t ocelot_decoder_step_peel(ocelot_decoder_t *decoder, uint32_t pop
             pops += nb;
             const ocelot_status_t pst = ocelot::try_peel_pair3_batch(decoder, batch_c, nb);
             if (pst != OCELOT_OK) {
+                ocelot::flush_deferred_vtc_and_pinsketch(decoder, vtc_start_idx);
                 if (pst == OCELOT_CAPACITY) decoder->capacity_exceeded = true;
                 return pst;
             }
@@ -1523,6 +2353,8 @@ ocelot_status_t ocelot_decoder_step_peel(ocelot_decoder_t *decoder, uint32_t pop
             break;
         }
     }
+
+    ocelot::flush_deferred_vtc_and_pinsketch(decoder, vtc_start_idx);
 
     if (decoder->q_head != decoder->q_tail || decoder->pq_head != decoder->pq_tail) {
         return OCELOT_MORE_WORK;

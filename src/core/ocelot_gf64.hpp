@@ -63,22 +63,25 @@ static inline void core_vtc128_accum(
     }
 }
 
-/* Portable slice-by-4 GF(2^64) multiply mod (T^64 + T^4 + T^3 + T + 1) */
+inline constexpr uint8_t kGf64Mul16TopNib[16] = {
+    0x00u, 0x1Bu, 0x36u, 0x2Du, 0x6Cu, 0x77u, 0x5Au, 0x41u,
+    0xD8u, 0xC3u, 0xEEu, 0xF5u, 0xB4u, 0xAFu, 0x82u, 0x99u
+};
+
+/* Portable branchless 16-nibble slice-by-4 GF(2^64) multiply mod (T^64 + T^4 + T^3 + T + 1) */
 static inline uint64_t gf64_mul(uint64_t a, uint64_t b) noexcept {
     uint64_t tbl[16];
     tbl[0] = 0ULL;
     tbl[1] = a;
     for (unsigned i = 2; i < 16; i += 2) {
         const uint64_t half = tbl[i >> 1];
-        tbl[i] = (half << 1) ^ ((half >> 63) ? kGf64PolyLow : 0ULL);
+        const uint64_t mask = 0ULL - (half >> 63);
+        tbl[i] = (half << 1) ^ (mask & kGf64PolyLow);
         tbl[i + 1] = tbl[i] ^ a;
     }
-    uint64_t acc = 0ULL;
-    for (int nib = 15; nib >= 0; --nib) {
-        for (int s = 0; s < 4; ++s) {
-            acc = (acc << 1) ^ ((acc >> 63) ? kGf64PolyLow : 0ULL);
-        }
-        acc ^= tbl[(b >> (nib * 4)) & 0xFu];
+    uint64_t acc = tbl[(b >> 60) & 0xFu];
+    for (int shift = 56; shift >= 0; shift -= 4) {
+        acc = (acc << 4) ^ static_cast<uint64_t>(kGf64Mul16TopNib[acc >> 60]) ^ tbl[(b >> shift) & 0xFu];
     }
     return acc;
 }
@@ -165,6 +168,55 @@ static inline uint64_t gf64_inv(uint64_t a) noexcept {
     const uint64_t a63 = gf64_mul(t, a1);         /* 2^63 - 1 (63 ones) */
 
     return gf64_sq(a63);                          /* 2^64 - 2 */
+}
+
+/* Kernel-accelerated single GF(2^64) inversion via Itoh-Tsujii + kt->gf64_mul_batch */
+static inline uint64_t gf64_inv_hw(const OcelotKernelTable* kt, uint64_t a) noexcept {
+    if (a == 0ULL) return 0ULL;
+    if (kt->isa_id == OCELOT_ISA_SCALAR) return gf64_inv(a);
+
+    auto mul1 = [kt](uint64_t x, uint64_t y) noexcept -> uint64_t {
+        uint64_t out = 0ULL;
+        kt->gf64_mul_batch(&x, &y, &out, 1u);
+        return out;
+    };
+
+    const uint64_t a1 = a;
+    uint64_t t = gf64_sq(a1);
+    const uint64_t a2 = mul1(t, a1);
+
+    t = gf64_sq(a2);
+    const uint64_t a3 = mul1(t, a1);
+
+    t = a3;
+    for (int i = 0; i < 3; ++i) t = gf64_sq(t);
+    const uint64_t a6 = mul1(t, a3);
+
+    t = gf64_sq(a6);
+    const uint64_t a7 = mul1(t, a1);
+
+    t = a7;
+    for (int i = 0; i < 7; ++i) t = gf64_sq(t);
+    const uint64_t a14 = mul1(t, a7);
+
+    t = gf64_sq(a14);
+    const uint64_t a15 = mul1(t, a1);
+
+    t = a15;
+    for (int i = 0; i < 15; ++i) t = gf64_sq(t);
+    const uint64_t a30 = mul1(t, a15);
+
+    t = gf64_sq(a30);
+    const uint64_t a31 = mul1(t, a1);
+
+    t = a31;
+    for (int i = 0; i < 31; ++i) t = gf64_sq(t);
+    const uint64_t a62 = mul1(t, a31);
+
+    t = gf64_sq(a62);
+    const uint64_t a63 = mul1(t, a1);
+
+    return gf64_sq(a63);
 }
 
 /* Montgomery batch inversion in caller scratch (handles 0 entries cleanly by skipping them) */
