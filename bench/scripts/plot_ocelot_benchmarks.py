@@ -813,7 +813,7 @@ def plot_profiles(
     vals_d = [m["sub3_ms"] for m in mets_d]
     bars_d = ax_d.barh(y_d, vals_d, height=0.52, color=[c for _, _, c, _ in crdt_items], edgecolor=C_EDGE, linewidth=0.75)
     ax_d.set_xscale("log")
-    ax_d.set_xlim(1.0, max(vals_d) * 20.0)
+    ax_d.set_xlim(min(1.0, min(vals_d) * 0.4), max(vals_d) * 20.0)
     ax_d.xaxis.set_major_formatter(ticker.FuncFormatter(lambda v, _: f"{v:g}"))
     ax_d.set_yticks(y_d)
     ax_d.set_yticklabels([lbl for lbl, _, _, _ in crdt_items], fontsize=8.5)
