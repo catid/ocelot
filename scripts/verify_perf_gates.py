@@ -65,8 +65,10 @@ import pathlib
 import re
 import shutil
 import statistics
+import platform
 import subprocess
 import sys
+import tomllib
 from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 
 
@@ -216,6 +218,25 @@ DOCUMENTED_CORE_ALGORITHMS: Tuple[str, ...] = (
     "ocelot_accum_keys_into_sketch",
     "try_vtc_and_commit",
 )
+
+CORE_ALGORITHM_PARAM_REGEX: Dict[str, re.Pattern[str]] = {
+    "ocelot_prf_ctx_init": re.compile(r"^PNS_12OcelotPrfCtxEPKhS3_jjj$"),
+    "ocelot_resolve_schedule": re.compile(r"^(?:NS_)?16ocelot_profile_tj$"),
+    "ocelot_next_cell": re.compile(r"^j[my]j$"),
+    "ocelot_item_hits_cell": re.compile(r"^[my]{2}jj$"),
+    "gf64_inv": re.compile(r"^[my]$"),
+    "gf64_batch_inv": re.compile(r"^PK[my]P[my]S2_[my]$"),
+    "gf64_solve_pair3_lane0": re.compile(r"^PKNS_17OcelotKernelTableE[my]{2}R[my]S3_S3_$"),
+    "gf64_recover_upper_limbs": re.compile(r"^[my]{3}PK[my]S1_jP[my]S2_$"),
+    "core_vtc128_accum": re.compile(r"^R[my]S0_[my]{2}i$"),
+    "ocelot_pinsketch_solve_d32": re.compile(r"^PKNS_17OcelotKernelTableEPK[my]P[my]Rj$"),
+    "ocelot_pack_cells_to_wire": re.compile(r"^RKNS_11ProfileSpecEPKhjPh$"),
+    "ocelot_unpack_and_accum_wire_cells": re.compile(r"^RKNS_11ProfileSpecEPKhjPh$"),
+    "ocelot_accum_keys_into_sketch": re.compile(
+        r"^PKNS_12OcelotPrfCtxEPKNS_17OcelotKernelTableERKNS_11ProfileSpecEjjjPKv[my]iPhR[my]SC_P[my]SD_SD_jPNS_10SlabCursorE$"
+    ),
+    "try_vtc_and_commit": re.compile(r"^P(?:NS_)?16ocelot_decoder_t$"),
+}
 
 VALID_OCELOT_PAIR3_MODES: Set[str] = {
     "pair3_aes",
@@ -977,33 +998,86 @@ def _iter_cmake_commands(cm_clean: str) -> List[Tuple[str, str]]:
     return cmds
 
 
-def _split_cmake_tokens(args_str: str) -> List[str]:
-    return [
-        m.group(0)
-        for m in re.finditer(r'"(?:\\.|[^"\\])*"|\[(=*)\[.*?\]\1\]|[()]|[^\s()"#]+', args_str, re.DOTALL)
-    ]
+def _split_cmake_raw_tokens(args_str: str) -> List[Tuple[str, bool]]:
+    """Return `(token_text_unquoted, was_quoted)` pairs."""
+    out: List[Tuple[str, bool]] = []
+    for m in re.finditer(r'"((?:\\.|[^"\\])*)"|\[(=*)\[(.*?)\]\2\]|([()])|([^\s()"#]+)', args_str, re.DOTALL):
+        q_txt, _eq, br_txt, paren_tok, bare_tok = m.groups()
+        if q_txt is not None:
+            out.append((q_txt, True))
+        elif br_txt is not None:
+            out.append((br_txt, True))
+        elif paren_tok is not None:
+            out.append((paren_tok, False))
+        elif bare_tok is not None:
+            out.append((bare_tok, False))
+    return out
 
 
 _CMAKE_FALSE_LITERALS: Set[str] = {"0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND", ""}
 _CMAKE_TRUE_LITERALS: Set[str] = {"1", "ON", "YES", "TRUE", "Y"}
+_CMAKE_VAR_REF_RE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
 
 
-def _eval_cmake_const_bool(cond_str: str, cmake_vars: Dict[str, str]) -> Optional[bool]:
-    toks = [
-        (t[1:-1] if (len(t) >= 2 and t[0] == '"' and t[-1] == '"') else t)
-        for t in _split_cmake_tokens(cond_str)
-    ]
-    if not toks:
+def _expand_cmake_args(args_str: str, env: Dict[str, List[str]]) -> List[str]:
+    expanded: List[str] = []
+    for raw_tok, was_quoted in _split_cmake_raw_tokens(args_str):
+        if raw_tok in ("(", ")") and not was_quoted:
+            expanded.append(raw_tok)
+            continue
+        if not was_quoted and _CMAKE_VAR_REF_RE.fullmatch(raw_tok):
+            vname = raw_tok[2:-1]
+            expanded.extend(env.get(vname, []))
+            continue
+
+        def _sub(m: re.Match[str]) -> str:
+            vn = m.group(1)
+            if vn == "CMAKE_CURRENT_SOURCE_DIR":
+                return "__SRC_ROOT__"
+            return ";".join(env.get(vn, []))
+
+        val = _CMAKE_VAR_REF_RE.sub(_sub, raw_tok)
+        if was_quoted:
+            expanded.append(val)
+        else:
+            for part in val.split(";"):
+                if part != "":
+                    expanded.append(part)
+    return expanded
+
+
+def _eval_cmake_cond(cond_str: str, env: Dict[str, List[str]], fs: FSView) -> Optional[bool]:
+    raw_pairs = _split_cmake_raw_tokens(cond_str)
+    if not raw_pairs:
         return False
 
-    def eval_slice(ts: List[str]) -> Optional[bool]:
-        while len(ts) >= 2 and ts[0] == "(" and ts[-1] == ")":
+    toks: List[Tuple[str, bool]] = []
+    for raw_tok, was_q in raw_pairs:
+        def _sub(m: re.Match[str]) -> str:
+            vn = m.group(1)
+            if vn == "CMAKE_CURRENT_SOURCE_DIR":
+                return "__SRC_ROOT__"
+            return ";".join(env.get(vn, []))
+        if was_q or "${" in raw_tok:
+            toks.append((_CMAKE_VAR_REF_RE.sub(_sub, raw_tok), True))
+        else:
+            toks.append((raw_tok, False))
+
+    def resolve_operand(tk: str, is_q: bool) -> str:
+        if is_q:
+            return tk
+        if tk in env:
+            return ";".join(env[tk])
+        return tk
+
+    def eval_slice(ts: List[Tuple[str, bool]]) -> Optional[bool]:
+        while len(ts) >= 2 and ts[0] == ("(", False) and ts[-1] == (")", False):
             d = 0
             balanced = True
-            for idx, tk in enumerate(ts):
-                if tk == "(":
+            for idx, (tk, iq) in enumerate(ts):
+                if not iq and tk == "(":
                     d += 1
-                elif tk == ")":
+                elif not iq and tk == ")":
                     d -= 1
                     if d == 0 and idx < len(ts) - 1:
                         balanced = False
@@ -1015,12 +1089,12 @@ def _eval_cmake_const_bool(cond_str: str, cmake_vars: Dict[str, str]) -> Optiona
         if not ts:
             return False
         d = 0
-        for idx, tk in enumerate(ts):
-            if tk == "(":
+        for idx, (tk, iq) in enumerate(ts):
+            if not iq and tk == "(":
                 d += 1
-            elif tk == ")":
+            elif not iq and tk == ")":
                 d -= 1
-            elif d == 0 and tk.upper() == "OR":
+            elif d == 0 and not iq and tk.upper() == "OR":
                 lv = eval_slice(ts[:idx])
                 rv = eval_slice(ts[idx + 1 :])
                 if lv is True or rv is True:
@@ -1029,12 +1103,12 @@ def _eval_cmake_const_bool(cond_str: str, cmake_vars: Dict[str, str]) -> Optiona
                     return False
                 return None
         d = 0
-        for idx, tk in enumerate(ts):
-            if tk == "(":
+        for idx, (tk, iq) in enumerate(ts):
+            if not iq and tk == "(":
                 d += 1
-            elif tk == ")":
+            elif not iq and tk == ")":
                 d -= 1
-            elif d == 0 and tk.upper() == "AND":
+            elif d == 0 and not iq and tk.upper() == "AND":
                 lv = eval_slice(ts[:idx])
                 rv = eval_slice(ts[idx + 1 :])
                 if lv is False or rv is False:
@@ -1042,35 +1116,59 @@ def _eval_cmake_const_bool(cond_str: str, cmake_vars: Dict[str, str]) -> Optiona
                 if lv is True and rv is True:
                     return True
                 return None
-        if ts[0].upper() == "NOT" and len(ts) >= 2:
+        if not ts[0][1] and ts[0][0].upper() == "NOT" and len(ts) >= 2:
             sub = eval_slice(ts[1:])
             return (not sub) if sub is not None else None
+        if len(ts) == 2 and not ts[0][1] and ts[0][0].upper() == "EXISTS":
+            p = ts[1][0].replace("\\", "/")
+            if p.startswith("__SRC_ROOT__/"):
+                p = p[len("__SRC_ROOT__/") :]
+            p = p.lstrip("./")
+            return fs.exists(p)
+        if len(ts) == 2 and not ts[0][1] and ts[0][0].upper() == "TARGET":
+            return None
+        if len(ts) == 3 and not ts[1][1]:
+            op = ts[1][0].upper()
+            lhs = resolve_operand(ts[0][0], ts[0][1])
+            rhs = resolve_operand(ts[2][0], ts[2][1])
+            if op == "STREQUAL":
+                return lhs == rhs
+            if op == "MATCHES":
+                try:
+                    return re.search(rhs, lhs) is not None
+                except re.error:
+                    return False
         if len(ts) == 1:
-            tk = ts[0]
+            tk, iq = ts[0]
+            if not iq and tk in env:
+                joined = ";".join(env[tk])
+                vup = joined.upper()
+                if vup in _CMAKE_FALSE_LITERALS or vup.endswith("-NOTFOUND"):
+                    return False
+                return True
             up = tk.upper()
             if up in _CMAKE_FALSE_LITERALS or up.endswith("-NOTFOUND"):
                 return False
             if up in _CMAKE_TRUE_LITERALS or re.fullmatch(r"[1-9]\d*", tk):
                 return True
-            if tk in cmake_vars:
-                vup = cmake_vars[tk].upper()
-                if vup in _CMAKE_FALSE_LITERALS or vup.endswith("-NOTFOUND"):
-                    return False
-                if vup in _CMAKE_TRUE_LITERALS or re.fullmatch(r"[1-9]\d*", cmake_vars[tk]):
-                    return True
-            return None
+            if not iq:
+                # Unset bare variable identifier in CMake `if(VAR)` evaluates to FALSE!
+                return False
+            return True
         return None
 
     return eval_slice(toks)
 
 
-def _is_allowed_simd_guard(isa_suffix: str, guard_conds: List[str], cmake_vars: Dict[str, str]) -> bool:
+def _is_allowed_simd_guard(isa_suffix: str, guard_conds: List[str], env: Dict[str, List[str]]) -> bool:
     for gc in guard_conds:
         if gc.startswith("NEG:"):
             raw = gc[4:].strip()
             if "CMAKE_SYSTEM_PROCESSOR" in raw:
                 continue
             return False
+        if gc.strip().upper().startswith("EXISTS "):
+            continue
         if isa_suffix in ("ssse3", "avx2", "avx2_gfni", "avx512", "avx512_gfni_vaes"):
             if not ("CMAKE_SYSTEM_PROCESSOR" in gc and "x86_64" in gc):
                 return False
@@ -1080,7 +1178,7 @@ def _is_allowed_simd_guard(isa_suffix: str, guard_conds: List[str], cmake_vars: 
         elif isa_suffix == "wasm_simd128":
             if "CMAKE_SYSTEM_PROCESSOR" in gc and ("wasm" in gc.lower() or "EMSCRIPTEN" in gc):
                 continue
-            if gc.strip() == "OCELOT_ENABLE_WASM_SIMD128" and cmake_vars.get("OCELOT_ENABLE_WASM_SIMD128", "").upper() == "ON":
+            if gc.strip() == "OCELOT_ENABLE_WASM_SIMD128" and ";".join(env.get("OCELOT_ENABLE_WASM_SIMD128", [])).upper() == "ON":
                 continue
             return False
         else:
@@ -1088,209 +1186,475 @@ def _is_allowed_simd_guard(isa_suffix: str, guard_conds: List[str], cmake_vars: 
     return True
 
 
-def parse_cmake_build_graph(raw_cmake: str, fs: FSView) -> Tuple[List[str], List[str], List[str], Set[str], List[str]]:
+def _parse_cmake_ast(cmds: List[Tuple[str, str]], errs: List[str]) -> List[Any]:
+    pos = 0
+    n = len(cmds)
+
+    def parse_until(stop_cmds: Set[str]) -> Tuple[List[Any], Optional[Tuple[str, str]]]:
+        nonlocal pos
+        nodes: List[Any] = []
+        while pos < n:
+            cmd, args = cmds[pos]
+            if cmd in stop_cmds:
+                pos += 1
+                return nodes, (cmd, args)
+            pos += 1
+            if cmd in ("macro", "function"):
+                end_kw = "endmacro" if cmd == "macro" else "endfunction"
+                body, term = parse_until({end_kw})
+                if term is None:
+                    errs.append(f"S4: unclosed {cmd}() in CMakeLists.txt")
+                nodes.append(("macro", args, body))
+            elif cmd == "foreach":
+                body, term = parse_until({"endforeach"})
+                if term is None:
+                    errs.append("S4: unclosed foreach() in CMakeLists.txt")
+                nodes.append(("foreach", args, body))
+            elif cmd == "if":
+                branches: List[Tuple[Optional[str], List[Any]]] = []
+                cur_cond: Optional[str] = args
+                seen_else = False
+                while True:
+                    b_nodes, term = parse_until({"elseif", "else", "endif"})
+                    branches.append((cur_cond, b_nodes))
+                    if term is None:
+                        errs.append("S4: unclosed if() block in CMakeLists.txt")
+                        break
+                    t_cmd, t_args = term
+                    if t_cmd == "endif":
+                        break
+                    if t_cmd == "elseif":
+                        if seen_else:
+                            errs.append("S4: elseif() after else() in CMakeLists.txt")
+                        cur_cond = t_args
+                    elif t_cmd == "else":
+                        if seen_else:
+                            errs.append("S4: duplicate else() in CMakeLists.txt")
+                        seen_else = True
+                        cur_cond = None
+                nodes.append(("if", branches))
+            elif cmd in ("elseif", "else", "endif", "endforeach", "endmacro", "endfunction"):
+                errs.append(f"S4: unmatched {cmd}() in CMakeLists.txt")
+            else:
+                nodes.append(("cmd", cmd, args))
+        return nodes, None
+
+    top_nodes, _ = parse_until(set())
+    return top_nodes
+
+
+def _subst_macro_text(text: str, param_map: Dict[str, str]) -> str:
+    def _rep(m: re.Match[str]) -> str:
+        k = m.group(1)
+        return param_map[k] if k in param_map else m.group(0)
+    return _CMAKE_VAR_REF_RE.sub(_rep, text)
+
+
+def _clone_macro_ast(nodes: List[Any], param_map: Dict[str, str]) -> List[Any]:
+    out: List[Any] = []
+    for nd in nodes:
+        kind = nd[0]
+        if kind == "cmd":
+            out.append(("cmd", nd[1], _subst_macro_text(nd[2], param_map)))
+        elif kind == "foreach":
+            out.append(("foreach", _subst_macro_text(nd[1], param_map), _clone_macro_ast(nd[2], param_map)))
+        elif kind == "if":
+            new_br = [
+                (None if c is None else _subst_macro_text(c, param_map), _clone_macro_ast(b, param_map))
+                for c, b in nd[1]
+            ]
+            out.append(("if", new_br))
+    return out
+
+
+def parse_cmake_build_graph(
+    raw_cmake: str,
+    fs: FSView,
+) -> Tuple[List[str], List[str], List[str], Set[str], Dict[str, Tuple[str, ...]], List[str]]:
+    """
+    Execute `CMakeLists.txt` faithfully across all 3 target architectures (`x86_64`, `aarch64`, `wasm32`)
+    with full stateful variable/list evaluation (`set`, `option`, `unset`, `list(APPEND/REMOVE_ITEM/...)`),
+    `foreach` unrolling, `macro` expansion (incl. macro-body `if(FALSE)`), and `PRIVATE`/`PUBLIC` vs `INTERFACE`
+    target scopes.
+    """
     cm_clean, errs = strip_cmake_comments(raw_cmake)
     cmds = _iter_cmake_commands(cm_clean)
+    ast_nodes = _parse_cmake_ast(cmds, errs)
 
-    cmake_vars: Dict[str, str] = {}
-    if_stack: List[Tuple[bool, bool, List[str]]] = []
-    in_macro: Optional[str] = None
-    macro_cmds: Dict[str, List[Tuple[str, str]]] = {}
+    def simulate_arch(proc: str, extra_seed: Dict[str, List[str]], collect_top_errs: bool) -> Dict[str, Any]:
+        env: Dict[str, List[str]] = {
+            "CMAKE_CXX_COMPILER_ID": ["GNU"],
+            "CMAKE_C_COMPILER_ID": ["GNU"],
+            "CMAKE_SYSTEM_PROCESSOR": [proc],
+            "CMAKE_SYSTEM_NAME": ["Linux"],
+            **extra_seed,
+        }
+        macros: Dict[str, Tuple[List[str], List[Any]]] = {}
+        object_target_sources: Dict[str, List[str]] = {}
+        target_private_defs: Dict[str, List[str]] = {}
+        target_interface_only_defs: Dict[str, List[str]] = {}
+        target_private_opts: Dict[str, List[str]] = {}
+        static_lib_objects: Set[str] = set()
+        shared_lib_objects: Set[str] = set()
+        has_static_ocelot = False
+        has_shared_ocelot = False
+        pgo_default_off = False
+        simd_call_records: Dict[str, Tuple[str, str]] = {}
 
-    pgo_default_off = False
-    active_flag_text_parts: List[str] = []
-    core_candidates: List[str] = []
-    scalar_in_core: List[str] = []
-    kernel_candidates: List[str] = []
-    simd_tu_defs: Dict[str, str] = {}
-    has_core_obj_target = False
-    has_dispatch_defs_wired = False
-    has_lib_obj_targets_wired = False
-    neon_v80_seen_clean = False
+        def record_err(msg: str) -> None:
+            if collect_top_errs or msg not in errs:
+                errs.append(msg)
 
-    def _stack_reachable() -> bool:
-        return all(frame[0] for frame in if_stack)
+        def exec_nodes(nodes: List[Any], guard_chain: List[str], top_level: bool) -> None:
+            nonlocal pgo_default_off, has_static_ocelot, has_shared_ocelot
+            for nd in nodes:
+                kind = nd[0]
+                if kind == "macro":
+                    hdr_toks = [t for t, _ in _split_cmake_raw_tokens(nd[1])]
+                    if hdr_toks:
+                        macros[hdr_toks[0].lower()] = (hdr_toks[1:], nd[2])
+                    continue
 
-    def _active_guards() -> List[str]:
-        out: List[str] = []
-        for _, _, chain in if_stack:
-            out.extend(chain)
-        return out
+                if kind == "if":
+                    prior_always_true = False
+                    neg_accum: List[str] = []
+                    for b_cond, b_body in nd[1]:
+                        if prior_always_true:
+                            continue
+                        if b_cond is None:
+                            exec_nodes(b_body, guard_chain + neg_accum, False)
+                            prior_always_true = True
+                        else:
+                            ev = _eval_cmake_cond(b_cond, env, fs)
+                            if ev is not False:
+                                exec_nodes(b_body, guard_chain + neg_accum + [b_cond.strip()], False)
+                            if ev is True:
+                                prior_always_true = True
+                            neg_accum.append(f"NEG:{b_cond.strip()}")
+                    continue
 
-    for cmd, args in cmds:
-        if cmd in ("macro", "function"):
-            toks = _split_cmake_tokens(args)
-            mname = toks[0].lower() if toks else ""
-            in_macro = mname
-            macro_cmds[mname] = []
-            continue
-        if cmd in ("endmacro", "endfunction"):
-            in_macro = None
-            continue
-        if in_macro is not None:
-            macro_cmds[in_macro].append((cmd, args))
-            continue
-
-        if cmd == "if":
-            parent_ok = _stack_reachable()
-            ev = _eval_cmake_const_bool(args, cmake_vars)
-            reach = parent_ok and (ev is not False)
-            if_stack.append((reach, ev is True, [args.strip()]))
-            continue
-        if cmd == "elseif":
-            if not if_stack:
-                errs.append("S4: unmatched elseif() in CMakeLists.txt")
-                continue
-            prev_reach, prev_true, prev_chain = if_stack[-1]
-            parent_ok = all(frame[0] for frame in if_stack[:-1])
-            ev = _eval_cmake_const_bool(args, cmake_vars)
-            neg_prev = [c if c.startswith("NEG:") else f"NEG:{c}" for c in prev_chain]
-            reach = parent_ok and (not prev_true) and (ev is not False)
-            if_stack[-1] = (reach, prev_true or (ev is True), neg_prev + [args.strip()])
-            continue
-        if cmd == "else":
-            if not if_stack:
-                errs.append("S4: unmatched else() in CMakeLists.txt")
-                continue
-            _, prev_true, prev_chain = if_stack[-1]
-            parent_ok = all(frame[0] for frame in if_stack[:-1])
-            neg_prev = [c if c.startswith("NEG:") else f"NEG:{c}" for c in prev_chain]
-            if_stack[-1] = (parent_ok and (not prev_true), True, neg_prev)
-            continue
-        if cmd == "endif":
-            if not if_stack:
-                errs.append("S4: unmatched endif() in CMakeLists.txt")
-                continue
-            if_stack.pop()
-            continue
-
-        is_reach = _stack_reachable()
-        toks_raw = _split_cmake_tokens(args)
-        toks = [(t[1:-1] if (len(t) >= 2 and t[0] == '"' and t[-1] == '"') else t) for t in toks_raw]
-
-        if cmd == "option" and is_reach and len(toks) >= 2:
-            opt_name = toks[0]
-            opt_def = toks[2] if len(toks) >= 3 else "OFF"
-            cmake_vars[opt_name] = opt_def
-            if opt_name == "OCELOT_ENABLE_PGO" and opt_def.upper() == "OFF" and len(if_stack) == 0:
-                pgo_default_off = True
-
-        if is_reach:
-            active_flag_text_parts.append(args)
-
-        if cmd == "set" and toks and toks[0] == "OCELOT_CORE_SOURCES":
-            if not is_reach or len(if_stack) != 0:
-                errs.append("S4: set(OCELOT_CORE_SOURCES ...) must be unconditionally active at top level in CMakeLists.txt")
-            else:
-                for p in toks[1:]:
-                    if re.fullmatch(r"src/core/[A-Za-z0-9_]+\.cpp", p):
-                        core_candidates.append(p)
-                    elif re.fullmatch(r"src/kernels/[A-Za-z0-9_]+\.cpp", p):
-                        kernel_candidates.append(p)
-                        scalar_in_core.append(p)
+                if kind == "foreach":
+                    ftoks = _expand_cmake_args(nd[1], env)
+                    if not ftoks:
+                        continue
+                    loop_var = ftoks[0]
+                    idx = 1
+                    items: List[str] = []
+                    if idx < len(ftoks) and ftoks[idx].upper() == "IN":
+                        idx += 1
+                        while idx < len(ftoks):
+                            kw = ftoks[idx].upper()
+                            if kw == "ITEMS":
+                                idx += 1
+                                while idx < len(ftoks) and ftoks[idx].upper() not in ("LISTS", "ITEMS"):
+                                    items.append(ftoks[idx])
+                                    idx += 1
+                            elif kw == "LISTS":
+                                idx += 1
+                                while idx < len(ftoks) and ftoks[idx].upper() not in ("LISTS", "ITEMS"):
+                                    items.extend(env.get(ftoks[idx], []))
+                                    idx += 1
+                            else:
+                                items.append(ftoks[idx])
+                                idx += 1
                     else:
-                        errs.append(f"S4: invalid or non-canonical source entry {p!r} in OCELOT_CORE_SOURCES")
-        elif cmd == "set" and is_reach and len(toks) == 2 and re.fullmatch(r"[A-Za-z_]\w*", toks[0]):
-            cmake_vars[toks[0]] = toks[1]
+                        items = ftoks[1:]
+                    for it in items:
+                        env[loop_var] = [it]
+                        exec_nodes(nd[2], guard_chain, False)
+                    continue
 
-        if cmd == "foreach" and len(toks) >= 4 and toks[0] == "_opt_core" and toks[1].upper() == "IN" and toks[2].upper() == "ITEMS":
-            if not is_reach or len(if_stack) != 0:
-                errs.append("S4: foreach(_opt_core IN ITEMS ...) must be unconditionally active at top level in CMakeLists.txt")
-            else:
-                for p in toks[3:]:
-                    if p.startswith("src/core/") and p.endswith(".cpp"):
-                        core_candidates.append(p)
+                _, cmd, args_raw = nd
+                if cmd in macros:
+                    raw_call_toks = _expand_cmake_args(args_raw, env)
+                    if cmd == "ocelot_try_add_simd_tu":
+                        if len(raw_call_toks) < 3:
+                            record_err(f"S4: malformed ocelot_try_add_simd_tu({args_raw!r}) in CMakeLists.txt")
+                            continue
+                        tgt_n, src_r, def_n = raw_call_toks[0], raw_call_toks[1], raw_call_toks[2]
+                        isa_sfx = src_r.rsplit("ocelot_kernels_", 1)[1].removesuffix(".cpp") if "ocelot_kernels_" in src_r else ""
+                        if not _is_allowed_simd_guard(isa_sfx, guard_chain, env):
+                            record_err(
+                                f"S4: SIMD kernel TU {src_r!r} ({tgt_n}) is disabled or guarded by disallowed CMake condition {guard_chain}"
+                            )
+                            continue
+                        exp_def = f"OCELOT_HAS_KERNEL_{isa_sfx.upper()}"
+                        if def_n != exp_def:
+                            record_err(
+                                f"S4: SIMD kernel TU {src_r!r} detached from expected dispatch macro {exp_def!r} (got {def_n!r})"
+                            )
+                            continue
+                        simd_call_records[src_r] = (tgt_n, exp_def)
 
-        if cmd == "add_library" and len(toks) >= 3 and toks[0] == "ocelot_core_obj":
-            if is_reach and len(if_stack) == 0 and "OBJECT" in toks[1:] and "${OCELOT_CORE_SOURCES}" in args:
-                has_core_obj_target = True
+                    pnames, mbody = macros[cmd]
+                    pmap: Dict[str, str] = {}
+                    for pidx, pn in enumerate(pnames):
+                        pmap[pn] = raw_call_toks[pidx] if pidx < len(raw_call_toks) else ""
+                    pmap["ARGN"] = ";".join(raw_call_toks[len(pnames) :])
+                    pmap["ARGV"] = ";".join(raw_call_toks)
+                    inst_nodes = _clone_macro_ast(mbody, pmap)
+                    exec_nodes(inst_nodes, guard_chain, False)
+                    continue
 
-        if cmd == "add_library" and len(toks) >= 3 and toks[0] == "ocelot":
-            if is_reach and len(if_stack) == 0 and "${OCELOT_OBJ_TARGETS}" in args:
-                has_lib_obj_targets_wired = True
+                toks = _expand_cmake_args(args_raw, env)
+                if not toks:
+                    continue
 
-        if cmd == "target_compile_definitions" and len(toks) >= 3 and toks[0] == "ocelot_core_obj":
-            guards = _active_guards()
-            allowed_def_guard = (len(guards) == 0) or (len(guards) == 1 and guards[0].strip() == "OCELOT_DISPATCH_DEFS")
-            if is_reach and allowed_def_guard and "${OCELOT_DISPATCH_DEFS}" in args:
-                has_dispatch_defs_wired = True
+                if cmd == "option" and len(toks) >= 2:
+                    opt_name = toks[0]
+                    opt_def = toks[2] if len(toks) >= 3 else "OFF"
+                    env[opt_name] = [opt_def]
+                    if opt_name == "OCELOT_ENABLE_PGO" and opt_def.upper() == "OFF" and top_level and not guard_chain:
+                        pgo_default_off = True
+                    continue
 
-        if cmd == "ocelot_try_add_simd_tu":
-            if len(toks) < 3:
-                errs.append(f"S4: malformed ocelot_try_add_simd_tu({args!r}) in CMakeLists.txt")
-                continue
-            tgt_name, src_rel, def_name = toks[0], toks[1], toks[2]
-            isa_sfx = src_rel.rsplit("ocelot_kernels_", 1)[1].removesuffix(".cpp") if "ocelot_kernels_" in src_rel else ""
-            guards = _active_guards()
-            if (not is_reach) or (not _is_allowed_simd_guard(isa_sfx, guards, cmake_vars)):
-                errs.append(
-                    f"S4: SIMD kernel TU {src_rel!r} ({tgt_name}) is disabled or guarded by disallowed CMake condition {guards}"
-                )
-                continue
-            expected_def = f"OCELOT_HAS_KERNEL_{isa_sfx.upper()}"
-            if def_name != expected_def:
-                errs.append(
-                    f"S4: SIMD kernel TU {src_rel!r} detached from expected dispatch macro {expected_def!r} (got {def_name!r})"
-                )
-                continue
-            if tgt_name == "ocelot_k_neon_v80" or isa_sfx == "neon_v80":
-                rest_flags = " ".join(toks[3:])
-                if "+crypto" not in rest_flags and "+nocrypto" in rest_flags:
-                    neon_v80_seen_clean = True
-            kernel_candidates.append(src_rel)
-            simd_tu_defs[src_rel] = def_name
-            mbody_cur = macro_cmds.get("ocelot_try_add_simd_tu", [])
-            if any(c == "list" and "APPEND" in a and "OCELOT_DISPATCH_DEFS" in a and "_def_name}=1" in a for c, a in mbody_cur):
-                prev_defs = cmake_vars.get("OCELOT_DISPATCH_DEFS", "")
-                cmake_vars["OCELOT_DISPATCH_DEFS"] = f"{prev_defs};{def_name}=1" if prev_defs else f"{def_name}=1"
+                if cmd == "set":
+                    vname = toks[0]
+                    vals = list(toks[1:])
+                    if "CACHE" in vals:
+                        c_idx = vals.index("CACHE")
+                        vals = vals[:c_idx]
+                    if vals and vals[-1] == "PARENT_SCOPE":
+                        vals = vals[:-1]
+                    if vname == "OCELOT_CORE_SOURCES" and (not top_level or guard_chain):
+                        record_err("S4: set(OCELOT_CORE_SOURCES ...) must execute unconditionally at top level")
+                    if len(vals) == 1 and vals[0] == "":
+                        env[vname] = []
+                    else:
+                        env[vname] = vals
+                    continue
 
-    if if_stack:
-        errs.append("S4: unclosed if() block in CMakeLists.txt")
+                if cmd == "unset":
+                    env.pop(toks[0], None)
+                    continue
 
-    if not pgo_default_off:
+                if cmd == "list" and len(toks) >= 2:
+                    op = toks[0].upper()
+                    lvar = toks[1]
+                    cur_list = list(env.get(lvar, []))
+                    rest = toks[2:]
+                    if op == "APPEND":
+                        cur_list.extend(x for x in rest if x != "")
+                    elif op == "PREPEND":
+                        cur_list = [x for x in rest if x != ""] + cur_list
+                    elif op == "INSERT" and len(rest) >= 1:
+                        try:
+                            ins_i = int(rest[0])
+                            cur_list[ins_i:ins_i] = [x for x in rest[1:] if x != ""]
+                        except ValueError:
+                            pass
+                    elif op == "REMOVE_ITEM":
+                        rem_set = set(rest)
+                        cur_list = [x for x in cur_list if x not in rem_set]
+                    elif op == "REMOVE_AT":
+                        idxs: Set[int] = set()
+                        for r_i in rest:
+                            try:
+                                vi = int(r_i)
+                                if vi < 0:
+                                    vi += len(cur_list)
+                                idxs.add(vi)
+                            except ValueError:
+                                pass
+                        cur_list = [x for ii, x in enumerate(cur_list) if ii not in idxs]
+                    elif op == "POP_BACK":
+                        if cur_list:
+                            if not rest:
+                                cur_list.pop()
+                            else:
+                                for out_v in rest:
+                                    if cur_list:
+                                        env[out_v] = [cur_list.pop()]
+                    elif op == "POP_FRONT":
+                        if cur_list:
+                            if not rest:
+                                cur_list.pop(0)
+                            else:
+                                for out_v in rest:
+                                    if cur_list:
+                                        env[out_v] = [cur_list.pop(0)]
+                    elif op == "REMOVE_DUPLICATES":
+                        cur_list = list(dict.fromkeys(cur_list))
+                    elif op == "REVERSE":
+                        cur_list.reverse()
+                    elif op == "FILTER" and len(rest) >= 3 and rest[1].upper() == "REGEX":
+                        inc = rest[0].upper() == "INCLUDE"
+                        rx = re.compile(rest[2])
+                        cur_list = [x for x in cur_list if bool(rx.search(x)) == inc]
+                    elif op == "SUBLIST" and len(rest) >= 3:
+                        try:
+                            b_i, l_n, out_v = int(rest[0]), int(rest[1]), rest[2]
+                            env[out_v] = cur_list[b_i:] if l_n < 0 else cur_list[b_i : b_i + l_n]
+                        except ValueError:
+                            pass
+                    env[lvar] = cur_list
+                    continue
+
+                if cmd == "add_library" and len(toks) >= 2:
+                    tgt = toks[0]
+                    if "ALIAS" in toks[1:]:
+                        continue
+                    if len(toks) >= 3 and toks[1].upper() == "OBJECT":
+                        if tgt == "ocelot_core_obj" and (not top_level or guard_chain):
+                            record_err("S4: add_library(ocelot_core_obj OBJECT ...) must execute at top level")
+                        object_target_sources[tgt] = [s.removeprefix("__SRC_ROOT__/") for s in toks[2:]]
+                    elif len(toks) >= 3 and toks[1].upper() == "STATIC" and tgt == "ocelot":
+                        if not top_level or guard_chain:
+                            record_err("S4: add_library(ocelot STATIC ...) must execute at top level")
+                        has_static_ocelot = True
+                        for item in toks[2:]:
+                            m_to = re.fullmatch(r"\$<TARGET_OBJECTS:([A-Za-z0-9_]+)>", item)
+                            if m_to:
+                                static_lib_objects.add(m_to.group(1))
+                    elif len(toks) >= 3 and toks[1].upper() == "SHARED" and tgt == "ocelot_shared":
+                        has_shared_ocelot = True
+                        for item in toks[2:]:
+                            m_to = re.fullmatch(r"\$<TARGET_OBJECTS:([A-Za-z0-9_]+)>", item)
+                            if m_to:
+                                shared_lib_objects.add(m_to.group(1))
+                    continue
+
+                if cmd == "target_sources" and len(toks) >= 3:
+                    tgt = toks[0]
+                    scope = "PRIVATE"
+                    for item in toks[1:]:
+                        if item.upper() in ("PRIVATE", "PUBLIC", "INTERFACE"):
+                            scope = item.upper()
+                        elif scope in ("PRIVATE", "PUBLIC") and tgt in object_target_sources:
+                            object_target_sources[tgt].append(item.removeprefix("__SRC_ROOT__/"))
+                    continue
+
+                if cmd == "target_compile_definitions" and len(toks) >= 3:
+                    tgt = toks[0]
+                    if tgt == "ocelot_core_obj":
+                        non_empty_guards = [g for g in guard_chain if g.strip() != "OCELOT_DISPATCH_DEFS"]
+                        if non_empty_guards:
+                            record_err(
+                                f"S4: target_compile_definitions(ocelot_core_obj ...) guarded by disallowed condition {non_empty_guards}"
+                            )
+                            continue
+                    scope = "PRIVATE"
+                    for item in toks[1:]:
+                        if item.upper() in ("PRIVATE", "PUBLIC", "INTERFACE"):
+                            scope = item.upper()
+                        elif scope in ("PRIVATE", "PUBLIC"):
+                            target_private_defs.setdefault(tgt, []).append(item.removeprefix("-D"))
+                        else:
+                            target_interface_only_defs.setdefault(tgt, []).append(item.removeprefix("-D"))
+                    continue
+
+                if cmd == "target_compile_options" and len(toks) >= 3:
+                    tgt = toks[0]
+                    scope = "PRIVATE"
+                    for item in toks[1:]:
+                        if item.upper() in ("PRIVATE", "PUBLIC", "INTERFACE"):
+                            scope = item.upper()
+                        elif scope in ("PRIVATE", "PUBLIC"):
+                            target_private_opts.setdefault(tgt, []).append(item)
+                    continue
+
+        exec_nodes(ast_nodes, [], True)
+        return {
+            "env": env,
+            "macros": macros,
+            "object_target_sources": object_target_sources,
+            "target_private_defs": target_private_defs,
+            "target_interface_only_defs": target_interface_only_defs,
+            "target_private_opts": target_private_opts,
+            "static_lib_objects": static_lib_objects,
+            "shared_lib_objects": shared_lib_objects,
+            "has_static_ocelot": has_static_ocelot,
+            "has_shared_ocelot": has_shared_ocelot,
+            "pgo_default_off": pgo_default_off,
+            "simd_call_records": simd_call_records,
+        }
+
+    st_x86 = simulate_arch("x86_64", {}, True)
+    st_arm = simulate_arch("aarch64", {}, False)
+    st_wasm = simulate_arch("wasm32", {"EMSCRIPTEN": ["1"]}, False)
+
+    if not st_x86["pgo_default_off"]:
         errs.append("S4: CMakeLists.txt must default OCELOT_ENABLE_PGO to OFF at top level")
 
-    active_flags_blob = "\n".join(active_flag_text_parts)
-    for req_flag in ("-fno-exceptions", "-fno-rtti", "-fno-lto", "-mno-sse2", "-mno-avx", "-mno-avx512f"):
-        if req_flag not in active_flags_blob:
-            errs.append(f"S4: CMakeLists.txt missing required active isolation flag {req_flag!r}")
-
-    if not neon_v80_seen_clean:
-        errs.append("S4: ocelot_k_neon_v80 must be active with +nocrypto and must not enable +crypto")
-
-    mbody = macro_cmds.get("ocelot_try_add_simd_tu")
-    macro_wiring_ok = False
-    if mbody is None:
+    if "ocelot_try_add_simd_tu" not in st_x86["macros"]:
         errs.append("S4: CMakeLists.txt missing macro(ocelot_try_add_simd_tu ...)")
-    else:
-        m_has_obj = any(c == "add_library" and "OBJECT" in a and "_src_rel}" in a for c, a in mbody)
-        m_has_obj_list = any(c == "list" and "APPEND" in a and "OCELOT_OBJ_TARGETS" in a and "$<TARGET_OBJECTS:" in a for c, a in mbody)
-        m_has_def_list = any(c == "list" and "APPEND" in a and "OCELOT_DISPATCH_DEFS" in a and "_def_name}=1" in a for c, a in mbody)
-        if not (m_has_obj and m_has_obj_list and m_has_def_list):
-            errs.append(
-                "S4: macro(ocelot_try_add_simd_tu) must compile OBJECT library, append $<TARGET_OBJECTS:...>, and append ${_def_name}=1 to OCELOT_DISPATCH_DEFS"
-            )
-        else:
-            macro_wiring_ok = True
 
-    if not has_core_obj_target:
+    if "ocelot_core_obj" not in st_x86["object_target_sources"]:
         errs.append("S4: CMakeLists.txt missing top-level add_library(ocelot_core_obj OBJECT ${OCELOT_CORE_SOURCES})")
-    if not has_dispatch_defs_wired:
-        errs.append("S4: CMakeLists.txt missing active target_compile_definitions(ocelot_core_obj ... ${OCELOT_DISPATCH_DEFS})")
-    if not has_lib_obj_targets_wired:
-        errs.append("S4: CMakeLists.txt missing top-level add_library(ocelot ... ${OCELOT_OBJ_TARGETS})")
+    if not st_x86["has_static_ocelot"] or "ocelot_core_obj" not in st_x86["static_lib_objects"]:
+        errs.append("S4: CMakeLists.txt missing add_library(ocelot STATIC ...) linking $<TARGET_OBJECTS:ocelot_core_obj>")
+    if ";".join(st_x86["env"].get("OCELOT_BUILD_SHARED", ["OFF"])).upper() == "ON":
+        if not st_x86["has_shared_ocelot"] or "ocelot_core_obj" not in st_x86["shared_lib_objects"]:
+            errs.append("S4: CMakeLists.txt missing add_library(ocelot_shared SHARED ...) linking $<TARGET_OBJECTS:ocelot_core_obj>")
 
-    reg_core = [p for p in dict.fromkeys(core_candidates) if fs.exists(p)]
-    reg_scalar_core = [p for p in dict.fromkeys(scalar_in_core) if fs.exists(p)]
-    reg_kernels = [p for p in dict.fromkeys(kernel_candidates) if fs.exists(p)]
+    eff_core_opts = set(st_x86["target_private_opts"].get("ocelot_core_obj", []))
+    for req_flag in ("-fno-exceptions", "-fno-rtti", "-fno-lto", "-mno-sse2", "-mno-avx", "-mno-avx512f"):
+        if req_flag not in eff_core_opts:
+            errs.append(f"S4: ocelot_core_obj missing required active PRIVATE/PUBLIC isolation flag {req_flag!r}")
+
+    v80_opts = " ".join(st_arm["target_private_opts"].get("ocelot_k_neon_v80", []))
+    if "+nocrypto" not in v80_opts or "+crypto" in v80_opts or "ocelot_k_neon_v80" not in st_arm["static_lib_objects"]:
+        errs.append("S4: ocelot_k_neon_v80 must be linked into ocelot on ARM64 with PRIVATE/PUBLIC +nocrypto and without +crypto")
+
+    for arch_lbl, st in (("x86_64", st_x86), ("aarch64", st_arm), ("wasm32", st_wasm)):
+        iface_defs = st["target_interface_only_defs"].get("ocelot_core_obj", [])
+        if any("OCELOT_HAS_KERNEL_" in d for d in iface_defs):
+            errs.append(
+                f"S4: target_compile_definitions(ocelot_core_obj INTERFACE ...) on {arch_lbl} does not compile definitions into ocelot_core_obj ({iface_defs})"
+            )
+            break
+
+    core_obj_srcs: List[str] = []
+    if "ocelot_core_obj" in st_x86["static_lib_objects"]:
+        for p in st_x86["object_target_sources"].get("ocelot_core_obj", []):
+            if re.fullmatch(r"src/(?:core|kernels)/[A-Za-z0-9_]+\.cpp", p):
+                core_obj_srcs.append(p)
+            else:
+                errs.append(f"S4: invalid or non-canonical source entry {p!r} in ocelot_core_obj")
+
+    reg_core = [p for p in dict.fromkeys(core_obj_srcs) if p.startswith("src/core/") and fs.exists(p)]
+    reg_scalar_core = [p for p in dict.fromkeys(core_obj_srcs) if p.startswith("src/kernels/") and fs.exists(p)]
+    reg_kernels: List[str] = list(reg_scalar_core)
 
     active_defs: Set[str] = set()
-    if macro_wiring_ok and has_core_obj_target and has_dispatch_defs_wired and has_lib_obj_targets_wired:
-        for ksrc, dname in simd_tu_defs.items():
-            if fs.exists(ksrc):
-                active_defs.add(dname)
+    simd_tu_flags: Dict[str, Tuple[str, ...]] = {}
 
-    return reg_core, reg_scalar_core, reg_kernels, active_defs, errs
+    for ktu, _getter in EXPECTED_9_KERNEL_TUS[1:]:
+        if any(x in ktu for x in ("_ssse3.", "_avx2.", "_avx2_gfni.", "_avx512.", "_avx512_gfni_vaes.")):
+            st = st_x86
+        elif "_neon_" in ktu:
+            st = st_arm
+        else:
+            st = st_wasm
+
+        rec = st["simd_call_records"].get(ktu)
+        if rec is None:
+            errs.append(f"S4: SIMD kernel TU {ktu!r} missing active ocelot_try_add_simd_tu registration")
+            continue
+        tgt_n, exp_def = rec
+        t_srcs = st["object_target_sources"].get(tgt_n, [])
+        shared_on = ";".join(st["env"].get("OCELOT_BUILD_SHARED", ["OFF"])).upper() == "ON"
+        linked_ok = (tgt_n in st["static_lib_objects"]) and ((not shared_on) or (tgt_n in st["shared_lib_objects"]))
+        if ktu not in t_srcs or not linked_ok:
+            errs.append(f"S4: SIMD kernel TU {ktu!r} ({tgt_n}) OBJECT target not built and linked into ocelot libraries")
+            continue
+        raw_priv_defs = {
+            (d[:-2] if d.endswith("=1") else d)
+            for d in st["target_private_defs"].get("ocelot_core_obj", [])
+        }
+        if fs.exists(ktu):
+            reg_kernels.append(ktu)
+            simd_tu_flags[ktu] = tuple(st["target_private_opts"].get(tgt_n, []))
+            if exp_def in raw_priv_defs:
+                active_defs.add(exp_def)
+            else:
+                errs.append(
+                    f"S4: dispatch macro {exp_def!r} for {ktu!r} is missing from effective PRIVATE/PUBLIC compile definitions of ocelot_core_obj"
+                )
+
+    reg_kernels = list(dict.fromkeys(reg_kernels))
+    errs = list(dict.fromkeys(errs))
+    return reg_core, reg_scalar_core, reg_kernels, active_defs, simd_tu_flags, errs
 
 
 def expand_local_kernel_includes(fs: FSView, ktu_path: str, raw_code: str) -> str:
@@ -1537,7 +1901,11 @@ _ASM_INDIRECT_CALL_SSA_RE = re.compile(r"^\s*callq?\s+\*[^\n#]*#\s*([A-Za-z0-9_.
 
 def _parse_dwarf_types_and_lfb_vars(
     asm: str,
-) -> Tuple[Set[int], Dict[int, Tuple[Dict[Tuple[str, int], Optional[int]], Dict[str, int]]], Dict[str, Dict[str, Optional[int]]]]:
+) -> Tuple[
+    Set[int],
+    Dict[int, Tuple[Dict[Tuple[str, int], Optional[int]], Dict[str, int], Dict[str, bool]]],
+    Dict[str, Dict[str, Optional[int]]],
+]:
     lines = asm.splitlines()
     lasf: Dict[str, str] = {}
     for i, l in enumerate(lines):
@@ -1639,23 +2007,6 @@ def _parse_dwarf_types_and_lfb_vars(
             if m_ao:
                 dies[cur_id]["attrs"]["origin"] = int(m_ao.group(1), 0)
 
-    def unwrap_to_struct(tid: Optional[int]) -> Optional[int]:
-        seen: Set[int] = set()
-        while tid is not None and tid in dies and tid not in seen:
-            seen.add(tid)
-            d = dies[tid]
-            if d["tag"] in ("DW_TAG_structure_type", "DW_TAG_class_type"):
-                return tid
-            if d["tag"] in (
-                "DW_TAG_pointer_type", "DW_TAG_const_type", "DW_TAG_volatile_type",
-                "DW_TAG_restrict_type", "DW_TAG_reference_type", "DW_TAG_rvalue_reference_type",
-                "DW_TAG_typedef",
-            ):
-                tid = d["attrs"].get("type")
-            else:
-                return None
-        return None
-
     def get_die_name(did: int) -> Optional[str]:
         seen: Set[int] = set()
         cur: Optional[int] = did
@@ -1676,12 +2027,54 @@ def _parse_dwarf_types_and_lfb_vars(
             cur = dies[cur]["attrs"].get("origin")
         return None
 
+    def unwrap_to_struct(tid: Optional[int]) -> Optional[int]:
+        seen: Set[int] = set()
+        while tid is not None and tid in dies and tid not in seen:
+            seen.add(tid)
+            d = dies[tid]
+            if d["tag"] in ("DW_TAG_structure_type", "DW_TAG_class_type"):
+                return tid
+            if d["tag"] in (
+                "DW_TAG_pointer_type", "DW_TAG_const_type", "DW_TAG_volatile_type",
+                "DW_TAG_restrict_type", "DW_TAG_reference_type", "DW_TAG_rvalue_reference_type",
+                "DW_TAG_typedef",
+            ):
+                tid = get_die_type(tid)
+            else:
+                return None
+        return None
+
+    def is_valid_fn_ptr_type(tid: Optional[int]) -> bool:
+        """Require `tid` to resolve to a non-dangling `DW_TAG_pointer_type` -> `DW_TAG_subroutine_type`."""
+        seen: Set[int] = set()
+        cur = tid
+        while cur is not None and cur in dies and cur not in seen:
+            seen.add(cur)
+            tag = dies[cur]["tag"]
+            if tag in ("DW_TAG_const_type", "DW_TAG_volatile_type", "DW_TAG_restrict_type", "DW_TAG_typedef"):
+                cur = get_die_type(cur)
+                continue
+            if tag == "DW_TAG_pointer_type":
+                pt = get_die_type(cur)
+                seen_pt: Set[int] = set()
+                while pt is not None and pt in dies and pt not in seen_pt:
+                    seen_pt.add(pt)
+                    pt_tag = dies[pt]["tag"]
+                    if pt_tag in ("DW_TAG_const_type", "DW_TAG_volatile_type", "DW_TAG_typedef"):
+                        pt = get_die_type(pt)
+                        continue
+                    return pt_tag == "DW_TAG_subroutine_type"
+                return False
+            return False
+        return False
+
     true_kt_dies: Set[int] = set()
-    struct_members: Dict[int, Tuple[Dict[Tuple[str, int], Optional[int]], Dict[str, int]]] = {}
+    struct_members: Dict[int, Tuple[Dict[Tuple[str, int], Optional[int]], Dict[str, int], Dict[str, bool]]] = {}
     for did, d in dies.items():
         if d["tag"] in ("DW_TAG_structure_type", "DW_TAG_class_type"):
             mems: Dict[Tuple[str, int], Optional[int]] = {}
             slot_locs: Dict[str, int] = {}
+            slot_fnptr_ok: Dict[str, bool] = {}
             for cid in d["children"]:
                 cd = dies[cid]
                 if cd["tag"] == "DW_TAG_member":
@@ -1691,7 +2084,8 @@ def _parse_dwarf_types_and_lfb_vars(
                     if mname is not None:
                         mems[(mname, mloc)] = unwrap_to_struct(mtype)
                         slot_locs[mname] = mloc
-            struct_members[did] = (mems, slot_locs)
+                        slot_fnptr_ok[mname] = is_valid_fn_ptr_type(mtype)
+            struct_members[did] = (mems, slot_locs, slot_fnptr_ok)
             if get_die_name(did) == "OcelotKernelTable":
                 p = d["parent"]
                 if p in dies and dies[p]["tag"] == "DW_TAG_namespace" and get_die_name(p) == "ocelot":
@@ -1752,17 +2146,19 @@ def _lower_tu_call_structure(
     bundled_cpp: str,
     extra_flags: Tuple[str, ...],
     expected_slot_offsets: Dict[str, int],
+    with_dwarf: bool = True,
 ) -> Tuple[int, str, Set[str], Set[str], Dict[str, Tuple[Set[str], Set[str]]]]:
     slot_sig = ",".join(f"{k}:{v}" for k, v in sorted(expected_slot_offsets.items()))
-    key_material = f"{cxx}\0{' '.join(extra_flags)}\0{slot_sig}\0{bundled_cpp}"
+    key_material = f"{cxx}\0{int(with_dwarf)}\0{' '.join(extra_flags)}\0{slot_sig}\0{bundled_cpp}"
     digest = hashlib.sha256(key_material.encode("utf-8")).hexdigest()
     cached = _PARSED_TU_ASM_CACHE.get(digest)
     if cached is not None:
         return cached
 
+    dbg_flags = ["-g", "-dA", "-fverbose-asm"] if with_dwarf else []
     cmd = [
         cxx, "-x", "c++", "-std=c++20", "-O0", "-fno-inline",
-        "-fno-exceptions", "-fno-rtti", "-g", "-dA", "-fverbose-asm",
+        "-fno-exceptions", "-fno-rtti", *dbg_flags,
         *extra_flags, "-S", "-", "-o", "-",
     ]
     r = subprocess.run(cmd, input=bundled_cpp, capture_output=True, text=True)
@@ -1776,12 +2172,17 @@ def _lower_tu_call_structure(
     fn_syms = set(re.findall(r"^\s*\.type\s+([A-Za-z0-9_.$]+),\s*@function", asm, re.M))
     global_fns = globs & fn_syms
 
+    if not with_dwarf:
+        res_nodbg = (0, "", fn_syms, global_fns, {})
+        _PARSED_TU_ASM_CACHE[digest] = res_nodbg
+        return res_nodbg
+
     true_kt_dies, struct_members, lfb_vars = _parse_dwarf_types_and_lfb_vars(asm)
     valid_kt_dies: Set[int] = set()
     if expected_slot_offsets:
         for kdid in true_kt_dies:
-            _, slocs = struct_members.get(kdid, ({}, {}))
-            if all(slocs.get(sl) == off for sl, off in expected_slot_offsets.items()):
+            _, slocs, sfn_ok = struct_members.get(kdid, ({}, {}, {}))
+            if all(slocs.get(sl) == off and sfn_ok.get(sl, False) for sl, off in expected_slot_offsets.items()):
                 valid_kt_dies.add(kdid)
 
     fn_lines: Dict[str, List[str]] = {}
@@ -1825,7 +2226,7 @@ def _lower_tu_call_structure(
                 disp = int(disp_s) if disp_s else 0
                 base_sd = _resolve_ssa_base_struct(base_tok, vmap, ssa_struct_map)
                 if base_sd is not None and base_sd in struct_members:
-                    mems, _ = struct_members[base_sd]
+                    mems, _, _ = struct_members[base_sd]
                     tgt_sd = mems.get((field_name, disp))
                     if tgt_sd is not None:
                         ssa_struct_map[dst_ssa] = tgt_sd
@@ -1854,45 +2255,76 @@ def _lower_tu_call_structure(
     return res
 
 
-def _symbol_matches_target_fn(sym: str, fn_name: str) -> bool:
+def _parse_itanium_qualified_fn(sym: str) -> Optional[Tuple[Tuple[str, ...], str, str]]:
+    """
+    Parse an Itanium C++ mangled function symbol `_ZN...E<params>` into
+    `(namespace_path_tuple, function_name, param_mangled_suffix)`.
+    Local lambda/nested closure symbols (`_ZZ...`) return `None`.
+    """
     s = sym[1:] if (sys.platform == "darwin" and sym.startswith("__Z")) else sym
-    if s.startswith("_ZZ"):
-        return False
-    if sym == fn_name or (sys.platform == "darwin" and sym == f"_{fn_name}"):
-        return True
-    n = len(fn_name)
-    m_top = re.match(r"^_ZL?(\d+)", s)
-    if m_top and not s.startswith("_ZN"):
-        ln = int(m_top.group(1))
-        start = m_top.end()
-        return ln == n and s[start : start + ln] == fn_name
-    if s.startswith("_ZN"):
-        pos = 3
-        if pos < len(s) and s[pos] == "K":
+    if s.startswith("_ZZ") or not s.startswith("_ZN"):
+        return None
+    pos = 3
+    if pos < len(s) and s[pos] == "K":
+        pos += 1
+    segs: List[str] = []
+    while pos < len(s):
+        if s[pos] == "L":
             pos += 1
-        last_ident: Optional[str] = None
-        while pos < len(s):
-            if s[pos] == "L":
+        m_seg = re.match(r"(\d+)", s[pos:])
+        if not m_seg:
+            return None
+        seg_len = int(m_seg.group(1))
+        pos += m_seg.end()
+        if pos + seg_len > len(s):
+            return None
+        segs.append(s[pos : pos + seg_len])
+        pos += seg_len
+        if pos < len(s) and s[pos] == "I":
+            depth = 1
+            pos += 1
+            while pos < len(s) and depth > 0:
+                if s[pos] == "I":
+                    depth += 1
+                elif s[pos] == "E":
+                    depth -= 1
                 pos += 1
-            m_seg = re.match(r"(\d+)", s[pos:])
-            if not m_seg:
-                break
-            seg_len = int(m_seg.group(1))
-            pos += m_seg.end()
-            last_ident = s[pos : pos + seg_len]
-            pos += seg_len
-            if pos < len(s) and s[pos] == "I":
-                depth = 1
-                pos += 1
-                while pos < len(s) and depth > 0:
-                    if s[pos] == "I":
-                        depth += 1
-                    elif s[pos] == "E":
-                        depth -= 1
-                    pos += 1
-            if pos < len(s) and s[pos] == "E":
-                return last_ident == fn_name
-    return False
+        if pos < len(s) and s[pos] == "E":
+            if len(segs) < 2:
+                return None
+            return (tuple(segs[:-1]), segs[-1], s[pos + 1 :])
+    return None
+
+
+def _symbol_matches_ocelot_core_algorithm(sym: str, fn_name: str) -> bool:
+    parsed = _parse_itanium_qualified_fn(sym)
+    if parsed is None:
+        return False
+    ns_path, ident, param_sfx = parsed
+    if ident != fn_name:
+        return False
+    if ns_path not in (("ocelot",), ("ocelot", "_GLOBAL__N_1")):
+        return False
+    pat = CORE_ALGORITHM_PARAM_REGEX.get(fn_name)
+    if pat is None:
+        return False
+    return bool(pat.fullmatch(param_sfx))
+
+
+def _symbol_has_ocelot_core_algorithm_name(sym: str, fn_name: str) -> bool:
+    parsed = _parse_itanium_qualified_fn(sym)
+    if parsed is None:
+        return False
+    ns_path, ident, _ = parsed
+    return ident == fn_name and ns_path in (("ocelot",), ("ocelot", "_GLOBAL__N_1"))
+
+
+def _symbol_matches_ocelot_kernel_getter(sym: str, getter_name: str) -> bool:
+    parsed = _parse_itanium_qualified_fn(sym)
+    if parsed is None:
+        return False
+    ns_path, ident, param_sfx = parsed
+    return ns_path == ("ocelot",) and ident == getter_name and param_sfx == "v"
 
 
 def verify_lowered_asm_reachability(
@@ -1900,6 +2332,7 @@ def verify_lowered_asm_reachability(
     registered_core_cpp_files: List[str],
     registered_scalar_in_core_cpp: List[str],
     active_dispatch_defs: Set[str],
+    simd_tu_compile_flags: Dict[str, Tuple[str, ...]],
     expected_slot_offsets: Dict[str, int],
 ) -> List[str]:
     cxx = shutil.which("g++")
@@ -1927,7 +2360,7 @@ def verify_lowered_asm_reachability(
         bundled = _bundle_fs_tu_in_memory(fs, cpp_rel)
         ef = tuple(dispatch_flags) if cpp_rel.endswith("ocelot_dispatch.cpp") else ()
         rc, err_msg, fn_syms, global_fns, per_fn = _lower_tu_call_structure(
-            cxx, bundled, ef, expected_slot_offsets
+            cxx, bundled, ef, expected_slot_offsets, with_dwarf=True
         )
         if rc != 0:
             errs.append(f"S7-ASM: C++20 lowering failed on {cpp_rel}: {err_msg}")
@@ -1937,6 +2370,37 @@ def verify_lowered_asm_reachability(
             global_defs_all.setdefault(gf, []).append((cpp_rel, gf))
         for fn, info in per_fn.items():
             tu_per_fn[(cpp_rel, fn)] = info
+
+    # Also lower all host-ISA SIMD kernel TUs (`ocelot_kernels_*.cpp`) to enforce cross-TU `.globl` / `OCELOT_1.0` ABI uniqueness!
+    host_mach = platform.machine().lower()
+    getter_by_ktu = dict(EXPECTED_9_KERNEL_TUS)
+    for ktu, kflags in sorted(simd_tu_compile_flags.items()):
+        is_x86_ktu = any(tag in ktu for tag in ("_ssse3.", "_avx2.", "_avx2_gfni.", "_avx512.", "_avx512_gfni_vaes."))
+        is_arm_ktu = any(tag in ktu for tag in ("_neon_v80.", "_neon_pmull."))
+        can_lower_on_host = (
+            (is_x86_ktu and host_mach in ("x86_64", "amd64"))
+            or (is_arm_ktu and host_mach in ("aarch64", "arm64"))
+        )
+        if not can_lower_on_host or not fs.exists(ktu):
+            continue
+        isa_only_flags = tuple(
+            f for f in kflags
+            if f.startswith(("-m", "-D")) and not f.startswith(("-mno-sse", "-mno-mmx"))
+        )
+        kbundled = _bundle_fs_tu_in_memory(fs, ktu)
+        krc, kerr, _k_fns, k_globs, _ = _lower_tu_call_structure(
+            cxx, kbundled, isa_only_flags, {}, with_dwarf=False
+        )
+        if krc != 0:
+            errs.append(f"S5-ASM: SIMD kernel TU lowering failed on {ktu}: {kerr}")
+            continue
+        exp_getter = getter_by_ktu.get(ktu, "")
+        for kgf in k_globs:
+            global_defs_all.setdefault(kgf, []).append((ktu, kgf))
+            if exp_getter and not _symbol_matches_ocelot_kernel_getter(kgf, exp_getter):
+                errs.append(
+                    f"S5-ASM: SIMD kernel TU {ktu} exports unexpected global function {kgf!r} (only {exp_getter}() allowed)"
+                )
 
     if errs:
         return errs
@@ -1959,7 +2423,7 @@ def verify_lowered_asm_reachability(
         for tgt in d_calls:
             if tgt in tu_local_defs.get(tu, set()) and (tu, tgt) in tu_per_fn:
                 edges[(tu, fn)].add((tu, tgt))
-            elif tgt in global_defs:
+            elif tgt in global_defs and global_defs[tgt] in tu_per_fn:
                 edges[(tu, fn)].add(global_defs[tgt])
             else:
                 ext_node: Node = ("EXT", tgt)
@@ -1970,9 +2434,9 @@ def verify_lowered_asm_reachability(
     for abi_sym in EXPECTED_30_SYMBOLS:
         if abi_sym in global_defs_all and len(global_defs_all[abi_sym]) > 1:
             continue
-        if abi_sym in global_defs:
+        if abi_sym in global_defs and global_defs[abi_sym] in tu_per_fn:
             roots.append(global_defs[abi_sym])
-        elif sys.platform == "darwin" and f"_{abi_sym}" in global_defs:
+        elif sys.platform == "darwin" and f"_{abi_sym}" in global_defs and global_defs[f"_{abi_sym}"] in tu_per_fn:
             roots.append(global_defs[f"_{abi_sym}"])
         else:
             errs.append(f"S7-ASM: exported OCELOT_1.0 ABI symbol {abi_sym!r} missing from lowered core TUs")
@@ -1993,10 +2457,22 @@ def verify_lowered_asm_reachability(
                 reachable_defined_callees.add(callee_sym)
 
     for fn_name in DOCUMENTED_CORE_ALGORITHMS:
-        if not any(_symbol_matches_target_fn(sym, fn_name) for sym in reachable_defined_callees):
+        if not any(_symbol_matches_ocelot_core_algorithm(sym, fn_name) for sym in reachable_defined_callees):
             errs.append(
-                f"S7-ASM: documented algorithm {fn_name!r} is unreachable from the 30 exported OCELOT_1.0 ABI entry points"
+                f"S7-ASM: documented algorithm 'ocelot::{fn_name}' (with canonical parameter signature) "
+                f"is unreachable from the 30 exported OCELOT_1.0 ABI entry points"
             )
+        # Also reject dead real definitions masked by an overload/duplicate stub in another TU!
+        for (def_tu, def_sym) in sorted(tu_per_fn.keys()):
+            if _symbol_has_ocelot_core_algorithm_name(def_sym, fn_name):
+                if not _symbol_matches_ocelot_core_algorithm(def_sym, fn_name):
+                    errs.append(
+                        f"S7-ASM: {def_tu} defines non-canonical stub overload {def_sym!r} for documented algorithm {fn_name!r}"
+                    )
+                elif (def_tu, def_sym) not in reachable:
+                    errs.append(
+                        f"S7-ASM: {def_tu} definition of documented algorithm {fn_name!r} ({def_sym}) is dead/unreachable from ABI roots"
+                    )
 
     reachable_slots: Set[str] = set()
     for node in reachable:
@@ -2014,9 +2490,9 @@ def verify_lowered_asm_reachability(
             for (_, callee_sym) in edges.get((tu, fn), ()):
                 dispatch_reachable_callees.add(callee_sym)
     for _, getter in EXPECTED_9_KERNEL_TUS:
-        if not any(_symbol_matches_target_fn(sym, getter) for sym in dispatch_reachable_callees):
+        if not any(_symbol_matches_ocelot_kernel_getter(sym, getter) for sym in dispatch_reachable_callees):
             errs.append(
-                f"S5-ASM: kernel getter '{getter}()' is unreachable from OCELOT_1.0 ABI entry points via ocelot_dispatch.cpp"
+                f"S5-ASM: kernel getter 'ocelot::{getter}()' is unreachable from OCELOT_1.0 ABI entry points via ocelot_dispatch.cpp"
             )
 
     return errs
@@ -2085,29 +2561,113 @@ def audit_build_dir_no_fp(build_dir: pathlib.Path) -> List[str]:
     return errors
 
 
-def parse_competitors_lock(lock_txt: str) -> Tuple[Dict[str, str], Dict[str, Set[str]]]:
+def parse_competitors_lock(lock_txt: str) -> Tuple[Dict[str, str], Dict[str, Set[str]], List[str]]:
+    """
+    Structurally parse `bench/competitors.lock` via stdlib `tomllib.loads()`, requiring
+    exact 9 `[[competitor]]` entries + exact 2 `[[control]]` entries matching pinned
+    immutable commit SHAs and allowed mode lists (rejecting subtable spoofing like `[competitor.metadata]`).
+    """
+    errs: List[str] = []
+    try:
+        doc = tomllib.loads(lock_txt)
+    except Exception as exc:
+        return {}, {}, [f"bench/competitors.lock invalid TOML: {exc}"]
+
+    if not isinstance(doc, dict):
+        return {}, {}, ["bench/competitors.lock root must be a TOML table"]
+
     revisions: Dict[str, str] = {}
     modes_by_id: Dict[str, Set[str]] = {}
-    cur_id: Optional[str] = None
-    for raw_line in lock_txt.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
-        if not line:
+
+    comp_arr = doc.get("competitor")
+    if not isinstance(comp_arr, list):
+        errs.append("bench/competitors.lock missing [[competitor]] array of tables")
+        comp_arr = []
+
+    seen_comp_ids: Set[str] = set()
+    for idx, entry in enumerate(comp_arr):
+        if not isinstance(entry, dict):
+            errs.append(f"bench/competitors.lock [[competitor]] #{idx} is not a table")
             continue
-        if line.startswith("[[") and line.endswith("]]"):
-            cur_id = None
+        for k, v in entry.items():
+            if k != "submodules" and isinstance(v, dict):
+                errs.append(f"bench/competitors.lock [[competitor]] #{idx} contains unexpected nested subtable {k!r}")
+        cid = entry.get("id")
+        csha = entry.get("commit")
+        cmodes = entry.get("modes")
+        if not isinstance(cid, str) or not cid:
+            errs.append(f"bench/competitors.lock [[competitor]] #{idx} missing string 'id'")
             continue
-        m_id = re.match(r'^id\s*=\s*"([^"]+)"', line)
-        if m_id:
-            cur_id = m_id.group(1)
+        if cid in seen_comp_ids:
+            errs.append(f"bench/competitors.lock duplicate [[competitor]] id {cid!r}")
             continue
-        m_sha = re.match(r'^(?:commit|sha|revision)\s*=\s*"([^"]+)"', line)
-        if m_sha and cur_id:
-            revisions[cur_id] = m_sha.group(1)
+        seen_comp_ids.add(cid)
+        if not isinstance(csha, str) or not re.fullmatch(r"[0-9a-f]{40}", csha):
+            errs.append(f"bench/competitors.lock competitor {cid!r} missing 40-hex commit SHA (got {csha!r})")
+        elif cid in PINNED_COMPETITOR_REVISIONS and csha != PINNED_COMPETITOR_REVISIONS[cid]:
+            errs.append(
+                f"bench/competitors.lock competitor {cid!r} SHA {csha!r} != pinned {PINNED_COMPETITOR_REVISIONS[cid]!r}"
+            )
+        else:
+            revisions[cid] = csha
+        if not isinstance(cmodes, list) or not cmodes or not all(isinstance(m, str) and m for m in cmodes):
+            errs.append(f"bench/competitors.lock competitor {cid!r} missing non-empty string list 'modes'")
+        else:
+            mset = set(cmodes)
+            if cid in PINNED_COMPETITOR_MODES and mset != set(PINNED_COMPETITOR_MODES[cid]):
+                errs.append(
+                    f"bench/competitors.lock competitor {cid!r} modes {sorted(mset)} != pinned {sorted(PINNED_COMPETITOR_MODES[cid])}"
+                )
+            modes_by_id[cid] = mset
+
+    if seen_comp_ids != set(EXPECTED_9_COMPETITORS):
+        errs.append(
+            f"bench/competitors.lock [[competitor]] IDs {sorted(seen_comp_ids)} != expected 9 {sorted(EXPECTED_9_COMPETITORS)}"
+        )
+
+    ctrl_arr = doc.get("control")
+    if not isinstance(ctrl_arr, list):
+        errs.append("bench/competitors.lock missing [[control]] array of tables")
+        ctrl_arr = []
+
+    seen_ctrl_ids: Set[str] = set()
+    for idx, entry in enumerate(ctrl_arr):
+        if not isinstance(entry, dict):
+            errs.append(f"bench/competitors.lock [[control]] #{idx} is not a table")
             continue
-        m_modes = re.match(r"^modes\s*=\s*\[(.*)\]", line)
-        if m_modes and cur_id:
-            modes_by_id[cur_id] = set(re.findall(r'"([^"]+)"', m_modes.group(1)))
-    return revisions, modes_by_id
+        for k, v in entry.items():
+            if isinstance(v, dict):
+                errs.append(f"bench/competitors.lock [[control]] #{idx} contains unexpected nested subtable {k!r}")
+        cid = entry.get("id")
+        csha = entry.get("commit")
+        cmodes = entry.get("modes")
+        if not isinstance(cid, str) or not cid:
+            errs.append(f"bench/competitors.lock [[control]] #{idx} missing string 'id'")
+            continue
+        if cid in seen_ctrl_ids:
+            errs.append(f"bench/competitors.lock duplicate [[control]] id {cid!r}")
+            continue
+        seen_ctrl_ids.add(cid)
+        if not isinstance(csha, str) or csha != "suite-owned":
+            errs.append(f"bench/competitors.lock control {cid!r} commit {csha!r} != 'suite-owned'")
+        else:
+            revisions[cid] = csha
+        if not isinstance(cmodes, list) or not cmodes or not all(isinstance(m, str) and m for m in cmodes):
+            errs.append(f"bench/competitors.lock control {cid!r} missing non-empty string list 'modes'")
+        else:
+            mset = set(cmodes)
+            if cid in PINNED_COMPETITOR_MODES and mset != set(PINNED_COMPETITOR_MODES[cid]):
+                errs.append(
+                    f"bench/competitors.lock control {cid!r} modes {sorted(mset)} != pinned {sorted(PINNED_COMPETITOR_MODES[cid])}"
+                )
+            modes_by_id[cid] = mset
+
+    if seen_ctrl_ids != set(PINNED_SUITE_CONTROLS):
+        errs.append(
+            f"bench/competitors.lock [[control]] IDs {sorted(seen_ctrl_ids)} != expected 2 {sorted(PINNED_SUITE_CONTROLS)}"
+        )
+
+    return revisions, modes_by_id, errs
 
 
 def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> List[str]:
@@ -2189,11 +2749,12 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         ):
             errors.append(f"S3: package manifest {path!r} outside bindings/{{rust,go,python}}/")
 
-    # S4: CMakeLists.txt bracket-comment-safe AST, PGO OFF, ARMv8.0-A +nocrypto, active SIMD dispatch defines, and 0 stray .cpp TUs
+    # S4: CMakeLists.txt bracket-comment-safe stateful evaluation, PGO OFF, ARMv8.0-A +nocrypto, active SIMD dispatch defines, and 0 stray .cpp TUs
     registered_core_cpp: List[str] = []
     registered_scalar_in_core_cpp: List[str] = []
     registered_kernel_cpp: List[str] = []
     active_dispatch_defs: Set[str] = set()
+    simd_tu_compile_flags: Dict[str, Tuple[str, ...]] = {}
     if not fs.exists("CMakeLists.txt"):
         errors.append("S4: missing CMakeLists.txt")
     else:
@@ -2202,6 +2763,7 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
             registered_scalar_in_core_cpp,
             registered_kernel_cpp,
             active_dispatch_defs,
+            simd_tu_compile_flags,
             cm_errs,
         ) = parse_cmake_build_graph(fs.read_text("CMakeLists.txt"), fs)
         errors.extend(cm_errs)
@@ -2255,7 +2817,11 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
             continue
         tu_active = active_by_file.get(ktu, "")
         expanded_raw = expand_local_kernel_includes(fs, ktu, fs.read_text(ktu))
-        exp_pp, _ = strip_disabled_pp_blocks(strip_comments_and_strings(expanded_raw))
+        expanded_nocomment = strip_comments_and_strings(expanded_raw)
+        all_ktu_defs = scan_defined_function_names(expanded_nocomment)
+        for abi_collide in sorted(all_ktu_defs & set(EXPECTED_30_SYMBOLS)):
+            errors.append(f"S5: {ktu}: kernel TU defines reserved OCELOT_1.0 ABI symbol {abi_collide!r}")
+        exp_pp, _ = strip_disabled_pp_blocks(expanded_nocomment)
         exp_active, _ = strip_dead_runtime_if_blocks(exp_pp)
         for kerr in verify_kernel_tu_initializer(tu_active, exp_active, getter, len(EXPECTED_9_KERNEL_SLOTS)):
             errors.append(f"S5: {ktu}: {kerr}")
@@ -2311,6 +2877,7 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
             registered_core_cpp,
             registered_scalar_in_core_cpp,
             active_dispatch_defs,
+            simd_tu_compile_flags,
             slot_offsets,
         )
     )
@@ -2318,20 +2885,8 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
     if not fs.exists("bench/competitors.lock"):
         errors.append("S8: missing bench/competitors.lock")
     else:
-        found_commits, _ = parse_competitors_lock(fs.read_text("bench/competitors.lock"))
-        for comp in EXPECTED_9_COMPETITORS:
-            sha = found_commits.get(comp, "")
-            if not re.fullmatch(r"[0-9a-f]{40}", sha):
-                errors.append(f"S8: bench/competitors.lock competitor {comp!r} missing 40-hex SHA (got {sha!r})")
-            elif sha != PINNED_COMPETITOR_REVISIONS[comp]:
-                errors.append(
-                    f"S8: bench/competitors.lock competitor {comp!r} SHA {sha!r} != pinned {PINNED_COMPETITOR_REVISIONS[comp]!r}"
-                )
-        for ctrl in PINNED_SUITE_CONTROLS:
-            if ctrl in found_commits and found_commits[ctrl] != PINNED_COMPETITOR_REVISIONS[ctrl]:
-                errors.append(
-                    f"S8: bench/competitors.lock control {ctrl!r} revision {found_commits[ctrl]!r} != 'suite-owned'"
-                )
+        _, _, lock_errs = parse_competitors_lock(fs.read_text("bench/competitors.lock"))
+        errors.extend(f"S8: {le}" for le in lock_errs)
 
     if build_dir is not None:
         errors.extend(audit_build_dir_no_fp(build_dir))
@@ -2528,20 +3083,13 @@ def expected_group_repetitions(gk: FullGroupKey) -> int:
     return 3
 
 
-def _load_default_lock_spec() -> Tuple[Dict[str, str], Dict[str, Set[str]]]:
+def _load_default_lock_spec(lock_text_override: Optional[str] = None) -> Tuple[Dict[str, str], Dict[str, Set[str]], List[str]]:
+    if lock_text_override is not None:
+        return parse_competitors_lock(lock_text_override)
     repo_lock = pathlib.Path(__file__).resolve().parent.parent / "bench" / "competitors.lock"
-    if repo_lock.is_file():
-        revs, modes = parse_competitors_lock(repo_lock.read_text(encoding="utf-8"))
-        if revs:
-            merged_revs = dict(PINNED_COMPETITOR_REVISIONS)
-            merged_revs.update(revs)
-            merged_modes = {k: set(v) for k, v in PINNED_COMPETITOR_MODES.items()}
-            for k, mset in modes.items():
-                if mset:
-                    merged_modes[k] = mset
-            return merged_revs, merged_modes
-    return dict(PINNED_COMPETITOR_REVISIONS), {k: set(v) for k, v in PINNED_COMPETITOR_MODES.items()}
-
+    if not repo_lock.is_file():
+        return {}, {}, [f"missing bench/competitors.lock at {repo_lock}"]
+    return parse_competitors_lock(repo_lock.read_text(encoding="utf-8"))
 
 def _verify_dataset_homogeneity(
     recs: List[dict],
@@ -2654,6 +3202,7 @@ def audit_jsonl_records(
     baseline_records: Optional[List[dict]] = None,
     max_regression_pct: float = 5.0,
     require_full_matrix: bool = True,
+    lock_text_override: Optional[str] = None,
 ) -> List[str]:
     errors: List[str] = []
     if (
@@ -2678,7 +3227,9 @@ def audit_jsonl_records(
     if errors:
         return errors
 
-    lock_revs, lock_modes = _load_default_lock_spec()
+    lock_revs, lock_modes, lock_errs = _load_default_lock_spec(lock_text_override)
+    if lock_errs:
+        return [f"P1 (LOCK): {le}" for le in lock_errs]
     errors.extend(_verify_dataset_homogeneity(records, "P1", lock_revs, lock_modes))
     if baseline_records is not None:
         errors.extend(_verify_dataset_homogeneity(baseline_records, "P4 baseline", lock_revs, lock_modes))
@@ -2895,7 +3446,7 @@ def audit_jsonl_records(
 # ---------------------------------------------------------------------------
 
 def _make_clean_virtual_repo() -> VirtualFS:
-    """Construct a minimal, 100% compilable & ABI-reachable VirtualFS snapshot for 0-disk self-testing."""
+    """Construct a minimal, 100% compilable & ABI-reachable VirtualFS snapshot with exact C++ signatures for 0-disk self-testing."""
     files: Dict[str, str] = {}
     files["AGENTS.md"] = (
         "# Agent Instructions (`catid/ocelot`)\n\n"
@@ -2910,8 +3461,11 @@ def _make_clean_virtual_repo() -> VirtualFS:
     )
     files["include/ocelot.h"] = (
         "#ifndef OCELOT_H\n#define OCELOT_H\n"
+        "#include <stddef.h>\n#include <stdint.h>\n"
         "#define OCELOT_API\n"
         '#ifdef __cplusplus\nextern "C" {\n#endif\n'
+        "typedef enum { OCELOT_PROFILE_ERLAY = 0 } ocelot_profile_t;\n"
+        "typedef struct ocelot_decoder_t ocelot_decoder_t;\n"
         "typedef struct { unsigned char _b[128]; } ocelot_config_t;\n"
         "typedef struct { unsigned char _b[48]; } ocelot_wire_header_t;\n"
         "typedef struct { unsigned char _b[16]; } ocelot_wire_cont_header_t;\n"
@@ -2937,18 +3491,28 @@ def _make_clean_virtual_repo() -> VirtualFS:
 
     files["CMakeLists.txt"] = (
         'option(OCELOT_ENABLE_PGO "Enable PGO (OFF by default)" OFF)\n'
-        "set(FLAGS -fno-exceptions -fno-rtti -fno-lto -mno-sse2 -mno-avx -mno-avx512f)\n"
+        "set(OCELOT_COMMON_CXX_FLAGS -fno-exceptions -fno-rtti -fno-lto)\n"
+        "set(OCELOT_BASELINE_ISA_FLAGS -mno-sse2 -mno-avx -mno-avx512f)\n"
         "set(OCELOT_CORE_SOURCES\n"
         "    src/core/ocelot_dispatch.cpp\n"
         "    src/core/ocelot_engine.cpp\n"
         "    src/kernels/ocelot_kernels_scalar.cpp\n"
         ")\n"
+        "foreach(_opt_core IN ITEMS\n"
+        "    src/core/ocelot_wire_stub.cpp\n"
+        ")\n"
+        '    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_opt_core}")\n'
+        '        list(APPEND OCELOT_CORE_SOURCES "${_opt_core}")\n'
+        "    endif()\n"
+        "endforeach()\n"
         "add_library(ocelot_core_obj OBJECT ${OCELOT_CORE_SOURCES})\n"
+        "target_compile_options(ocelot_core_obj PRIVATE ${OCELOT_COMMON_CXX_FLAGS} ${OCELOT_BASELINE_ISA_FLAGS})\n"
         "set(OCELOT_OBJ_TARGETS $<TARGET_OBJECTS:ocelot_core_obj>)\n"
         'set(OCELOT_DISPATCH_DEFS "")\n'
         "macro(ocelot_try_add_simd_tu _name _src_rel _def_name)\n"
         '    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src_rel}")\n'
         '        add_library(${_name} OBJECT "${_src_rel}")\n'
+        "        target_compile_options(${_name} PRIVATE ${OCELOT_COMMON_CXX_FLAGS} ${ARGN})\n"
         "        list(APPEND OCELOT_OBJ_TARGETS $<TARGET_OBJECTS:${_name}>)\n"
         '        list(APPEND OCELOT_DISPATCH_DEFS "${_def_name}=1")\n'
         "    endif()\n"
@@ -2971,25 +3535,50 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "#ifndef OCELOT_INTERNAL_KERNELS_HPP\n#define OCELOT_INTERNAL_KERNELS_HPP\n"
         '#include "ocelot.h"\n'
         "namespace ocelot {\n"
+        "struct OcelotPrfCtx { uint32_t _x; };\n"
+        "struct ProfileSpec { uint32_t _x; };\n"
+        "struct SlabCursor { uint32_t _x; };\n"
         "struct OcelotKernelTable {\n"
         "    int isa_id;\n"
         "    const char* isa_name;\n"
         + "".join(f"    void (*{sl})(int);\n" for sl in EXPECTED_9_KERNEL_SLOTS)
         + "};\n"
+        "void ocelot_prf_ctx_init(OcelotPrfCtx* c, const uint8_t* s, const uint8_t* e, uint32_t eb, uint32_t pm, uint32_t kb) noexcept;\n"
+        "uint32_t ocelot_pack_cells_to_wire(const ProfileSpec& sp, const uint8_t* cells, uint32_t n, uint8_t* out) noexcept;\n"
+        "uint32_t ocelot_unpack_and_accum_wire_cells(const ProfileSpec& sp, const uint8_t* in, uint32_t n, uint8_t* io) noexcept;\n"
         "const OcelotKernelTable* ocelot_resolve_kernels(int sel) noexcept;\n"
         "}\n#endif\n"
     )
     for ktu, getter in EXPECTED_9_KERNEL_TUS:
         stub_fns = "\n".join(f"static void impl_{sl}(int x) {{ (void)x; }}" for sl in EXPECTED_9_KERNEL_SLOTS)
         init_list = ", ".join(["1", '"isa"', *(f"&impl_{sl}" for sl in EXPECTED_9_KERNEL_SLOTS)])
+        extra_prf = (
+            "void ocelot_prf_ctx_init(OcelotPrfCtx* c, const uint8_t* s, const uint8_t* e, uint32_t eb, uint32_t pm, uint32_t kb) noexcept "
+            "{ (void)c; (void)s; (void)e; (void)eb; (void)pm; (void)kb; }\n"
+            if ktu.endswith("_scalar.cpp")
+            else ""
+        )
         files[ktu] = (
             '#include "internal/ocelot_kernels.hpp"\n'
             "namespace ocelot {\n"
             f"{stub_fns}\n"
+            f"{extra_prf}"
             f"static const OcelotKernelTable kTbl = {{ {init_list} }};\n"
             f"const OcelotKernelTable* {getter}() noexcept {{ return &kTbl; }}\n"
             "}\n"
         )
+
+    files["src/core/ocelot_wire_stub.cpp"] = (
+        '#include "internal/ocelot_kernels.hpp"\n'
+        "namespace ocelot {\n"
+        "uint32_t ocelot_pack_cells_to_wire(const ProfileSpec& sp, const uint8_t* cells, uint32_t n, uint8_t* out) noexcept {\n"
+        "    (void)sp; (void)cells; (void)out; return n;\n"
+        "}\n"
+        "uint32_t ocelot_unpack_and_accum_wire_cells(const ProfileSpec& sp, const uint8_t* in, uint32_t n, uint8_t* io) noexcept {\n"
+        "    (void)sp; (void)in; (void)io; return n;\n"
+        "}\n"
+        "}\n"
+    )
 
     getter_decls = "\n".join(f"const OcelotKernelTable* {g}() noexcept;" for _, g in EXPECTED_9_KERNEL_TUS)
     getter_calls_lines: List[str] = ["    if (sel == 0) return ocelot_get_kernels_scalar();"]
@@ -3009,12 +3598,6 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "}\n"
     )
 
-    alg_defs = "\n".join(f"static int {fn}(int v) {{ return v; }}" for fn in DOCUMENTED_CORE_ALGORITHMS)
-    alg_calls_no_batch = "\n".join(
-        f"    if (!{fn}(1)) acc += ocelot::{fn}(2);"
-        for fn in DOCUMENTED_CORE_ALGORITHMS
-        if fn != "gf64_batch_inv"
-    )
     slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_9_KERNEL_SLOTS)
     abi_defs = [
         'extern "C" int ocelot_active_isa(int x) { '
@@ -3029,13 +3612,41 @@ def _make_clean_virtual_repo() -> VirtualFS:
     files["src/core/ocelot_engine.cpp"] = (
         '#include "internal/ocelot_kernels.hpp"\n'
         "namespace ocelot {\n"
-        f"{alg_defs}\n"
+        "static uint32_t ocelot_resolve_schedule(ocelot_profile_t p, uint32_t f) { return (uint32_t)p + f; }\n"
+        "static uint32_t ocelot_next_cell(uint32_t c, uint64_t r, uint32_t s) { return c + (uint32_t)r + s; }\n"
+        "static bool ocelot_item_hits_cell(uint64_t lo, uint64_t hi, uint32_t s, uint32_t t) { return (lo ^ hi ^ s) == t; }\n"
+        "static uint64_t gf64_inv(uint64_t x) { return x; }\n"
+        "static void gf64_batch_inv(const uint64_t* a, uint64_t* out, uint64_t* scr, size_t n) { if (n) out[0] = a[0] ^ scr[0]; }\n"
+        "static bool gf64_solve_pair3_lane0(const OcelotKernelTable* kt, uint64_t s1, uint64_t s3, uint64_t& a, uint64_t& b, uint64_t& u) { (void)kt; a = s1; b = s3; u = 0; return true; }\n"
+        "static void gf64_recover_upper_limbs(uint64_t a, uint64_t b, uint64_t inv, const uint64_t* x1, const uint64_t* x2, uint32_t l, uint64_t* oa, uint64_t* ob) { (void)a; (void)b; (void)inv; (void)x1; (void)x2; (void)l; oa[0] = 0; ob[0] = 0; }\n"
+        "static void core_vtc128_accum(uint64_t& lo, uint64_t& hi, uint64_t x, uint64_t y, int32_t sgn) { (void)sgn; lo ^= x; hi ^= y; }\n"
+        "bool ocelot_pinsketch_solve_d32(const OcelotKernelTable* kt, const uint64_t* syn, uint64_t* roots, uint32_t& cnt) { (void)kt; roots[0] = syn[0]; cnt = 1; return true; }\n"
+        "void ocelot_accum_keys_into_sketch(const OcelotPrfCtx* pc, const OcelotKernelTable* kt, const ProfileSpec& sp, uint32_t fl, uint32_t sc, uint32_t mc, const void* k, size_t kc, int32_t sg, uint8_t* ic, uint64_t& vl, uint64_t& vh, uint64_t* gs, uint64_t* ps, uint64_t* cm, uint32_t cb, SlabCursor* cs) {\n"
+        "    (void)pc; (void)kt; (void)sp; (void)fl; (void)sc; (void)mc; (void)k; (void)kc; (void)sg; (void)ic; (void)vl; (void)vh; (void)gs; (void)ps; (void)cm; (void)cb; (void)cs;\n"
+        "}\n"
+        "namespace {\n"
+        "static int try_vtc_and_commit(ocelot_decoder_t* d) { return d ? 1 : 0; }\n"
+        "}\n"
         "static int try_peel_pair3_batch(int x) {\n"
-        "    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);\n"
+        "    uint64_t a = (uint64_t)x, b = 0, s = 0;\n"
+        "    gf64_batch_inv(&a, &b, &s, 1); ocelot::gf64_batch_inv(&a, &b, &s, 1);\n"
+        "    return (int)b + x;\n"
         "}\n"
         "int run_core(const OcelotKernelTable* kt) {\n"
-        "    int acc = 0;\n"
-        f"{alg_calls_no_batch}\n"
+        "    OcelotPrfCtx pc{}; ProfileSpec sp{}; SlabCursor cs{}; uint8_t buf[16]{}; uint64_t u0 = 1, u1 = 2, u2 = 3; uint32_t cnt = 0;\n"
+        "    ocelot_prf_ctx_init(&pc, buf, buf, 0, 1, 8);\n"
+        "    uint32_t sch = ocelot_resolve_schedule(OCELOT_PROFILE_ERLAY, 0);\n"
+        "    uint32_t nc = ocelot_next_cell(0, 1, sch);\n"
+        "    bool hit = ocelot_item_hits_cell(1, 3, sch, nc);\n"
+        "    u0 ^= gf64_inv(u1);\n"
+        "    (void)gf64_solve_pair3_lane0(kt, 1, 1, u0, u1, u2);\n"
+        "    gf64_recover_upper_limbs(u0, u1, u2, &u0, &u1, 1, &u0, &u1);\n"
+        "    core_vtc128_accum(u0, u1, 1, 2, 1);\n"
+        "    (void)ocelot_pinsketch_solve_d32(kt, &u0, &u1, cnt);\n"
+        "    cnt += ocelot_pack_cells_to_wire(sp, buf, 1, buf);\n"
+        "    cnt += ocelot_unpack_and_accum_wire_cells(sp, buf, 1, buf);\n"
+        "    ocelot_accum_keys_into_sketch(&pc, kt, sp, 0, sch, 16, buf, 1, 1, buf, u0, u1, &u2, &u2, &u2, 0, &cs);\n"
+        "    int acc = (int)cnt + (hit ? 1 : 0) + try_vtc_and_commit(nullptr);\n"
         "    acc += try_peel_pair3_batch(1);\n"
         f"{slot_calls}\n"
         "    return acc;\n"
@@ -3045,7 +3656,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         + "\n"
     )
 
-    lock_blocks: List[str] = []
+    lock_blocks: List[str] = ["schema = 1\n"]
     for c in EXPECTED_9_COMPETITORS:
         m_list = ", ".join(f'"{m}"' for m in PINNED_COMPETITOR_MODES[c])
         lock_blocks.append(f'[[competitor]]\nid = "{c}"\ncommit = "{PINNED_COMPETITOR_REVISIONS[c]}"\nmodes = [{m_list}]\n')
@@ -3240,7 +3851,7 @@ def run_self_tests() -> int:
     mfs.files["bindings/python/pyproject.toml"] = "[build-system]\n"
     expect(audit_source_tree(mfs) == [], "manifests inside bindings/ should pass")
 
-    # 33..45. CMakeLists.txt flags, ARMv8.0-A +crypto leak, [R5 P1] if(FALSE)/if(0)/detached OCELOT_HAS_KERNEL_AVX512
+    # 33..51. CMakeLists.txt flags, ARMv8.0-A +crypto leak, [R5/R6] if(FALSE), foreach append deletion, REMOVE_ITEM, PRIVATE->INTERFACE, macro-body if(FALSE)
     for bad_flag_edit, label in [
         (("-fno-exceptions", ""), "missing -fno-exceptions"),
         (("-fno-rtti", ""), "missing -fno-rtti"),
@@ -3283,12 +3894,73 @@ def run_self_tests() -> int:
     )
     unwired_errs = audit_source_tree(mfs)
     expect(
-        any("S4:" in e and "OCELOT_DISPATCH_DEFS" in e for e in unwired_errs)
+        any("S4:" in e and "OCELOT_HAS_KERNEL_AVX512" in e for e in unwired_errs)
         and any("S5-ASM:" in e and "ocelot_get_kernels_avx512" in e for e in unwired_errs),
         f"deleted target_compile_definitions(ocelot_core_obj ... OCELOT_DISPATCH_DEFS) not caught ({unwired_errs})",
     )
 
-    # 46..62. Kernel-table slot, TU, `(nullptr)` slot, `return nullptr;` getter, [R4 P0-14] consteval, AND [R5 P0-14b] Decoy struct spoofing!
+    # [Astra R6 P0-14 #2] Deleting `list(APPEND OCELOT_CORE_SOURCES "${_opt_core}")` inside `foreach` OR `list(REMOVE_ITEM OCELOT_CORE_SOURCES ...)` MUST fail S4 + S7-ASM!
+    mfs = clean.clone()
+    mfs.files["CMakeLists.txt"] = mfs.files["CMakeLists.txt"].replace(
+        '        list(APPEND OCELOT_CORE_SOURCES "${_opt_core}")\n', ""
+    )
+    fe_errs = audit_source_tree(mfs)
+    expect(
+        any("S4:" in e and "ocelot_wire_stub.cpp" in e for e in fe_errs)
+        and any("S7-ASM:" in e and "ocelot_pack_cells_to_wire" in e for e in fe_errs),
+        f"deleted list(APPEND OCELOT_CORE_SOURCES) inside foreach not caught ({fe_errs})",
+    )
+
+    mfs = clean.clone()
+    mfs.files["CMakeLists.txt"] = mfs.files["CMakeLists.txt"].replace(
+        "add_library(ocelot_core_obj OBJECT ${OCELOT_CORE_SOURCES})",
+        "list(REMOVE_ITEM OCELOT_CORE_SOURCES src/core/ocelot_wire_stub.cpp)\nadd_library(ocelot_core_obj OBJECT ${OCELOT_CORE_SOURCES})",
+    )
+    rem_core_errs = audit_source_tree(mfs)
+    expect(
+        any("S4:" in e and "ocelot_wire_stub.cpp" in e for e in rem_core_errs)
+        and any("S7-ASM:" in e and "ocelot_pack_cells_to_wire" in e for e in rem_core_errs),
+        f"list(REMOVE_ITEM OCELOT_CORE_SOURCES ...) not caught ({rem_core_errs})",
+    )
+
+    # [Astra R6 P1 #4] `list(REMOVE_ITEM OCELOT_DISPATCH_DEFS ...)`, `PRIVATE -> INTERFACE`, and macro-body `if(FALSE)` MUST fail S4 + S5-ASM!
+    mfs = clean.clone()
+    mfs.files["CMakeLists.txt"] = mfs.files["CMakeLists.txt"].replace(
+        "if(OCELOT_DISPATCH_DEFS)",
+        "list(REMOVE_ITEM OCELOT_DISPATCH_DEFS OCELOT_HAS_KERNEL_AVX512=1)\nif(OCELOT_DISPATCH_DEFS)",
+    )
+    rem_def_errs = audit_source_tree(mfs)
+    expect(
+        any("S4:" in e and "OCELOT_HAS_KERNEL_AVX512" in e for e in rem_def_errs)
+        and any("S5-ASM:" in e and "ocelot_get_kernels_avx512" in e for e in rem_def_errs),
+        f"list(REMOVE_ITEM OCELOT_DISPATCH_DEFS OCELOT_HAS_KERNEL_AVX512=1) not caught ({rem_def_errs})",
+    )
+
+    mfs = clean.clone()
+    mfs.files["CMakeLists.txt"] = mfs.files["CMakeLists.txt"].replace(
+        "target_compile_definitions(ocelot_core_obj PRIVATE ${OCELOT_DISPATCH_DEFS})",
+        "target_compile_definitions(ocelot_core_obj INTERFACE ${OCELOT_DISPATCH_DEFS})",
+    )
+    iface_errs = audit_source_tree(mfs)
+    expect(
+        any("S4:" in e and "INTERFACE" in e for e in iface_errs)
+        and any("S5-ASM:" in e and "ocelot_get_kernels_avx512" in e for e in iface_errs),
+        f"target_compile_definitions(ocelot_core_obj INTERFACE ...) not caught ({iface_errs})",
+    )
+
+    mfs = clean.clone()
+    mfs.files["CMakeLists.txt"] = mfs.files["CMakeLists.txt"].replace(
+        '        list(APPEND OCELOT_DISPATCH_DEFS "${_def_name}=1")',
+        '        if(FALSE)\n            list(APPEND OCELOT_DISPATCH_DEFS "${_def_name}=1")\n        endif()',
+    )
+    mfalse_errs = audit_source_tree(mfs)
+    expect(
+        any("S4:" in e and "OCELOT_HAS_KERNEL_AVX512" in e for e in mfalse_errs)
+        and any("S5-ASM:" in e and "ocelot_get_kernels_avx512" in e for e in mfalse_errs),
+        f"macro-body if(FALSE) around list(APPEND OCELOT_DISPATCH_DEFS ...) not caught ({mfalse_errs})",
+    )
+
+    # 52..72. Kernel-table slots, Decoy structs, [R6 P2 #9] malformed/dangling DW_AT_type, AND [R6 P1 #5] duplicate ABI root in SIMD kernel TUs!
     for sl in ("splitmix64_step_batch", "gf64_mul_scalar_xor_batch", "cells_combine_homomorphic", "ingest_q24_stream"):
         mfs = clean.clone()
         mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(f"kt->{sl}(0);", "")
@@ -3336,6 +4008,54 @@ def run_self_tests() -> int:
         expect(
             any("S5-ASM:" in e and "ingest_q24_stream" in e for e in audit_source_tree(mfs)),
             f"SSA slot identity spoof ({decoy_label}) not caught by S5-ASM",
+        )
+
+    # [Astra R6 P2 #9] Missing or dangling `DW_AT_type` on `ingest_q24_stream` in DWARF `.debug_info` MUST reject function-pointer slot validity!
+    cxx_bin = shutil.which("g++")
+    if cxx_bin:
+        bundled_eng = _bundle_fs_tu_in_memory(clean, "src/core/ocelot_engine.cpp")
+        r_dw = subprocess.run(
+            [cxx_bin, "-x", "c++", "-std=c++20", "-O0", "-fno-inline", "-fno-exceptions", "-fno-rtti", "-g", "-dA", "-fverbose-asm", "-S", "-", "-o", "-"],
+            input=bundled_eng, capture_output=True, text=True,
+        )
+        expect(r_dw.returncode == 0, "clean engine TU failed -g -dA compile in self-test")
+        dw_lines = r_dw.stdout.splitlines()
+        ing_mem_idx = -1
+        for li, ln_s in enumerate(dw_lines):
+            if "DW_TAG_member" in ln_s and li + 1 < len(dw_lines) and '"ingest_q24_stream"' in dw_lines[li + 1]:
+                ing_mem_idx = li
+                break
+        expect(ing_mem_idx != -1, "could not locate ingest_q24_stream DW_TAG_member in DWARF self-test")
+        type_line_idx = -1
+        for k_i in range(ing_mem_idx + 1, min(len(dw_lines), ing_mem_idx + 10)):
+            if "# DW_AT_type" in dw_lines[k_i]:
+                type_line_idx = k_i
+                break
+        expect(type_line_idx != -1, "could not locate ingest_q24_stream DW_AT_type in DWARF self-test")
+        # (a) Removed DW_AT_type
+        no_type_asm = "\n".join(dw_lines[:type_line_idx] + dw_lines[type_line_idx + 1 :])
+        tk_a, sm_a, _ = _parse_dwarf_types_and_lfb_vars(no_type_asm)
+        expect(
+            all(not sm_a[kdid][2].get("ingest_q24_stream", False) for kdid in tk_a),
+            "missing DW_AT_type on ingest_q24_stream accepted as valid function-pointer slot",
+        )
+        # (b) Dangling DIE reference 0xdeadbe
+        dangling_lines = list(dw_lines)
+        dangling_lines[type_line_idx] = "\t.long\t0xdeadbe\t# DW_AT_type"
+        tk_b, sm_b, _ = _parse_dwarf_types_and_lfb_vars("\n".join(dangling_lines))
+        expect(
+            all(not sm_b[kdid][2].get("ingest_q24_stream", False) for kdid in tk_b),
+            "dangling DW_AT_type DIE reference on ingest_q24_stream accepted as valid function-pointer slot",
+        )
+
+    # [Astra R6 P1 #5] Duplicate `extern "C" int ocelot_api_version` inside SIMD kernel TUs (`avx512` & `wasm_simd128`) MUST fail!
+    for dup_ktu in ("src/kernels/ocelot_kernels_avx512.cpp", "src/kernels/ocelot_kernels_wasm_simd128.cpp"):
+        mfs = clean.clone()
+        mfs.files[dup_ktu] += '\nextern "C" int ocelot_api_version(int x) { return x; }\n'
+        kdup_errs = audit_source_tree(mfs)
+        expect(
+            any("ocelot_api_version" in e for e in kdup_errs),
+            f"duplicate OCELOT_1.0 ABI symbol ocelot_api_version in {dup_ktu} not caught ({kdup_errs})",
         )
 
     for guarded_getter in ("ocelot_get_kernels_avx512", "ocelot_get_kernels_neon_v80", "ocelot_get_kernels_wasm_simd128"):
@@ -3388,7 +4108,7 @@ def run_self_tests() -> int:
     d_errs = audit_source_tree(mfs)
     expect(any("S5:" in e for e in d_errs) and any("S5-ASM:" in e for e in d_errs), f"uncalled kernel getter not caught ({d_errs})")
 
-    # 63..79. Allocations, heaps, floats, objdump FP scan
+    # 73..89. Allocations, heaps, floats, objdump FP scan
     mfs = clean.clone()
     mfs.files["src/core/ocelot_engine.cpp"] += "\n// comment mentioning malloc(1) and 1.5 and double and std::priority_queue\n"
     expect(audit_source_tree(mfs) == [], "comments in src/ must not trigger false positives")
@@ -3419,7 +4139,8 @@ def run_self_tests() -> int:
     expect(any("S9:" in e and "mulsd" in e for e in scan_disassembly_for_fp_insns(fake_disasm_fp, "bad.o")),
            "mulsd FP instruction in disassembly not caught")
 
-    # 80..98. Dead-guard, `consteval`, [R5 P0-14a] `leaq` address-taking, [R5 P0-14c] `#[[...]]` & duplicate ABI roots, AND [R5 P1] `_ocelot_api_version`!
+    # 90..115. Dead-guard, `consteval`, `leaq`, `#[[...]]`, duplicate ABI roots, `_ocelot_api_version`, AND [R6 P0-14 #1] `fake::gf64_batch_inv` & zero-arg `ocelot::gf64_batch_inv()`!
+    orig_batch_call = "    gf64_batch_inv(&a, &b, &s, 1); ocelot::gf64_batch_inv(&a, &b, &s, 1);"
     for wrap_open, wrap_close, label in [
         ("#if 0\n", "\n#endif", "#if 0"),
         ("#if 0 && 1\n", "\n#endif", "#if 0 && 1"),
@@ -3431,8 +4152,8 @@ def run_self_tests() -> int:
     ]:
         mfs = clean.clone()
         mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-            "    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);",
-            f"    {wrap_open}    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);{wrap_close}\n    return 0;",
+            orig_batch_call,
+            f"    {wrap_open}{orig_batch_call}{wrap_close}\n    (void)a; (void)s;",
         )
         g_errs = audit_source_tree(mfs)
         expect(
@@ -3446,8 +4167,8 @@ def run_self_tests() -> int:
         "static int try_peel_pair3_batch(int x) {",
         "consteval bool never_batch() { return (6 * 7) != 42; }\nstatic int try_peel_pair3_batch(int x) {",
     ).replace(
-        "    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);",
-        "    if constexpr (never_batch()) { return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1); }\n    return 0;",
+        orig_batch_call,
+        f"    if constexpr (never_batch()) {{ {orig_batch_call} }}\n    (void)a; (void)s;",
     )
     expect(
         any("S7-ASM:" in e and "gf64_batch_inv" in e for e in audit_source_tree(mfs)),
@@ -3467,7 +4188,33 @@ def run_self_tests() -> int:
         "parent try_peel_pair3_batch consteval guard leaving gf64_batch_inv unreachable from ABI roots not caught",
     )
 
-    # [Astra R5 P0-14a] Taking function address (`leaq` via `&ocelot::try_peel_pair3_batch`) without `call`/`jmp` MUST fail S7-ASM!
+    # [Astra R6 P0-14 #1] `fake::gf64_batch_inv` (even with 4 args or 0 args!) AND zero-arg `ocelot::gf64_batch_inv()` stub MUST fail S7-ASM!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = (
+        "namespace fake { static void gf64_batch_inv() {} }\n"
+        + mfs.files["src/core/ocelot_engine.cpp"].replace(
+            orig_batch_call,
+            "    (void)a; (void)s; fake::gf64_batch_inv();",
+        )
+    )
+    expect(
+        any("S7-ASM:" in e and "gf64_batch_inv" in e for e in audit_source_tree(mfs)),
+        "fake::gf64_batch_inv() namespace spoof not caught by S7-ASM",
+    )
+
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "static void gf64_batch_inv(const uint64_t* a, uint64_t* out, uint64_t* scr, size_t n) { if (n) out[0] = a[0] ^ scr[0]; }",
+        "static void gf64_batch_inv() {}",
+    ).replace(
+        orig_batch_call,
+        "    (void)a; (void)s; ocelot::gf64_batch_inv();",
+    )
+    expect(
+        any("S7-ASM:" in e and "gf64_batch_inv" in e for e in audit_source_tree(mfs)),
+        "zero-argument ocelot::gf64_batch_inv() stub spoof not caught by S7-ASM",
+    )
+
     mfs = clean.clone()
     mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
         "    acc += try_peel_pair3_batch(1);",
@@ -3478,16 +4225,15 @@ def run_self_tests() -> int:
         "address-taking &ocelot::try_peel_pair3_batch (leaq without call/jmp) not caught by S7-ASM",
     )
 
-    # [Astra R4 P0-14 #1b] Unregistered `src/core/batch_test.cpp`
     mfs = clean.clone()
     mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-        "    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);",
-        "    return x;",
+        orig_batch_call,
+        "    (void)a; (void)s;",
     )
     mfs.files["src/core/batch_test.cpp"] = (
-        "namespace ocelot {\n"
-        "static int gf64_batch_inv(int v) { return v; }\n"
-        "int fake_entry() { return gf64_batch_inv(1); }\n"
+        "#include <stddef.h>\n#include <stdint.h>\nnamespace ocelot {\n"
+        "static void gf64_batch_inv(const uint64_t*, uint64_t*, uint64_t*, size_t) {}\n"
+        "void fake_entry() { uint64_t z = 0; gf64_batch_inv(&z, &z, &z, 1); }\n"
         "}\n"
     )
     ub_errs = audit_source_tree(mfs)
@@ -3498,20 +4244,20 @@ def run_self_tests() -> int:
         f"unbuilt src/core/batch_test.cpp caller spoof not caught ({ub_errs})",
     )
 
-    # [Astra R5 P0-14c] CMake `#[[ src/core/batch_test.cpp ]]` / `#=[=[ ... ]=]` bracket comment + duplicate `ocelot_api_version` ABI root hijack!
     for br_open, br_close in (("#[[", "]]"), ("#[=[", "]=]"), ("#[==[", "]==]")):
         mfs = clean.clone()
         mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-            "    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);",
-            "    return x;",
+            orig_batch_call,
+            "    (void)a; (void)s;",
         )
         mfs.files["CMakeLists.txt"] = mfs.files["CMakeLists.txt"].replace(
             "    src/core/ocelot_engine.cpp\n",
             f"    src/core/ocelot_engine.cpp\n    {br_open}\n    src/core/batch_test.cpp\n    {br_close}\n",
         )
         mfs.files["src/core/batch_test.cpp"] = (
-            "namespace ocelot { static int gf64_batch_inv(int v) { return v; } }\n"
-            'extern "C" int ocelot_api_version(int x) { return ocelot::gf64_batch_inv(x); }\n'
+            "#include <stddef.h>\n#include <stdint.h>\n"
+            "namespace ocelot { static void gf64_batch_inv(const uint64_t*, uint64_t*, uint64_t*, size_t) {} }\n"
+            'extern "C" int ocelot_api_version(int x) { uint64_t z = 0; ocelot::gf64_batch_inv(&z, &z, &z, 1); return x; }\n'
         )
         bc_errs = audit_source_tree(mfs)
         expect(
@@ -3520,7 +4266,6 @@ def run_self_tests() -> int:
             f"CMake bracket comment {br_open}...{br_close} batch_test.cpp spoof not caught ({bc_errs})",
         )
 
-    # [Astra R5 P0-14c] Duplicate definition of an `OCELOT_1.0` ABI root across TWO registered TUs MUST fail S7-ASM!
     mfs = clean.clone()
     mfs.files["CMakeLists.txt"] = mfs.files["CMakeLists.txt"].replace(
         "    src/core/ocelot_engine.cpp\n",
@@ -3532,7 +4277,6 @@ def run_self_tests() -> int:
         "duplicate OCELOT_1.0 ABI symbol definition across registered TUs not caught",
     )
 
-    # [Astra R5 P1] Renaming ELF `ocelot_api_version` definition to `_ocelot_api_version` MUST fail S7-ASM on non-darwin!
     if sys.platform != "darwin":
         mfs = clean.clone()
         mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
@@ -3547,8 +4291,8 @@ def run_self_tests() -> int:
     for block_decl in ("void gf64_batch_inv();", "int* gf64_batch_inv(int v);"):
         mfs = clean.clone()
         mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-            "    return gf64_batch_inv(x) + ocelot::gf64_batch_inv(x + 1);",
-            f"    {block_decl}\n    return 0;",
+            orig_batch_call,
+            f"    {block_decl}\n    (void)a; (void)s;",
         )
         b_errs = audit_source_tree(mfs)
         expect(
@@ -3557,6 +4301,7 @@ def run_self_tests() -> int:
             f"block-scope declaration {block_decl!r} not caught",
         )
 
+    # [Astra R6 P1 #6] Structural `tomllib` `bench/competitors.lock` checks (subtable `[competitor.metadata]` spoof & deleted `[[control]]`)!
     mfs = clean.clone()
     mfs.files["bench/competitors.lock"] = mfs.files["bench/competitors.lock"].replace(
         PINNED_COMPETITOR_REVISIONS["riblt_go"], "main"
@@ -3569,11 +4314,36 @@ def run_self_tests() -> int:
     )
     expect(any("S8:" in e for e in audit_source_tree(mfs)), "tampered 40-hex SHA in competitors.lock not caught")
 
-    # 99..160+. Performance, Canonical All-Mode Rep Parity, Pinned Revision, Zero silent_mismatch Padding, & 7-Stage Ratchet self-tests ([Astra R1..R5])
+    mfs = clean.clone()
+    real_go_sha = PINNED_COMPETITOR_REVISIONS["riblt_go"]
+    spoof_toml = mfs.files["bench/competitors.lock"].replace(
+        f'id = "riblt_go"\ncommit = "{real_go_sha}"',
+        f'id = "riblt_go"\ncommit = "{"b" * 40}"',
+    ) + f'\n[competitor.metadata]\nid = "riblt_go"\ncommit = "{real_go_sha}"\n'
+    mfs.files["bench/competitors.lock"] = spoof_toml
+    expect(
+        any("S8:" in e for e in audit_source_tree(mfs)),
+        "[competitor.metadata] TOML subtable spoof in bench/competitors.lock not caught",
+    )
+
+    mfs = clean.clone()
+    no_ctrl_toml = mfs.files["bench/competitors.lock"].split("[[control]]", 1)[0]
+    mfs.files["bench/competitors.lock"] = no_ctrl_toml
+    expect(
+        any("S8:" in e and "[[control]]" in e for e in audit_source_tree(mfs)),
+        "deleted [[control]] entries in bench/competitors.lock not caught by S8",
+    )
+
+    # 116..180+. Performance, Canonical All-Mode Rep Parity, Pinned Revision, TOML Lock Override, Zero silent_mismatch Padding, & 7-Stage Ratchet self-tests
     full_recs = _make_full_matrix_sample()
     expect(audit_jsonl_records(full_recs, full_recs) == [], f"clean canonical full-matrix JSONL failed: {audit_jsonl_records(full_recs, full_recs)}")
 
-    # [Astra R5 P0-13a] Truncating non-`pair3_aes` Ocelot modes (`singleton_s3_aes`, `pair3_prefix_aes`, `pair3_20b_aes`, `pair3_sip`) `5 -> 1` or `5 -> 3` MUST FAIL BOTH modes!
+    expect(
+        any("LOCK" in e for e in audit_jsonl_records(full_recs, lock_text_override=spoof_toml))
+        and any("LOCK" in e for e in audit_jsonl_records(full_recs, lock_text_override=no_ctrl_toml)),
+        "tampered/missing-control TOML lock not rejected by audit_jsonl_records",
+    )
+
     for trunc_mode in ("singleton_s3_aes", "pair3_prefix_aes", "pair3_20b_aes", "pair3_sip"):
         for keep_reps in (1, 3):
             trunc_recs = [
@@ -3592,7 +4362,6 @@ def run_self_tests() -> int:
                 f"Ocelot {trunc_mode} 5->{keep_reps} repetition truncation not caught",
             )
 
-    # [Astra R5 P0-13b] Substituting fabricated `revision="b"*40` (`170 ms`) on Go reps `2..4` (or all 5 reps!) MUST FAIL BOTH modes!
     mixed_rev_go = copy.deepcopy(full_recs)
     for r in mixed_rev_go:
         if r["implementation"] == "riblt_go" and r["mode"] == "sketch" and r["key_bytes"] == 8:
@@ -3617,7 +4386,6 @@ def run_self_tests() -> int:
         "unpinned uniform competitor revision='b'*40 not caught",
     )
 
-    # [Astra R5 P1] Appending two `silent_mismatch` competitor records to single-rep `riblt_go/streaming` (`1 -> 3`) MUST FAIL BOTH modes!
     padded_mismatch = copy.deepcopy(full_recs)
     for extra_rep in (1, 2):
         padded_mismatch.append(
@@ -3632,7 +4400,6 @@ def run_self_tests() -> int:
         "appending 2 silent_mismatch competitor records to single-rep group not caught",
     )
 
-    # [Astra R4 P0-13] 5 slow Go reps (`70 ms`, `< 5.0x`) diluted with +1 (`rep=5`) OR +6 (`rep=5..10`) fast `170 ms` Go reps MUST FAIL BOTH modes!
     for extra_count in (1, 6):
         diluted_go = copy.deepcopy(full_recs)
         for r in diluted_go:

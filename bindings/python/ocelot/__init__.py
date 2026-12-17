@@ -547,33 +547,28 @@ class Encoder:
         n_thr = _u32(num_threads, "num_threads")
         if n_thr < 1:
             raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
-        scratch = self._mt_scratch
-        st = _py_mt.enc_ingest_batch_mt_fast(
-            _FN_ENC_INGEST_ST,
-            _FN_ENC_INGEST_MT,
-            self._native,
-            keys,
-            n_thr,
-            scratch._native if scratch is not None else None,
-            1,
-        )
-        if st < 0:
-            with self._native:
-                self.reserve_mt_scratch(-st)
-                scratch = self._mt_scratch
-                if scratch is None:
-                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
-                st = _py_mt.enc_ingest_batch_mt_fast(
-                    _FN_ENC_INGEST_ST,
-                    _FN_ENC_INGEST_MT,
-                    self._native,
-                    keys,
-                    n_thr,
-                    scratch._native,
-                    0,
-                )
-        if st != 0:
-            raise OcelotError(st)
+        retries = 0
+        while True:
+            scratch = self._mt_scratch
+            st = _py_mt.enc_ingest_batch_mt_fast(
+                _FN_ENC_INGEST_ST,
+                _FN_ENC_INGEST_MT,
+                self._native,
+                keys,
+                n_thr,
+                scratch._native if scratch is not None else None,
+                1,
+            )
+            if st >= 0:
+                if st != 0:
+                    raise OcelotError(st)
+                return
+            if retries >= 4:
+                raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL)
+            retries += 1
+            # Reserve/grow scratch under self._native, then retry OUTSIDE self._native
+            # so custom __buffer__ exporters awaiting another thread never deadlock.
+            self.reserve_mt_scratch(-st)
 
     def add_key(self, key) -> None:
         st = _py_mt.enc_key_op_fast(_FN_ENC_ADD_KEY, self._native, key)
@@ -797,17 +792,19 @@ class Decoder:
             n_loc = ctypes.c_size_t(0)
             _check(_ffi.lib.ocelot_decoder_diff_counts(self._handle, ctypes.byref(n_rem), ctypes.byref(n_loc)))
             kb = cfg.key_bytes
-            rem_bytes = _size_mul(int(n_rem.value), kb, "only_remote_bytes")
-            loc_bytes = _size_mul(int(n_loc.value), kb, "only_local_bytes")
+            rem_count = int(n_rem.value)
+            loc_count = int(n_loc.value)
+            rem_bytes = _size_mul(rem_count, kb, "only_remote_bytes")
+            loc_bytes = _size_mul(loc_count, kb, "only_local_bytes")
             rem_buf = (ctypes.c_uint8 * max(rem_bytes, 1))()
             loc_buf = (ctypes.c_uint8 * max(loc_bytes, 1))()
             _check(
                 _ffi.lib.ocelot_decoder_extract_diff(
                     self._handle,
                     rem_buf if rem_bytes else None,
-                    rem_bytes,
+                    rem_count,
                     loc_buf if loc_bytes else None,
-                    loc_bytes,
+                    loc_count,
                 )
             )
             return ReconcileDiff(

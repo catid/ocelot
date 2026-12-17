@@ -782,17 +782,143 @@ def test_r5_p0_7b_real_sigint_contention_close_and_zero_arena_leaks(monkeypatch)
         ocelot.Decoder(cfg)
     monkeypatch.setattr(ocelot._ffi.lib, "ocelot_decoder_init", orig_dec_init)
 
-    # Real SIGINT firing during large 8T MtScratch allocation/spawn (C PyErr_CheckSignals cleans up!)
-    orig_new = _py_mt.NativeScratch
-    def sigint_during_scratch(b, a, n, fa=-1):
-        signal.pthread_kill(main_tid, signal.SIGINT)
-        return orig_new(b, a, n, fa)
+    # Real SIGINT delivered from a helper thread WHILE NativeScratch(16) is actively spawning workers:
+    # verify NativeScratch truly executed posix_memalign + pthread_create (allocs advanced) and
+    # still leaked 0 workers and 0 B of native arena memory.
+    allocs_before = _py_mt.total_arena_allocs()
+    interrupted = False
+    stop_ev = threading.Event()
+    ready_ev = threading.Event()
 
-    monkeypatch.setattr(_py_mt, "NativeScratch", sigint_during_scratch)
-    with pytest.raises(KeyboardInterrupt):
-        ocelot.MtScratch(cfg, 8)
-    monkeypatch.setattr(_py_mt, "NativeScratch", orig_new)
+    def killer_loop():
+        ready_ev.set()
+        while not stop_ev.is_set():
+            if _py_mt.live_worker_count() > base_workers:
+                signal.pthread_kill(main_tid, signal.SIGINT)
+                return
+            time.sleep(0.0001)
+
+    kt = threading.Thread(target=killer_loop)
+    kt.start()
+    ready_ev.wait()
+    try:
+        for _ in range(200):
+            try:
+                s_tmp = ocelot.MtScratch(cfg, 16)
+                s_tmp.close()
+            except KeyboardInterrupt:
+                interrupted = True
+                break
+    finally:
+        stop_ev.set()
+        kt.join()
+
+    assert interrupted, "expected real SIGINT during active NativeScratch construction"
+    assert _py_mt.total_arena_allocs() > allocs_before, "NativeScratch constructor did not allocate!"
+
 
     gc.collect()
     assert _py_mt.live_worker_count() == base_workers
     assert _py_mt.live_arena_bytes() == base_bytes
+
+
+def test_r6_p1_cold_mt_custom_buffer_exporter_never_deadlocks():
+    """R6 P1 regression: cold Encoder.ingest_batch_mt() must NEVER hold self._native while
+    acquiring the caller's buffer (a custom __buffer__ awaiting another thread on the same
+    encoder must complete without deadlocking on both cold and warm calls).
+    """
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=128,
+        max_cells=64,
+        max_diff=32,
+        session_id=b"\x61" * 16,
+    )
+    payload = _pack_u64s(list(range(1, 33)))
+
+    class ReentrantBufferExporter:
+        def __init__(self, encoder, raw_bytes):
+            self._encoder = encoder
+            self._raw = raw_bytes
+            self.calls = 0
+
+        def __buffer__(self, flags):
+            self.calls += 1
+            done = threading.Event()
+            err = []
+
+            def other_thread():
+                try:
+                    self._encoder.ingest_batch(b"")
+                except BaseException as exc:
+                    err.append(exc)
+                finally:
+                    done.set()
+
+            th = threading.Thread(target=other_thread)
+            th.start()
+            ok = done.wait(timeout=2.0)
+            th.join(timeout=2.0)
+            assert ok, "cold/warm ingest_batch_mt deadlocked holding encoder mutex during __buffer__"
+            assert err == [], f"unexpected error in peer thread: {err}"
+            return memoryview(self._raw)
+
+    for _ in range(5):
+        with ocelot.Encoder(cfg) as enc, ocelot.Decoder(cfg) as dec:
+            exp = ReentrantBufferExporter(enc, payload)
+            # Cold call (enc._mt_scratch is None -> retries outside self._native)
+            enc.ingest_batch_mt(exp, num_threads=4)
+            assert exp.calls >= 2
+            frame = enc.emit_cells(0, 64)
+
+            # Warm call must also avoid holding mutex across __buffer__
+            enc.reset(cfg, keep_keys=False)
+            prev_calls = exp.calls
+            enc.ingest_batch_mt(exp, num_threads=4)
+            assert exp.calls == prev_calls + 1
+            assert enc.emit_cells(0, 64) == frame
+
+            dec.ingest_local_batch(b"")
+            dec.ingest_remote_frame(frame)
+            assert dec.peel_all() == ocelot.DecodeProgress.SOLVED
+            assert len(dec.extract_diff().remote_keys()) == 32
+
+
+def test_r6_p2_extract_diff_passes_key_capacities_and_max_diff_boundary(monkeypatch):
+    """R6 P2 regression: Decoder.extract_diff() must pass exact key capacities (not byte lengths)
+    to ocelot_decoder_extract_diff, and handle diffs up to exact max_diff boundary cleanly.
+    """
+    max_d = 16
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=128,
+        max_cells=64,
+        max_diff=max_d,
+        session_id=b"\x62" * 16,
+    )
+    shared = list(range(100, 140))
+    only_a = list(range(1000, 1000 + 10))  # 10 remote-only keys
+    only_b = list(range(2000, 2000 + 6))   # 6 local-only keys -> total diff == exact max_diff (16)
+
+    seen_caps = []
+    orig_extract = ocelot._ffi.lib.ocelot_decoder_extract_diff
+
+    def spy_extract(handle, rem_buf, rem_cap, loc_buf, loc_cap):
+        seen_caps.append((int(rem_cap), int(loc_cap)))
+        return orig_extract(handle, rem_buf, rem_cap, loc_buf, loc_cap)
+
+    monkeypatch.setattr(ocelot._ffi.lib, "ocelot_decoder_extract_diff", spy_extract)
+
+    with ocelot.Encoder(cfg) as enc, ocelot.Decoder(cfg) as dec:
+        enc.ingest_batch(_pack_u64s(shared + only_a))
+        dec.ingest_local_batch(_pack_u64s(shared + only_b))
+        dec.ingest_remote_frame(enc.emit_cells(0, 64))
+        assert dec.peel_all() == ocelot.DecodeProgress.SOLVED
+        assert dec.diff_counts() == (10, 6)
+        diff = dec.extract_diff()
+        # Must pass KEY capacities (10, 6), NEVER byte lengths (80, 48)!
+        assert seen_caps == [(10, 6)], f"expected key counts (10, 6), got {seen_caps}"
+        assert diff.remote_keys() == [struct.pack("<Q", x) for x in only_a]
+        assert diff.local_keys() == [struct.pack("<Q", x) for x in only_b]
