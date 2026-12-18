@@ -51,9 +51,17 @@ static OCELOT_ARM_ING_INLINE uint64x2_t arm_ing_xor_u64x2(uint64x2_t a, uint64x2
     return r;
 }
 
+static OCELOT_ARM_ING_INLINE uint64x2_t arm_ing_ld128_u64(const uint8_t* p) noexcept {
+    return vreinterpretq_u64_u8(vld1q_u8(p));
+}
+
+static OCELOT_ARM_ING_INLINE void arm_ing_st128_u64(uint8_t* p, uint64x2_t v) noexcept {
+    vst1q_u8(p, vreinterpretq_u8_u64(v));
+}
+
 static OCELOT_ARM_ING_INLINE void accum_tc_arm64(uint8_t* dst_tc, uint32x2_t vtc) noexcept {
-    uint32_t* tp = reinterpret_cast<uint32_t*>(dst_tc);
-    vst1_u32(tp, vadd_u32(vld1_u32(tp), vtc));
+    const uint32x2_t cur = vreinterpret_u32_u8(vld1_u8(dst_tc));
+    vst1_u8(dst_tc, vreinterpret_u8_u32(vadd_u32(cur, vtc)));
 }
 
 template <uint32_t NumWords, uint32_t Stride>
@@ -67,18 +75,15 @@ static OCELOT_ARM_ING_INLINE void accum_cell_ptr_arm64(
         cur ^= w[0];
         __builtin_memcpy(dst, &cur, 8u);
     } else if constexpr (NumWords == 2u) {
-        uint64_t* dp = reinterpret_cast<uint64_t*>(dst);
-        vst1q_u64(dp, arm_ing_xor_u64x2(vld1q_u64(dp), vld1q_u64(w)));
+        arm_ing_st128_u64(dst, arm_ing_xor_u64x2(arm_ing_ld128_u64(dst), vld1q_u64(w)));
     } else if constexpr (NumWords == 4u) {
-        uint64_t* dp = reinterpret_cast<uint64_t*>(dst);
-        vst1q_u64(dp + 0, arm_ing_xor_u64x2(vld1q_u64(dp + 0), vld1q_u64(w + 0)));
-        vst1q_u64(dp + 2, arm_ing_xor_u64x2(vld1q_u64(dp + 2), vld1q_u64(w + 2)));
+        arm_ing_st128_u64(dst +  0u, arm_ing_xor_u64x2(arm_ing_ld128_u64(dst +  0u), vld1q_u64(w + 0)));
+        arm_ing_st128_u64(dst + 16u, arm_ing_xor_u64x2(arm_ing_ld128_u64(dst + 16u), vld1q_u64(w + 2)));
     } else {
-        uint64_t* dp = reinterpret_cast<uint64_t*>(dst);
-        vst1q_u64(dp + 0, arm_ing_xor_u64x2(vld1q_u64(dp + 0), vld1q_u64(w + 0)));
-        vst1q_u64(dp + 2, arm_ing_xor_u64x2(vld1q_u64(dp + 2), vld1q_u64(w + 2)));
-        vst1q_u64(dp + 4, arm_ing_xor_u64x2(vld1q_u64(dp + 4), vld1q_u64(w + 4)));
-        vst1q_u64(dp + 6, arm_ing_xor_u64x2(vld1q_u64(dp + 6), vld1q_u64(w + 6)));
+        arm_ing_st128_u64(dst +  0u, arm_ing_xor_u64x2(arm_ing_ld128_u64(dst +  0u), vld1q_u64(w + 0)));
+        arm_ing_st128_u64(dst + 16u, arm_ing_xor_u64x2(arm_ing_ld128_u64(dst + 16u), vld1q_u64(w + 2)));
+        arm_ing_st128_u64(dst + 32u, arm_ing_xor_u64x2(arm_ing_ld128_u64(dst + 32u), vld1q_u64(w + 4)));
+        arm_ing_st128_u64(dst + 48u, arm_ing_xor_u64x2(arm_ing_ld128_u64(dst + 48u), vld1q_u64(w + 6)));
     }
     accum_tc_arm64(dst + (Stride - 8u), vtc);
 }
@@ -226,17 +231,15 @@ OCELOT_NOINLINE void flush_cell0_chunk_arm64(
         for (size_t i = 0; i < ch; ++i) {
             v0 = arm_ing_xor_u64x2(v0, vld1q_u64(sb->words[i]));
         }
-        uint64_t* dp = reinterpret_cast<uint64_t*>(io_cells);
-        vst1q_u64(dp, arm_ing_xor_u64x2(vld1q_u64(dp), v0));
+        arm_ing_st128_u64(io_cells, arm_ing_xor_u64x2(arm_ing_ld128_u64(io_cells), v0));
     } else if constexpr (NumWords == 4u) {
         uint64x2_t v0 = vdupq_n_u64(0ULL), v1 = vdupq_n_u64(0ULL);
         for (size_t i = 0; i < ch; ++i) {
             v0 = arm_ing_xor_u64x2(v0, vld1q_u64(sb->words[i] + 0));
             v1 = arm_ing_xor_u64x2(v1, vld1q_u64(sb->words[i] + 2));
         }
-        uint64_t* dp = reinterpret_cast<uint64_t*>(io_cells);
-        vst1q_u64(dp + 0, arm_ing_xor_u64x2(vld1q_u64(dp + 0), v0));
-        vst1q_u64(dp + 2, arm_ing_xor_u64x2(vld1q_u64(dp + 2), v1));
+        arm_ing_st128_u64(io_cells +  0u, arm_ing_xor_u64x2(arm_ing_ld128_u64(io_cells +  0u), v0));
+        arm_ing_st128_u64(io_cells + 16u, arm_ing_xor_u64x2(arm_ing_ld128_u64(io_cells + 16u), v1));
     } else {
         uint64x2_t v0 = vdupq_n_u64(0ULL), v1 = vdupq_n_u64(0ULL);
         uint64x2_t v2 = vdupq_n_u64(0ULL), v3 = vdupq_n_u64(0ULL);
@@ -246,11 +249,10 @@ OCELOT_NOINLINE void flush_cell0_chunk_arm64(
             v2 = arm_ing_xor_u64x2(v2, vld1q_u64(sb->words[i] + 4));
             v3 = arm_ing_xor_u64x2(v3, vld1q_u64(sb->words[i] + 6));
         }
-        uint64_t* dp = reinterpret_cast<uint64_t*>(io_cells);
-        vst1q_u64(dp + 0, arm_ing_xor_u64x2(vld1q_u64(dp + 0), v0));
-        vst1q_u64(dp + 2, arm_ing_xor_u64x2(vld1q_u64(dp + 2), v1));
-        vst1q_u64(dp + 4, arm_ing_xor_u64x2(vld1q_u64(dp + 4), v2));
-        vst1q_u64(dp + 6, arm_ing_xor_u64x2(vld1q_u64(dp + 6), v3));
+        arm_ing_st128_u64(io_cells +  0u, arm_ing_xor_u64x2(arm_ing_ld128_u64(io_cells +  0u), v0));
+        arm_ing_st128_u64(io_cells + 16u, arm_ing_xor_u64x2(arm_ing_ld128_u64(io_cells + 16u), v1));
+        arm_ing_st128_u64(io_cells + 32u, arm_ing_xor_u64x2(arm_ing_ld128_u64(io_cells + 32u), v2));
+        arm_ing_st128_u64(io_cells + 48u, arm_ing_xor_u64x2(arm_ing_ld128_u64(io_cells + 48u), v3));
     }
     const uint64_t tc64 = static_cast<uint64_t>(c0_tag) |
         (static_cast<uint64_t>(static_cast<uint32_t>(ch) * signed_cnt) << 32);
@@ -338,8 +340,7 @@ OCELOT_NOINLINE void ingest_loop_arm64(
                     if (__builtin_expect((NX) < max_cells64, 1)) { \
                         IDX = static_cast<uint32_t>(NX); \
                         uint8_t* d_ = io_cells + static_cast<size_t>(NX) * Stride; \
-                        uint64_t* dp_ = reinterpret_cast<uint64_t*>(d_); \
-                        vst1q_u64(dp_, arm_ing_xor_u64x2(vld1q_u64(dp_), VW)); \
+                        arm_ing_st128_u64(d_, arm_ing_xor_u64x2(arm_ing_ld128_u64(d_), VW)); \
                         accum_tc_arm64(d_ + (Stride - 8u), vreinterpret_u32_u64(vcreate_u64(TC))); \
                     } else { \
                         ST  = sb.st[pos]; \

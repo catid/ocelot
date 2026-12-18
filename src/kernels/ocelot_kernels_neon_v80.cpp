@@ -10,7 +10,7 @@
  *   - ZERO 128-bit Q-register stack spills (str/stp/stnp/ldr/ldp/ldnp q* on sp/x29/fp)
  *   - Constant-time in-register vqtbl4q_u8 256-byte SIMD AES-128-MMO + fused 2-stream SipHash-2-4
  *   - 57-vmull_p8 byte-sliced Karatsuba GF(2^64) + vqtbl1q_u8 nibble-spread squaring + Artin-Schreier
- *   - Persistent 8-lane branchless ARM64 Q24 streaming sketch ingestion
+ *   - Persistent 4-slot branchless ARM64 Q24 streaming sketch ingestion
  */
 
 #include "../internal/ocelot_kernels.hpp"
@@ -537,7 +537,7 @@ OCELOT_NOINLINE void prf_sip_item_vtc_kb(
         uint64x2_t b2 = vdupq_n_u64(ib2), b3 = vdupq_n_u64(ib3);
 
         if constexpr (Kb == 8u) {
-            const uint64x2_t m0 = vld1q_u64(reinterpret_cast<const uint64_t*>(p0));
+            const uint64x2_t m0 = vreinterpretq_u64_u8(vld1q_u8(p0));
             sip_absorb_2s(a0, a1, a2, a3, b0, b1, b2, b3, m0, m0, r16);
             uint64_t padw = 8ULL << 56;
 #if defined(__GNUC__) || defined(__clang__)
@@ -546,7 +546,7 @@ OCELOT_NOINLINE void prf_sip_item_vtc_kb(
             const uint64x2_t pad = vdupq_n_u64(padw);
             sip_absorb_2s(a0, a1, a2, a3, b0, b1, b2, b3, pad, pad, r16);
         } else if constexpr (Kb == 4u) {
-            const uint64x2_t raw = vmovl_u32(vld1_u32(reinterpret_cast<const uint32_t*>(p0)));
+            const uint64x2_t raw = vmovl_u32(vreinterpret_u32_u8(vld1_u8(p0)));
             uint64_t padw = 4ULL << 56;
 #if defined(__GNUC__) || defined(__clang__)
             __asm__("" : "+r"(padw) : "r"(p0));
@@ -554,8 +554,8 @@ OCELOT_NOINLINE void prf_sip_item_vtc_kb(
             const uint64x2_t m0 = vorrq_u64(raw, vdupq_n_u64(padw));
             sip_absorb_2s(a0, a1, a2, a3, b0, b1, b2, b3, m0, m0, r16);
         } else if constexpr (Kb == 16u) {
-            const uint64x2_t k_a = vld1q_u64(reinterpret_cast<const uint64_t*>(p0));
-            const uint64x2_t k_b = vld1q_u64(reinterpret_cast<const uint64_t*>(p1));
+            const uint64x2_t k_a = vreinterpretq_u64_u8(vld1q_u8(p0));
+            const uint64x2_t k_b = vreinterpretq_u64_u8(vld1q_u8(p1));
             const uint64x2_t m0 = vuzp1q_u64(k_a, k_b);
             const uint64x2_t m1 = vuzp2q_u64(k_a, k_b);
             sip_absorb_2s(a0, a1, a2, a3, b0, b1, b2, b3, m0, m0, r16);
@@ -567,14 +567,14 @@ OCELOT_NOINLINE void prf_sip_item_vtc_kb(
             const uint64x2_t pad = vdupq_n_u64(padw);
             sip_absorb_2s(a0, a1, a2, a3, b0, b1, b2, b3, pad, pad, r16);
         } else {
-            const uint64x2_t k0_01 = vld1q_u64(reinterpret_cast<const uint64_t*>(p0));
-            const uint64x2_t k1_01 = vld1q_u64(reinterpret_cast<const uint64_t*>(p1));
+            const uint64x2_t k0_01 = vreinterpretq_u64_u8(vld1q_u8(p0));
+            const uint64x2_t k1_01 = vreinterpretq_u64_u8(vld1q_u8(p1));
             const uint64x2_t m0 = vuzp1q_u64(k0_01, k1_01);
             const uint64x2_t m1 = vuzp2q_u64(k0_01, k1_01);
             sip_absorb_2s(a0, a1, a2, a3, b0, b1, b2, b3, m0, m0, r16);
             sip_absorb_2s(a0, a1, a2, a3, b0, b1, b2, b3, m1, m1, r16);
-            const uint64x2_t k0_23 = vld1q_u64(reinterpret_cast<const uint64_t*>(p0 + 16));
-            const uint64x2_t k1_23 = vld1q_u64(reinterpret_cast<const uint64_t*>(p1 + 16));
+            const uint64x2_t k0_23 = vreinterpretq_u64_u8(vld1q_u8(p0 + 16u));
+            const uint64x2_t k1_23 = vreinterpretq_u64_u8(vld1q_u8(p1 + 16u));
             const uint64x2_t m2 = vuzp1q_u64(k0_23, k1_23);
             const uint64x2_t m3 = vuzp2q_u64(k0_23, k1_23);
             sip_absorb_2s(a0, a1, a2, a3, b0, b1, b2, b3, m2, m2, r16);
@@ -1277,13 +1277,15 @@ static OCELOT_NEON_ALWAYS_INLINE void combine_cells_fast_neon(
             const size_t off = static_cast<size_t>(b) * 16u;
             vst1q_u8(dst + off, neon_xor128(vld1q_u8(dst + off), vld1q_u8(src + off)));
         }
-        uint32_t* td = reinterpret_cast<uint32_t*>(dst + (Stride - 16u));
-        const uint32_t* ts = reinterpret_cast<const uint32_t*>(src + (Stride - 16u));
-        const uint32x4_t vd = vld1q_u32(td);
-        const uint32x4_t vs = vld1q_u32(ts);
-        const uint32x4_t vx = vreinterpretq_u32_u8(neon_xor128(vreinterpretq_u8_u32(vd), vreinterpretq_u8_u32(vs)));
+        uint8_t* td = dst + (Stride - 16u);
+        const uint8_t* ts = src + (Stride - 16u);
+        const uint8x16_t bd = vld1q_u8(td);
+        const uint8x16_t bs = vld1q_u8(ts);
+        const uint32x4_t vd = vreinterpretq_u32_u8(bd);
+        const uint32x4_t vs = vreinterpretq_u32_u8(bs);
+        const uint32x4_t vx = vreinterpretq_u32_u8(neon_xor128(bd, bs));
         const uint32x4_t va = IsAdd ? vaddq_u32(vd, vs) : vsubq_u32(vd, vs);
-        vst1q_u32(td, vbslq_u32(tail_xmask, vx, va));
+        vst1q_u8(td, vreinterpretq_u8_u32(vbslq_u32(tail_xmask, vx, va)));
     }
 }
 

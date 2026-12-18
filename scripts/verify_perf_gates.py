@@ -3025,7 +3025,8 @@ _BANNED_FP_MNEMONIC_RE = re.compile(
     r"|v?(?:u?comi)(?:ss|sd)"
     r"|v?cvt(?:t?s[sd]2si|si2s[sd]|s[sd]2s[sd]|ps2pd|pd2ps|dq2p[sd]|t?p[sd]2dq)"
     r"|fld[a-z0-9]*|fstp?[a-z0-9]*|faddp?|fsubr?p?|fmulp?|fdivr?p?|fsqrt|fchs|fabs|fcom[a-z]*|fild[a-z]*|fistp?[a-z]*"
-    r"|f(?:add|sub|mul|nmul|div|madd|msub|nmadd|nmsub|neg|min|max|minnm|maxnm|cmp|cmpe|ccmp|ccmpe|csel)"
+    r"|f(?:add|addp|sub|mul|mulx|nmul|div|madd|msub|nmadd|nmsub|mla|mls|nmla|nmls|mlal|mlal2|mlsl|mlsl2"
+    r"|neg|min|minp|max|maxp|minnm|minnmp|maxnm|maxnmp|cmp|cmpe|ccmp|ccmpe|cmeq|cmgt|cmge|cmle|cmlt|acgt|acge|csel)"
     r"|fcvt(?:as|au|ms|mu|ns|nu|ps|pu|zs|zu|l|l2|n|n2|xn|xn2)?"
     r"|[su]cvtf|frint[npmzaxi]|frecp[esx]|frsqrt[es])$"
 )

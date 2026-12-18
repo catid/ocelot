@@ -1556,6 +1556,7 @@ def audit_disassembly_by_symbol_tier(
     *,
     default_unmapped_tier: str = "BASELINE",
     tier_flags: Optional[Dict[str, Set[str]]] = None,
+    is_arm64: Optional[bool] = None,
 ) -> Tuple[int, int]:
     norm_to_tier: Dict[str, str] = {}
     ambiguous_norms: Set[str] = set()
@@ -1576,8 +1577,13 @@ def audit_disassembly_by_symbol_tier(
     allow_fma_by_tier = {t: ("-mfma" in fl) for t, fl in tf.items()}
     allow_vnni = "-mavx512vnni" in (tf.get("AVX512", set()) | tf.get("AVX512_GFNI", set()))
 
-    header_low = "\n".join(dis_text.splitlines()[:8]).lower()
-    header_is_arm64 = ("aarch64" in header_low) or ("mach-o arm64" in header_low)
+    if is_arm64 is None:
+        header_low = "\n".join(dis_text.splitlines()[:8]).lower()
+        arch_is_arm64 = bool(
+            re.search(r"file format\s+(?:elf64-(?:little|big)aarch64|mach-o[- ]arm64)", header_low)
+        )
+    else:
+        arch_is_arm64 = is_arm64
 
     cur_sec = ".text"
     cur_sym = ""
@@ -1603,13 +1609,18 @@ def audit_disassembly_by_symbol_tier(
             if ARM_OUTLINE_ATOMIC_SYM_RE.match(cur_sym) and cur_sec == ".text":
                 continue
 
-        ma = ARM_INSN_WORD_RE.match(line)
-        mi = None if ma else (X86_INSN_GNU_RE.match(line) or X86_INSN_LLVM_RE.match(line))
-        if not ma and not mi:
-            continue
+        if arch_is_arm64:
+            ma = ARM_INSN_WORD_RE.match(line)
+            mi = None if ma else (X86_INSN_GNU_RE.match(line) or X86_INSN_LLVM_RE.match(line))
+            if not ma and not mi:
+                continue
+        else:
+            ma = None
+            mi = X86_INSN_GNU_RE.match(line) or X86_INSN_LLVM_RE.match(line)
+            if not mi:
+                continue
 
-        is_arm_insn = bool(ma) or header_is_arm64
-        if is_arm_insn:
+        if arch_is_arm64:
             raw_code = (ma.group(3) if ma else mi.group(3)).strip()
             inst_no_comment = re.split(r"\s*(?://|;)\s*", raw_code, maxsplit=1)[0].strip()
             if not inst_no_comment:
@@ -1680,7 +1691,7 @@ def audit_linked_elf(
     *,
     is_library_so: bool,
 ) -> int:
-    elf_err, _ = verify_linked_elf_arch(elf_path)
+    elf_err, e_machine = verify_linked_elf_arch(elf_path)
     if elf_err is not None:
         errors.append(f"{elf_path.name}: {elf_err}")
         return 0
@@ -1699,6 +1710,7 @@ def audit_linked_elf(
         errors,
         default_unmapped_tier=default_tier,
         tier_flags=tier_flags,
+        is_arm64=(e_machine == 183),
     )
     if insn_count == 0:
         errors.append(f"{elf_path.name}: decoded 0 machine instructions in linked ELF")
@@ -1993,6 +2005,7 @@ def run_selftest() -> None:
 
     # 7. Linked-ELF clone-suffix tier resolution fixture
     dis_linked = (
+        "/tmp/aarch64_named_dir/test.so:     file format elf64-x86-64\n"
         "Disassembly of section .text:\n"
         "0000000000001000 <ocelot_api_version>:\n"
         "    1000:\t48 89 c0\tmovq %rax,%rax\n"
@@ -2008,6 +2021,7 @@ def run_selftest() -> None:
         {"ocelot_api_version": "BASELINE", "ocelot_avx2_gf64": "AVX2"},
         lnk_errs,
         default_unmapped_tier="BASELINE",
+        is_arm64=False,
     )
     expect(len(lnk_errs) == 1 and "ocelot_api_version.part.0" in lnk_errs[0],
            f"linked-ELF clone resolution unexpected errors: {lnk_errs}")
@@ -2083,6 +2097,7 @@ def run_selftest() -> None:
         {"ocelot_api_version": "BASELINE", "neon_pmull_fn": "NEON_PMULL"},
         arm_lnk_errs,
         default_unmapped_tier="BASELINE",
+        is_arm64=True,
     )
     expect(arm_cnt == 3 and arm_bad == 1 and len(arm_lnk_errs) == 1 and "ocelot_api_version.part.0" in arm_lnk_errs[0],
            f"ARM64 linked-ELF tier resolution failed: cnt={arm_cnt} bad={arm_bad} errs={arm_lnk_errs}")
