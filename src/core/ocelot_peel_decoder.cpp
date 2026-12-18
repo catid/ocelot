@@ -1267,49 +1267,8 @@ __attribute__((noinline)) static void gf64_batch_inv_simd64(
         kt->gf64_mul_batch(pref[b - 1u], v[b], pref[b], 8u);
     }
 
-    auto sq8_n = [kt](const uint64_t src[8], uint64_t dst[8], int reps) noexcept {
-        alignas(64) uint64_t tmp[8];
-        kt->gf64_mul_batch(src, src, dst, 8u);
-        for (int r = 1; r < reps; ++r) {
-            for (uint32_t k = 0; k < 8u; ++k) tmp[k] = dst[k];
-            kt->gf64_mul_batch(tmp, tmp, dst, 8u);
-        }
-    };
-
-    const uint64_t* a1 = pref[nb - 1u];
-    alignas(64) uint64_t t[8], acc[8], a3[8], a7[8], a15[8], a31[8], inv_acc[8];
-
-    sq8_n(a1, t, 1);
-    kt->gf64_mul_batch(t, a1, acc, 8u);      /* a2 */
-
-    sq8_n(acc, t, 1);
-    kt->gf64_mul_batch(t, a1, a3, 8u);       /* a3 */
-
-    sq8_n(a3, t, 3);
-    kt->gf64_mul_batch(t, a3, acc, 8u);      /* a6 */
-
-    sq8_n(acc, t, 1);
-    kt->gf64_mul_batch(t, a1, a7, 8u);       /* a7 */
-
-    sq8_n(a7, t, 7);
-    kt->gf64_mul_batch(t, a7, acc, 8u);      /* a14 */
-
-    sq8_n(acc, t, 1);
-    kt->gf64_mul_batch(t, a1, a15, 8u);      /* a15 */
-
-    sq8_n(a15, t, 15);
-    kt->gf64_mul_batch(t, a15, acc, 8u);     /* a30 */
-
-    sq8_n(acc, t, 1);
-    kt->gf64_mul_batch(t, a1, a31, 8u);      /* a31 */
-
-    sq8_n(a31, t, 31);
-    kt->gf64_mul_batch(t, a31, acc, 8u);     /* a62 */
-
-    sq8_n(acc, t, 1);
-    kt->gf64_mul_batch(t, a1, acc, 8u);      /* a63 */
-
-    sq8_n(acc, inv_acc, 1);                  /* 2^64 - 2 */
+    alignas(64) uint64_t inv_acc[8];
+    kt->gf64_mul_batch(pref[nb - 1u], nullptr, inv_acc, 8u);
 
     for (int b = static_cast<int>(nb) - 1; b >= 1; --b) {
         alignas(64) uint64_t blk_inv[8], next_inv[8];

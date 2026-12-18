@@ -566,8 +566,45 @@ OCELOT_NOINLINE void neon_pmull_splitmix64_step_batch(
     }
 }
 
+OCELOT_NOINLINE static void tu_gf64_inv8_batch(
+    const uint64_t a1_in[8], uint64_t out[8]) noexcept {
+    const uint8x16_t vlut = vld1q_u8(kVlutBytes);
+    auto ld = [&](const uint64_t* p) { return vld1q_u64(p); };
+    auto st = [&](uint64_t* p, uint64x2_t v) { vst1q_u64(p, v); };
+    auto step4 = [&](uint64x2_t& x0, uint64x2_t& x1, uint64x2_t& x2, uint64x2_t& x3,
+                     uint64x2_t y0, uint64x2_t y1, uint64x2_t y2, uint64x2_t y3, unsigned nsq) noexcept {
+        uint64x2_t t0 = x0, t1 = x1, t2 = x2, t3 = x3;
+        for (unsigned r = 0; r < nsq; ++r) {
+            t0 = gf64_mul_pmull_2x(t0, t0, vlut);
+            t1 = gf64_mul_pmull_2x(t1, t1, vlut);
+            t2 = gf64_mul_pmull_2x(t2, t2, vlut);
+            t3 = gf64_mul_pmull_2x(t3, t3, vlut);
+        }
+        x0 = gf64_mul_pmull_2x(t0, y0, vlut);
+        x1 = gf64_mul_pmull_2x(t1, y1, vlut);
+        x2 = gf64_mul_pmull_2x(t2, y2, vlut);
+        x3 = gf64_mul_pmull_2x(t3, y3, vlut);
+    };
+    const uint64x2_t a0 = ld(a1_in + 0u), a1 = ld(a1_in + 2u), a2 = ld(a1_in + 4u), a3 = ld(a1_in + 6u);
+    uint64x2_t c0 = a0, c1 = a1, c2 = a2, c3 = a3;
+    step4(c0, c1, c2, c3, a0, a1, a2, a3, 1u);
+    step4(c0, c1, c2, c3, a0, a1, a2, a3, 1u);
+    step4(c0, c1, c2, c3, c0, c1, c2, c3, 3u);
+    step4(c0, c1, c2, c3, a0, a1, a2, a3, 1u);
+    const uint64x2_t s0 = c0, s1 = c1, s2 = c2, s3 = c3;
+    step4(c0, c1, c2, c3, s0, s1, s2, s3, 7u);
+    step4(c0, c1, c2, c3, c0, c1, c2, c3, 14u);
+    step4(c0, c1, c2, c3, c0, c1, c2, c3, 28u);
+    step4(c0, c1, c2, c3, s0, s1, s2, s3, 7u);
+    st(out + 0u, gf64_mul_pmull_2x(c0, c0, vlut));
+    st(out + 2u, gf64_mul_pmull_2x(c1, c1, vlut));
+    st(out + 4u, gf64_mul_pmull_2x(c2, c2, vlut));
+    st(out + 6u, gf64_mul_pmull_2x(c3, c3, vlut));
+}
+
 OCELOT_NOINLINE void neon_pmull_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t count) noexcept {
+    if (b == nullptr && count == 8u) { tu_gf64_inv8_batch(a, out); return; }
     const uint8x16_t vlut = vld1q_u8(kVlutBytes);
     size_t i = 0;
     for (; i + 2u <= count; i += 2u) {

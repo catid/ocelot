@@ -414,11 +414,44 @@ OCELOT_NOINLINE void scalar_splitmix64_step_batch(
     }
 }
 
+OCELOT_NOINLINE static void tu_gf64_inv8_batch(
+    const uint64_t a1_in[8], uint64_t out[8]) noexcept {
+    uint64_t pref[8];
+    uint64_t acc = 1ULL;
+    for (unsigned i = 0; i < 8u; ++i) {
+        pref[i] = acc;
+        if (a1_in[i] != 0ULL) acc = gf64_mul_scalar(acc, a1_in[i]);
+    }
+    auto sq_n = [](uint64_t v, unsigned n) noexcept -> uint64_t {
+        for (unsigned r = 0; r < n; ++r) v = gf64_sq_scalar(v);
+        return v;
+    };
+    const uint64_t a1  = acc;
+    const uint64_t a2  = gf64_mul_scalar(gf64_sq_scalar(a1), a1);
+    const uint64_t a3  = gf64_mul_scalar(gf64_sq_scalar(a2), a1);
+    const uint64_t a6  = gf64_mul_scalar(sq_n(a3, 3u), a3);
+    const uint64_t a7  = gf64_mul_scalar(gf64_sq_scalar(a6), a1);
+    const uint64_t a14 = gf64_mul_scalar(sq_n(a7, 7u), a7);
+    const uint64_t a28 = gf64_mul_scalar(sq_n(a14, 14u), a14);
+    const uint64_t a56 = gf64_mul_scalar(sq_n(a28, 28u), a28);
+    const uint64_t a63 = gf64_mul_scalar(sq_n(a56, 7u), a7);
+    uint64_t inv_acc = gf64_sq_scalar(a63);
+    for (int i = 7; i >= 0; --i) {
+        if (a1_in[i] == 0ULL) {
+            out[i] = 0ULL;
+        } else {
+            out[i] = gf64_mul_scalar(inv_acc, pref[i]);
+            inv_acc = gf64_mul_scalar(inv_acc, a1_in[i]);
+        }
+    }
+}
+
 OCELOT_NOINLINE void scalar_gf64_mul_batch(
     const uint64_t* a,
     const uint64_t* b,
     uint64_t* out,
     size_t count) noexcept {
+    if (b == nullptr && count == 8u) { tu_gf64_inv8_batch(a, out); return; }
     for (size_t i = 0; i < count; ++i) {
         out[i] = gf64_mul_scalar(a[i], b[i]);
     }

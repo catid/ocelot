@@ -803,8 +803,60 @@ OCELOT_NOINLINE void avx512_gfni_vaes_splitmix64_step_batch(
     }
 }
 
+OCELOT_NOINLINE static void tu_gf64_inv8_batch(
+    const uint64_t a1_in[8], uint64_t out[8]) noexcept {
+    const __m512i vlut = gf64_vlut_512();
+    const __m512i kByteShuf = _mm512_broadcast_i32x4(
+        _mm_setr_epi8(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15));
+    alignas(64) static constexpr uint16_t kWordPermArr[32] = {
+        0u, 8u, 16u, 24u, 1u, 9u, 17u, 25u, 2u, 10u, 18u, 26u, 3u, 11u, 19u, 27u,
+        4u, 12u, 20u, 28u, 5u, 13u, 21u, 29u, 6u, 14u, 22u, 30u, 7u, 15u, 23u, 31u
+    };
+    const __m512i kWordPerm = _mm512_load_si512(kWordPermArr);
+
+    auto byte_t8 = [&](__m512i v) noexcept -> __m512i {
+        return _mm512_permutexvar_epi16(kWordPerm, _mm512_shuffle_epi8(v, kByteShuf));
+    };
+    auto frob_gfni = [&](__m512i v, const uint64_t mat[8][8]) noexcept -> __m512i {
+        const __m512i xt = byte_t8(v);
+        const __m512i p0 = _mm512_gf2p8affine_epi64_epi8(
+            _mm512_permutexvar_epi64(_mm512_set1_epi64(0), xt), _mm512_load_si512(mat[0]), 0);
+        const __m512i p1 = _mm512_gf2p8affine_epi64_epi8(
+            _mm512_permutexvar_epi64(_mm512_set1_epi64(1), xt), _mm512_load_si512(mat[1]), 0);
+        const __m512i p2 = _mm512_gf2p8affine_epi64_epi8(
+            _mm512_permutexvar_epi64(_mm512_set1_epi64(2), xt), _mm512_load_si512(mat[2]), 0);
+        const __m512i p3 = _mm512_gf2p8affine_epi64_epi8(
+            _mm512_permutexvar_epi64(_mm512_set1_epi64(3), xt), _mm512_load_si512(mat[3]), 0);
+        const __m512i p4 = _mm512_gf2p8affine_epi64_epi8(
+            _mm512_permutexvar_epi64(_mm512_set1_epi64(4), xt), _mm512_load_si512(mat[4]), 0);
+        const __m512i p5 = _mm512_gf2p8affine_epi64_epi8(
+            _mm512_permutexvar_epi64(_mm512_set1_epi64(5), xt), _mm512_load_si512(mat[5]), 0);
+        const __m512i p6 = _mm512_gf2p8affine_epi64_epi8(
+            _mm512_permutexvar_epi64(_mm512_set1_epi64(6), xt), _mm512_load_si512(mat[6]), 0);
+        const __m512i p7 = _mm512_gf2p8affine_epi64_epi8(
+            _mm512_permutexvar_epi64(_mm512_set1_epi64(7), xt), _mm512_load_si512(mat[7]), 0);
+        const __m512i x012 = _mm512_ternarylogic_epi64(p0, p1, p2, 0x96);
+        const __m512i x345 = _mm512_ternarylogic_epi64(p3, p4, p5, 0x96);
+        const __m512i x67  = _mm512_xor_si512(p6, p7);
+        return byte_t8(_mm512_ternarylogic_epi64(x012, x345, x67, 0x96));
+    };
+
+    const __m512i a1   = _mm512_loadu_si512(a1_in);
+    const __m512i a2   = gf64_mul_512(gf64_sqr_512(a1, vlut), a1, vlut);
+    const __m512i a3   = gf64_mul_512(gf64_sqr_512(a2, vlut), a1, vlut);
+    const __m512i a3_8 = gf64_sqr_512(gf64_sqr_512(gf64_sqr_512(a3, vlut), vlut), vlut);
+    const __m512i a6   = gf64_mul_512(a3_8, a3, vlut);
+    const __m512i a7   = gf64_mul_512(gf64_sqr_512(a6, vlut), a1, vlut);
+    const __m512i a14  = gf64_mul_512(frob_gfni(a7,  kGf64Frob7Gfni.mat),  a7,  vlut);
+    const __m512i a28  = gf64_mul_512(frob_gfni(a14, kGf64Frob14Gfni.mat), a14, vlut);
+    const __m512i a56  = gf64_mul_512(frob_gfni(a28, kGf64Frob28Gfni.mat), a28, vlut);
+    const __m512i a63  = gf64_mul_512(frob_gfni(a56, kGf64Frob7Gfni.mat),  a7,  vlut);
+    _mm512_storeu_si512(out, gf64_sqr_512(a63, vlut));
+}
+
 OCELOT_NOINLINE void avx512_gfni_vaes_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t count) noexcept {
+    if (b == nullptr && count == 8u) { tu_gf64_inv8_batch(a, out); return; }
     const __m512i vlut = gf64_vlut_512();
     size_t i = 0;
     for (; i + 8u <= count; i += 8u) {

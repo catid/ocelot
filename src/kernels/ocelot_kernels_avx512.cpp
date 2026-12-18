@@ -612,8 +612,28 @@ OCELOT_NOINLINE void avx512_splitmix64_step_batch(
     }
 }
 
+OCELOT_NOINLINE static void tu_gf64_inv8_batch(
+    const uint64_t a1_in[8], uint64_t out[8]) noexcept {
+    const __m512i vlut = gf64_vlut_512();
+    auto sq_n = [&](__m512i v, unsigned n) noexcept -> __m512i {
+        for (unsigned r = 0; r < n; ++r) v = gf64_sqr_512(v, vlut);
+        return v;
+    };
+    const __m512i a1  = _mm512_loadu_si512(a1_in);
+    const __m512i a2  = gf64_mul_512(gf64_sqr_512(a1, vlut), a1, vlut);
+    const __m512i a3  = gf64_mul_512(gf64_sqr_512(a2, vlut), a1, vlut);
+    const __m512i a6  = gf64_mul_512(sq_n(a3, 3u), a3, vlut);
+    const __m512i a7  = gf64_mul_512(gf64_sqr_512(a6, vlut), a1, vlut);
+    const __m512i a14 = gf64_mul_512(sq_n(a7, 7u), a7, vlut);
+    const __m512i a28 = gf64_mul_512(sq_n(a14, 14u), a14, vlut);
+    const __m512i a56 = gf64_mul_512(sq_n(a28, 28u), a28, vlut);
+    const __m512i a63 = gf64_mul_512(sq_n(a56, 7u), a7, vlut);
+    _mm512_storeu_si512(out, gf64_sqr_512(a63, vlut));
+}
+
 OCELOT_NOINLINE void avx512_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t count) noexcept {
+    if (b == nullptr && count == 8u) { tu_gf64_inv8_batch(a, out); return; }
     const __m512i vlut = gf64_vlut_512();
     size_t i = 0;
     for (; i + 8u <= count; i += 8u) {

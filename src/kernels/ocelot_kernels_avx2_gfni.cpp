@@ -466,8 +466,37 @@ OCELOT_NOINLINE void avx2_gfni_splitmix64_step_batch(
  * 5. GF(2^64) Batch Ops: mul, cube, 256-bit GFNI H_AS, PinSketch d32, mul_xor
  * ========================================================================== */
 
+OCELOT_NOINLINE static void tu_gf64_inv8_batch(
+    const uint64_t a1_in[8], uint64_t out[8]) noexcept {
+    const __m256i vlut = gf64_vlut_256();
+    auto step_pair = [&](__m256i& x0, __m256i& x1, __m256i y0, __m256i y1, unsigned nsq) noexcept {
+        __m256i t0 = x0, t1 = x1;
+        for (unsigned r = 0; r < nsq; ++r) {
+            t0 = gf64_mul_256(t0, t0, vlut);
+            t1 = gf64_mul_256(t1, t1, vlut);
+        }
+        x0 = gf64_mul_256(t0, y0, vlut);
+        x1 = gf64_mul_256(t1, y1, vlut);
+    };
+    const __m256i a1_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1_in));
+    const __m256i a1_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1_in + 4));
+    __m256i c0 = a1_0, c1 = a1_1;
+    step_pair(c0, c1, a1_0, a1_1, 1u);
+    step_pair(c0, c1, a1_0, a1_1, 1u);
+    step_pair(c0, c1, c0,   c1,   3u);
+    step_pair(c0, c1, a1_0, a1_1, 1u);
+    const __m256i a7_0 = c0, a7_1 = c1;
+    step_pair(c0, c1, a7_0, a7_1, 7u);
+    step_pair(c0, c1, c0,   c1,  14u);
+    step_pair(c0, c1, c0,   c1,  28u);
+    step_pair(c0, c1, a7_0, a7_1, 7u);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out),     gf64_mul_256(c0, c0, vlut));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 4), gf64_mul_256(c1, c1, vlut));
+}
+
 OCELOT_NOINLINE void avx2_gfni_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t count) noexcept {
+    if (b == nullptr && count == 8u) { tu_gf64_inv8_batch(a, out); return; }
     const __m256i vlut = gf64_vlut_256();
     size_t i = 0;
     for (; i + 4u <= count; i += 4u) {

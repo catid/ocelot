@@ -740,8 +740,78 @@ OCELOT_NOINLINE void neon_v80_splitmix64_step_batch(
  * 4. GF(2^64) Batch Ops (57-vmull_p8 Karatsuba, 17-vmull_p8 Square, 0 Q-spills)
  * ========================================================================== */
 
+OCELOT_NOINLINE static void tu_gf64_inv8_batch(
+    const uint64_t a1_in[8], uint64_t out[8]) noexcept {
+    uint8_t saved_raw[64];
+    uint8_t cur_raw[64];
+    uint8_t* saved_bt = opaque_ptr(saved_raw);
+    uint8_t* cur_bt   = opaque_ptr(cur_raw);
+
+    auto store_planes = [](uint8_t* dst,
+                           uint8x8_t p0, uint8x8_t p1, uint8x8_t p2, uint8x8_t p3,
+                           uint8x8_t p4, uint8x8_t p5, uint8x8_t p6, uint8x8_t p7) noexcept {
+        vst1_u8(dst +  0, p0); vst1_u8(dst +  8, p1);
+        vst1_u8(dst + 16, p2); vst1_u8(dst + 24, p3);
+        vst1_u8(dst + 32, p4); vst1_u8(dst + 40, p5);
+        vst1_u8(dst + 48, p6); vst1_u8(dst + 56, p7);
+    };
+
+    auto sq_inplace = [](uint8x8_t& p0, uint8x8_t& p1, uint8x8_t& p2, uint8x8_t& p3,
+                         uint8x8_t& p4, uint8x8_t& p5, uint8x8_t& p6, uint8x8_t& p7) noexcept {
+        uint8x8_t R[8];
+        gf64_sqr_8_planes(p0, p1, p2, p3, p4, p5, p6, p7, R);
+        p0 = R[0]; p1 = R[1]; p2 = R[2]; p3 = R[3];
+        p4 = R[4]; p5 = R[5]; p6 = R[6]; p7 = R[7];
+    };
+
+    auto mul_bt_inplace = [](uint8x8_t& p0, uint8x8_t& p1, uint8x8_t& p2, uint8x8_t& p3,
+                             uint8x8_t& p4, uint8x8_t& p5, uint8x8_t& p6, uint8x8_t& p7,
+                             const uint8_t* bt) noexcept {
+        uint8x8_t R[8];
+        gf64_mul_8_from_planes(p0, p1, p2, p3, p4, p5, p6, p7, bt, R);
+        p0 = R[0]; p1 = R[1]; p2 = R[2]; p3 = R[3];
+        p4 = R[4]; p5 = R[5]; p6 = R[6]; p7 = R[7];
+    };
+
+    uint8x8_t p0, p1, p2, p3, p4, p5, p6, p7;
+    transpose_8u64_to_8d(a1_in, p0, p1, p2, p3, p4, p5, p6, p7);
+    store_planes(saved_bt, p0, p1, p2, p3, p4, p5, p6, p7); /* a1 */
+
+    sq_inplace(p0, p1, p2, p3, p4, p5, p6, p7);
+    mul_bt_inplace(p0, p1, p2, p3, p4, p5, p6, p7, saved_bt); /* a2 */
+
+    sq_inplace(p0, p1, p2, p3, p4, p5, p6, p7);
+    mul_bt_inplace(p0, p1, p2, p3, p4, p5, p6, p7, saved_bt); /* a3 */
+
+    store_planes(cur_bt, p0, p1, p2, p3, p4, p5, p6, p7);
+    for (unsigned r = 0; r < 3u; ++r) sq_inplace(p0, p1, p2, p3, p4, p5, p6, p7);
+    mul_bt_inplace(p0, p1, p2, p3, p4, p5, p6, p7, cur_bt); /* a6 */
+
+    sq_inplace(p0, p1, p2, p3, p4, p5, p6, p7);
+    mul_bt_inplace(p0, p1, p2, p3, p4, p5, p6, p7, saved_bt); /* a7 */
+
+    store_planes(saved_bt, p0, p1, p2, p3, p4, p5, p6, p7); /* a7 */
+    for (unsigned r = 0; r < 7u; ++r) sq_inplace(p0, p1, p2, p3, p4, p5, p6, p7);
+    mul_bt_inplace(p0, p1, p2, p3, p4, p5, p6, p7, saved_bt); /* a14 */
+
+    store_planes(cur_bt, p0, p1, p2, p3, p4, p5, p6, p7);
+    for (unsigned r = 0; r < 14u; ++r) sq_inplace(p0, p1, p2, p3, p4, p5, p6, p7);
+    mul_bt_inplace(p0, p1, p2, p3, p4, p5, p6, p7, cur_bt); /* a28 */
+
+    store_planes(cur_bt, p0, p1, p2, p3, p4, p5, p6, p7);
+    for (unsigned r = 0; r < 28u; ++r) sq_inplace(p0, p1, p2, p3, p4, p5, p6, p7);
+    mul_bt_inplace(p0, p1, p2, p3, p4, p5, p6, p7, cur_bt); /* a56 */
+
+    for (unsigned r = 0; r < 7u; ++r) sq_inplace(p0, p1, p2, p3, p4, p5, p6, p7);
+    mul_bt_inplace(p0, p1, p2, p3, p4, p5, p6, p7, saved_bt); /* a63 */
+
+    sq_inplace(p0, p1, p2, p3, p4, p5, p6, p7); /* 2^64 - 2 */
+    transpose_8d_to_8u64(p0, p1, p2, p3, p4, p5, p6, p7, out);
+}
+
 OCELOT_NOINLINE void neon_v80_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t count) noexcept {
+    if (b == nullptr && count == 8u) { tu_gf64_inv8_batch(a, out); return; }
     size_t i = 0;
     uint8_t bt_raw[64];
     uint8_t* bt = opaque_ptr(bt_raw);

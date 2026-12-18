@@ -101,6 +101,63 @@ consteval ArtinSchreierNibLut make_artin_schreier_nib_lut() {
 
 inline constexpr ArtinSchreierNibLut kArtinSchreierNib = make_artin_schreier_nib_lut();
 
+/* Compile-time VGF2P8AFFINEQB 64x64 F_2-linear Frobenius jump panels x -> x^(2^s) mod 0x1B */
+struct GfniLinear64Panel {
+    alignas(64) uint64_t mat[8][8];
+};
+
+consteval uint64_t gf64_sq_consteval(uint64_t a) {
+    uint64_t lo = 0ULL;
+    uint64_t hi = 0ULL;
+    for (unsigned i = 0; i < 32u; ++i) {
+        if ((a >> i) & 1ULL) lo |= (1ULL << (2u * i));
+        if ((a >> (i + 32u)) & 1ULL) hi |= (1ULL << (2u * i));
+    }
+    constexpr uint8_t kVlut[8] = {0x00u, 0x1Bu, 0x2Du, 0x36u, 0x5Au, 0x41u, 0x77u, 0x6Cu};
+    const uint64_t q = hi ^ (hi << 1);
+    return lo ^ static_cast<uint64_t>(kVlut[hi >> 60]) ^ q ^ (q << 3);
+}
+
+consteval GfniLinear64Panel make_gfni_linear64_panel(const uint64_t images[64]) {
+    GfniLinear64Panel out{};
+    for (unsigned ib = 0; ib < 8u; ++ib) {
+        for (unsigned ob = 0; ob < 8u; ++ob) {
+            uint64_t w = 0ULL;
+            for (unsigned obit = 0; obit < 8u; ++obit) {
+                uint8_t row = 0u;
+                const unsigned dst_bit = ob * 8u + obit;
+                for (unsigned ibit = 0; ibit < 8u; ++ibit) {
+                    if ((images[ib * 8u + ibit] >> dst_bit) & 1ULL) {
+                        row |= static_cast<uint8_t>(1u << ibit);
+                    }
+                }
+                w |= static_cast<uint64_t>(row) << ((7u - obit) * 8u);
+            }
+            out.mat[ib][ob] = w;
+        }
+    }
+    return out;
+}
+
+consteval GfniLinear64Panel make_gf64_frob_gfni_panel(unsigned num_sq) {
+    uint64_t imgs[64]{};
+    for (unsigned b = 0; b < 64u; ++b) {
+        uint64_t v = 1ULL << b;
+        for (unsigned s = 0; s < num_sq; ++s) {
+            v = gf64_sq_consteval(v);
+        }
+        imgs[b] = v;
+    }
+    return make_gfni_linear64_panel(imgs);
+}
+
+static_assert(make_gfni_linear64_panel(kArtinSchreierH).mat[0][0] == kArtinSchreierGfni[0][0],
+              "GFNI 64x64 bit-matrix packing mismatch");
+
+inline constexpr GfniLinear64Panel kGf64Frob7Gfni  = make_gf64_frob_gfni_panel(7u);
+inline constexpr GfniLinear64Panel kGf64Frob14Gfni = make_gf64_frob_gfni_panel(14u);
+inline constexpr GfniLinear64Panel kGf64Frob28Gfni = make_gf64_frob_gfni_panel(28u);
+
 /* --------------------------------------------------------------------------
  * Pre-Expanded Session PRF & KDF Context (64 B aligned POD)
  * -------------------------------------------------------------------------- */
@@ -271,6 +328,7 @@ const OcelotKernelTable* ocelot_get_kernels_avx512_gfni_vaes() noexcept;
 const OcelotKernelTable* ocelot_get_kernels_neon_v80() noexcept;
 const OcelotKernelTable* ocelot_get_kernels_neon_pmull() noexcept;
 const OcelotKernelTable* ocelot_get_kernels_wasm_simd128() noexcept;
+
 
 /* Runtime dispatcher (`src/core/ocelot_dispatch.cpp`) */
 const OcelotKernelTable* ocelot_resolve_kernels(
