@@ -212,8 +212,11 @@ static OCELOT_NEON_ALWAYS_INLINE void mul4_bytes_vec(
     du = vreinterpretq_u16_p16(neon_xor_p16(neon_xor_p16(vmull_p8(a0, c2), vmull_p8(a1, c1)), vmull_p8(a2, c0)));
     out[2] = neon_xor8(prev_hi, vmovn_u16(du)); prev_hi = vshrn_n_u16(du, 8);
 
-    du = vreinterpretq_u16_p16(neon_xor_p16(neon_xor_p16(vmull_p8(a0, c3), vmull_p8(a1, c2)),
-                                            neon_xor_p16(vmull_p8(a2, c1), vmull_p8(a3, c0))));
+    {
+        poly16x8_t acc = neon_xor_p16(vmull_p8(a0, c3), vmull_p8(a1, c2));
+        acc = neon_xor_p16(acc, vmull_p8(a2, c1));
+        du = vreinterpretq_u16_p16(neon_xor_p16(acc, vmull_p8(a3, c0)));
+    }
     out[3] = neon_xor8(prev_hi, vmovn_u16(du)); prev_hi = vshrn_n_u16(du, 8);
 
     du = vreinterpretq_u16_p16(neon_xor_p16(neon_xor_p16(vmull_p8(a1, c3), vmull_p8(a2, c2)), vmull_p8(a3, c1)));
@@ -249,27 +252,34 @@ OCELOT_NOINLINE void gf64_mul_8_from_planes(
     uint8x8_t x0, uint8x8_t x1, uint8x8_t x2, uint8x8_t x3,
     uint8x8_t x4, uint8x8_t x5, uint8x8_t x6, uint8x8_t x7,
     const uint8_t* bt64, uint8x8_t R[8]) noexcept {
-    uint8x8_t D[4];
-    uint8x8_t U[8];
+    /* Stage L/D planes in 64-bit D-register scratch so GCC-13 & Clang-20 never exceed
+     * 24 live V-registers (0 Q-register spills at -O3 and -O2). */
+    uint8_t tmp_raw[64];
+    uint8_t* tmp = opaque_ptr(tmp_raw);
     {
         uint8x8_t L[8];
         mul4_bytes_vec(
             vreinterpret_p8_u8(x0), vreinterpret_p8_u8(x1), vreinterpret_p8_u8(x2), vreinterpret_p8_u8(x3),
             vreinterpret_p8_u8(vld1_u8(bt64 + 0)),  vreinterpret_p8_u8(vld1_u8(bt64 + 8)),
             vreinterpret_p8_u8(vld1_u8(bt64 + 16)), vreinterpret_p8_u8(vld1_u8(bt64 + 24)), L);
-        R[0] = L[0]; R[1] = L[1]; R[2] = L[2]; R[3] = L[3];
-        D[0] = L[4]; D[1] = L[5]; D[2] = L[6]; D[3] = L[7];
+        vst1_u8(tmp +  0, L[0]); vst1_u8(tmp +  8, L[1]);
+        vst1_u8(tmp + 16, L[2]); vst1_u8(tmp + 24, L[3]);
+        vst1_u8(tmp + 32, L[4]); vst1_u8(tmp + 40, L[5]);
+        vst1_u8(tmp + 48, L[6]); vst1_u8(tmp + 56, L[7]);
     }
     x0 = neon_xor8(x0, x4); x1 = neon_xor8(x1, x5);
     x2 = neon_xor8(x2, x6); x3 = neon_xor8(x3, x7);
+    uint8x8_t U[8];
     {
         uint8x8_t H[8];
         mul4_bytes_vec(
             vreinterpret_p8_u8(x4), vreinterpret_p8_u8(x5), vreinterpret_p8_u8(x6), vreinterpret_p8_u8(x7),
             vreinterpret_p8_u8(vld1_u8(bt64 + 32)), vreinterpret_p8_u8(vld1_u8(bt64 + 40)),
             vreinterpret_p8_u8(vld1_u8(bt64 + 48)), vreinterpret_p8_u8(vld1_u8(bt64 + 56)), H);
-        D[0] = neon_xor8(D[0], H[0]); D[1] = neon_xor8(D[1], H[1]);
-        D[2] = neon_xor8(D[2], H[2]); D[3] = neon_xor8(D[3], H[3]);
+        vst1_u8(tmp + 32, neon_xor8(vld1_u8(tmp + 32), H[0]));
+        vst1_u8(tmp + 40, neon_xor8(vld1_u8(tmp + 40), H[1]));
+        vst1_u8(tmp + 48, neon_xor8(vld1_u8(tmp + 48), H[2]));
+        vst1_u8(tmp + 56, neon_xor8(vld1_u8(tmp + 56), H[3]));
         U[4] = H[4]; U[5] = H[5]; U[6] = H[6]; U[7] = H[7];
     }
     {
@@ -281,33 +291,57 @@ OCELOT_NOINLINE void gf64_mul_8_from_planes(
         mul4_bytes_vec(
             vreinterpret_p8_u8(x0), vreinterpret_p8_u8(x1), vreinterpret_p8_u8(x2), vreinterpret_p8_u8(x3),
             vreinterpret_p8_u8(ys0), vreinterpret_p8_u8(ys1), vreinterpret_p8_u8(ys2), vreinterpret_p8_u8(ys3), S);
-        R[4] = neon_xor8(neon_xor8(R[0], D[0]), S[0]);
-        R[5] = neon_xor8(neon_xor8(R[1], D[1]), S[1]);
-        R[6] = neon_xor8(neon_xor8(R[2], D[2]), S[2]);
-        R[7] = neon_xor8(neon_xor8(R[3], D[3]), S[3]);
-        U[0] = neon_xor8(neon_xor8(U[4], D[0]), S[4]);
-        U[1] = neon_xor8(neon_xor8(U[5], D[1]), S[5]);
-        U[2] = neon_xor8(neon_xor8(U[6], D[2]), S[6]);
-        U[3] = neon_xor8(neon_xor8(U[7], D[3]), S[7]);
+        R[0] = vld1_u8(tmp +  0); R[1] = vld1_u8(tmp +  8);
+        R[2] = vld1_u8(tmp + 16); R[3] = vld1_u8(tmp + 24);
+        const uint8x8_t d0 = vld1_u8(tmp + 32), d1 = vld1_u8(tmp + 40);
+        const uint8x8_t d2 = vld1_u8(tmp + 48), d3 = vld1_u8(tmp + 56);
+        R[4] = neon_xor8(neon_xor8(R[0], d0), S[0]);
+        R[5] = neon_xor8(neon_xor8(R[1], d1), S[1]);
+        R[6] = neon_xor8(neon_xor8(R[2], d2), S[2]);
+        R[7] = neon_xor8(neon_xor8(R[3], d3), S[3]);
+        U[0] = neon_xor8(neon_xor8(U[4], d0), S[4]);
+        U[1] = neon_xor8(neon_xor8(U[5], d1), S[5]);
+        U[2] = neon_xor8(neon_xor8(U[6], d2), S[6]);
+        U[3] = neon_xor8(neon_xor8(U[7], d3), S[7]);
     }
     fold_hi8_mod_0x1b(R, U);
 }
 
-/* 8-lane byte-sliced GF(2^64) squaring in 17 vmull_p8 (0 Q-spills!) */
+/* 8-lane byte-sliced GF(2^64) squaring in 17 vmull_p8 (incremental fold -> 0 Q-spills on GCC & Clang!) */
 static OCELOT_NEON_ALWAYS_INLINE void gf64_sqr_8_planes(
     uint8x8_t x0, uint8x8_t x1, uint8x8_t x2, uint8x8_t x3,
     uint8x8_t x4, uint8x8_t x5, uint8x8_t x6, uint8x8_t x7,
     uint8x8_t R[8]) noexcept {
-    uint8x8_t U[8];
+    const poly8x8_t v1B = vdup_n_p8(0x1Bu);
     auto sq = [](uint8x8_t x, uint8x8_t& lo, uint8x8_t& hi) noexcept {
         const poly8x8_t px = vreinterpret_p8_u8(x);
         const uint16x8_t p = vreinterpretq_u16_p16(vmull_p8(px, px));
         lo = vmovn_u16(p);
         hi = vshrn_n_u16(p, 8);
     };
+    auto fold_u = [&](uint8x8_t u, int m) noexcept {
+        const uint16x8_t red = vreinterpretq_u16_p16(vmull_p8(vreinterpret_p8_u8(u), v1B));
+        R[m] = neon_xor8(R[m], vmovn_u16(red));
+        if (m < 7) {
+            R[m + 1] = neon_xor8(R[m + 1], vshrn_n_u16(red, 8));
+        } else {
+            const uint8x8_t carry = vshrn_n_u16(red, 8);
+            const uint16x8_t red2 = vreinterpretq_u16_p16(vmull_p8(vreinterpret_p8_u8(carry), v1B));
+            R[0] = neon_xor8(R[0], vmovn_u16(red2));
+        }
+    };
     sq(x0, R[0], R[1]); sq(x1, R[2], R[3]); sq(x2, R[4], R[5]); sq(x3, R[6], R[7]);
-    sq(x4, U[0], U[1]); sq(x5, U[2], U[3]); sq(x6, U[4], U[5]); sq(x7, U[6], U[7]);
-    fold_hi8_mod_0x1b(R, U);
+#if defined(__GNUC__) && !defined(__clang__)
+    __asm__("" : "+w"(R[0]), "+w"(R[1]), "+w"(R[2]), "+w"(R[3]), "+w"(R[4]), "+w"(R[5]), "+w"(R[6]), "+w"(R[7]));
+#endif
+    uint8x8_t lo, hi;
+    sq(x4, lo, hi); fold_u(lo, 0); fold_u(hi, 1);
+    sq(x5, lo, hi); fold_u(lo, 2); fold_u(hi, 3);
+#if defined(__GNUC__) && !defined(__clang__)
+    __asm__("" : "+w"(R[0]), "+w"(R[1]), "+w"(R[2]), "+w"(R[3]), "+w"(R[4]), "+w"(R[5]));
+#endif
+    sq(x6, lo, hi); fold_u(lo, 4); fold_u(hi, 5);
+    sq(x7, lo, hi); fold_u(lo, 6); fold_u(hi, 7);
 }
 
 static uint64_t gf64_mul_1x_scalar(uint64_t a, uint64_t b) noexcept {
@@ -841,7 +875,11 @@ OCELOT_NOINLINE void neon_v80_gf64_cube_batch(
         uint8x8_t S2[8];
         gf64_sqr_8_planes(x0, x1, x2, x3, x4, x5, x6, x7, S2);
         for (unsigned k = 0; k < 8u; ++k) vst1_u8(x2t + k * 8u, S2[k]);
-        uint8x8_t R[8];
+        alignas(16) uint8x8_t R_raw[8];
+        uint8x8_t* R = R_raw;
+#if defined(__GNUC__) && !defined(__clang__)
+        __asm__("" : "+r"(R));
+#endif
         gf64_mul_8_from_planes(x0, x1, x2, x3, x4, x5, x6, x7, x2t, R);
         if (out_x3) {
             uint8x16_t o0, o1, o2, o3;

@@ -550,9 +550,13 @@ static void test_gf64_parity(
                 return;
             }
             for (unsigned i = 0; i < 8u; ++i) {
-                const uint64_t expected = (cases[c][i] == 0ULL) ? 0ULL : 1ULL;
-                if (ref_gf64_mul(cases[c][i], inv_t[i]) != expected) {
-                    fail_msg(kt->isa_name, "gf64_mul_batch(inv8)", "a * inv(a) != 1 (or 0 for 0)");
+                if (cases[c][i] == 0ULL) {
+                    if (inv_t[i] != 0ULL) {
+                        fail_msg(kt->isa_name, "gf64_mul_batch(inv8)", "inv(0) != 0");
+                        return;
+                    }
+                } else if (ref_gf64_mul(cases[c][i], inv_t[i]) != 1ULL) {
+                    fail_msg(kt->isa_name, "gf64_mul_batch(inv8)", "a * inv(a) != 1");
                     return;
                 }
             }
@@ -570,7 +574,12 @@ static void test_gf64_parity(
                 return;
             }
             for (unsigned i = 0; i < 8u; ++i) {
-                if (ref_gf64_mul(v[i], it[i]) != ((v[i] == 0ULL) ? 0ULL : 1ULL)) {
+                if (v[i] == 0ULL) {
+                    if (it[i] != 0ULL) {
+                        fail_msg(kt->isa_name, "gf64_mul_batch(inv8)", "random inv(0) != 0");
+                        return;
+                    }
+                } else if (ref_gf64_mul(v[i], it[i]) != 1ULL) {
                     fail_msg(kt->isa_name, "gf64_mul_batch(inv8)", "random inverse law failed");
                     return;
                 }

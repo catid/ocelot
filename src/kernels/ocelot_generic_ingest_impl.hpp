@@ -13,8 +13,13 @@
 
 #if defined(__clang__)
 #  define OCELOT_GEN_NO_AUTOVEC _Pragma("clang loop vectorize(disable) interleave(disable)")
+#  define OCELOT_GEN_SCATTER_ATTR
+#elif defined(__GNUC__) && defined(__aarch64__)
+#  define OCELOT_GEN_NO_AUTOVEC
+#  define OCELOT_GEN_SCATTER_ATTR __attribute__((optimize("no-tree-vectorize", "no-tree-slp-vectorize")))
 #else
 #  define OCELOT_GEN_NO_AUTOVEC
+#  define OCELOT_GEN_SCATTER_ATTR
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -101,7 +106,7 @@ OCELOT_NOINLINE void gen_stage_prepare(
 }
 
 template <uint32_t NumWords, uint32_t Stride>
-OCELOT_NOINLINE void gen_scatter_chunk(
+OCELOT_NOINLINE OCELOT_GEN_SCATTER_ATTR void gen_scatter_chunk(
     GenStageBuf* sb,
     size_t ch,
     uint8_t* io_cells,

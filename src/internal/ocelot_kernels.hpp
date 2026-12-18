@@ -151,8 +151,17 @@ consteval GfniLinear64Panel make_gf64_frob_gfni_panel(unsigned num_sq) {
     return make_gfni_linear64_panel(imgs);
 }
 
-static_assert(make_gfni_linear64_panel(kArtinSchreierH).mat[0][0] == kArtinSchreierGfni[0][0],
-              "GFNI 64x64 bit-matrix packing mismatch");
+consteval bool gfni_panel_matches_ref(const GfniLinear64Panel& p, const uint64_t ref[8][8]) {
+    for (unsigned ib = 0; ib < 8u; ++ib) {
+        for (unsigned ob = 0; ob < 8u; ++ob) {
+            if (p.mat[ib][ob] != ref[ib][ob]) return false;
+        }
+    }
+    return true;
+}
+
+static_assert(gfni_panel_matches_ref(make_gfni_linear64_panel(kArtinSchreierH), kArtinSchreierGfni),
+              "GFNI 64x64 bit-matrix packing mismatch across 64 words");
 
 inline constexpr GfniLinear64Panel kGf64Frob7Gfni  = make_gf64_frob_gfni_panel(7u);
 inline constexpr GfniLinear64Panel kGf64Frob14Gfni = make_gf64_frob_gfni_panel(14u);

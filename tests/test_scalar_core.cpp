@@ -3603,11 +3603,13 @@ static void test_r3_613_and_fable_regressions() {
                         alignas(64) uint64_t syn_corrupt[32];
                         std::memcpy(syn_corrupt, syn_orig, sizeof(syn_orig));
                         syn_corrupt[j] ^= (1ULL << (j & 63u));
-                        uint64_t og[32] = {};
+                        uint64_t og[32] = {}, canary[32] = {};
                         std::memset(og, 0xA5, sizeof(og));
+                        std::memset(canary, 0xA5, sizeof(canary));
                         uint32_t ogn = 77u;
                         TCHECK(!ocelot::ocelot_pinsketch_solve_d32(kt, syn_corrupt, og, ogn));
                         TCHECK(ogn == 0u);
+                        TCHECK(std::memcmp(og, canary, sizeof(og)) == 0);
                         TCHECK(!textbook_ref_pinsketch_solve_d32(kt, syn_corrupt, r1, rn));
                     }
                 }
@@ -3619,10 +3621,46 @@ static void test_r3_613_and_fable_regressions() {
                     bad_tr[0] = u;
                     bad_tr[1] = v;
                     bad_tr[2] = ocelot::gf64_sq(v ^ u) ^ v; /* passes u*S_5 == (v^w)^2 ^ w*v with w = 1 */
+                    uint64_t og_tr[32] = {}, canary_tr[32] = {};
+                    std::memset(og_tr, 0xA5, sizeof(og_tr));
+                    std::memset(canary_tr, 0xA5, sizeof(canary_tr));
                     uint32_t ogn = 55u;
-                    TCHECK(!ocelot::ocelot_pinsketch_solve_d32(kt, bad_tr, g1, ogn));
+                    TCHECK(!ocelot::ocelot_pinsketch_solve_d32(kt, bad_tr, og_tr, ogn));
                     TCHECK(ogn == 0u);
+                    TCHECK(std::memcmp(og_tr, canary_tr, sizeof(og_tr)) == 0);
                     TCHECK(!textbook_ref_pinsketch_solve_d32(kt, bad_tr, r1, rn));
+                }
+                /* O3 positive full-3-syndrome-collision fallbacks:
+                 *   {3,4,5,6,7} shares (S_1, S_3, S_5) with {1,2};
+                 *   {2,3,4,5,6,7} shares (S_1, S_3, S_5) with {1}.
+                 * Both must pass pre-BM64 Newton prefilters, fail full 32-syndrome check in
+                 * commit_newton_d12, and fall back to BM64 returning exact sorted roots. */
+                {
+                    const uint64_t d5_set[5] = {3ULL, 4ULL, 5ULL, 6ULL, 7ULL};
+                    const uint64_t d2_ref[2] = {1ULL, 2ULL};
+                    alignas(64) uint64_t syn5[32] = {}, syn2_ref[32] = {};
+                    kt->gf64_pinsketch_accum_d32(d5_set, 5u, syn5);
+                    kt->gf64_pinsketch_accum_d32(d2_ref, 2u, syn2_ref);
+                    TCHECK(syn5[0] == syn2_ref[0] && syn5[1] == syn2_ref[1] && syn5[2] == syn2_ref[2]);
+                    uint32_t gn5 = 0u, rn5 = 0u;
+                    TCHECK(ocelot::ocelot_pinsketch_solve_d32(kt, syn5, g1, gn5));
+                    TCHECK(textbook_ref_pinsketch_solve_d32(kt, syn5, r1, rn5));
+                    TCHECK(gn5 == 5u && rn5 == 5u);
+                    TCHECK(std::memcmp(g1, d5_set, 5u * sizeof(uint64_t)) == 0);
+                    TCHECK(std::memcmp(g1, r1, 5u * sizeof(uint64_t)) == 0);
+
+                    const uint64_t d6_set[6] = {2ULL, 3ULL, 4ULL, 5ULL, 6ULL, 7ULL};
+                    const uint64_t d1_ref[1] = {1ULL};
+                    alignas(64) uint64_t syn6[32] = {}, syn1_ref[32] = {};
+                    kt->gf64_pinsketch_accum_d32(d6_set, 6u, syn6);
+                    kt->gf64_pinsketch_accum_d32(d1_ref, 1u, syn1_ref);
+                    TCHECK(syn6[0] == syn1_ref[0] && syn6[1] == syn1_ref[1] && syn6[2] == syn1_ref[2]);
+                    uint32_t gn6 = 0u, rn6 = 0u;
+                    TCHECK(ocelot::ocelot_pinsketch_solve_d32(kt, syn6, g1, gn6));
+                    TCHECK(textbook_ref_pinsketch_solve_d32(kt, syn6, r1, rn6));
+                    TCHECK(gn6 == 6u && rn6 == 6u);
+                    TCHECK(std::memcmp(g1, d6_set, 6u * sizeof(uint64_t)) == 0);
+                    TCHECK(std::memcmp(g1, r1, 6u * sizeof(uint64_t)) == 0);
                 }
                 /* O3 fallback: valid d=4 set crafted with S_3 == S_1^3 (v == w) must fall through to BM64 */
                 {
