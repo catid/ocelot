@@ -17,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__linux__) && defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 #  if defined(__has_feature)
 #    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
 #      define OCELOT_KAT_HAS_SPARSE_MMAP 1
@@ -1011,6 +1011,18 @@ static void test_dispatch_contract() noexcept {
         st = OCELOT_OK;
         if (ocelot::ocelot_resolve_kernels(foreign, &st) != nullptr || st != OCELOT_UNSUPPORTED_ISA) {
             fail_msg("DISPATCH", "foreign ISA", "expected OCELOT_UNSUPPORTED_ISA on x86-64");
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    /* Cross-arch tiers must cleanly fail with OCELOT_UNSUPPORTED_ISA on ARM64 */
+    static constexpr ocelot_isa_t kForeign[] = {
+        OCELOT_ISA_SSSE3, OCELOT_ISA_AVX2, OCELOT_ISA_AVX2_GFNI,
+        OCELOT_ISA_AVX512, OCELOT_ISA_AVX512_GFNI_VAES, OCELOT_ISA_WASM_SIMD128
+    };
+    for (ocelot_isa_t foreign : kForeign) {
+        st = OCELOT_OK;
+        if (ocelot::ocelot_resolve_kernels(foreign, &st) != nullptr || st != OCELOT_UNSUPPORTED_ISA) {
+            fail_msg("DISPATCH", "foreign ISA", "expected OCELOT_UNSUPPORTED_ISA on ARM64");
         }
     }
 #endif

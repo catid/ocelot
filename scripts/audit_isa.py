@@ -227,6 +227,9 @@ FORBIDDEN_SHARED_UNDEF_SUBSTRINGS = ("atomic_wait", "atomic_notify", "__cxa_guar
 IGNORED_LINKER_DATA_DYNSYMS = frozenset({"__bss_start", "_edata", "_end", "_fini", "_init"})
 LINKER_DATA_READELF_TYPES = frozenset({"NOTYPE", "OBJECT"})
 
+ARM_INSN_WORD_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{8})\s*\t(.*)$")
+ARM_OUTLINE_ATOMIC_SYM_RE = re.compile(r"^__aarch64_(?:cas|swp|ldadd|ldclr|ldeor|ldset)[0-9]+_[a-z_]+$")
+
 CRT_TEXT_SKIP_SYMS = frozenset({
     "_start",
     "deregister_tm_clones",
@@ -235,6 +238,8 @@ CRT_TEXT_SKIP_SYMS = frozenset({
     "frame_dummy",
     "__libc_csu_init",
     "__libc_csu_fini",
+    "call_weak_fn",
+    "init_have_lse_atomics",
 })
 
 SINGLE_CLONE_SUFFIX_RE = re.compile(
@@ -693,6 +698,76 @@ def check_x86_tu_isa_rules(
     return errors
 
 
+def _arm64_ops_without_pc_target(raw_m: str, base_m: str, ops: str) -> str:
+    """Strip unprefixed hex PC-relative target addresses on ARM64 branch/address/literal-load
+    instructions so hex targets like 'b28' or 'd18' are not misclassified as SIMD registers."""
+    if raw_m in ("b", "bl") or raw_m.startswith("b.") or base_m in ("adr", "adrp"):
+        return ""
+    if base_m in ("cbz", "cbnz", "tbz", "tbnz") and "," in ops:
+        return ops.rsplit(",", 1)[0]
+    if base_m == "ldr" and "," in ops and "[" not in ops:
+        op0, op1 = ops.split(",", 1)
+        if re.fullmatch(r"(?:0x)?[0-9a-f]+", op1.strip()):
+            return op0
+    return ops
+
+
+def check_arm64_single_insn(
+    raw_line: str,
+    *,
+    allow_crypto_pmull_aes: bool = False,
+    check_q_spills: bool = True,
+    forbid_all_simd: bool = False,
+) -> Optional[str]:
+    line = raw_line.lower().strip()
+    if not line:
+        return None
+    toks = line.split(None, 1)
+    if not toks:
+        return None
+    raw_m = toks[0]
+    base_m = raw_m if (raw_m in ("(bad)", "<unknown>") or raw_m.startswith(".")) else raw_m.split(".")[0]
+    ops = toks[1] if len(toks) > 1 else ""
+
+    if base_m in ("(bad)", "<unknown>", "udf") or base_m.startswith(
+        (".inst", ".word", ".byte", ".short", ".long", ".quad", ".2byte", ".4byte", ".8byte")
+    ):
+        return f"invalid/undefined ARM64 instruction '{raw_m}'"
+    if FORBIDDEN_ARM_COMMON_MNEMONIC.match(base_m):
+        return f"forbidden post-ARMv8.0-A instruction '{base_m}'"
+    if not allow_crypto_pmull_aes and ARM_AES_CRYPTO_MNEMONIC.match(base_m):
+        return f"forbidden Crypto AES instruction '{base_m}' in baseline ARMv8.0-A TU"
+
+    ops_reg = _arm64_ops_without_pc_target(raw_m, base_m, ops)
+    if forbid_all_simd and ARM_SIMD_FP_REG_RE.search(ops_reg):
+        return f"forbidden SIMD/FP register in -mgeneral-regs-only ARM64 baseline TU: '{raw_line}'"
+
+    if not allow_crypto_pmull_aes and base_m in ("pmull", "pmull2"):
+        if "." in raw_m:
+            if not raw_m.endswith(".8h"):
+                return f"forbidden 64-bit Crypto PMULL (Mach-O): '{raw_line}'"
+        else:
+            expected_src = ".8b" if base_m == "pmull" else ".16b"
+            op_parts = [p.strip() for p in ops.split(",")]
+            if (
+                len(op_parts) != 3
+                or not op_parts[0].endswith(".8h")
+                or not op_parts[1].endswith(expected_src)
+                or not op_parts[2].endswith(expected_src)
+            ):
+                return f"forbidden 64-bit Crypto PMULL (.1q/.2d): '{raw_line}'"
+
+    if ARM_FP16_MNEM_RE.match(base_m) and (
+        ARM_FP16_OPERAND_RE.search(ops_reg) or raw_m.endswith((".4h", ".8h"))
+    ):
+        return f"forbidden FP16 instruction: '{raw_line}'"
+    if FORBIDDEN_ARM_SVE_REG_RE.search(ops_reg):
+        return f"forbidden SVE/SME register leak: '{raw_line}'"
+    if check_q_spills and ARM_Q_STACK_SPILL_RE.match(line):
+        return f"128-bit NEON q-register stack spill detected: '{raw_line}'"
+    return None
+
+
 def check_arm64_disassembly_rules(
     label: str,
     mnemonics: Sequence[str],
@@ -721,46 +796,18 @@ def check_arm64_disassembly_rules(
             errors.append(f"{label}: forbidden Crypto AES instruction '{m}' in baseline ARMv8.0-A TU")
             break
 
+    if errors:
+        return errors
+
     for raw_line in asm.splitlines():
-        line = raw_line.lower()
-        toks = line.split(None, 1)
-        if not toks:
-            continue
-        raw_m = toks[0]
-        base_m = raw_m if raw_m.startswith(".") else raw_m.split(".")[0]
-        ops = toks[1] if len(toks) > 1 else ""
-
-        if forbid_all_simd and ARM_SIMD_FP_REG_RE.search(ops):
-            errors.append(f"{label}: forbidden SIMD/FP register in -mgeneral-regs-only ARM64 baseline TU: '{raw_line}'")
-            break
-
-        if not allow_crypto_pmull_aes and base_m in ("pmull", "pmull2"):
-            if "." in raw_m:
-                if not raw_m.endswith(".8h"):
-                    errors.append(f"{label}: forbidden 64-bit Crypto PMULL (Mach-O): '{raw_line}'")
-                    break
-            else:
-                expected_src = ".8b" if base_m == "pmull" else ".16b"
-                op_parts = [p.strip() for p in ops.split(",")]
-                if (
-                    len(op_parts) != 3
-                    or not op_parts[0].endswith(".8h")
-                    or not op_parts[1].endswith(expected_src)
-                    or not op_parts[2].endswith(expected_src)
-                ):
-                    errors.append(f"{label}: forbidden 64-bit Crypto PMULL (.1q/.2d): '{raw_line}'")
-                    break
-
-        if ARM_FP16_MNEM_RE.match(base_m) and (
-            ARM_FP16_OPERAND_RE.search(ops) or raw_m.endswith((".4h", ".8h"))
-        ):
-            errors.append(f"{label}: forbidden FP16 instruction: '{raw_line}'")
-            break
-        if FORBIDDEN_ARM_SVE_REG_RE.search(ops):
-            errors.append(f"{label}: forbidden SVE/SME register leak: '{raw_line}'")
-            break
-        if check_q_spills and ARM_Q_STACK_SPILL_RE.match(line):
-            errors.append(f"{label}: 128-bit NEON q-register stack spill detected: '{raw_line}'")
+        reason = check_arm64_single_insn(
+            raw_line,
+            allow_crypto_pmull_aes=allow_crypto_pmull_aes,
+            check_q_spills=check_q_spills,
+            forbid_all_simd=forbid_all_simd,
+        )
+        if reason is not None:
+            errors.append(f"{label}: {reason}")
             break
     return errors
 
@@ -1222,6 +1269,9 @@ def parse_shared_readelf(
                 bad_undef.append(undef_base)
             continue
 
+        if sym_type == "SECTION" and bind == "LOCAL":
+            continue
+
         if sym_type in LINKER_DATA_READELF_TYPES and raw_name in IGNORED_LINKER_DATA_DYNSYMS:
             continue
 
@@ -1449,7 +1499,7 @@ def build_symbol_tier_map(objs_by_tier: Dict[str, List[Path]], errors: List[str]
     norm_to_tier: Dict[str, str] = {}
     nm_bin = pick_tool("nm", "llvm-nm-20", "llvm-nm")
     for tier, objs in objs_by_tier.items():
-        if tier in ("NEON_V80", "NEON_PMULL", "WASM_SIMD128"):
+        if tier in ("WASM_SIMD128",):
             continue
         for obj in objs:
             nm_out = subprocess.run([nm_bin, "-C", "--defined-only", str(obj)], check=True, capture_output=True, text=True).stdout
@@ -1473,18 +1523,27 @@ def build_symbol_tier_map(objs_by_tier: Dict[str, List[Path]], errors: List[str]
     return sym_to_tier
 
 
-def verify_x86_64_linked_elf(elf_path: Path) -> Optional[str]:
+def verify_linked_elf_arch(elf_path: Path) -> Tuple[Optional[str], int]:
     if not elf_path.is_file():
-        return f"linked ELF does not exist: {elf_path}"
+        return f"linked ELF does not exist: {elf_path}", 0
     raw = elf_path.read_bytes()[:20]
     if len(raw) < 20 or raw[:4] != b"\x7fELF":
-        return f"not an ELF file: {elf_path}"
+        return f"not an ELF file: {elf_path}", 0
     if raw[4] != 2 or raw[5] != 1:
-        return f"expected 64-bit little-endian ELF: {elf_path}"
+        return f"expected 64-bit little-endian ELF: {elf_path}", 0
     e_type, e_machine = struct.unpack_from("<HH", raw, 16)
     if e_type not in (2, 3):  # ET_EXEC=2, ET_DYN=3
-        return f"expected ET_EXEC/ET_DYN linked ELF, got e_type={e_type} (ET_REL rejected)"
-    if e_machine != 62:  # EM_X86_64=62
+        return f"expected ET_EXEC/ET_DYN linked ELF, got e_type={e_type} (ET_REL rejected)", 0
+    if e_machine not in (62, 183):  # EM_X86_64=62, EM_AARCH64=183
+        return f"expected x86-64 (62) or AArch64 (183) linked ELF, got e_machine={e_machine}", 0
+    return None, e_machine
+
+
+def verify_x86_64_linked_elf(elf_path: Path) -> Optional[str]:
+    err, e_machine = verify_linked_elf_arch(elf_path)
+    if err is not None:
+        return err
+    if e_machine != 62:
         return f"expected x86-64 linked ELF (EM_X86_64=62), got e_machine={e_machine}"
     return None
 
@@ -1517,6 +1576,9 @@ def audit_disassembly_by_symbol_tier(
     allow_fma_by_tier = {t: ("-mfma" in fl) for t, fl in tf.items()}
     allow_vnni = "-mavx512vnni" in (tf.get("AVX512", set()) | tf.get("AVX512_GFNI", set()))
 
+    header_low = "\n".join(dis_text.splitlines()[:8]).lower()
+    header_is_arm64 = ("aarch64" in header_low) or ("mach-o arm64" in header_low)
+
     cur_sec = ".text"
     cur_sym = ""
     insn_count = 0
@@ -1531,16 +1593,56 @@ def audit_disassembly_by_symbol_tier(
         if mh and "\t" not in line:
             cur_sym = mh.group(1)
             continue
-        if cur_sec.startswith(".plt") and cur_sym.endswith("@plt"):
+        if cur_sec.startswith(".plt") and (cur_sym.endswith("@plt") or cur_sym == ".plt"):
             continue
         if cur_sym not in sym_to_tier:
             if (cur_sym == "_init" and cur_sec == ".init") or (cur_sym == "_fini" and cur_sec == ".fini"):
                 continue
             if cur_sym in CRT_TEXT_SKIP_SYMS and cur_sec == ".text":
                 continue
-        mi = X86_INSN_GNU_RE.match(line) or X86_INSN_LLVM_RE.match(line)
-        if not mi:
+            if ARM_OUTLINE_ATOMIC_SYM_RE.match(cur_sym) and cur_sec == ".text":
+                continue
+
+        ma = ARM_INSN_WORD_RE.match(line)
+        mi = None if ma else (X86_INSN_GNU_RE.match(line) or X86_INSN_LLVM_RE.match(line))
+        if not ma and not mi:
             continue
+
+        is_arm_insn = bool(ma) or header_is_arm64
+        if is_arm_insn:
+            raw_code = (ma.group(3) if ma else mi.group(3)).strip()
+            inst_no_comment = re.split(r"\s*(?://|;)\s*", raw_code, maxsplit=1)[0].strip()
+            if not inst_no_comment:
+                continue
+            first_low = inst_no_comment.split()[0].lower()
+            if first_low in ("<unknown>", "(bad)") or first_low.startswith("."):
+                code = " ".join(inst_no_comment.split())
+            else:
+                code = " ".join(re.sub(r"<[^>]*>", "", inst_no_comment).split())
+            if not code:
+                continue
+            insn_count += 1
+            tier = resolve_symbol_tier(cur_sym, sym_to_tier, norm_to_tier, ambiguous_norms, default_unmapped_tier)
+            if tier == "HOST_BASELINE":
+                tok0 = code.split()[0].lower()
+                base0 = tok0 if (tok0 in ("(bad)", "<unknown>") or tok0.startswith(".")) else tok0.split(".")[0]
+                reason = (
+                    f"invalid/undefined ARM64 instruction '{tok0}'"
+                    if (base0 in ("(bad)", "<unknown>", "udf") or base0.startswith((".inst", ".word", ".byte")))
+                    else None
+                )
+            elif tier == "NEON_PMULL":
+                reason = check_arm64_single_insn(code, allow_crypto_pmull_aes=True, check_q_spills=True, forbid_all_simd=False)
+            elif tier == "NEON_V80":
+                reason = check_arm64_single_insn(code, allow_crypto_pmull_aes=False, check_q_spills=True, forbid_all_simd=False)
+            else:
+                reason = check_arm64_single_insn(code, allow_crypto_pmull_aes=False, check_q_spills=True, forbid_all_simd=True)
+            if reason is not None:
+                leaks += 1
+                if leaks <= 5:
+                    errors.append(f"{label}: {reason} in <{cur_sym}>: {line.strip()}")
+            continue
+
         hex_bytes = mi.group(2).strip().lower()
         raw_code = mi.group(3).strip()
         code = re.split(r"\s*(?:#|//)\s*", raw_code, maxsplit=1)[0].strip()
@@ -1578,7 +1680,7 @@ def audit_linked_elf(
     *,
     is_library_so: bool,
 ) -> int:
-    elf_err = verify_x86_64_linked_elf(elf_path)
+    elf_err, _ = verify_linked_elf_arch(elf_path)
     if elf_err is not None:
         errors.append(f"{elf_path.name}: {elf_err}")
         return 0
@@ -1943,6 +2045,52 @@ def run_selftest() -> None:
                 elf_p.write_bytes(ehdr + text_bytes + shstrtab_pad + strtab_pad + symtab + shdrs)
                 errs_elf = audit_arm64_obj(elf_p, allow_crypto_pmull_aes=False, require_su=False)
                 expect(bool(errs_elf), f"Encoded AArch64 ELF negative fixture #{idx_op} (0x{word:08x}) was NOT caught!")
+
+    # 9. ARM64 baseline hex branch-target, SECTION LOCAL .dynsym & linked-ELF tier fixtures
+    arm_hex_branch = (
+        "0000000000000000 <core_fn>:\n"
+        "     b20:\t54000048\tb.hi\tb28 <core_fn+0xb28>\n"
+        "     b24:\tb4000f60\tcbz\tx0, d10 <core_fn+0xd10>\n"
+        "     b28:\t90000001\tadrp\tx1, b0 <core_fn+0xb0>\n"
+        "     b2c:\td65f03c0\tret\n"
+    )
+    m_hb, a_hb, _ = parse_disassembly_text(arm_hex_branch)
+    expect(not check_arm64_disassembly_rules("arm_hex_branch", m_hb, a_hb, forbid_all_simd=True),
+           "ARM64 hex branch targets b28/d10/b0 falsely flagged as SIMD registers")
+
+    arm_real_simd_leak = (
+        "0000000000000000 <core_leak>:\n"
+        "       0:\t9e660000\tfmov\tx0, d0\n"
+    )
+    m_rl, a_rl, _ = parse_disassembly_text(arm_real_simd_leak)
+    expect(bool(check_arm64_disassembly_rules("arm_real_simd_leak", m_rl, a_rl, forbid_all_simd=True)),
+           "ARM64 real SIMD register leak fmov x0, d0 was not caught")
+
+    arm_linked_dis = (
+        "libocelot.so:     file format elf64-littleaarch64\n"
+        "Disassembly of section .text:\n"
+        "0000000000001000 <ocelot_api_version>:\n"
+        "    1000:\t54000048 \tb.hi\tb28 <ocelot_api_version+0x8>\n"
+        "0000000000001100 <neon_pmull_fn>:\n"
+        "    1100:\t4e284820 \taese\tv0.16b, v1.16b\n"
+        "0000000000001200 <ocelot_api_version.part.0>:\n"
+        "    1200:\t4e201c00 \teor\tv0.16b, v0.16b, v0.16b\n"
+    )
+    arm_lnk_errs: List[str] = []
+    arm_cnt, arm_bad = audit_disassembly_by_symbol_tier(
+        "libocelot.so",
+        arm_linked_dis,
+        {"ocelot_api_version": "BASELINE", "neon_pmull_fn": "NEON_PMULL"},
+        arm_lnk_errs,
+        default_unmapped_tier="BASELINE",
+    )
+    expect(arm_cnt == 3 and arm_bad == 1 and len(arm_lnk_errs) == 1 and "ocelot_api_version.part.0" in arm_lnk_errs[0],
+           f"ARM64 linked-ELF tier resolution failed: cnt={arm_cnt} bad={arm_bad} errs={arm_lnk_errs}")
+
+    dynsym_with_sec_local = "\n".join(dynsym_lines) + "\n  32: 0000000000001000     0 SECTION LOCAL  DEFAULT    9 .init"
+    got_sl, non_oc_sl, bad_u_sl, ok_vd_sl, v_errs_sl = parse_shared_readelf(dynsym_with_sec_local, "\n".join(ver_lines))
+    expect(got_sl == FROZEN_OCELOT_1_0_EXPORTS and not non_oc_sl and not bad_u_sl and ok_vd_sl and not v_errs_sl,
+           f"SECTION LOCAL .dynsym anchor falsely rejected: {non_oc_sl}")
 
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))
