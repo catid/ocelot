@@ -58,6 +58,10 @@
 #  include <bcrypt.h>
 #endif
 
+#if defined(__wasm__) && defined(OCELOT_WASM_HOST_ENTROPY_FN)
+extern "C" int OCELOT_WASM_HOST_ENTROPY_FN(uint8_t* dst, size_t len) noexcept;
+#endif
+
 namespace ocelot {
 namespace {
 
@@ -73,43 +77,102 @@ static uint64_t g_dispatch_lock_epoch = 0ULL;
 static uint64_t g_salt_lock_epoch     = 0ULL;
 
 #if OCELOT_HAS_POSIX_FORK
-static uint64_t g_fork_epoch   = 1ULL;
-static uint32_t g_atfork_state = 0u; /* 0 = uninit, 1 = registering, 2 = registered */
-
+static uint64_t g_fork_epoch  = 1ULL;
 /*
- * Child fork handler: executes in the single surviving child thread immediately after fork()
- * (independent of numeric getpid(), immune to PID reuse and PID-namespace aliasing [R2-P1-04]!).
- * Advances `g_fork_epoch` and clears any inherited spinlocks held by non-surviving parent threads.
+ * Fork-recoverable one-time pthread_atfork registration word [R3-P1-04, R3-P1-05]:
+ *   - 0ULL                      : unregistered
+ *   - kAtforkBusy | owner_pid   : registration in flight in `owner_pid`
+ *   - kAtforkReady              : child handler verified installed in libc (`rc == 0`)
+ *
+ * Recoverability across concurrent `fork()` during registration:
+ *   1. If `fork()` fires AFTER `pthread_atfork` installed `ocelot_atfork_child_handler` in libc
+ *      but BEFORE the parent thread stored `kAtforkReady`, libc runs `ocelot_atfork_child_handler()`
+ *      in the child, which advances `g_fork_epoch`, clears locks, and publishes `kAtforkReady` (`0` duplicate registrations).
+ *   2. If `fork()` fires BEFORE `pthread_atfork` completed in the parent, the registering thread vanishes
+ *      and `ocelot_atfork_child_handler` did not run; the child observes `owner_pid != child_pid` (or bounded
+ *      wait timeout under PID-namespace reuse), takes over `kAtforkBusy | child_pid`, repairs `g_fork_epoch`
+ *      and inherited locks once, and installs `pthread_atfork` with checked `rc == 0`.
  */
+static constexpr uint64_t kAtforkStateMask = 3ULL << 62;
+static constexpr uint64_t kAtforkPidMask   = (1ULL << 62) - 1ULL;
+static constexpr uint64_t kAtforkBusy      = 1ULL << 62;
+static constexpr uint64_t kAtforkReady     = 2ULL << 62;
+static uint64_t g_atfork_word = 0ULL;
+
 static void ocelot_atfork_child_handler() noexcept {
     (void)__atomic_add_fetch(&g_fork_epoch, 1ULL, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_dispatch_lock_epoch, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_salt_lock_epoch, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_atfork_word, kAtforkReady, __ATOMIC_RELEASE);
 }
 
-static inline void ensure_atfork_registered() noexcept {
-    uint32_t st = __atomic_load_n(&g_atfork_state, __ATOMIC_ACQUIRE);
-    if (st == 2u) return;
-    uint32_t expected = 0u;
-    if (__atomic_compare_exchange_n(
-            &g_atfork_state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        (void)pthread_atfork(nullptr, nullptr, ocelot_atfork_child_handler);
-        __atomic_store_n(&g_atfork_state, 2u, __ATOMIC_RELEASE);
-        return;
-    }
-    while (__atomic_load_n(&g_atfork_state, __ATOMIC_ACQUIRE) != 2u) {
+static bool ensure_atfork_registered() noexcept {
+    uint64_t w = __atomic_load_n(&g_atfork_word, __ATOMIC_ACQUIRE);
+    if ((w & kAtforkStateMask) == kAtforkReady) return true;
+
+    const uint64_t raw_pid = static_cast<uint64_t>(getpid()) & kAtforkPidMask;
+    const uint64_t my_pid = (raw_pid != 0ULL) ? raw_pid : 1ULL;
+    const uint64_t my_busy = kAtforkBusy | my_pid;
+
+    for (uint32_t spins = 0u; spins < 500000u; ++spins) {
+        w = __atomic_load_n(&g_atfork_word, __ATOMIC_ACQUIRE);
+        const uint64_t st = w & kAtforkStateMask;
+        if (st == kAtforkReady) return true;
+
+        if (st == 0ULL) {
+            uint64_t expected = 0ULL;
+            if (__atomic_compare_exchange_n(
+                    &g_atfork_word, &expected, my_busy, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                const int rc = pthread_atfork(nullptr, nullptr, ocelot_atfork_child_handler);
+                if (rc != 0) {
+                    __atomic_store_n(&g_atfork_word, 0ULL, __ATOMIC_RELEASE);
+                    return false;
+                }
+                __atomic_store_n(&g_atfork_word, kAtforkReady, __ATOMIC_RELEASE);
+                return true;
+            }
+            continue;
+        }
+
+        /* st == kAtforkBusy: check if inherited from parent process across fork() before handler install! */
+        const uint64_t owner_pid = w & kAtforkPidMask;
+        if (owner_pid != my_pid) {
+            uint64_t expected = w;
+            if (__atomic_compare_exchange_n(
+                    &g_atfork_word, &expected, my_busy, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                /* Missed fork boundary because parent had not finished pthread_atfork(): advance epoch & clear locks */
+                (void)__atomic_add_fetch(&g_fork_epoch, 1ULL, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&g_dispatch_lock_epoch, 0ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_salt_lock_epoch, 0ULL, __ATOMIC_RELEASE);
+                const int rc = pthread_atfork(nullptr, nullptr, ocelot_atfork_child_handler);
+                if (rc != 0) {
+                    __atomic_store_n(&g_atfork_word, 0ULL, __ATOMIC_RELEASE);
+                    return false;
+                }
+                __atomic_store_n(&g_atfork_word, kAtforkReady, __ATOMIC_RELEASE);
+                return true;
+            }
+            continue;
+        }
+
         spin_pause();
     }
+    return (__atomic_load_n(&g_atfork_word, __ATOMIC_ACQUIRE) & kAtforkStateMask) == kAtforkReady;
 }
 #endif
 
-static inline uint64_t current_fork_epoch() noexcept {
+static inline bool try_current_fork_epoch(uint64_t& out_epoch) noexcept {
 #if OCELOT_HAS_POSIX_FORK
-    ensure_atfork_registered();
+    if (!ensure_atfork_registered()) {
+        out_epoch = 0ULL;
+        return false;
+    }
     const uint64_t e = __atomic_load_n(&g_fork_epoch, __ATOMIC_ACQUIRE);
-    return (e != 0ULL) ? e : 1ULL;
+    out_epoch = (e != 0ULL) ? e : 1ULL;
+    return true;
 #else
-    return 1ULL;
+    out_epoch = 1ULL;
+    return true;
 #endif
 }
 
@@ -223,7 +286,11 @@ static uint32_t g_x86_caps_cache = 0u;
     uint32_t cached = __atomic_load_n(&g_x86_caps_cache, __ATOMIC_ACQUIRE);
     if ((cached & kCapInitDone) != 0u) return cached;
 
-    acquire_epoch_spinlock(&g_dispatch_lock_epoch, current_fork_epoch());
+    uint64_t cur_epoch = 0ULL;
+    if (!try_current_fork_epoch(cur_epoch)) {
+        return compute_x86_caps_raw();
+    }
+    acquire_epoch_spinlock(&g_dispatch_lock_epoch, cur_epoch);
     cached = __atomic_load_n(&g_x86_caps_cache, __ATOMIC_RELAXED);
     if ((cached & kCapInitDone) == 0u) {
         cached = compute_x86_caps_raw();
@@ -260,7 +327,11 @@ static bool detect_arm64_pmull_aes_once() noexcept {
     uint32_t cached = __atomic_load_n(&g_arm64_caps_cache, __ATOMIC_ACQUIRE);
     if ((cached & 1u) != 0u) return (cached & 2u) != 0u;
 
-    acquire_epoch_spinlock(&g_dispatch_lock_epoch, current_fork_epoch());
+    uint64_t cur_epoch = 0ULL;
+    if (!try_current_fork_epoch(cur_epoch)) {
+        return compute_arm64_pmull_aes_raw();
+    }
+    acquire_epoch_spinlock(&g_dispatch_lock_epoch, cur_epoch);
     cached = __atomic_load_n(&g_arm64_caps_cache, __ATOMIC_RELAXED);
     if ((cached & 1u) == 0u) {
         const bool ok = compute_arm64_pmull_aes_raw();
@@ -502,7 +573,19 @@ static bool fill_os_csprng_16b(uint8_t out[16], uint64_t& out_time_mix) noexcept
 #elif defined(__EMSCRIPTEN__)
     return (getentropy(out, 16u) == 0);
 #elif defined(__wasm__)
-    /* Freestanding wasm32-unknown-unknown (no OS syscall table): deterministic domain-separated seed [N4] */
+    /*
+     * Freestanding wasm32-unknown-unknown (no WASI / Emscripten OS syscall table) [N4, P2-12]:
+     *   - Embedding hosts processing untrusted collision-adversarial local keys on bare wasm32 may compile with
+     *     `-DOCELOT_WASM_HOST_ENTROPY_FN=<import_fn>` (`extern "C" int import_fn(uint8_t* out16, size_t len)` -> 0 on success)
+     *     to supply true host CSPRNG entropy without changing the frozen 31-symbol OCELOT_1.0 C99 ABI.
+     *   - Without an imported host RNG, local `ArenaKeySet` salting falls back to per-session KDF mixing
+     *     (`fallback_prf` in `ocelot_next_local_hash_salt`) + stack address mixing (reduced local-table DoS
+     *     unpredictability when `session_id` is public; wire PRFs remain 100% keyed by `session_id` + `channel_exporter`).
+     */
+#  if defined(OCELOT_WASM_HOST_ENTROPY_FN)
+    out_time_mix = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out));
+    return (::OCELOT_WASM_HOST_ENTROPY_FN(out, 16u) == 0);
+#  else
     const uint64_t addr_mix = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out));
     const uint64_t s0 = mix64_salt(addr_mix ^ 0x5741534D33325F30ULL);
     const uint64_t s1 = mix64_salt((addr_mix + 0x9E3779B97F4A7C15ULL) ^ 0x5741534D33325F31ULL);
@@ -510,6 +593,7 @@ static bool fill_os_csprng_16b(uint8_t out[16], uint64_t& out_time_mix) noexcept
     core_store_le64(out + 8, s1);
     out_time_mix = addr_mix;
     return true;
+#  endif
 #else
     (void)out;
     return false;
@@ -517,7 +601,10 @@ static bool fill_os_csprng_16b(uint8_t out[16], uint64_t& out_time_mix) noexcept
 }
 
 static bool ensure_local_salt_for_current_process() noexcept {
-    const uint64_t cur_epoch = current_fork_epoch();
+    uint64_t cur_epoch = 0ULL;
+    if (!try_current_fork_epoch(cur_epoch)) {
+        return false;
+    }
     if (__atomic_load_n(&g_salt_ready_epoch, __ATOMIC_ACQUIRE) == cur_epoch) {
         return true;
     }
@@ -582,7 +669,41 @@ const OcelotKernelTable* ocelot_resolve_kernels(
             return __atomic_load_n(&g_auto_kt_cache, __ATOMIC_RELAXED);
         }
 
-        acquire_epoch_spinlock(&g_dispatch_lock_epoch, current_fork_epoch());
+        uint64_t cur_epoch = 0ULL;
+        const bool have_epoch = try_current_fork_epoch(cur_epoch);
+        if (!have_epoch) {
+            ocelot_isa_t env_req = OCELOT_ISA_AUTO;
+#if OCELOT_HAS_STDLIB_ENV
+            const char* env = getenv("OCELOT_FORCE_ISA");
+            if (env && env[0]) {
+                char* end = nullptr;
+                const long v = strtol(env, &end, 10);
+                if (end && *end == 0 && v >= 1 && v <= 9) {
+                    env_req = static_cast<ocelot_isa_t>(v);
+                }
+            }
+#endif
+            const OcelotKernelTable* resolved = nullptr;
+            ocelot_status_t resolved_st = OCELOT_OK;
+            if (env_req != OCELOT_ISA_AUTO) {
+                resolved = try_get_compiled_isa_unlocked(env_req, false);
+                if (!resolved) resolved_st = OCELOT_UNSUPPORTED_ISA;
+            } else {
+                static const ocelot_isa_t kOrder[] = {
+                    OCELOT_ISA_AVX512_GFNI_VAES, OCELOT_ISA_AVX512,
+                    OCELOT_ISA_AVX2_GFNI, OCELOT_ISA_AVX2, OCELOT_ISA_SSSE3,
+                    OCELOT_ISA_NEON_PMULL, OCELOT_ISA_NEON_V80,
+                    OCELOT_ISA_WASM_SIMD128, OCELOT_ISA_SCALAR
+                };
+                for (ocelot_isa_t cand : kOrder) {
+                    resolved = try_get_compiled_isa_unlocked(cand, false);
+                    if (resolved) break;
+                }
+            }
+            if (status_out) *status_out = resolved_st;
+            return resolved;
+        }
+        acquire_epoch_spinlock(&g_dispatch_lock_epoch, cur_epoch);
         st_cached = __atomic_load_n(&g_auto_status_cache, __ATOMIC_RELAXED);
         if ((st_cached & 0x100u) == 0u) {
             const ocelot_isa_t env_req = parse_env_isa_locked();

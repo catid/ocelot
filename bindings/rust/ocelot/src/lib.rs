@@ -376,9 +376,11 @@ impl AlignedArena {
             code: sys::OCELOT_INVALID_SIZE,
         })?;
         // SAFETY: `sz >= align > 0` and `align` is a power of two (`64`).
+        // Host allocator failure maps to `OCELOT_BUFFER_TOO_SMALL` to remain distinct from
+        // session `max_keys` / `max_diff` / `max_cells` `OCELOT_CAPACITY` limits [Nit-14].
         let raw = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(raw).ok_or(Error {
-            code: sys::OCELOT_CAPACITY,
+            code: sys::OCELOT_BUFFER_TOO_SMALL,
         })?;
         Ok(Self { ptr, layout })
     }
@@ -419,6 +421,7 @@ struct PoolShared {
 /// If OS thread creation fails during construction, started threads are torn down
 /// cleanly and the pool runs partitions synchronously on the calling thread.
 struct PersistentWorkerPool {
+    owner_pid: u32,
     shared: Arc<PoolShared>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -506,14 +509,22 @@ impl PersistentWorkerPool {
                 }
             }
         }
-        Self { shared, workers }
+        Self {
+            owner_pid: std::process::id(),
+            shared,
+            workers,
+        }
     }
 
     fn dispatch(&self, n_threads: u32, task_fn: sys::ocelot_task_fn_t, task_ctx: *mut c_void) {
         let Some(f) = task_fn else {
             return;
         };
-        if n_threads <= 1 || self.workers.len() < (n_threads - 1) as usize {
+        // If inherited across `fork()`, parent worker threads vanished; fall back synchronously [Nit-11]
+        if n_threads <= 1
+            || self.owner_pid != std::process::id()
+            || self.workers.len() < (n_threads - 1) as usize
+        {
             for tid in 0..n_threads {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
                     unsafe { f(task_ctx, tid, n_threads) };
@@ -560,7 +571,7 @@ impl PersistentWorkerPool {
 
 impl Drop for PersistentWorkerPool {
     fn drop(&mut self) {
-        if self.workers.is_empty() {
+        if self.workers.is_empty() || self.owner_pid != std::process::id() {
             return;
         }
         {
@@ -1020,7 +1031,12 @@ impl Decoder {
 
     /// Runs peeling to completion (unbounded `u32::MAX` budget).
     pub fn peel_all(&mut self) -> Result<DecodeProgress> {
-        self.step_peel(u32::MAX)
+        loop {
+            let prog = self.step_peel(u32::MAX)?;
+            if prog != DecodeProgress::MoreWork {
+                return Ok(prog);
+            }
+        }
     }
 
     /// Attempts global `S_3` 2-key algebraic escape on a stalled singleton residual.
@@ -1045,8 +1061,14 @@ impl Decoder {
     pub fn extract_diff(&self) -> Result<ReconcileDiff> {
         let (nr, nl) = self.diff_counts()?;
         let kb = self.config.key_bytes();
-        let mut only_remote = vec![0u8; nr * kb];
-        let mut only_local = vec![0u8; nl * kb];
+        let rem_bytes = nr.checked_mul(kb).ok_or(Error {
+            code: sys::OCELOT_INVALID_SIZE,
+        })?;
+        let loc_bytes = nl.checked_mul(kb).ok_or(Error {
+            code: sys::OCELOT_INVALID_SIZE,
+        })?;
+        let mut only_remote = vec![0u8; rem_bytes];
+        let mut only_local = vec![0u8; loc_bytes];
         let r_ptr = if nr == 0 {
             core::ptr::null_mut()
         } else {

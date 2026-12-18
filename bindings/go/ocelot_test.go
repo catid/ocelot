@@ -544,3 +544,93 @@ func TestC8StatefulMtScratchSizing(t *testing.T) {
 		t.Fatalf("scratch.ByteLen() = %d, want %d", scratch.ByteLen(), mt8)
 	}
 }
+
+
+func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
+	// 1. All 22 status constants exported including StatusExhausted (19) and StatusCorrupt (16) [Nit-09]
+	if ocelot.StatusExhausted != 19 || ocelot.StatusCorrupt != 16 || ocelot.StatusStalled != 21 {
+		t.Fatalf("unexpected exported status values: exhausted=%d corrupt=%d stalled=%d",
+			ocelot.StatusExhausted, ocelot.StatusCorrupt, ocelot.StatusStalled)
+	}
+
+	// 2. Bounded StepPeel(1) resumption across ProgressMoreWork -> ProgressSolved
+	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 64, 64, 32)
+	enc, err := ocelot.NewEncoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+
+	dec, err := ocelot.NewDecoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+
+	rem := make([]byte, 12*8)
+	for i := 0; i < 12; i++ {
+		v := uint64(0x9000 + i)
+		for b := 0; b < 8; b++ {
+			rem[i*8+b] = byte(v >> (8 * b))
+		}
+	}
+	if err := enc.IngestBatch(rem); err != nil {
+		t.Fatal(err)
+	}
+	frameBuf := make([]byte, 8192)
+	fn, err := enc.EmitCells(0, 64, frameBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.IngestRemoteFrame(frameBuf[:fn]); err != nil {
+		t.Fatal(err)
+	}
+	steps := 0
+	for {
+		steps++
+		prog, err := dec.StepPeel(1)
+		if err != nil {
+			t.Fatalf("StepPeel(1) failed at step %d: %v", steps, err)
+		}
+		if prog == ocelot.ProgressSolved {
+			break
+		}
+		if prog != ocelot.ProgressMoreWork || steps > 512 {
+			t.Fatalf("unexpected StepPeel(1) progress=%v steps=%d", prog, steps)
+		}
+	}
+	if steps < 2 {
+		t.Fatalf("expected multi-step bounded resumption, got %d step", steps)
+	}
+	nr, nl, err := dec.DiffCounts()
+	if err != nil || nr != 12 || nl != 0 {
+		t.Fatalf("DiffCounts() = (%d, %d, %v), want (12, 0, nil)", nr, nl, err)
+	}
+
+	// 3. Terminal StatusExhausted (19) when all max_cells=1 are spent without closing residual
+	exCfg := ocelot.NewConfig(ocelot.ProfileSingleton16B, 8, 0, 1, 8)
+	exCfg.Flags = ocelot.FlagPinSketchD32
+	exEnc, err := ocelot.NewEncoder(exCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exEnc.Close()
+	if err := exEnc.IngestBatch(rem[:4*8]); err != nil {
+		t.Fatal(err)
+	}
+	exBuf := make([]byte, 1024)
+	exN, err := exEnc.EmitCells(0, 1, exBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exDec, err := ocelot.NewDecoder(exCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exDec.Close()
+	if err := exDec.IngestRemoteFrame(exBuf[:exN]); err != nil {
+		t.Fatal(err)
+	}
+	_, err = exDec.PeelAll()
+	assertStatusCode(t, err, ocelot.StatusExhausted)
+}

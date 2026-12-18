@@ -270,16 +270,28 @@ const (
 	FlagPinSketchD32 uint32 = C.OCELOT_FLAG_PINSKETCH_D32
 	FlagPRFAES128MMO uint32 = C.OCELOT_FLAG_PRF_AES128_MMO
 
-	StatusOK             int32 = C.OCELOT_OK
-	StatusNeedMore       int32 = C.OCELOT_NEED_MORE
-	StatusMoreWork       int32 = C.OCELOT_MORE_WORK
-	StatusStalled        int32 = C.OCELOT_STALLED
-	StatusInvalidInput   int32 = C.OCELOT_INVALID_INPUT
-	StatusInvalidSize    int32 = C.OCELOT_INVALID_SIZE
-	StatusBufferTooSmall int32 = C.OCELOT_BUFFER_TOO_SMALL
-	StatusBadState       int32 = C.OCELOT_BAD_STATE
-	StatusCapacity       int32 = C.OCELOT_CAPACITY
-	StatusIncomplete     int32 = C.OCELOT_INCOMPLETE
+	StatusOK                 int32 = C.OCELOT_OK
+	StatusNeedMore           int32 = C.OCELOT_NEED_MORE
+	StatusInvalidInput       int32 = C.OCELOT_INVALID_INPUT
+	StatusInvalidSize        int32 = C.OCELOT_INVALID_SIZE
+	StatusUnsupportedVersion int32 = C.OCELOT_UNSUPPORTED_VERSION
+	StatusUnsupportedProfile int32 = C.OCELOT_UNSUPPORTED_PROFILE
+	StatusReservedNonzero    int32 = C.OCELOT_RESERVED_NONZERO
+	StatusBufferTooSmall     int32 = C.OCELOT_BUFFER_TOO_SMALL
+	StatusUnalignedArena     int32 = C.OCELOT_UNALIGNED_ARENA
+	StatusCapacity           int32 = C.OCELOT_CAPACITY
+	StatusDuplicateKey       int32 = C.OCELOT_DUPLICATE_KEY
+	StatusMissingKey         int32 = C.OCELOT_MISSING_KEY
+	StatusBadState           int32 = C.OCELOT_BAD_STATE
+	StatusUnsupportedISA     int32 = C.OCELOT_UNSUPPORTED_ISA
+	StatusUnsupportedFlags   int32 = C.OCELOT_UNSUPPORTED_FLAGS
+	StatusIncomplete         int32 = C.OCELOT_INCOMPLETE
+	StatusCorrupt            int32 = C.OCELOT_CORRUPT
+	StatusOutOfOrder         int32 = C.OCELOT_OUT_OF_ORDER
+	StatusSessionMismatch    int32 = C.OCELOT_SESSION_MISMATCH
+	StatusExhausted          int32 = C.OCELOT_EXHAUSTED
+	StatusMoreWork           int32 = C.OCELOT_MORE_WORK
+	StatusStalled            int32 = C.OCELOT_STALLED
 )
 
 // Profile identifies a wire coding profile.
@@ -612,7 +624,7 @@ type mtScratchState struct {
 	closed     bool
 }
 
-func (st *mtScratchState) close() {
+func (st *mtScratchState) closeImpl(asyncJoin bool) {
 	if st == nil {
 		return
 	}
@@ -623,17 +635,37 @@ func (st *mtScratchState) close() {
 		return
 	}
 	st.closed = true
-	if st.pool != nil {
-		C.ocelot_go_mt_pool_free(st.pool)
-		st.pool = nil
-	}
-	if st.arena != nil {
-		C.ocelot_go_free_aligned(st.arena)
-		st.arena = nil
-	}
+	pool := st.pool
+	arena := st.arena
+	st.pool = nil
+	st.arena = nil
 	st.arenaBytes = 0
 	st.maxThreads = 0
 	runtime.SetFinalizer(st, nil)
+	if asyncJoin && pool != nil {
+		// Never block the Go GC finalizer goroutine on pthread_join [Nit-10]
+		go func(p *C.ocelot_go_mt_pool_t, a unsafe.Pointer) {
+			C.ocelot_go_mt_pool_free(p)
+			if a != nil {
+				C.ocelot_go_free_aligned(a)
+			}
+		}(pool, arena)
+		return
+	}
+	if pool != nil {
+		C.ocelot_go_mt_pool_free(pool)
+	}
+	if arena != nil {
+		C.ocelot_go_free_aligned(arena)
+	}
+}
+
+func (st *mtScratchState) close() {
+	st.closeImpl(false)
+}
+
+func (st *mtScratchState) finalizeAsync() {
+	st.closeImpl(true)
 }
 
 func (st *mtScratchState) poolStats() (numWorkers uint32, created uint64, dispatches uint64) {
@@ -695,7 +727,7 @@ func newMtScratchFromBytes(total C.size_t, maxThreads uint32) (*MtScratch, error
 		pool:       pool,
 		maxThreads: maxThreads,
 	}
-	runtime.SetFinalizer(st, (*mtScratchState).close)
+	runtime.SetFinalizer(st, (*mtScratchState).finalizeAsync)
 	return &MtScratch{state: st}, nil
 }
 
@@ -752,7 +784,7 @@ type encoderState struct {
 	closed      bool
 }
 
-func (st *encoderState) close() {
+func (st *encoderState) closeImpl(asyncJoin bool) {
 	if st == nil {
 		return
 	}
@@ -764,7 +796,11 @@ func (st *encoderState) close() {
 	}
 	st.closed = true
 	if st.mtScratch != nil {
-		st.mtScratch.Close()
+		if asyncJoin && st.mtScratch.state != nil {
+			st.mtScratch.state.finalizeAsync()
+		} else {
+			st.mtScratch.Close()
+		}
 		st.mtScratch = nil
 	}
 	if st.arena != nil {
@@ -775,6 +811,14 @@ func (st *encoderState) close() {
 	st.wsBytes = 0
 	st.mtUnitBytes = 0
 	runtime.SetFinalizer(st, nil)
+}
+
+func (st *encoderState) close() {
+	st.closeImpl(false)
+}
+
+func (st *encoderState) finalizeAsync() {
+	st.closeImpl(true)
 }
 
 func (st *encoderState) ensureOpenLocked() error {
@@ -851,7 +895,7 @@ func NewEncoder(cfg Config) (*Encoder, error) {
 		return nil, err
 	}
 	st := &encoderState{handle: enc, arena: arena, wsBytes: ws, mtUnitBytes: mtUnit, cfg: cfg}
-	runtime.SetFinalizer(st, (*encoderState).close)
+	runtime.SetFinalizer(st, (*encoderState).finalizeAsync)
 	return &Encoder{state: st}, nil
 }
 
@@ -1389,9 +1433,14 @@ func (d *Decoder) StepPeel(popBudget uint32) (DecodeProgress, error) {
 	}
 }
 
-// PeelAll peels without a pop budget cap.
+// PeelAll peels to completion without a pop budget cap.
 func (d *Decoder) PeelAll() (DecodeProgress, error) {
-	return d.StepPeel(math.MaxUint32)
+	for {
+		prog, err := d.StepPeel(math.MaxUint32)
+		if err != nil || prog != ProgressMoreWork {
+			return prog, err
+		}
+	}
 }
 
 // TryS3Escape attempts global S_3 2-key algebraic escape on a stalled singleton residual.

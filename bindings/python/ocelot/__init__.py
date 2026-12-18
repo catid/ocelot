@@ -123,6 +123,10 @@ def _fn_addr(fn) -> int:
     return int(addr)
 
 
+_FN_ENC_INIT: int = _fn_addr(_ffi.lib.ocelot_encoder_init)
+_FN_ENC_RESET: int = _fn_addr(_ffi.lib.ocelot_encoder_reset)
+_FN_DEC_INIT: int = _fn_addr(_ffi.lib.ocelot_decoder_init)
+_FN_DEC_RESET: int = _fn_addr(_ffi.lib.ocelot_decoder_reset)
 _FN_ENC_INGEST_ST: int = _fn_addr(_ffi.lib.ocelot_encoder_ingest_batch)
 _FN_ENC_INGEST_MT: int = _fn_addr(_ffi.lib.ocelot_encoder_ingest_batch_mt)
 _FN_ENC_ADD_KEY: int = _fn_addr(_ffi.lib.ocelot_encoder_add_key)
@@ -413,7 +417,6 @@ class Encoder:
         self._handle: Optional[ctypes.c_void_p] = None
         self._handle_addr: int = 0
         self._mt_scratch: Optional[MtScratch] = None
-        self._poisoned: bool = False
         self._ws_bytes: int = 0
         self._mt_unit_bytes: int = 0
         self._cfg: Optional[_FrozenConfig] = None
@@ -458,7 +461,6 @@ class Encoder:
                 self._arena = None
                 self._handle = None
                 self._handle_addr = 0
-                self._poisoned = False
 
     def __enter__(self) -> "Encoder":
         return self
@@ -494,8 +496,7 @@ class Encoder:
 
     def _ensure_open_locked(self) -> _FrozenConfig:
         if (
-            self._poisoned
-            or self._native is None
+            self._native is None
             or not self._native.is_open
             or self._handle is None
             or self._handle_addr == 0
@@ -540,11 +541,10 @@ class Encoder:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
             fork_inv = native.is_fork_invalidated
-            if fork_inv and keep_keys:
+            poisoned = native.is_poisoned
+            if (fork_inv or poisoned) and keep_keys:
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            if (not fork_inv and not native.is_open) or self._handle is None or self._handle_addr == 0:
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            if self._poisoned and keep_keys:
+            if (not fork_inv and not poisoned and not native.is_open) or self._handle is None or self._handle_addr == 0:
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
             frozen = config._freeze()
             raw = frozen.to_c()
@@ -552,35 +552,37 @@ class Encoder:
             mt_unit = ctypes.c_size_t(0)
             _check(_ffi.lib.ocelot_encoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
             _check(_ffi.lib.ocelot_encoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_unit)))
-            if fork_inv:
+            new_mt_unit = int(mt_unit.value)
+            reinit = bool(fork_inv)
+            if reinit:
                 raw_addr = native.raw_addr
                 if raw_addr == 0 or int(ws.value) > self._ws_bytes:
                     raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
-                arena_ptr = ctypes.c_void_p(raw_addr)
-                handle = ctypes.c_void_p(0)
-                _check(_ffi.lib.ocelot_encoder_init(ctypes.byref(raw), arena_ptr, self._ws_bytes, ctypes.byref(handle)))
-                handle_addr = int(handle.value)
-                self._arena = arena_ptr
-                self._handle = handle
-                self._handle_addr = handle_addr
-                self._cfg = frozen
-                self._mt_unit_bytes = int(mt_unit.value)
-                self._poisoned = False
-                native.clear_fork_invalidated()
-                native.set_state(handle_addr, frozen.key_bytes, self._mt_unit_bytes)
-                return
-            if not native.begin_mutation():
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            else:
+                raw_addr = 0
+            st, new_handle_addr = native.exec_reset(
+                False,
+                reinit,
+                _FN_ENC_INIT if reinit else _FN_ENC_RESET,
+                memoryview(raw).cast("B"),
+                1 if keep_keys else 0,
+                frozen.key_bytes,
+                new_mt_unit,
+            )
+            if st != _ffi.OCELOT_OK:
+                raise OcelotError(st)
             try:
-                _check(_ffi.lib.ocelot_encoder_reset(self._handle, ctypes.byref(raw), 1 if keep_keys else 0))
-            finally:
-                native.end_mutation()
-            self._cfg = frozen
-            self._mt_unit_bytes = int(mt_unit.value)
-            native.set_state(self._handle_addr, frozen.key_bytes, self._mt_unit_bytes)
-            if not keep_keys:
-                self._poisoned = False
+                if reinit:
+                    self._arena = ctypes.c_void_p(raw_addr)
+                    self._handle = ctypes.c_void_p(new_handle_addr)
+                    self._handle_addr = int(new_handle_addr)
+                self._cfg = frozen
+                self._mt_unit_bytes = new_mt_unit
                 native.set_poisoned(False)
+            except BaseException:
+                native.set_poisoned(True)
+                self._cfg = None
+                raise
 
     def ingest_batch(self, keys) -> None:
         st = _py_mt.enc_ingest_batch_fast(_FN_ENC_INGEST_ST, self._native, keys)
@@ -773,39 +775,44 @@ class Decoder:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
             fork_inv = native.is_fork_invalidated
-            if fork_inv and keep_keys:
+            poisoned = native.is_poisoned
+            if (fork_inv or poisoned) and keep_keys:
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            if not fork_inv:
-                self._ensure_open_locked()
-            elif self._handle is None or self._handle_addr == 0:
+            if (not fork_inv and not poisoned and not native.is_open) or self._handle is None or self._handle_addr == 0:
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
             frozen = config._freeze()
             raw = frozen.to_c()
             ws = ctypes.c_size_t(0)
             _check(_ffi.lib.ocelot_decoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
-            if fork_inv:
+            reinit = bool(fork_inv)
+            if reinit:
                 raw_addr = native.raw_addr
                 if raw_addr == 0 or int(ws.value) > self._ws_bytes:
                     raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
-                arena_ptr = ctypes.c_void_p(raw_addr)
-                handle = ctypes.c_void_p(0)
-                _check(_ffi.lib.ocelot_decoder_init(ctypes.byref(raw), arena_ptr, self._ws_bytes, ctypes.byref(handle)))
-                handle_addr = int(handle.value)
-                self._arena = arena_ptr
-                self._handle = handle
-                self._handle_addr = handle_addr
-                self._cfg = frozen
-                native.clear_fork_invalidated()
-                native.set_state(handle_addr, frozen.key_bytes, self._ws_bytes)
-                return
-            if not native.begin_mutation():
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            else:
+                raw_addr = 0
+            st, new_handle_addr = native.exec_reset(
+                True,
+                reinit,
+                _FN_DEC_INIT if reinit else _FN_DEC_RESET,
+                memoryview(raw).cast("B"),
+                1 if keep_keys else 0,
+                frozen.key_bytes,
+                self._ws_bytes,
+            )
+            if st != _ffi.OCELOT_OK:
+                raise OcelotError(st)
             try:
-                _check(_ffi.lib.ocelot_decoder_reset(self._handle, ctypes.byref(raw), 1 if keep_keys else 0))
-            finally:
-                native.end_mutation()
-            self._cfg = frozen
-            native.set_state(self._handle_addr, frozen.key_bytes, self._ws_bytes)
+                if reinit:
+                    self._arena = ctypes.c_void_p(raw_addr)
+                    self._handle = ctypes.c_void_p(new_handle_addr)
+                    self._handle_addr = int(new_handle_addr)
+                self._cfg = frozen
+                native.set_poisoned(False)
+            except BaseException:
+                native.set_poisoned(True)
+                self._cfg = None
+                raise
 
     def ingest_local_batch(self, keys) -> None:
         st = _py_mt.dec_ingest_local_batch_fast(_FN_DEC_INGEST_LOCAL, self._native, keys)

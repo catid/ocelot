@@ -484,10 +484,13 @@ static ocelot_status_t try_vtc_and_commit(ocelot_decoder_t* dec) noexcept {
     return OCELOT_OK;
 }
 
-static bool first_pair_could_be_phantom(const ocelot_decoder_t* dec, int32_t cell_cnt) noexcept {
+static bool first_pair_could_be_phantom(
+    const ocelot_decoder_t* dec,
+    int32_t cell_cnt,
+    uint32_t p_pure) noexcept {
     const uint32_t half_mod = (dec->cfg.profile == OCELOT_PROFILE_PAIR3_21B) ? 2048u : 32768u;
     if (dec->cfg.max_diff >= half_mod) return true;
-    const uint32_t p_pure = dec->peeled_set.num_keys;
+    /* Classify using strictly proven pre-pair keys `0 .. p_pure - 1`, never counting the 2 speculative pair keys [R3-P1-02]! */
     const uint32_t rem_budget = (dec->cfg.max_diff > p_pure) ? (dec->cfg.max_diff - p_pure) : 0u;
     if (rem_budget < 4u) return false;
     uint32_t p_neg = 0u;
@@ -590,7 +593,7 @@ __attribute__((noinline)) static ocelot_status_t try_pinsketch_stateless_orient(
             if (dec->diff_vtc_lo == 0ULL && dec->diff_vtc_hi == 0ULL) {
                 const ocelot_status_t pvst = try_vtc_and_commit(dec);
                 if (pvst == OCELOT_CORRUPT) dec->saw_unverified_vanish = true;
-                return pvst;
+                return (pvst == OCELOT_NEED_MORE) ? fallback_status() : pvst;
             }
             continue;
         }
@@ -933,6 +936,10 @@ __attribute__((noinline)) static ocelot_status_t try_pinsketch_stateless_orient(
             }
             const ocelot_status_t pvst = try_vtc_and_commit(dec);
             if (pvst == OCELOT_CORRUPT) dec->saw_unverified_vanish = true;
+            if (pvst == OCELOT_NEED_MORE) {
+                const ocelot_status_t post_pst = ocelot_decoder_step_peel(dec, UINT32_MAX);
+                return (post_pst == OCELOT_NEED_MORE) ? fallback_status() : post_pst;
+            }
             return pvst;
         }
     }
@@ -1091,7 +1098,7 @@ static ocelot_status_t try_peel_one_cell(ocelot_decoder_t* dec, uint32_t c) noex
 
         if (dec->pair_peels_applied == 0u) {
             dec->first_pair_cell = c;
-            dec->first_pair_may_be_phantom = first_pair_could_be_phantom(dec, cnt);
+            dec->first_pair_may_be_phantom = first_pair_could_be_phantom(dec, cnt, prev_num);
         }
         ++dec->pair_peels_applied;
         scatter_preinserted_key(dec, raw_a, sign_a, prng_lo[0], prng_hi[0], tag32[0], wx0_a, va_lo, va_hi);
@@ -1980,7 +1987,7 @@ __attribute__((noinline)) static ocelot_status_t try_peel_pair3_batch(
         dec->peeled_signs[idx_b] = static_cast<int8_t>(sign_b);
         if (dec->pair_peels_applied == 0u) {
             dec->first_pair_cell = c;
-            dec->first_pair_may_be_phantom = first_pair_could_be_phantom(dec, cnt);
+            dec->first_pair_may_be_phantom = first_pair_could_be_phantom(dec, cnt, prev_num);
         }
         ++dec->pair_peels_applied;
 
@@ -2178,10 +2185,17 @@ __attribute__((noinline)) static ocelot_status_t step_recovery_bounded(
                 dec->recovery_cursor -= step_n;
                 ++pops;
             }
+            bool phase3_spec_cap = false;
             while (dec->q_head != dec->q_tail || dec->pq_head != dec->pq_tail) {
                 if (pops >= pop_budget) return OCELOT_MORE_WORK;
                 if (dec->q_head != dec->q_tail) {
                     const ocelot_status_t dst = peel_singletons_bounded();
+                    if (dst == OCELOT_CAPACITY) {
+                        dec->capacity_exceeded = false;
+                        dec->recovery_saw_capacity = true;
+                        phase3_spec_cap = true;
+                        break;
+                    }
                     if (dst != OCELOT_OK) return abort_recovery(dst);
                 } else {
                     const uint32_t c = dec->pair_queue[dec->pq_head];
@@ -2192,14 +2206,28 @@ __attribute__((noinline)) static ocelot_status_t step_recovery_bounded(
                     const uint32_t vtc_start = dec->peeled_set.num_keys;
                     const ocelot_status_t pst = try_peel_pair3_batch(dec, &c, 1u);
                     flush_deferred_vtc_and_pinsketch(dec, vtc_start);
+                    if (pst == OCELOT_CAPACITY) {
+                        dec->capacity_exceeded = false;
+                        dec->recovery_saw_capacity = true;
+                        phase3_spec_cap = true;
+                        break;
+                    }
                     if (pst != OCELOT_OK) return abort_recovery(pst);
                 }
             }
             dec->banned_pair_cell = UINT32_MAX;
+            if (phase3_spec_cap) {
+                /* Do not latch speculative overflow [R3-P1-03]: unwind back to pure singletons via Phase 5/7 */
+                dec->recovery_phase = (dec->recovery_bad_cell != 0u) ? 5u : 7u;
+                continue;
+            }
             const ocelot_status_t vst = try_vtc_and_commit(dec);
             if (vst == OCELOT_OK) return abort_recovery(OCELOT_OK);
             if (dec->last_vtc_commit_mismatch) return abort_recovery(OCELOT_CORRUPT);
-            if (vst == OCELOT_CORRUPT) { dec->recovery_saw_corrupt = true; dec->saw_unverified_vanish = true; }
+            if (vst == OCELOT_CORRUPT && !is_vanish_tentative_phantom(dec)) {
+                dec->recovery_saw_corrupt = true;
+                dec->saw_unverified_vanish = true;
+            }
 
             if (dec->recovery_bad_cell != 0u && bitmap_get(dec->rx_bitmap, 0u)) {
                 dec->banned_pair_cell = dec->recovery_bad_cell;
@@ -2210,10 +2238,17 @@ __attribute__((noinline)) static ocelot_status_t step_recovery_bounded(
             }
         } else if (dec->recovery_phase == 4u) {
             dec->banned_pair_cell = dec->recovery_bad_cell;
+            bool phase4_spec_cap = false;
             while (dec->q_head != dec->q_tail || dec->pq_head != dec->pq_tail) {
                 if (pops >= pop_budget) return OCELOT_MORE_WORK;
                 if (dec->q_head != dec->q_tail) {
                     const ocelot_status_t dst = peel_singletons_bounded();
+                    if (dst == OCELOT_CAPACITY) {
+                        dec->capacity_exceeded = false;
+                        dec->recovery_saw_capacity = true;
+                        phase4_spec_cap = true;
+                        break;
+                    }
                     if (dst != OCELOT_OK) return abort_recovery(dst);
                 } else {
                     const uint32_t c = dec->pair_queue[dec->pq_head];
@@ -2224,14 +2259,27 @@ __attribute__((noinline)) static ocelot_status_t step_recovery_bounded(
                     const uint32_t vtc_start = dec->peeled_set.num_keys;
                     const ocelot_status_t pst = try_peel_pair3_batch(dec, &c, 1u);
                     flush_deferred_vtc_and_pinsketch(dec, vtc_start);
+                    if (pst == OCELOT_CAPACITY) {
+                        dec->capacity_exceeded = false;
+                        dec->recovery_saw_capacity = true;
+                        phase4_spec_cap = true;
+                        break;
+                    }
                     if (pst != OCELOT_OK) return abort_recovery(pst);
                 }
             }
             dec->banned_pair_cell = UINT32_MAX;
+            if (phase4_spec_cap) {
+                dec->recovery_phase = 5u;
+                continue;
+            }
             const ocelot_status_t vst = try_vtc_and_commit(dec);
             if (vst == OCELOT_OK) return abort_recovery(OCELOT_OK);
             if (dec->last_vtc_commit_mismatch) return abort_recovery(OCELOT_CORRUPT);
-            if (vst == OCELOT_CORRUPT && !is_vanish_tentative_phantom(dec)) { dec->recovery_saw_corrupt = true; dec->saw_unverified_vanish = true; }
+            if (vst == OCELOT_CORRUPT && !is_vanish_tentative_phantom(dec)) {
+                dec->recovery_saw_corrupt = true;
+                dec->saw_unverified_vanish = true;
+            }
 
             dec->recovery_phase = 5u;
         } else if (dec->recovery_phase == 5u) {
@@ -2243,7 +2291,7 @@ __attribute__((noinline)) static ocelot_status_t step_recovery_bounded(
             clear_both_decoder_queues(dec);
             dec->pair_peels_applied = 0u;
             dec->first_pair_cell = UINT32_MAX;
-                    dec->first_pair_may_be_phantom = false;
+            dec->first_pair_may_be_phantom = false;
             dec->banned_pair_cell = 0u; /* Allow `recovery_bad_cell != 0` while deferring impure cell 0! */
             dec->recovery_cursor = dec->max_rx_cell_plus1;
             dec->recovery_phase = 6u;
@@ -2267,10 +2315,17 @@ __attribute__((noinline)) static ocelot_status_t step_recovery_bounded(
                 dec->recovery_cursor -= step_n;
                 ++pops;
             }
+            bool phase6_spec_cap = false;
             while (dec->q_head != dec->q_tail || dec->pq_head != dec->pq_tail) {
                 if (pops >= pop_budget) return OCELOT_MORE_WORK;
                 if (dec->q_head != dec->q_tail) {
                     const ocelot_status_t dst = peel_singletons_bounded();
+                    if (dst == OCELOT_CAPACITY) {
+                        dec->capacity_exceeded = false;
+                        dec->recovery_saw_capacity = true;
+                        phase6_spec_cap = true;
+                        break;
+                    }
                     if (dst != OCELOT_OK) return abort_recovery(dst);
                 } else {
                     const uint32_t c = dec->pair_queue[dec->pq_head];
@@ -2281,32 +2336,48 @@ __attribute__((noinline)) static ocelot_status_t step_recovery_bounded(
                     const uint32_t vtc_start = dec->peeled_set.num_keys;
                     const ocelot_status_t pst = try_peel_pair3_batch(dec, &c, 1u);
                     flush_deferred_vtc_and_pinsketch(dec, vtc_start);
+                    if (pst == OCELOT_CAPACITY) {
+                        dec->capacity_exceeded = false;
+                        dec->recovery_saw_capacity = true;
+                        phase6_spec_cap = true;
+                        break;
+                    }
                     if (pst != OCELOT_OK) return abort_recovery(pst);
                 }
             }
             dec->banned_pair_cell = UINT32_MAX;
+            if (phase6_spec_cap) {
+                dec->recovery_phase = 7u;
+                continue;
+            }
             const ocelot_status_t vst = try_vtc_and_commit(dec);
             if (vst == OCELOT_OK) return abort_recovery(OCELOT_OK);
             if (dec->last_vtc_commit_mismatch) return abort_recovery(OCELOT_CORRUPT);
-            if (vst == OCELOT_CORRUPT) { dec->recovery_saw_corrupt = true; dec->saw_unverified_vanish = true; }
+            if (vst == OCELOT_CORRUPT && !is_vanish_tentative_phantom(dec)) {
+                dec->recovery_saw_corrupt = true;
+                dec->saw_unverified_vanish = true;
+            }
 
             dec->recovery_phase = 7u;
         } else {
-            /* Phase 7: Finalize unresolved conservative recovery [P0-01, R2-P1-03] */
+            /* Phase 7: Restore pure-singleton checkpoint & finalize unresolved conservative recovery [P0-01, R2-P1-03, R3-P1-03] */
             dec->banned_pair_cell = UINT32_MAX;
+            while (dec->peeled_set.num_keys > dec->recovery_pure_singletons) {
+                if (pops >= pop_budget) return OCELOT_MORE_WORK;
+                ++pops;
+                if (!rewind_peeled_tail_chunk(dec, dec->recovery_pure_singletons)) return abort_recovery(OCELOT_CORRUPT);
+            }
+            clear_both_decoder_queues(dec);
+            dec->pair_peels_applied = 0u;
+            dec->first_pair_cell = UINT32_MAX;
+            dec->first_pair_may_be_phantom = false;
             if (dec->rx_cell_count < dec->cfg.max_cells) {
-                while (dec->peeled_set.num_keys > dec->recovery_pure_singletons) {
-                    if (pops >= pop_budget) return OCELOT_MORE_WORK;
-                    ++pops;
-                    if (!rewind_peeled_tail_chunk(dec, dec->recovery_pure_singletons)) return abort_recovery(OCELOT_CORRUPT);
-                }
-                clear_both_decoder_queues(dec);
-                dec->pair_peels_applied = 0u;
-                dec->first_pair_cell = UINT32_MAX;
-                    dec->first_pair_may_be_phantom = false;
                 dec->needs_requeue_on_rx = true;
             }
             dec->recovery_phase = 0u;
+            if (dec->rx_cell_count >= dec->cfg.max_cells && dec->recovery_saw_capacity) {
+                return abort_recovery(OCELOT_CAPACITY);
+            }
             if (dec->recovery_saw_corrupt ||
                 dec->saw_unverified_vanish ||
                 (dec->recovery_pre_corrupt && dec->rx_cell_count >= dec->cfg.max_cells)) {
@@ -2429,6 +2500,7 @@ static void zero_decoder_session_state(ocelot_decoder_t* dec) noexcept {
     dec->recovery_phase = 0u;
     dec->recovery_pre_corrupt = false;
     dec->recovery_saw_corrupt = false;
+    dec->recovery_saw_capacity = false;
     dec->needs_requeue_on_rx = false;
     dec->last_vtc_commit_mismatch = false;
     dec->saw_unverified_vanish = false;
@@ -2480,26 +2552,36 @@ ocelot_status_t ocelot_decoder_init(
     size_t arena_bytes,
     ocelot_decoder_t **decoder_out) {
     if (!config || !arena || !decoder_out) return OCELOT_INVALID_INPUT;
-    if (ocelot::spans_overlap(config, sizeof(*config), decoder_out, sizeof(*decoder_out))) {
+    if (ocelot::spans_overlap(config, sizeof(*config), decoder_out, sizeof(*decoder_out)) ||
+        ocelot::spans_overlap(arena, arena_bytes, decoder_out, sizeof(*decoder_out))) {
         return OCELOT_INVALID_INPUT;
     }
-    *decoder_out = nullptr;
     if ((reinterpret_cast<uintptr_t>(arena) & (OCELOT_WORKSPACE_ALIGNMENT - 1u)) != 0u) {
+        *decoder_out = nullptr;
         return OCELOT_UNALIGNED_ARENA;
     }
     ocelot::ProfileSpec spec{};
     const ocelot::OcelotKernelTable* kt = nullptr;
     const ocelot_status_t st = ocelot::validate_session_config(config, &spec, &kt);
-    if (st != OCELOT_OK) return st;
+    if (st != OCELOT_OK) {
+        *decoder_out = nullptr;
+        return st;
+    }
 
     size_t need = 0u;
     const ocelot_status_t sz_st = ocelot_decoder_workspace_bytes(config, &need);
-    if (sz_st != OCELOT_OK) return sz_st;
-    if (arena_bytes < need) return OCELOT_BUFFER_TOO_SMALL;
-    if (ocelot::spans_overlap(arena, need, config, sizeof(*config)) ||
-        ocelot::spans_overlap(arena, need, decoder_out, sizeof(*decoder_out))) {
+    if (sz_st != OCELOT_OK) {
+        *decoder_out = nullptr;
+        return sz_st;
+    }
+    if (arena_bytes < need) {
+        *decoder_out = nullptr;
+        return OCELOT_BUFFER_TOO_SMALL;
+    }
+    if (ocelot::spans_overlap(arena, need, config, sizeof(*config))) {
         return OCELOT_INVALID_INPUT;
     }
+    *decoder_out = nullptr;
 
     ocelot::OcelotPrfCtx tmp_prf{};
     ocelot::ocelot_prf_ctx_init(
@@ -2950,6 +3032,9 @@ ocelot_status_t ocelot_decoder_try_packet0(ocelot_decoder_t *decoder) {
                 }
                 const ocelot_status_t pvst = ocelot::try_vtc_and_commit(decoder);
                 if (pvst == OCELOT_CORRUPT) decoder->saw_unverified_vanish = true;
+                if (pvst == OCELOT_NEED_MORE) {
+                    return ocelot_decoder_step_peel(decoder, UINT32_MAX);
+                }
                 return pvst;
             }
         }
@@ -3216,6 +3301,7 @@ ocelot_status_t ocelot_decoder_step_peel(ocelot_decoder_t *decoder, uint32_t pop
         decoder->recovery_bad_cell = decoder->first_pair_cell;
         decoder->recovery_pre_corrupt = (vst == OCELOT_CORRUPT);
         decoder->recovery_saw_corrupt = false;
+        decoder->recovery_saw_capacity = hit_speculative_capacity;
         decoder->recovery_pure_singletons = 0u;
         decoder->recovery_cursor = 0u;
         decoder->recovery_phase = 1u;

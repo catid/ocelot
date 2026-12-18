@@ -93,7 +93,7 @@ Calling `ocelot_config_init(&cfg, sizeof(cfg))` initializes safe portable defaul
 
 **Feature Flags (`ocelot_config_t::flags`):**
 - `OCELOT_FLAG_PRF_AES128_MMO`: **Opt-in** 10-round FIPS-197 `AES-128-MMO` (recommended on x86-64 AES-NI/VAES & ARM64 Crypto); leave `0` for portable `SipHash-2-4-128`.
-- `OCELOT_FLAG_PINSKETCH_D32`: Embeds a `256 B` odd-syndrome `PinSketch` (`4 B`/`8 B` keys) at offset `48` of Frame 0 alongside up to `16` coded cells (`640 B` Packet 0 for `PAIR3_21B`), solving up to `32` nonzero diffs (`33` with `key == 0`) in one datagram.
+- `OCELOT_FLAG_PINSKETCH_D32`: Embeds a `256 B` odd-syndrome `PinSketch` (`4 B`/`8 B` keys) at offset `48` of Frame 0 alongside up to `min(16, max_cells)` coded cells (`640 B` Packet 0 for `PAIR3_21B`), solving up to `32` nonzero diffs (`33` with `key == 0`) in one datagram when `max_keys > 0` (local membership table) or when stateless (`max_keys == 0`) RREF+MitM orientation succeeds (`<= 16` cell-0-only items and `<= 8` positive-cell free variables across received Packet-0 cells).
 - `OCELOT_FLAG_S3_ESCAPE`: Adds a Frame-0 global cubic `S_3` block on singleton profiles to break 2-item peeling deadlocks automatically (ignored on `PAIR3`).
 
 ---
@@ -214,7 +214,7 @@ int main(void) {
 }
 ```
 
-**1-RTT Packet-0 Fastpath with Streaming Fallback:** When `OCELOT_FLAG_PINSKETCH_D32` is enabled, emit Packet 0 with `ocelot_encoder_emit_packet0()`, pass it to `ocelot_decoder_ingest_remote_frame()`, and call `ocelot_decoder_try_packet0()`. If it returns `OCELOT_OK`, reconciliation is finished in one datagram (see [`examples/reconcile_demo.c`](examples/reconcile_demo.c)); if it returns `OCELOT_NEED_MORE`, resume continuation frames starting at `cell_start = (cfg.max_cells < OCELOT_PACKET0_CELLS) ? cfg.max_cells : OCELOT_PACKET0_CELLS` (`min(16, max_cells)` — never re-send `cell_start = 0`).
+**1-RTT Packet-0 Fastpath with Streaming Fallback:** When `OCELOT_FLAG_PINSKETCH_D32` is enabled, emit Packet 0 with `ocelot_encoder_emit_packet0()`, pass it to `ocelot_decoder_ingest_remote_frame()`, and call `ocelot_decoder_try_packet0()`. If it returns `OCELOT_OK`, reconciliation is finished in one datagram (see [`examples/reconcile_demo.c`](examples/reconcile_demo.c)); if it returns `OCELOT_NEED_MORE`, resume continuation frames starting at `cell_start = (cfg.max_cells < OCELOT_PACKET0_CELLS) ? cfg.max_cells : OCELOT_PACKET0_CELLS` (`min(16, max_cells)` — never re-send `cell_start = 0`); if `cfg.max_cells <= OCELOT_PACKET0_CELLS` and Packet 0 still cannot close the residual (for example, `d > 32` or stateless `max_keys == 0` with `max_cells == 1` exceeding cell-0 MitM capacity), it returns terminal `OCELOT_EXHAUSTED` or `OCELOT_STALLED`.
 
 ---
 

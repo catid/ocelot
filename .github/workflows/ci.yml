@@ -24,11 +24,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run verify_perf_gates.py (--self-test --check-source) & Math Lint
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run verify_perf_gates.py (--self-test --check-source) & Full 3-Stage GitHub Math Gate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 -B -W error scripts/verify_perf_gates.py --self-test --check-source .
           python3 -B -O -W error scripts/verify_perf_gates.py --self-test --check-source .
-          python3 -B bench/scripts/verify_github_math.py --offline README.md BENCHMARKS.md math.md math_details.md code_math.md docs/math
+          python3 -B bench/scripts/verify_github_math.py README.md BENCHMARKS.md math.md math_details.md code_math.md docs/math
+          python3 -B bench/scripts/verify_github_math.py --skip-api README.md BENCHMARKS.md math.md math_details.md code_math.md docs/math
 
   build-test-audit:
     name: ${{ matrix.name }}
@@ -80,15 +86,20 @@ jobs:
           CXX: ${{ matrix.cxx }}
         run: |
           cmake --install build --prefix "${RUNNER_TEMP}/ocelot-prefix"
-          PKG_CONFIG_PATH="${RUNNER_TEMP}/ocelot-prefix/lib/pkgconfig" pkg-config --modversion ocelot
+          PC_PATH="${RUNNER_TEMP}/ocelot-prefix/lib/pkgconfig:${RUNNER_TEMP}/ocelot-prefix/lib/x86_64-linux-gnu/pkgconfig"
+          PKG_CONFIG_PATH="${PC_PATH}" pkg-config --modversion ocelot
+          PKG_CONFIG_PATH="${PC_PATH}" pkg-config --modversion ocelot_static
           mkdir -p "${RUNNER_TEMP}/ocelot-consumer"
           printf '#include <ocelot.h>\nint main(void){return ocelot_api_version() == OCELOT_API_VERSION ? 0 : 1;}\n' > "${RUNNER_TEMP}/ocelot-consumer/main.c"
-          ${CC} -std=c99 "${RUNNER_TEMP}/ocelot-consumer/main.c" $(PKG_CONFIG_PATH="${RUNNER_TEMP}/ocelot-prefix/lib/pkgconfig" pkg-config --cflags --libs ocelot) -Wl,-rpath,"${RUNNER_TEMP}/ocelot-prefix/lib" -o "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
+          ${CC} -std=c99 "${RUNNER_TEMP}/ocelot-consumer/main.c" $(PKG_CONFIG_PATH="${PC_PATH}" pkg-config --cflags --libs ocelot) -Wl,-rpath,"${RUNNER_TEMP}/ocelot-prefix/lib:${RUNNER_TEMP}/ocelot-prefix/lib/x86_64-linux-gnu" -o "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
           "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
-          printf 'cmake_minimum_required(VERSION 3.22)\nproject(ocelot_consumer C)\nfind_package(ocelot CONFIG REQUIRED)\nadd_executable(app main.c)\ntarget_link_libraries(app PRIVATE ocelot::ocelot_shared)\n' > "${RUNNER_TEMP}/ocelot-consumer/CMakeLists.txt"
+          ${CC} -std=c99 "${RUNNER_TEMP}/ocelot-consumer/main.c" $(PKG_CONFIG_PATH="${PC_PATH}" pkg-config --cflags --libs --static ocelot_static) -o "${RUNNER_TEMP}/ocelot-consumer/c_pkg_static"
+          "${RUNNER_TEMP}/ocelot-consumer/c_pkg_static"
+          printf 'cmake_minimum_required(VERSION 3.22)\nproject(ocelot_consumer C)\nfind_package(ocelot 1.0.0...<2.0.0 CONFIG REQUIRED)\nadd_executable(app main.c)\ntarget_link_libraries(app PRIVATE ocelot::ocelot_shared)\nadd_executable(app_st main.c)\ntarget_link_libraries(app_st PRIVATE ocelot::ocelot)\n' > "${RUNNER_TEMP}/ocelot-consumer/CMakeLists.txt"
           cmake -S "${RUNNER_TEMP}/ocelot-consumer" -B "${RUNNER_TEMP}/ocelot-consumer/build" -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/ocelot-prefix"
           cmake --build "${RUNNER_TEMP}/ocelot-consumer/build"
-          "${RUNNER_TEMP}/ocelot-consumer/build/app" 
+          "${RUNNER_TEMP}/ocelot-consumer/build/app"
+          "${RUNNER_TEMP}/ocelot-consumer/build/app_st" 
 
   sanitizers:
     name: Linux x86-64 (Clang ASan + UBSan + LSan)
@@ -145,7 +156,7 @@ jobs:
           python3 -m pip install --no-build-isolation ./bindings/python
           python3 -B -m pytest bindings/python/tests
           python3 -B -O -m pytest bindings/python/tests
-          python3 -B bindings/python/demo.py
+          (cd "${RUNNER_TEMP}" && python3 -B -I "${GITHUB_WORKSPACE}/bindings/python/demo.py")
 
   lean-proofs:
     name: Lean 4 Zero-Mathlib Proofs (proofs/ocelot_bounds)

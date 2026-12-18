@@ -22,6 +22,11 @@ struct ByteReader {
         return v;
     }
 
+    uint16_t u16() noexcept {
+        const uint16_t lo = u8();
+        return static_cast<uint16_t>(lo | (static_cast<uint16_t>(u8()) << 8u));
+    }
+
     uint32_t u32() noexcept {
         uint32_t v = 0u;
         for (uint32_t i = 0u; i < 4u; ++i) {
@@ -155,7 +160,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     }
 
     cfg.max_keys = (mode & 0x40u) ? 0u : static_cast<uint32_t>(br.u8() % 48u);
-    cfg.max_cells = static_cast<uint32_t>((br.u8() % 48u) + 1u);
+    cfg.max_cells = static_cast<uint32_t>((br.u8() % 96u) + 1u);
     cfg.max_diff = static_cast<uint32_t>((br.u8() % 24u) + 1u);
     (void)ocelot_recommended_max_diff(cfg.max_keys, cfg.key_bytes, static_cast<ocelot_profile_t>(cfg.profile));
     size_t ps_ews = 0u, ps_dws = 0u;
@@ -233,7 +238,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         }
     }
 
-    /* If commitment_bytes == 32 and mode bit 7 is clear, test non-corrupt + tampered commitment paths */
+    /* Initialize decoder with fuzzed commitment_bytes (0 or 32) and ingest local key set */
     if (ocelot_decoder_init(&cfg, g_dec_arena, dws, &dec) != OCELOT_OK) return 0;
     (void)ocelot_decoder_ingest_local_batch(dec, loc_keys, n_loc);
 
@@ -253,8 +258,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             (void)ocelot_encoder_emit_cells(enc, 0u, c0, frame_buf, sizeof(frame_buf), &frame_len);
         }
         if (frame_len > 0u && (decode_plan & 8u) != 0u && br.rem >= 2u) {
-            const size_t mut_idx = br.u32() % frame_len;
-            frame_buf[mut_idx] ^= br.u8();
+            const size_t mut_idx = (br.rem >= 3u)
+                                       ? (static_cast<size_t>(br.u16()) % frame_len)
+                                       : (static_cast<size_t>(br.u8()) % frame_len);
+            frame_buf[mut_idx] ^= static_cast<uint8_t>(br.u8() | 1u);
         }
         (void)ocelot_decoder_ingest_remote_frame(dec, frame_buf, frame_len);
     }

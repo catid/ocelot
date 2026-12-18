@@ -518,19 +518,24 @@ struct ArenaKeySet {
 
     __attribute__((always_inline)) inline ocelot_status_t insert(const uint8_t* key, uint32_t* out_idx = nullptr) noexcept {
         if (num_keys >= max_keys || !slots) return OCELOT_CAPACITY;
-        return insert_with_hash(key, hash_of(key), out_idx);
+        /* Take one immutable stack snapshot so hash, dedup compare, and key_store copy see identical bytes [P2-02, N9] */
+        uint8_t key_snap[32];
+        memcpy(key_snap, key, key_bytes);
+        return insert_with_hash(key_snap, hash_of(key_snap), out_idx);
     }
 
     __attribute__((always_inline)) inline ocelot_status_t erase(const uint8_t* key) noexcept {
         if (!slots || num_keys == 0u) return OCELOT_MISSING_KEY;
-        size_t pos = static_cast<size_t>(hash_key_local(key, key_bytes, hash_salt_k0, hash_salt_k1)) & slot_mask;
+        uint8_t key_snap[32];
+        memcpy(key_snap, key, key_bytes);
+        size_t pos = static_cast<size_t>(hash_key_local(key_snap, key_bytes, hash_salt_k0, hash_salt_k1)) & slot_mask;
         const size_t limit = (max_probe_seen < slot_mask) ? max_probe_seen : slot_mask;
         for (size_t probes = 0u; probes <= limit; ++probes) {
             const int32_t v = slots[pos];
             if (v == -1) return OCELOT_MISSING_KEY;
             if (v >= 0) {
                 const uint8_t* cand = key_store + static_cast<size_t>(v) * key_bytes;
-                if (memcmp(cand, key, key_bytes) == 0) {
+                if (memcmp(cand, key_snap, key_bytes) == 0) {
                     const uint32_t del_idx = static_cast<uint32_t>(v);
                     const uint32_t last_idx = num_keys - 1u;
                     slots[pos] = -2;
@@ -559,11 +564,13 @@ struct ArenaKeySet {
     }
 
     /*
-     * O(chunk) tail removal of [new_count .. num_keys) without full-table reindexing [Fable N1, R2-P2-01]:
-     *   - When `new_count == 0`, clears `slots[]` once in O(cap) with 0 tombstones.
-     *   - When `new_count > 0`, erases each tail key `idx = num_keys - 1` in reverse order (always
-     *     `del_idx == last_idx`, so 0 swap-with-last moves and O(1) expected probes per key!), and
-     *     compacts tombstones via `reindex_retained()` ONLY if `reached_final_target` crosses the 75% load threshold.
+     * Bounded chunked tail removal of [new_count .. num_keys) [Fable N1, R2-P2-01, P2-06]:
+     *   - Intermediate 32-key pause chunks (`new_count > 0`, `!reached_final_target`) perform strictly
+     *     O(chunk) reverse tombstoning (`idx = num_keys - 1`, `0` swap-with-last index shifts, preserving
+     *     every surviving probe chain and dense index `0 .. num_keys - 1`).
+     *   - Terminal `new_count == 0` executes one linear `O(slot_mask + 1)` (`<= 4 * max_diff` slots) `clear()`
+     *     at the end of a full rewind, eliminating all tombstones; partial rewinds (`new_count > 0`) compact
+     *     via `O(slot_mask + 1)` `reindex_retained()` at most once at `reached_final_target` if `(num_keys + tombstones) >= 75%`.
      */
     __attribute__((always_inline)) inline bool pop_back_tail(
         uint32_t new_count,
@@ -728,6 +735,7 @@ struct alignas(64) ocelot_decoder_t {
     uint8_t                           recovery_phase;
     bool                              recovery_pre_corrupt;
     bool                              recovery_saw_corrupt;
+    bool                              recovery_saw_capacity;
     bool                              needs_requeue_on_rx;
     bool                              last_vtc_commit_mismatch;
     uint64_t                          local_keys_ingested;

@@ -210,3 +210,46 @@ fn c8_stateful_mt_scratch_bytes_255x_reduction() {
     let scratch = ocelot::MtScratch::new(cfg, 8).unwrap();
     assert_eq!(scratch.byte_len(), mt8);
 }
+
+
+#[test]
+fn r4_terminal_statuses_bounded_resumption_and_extraction() {
+    let cfg = Config::new(Profile::Pair3_21B, 8, 64, 64, 32).unwrap();
+    let mut enc = Encoder::new(cfg).unwrap();
+    let mut dec = Decoder::new(cfg).unwrap();
+
+    let mut rem = Vec::with_capacity(12 * 8);
+    for i in 0..12u64 {
+        rem.extend_from_slice(&(0x7700u64 + i).to_le_bytes());
+    }
+    enc.ingest_batch(&rem).unwrap();
+    let mut frame = vec![0u8; 4096];
+    let n = enc.emit_cells(0, 64, &mut frame).unwrap();
+    dec.ingest_remote_frame(&frame[..n]).unwrap();
+
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        match dec.step_peel(1).unwrap() {
+            DecodeProgress::Solved => break,
+            DecodeProgress::MoreWork => assert!(steps < 512),
+            other => panic!("unexpected progress: {:?}", other),
+        }
+    }
+    assert!(steps >= 2);
+    let diff = dec.extract_diff().unwrap();
+    assert_eq!(diff.only_remote.len(), 12 * 8);
+    assert!(diff.only_local.is_empty());
+
+    // Terminal OCELOT_EXHAUSTED (19) on 1-cell singleton frame with 4 keys
+    let ex_cfg = Config::new(Profile::Singleton16B, 8, 0, 1, 8)
+        .unwrap()
+        .with_flags(ocelot_sys::OCELOT_FLAG_PINSKETCH_D32);
+    let mut ex_enc = Encoder::new(ex_cfg).unwrap();
+    ex_enc.ingest_batch(&rem[..4 * 8]).unwrap();
+    let wn = ex_enc.emit_cells(0, 1, &mut frame).unwrap();
+    let mut ex_dec = Decoder::new(ex_cfg).unwrap();
+    ex_dec.ingest_remote_frame(&frame[..wn]).unwrap();
+    let err = ex_dec.peel_all().unwrap_err();
+    assert_eq!(err.code(), ocelot_sys::OCELOT_EXHAUSTED);
+}

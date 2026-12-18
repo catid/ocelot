@@ -4,6 +4,7 @@ import ctypes.util
 import os
 import pathlib
 import sys
+import sysconfig
 
 OCELOT_API_VERSION = 1
 OCELOT_WIRE_MAGIC_ANCHOR = 0x314C434F
@@ -104,6 +105,9 @@ THREAD_FN_TYPE = ctypes.CFUNCTYPE(
 )
 
 
+_DLL_DIR_HANDLES = []
+
+
 def _find_library() -> pathlib.Path:
     env_path = os.environ.get("OCELOT_LIB_PATH")
     if env_path:
@@ -111,7 +115,11 @@ def _find_library() -> pathlib.Path:
         if p.is_file():
             return p
     pkg_dir = pathlib.Path(__file__).resolve().parent
-    candidates = [
+    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ""
+    candidates = []
+    if ext_suffix:
+        candidates.append(pkg_dir / f"_libocelot{ext_suffix}")
+    candidates.extend([
         pkg_dir / "_libocelot.so",
         pkg_dir / "_libocelot.dylib",
         pkg_dir / "_libocelot.pyd",
@@ -120,7 +128,7 @@ def _find_library() -> pathlib.Path:
         *sorted(pkg_dir.glob("_libocelot*.dylib")),
         *sorted(pkg_dir.glob("_libocelot*.pyd")),
         *sorted(pkg_dir.glob("_libocelot*.dll")),
-    ]
+    ])
     for c in candidates:
         if c.is_file():
             return c
@@ -130,79 +138,12 @@ def _find_library() -> pathlib.Path:
 
 
 LIB_PATH = _find_library()
-_lib = ctypes.CDLL(str(LIB_PATH))
-
-# Platform-aware 64-byte-aligned workspace allocator [R2-P2-08]
-_POSIX_MEMALIGN = None
-_POSIX_FREE = None
-_WIN_ALIGNED_MALLOC = None
-_WIN_ALIGNED_FREE = None
-_FALLBACK_ALIGNED_BUFFERS = {}
-
-if os.name == "nt":
+if os.name == "nt" and hasattr(os, "add_dll_directory"):
     try:
-        _msvcrt = ctypes.cdll.msvcrt
-        _WIN_ALIGNED_MALLOC = _msvcrt._aligned_malloc
-        _WIN_ALIGNED_MALLOC.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
-        _WIN_ALIGNED_MALLOC.restype = ctypes.c_void_p
-        _WIN_ALIGNED_FREE = _msvcrt._aligned_free
-        _WIN_ALIGNED_FREE.argtypes = [ctypes.c_void_p]
-        _WIN_ALIGNED_FREE.restype = None
-    except (AttributeError, OSError):
-        _WIN_ALIGNED_MALLOC = None
-        _WIN_ALIGNED_FREE = None
-else:
-    try:
-        _libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
-        if hasattr(_libc, "posix_memalign") and hasattr(_libc, "free"):
-            _POSIX_MEMALIGN = _libc.posix_memalign
-            _POSIX_MEMALIGN.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_size_t]
-            _POSIX_MEMALIGN.restype = ctypes.c_int
-            _POSIX_FREE = _libc.free
-            _POSIX_FREE.argtypes = [ctypes.c_void_p]
-            _POSIX_FREE.restype = None
+        _DLL_DIR_HANDLES.append(os.add_dll_directory(str(LIB_PATH.parent)))
     except OSError:
-        _POSIX_MEMALIGN = None
-        _POSIX_FREE = None
-
-
-def alloc_aligned(size: int, align: int = 64) -> ctypes.c_void_p:
-    if isinstance(size, bool) or not isinstance(size, int) or size < 0 or size > sys.maxsize:
-        raise OverflowError(f"invalid aligned allocation size: {size!r}")
-    if isinstance(align, bool) or not isinstance(align, int) or align <= 0 or (align & (align - 1)) != 0:
-        raise ValueError(f"invalid alignment: {align!r}")
-    sz = max(size, align)
-    if _POSIX_MEMALIGN is not None:
-        ptr = ctypes.c_void_p(0)
-        rc = _POSIX_MEMALIGN(ctypes.byref(ptr), align, sz)
-        if rc != 0 or not ptr.value:
-            raise MemoryError(f"posix_memalign({align}, {sz}) failed with {rc}")
-        ctypes.memset(ptr, 0, sz)
-        return ptr
-    if _WIN_ALIGNED_MALLOC is not None:
-        addr = _WIN_ALIGNED_MALLOC(sz, align)
-        if not addr:
-            raise MemoryError(f"_aligned_malloc({sz}, {align}) failed")
-        ptr = ctypes.c_void_p(addr)
-        ctypes.memset(ptr, 0, sz)
-        return ptr
-    raw = (ctypes.c_uint8 * (sz + align))()
-    base = ctypes.addressof(raw)
-    aligned = (base + align - 1) & ~(align - 1)
-    _FALLBACK_ALIGNED_BUFFERS[aligned] = raw
-    return ctypes.c_void_p(aligned)
-
-
-def free_aligned(ptr: ctypes.c_void_p) -> None:
-    if not ptr or not ptr.value:
-        return
-    addr = int(ptr.value)
-    if addr in _FALLBACK_ALIGNED_BUFFERS:
-        _FALLBACK_ALIGNED_BUFFERS.pop(addr, None)
-    elif _POSIX_FREE is not None:
-        _POSIX_FREE(ptr)
-    elif _WIN_ALIGNED_FREE is not None:
-        _WIN_ALIGNED_FREE(ptr)
+        pass
+_lib = ctypes.CDLL(str(LIB_PATH))
 
 
 # Exact 31 OCELOT_1.0 C99 ABI function signatures

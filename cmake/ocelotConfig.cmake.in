@@ -1,2 +1,6 @@
 # Generated CMake package config for catid/ocelot (@PROJECT_VERSION@)
+include(CMakeFindDependencyMacro)
+if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "wasm" AND NOT EMSCRIPTEN)
+    find_dependency(Threads)
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/ocelotTargets.cmake")
