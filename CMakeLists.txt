@@ -7,6 +7,7 @@ project(ocelot
 
 option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with OCELOT_1.0 version script" ON)
 option(OCELOT_BUILD_TESTS "Build C99 ABI & C++20 unit/differential test suite" ON)
+option(OCELOT_BUILD_V2_SHOOTOUT "Build OCELOT_2.0 unified T0..T5 AVX-512 shootout" OFF)
 option(OCELOT_BUILD_BENCH "Build native OCELOT01 JSONL benchmark adapter (requires OpenSSL libcrypto)" OFF)
 option(OCELOT_BUILD_FUZZERS "Build Clang libFuzzer wire and API harness" OFF)
 option(OCELOT_ENABLE_PGO "Enable Profile-Guided Optimization (OFF by default per AGENTS.md)" OFF)
@@ -265,6 +266,23 @@ if(OCELOT_BUILD_BENCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/adapters/ben
         target_compile_options(ocelot-bench-ocelot PRIVATE -Wall -Wextra -Werror)
     endif()
     target_link_libraries(ocelot-bench-ocelot PRIVATE ocelot::ocelot OpenSSL::Crypto Threads::Threads)
+endif()
+
+if(OCELOT_BUILD_V2_SHOOTOUT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    find_package(Threads REQUIRED)
+    add_executable(ocelot_v2_shootout bench/v2_shootout/bench_ocelot_v2_shootout.cpp)
+    target_include_directories(ocelot_v2_shootout PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/bench/v2_shootout"
+    )
+    target_compile_options(ocelot_v2_shootout PRIVATE
+        ${OCELOT_COMMON_CXX_FLAGS}
+        -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vbmi -mavx512vbmi2 -mavx512bitalg -mavx512vpopcntdq
+        -mpclmul -mvpclmulqdq -maes -mvaes -mgfni
+        -mbmi -mbmi2 -mlzcnt -mpopcnt
+    )
+    target_link_libraries(ocelot_v2_shootout PRIVATE ocelot::ocelot Threads::Threads)
 endif()
 
 if(OCELOT_BUILD_FUZZERS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_ocelot_wire_and_api.cpp")
