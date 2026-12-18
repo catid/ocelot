@@ -1139,7 +1139,9 @@ static void test_100k_adversarial_soundness() {
 static void test_sampler_fastpath_and_stateless_om_mode() {
     TestRng rng(0x777788889999AAAAULL);
     /* 1a. Exhaustive all-16,384 (e, m) bucket global inverse-CDF monotonicity & strict forward progress ([P0-1]) */
-    static const uint32_t kTestIdxs[7] = {0u, 1u, 511u, 4096u, 0x7FFFFFFFu, 0xFFFFFFFDu, 0xFFFFFFFEu};
+    static const uint32_t kTestIdxs[] = {
+        0u, 1u, 511u, 4096u, 32767u, 32768u, 0x7FFFFFFFu, 0xFFFFFFFDu, 0xFFFFFFFEu
+    };
     for (uint32_t sched : {static_cast<uint32_t>(ocelot::kSchedBeta150),
                            static_cast<uint32_t>(ocelot::kSchedBeta120),
                            static_cast<uint32_t>(ocelot::kSchedBeta162)}) {
@@ -1160,6 +1162,7 @@ static void test_sampler_fastpath_and_stateless_om_mode() {
                         u = raw;
                     }
                     const uint32_t nxt = ocelot::ocelot_next_cell(idx, u, sched);
+                    TCHECK(ocelot::next_cell_q24_small(idx, u, ocelot::q24_sched_spec(sched)) == nxt);
                     if (idx >= OCELOT_MAX_CELL) {
                         TCHECK(nxt == OCELOT_CELL_END);
                     } else {
@@ -1170,17 +1173,14 @@ static void test_sampler_fastpath_and_stateless_om_mode() {
                 }
             }
             TCHECK(ocelot::ocelot_next_cell(idx, 0ULL, sched) == OCELOT_CELL_END);
+            TCHECK(ocelot::next_cell_q24_small(idx, 0ULL, ocelot::q24_sched_spec(sched)) == OCELOT_CELL_END);
         }
     }
 
     /* 1b. Independent 128-bit oracle cross-check for HARMONIC incl. idx=0xFFFFFFFD, u=UINT64_MAX -> 0xFFFFFFFE ([P1-2]) */
     TCHECK(ocelot::ocelot_next_cell(0xFFFFFFFDu, ~uint64_t(0), ocelot::kSchedHarmonic) == 0xFFFFFFFEu);
     TCHECK(ocelot::ocelot_next_cell(0xFFFFFFFEu, ~uint64_t(0), ocelot::kSchedHarmonic) == OCELOT_CELL_END);
-    for (uint32_t i = 0; i < 100000u; ++i) {
-        const uint32_t idx = (i < 4100u) ? i : ((i % 19u == 0u) ? (0xFFFFFFFAu + (i % 5u)) : rng.next_u32(65536u));
-        uint64_t u = rng.next_u64();
-        if (i % 97u == 0u) u = 0ULL;
-        if (i % 97u == 1u) u = ~uint64_t(0);
+    auto check_harmonic = [](uint32_t idx, uint64_t u) {
         const uint32_t got = ocelot::ocelot_next_cell(idx, u, ocelot::kSchedHarmonic);
         uint32_t exp = OCELOT_CELL_END;
         if (idx < OCELOT_MAX_CELL && u != 0ULL) {
@@ -1203,6 +1203,18 @@ static void test_sampler_fastpath_and_stateless_om_mode() {
             }
         }
         TCHECK(got == exp);
+    };
+    for (uint32_t i = 0; i < 100000u; ++i) {
+        const uint32_t idx = (i < 4100u) ? i : ((i % 19u == 0u) ? (0xFFFFFFFAu + (i % 5u)) : rng.next_u32(65536u));
+        uint64_t u = rng.next_u64();
+        if (i % 97u == 0u) u = 0ULL;
+        if (i % 97u == 1u) u = ~uint64_t(0);
+        check_harmonic(idx, u);
+    }
+    for (uint32_t idx : {65534u, 65535u}) {
+        for (uint64_t u : {0xFFFFFFFFULL, 1ULL << 32, (1ULL << 32) + 1u, 0x1FFFFFFFFULL}) {
+            check_harmonic(idx, u);
+        }
     }
 
     /* 2. Verify stateless O(m)-RAM mode (cfg.max_keys == 0) across PAIR3, SINGLETON+S3, and PinSketch! */

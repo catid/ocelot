@@ -22,16 +22,18 @@ def _pack_u64s(vals):
 
 
 def test_exact_31_ocelot_1_0_exports_in_shared_library():
-    """P1-27 / C8: Assert exact 31 @@OCELOT_1.0 versioned exports (never strip version tags)."""
+    """Check the exact C exports, including symbol versions on ELF."""
+    macho = sys.platform == "darwin"
     out = subprocess.check_output(
-        ["nm", "-D", "--defined-only", str(ocelot.LIB_PATH)], text=True
+        ["nm", *(["-gU"] if macho else ["-D", "--defined-only"]), str(ocelot.LIB_PATH)], text=True
     )
     exported = set()
     for line in out.splitlines():
         parts = line.split()
-        if len(parts) >= 3 and parts[1] == "T":
+        if len(parts) >= 3 and (macho or parts[1] == "T"):
+            assert parts[1] == "T", line
             exported.add(parts[2])
-    expected = {f"{sym}@@OCELOT_1.0" for sym in ocelot.EXPORTS_31}
+    expected = {f"_{sym}" if macho else f"{sym}@@OCELOT_1.0" for sym in ocelot.EXPORTS_31}
     assert ocelot.EXPORTS_30 == ocelot.EXPORTS_31
     assert exported == expected, f"mismatch: {exported ^ expected}"
     assert len(exported) == 31
@@ -751,7 +753,20 @@ def test_r4_p0_16_py_mt_strict_baseline_zero_simd_leaks():
     audit_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(audit_mod)
 
-    dis_text = subprocess.check_output(["objdump", "-d", _py_mt.__file__], text=True)
+    # Mach-O __stub_helper contains dyld binding offsets interleaved with code.
+    sections = ["--section=__text"] if sys.platform == "darwin" else []
+    dis_text = subprocess.check_output(["objdump", "-d", *sections, _py_mt.__file__], text=True)
+    header = dis_text.partition("Disassembly")[0]
+    if "arm64" in header or "aarch64" in header:
+        ops, asm, _ = audit_mod.parse_disassembly_text(dis_text)
+        assert ops
+        assert not audit_mod.check_arm64_disassembly_rules(
+            _py_mt.__file__, ops, asm, forbid_all_simd=True
+        )
+        assert audit_mod.check_arm64_disassembly_rules(
+            "synthetic_leak", ["eor"], "eor.16b v0, v1, v2", forbid_all_simd=True
+        )
+        return
     errs = []
     insns, bad = audit_mod.audit_disassembly_by_symbol_tier(
         _py_mt.__file__, dis_text, {}, errs, default_unmapped_tier="BASELINE"

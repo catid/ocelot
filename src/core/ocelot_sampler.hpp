@@ -93,6 +93,18 @@ static inline uint32_t ocelot_next_cell(uint32_t idx, uint64_t u_rand, uint32_t 
                 if (mul_hi64(u_rand, f_nxt) >= fi) return idx + 1u;
             }
             if (u_rand < fi) return OCELOT_CELL_END;
+#if defined(__APPLE__) && defined(__aarch64__)
+            /* Rounding u down to its high word times 2^32 gives an upper
+             * bound on the quotient with one native divide. For idx < 65535
+             * even the largest bound is below F(OCELOT_MAX_CELL). Accept
+             * only if j*(j+1)*u < fi*2^64 with the original, full-width u. */
+            if (idx < 65535u && (u_rand >> 32) != 0u) {
+                const uint64_t upper = ((fi << 32) - 1u) / (u_rand >> 32);
+                const uint64_t root = isqrt64(upper);
+                const uint64_t j = (root * (root + 1u) <= upper) ? root : root - 1u;
+                if (mul_hi64(u_rand, j * (j + 1u)) < fi) return static_cast<uint32_t>(j);
+            }
+#endif
             const uint64_t q = div128_by_64(fi - 1ULL, ~uint64_t(0), u_rand);
             /* Exact upper bracket F(OCELOT_MAX_CELL) = (2^32 - 1) * 2^32 = 0xFFFFFFFF00000000 (`kSamplerMaxM`) */
             const uint64_t f_max = (static_cast<uint64_t>(OCELOT_MAX_CELL) + 1ULL) << 32;

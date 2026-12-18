@@ -352,7 +352,7 @@ template <int R>
 static OCELOT_PMULL_ALWAYS_INLINE uint64x2_t neon_rotl64_2(uint64x2_t v) noexcept {
     uint64x2_t res;
     if constexpr (R == 32) res = vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(v)));
-    else res = vorrq_u64(vshlq_n_u64(v, R), vshrq_n_u64(v, 64 - R));
+    else res = vsriq_n_u64(vshlq_n_u64(v, R), v, 64 - R);
 #if defined(__GNUC__) || defined(__clang__)
     __asm__("" : "+w"(res));
 #endif
@@ -422,11 +422,36 @@ static OCELOT_PMULL_ALWAYS_INLINE uint64x2_t siphash24_64_tail_2x(
     return neon_xor_u64x2(neon_xor_u64x2(v0, v1), neon_xor_u64x2(v2, v3));
 }
 
+/* On Apple Silicon, interleave two NEON streams with an independent
+ * integer stream. The GPRs can fold rotates into EOR, leaving the SIMD
+ * pipes free for the paired state. Keep two-key batches vectorized. */
+template <typename Pair, typename Single>
+static OCELOT_PMULL_ALWAYS_INLINE void sip_process_chunk(size_t n, Pair pair, Single single) noexcept {
+    size_t i = 0;
+    while (i + 2u <= n) {
+        pair(i);
+        i += 2u;
+#if defined(__APPLE__) && defined(__clang__)
+        if (i < n) {
+            [[clang::always_inline]] single(i);
+            ++i;
+        }
+#endif
+    }
+    if (i < n) single(i);
+}
+
 OCELOT_NOINLINE void prf_sip_item_chunk(
     uint64_t k0, uint64_t k1, uint32_t kb, const uint8_t* ptr, size_t n,
     uint64_t* out_prng_lo, uint64_t* out_prng_hi, uint32_t* out_tag32_odd) noexcept {
-    size_t i = 0;
-    for (; i + 2u <= n; i += 2u) {
+    auto process_one = [&](size_t index) noexcept {
+        uint64_t lo, hi;
+        siphash24_128_1x(k0, k1, ptr + index * kb, kb, lo, hi);
+        if (out_prng_lo) out_prng_lo[index] = lo;
+        if (out_prng_hi) out_prng_hi[index] = hi | 1ULL;
+        if (out_tag32_odd) out_tag32_odd[index] = static_cast<uint32_t>(hi >> 32) | 1u;
+    };
+    auto process_pair = [&](size_t i) noexcept {
         const uint8_t* p0 = ptr + i * kb;
         const uint8_t* p1 = p0 + kb;
         uint64x2_t h_lo, h_hi;
@@ -439,14 +464,8 @@ OCELOT_NOINLINE void prf_sip_item_chunk(
             out_tag32_odd[i]     = static_cast<uint32_t>(hi0 >> 32) | 1u;
             out_tag32_odd[i + 1] = static_cast<uint32_t>(hi1 >> 32) | 1u;
         }
-    }
-    if (i < n) {
-        uint64_t lo, hi;
-        siphash24_128_1x(k0, k1, ptr + i * kb, kb, lo, hi);
-        if (out_prng_lo) out_prng_lo[i] = lo;
-        if (out_prng_hi) out_prng_hi[i] = hi | 1ULL;
-        if (out_tag32_odd) out_tag32_odd[i] = static_cast<uint32_t>(hi >> 32) | 1u;
-    }
+    };
+    sip_process_chunk(n, process_pair, process_one);
 }
 
 OCELOT_NOINLINE void prf_sip_whiten_chunk(
@@ -460,37 +479,37 @@ OCELOT_NOINLINE void prf_sip_whiten_chunk(
         for (size_t i = 0; i < n; ++i) out_whitened_x0[i] = load_le64(ptr + i * 8u);
         return;
     }
-    size_t i = 0;
-    for (; i + 2u <= n; i += 2u) {
+    auto process_one = [&](size_t index) noexcept {
+        const uint8_t* p = ptr + index * kb;
+        out_whitened_x0[index] = load_le64(p) ^ siphash24_64_1x(k0, k1, p + 8, kb - 8u);
+    };
+    auto process_pair = [&](size_t i) noexcept {
         const uint8_t* p0 = ptr + i * kb;
         const uint8_t* p1 = p0 + kb;
         const uint64x2_t mix = siphash24_64_tail_2x(k0, k1, p0, p1, kb);
         out_whitened_x0[i]     = load_le64(p0) ^ vgetq_lane_u64(mix, 0);
         out_whitened_x0[i + 1] = load_le64(p1) ^ vgetq_lane_u64(mix, 1);
-    }
-    if (i < n) {
-        const uint8_t* p = ptr + i * kb;
-        out_whitened_x0[i] = load_le64(p) ^ siphash24_64_1x(k0, k1, p + 8, kb - 8u);
-    }
+    };
+    sip_process_chunk(n, process_pair, process_one);
 }
 
 OCELOT_NOINLINE void prf_sip_vtc_chunk(
     uint64_t k0, uint64_t k1, uint32_t kb, const uint8_t* ptr, size_t n,
     uint64_t& vtc_lo, uint64_t& vtc_hi, int32_t vtc_sign) noexcept {
-    size_t i = 0;
-    for (; i + 2u <= n; i += 2u) {
+    auto process_one = [&](size_t index) noexcept {
+        uint64_t lo, hi;
+        siphash24_128_1x(k0, k1, ptr + index * kb, kb, lo, hi);
+        vtc128_add_u64(vtc_lo, vtc_hi, lo, hi, vtc_sign);
+    };
+    auto process_pair = [&](size_t i) noexcept {
         const uint8_t* p0 = ptr + i * kb;
         const uint8_t* p1 = p0 + kb;
         uint64x2_t v_lo, v_hi;
         siphash24_128_2x(k0, k1, p0, p1, kb, v_lo, v_hi);
         vtc128_add_u64(vtc_lo, vtc_hi, vgetq_lane_u64(v_lo, 0), vgetq_lane_u64(v_hi, 0), vtc_sign);
         vtc128_add_u64(vtc_lo, vtc_hi, vgetq_lane_u64(v_lo, 1), vgetq_lane_u64(v_hi, 1), vtc_sign);
-    }
-    if (i < n) {
-        uint64_t lo, hi;
-        siphash24_128_1x(k0, k1, ptr + i * kb, kb, lo, hi);
-        vtc128_add_u64(vtc_lo, vtc_hi, lo, hi, vtc_sign);
-    }
+    };
+    sip_process_chunk(n, process_pair, process_one);
 }
 
 OCELOT_NOINLINE void neon_pmull_prf_eval_batch(
@@ -623,6 +642,27 @@ OCELOT_NOINLINE void neon_pmull_gf64_pinsketch_accum_d32(
     const uint64_t* x, size_t count, uint64_t syndromes_odd[32]) noexcept {
     const uint8x16_t vlut = vld1q_u8(kVlutBytes);
     size_t i = 0;
+#if defined(__APPLE__)
+    /* Interleave four independent odd-power chains. Reduce their XOR once
+     * per syndrome, keeping the existing pair and single-element tails. */
+    for (; i + 8u <= count; i += 8u) {
+        uint64x2_t a = vld1q_u64(x + i), b = vld1q_u64(x + i + 2u);
+        uint64x2_t c = vld1q_u64(x + i + 4u), d = vld1q_u64(x + i + 6u);
+        const uint64x2_t aa = gf64_mul_pmull_2x(a, a, vlut);
+        const uint64x2_t bb = gf64_mul_pmull_2x(b, b, vlut);
+        const uint64x2_t cc = gf64_mul_pmull_2x(c, c, vlut);
+        const uint64x2_t dd = gf64_mul_pmull_2x(d, d, vlut);
+        for (unsigned j = 0; ; ++j) {
+            const uint64x2_t sum = veorq_u64(veorq_u64(a, b), veorq_u64(c, d));
+            syndromes_odd[j] ^= vgetq_lane_u64(sum, 0) ^ vgetq_lane_u64(sum, 1);
+            if (j == 31u) break;
+            a = gf64_mul_pmull_2x(a, aa, vlut);
+            b = gf64_mul_pmull_2x(b, bb, vlut);
+            c = gf64_mul_pmull_2x(c, cc, vlut);
+            d = gf64_mul_pmull_2x(d, dd, vlut);
+        }
+    }
+#endif
     for (; i + 2u <= count; i += 2u) {
         uint64x2_t p = vld1q_u64(x + i);
         const uint64x2_t x2 = gf64_mul_pmull_2x(p, p, vlut);

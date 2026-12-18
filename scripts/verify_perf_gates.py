@@ -18,7 +18,8 @@ Enforces AGENTS.md Section 3 Mandatory Anti-Regression Rules:
        reachable along live compiled execution paths from the 31 exported OCELOT_1.0 C99 ABI entry points
      - Zero heap allocations, STL dynamic containers, binary heaps, floating-point types/literals/macros/builtins,
        constant-false `#if` or `if / if constexpr` dead blocks, or exceptions/RTTI in src/
-     - Zero-disk lowered C++20 `-O0 -fno-inline -g -dA -fverbose-asm -S` control-transfer-only (`call`/`jmp`,
+     - Zero-disk lowered C++20 (GCC assembly or Clang LLVM IR with debug types on Darwin)
+       `-O0 -fno-inline -g` control-transfer-only (`call`/`jmp`,
        ignoring `leaq`/`movq` address loads) inter-TU call-graph BFS starting strictly at the 31 unique exact
        exported `OCELOT_1.0` ABI entry points across CMake-registered `OCELOT_CORE_SOURCES`:
          * Zero duplicate `.globl` function definitions across TUs (`S7-ASM`)
@@ -223,11 +224,12 @@ DOCUMENTED_CORE_ALGORITHMS: Tuple[str, ...] = (
 )
 
 # Target-canonical Itanium C++ ABI integer mangling letters for host compiler target:
-# LP64 (64-bit Linux/macOS x86_64/aarch64): uint64_t == unsigned long ('m'), size_t == unsigned long ('m')
+# LP64 (64-bit Linux x86_64/aarch64): uint64_t == unsigned long ('m'), size_t == unsigned long ('m')
 # LLP64 (64-bit Windows): uint64_t == unsigned long long ('y'), size_t == unsigned long long ('y')
 # ILP32 (32-bit targets): uint64_t == unsigned long long ('y'), size_t == unsigned int ('j')
-_ITANIUM_U64: str = "m" if (sys.platform != "win32" and _py_struct.calcsize("l") == 8) else "y"
-_ITANIUM_SIZE_T: str = _ITANIUM_U64 if _py_struct.calcsize("P") == 8 else "j"
+# Darwin uses unsigned long long for uint64_t but unsigned long for size_t.
+_ITANIUM_U64: str = "m" if (sys.platform not in ("win32", "darwin") and _py_struct.calcsize("l") == 8) else "y"
+_ITANIUM_SIZE_T: str = ("m" if sys.platform == "darwin" else _ITANIUM_U64) if _py_struct.calcsize("P") == 8 else "j"
 
 CORE_ALGORITHM_PARAM_REGEX: Dict[str, re.Pattern[str]] = {
     "ocelot_prf_ctx_init": re.compile(r"^PNS_12OcelotPrfCtxEPKhS3_jjj$"),
@@ -2637,6 +2639,60 @@ def _resolve_ssa_base_struct(
     return None
 
 
+def _clang_table_slots(ir: str, offsets: Dict[str, int]) -> Dict[int, str]:
+    """Validate Clang's debug types, including the namespace and pointer target."""
+    md = dict(re.findall(r"^(!\d+) = (.+)$", ir, re.M))
+    for table_id, table in md.items():
+        if 'identifier: "_ZTSN6ocelot17OcelotKernelTableE"' not in table:
+            continue
+        elements = re.search(r"elements: (!\d+)", table)
+        if not elements:
+            continue
+        slots = {}
+        for index, member_id in enumerate(re.findall(r"!\d+", md.get(elements[1], ""))):
+            member = md.get(member_id, "")
+            m = re.search(r'DW_TAG_member, name: "(\w+)", scope: (!\d+), .*baseType: (!\d+), size: 64, offset: (\d+)', member)
+            if not m or m[2] != table_id or offsets.get(m[1], -1) * 8 != int(m[4]):
+                continue
+            ptr = re.search(r"DW_TAG_pointer_type, baseType: (!\d+), size: 64", md.get(m[3], ""))
+            if ptr and md.get(ptr[1], "").startswith("!DISubroutineType("):
+                slots[index] = m[1]
+        if len(slots) == len(offsets) and set(slots.values()) == set(offsets):
+            return slots
+    return {}
+
+
+def _clang_ir_calls(
+    ir: str, offsets: Dict[str, int],
+) -> Tuple[int, str, Set[str], Set[str], Dict[str, Tuple[Set[str], Set[str]]]]:
+    """Darwin uses Clang. Follow actual calls and typed GEP -> load -> call SSA chains."""
+    slots = _clang_table_slots(ir, offsets) if offsets else {}
+    globals_: Set[str] = set()
+    per_fn: Dict[str, Tuple[Set[str], Set[str]]] = {}
+    for match in re.finditer(r"^define ([^@\n]+)@([\w.$]+)\([^\n]*\{\n(.*?)^\}", ir, re.M | re.S):
+        linkage, name, body = match.groups()
+        if not re.search(r"\b(?:internal|private|linkonce_odr|weak_odr)\b", linkage):
+            globals_.add(name)
+        addresses = {
+            dst: slots[int(index)] for dst, index in re.findall(
+                r'(%\d+) = getelementptr [^%\n]*%"struct\.ocelot::OcelotKernelTable", ptr %\d+, i32 0, i32 (\d+)\b',
+                body,
+            ) if int(index) in slots
+        }
+        loaded = {
+            dst: addresses[src] for dst, src in re.findall(r"(%\d+) = load ptr, ptr (%\d+)\b", body)
+            if src in addresses
+        }
+        direct, indirect = set(), set()
+        for target in re.findall(r"\bcall [^@%\n]*([@%][\w.$]+)\(", body):
+            if target.startswith("@"):
+                direct.add(target[1:])
+            elif target in loaded:
+                indirect.add(loaded[target])
+        per_fn[name] = (direct, indirect)
+    return 0, "", set(per_fn), globals_, per_fn
+
+
 def _lower_tu_call_structure(
     cxx: str,
     bundled_cpp: str,
@@ -2652,6 +2708,8 @@ def _lower_tu_call_structure(
         return cached
 
     dbg_flags = ["-g", "-dA", "-fverbose-asm"] if with_dwarf else []
+    if sys.platform == "darwin":
+        dbg_flags = ["-emit-llvm"] + (["-g"] if with_dwarf else [])
     cmd = [
         cxx, "-x", "c++", "-std=c++20", "-O0", "-fno-inline",
         "-fno-exceptions", "-fno-rtti", *dbg_flags,
@@ -2660,6 +2718,11 @@ def _lower_tu_call_structure(
     r = subprocess.run(cmd, input=bundled_cpp, capture_output=True, text=True)
     if r.returncode != 0:
         res = (r.returncode, r.stderr.strip()[:240], set(), set(), {})
+        _PARSED_TU_ASM_CACHE[digest] = res
+        return res
+
+    if sys.platform == "darwin":
+        res = _clang_ir_calls(r.stdout, expected_slot_offsets)
         _PARSED_TU_ASM_CACHE[digest] = res
         return res
 
@@ -2831,9 +2894,10 @@ def verify_lowered_asm_reachability(
     simd_tu_compile_flags: Dict[str, Tuple[str, ...]],
     expected_slot_offsets: Dict[str, int],
 ) -> List[str]:
-    cxx = shutil.which("g++")
+    compiler = "clang++" if sys.platform == "darwin" else "g++"
+    cxx = shutil.which(compiler)
     if not cxx:
-        return ["S7-ASM: g++ not found on PATH for lowered call-graph & SSA indirect-slot verification"]
+        return [f"S7-ASM: {compiler} not found on PATH for lowered call-graph & SSA indirect-slot verification"]
     if not registered_core_cpp_files:
         return ["S7-ASM: 0 registered src/core/*.cpp files found in CMakeLists.txt"]
 
@@ -2844,6 +2908,11 @@ def verify_lowered_asm_reachability(
     ]
     if sys.platform.startswith("linux"):
         dispatch_flags = ["-include", "sys/auxv.h", "-DHWCAP_PMULL=16", "-DHWCAP_AES=8"] + dispatch_flags
+
+    if sys.platform == "darwin":
+        # Combine all getter guards in a compile-only dispatch probe. Use the
+        # x86 SDK slice for cpuid.h and explicitly include the ARM sysctl API.
+        dispatch_flags = ["-arch", "x86_64", "-include", "sys/sysctl.h"] + dispatch_flags
 
     lowered_tus = list(dict.fromkeys([*registered_core_cpp_files, *registered_scalar_in_core_cpp]))
 
@@ -2932,8 +3001,6 @@ def verify_lowered_asm_reachability(
             continue
         if abi_sym in global_defs and global_defs[abi_sym] in tu_per_fn:
             roots.append(global_defs[abi_sym])
-        elif sys.platform == "darwin" and f"_{abi_sym}" in global_defs and global_defs[f"_{abi_sym}"] in tu_per_fn:
-            roots.append(global_defs[f"_{abi_sym}"])
         else:
             errs.append(f"S7-ASM: exported OCELOT_1.0 ABI symbol {abi_sym!r} missing from lowered core TUs")
 
@@ -3013,18 +3080,29 @@ _BANNED_X86_FP_MNEMONIC_RE = re.compile(
 def scan_disassembly_for_fp_insns(disasm_text: str, label: str) -> List[str]:
     errs: List[str] = []
     cur_sym = "<unknown>"
+    arm64 = bool(re.search(r"file format .*?(?:arm64|aarch64)", disasm_text, re.I))
+    decoded = 0
     for line in disasm_text.splitlines():
         m_sym = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:", line)
         if m_sym:
             cur_sym = m_sym.group(1)
             continue
-        m_ins = re.match(r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+)+\s*([a-zA-Z][a-zA-Z0-9_]*)\b", line)
+        m_ins = re.match(r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{8}\s+|(?:[0-9a-fA-F]{2}\s+)+)\s*([a-zA-Z][a-zA-Z0-9_]*)\b", line)
         if m_ins:
+            decoded += 1
             mnem = m_ins.group(1).lower()
-            if _BANNED_X86_FP_MNEMONIC_RE.match(mnem):
+            # FMOV also transfers raw integer bits between NEON and GPRs.
+            if arm64:
+                banned = (mnem.startswith(("f", "bf", "scvtf", "ucvtf"))
+                          and mnem not in ("fmov", "bfi", "bfxil", "bfc"))
+            else:
+                banned = bool(_BANNED_X86_FP_MNEMONIC_RE.match(mnem))
+            if banned:
                 errs.append(f"S9: {label} ({cur_sym}): banned floating-point machine instruction {mnem!r}")
                 if len(errs) >= 10:
                     break
+    if arm64 and decoded == 0:
+        errs.append(f"S9: {label}: decoded zero ARM64 instructions")
     return errs
 
 
@@ -4691,8 +4769,19 @@ def run_self_tests() -> int:
         )
 
     # [Astra R6 P2 #9] Missing or dangling `DW_AT_type` on `ingest_q24_stream` in DWARF `.debug_info` MUST reject function-pointer slot validity!
-    cxx_bin = shutil.which("g++")
-    if cxx_bin:
+    cxx_bin = shutil.which("clang++" if sys.platform == "darwin" else "g++")
+    if cxx_bin and sys.platform == "darwin":
+        ir = subprocess.check_output(
+            [cxx_bin, "-x", "c++", "-std=c++20", "-O0", "-g", "-emit-llvm", "-S", "-", "-o", "-"],
+            input=_bundle_fs_tu_in_memory(clean, "src/core/ocelot_engine.cpp"), text=True,
+        )
+        offsets = parse_kernel_table_slot_offsets(clean.read_text("src/internal/ocelot_kernels.hpp"))
+        expect(bool(_clang_table_slots(ir, offsets)), "missing Clang kernel table metadata")
+        for replacement in ("", "baseType: !9999999, "):
+            bad_ir = re.sub(r'(DW_TAG_member, name: "ingest_q24_stream", [^\n]*?)baseType: !\d+, ',
+                            r'\g<1>' + replacement, ir)
+            expect(not _clang_table_slots(bad_ir, offsets), "missing or dangling Clang slot type accepted")
+    elif cxx_bin:
         bundled_eng = _bundle_fs_tu_in_memory(clean, "src/core/ocelot_engine.cpp")
         r_dw = subprocess.run(
             [cxx_bin, "-x", "c++", "-std=c++20", "-O0", "-fno-inline", "-fno-exceptions", "-fno-rtti", "-g", "-dA", "-fverbose-asm", "-S", "-", "-o", "-"],
@@ -4818,6 +4907,13 @@ def run_self_tests() -> int:
     expect(scan_disassembly_for_fp_insns(fake_disasm_ok, "ok.o") == [], "integer/SIMD disasm triggered false FP error")
     expect(any("S9:" in e and "mulsd" in e for e in scan_disassembly_for_fp_insns(fake_disasm_fp, "bad.o")),
            "mulsd FP instruction in disassembly not caught")
+
+    arm_header = "file format mach-o arm64\n"
+    expect(not scan_disassembly_for_fp_insns(arm_header + "  0: 9e660000  fmov x0, d0", "ok.o"),
+           "ARM64 integer bit transfer triggered FP error")
+    for op in ("fadd.2d", "fcvtzu", "scvtf"):
+        expect(any(op.split(".")[0] in e for e in scan_disassembly_for_fp_insns(
+            arm_header + f"  4: 4e60d400  {op} v0, v1, v2", "bad.o")), f"missed ARM64 {op}")
 
     # 90..115. Dead-guard, `consteval`, `leaq`, `#[[...]]`, duplicate ABI roots, `_ocelot_api_version`, AND [R6 P0-14 #1] `fake::gf64_batch_inv` & zero-arg `ocelot::gf64_batch_inv()`!
     orig_batch_call = "    gf64_batch_inv(&a, &b, &s, 1); ocelot::gf64_batch_inv(&a, &b, &s, 1);"
@@ -4957,16 +5053,15 @@ def run_self_tests() -> int:
         "duplicate OCELOT_1.0 ABI symbol definition across registered TUs not caught",
     )
 
-    if sys.platform != "darwin":
-        mfs = clean.clone()
-        mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-            'extern "C" int ocelot_api_version(int x)',
-            'extern "C" int _ocelot_api_version(int x)',
-        )
-        expect(
-            any("S7-ASM:" in e and "ocelot_api_version" in e for e in audit_source_tree(mfs)),
-            "ELF _ocelot_api_version prefix spoof accepted as ocelot_api_version ABI root",
-        )
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        'extern "C" int ocelot_api_version(int x)',
+        'extern "C" int _ocelot_api_version(int x)',
+    )
+    expect(
+        any("S7-ASM:" in e and "ocelot_api_version" in e for e in audit_source_tree(mfs)),
+        "_ocelot_api_version prefix spoof accepted as ocelot_api_version ABI root",
+    )
 
     for block_decl in ("void gf64_batch_inv();", "int* gf64_batch_inv(int v);"):
         mfs = clean.clone()
@@ -4983,11 +5078,12 @@ def run_self_tests() -> int:
 
     # [Astra R7 P0 #1] Noncanonical Itanium integer overload substitutions (`unsigned long long` = 'y' on LP64,
     # or `unsigned long` = 'm' on LLP64) MUST be rejected by S7-ASM even though GCC compiles cleanly under -Werror!
+    noncanon_size_t = "unsigned long long" if _ITANIUM_SIZE_T == "m" else "unsigned long"
     noncanon_int_t = "unsigned long long" if _ITANIUM_U64 == "m" else "unsigned long"
     for ovl_decl, ovl_call, ovl_lbl in (
         (
-            f"static void gf64_batch_inv(const uint64_t*, uint64_t*, uint64_t*, {noncanon_int_t}) {{}}",
-            f"    gf64_batch_inv(&a, &b, &s, static_cast<{noncanon_int_t}>(1)); (void)s;",
+            f"static void gf64_batch_inv(const uint64_t*, uint64_t*, uint64_t*, {noncanon_size_t}) {{}}",
+            f"    gf64_batch_inv(&a, &b, &s, static_cast<{noncanon_size_t}>(1)); (void)s;",
             "4th-param noncanonical count overload (PKmPmS2_y)",
         ),
         (
@@ -5387,8 +5483,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Ocelot Spec-Anchor & Performance Non-Regression Gate")
     ap.add_argument("--self-test", "--selftest-only", action="store_true", dest="self_test",
                     help="Run zero-disk VirtualFS self-test suite")
-    ap.add_argument("--check-source", type=pathlib.Path, default=None,
-                    help="Audit live repository source tree against AGENTS.md Section 3 Spec Anchor")
+    ap.add_argument("--check-source", type=pathlib.Path, nargs="?", const=pathlib.Path("."), default=None,
+                    help="Audit repository source tree against AGENTS.md Section 3 Spec Anchor (default: current directory)")
     ap.add_argument("--build-dir", type=pathlib.Path, default=None,
                     help="Optional CMake build directory to audit compiled objects for banned FP instructions")
     ap.add_argument("--results-jsonl", type=pathlib.Path, default=None,

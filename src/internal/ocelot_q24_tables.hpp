@@ -245,6 +245,22 @@ static OCELOT_Q24_FORCE_INLINE uint32_t next_cell_q24(
     return idx + static_cast<uint32_t>(step);
 }
 
+/* Direct scatter uses a small prefix. For e < 16 all three schedules have
+ * 2^24 <= E[e] < 2^37 and 2^15 <= M[m] < 2^16. Thus inv is in [2^24, 2^38),
+ * and (2*idx + two_c)*inv < 2^55 for idx < 32768. Fold idx+1 into
+ * the numerator after the Q15 truncation, preserving both rounding steps. */
+static OCELOT_Q24_FORCE_INLINE uint32_t next_cell_q24_small(
+    uint32_t idx, uint64_t u, const Q24SchedSpec& sched) noexcept {
+    if (__builtin_expect(u >= (1ULL << 48) && idx < 32768u, 1)) {
+        const uint32_t e = clz64_gpr(u);
+        const uint32_t m = static_cast<uint32_t>((u << e) >> 55) & 255u;
+        const uint64_t inv = (sched.E64[e] * sched.M16[m]) >> 15;
+        const uint64_t bias = static_cast<uint64_t>(sched.two_c - 2u) << 24;
+        return static_cast<uint32_t>(((2ULL * idx + sched.two_c) * inv - bias) >> 25);
+    }
+    return next_cell_q24(idx, u, sched.E64, sched.M16, sched.two_c);
+}
+
 static OCELOT_Q24_FORCE_INLINE uint64_t splitmix64_step_one(uint64_t& io_state, uint64_t inc_odd) noexcept {
     const uint64_t s = io_state + inc_odd;
     io_state = s;
