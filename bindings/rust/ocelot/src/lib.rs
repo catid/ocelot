@@ -1000,6 +1000,7 @@ impl Decoder {
         let st = unsafe { sys::ocelot_decoder_try_packet0(self.handle.as_ptr()) };
         match st {
             sys::OCELOT_OK => Ok(DecodeProgress::Solved),
+            sys::OCELOT_STALLED => Ok(DecodeProgress::Stalled),
             sys::OCELOT_NEED_MORE | sys::OCELOT_INCOMPLETE => Ok(DecodeProgress::NeedMore),
             _ => Err(Error { code: st }),
         }

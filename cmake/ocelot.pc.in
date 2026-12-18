@@ -1,0 +1,11 @@
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${pcfiledir}/..
+includedir=${prefix}/@OCELOT_INSTALL_INCLUDEDIR@
+
+Name: ocelot
+Description: High-throughput streaming set reconciliation and algebraic PinSketch/PAIR3 C99 library
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -l@OCELOT_PC_LIBNAME@
+Libs.private: @OCELOT_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

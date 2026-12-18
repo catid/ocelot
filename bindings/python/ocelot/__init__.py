@@ -539,7 +539,10 @@ class Encoder:
         if native is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
-            if not native.is_open or self._handle is None or self._handle_addr == 0:
+            fork_inv = native.is_fork_invalidated
+            if fork_inv and keep_keys:
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            if (not fork_inv and not native.is_open) or self._handle is None or self._handle_addr == 0:
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
             if self._poisoned and keep_keys:
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
@@ -549,9 +552,30 @@ class Encoder:
             mt_unit = ctypes.c_size_t(0)
             _check(_ffi.lib.ocelot_encoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
             _check(_ffi.lib.ocelot_encoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_unit)))
-            _check(_ffi.lib.ocelot_encoder_reset(self._handle, ctypes.byref(raw), 1 if keep_keys else 0))
+            if fork_inv:
+                raw_addr = native.raw_addr
+                if raw_addr == 0 or int(ws.value) > self._ws_bytes:
+                    raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
+                arena_ptr = ctypes.c_void_p(raw_addr)
+                handle = ctypes.c_void_p(0)
+                _check(_ffi.lib.ocelot_encoder_init(ctypes.byref(raw), arena_ptr, self._ws_bytes, ctypes.byref(handle)))
+                handle_addr = int(handle.value)
+                self._arena = arena_ptr
+                self._handle = handle
+                self._handle_addr = handle_addr
+                self._cfg = frozen
+                self._mt_unit_bytes = int(mt_unit.value)
+                self._poisoned = False
+                native.clear_fork_invalidated()
+                native.set_state(handle_addr, frozen.key_bytes, self._mt_unit_bytes)
+                return
+            if not native.begin_mutation():
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            try:
+                _check(_ffi.lib.ocelot_encoder_reset(self._handle, ctypes.byref(raw), 1 if keep_keys else 0))
+            finally:
+                native.end_mutation()
             self._cfg = frozen
-            self._ws_bytes = int(ws.value)
             self._mt_unit_bytes = int(mt_unit.value)
             native.set_state(self._handle_addr, frozen.key_bytes, self._mt_unit_bytes)
             if not keep_keys:
@@ -629,7 +653,12 @@ class Encoder:
         with first._native, second._native:
             self._ensure_open_locked()
             src._ensure_open_locked()
-            _check(_ffi.lib.ocelot_encoder_merge_partial(self._handle, src._handle))
+            if not self._native.begin_mutation():
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            try:
+                _check(_ffi.lib.ocelot_encoder_merge_partial(self._handle, src._handle))
+            finally:
+                self._native.end_mutation()
 
     def emit_cells(self, cell_start: int, cell_count: int) -> bytes:
         cs = _u32(cell_start, "cell_start")
@@ -743,14 +772,39 @@ class Decoder:
         if native is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
-            self._ensure_open_locked()
+            fork_inv = native.is_fork_invalidated
+            if fork_inv and keep_keys:
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            if not fork_inv:
+                self._ensure_open_locked()
+            elif self._handle is None or self._handle_addr == 0:
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
             frozen = config._freeze()
             raw = frozen.to_c()
             ws = ctypes.c_size_t(0)
             _check(_ffi.lib.ocelot_decoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
-            _check(_ffi.lib.ocelot_decoder_reset(self._handle, ctypes.byref(raw), 1 if keep_keys else 0))
+            if fork_inv:
+                raw_addr = native.raw_addr
+                if raw_addr == 0 or int(ws.value) > self._ws_bytes:
+                    raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
+                arena_ptr = ctypes.c_void_p(raw_addr)
+                handle = ctypes.c_void_p(0)
+                _check(_ffi.lib.ocelot_decoder_init(ctypes.byref(raw), arena_ptr, self._ws_bytes, ctypes.byref(handle)))
+                handle_addr = int(handle.value)
+                self._arena = arena_ptr
+                self._handle = handle
+                self._handle_addr = handle_addr
+                self._cfg = frozen
+                native.clear_fork_invalidated()
+                native.set_state(handle_addr, frozen.key_bytes, self._ws_bytes)
+                return
+            if not native.begin_mutation():
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            try:
+                _check(_ffi.lib.ocelot_decoder_reset(self._handle, ctypes.byref(raw), 1 if keep_keys else 0))
+            finally:
+                native.end_mutation()
             self._cfg = frozen
-            self._ws_bytes = int(ws.value)
             native.set_state(self._handle_addr, frozen.key_bytes, self._ws_bytes)
 
     def ingest_local_batch(self, keys) -> None:
@@ -769,9 +823,16 @@ class Decoder:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
             self._ensure_open_locked()
-            st = _ffi.lib.ocelot_decoder_try_packet0(self._handle)
+            if not native.begin_mutation():
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            try:
+                st = _ffi.lib.ocelot_decoder_try_packet0(self._handle)
+            finally:
+                native.end_mutation()
             if st == _ffi.OCELOT_OK:
                 return DecodeProgress.SOLVED
+            if st == _ffi.OCELOT_STALLED:
+                return DecodeProgress.STALLED
             if st in (_ffi.OCELOT_NEED_MORE, _ffi.OCELOT_INCOMPLETE):
                 return DecodeProgress.NEED_MORE
             raise OcelotError(st)
@@ -783,7 +844,12 @@ class Decoder:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
             self._ensure_open_locked()
-            st = _ffi.lib.ocelot_decoder_step_peel(self._handle, budget)
+            if not native.begin_mutation():
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            try:
+                st = _ffi.lib.ocelot_decoder_step_peel(self._handle, budget)
+            finally:
+                native.end_mutation()
             if st == _ffi.OCELOT_OK:
                 return DecodeProgress.SOLVED
             if st == _ffi.OCELOT_MORE_WORK:
@@ -806,7 +872,12 @@ class Decoder:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
             self._ensure_open_locked()
-            st = _ffi.lib.ocelot_decoder_try_s3_escape(self._handle)
+            if not native.begin_mutation():
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            try:
+                st = _ffi.lib.ocelot_decoder_try_s3_escape(self._handle)
+            finally:
+                native.end_mutation()
             if st == _ffi.OCELOT_OK:
                 return DecodeProgress.SOLVED
             if st == _ffi.OCELOT_STALLED:

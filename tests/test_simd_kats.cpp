@@ -490,6 +490,23 @@ static void test_gf64_parity(
             fail_msg(kt->isa_name, "gf64_mul_batch", "mismatch vs scalar");
             return;
         }
+        /* In-place aliasing KATs: dst == a, dst == b, and dst == a == b (squaring) */
+        if (n > 0u) {
+            Buf<uint64_t> alias_a(n), alias_b(n), alias_sq(n), ref_sq(n);
+            memcpy(alias_a.data(), a.data(), n * sizeof(uint64_t));
+            memcpy(alias_b.data(), b.data(), n * sizeof(uint64_t));
+            memcpy(alias_sq.data(), a.data(), n * sizeof(uint64_t));
+            kt->gf64_mul_batch(alias_a.data(), b.data(), alias_a.data(), n);
+            kt->gf64_mul_batch(a.data(), alias_b.data(), alias_b.data(), n);
+            ref->gf64_mul_batch(a.data(), a.data(), ref_sq.data(), n);
+            kt->gf64_mul_batch(alias_sq.data(), alias_sq.data(), alias_sq.data(), n);
+            if (memcmp(alias_a.data(), out_r.data(), n * sizeof(uint64_t)) != 0 ||
+                memcmp(alias_b.data(), out_r.data(), n * sizeof(uint64_t)) != 0 ||
+                memcmp(alias_sq.data(), ref_sq.data(), n * sizeof(uint64_t)) != 0) {
+                fail_msg(kt->isa_name, "gf64_mul_batch(in-place)", "in-place dst aliasing mismatch");
+                return;
+            }
+        }
     }
     /* Verify algebraic reduction & field axioms */
     {

@@ -160,6 +160,16 @@ ocelot_status_t ocelot_wire_header_encode(
     size_t dst_bytes,
     size_t *written_out) {
     if (!header || !dst || !written_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(header, sizeof(*header), written_out, sizeof(*written_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
+    const size_t req_hdr_bytes = (header->cell_start == 0u)
+                                     ? OCELOT_WIRE_HEADER_BYTES
+                                     : OCELOT_WIRE_CONT_HEADER_BYTES;
+    if (ocelot::spans_overlap(dst, req_hdr_bytes, header, sizeof(*header)) ||
+        ocelot::spans_overlap(dst, req_hdr_bytes, written_out, sizeof(*written_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
     uint8_t* out = static_cast<uint8_t*>(dst);
 
     if (header->cell_start == 0u) {
@@ -216,6 +226,11 @@ ocelot_status_t ocelot_wire_header_decode(
     ocelot_wire_header_t *header_out,
     size_t *header_bytes_out) {
     if (!src || !header_out || !header_bytes_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(header_out, sizeof(*header_out), header_bytes_out, sizeof(*header_bytes_out)) ||
+        ocelot::spans_overlap(src, (src_bytes < 48u) ? src_bytes : 48u, header_out, sizeof(*header_out)) ||
+        ocelot::spans_overlap(src, (src_bytes < 48u) ? src_bytes : 48u, header_bytes_out, sizeof(*header_bytes_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
     if (src_bytes < 4u) return OCELOT_INCOMPLETE;
     const uint8_t* in = static_cast<const uint8_t*>(src);
     const uint32_t magic = ocelot::core_load_le32(in + 0);

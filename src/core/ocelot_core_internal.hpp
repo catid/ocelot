@@ -189,7 +189,23 @@ static inline size_t ht_capacity_for(uint32_t max_items) noexcept {
 }
 
 /* Per-instance 128-bit CSPRNG local hash salt generator (`src/core/ocelot_dispatch.cpp`) [C1] */
-bool ocelot_next_local_hash_salt(uint64_t& out_k0, uint64_t& out_k1) noexcept;
+/* Overflow-free disjoint byte-span overlap check [P1-OC-2] */
+__attribute__((always_inline)) static inline bool spans_overlap(
+    const void* a,
+    size_t a_len,
+    const void* b,
+    size_t b_len) noexcept {
+    if (!a || !b || a_len == 0u || b_len == 0u) return false;
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+    if (pa < pb) return (pb - pa) < a_len;
+    return (pa - pb) < b_len;
+}
+
+bool ocelot_next_local_hash_salt(
+    uint64_t& out_k0,
+    uint64_t& out_k1,
+    const OcelotPrfCtx* fallback_prf = nullptr) noexcept;
 
 static inline uint64_t core_rotl64_local(uint64_t x, unsigned r) noexcept {
     return (x << r) | (x >> (64u - r));
@@ -270,14 +286,36 @@ struct ArenaKeySet {
         return (lim < slot_mask) ? lim : slot_mask;
     }
 
-    __attribute__((always_inline)) inline bool init_random_salt() noexcept {
-        const bool ok = ocelot_next_local_hash_salt(hash_salt_k0, hash_salt_k1);
+    __attribute__((always_inline)) inline void reset_metadata_zero() noexcept {
+        num_keys = 0u;
+        tombstones = 0u;
+        hash_salt_k0 = 0ULL;
+        hash_salt_k1 = 0ULL;
+        max_probe_seen = 0u;
+        probe_limit_override = 0u;
+        salt_epoch = 0u;
+        disable_resalt = false;
+        emergency_resalted = false;
+    }
+
+    __attribute__((always_inline)) inline void apply_salt(uint64_t k0, uint64_t k1) noexcept {
+        hash_salt_k0 = k0;
+        hash_salt_k1 = k1;
         max_probe_seen = 0u;
         probe_limit_override = 0u;
         disable_resalt = false;
         emergency_resalted = false;
         bump_salt_epoch();
-        return ok;
+    }
+
+    __attribute__((always_inline)) inline bool init_random_salt(
+        const OcelotPrfCtx* fallback_prf = nullptr) noexcept {
+        uint64_t k0 = 0ULL, k1 = 0ULL;
+        if (!ocelot_next_local_hash_salt(k0, k1, fallback_prf)) {
+            return false;
+        }
+        apply_salt(k0, k1);
+        return true;
     }
 
     __attribute__((always_inline)) inline void clear() noexcept {
@@ -519,6 +557,43 @@ struct ArenaKeySet {
         }
         return OCELOT_MISSING_KEY;
     }
+
+    /*
+     * O(chunk) tail removal of [new_count .. num_keys) without full-table reindexing [Fable N1, R2-P2-01]:
+     *   - When `new_count == 0`, clears `slots[]` once in O(cap) with 0 tombstones.
+     *   - When `new_count > 0`, erases each tail key `idx = num_keys - 1` in reverse order (always
+     *     `del_idx == last_idx`, so 0 swap-with-last moves and O(1) expected probes per key!), and
+     *     compacts tombstones via `reindex_retained()` ONLY if `reached_final_target` crosses the 75% load threshold.
+     */
+    __attribute__((always_inline)) inline bool pop_back_tail(
+        uint32_t new_count,
+        bool reached_final_target) noexcept {
+        if (num_keys <= new_count) return true;
+        if (!slots || slot_mask == 0u || new_count == 0u) {
+            num_keys = new_count;
+            if (new_count == 0u) clear();
+            return true;
+        }
+        while (num_keys > new_count) {
+            const uint32_t last_idx = num_keys - 1u;
+            const uint8_t* kp = key_store + static_cast<size_t>(last_idx) * key_bytes;
+            size_t pos = static_cast<size_t>(hash_key_local(kp, key_bytes, hash_salt_k0, hash_salt_k1)) & slot_mask;
+            for (size_t probes = 0u; probes <= slot_mask; ++probes) {
+                if (slots[pos] == static_cast<int32_t>(last_idx)) {
+                    slots[pos] = -2;
+                    ++tombstones;
+                    break;
+                }
+                pos = (pos + 1u) & slot_mask;
+            }
+            num_keys = last_idx;
+        }
+        if (reached_final_target && tombstones > 0u &&
+            (static_cast<size_t>(num_keys) + static_cast<size_t>(tombstones)) * 4u >= (slot_mask + 1u) * 3u) {
+            return reindex_retained();
+        }
+        return true;
+    }
 };
 
 /* Continuation cursor for L1D 512-cell slab builder (`max_cells > 512`) */
@@ -586,6 +661,7 @@ struct alignas(64) ocelot_encoder_t {
     const ocelot::OcelotKernelTable*  kt;
     ocelot::ProfileSpec               spec;
     uint32_t                          sched_id;
+    size_t                            init_arena_bytes;
     size_t                            init_cell_arena_bytes;
     uint64_t                          vtc_lo;
     uint64_t                          vtc_hi;
@@ -636,6 +712,7 @@ struct alignas(64) ocelot_decoder_t {
 
     uint32_t                          init_max_cells;
     uint32_t                          init_max_diff;
+    size_t                            init_arena_bytes;
     size_t                            init_cell_arena_bytes;
 
     uint32_t                          pair_peels_applied;
@@ -653,6 +730,9 @@ struct alignas(64) ocelot_decoder_t {
     bool                              recovery_saw_corrupt;
     bool                              needs_requeue_on_rx;
     bool                              last_vtc_commit_mismatch;
+    uint64_t                          local_keys_ingested;
+    bool                              first_pair_may_be_phantom;
+    bool                              saw_unverified_vanish;
 
     bool                              anchor_received;
     bool                              peel_started;

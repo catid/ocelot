@@ -1,0 +1,2 @@
+# Generated CMake package config for catid/ocelot (@PROJECT_VERSION@)
+include("${CMAKE_CURRENT_LIST_DIR}/ocelotTargets.cmake")

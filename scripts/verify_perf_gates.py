@@ -15,11 +15,11 @@ Enforces AGENTS.md Section 3 Mandatory Anti-Regression Rules:
        `ocelot_try_add_simd_tu` -> `OCELOT_DISPATCH_DEFS` -> `ocelot_core_obj` wiring, and 0 stray `.cpp` TUs
      - 9/9 OcelotKernelTable slots across all 9 non-empty kernel TUs: every slot must resolve to a local
        function definition, every getter must return `&<table_var>`, and every slot & getter must be
-       reachable along live compiled execution paths from the 30 exported OCELOT_1.0 C99 ABI entry points
+       reachable along live compiled execution paths from the 31 exported OCELOT_1.0 C99 ABI entry points
      - Zero heap allocations, STL dynamic containers, binary heaps, floating-point types/literals/macros/builtins,
        constant-false `#if` or `if / if constexpr` dead blocks, or exceptions/RTTI in src/
      - Zero-disk lowered C++20 `-O0 -fno-inline -g -dA -fverbose-asm -S` control-transfer-only (`call`/`jmp`,
-       ignoring `leaq`/`movq` address loads) inter-TU call-graph BFS starting strictly at the 30 unique exact
+       ignoring `leaq`/`movq` address loads) inter-TU call-graph BFS starting strictly at the 31 unique exact
        exported `OCELOT_1.0` ABI entry points across CMake-registered `OCELOT_CORE_SOURCES`:
          * Zero duplicate `.globl` function definitions across TUs (`S7-ASM`)
          * All 14/14 documented core algorithms defined & reachable via control transfer (`S7-ASM`)
@@ -74,7 +74,7 @@ import tomllib
 from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 
 
-EXPECTED_30_SYMBOLS: Tuple[str, ...] = (
+EXPECTED_31_SYMBOLS: Tuple[str, ...] = (
     "ocelot_active_isa",
     "ocelot_api_version",
     "ocelot_config_init",
@@ -2901,7 +2901,7 @@ def verify_lowered_asm_reachability(
     if errs:
         return errs
 
-    abi_sym_set = set(EXPECTED_30_SYMBOLS)
+    abi_sym_set = set(EXPECTED_31_SYMBOLS)
     global_defs: Dict[str, Tuple[str, str]] = {}
     for gf, defs in sorted(global_defs_all.items()):
         if len(defs) > 1:
@@ -2927,7 +2927,7 @@ def verify_lowered_asm_reachability(
                 edges[(tu, fn)].add(ext_node)
 
     roots: List[Node] = []
-    for abi_sym in EXPECTED_30_SYMBOLS:
+    for abi_sym in EXPECTED_31_SYMBOLS:
         if abi_sym in global_defs_all and len(global_defs_all[abi_sym]) > 1:
             continue
         if abi_sym in global_defs and global_defs[abi_sym] in tu_per_fn:
@@ -2956,7 +2956,7 @@ def verify_lowered_asm_reachability(
         if not any(_symbol_matches_ocelot_core_algorithm(sym, fn_name) for sym in reachable_defined_callees):
             errs.append(
                 f"S7-ASM: documented algorithm 'ocelot::{fn_name}' (with canonical parameter signature) "
-                f"is unreachable from the 30 exported OCELOT_1.0 ABI entry points"
+                f"is unreachable from the {len(EXPECTED_31_SYMBOLS)} exported OCELOT_1.0 ABI entry points"
             )
         # Also reject dead real definitions masked by an overload/duplicate stub in another TU!
         for (def_tu, def_sym) in sorted(tu_per_fn.keys()):
@@ -3222,15 +3222,15 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
             if not re.search(rf"sizeof\s*\(\s*{struct_name}\s*\)\s*==\s*{req_sz}u?\b", hdr_clean):
                 errors.append(f"S2: include/ocelot.h missing compile-time sizeof({struct_name}) == {req_sz} check")
 
-    if sorted(map_syms) != list(EXPECTED_30_SYMBOLS):
+    if sorted(map_syms) != list(EXPECTED_31_SYMBOLS):
         errors.append(
-            f"S2: cmake/ocelot.map symbols ({len(map_syms)}) != expected 30 OCELOT_1.0 exports "
-            f"(diff={sorted(set(map_syms) ^ set(EXPECTED_30_SYMBOLS))})"
+            f"S2: cmake/ocelot.map symbols ({len(map_syms)}) != expected {len(EXPECTED_31_SYMBOLS)} OCELOT_1.0 exports "
+            f"(diff={sorted(set(map_syms) ^ set(EXPECTED_31_SYMBOLS))})"
         )
-    if sorted(hdr_syms) != list(EXPECTED_30_SYMBOLS):
+    if sorted(hdr_syms) != list(EXPECTED_31_SYMBOLS):
         errors.append(
-            f"S2: include/ocelot.h OCELOT_API symbols ({len(hdr_syms)}) != expected 30 OCELOT_1.0 exports "
-            f"(diff={sorted(set(hdr_syms) ^ set(EXPECTED_30_SYMBOLS))})"
+            f"S2: include/ocelot.h OCELOT_API symbols ({len(hdr_syms)}) != expected {len(EXPECTED_31_SYMBOLS)} OCELOT_1.0 exports "
+            f"(diff={sorted(set(hdr_syms) ^ set(EXPECTED_31_SYMBOLS))})"
         )
 
     # S3: Zero root package manifests outside bindings/{rust,go,python}/ (and bench/adapters/)
@@ -3315,7 +3315,7 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         expanded_raw = expand_local_kernel_includes(fs, ktu, fs.read_text(ktu))
         expanded_nocomment = strip_comments_and_strings(expanded_raw)
         all_ktu_defs = scan_defined_function_names(expanded_nocomment)
-        for abi_collide in sorted(all_ktu_defs & set(EXPECTED_30_SYMBOLS)):
+        for abi_collide in sorted(all_ktu_defs & set(EXPECTED_31_SYMBOLS)):
             errors.append(f"S5: {ktu}: kernel TU defines reserved OCELOT_1.0 ABI symbol {abi_collide!r}")
         exp_pp, _ = strip_disabled_pp_blocks(expanded_nocomment)
         exp_active, _ = strip_dead_runtime_if_blocks(exp_pp)
@@ -3952,7 +3952,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
     )
     files["cmake/ocelot.map"] = (
         "OCELOT_1.0 {\n    global:\n"
-        + "".join(f"        {s};\n" for s in EXPECTED_30_SYMBOLS)
+        + "".join(f"        {s};\n" for s in EXPECTED_31_SYMBOLS)
         + "    local:\n        *;\n};\n"
     )
     files["include/ocelot.h"] = (
@@ -3967,7 +3967,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "typedef struct { unsigned char _b[16]; } ocelot_wire_cont_header_t;\n"
         "typedef char chk[(sizeof(ocelot_config_t) == 128 && "
         "sizeof(ocelot_wire_header_t) == 48 && sizeof(ocelot_wire_cont_header_t) == 16) ? 1 : -1];\n"
-        + "".join(f"OCELOT_API int {s}(int x);\n" for s in EXPECTED_30_SYMBOLS)
+        + "".join(f"OCELOT_API int {s}(int x);\n" for s in EXPECTED_31_SYMBOLS)
         + "#ifdef __cplusplus\n}\n#endif\n#endif\n"
     )
 
@@ -4110,7 +4110,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "return ocelot::run_core(kt); }",
         *(
             f'extern "C" int {sym}(int x) {{ return x + 1; }}'
-            for sym in EXPECTED_30_SYMBOLS
+            for sym in EXPECTED_31_SYMBOLS
             if sym != "ocelot_active_isa"
         ),
     ]

@@ -74,9 +74,9 @@ typedef enum ocelot_status_t {
     OCELOT_CORRUPT             = 16,
     OCELOT_OUT_OF_ORDER        = 17,
     OCELOT_SESSION_MISMATCH    = 18,
-    OCELOT_EXHAUSTED           = 19,
-    OCELOT_MORE_WORK           = 20,
-    OCELOT_STALLED             = 21,
+    OCELOT_EXHAUSTED           = 19, /* All provisioned max_cells received without closing residual */
+    OCELOT_MORE_WORK           = 20, /* pop_budget reached; call step_peel again to resume */
+    OCELOT_STALLED             = 21, /* Peeling stalled beyond profile envelope without progress */
     OCELOT_STATUS_PADDING      = 0x7fffffff
 } ocelot_status_t;
 
@@ -176,7 +176,7 @@ typedef struct ocelot_config_t {
     uint32_t reserved;                /* Must be 0 */
     uint8_t  session_id[16];          /* 128-bit session nonce / salt ID */
     uint8_t  channel_exporter[32];    /* Optional 256-bit authenticated channel exporter (never on wire) */
-    uint8_t  remote_commitment[32];   /* Optional 256-bit authenticated remote set commitment */
+    uint8_t  remote_commitment[32];   /* Optional 256-bit whole-set consistency commitment */
 } ocelot_config_t;
 
 /* Exact 48-byte Frame-0 Session Anchor Wire Header (cell_start == 0) */
@@ -244,6 +244,11 @@ OCELOT_API ocelot_status_t ocelot_encoder_workspace_bytes(
     const ocelot_config_t *config,
     size_t *bytes_out);
 
+/*
+ * Compute exact 64-byte-aligned scratch buffer size in O(1) for `ocelot_encoder_ingest_batch_mt`.
+ * Returns `OCELOT_INVALID_SIZE` if `num_threads == 0` or requested worker slices overflow `size_t`,
+ * and sets `*bytes_out = 0` when `num_threads == 1`.
+ */
 OCELOT_API ocelot_status_t ocelot_encoder_mt_scratch_bytes(
     const ocelot_config_t *config,
     uint32_t num_threads,
@@ -349,9 +354,20 @@ OCELOT_API ocelot_status_t ocelot_decoder_ingest_remote_frame(
     const void *frame,
     size_t frame_bytes);
 
+/*
+ * Attempt 1-RTT Packet-0 reconciliation (PinSketch d <= 32 + coded-cell peeling + S_3 escape).
+ * Returns `OCELOT_OK`, `OCELOT_NEED_MORE`, `OCELOT_CAPACITY`, `OCELOT_CORRUPT`, or terminal
+ * `OCELOT_STALLED` / `OCELOT_EXHAUSTED` when the provisioned cell budget is already spent.
+ */
 OCELOT_API ocelot_status_t ocelot_decoder_try_packet0(
     ocelot_decoder_t *decoder);
 
+/*
+ * Execute up to `pop_budget` bounded candidate-peel / conservative-recovery work units.
+ * Returns `OCELOT_MORE_WORK` when `pop_budget` is reached with queued or paused work remaining;
+ * pass `UINT32_MAX` to drain the current frame to a quiescent status (`OCELOT_OK`, `OCELOT_NEED_MORE`,
+ * `OCELOT_CORRUPT`, `OCELOT_CAPACITY`, `OCELOT_STALLED`, or `OCELOT_EXHAUSTED`).
+ */
 OCELOT_API ocelot_status_t ocelot_decoder_step_peel(
     ocelot_decoder_t *decoder,
     uint32_t pop_budget);

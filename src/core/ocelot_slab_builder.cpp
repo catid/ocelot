@@ -502,6 +502,7 @@ static bool layout_encoder_arena(
         out_enc->key_set.max_keys = cfg->max_keys;
         out_enc->key_set.key_bytes = cfg->key_bytes;
         out_enc->key_set.slot_mask = (ht_cap > 0u) ? (ht_cap - 1u) : 0u;
+        out_enc->key_set.reset_metadata_zero(); /* [R2-P1-01] initialize salt_epoch = 0 before first bump */
     }
     return true;
 }
@@ -682,6 +683,9 @@ ocelot_status_t ocelot_encoder_init(
     size_t arena_bytes,
     ocelot_encoder_t **encoder_out) {
     if (!config || !arena || !encoder_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(config, sizeof(*config), encoder_out, sizeof(*encoder_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
     *encoder_out = nullptr;
     if ((reinterpret_cast<uintptr_t>(arena) & (OCELOT_WORKSPACE_ALIGNMENT - 1u)) != 0u) {
         return OCELOT_UNALIGNED_ARENA;
@@ -695,6 +699,23 @@ ocelot_status_t ocelot_encoder_init(
     const ocelot_status_t sz_st = ocelot_encoder_workspace_bytes(config, &need);
     if (sz_st != OCELOT_OK) return sz_st;
     if (arena_bytes < need) return OCELOT_BUFFER_TOO_SMALL;
+    if (ocelot::spans_overlap(arena, need, config, sizeof(*config)) ||
+        ocelot::spans_overlap(arena, need, encoder_out, sizeof(*encoder_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
+
+    ocelot::OcelotPrfCtx tmp_prf{};
+    ocelot::ocelot_prf_ctx_init(
+        &tmp_prf,
+        config->session_id,
+        config->channel_exporter,
+        config->exporter_bytes,
+        (config->flags & OCELOT_FLAG_PRF_AES128_MMO) ? 1u : 0u,
+        config->key_bytes);
+    uint64_t salt_k0 = 0ULL, salt_k1 = 0ULL;
+    if (!ocelot::ocelot_next_local_hash_salt(salt_k0, salt_k1, &tmp_prf)) {
+        return OCELOT_BAD_STATE;
+    }
 
     ocelot::ArenaSlicer slicer{};
     slicer.init_arena(arena, arena_bytes);
@@ -704,20 +725,15 @@ ocelot_status_t ocelot_encoder_init(
     }
 
     enc->cfg = *config;
+    enc->prf_ctx = tmp_prf;
     enc->kt = kt;
     enc->spec = spec;
+    enc->init_arena_bytes = need;
     enc->init_cell_arena_bytes = static_cast<size_t>(config->max_cells) * spec.ram_cell_stride;
     enc->sched_id = ocelot::ocelot_resolve_schedule(
         static_cast<ocelot_profile_t>(config->profile), config->flags);
-    ocelot::ocelot_prf_ctx_init(
-        &enc->prf_ctx,
-        config->session_id,
-        config->channel_exporter,
-        config->exporter_bytes,
-        (config->flags & OCELOT_FLAG_PRF_AES128_MMO) ? 1u : 0u,
-        config->key_bytes);
 
-    if (!enc->key_set.init_random_salt()) return OCELOT_BAD_STATE;
+    enc->key_set.apply_salt(salt_k0, salt_k1);
     enc->key_set.clear();
     ocelot::zero_encoder_sketch(enc);
     *encoder_out = enc;
@@ -745,28 +761,38 @@ ocelot_status_t ocelot_encoder_reset(
         return OCELOT_INVALID_SIZE;
     }
 
-    encoder->cfg = new_cfg;
-    encoder->kt = new_kt;
-    encoder->spec = new_spec;
-    encoder->sched_id = ocelot::ocelot_resolve_schedule(
-        static_cast<ocelot_profile_t>(new_cfg.profile), new_cfg.flags);
+    /* Transactional preflight: draw fresh salt / compact retained index BEFORE mutating live encoder [R2-P1-02, R2-P2-01, N5] */
+    ocelot::OcelotPrfCtx new_prf{};
     ocelot::ocelot_prf_ctx_init(
-        &encoder->prf_ctx,
+        &new_prf,
         new_cfg.session_id,
         new_cfg.channel_exporter,
         new_cfg.exporter_bytes,
         (new_cfg.flags & OCELOT_FLAG_PRF_AES128_MMO) ? 1u : 0u,
         new_cfg.key_bytes);
+    uint64_t new_k0 = 0ULL, new_k1 = 0ULL;
+    if (keep_keys == 0u) {
+        if (!ocelot::ocelot_next_local_hash_salt(new_k0, new_k1, &new_prf)) {
+            return OCELOT_BAD_STATE;
+        }
+    } else if (encoder->key_set.tombstones > 0u) {
+        if (!encoder->key_set.reindex_retained()) {
+            return OCELOT_CORRUPT;
+        }
+    }
+
+    encoder->cfg = new_cfg;
+    encoder->prf_ctx = new_prf;
+    encoder->kt = new_kt;
+    encoder->spec = new_spec;
+    encoder->sched_id = ocelot::ocelot_resolve_schedule(
+        static_cast<ocelot_profile_t>(new_cfg.profile), new_cfg.flags);
 
     ocelot::zero_encoder_sketch(encoder);
     if (keep_keys == 0u) {
-        if (!encoder->key_set.init_random_salt()) return OCELOT_BAD_STATE;
+        encoder->key_set.apply_salt(new_k0, new_k1);
         encoder->key_set.clear();
         return OCELOT_OK;
-    }
-
-    if (encoder->key_set.tombstones > 0u) {
-        (void)encoder->key_set.reindex_retained();
     }
     if (encoder->key_set.num_keys > 0u) {
         ocelot::ocelot_accum_keys_into_sketch(
@@ -798,21 +824,32 @@ ocelot_status_t ocelot_encoder_ingest_batch(
     if (!encoder) return OCELOT_INVALID_INPUT;
     if (key_count == 0u) return OCELOT_OK;
     if (!keys) return OCELOT_INVALID_INPUT;
+    const uint32_t kb = encoder->cfg.key_bytes;
+    size_t key_span_bytes = 0u;
+    if (!ocelot::ArenaSlicer::mul_checked(key_count, kb, key_span_bytes)) {
+        return OCELOT_INVALID_SIZE;
+    }
+    if (ocelot::spans_overlap(keys, key_span_bytes, encoder, encoder->init_arena_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
+    const void* accum_src = keys;
     if (encoder->cfg.max_keys > 0u) {
         if (key_count > encoder->cfg.max_keys - encoder->key_set.num_keys) {
             return OCELOT_CAPACITY;
         }
         const uint8_t* ptr = static_cast<const uint8_t*>(keys);
-        const uint32_t kb = encoder->cfg.key_bytes;
         const uint32_t prev_num = encoder->key_set.num_keys;
         for (size_t i = 0; i < key_count; ++i) {
             const ocelot_status_t ins = encoder->key_set.insert(ptr + i * kb);
             if (ins != OCELOT_OK) {
                 encoder->key_set.num_keys = prev_num;
-                (void)encoder->key_set.reindex_retained();
+                const bool r_ok = encoder->key_set.reindex_retained();
+                if (!r_ok && ins != OCELOT_CAPACITY) return OCELOT_CORRUPT;
                 return ins;
             }
         }
+        /* Accumulate from pinned key_store copy to prevent concurrent buffer TOCTOU [Fable N9] */
+        accum_src = encoder->key_set.key_store + static_cast<size_t>(prev_num) * kb;
     }
 
     ocelot::ocelot_accum_keys_into_sketch(
@@ -822,7 +859,7 @@ ocelot_status_t ocelot_encoder_ingest_batch(
         encoder->cfg.flags,
         encoder->sched_id,
         encoder->cfg.max_cells,
-        keys,
+        accum_src,
         key_count,
         +1,
         encoder->cells,
@@ -883,23 +920,37 @@ ocelot_status_t ocelot_encoder_ingest_batch_mt(
     }
 
     const uint8_t* ptr = static_cast<const uint8_t*>(keys);
+    const uint32_t kb = encoder->cfg.key_bytes;
+    size_t key_span_bytes = 0u;
+    if (!ocelot::ArenaSlicer::mul_checked(key_count, kb, key_span_bytes)) {
+        return OCELOT_INVALID_SIZE;
+    }
+    size_t used_scratch_bytes = 0u;
+    if (!slicer.finish_bytes(used_scratch_bytes)) return OCELOT_BUFFER_TOO_SMALL;
+    if (ocelot::spans_overlap(mt_scratch, used_scratch_bytes, encoder, encoder->init_arena_bytes) ||
+        ocelot::spans_overlap(mt_scratch, used_scratch_bytes, keys, key_span_bytes) ||
+        ocelot::spans_overlap(keys, key_span_bytes, encoder, encoder->init_arena_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
     const uint32_t prev_num = encoder->key_set.num_keys;
+    const uint8_t* accum_ptr = ptr;
     if (encoder->cfg.max_keys > 0u) {
         if (key_count > encoder->cfg.max_keys - encoder->key_set.num_keys) {
             return OCELOT_CAPACITY;
         }
-        const uint32_t kb = encoder->cfg.key_bytes;
         for (size_t i = 0; i < key_count; ++i) {
             const ocelot_status_t ins = encoder->key_set.insert(ptr + i * kb);
             if (ins != OCELOT_OK) {
                 encoder->key_set.num_keys = prev_num;
-                (void)encoder->key_set.reindex_retained();
+                const bool r_ok = encoder->key_set.reindex_retained();
+                if (!r_ok && ins != OCELOT_CAPACITY) return OCELOT_CORRUPT;
                 return ins;
             }
         }
+        accum_ptr = encoder->key_set.key_store + static_cast<size_t>(prev_num) * kb;
     }
 
-    ocelot::MtIngestTaskCtx task{encoder, ptr, key_count, workers, eff_threads, 0u, 0u, 0u, 0u};
+    ocelot::MtIngestTaskCtx task{encoder, accum_ptr, key_count, workers, eff_threads, 0u, 0u, 0u, 0u};
     thread_fn(pool_ctx, eff_threads, ocelot::mt_ingest_worker_cb, &task);
 
     bool all_ok = (__atomic_load_n(&task.bad_callback, __ATOMIC_ACQUIRE) == 0u) &&
@@ -919,7 +970,7 @@ ocelot_status_t ocelot_encoder_ingest_batch_mt(
                 encoder->cfg.flags,
                 encoder->sched_id,
                 encoder->cfg.max_cells,
-                ptr + task.worker0_start * encoder->cfg.key_bytes,
+                accum_ptr + task.worker0_start * encoder->cfg.key_bytes,
                 task.worker0_cnt,
                 -1,
                 encoder->cells,
@@ -933,7 +984,7 @@ ocelot_status_t ocelot_encoder_ingest_batch_mt(
         }
         if (encoder->cfg.max_keys > 0u) {
             encoder->key_set.num_keys = prev_num;
-            (void)encoder->key_set.reindex_retained();
+            if (!encoder->key_set.reindex_retained()) return OCELOT_CORRUPT;
         }
         return OCELOT_BAD_STATE;
     }
@@ -962,6 +1013,7 @@ ocelot_status_t ocelot_encoder_ingest_batch_mt(
 
 ocelot_status_t ocelot_encoder_add_key(ocelot_encoder_t *encoder, const void *key) {
     if (!encoder || !key) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(key, encoder->cfg.key_bytes, encoder, encoder->init_arena_bytes)) return OCELOT_INVALID_INPUT;
     if (encoder->cfg.max_keys > 0u) {
         const ocelot_status_t ins = encoder->key_set.insert(static_cast<const uint8_t*>(key));
         if (ins != OCELOT_OK) return ins;
@@ -990,6 +1042,7 @@ ocelot_status_t ocelot_encoder_add_key(ocelot_encoder_t *encoder, const void *ke
 
 ocelot_status_t ocelot_encoder_remove_key(ocelot_encoder_t *encoder, const void *key) {
     if (!encoder || !key) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(key, encoder->cfg.key_bytes, encoder, encoder->init_arena_bytes)) return OCELOT_INVALID_INPUT;
     if (encoder->cfg.max_keys > 0u) {
         const ocelot_status_t er = encoder->key_set.erase(static_cast<const uint8_t*>(key));
         if (er != OCELOT_OK) return er;
@@ -1048,7 +1101,8 @@ ocelot_status_t ocelot_encoder_merge_partial(ocelot_encoder_t *dst, const ocelot
                 dst->key_set.insert(src->key_set.key_store + static_cast<size_t>(i) * kb);
             if (ins != OCELOT_OK) {
                 dst->key_set.num_keys = prev_num;
-                (void)dst->key_set.reindex_retained();
+                const bool r_ok = dst->key_set.reindex_retained();
+                if (!r_ok && ins != OCELOT_CAPACITY) return OCELOT_CORRUPT;
                 return ins;
             }
         }
@@ -1080,6 +1134,9 @@ ocelot_status_t ocelot_encoder_emit_cells(
     size_t dst_bytes,
     size_t *written_out) {
     if (!encoder || !dst || !written_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(written_out, sizeof(*written_out), encoder, encoder->init_arena_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
     *written_out = 0u;
     if (cell_count == 0u) return OCELOT_INVALID_SIZE;
     if (cell_start >= encoder->cfg.max_cells ||
@@ -1100,6 +1157,10 @@ ocelot_status_t ocelot_encoder_emit_cells(
         &frame_bytes);
     if (bst != OCELOT_OK) return bst;
     if (dst_bytes < frame_bytes) return OCELOT_BUFFER_TOO_SMALL;
+    if (ocelot::spans_overlap(dst, frame_bytes, encoder, encoder->init_arena_bytes) ||
+        ocelot::spans_overlap(dst, frame_bytes, written_out, sizeof(*written_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
 
     uint8_t* out = static_cast<uint8_t*>(dst);
     ocelot_wire_header_t hdr{};

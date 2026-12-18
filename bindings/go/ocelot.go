@@ -3,18 +3,38 @@ package ocelot
 
 /*
 #cgo CFLAGS: -std=c99 -I${SRCDIR}/../../include -DOCELOT_STATIC=1
-#cgo LDFLAGS: ${SRCDIR}/native/libocelot.a -lstdc++ -lpthread
+#cgo !windows LDFLAGS: ${SRCDIR}/native/libocelot.a -lstdc++ -lpthread
+#cgo windows LDFLAGS: ${SRCDIR}/native/libocelot.a -lstdc++ -lpthread -lbcrypt
 
 #define _POSIX_C_SOURCE 200112L
 #include <ocelot.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 
 static void *ocelot_go_alloc_aligned(size_t align, size_t bytes) {
     void *ptr = NULL;
     if (bytes < align) bytes = align;
-    if (posix_memalign(&ptr, align, bytes) != 0) return NULL;
+#ifdef _WIN32
+    ptr = _aligned_malloc(bytes, align);
+    if (!ptr) return NULL;
+#else
+    if (posix_memalign(&ptr, align, bytes) != 0 || !ptr) return NULL;
+#endif
+    memset(ptr, 0, bytes);
     return ptr;
+}
+
+static void ocelot_go_free_aligned(void *ptr) {
+    if (!ptr) return;
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
 }
 
 typedef struct ocelot_go_mt_pool_s ocelot_go_mt_pool_t;
@@ -608,7 +628,7 @@ func (st *mtScratchState) close() {
 		st.pool = nil
 	}
 	if st.arena != nil {
-		C.free(st.arena)
+		C.ocelot_go_free_aligned(st.arena)
 		st.arena = nil
 	}
 	st.arenaBytes = 0
@@ -666,7 +686,7 @@ func newMtScratchFromBytes(total C.size_t, maxThreads uint32) (*MtScratch, error
 	}
 	pool := C.ocelot_go_mt_pool_new(C.uint32_t(maxThreads))
 	if pool == nil {
-		C.free(arena)
+		C.ocelot_go_free_aligned(arena)
 		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
 	}
 	st := &mtScratchState{
@@ -748,7 +768,7 @@ func (st *encoderState) close() {
 		st.mtScratch = nil
 	}
 	if st.arena != nil {
-		C.free(st.arena)
+		C.ocelot_go_free_aligned(st.arena)
 		st.arena = nil
 	}
 	st.handle = nil
@@ -827,7 +847,7 @@ func NewEncoder(cfg Config) (*Encoder, error) {
 	}
 	var enc *C.ocelot_encoder_t
 	if err := checkStatus(C.ocelot_encoder_init(&raw, arena, ws, &enc)); err != nil {
-		C.free(arena)
+		C.ocelot_go_free_aligned(arena)
 		return nil, err
 	}
 	st := &encoderState{handle: enc, arena: arena, wsBytes: ws, mtUnitBytes: mtUnit, cfg: cfg}
@@ -1184,7 +1204,7 @@ func (st *decoderState) close() {
 	}
 	st.closed = true
 	if st.arena != nil {
-		C.free(st.arena)
+		C.ocelot_go_free_aligned(st.arena)
 		st.arena = nil
 	}
 	st.handle = nil
@@ -1225,7 +1245,7 @@ func NewDecoder(cfg Config) (*Decoder, error) {
 	}
 	var dec *C.ocelot_decoder_t
 	if err := checkStatus(C.ocelot_decoder_init(&raw, arena, ws, &dec)); err != nil {
-		C.free(arena)
+		C.ocelot_go_free_aligned(arena)
 		return nil, err
 	}
 	st := &decoderState{handle: dec, arena: arena, cfg: cfg}
@@ -1333,6 +1353,8 @@ func (d *Decoder) TryPacket0() (DecodeProgress, error) {
 	switch rc {
 	case C.OCELOT_OK:
 		return ProgressSolved, nil
+	case C.OCELOT_STALLED:
+		return ProgressStalled, nil
 	case C.OCELOT_NEED_MORE, C.OCELOT_INCOMPLETE:
 		return ProgressNeedMore, nil
 	default:

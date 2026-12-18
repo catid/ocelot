@@ -8,6 +8,7 @@ project(ocelot
 option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with OCELOT_1.0 version script" ON)
 option(OCELOT_BUILD_TESTS "Build C99 ABI & C++20 unit/differential test suite" ON)
 option(OCELOT_BUILD_BENCH "Build native OCELOT01 JSONL benchmark adapter (requires OpenSSL libcrypto)" OFF)
+option(OCELOT_BUILD_FUZZERS "Build Clang libFuzzer wire and API harness" OFF)
 option(OCELOT_ENABLE_PGO "Enable Profile-Guided Optimization (OFF by default per AGENTS.md)" OFF)
 option(OCELOT_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
 
@@ -247,3 +248,75 @@ if(OCELOT_BUILD_BENCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/adapters/ben
     endif()
     target_link_libraries(ocelot-bench-ocelot PRIVATE ocelot::ocelot OpenSSL::Crypto Threads::Threads)
 endif()
+
+if(OCELOT_BUILD_FUZZERS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_ocelot_wire_and_api.cpp")
+    find_package(Threads REQUIRED)
+    add_executable(fuzz_ocelot_wire_and_api fuzz/fuzz_ocelot_wire_and_api.cpp)
+    target_compile_options(fuzz_ocelot_wire_and_api PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer)
+    target_link_options(fuzz_ocelot_wire_and_api PRIVATE -fsanitize=fuzzer)
+    target_link_libraries(fuzz_ocelot_wire_and_api PRIVATE ocelot::ocelot Threads::Threads)
+endif()
+
+# Installation, pkg-config (ocelot.pc), and CMake package config (ocelot::ocelot / ocelot::ocelot_shared)
+set(OCELOT_INSTALL_INCLUDEDIR "include")
+if(DEFINED CMAKE_INSTALL_LIBDIR AND NOT "${CMAKE_INSTALL_LIBDIR}" STREQUAL "")
+    set(OCELOT_INSTALL_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+else()
+    set(OCELOT_INSTALL_LIBDIR "lib")
+endif()
+
+set(OCELOT_INSTALL_TARGETS ocelot)
+set(OCELOT_PC_LIBNAME "ocelot_static")
+if(TARGET ocelot_shared)
+    list(APPEND OCELOT_INSTALL_TARGETS ocelot_shared)
+    set(OCELOT_PC_LIBNAME "ocelot")
+endif()
+
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
+    set(OCELOT_PC_LIBS_PRIVATE "-lstdc++ -lbcrypt")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(OCELOT_PC_LIBS_PRIVATE "-lc++ -lpthread")
+else()
+    set(OCELOT_PC_LIBS_PRIVATE "-lstdc++ -lpthread")
+endif()
+
+install(TARGETS ${OCELOT_INSTALL_TARGETS}
+    EXPORT ocelotTargets
+    ARCHIVE DESTINATION "${OCELOT_INSTALL_LIBDIR}"
+    LIBRARY DESTINATION "${OCELOT_INSTALL_LIBDIR}"
+    RUNTIME DESTINATION "bin"
+)
+
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/ocelot.h"
+    DESTINATION "${OCELOT_INSTALL_INCLUDEDIR}"
+)
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ocelot.pc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/ocelot.pc"
+    @ONLY
+)
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ocelotConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/ocelotConfig.cmake"
+    @ONLY
+)
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ocelotConfigVersion.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/ocelotConfigVersion.cmake"
+    @ONLY
+)
+
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ocelot.pc"
+    DESTINATION "${OCELOT_INSTALL_LIBDIR}/pkgconfig"
+)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/ocelotConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/ocelotConfigVersion.cmake"
+    DESTINATION "${OCELOT_INSTALL_LIBDIR}/cmake/ocelot"
+)
+install(EXPORT ocelotTargets
+    FILE ocelotTargets.cmake
+    NAMESPACE ocelot::
+    DESTINATION "${OCELOT_INSTALL_LIBDIR}/cmake/ocelot"
+)

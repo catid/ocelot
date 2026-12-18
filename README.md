@@ -220,7 +220,7 @@ int main(void) {
 
 ## Multi-Language Bindings (Rust, Go, Python)
 
-All language bindings live strictly inside `bindings/{rust,go,python}/` (zero manifests in the repository root) and bind all `30` `OCELOT_1.0` C99 symbols:
+All language bindings live strictly inside `bindings/{rust,go,python}/` (zero manifests in the repository root) and bind all `31` `OCELOT_1.0` C99 symbols:
 
 | Language | Path | Build, Test & Demo |
 | :--- | :--- | :--- |

@@ -1,0 +1,165 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  source-gates:
+    name: Spec Anchor & Source Reachability Gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run verify_perf_gates.py (--self-test --check-source) & Math Lint
+        run: |
+          python3 -B -W error scripts/verify_perf_gates.py --self-test --check-source .
+          python3 -B -O -W error scripts/verify_perf_gates.py --self-test --check-source .
+          python3 -B bench/scripts/verify_github_math.py --offline README.md BENCHMARKS.md math.md math_details.md code_math.md docs/math
+
+  build-test-audit:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64 (GCC Release + Shared + ISA Audit)
+            os: ubuntu-24.04
+            cc: gcc
+            cxx: g++
+            audit_elf: true
+          - name: Linux x86-64 (Clang Release + Shared + ISA Audit)
+            os: ubuntu-24.04
+            cc: clang
+            cxx: clang++
+            audit_elf: true
+          - name: Linux ARM64 (GCC Release, NEON)
+            os: ubuntu-24.04-arm
+            cc: gcc
+            cxx: g++
+            audit_elf: false
+          - name: macOS ARM64 (Apple Clang Release, NEON)
+            os: macos-15
+            cc: clang
+            cxx: clang++
+            audit_elf: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build Release
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -S . -B build -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DOCELOT_BUILD_SHARED=ON             -DOCELOT_BUILD_TESTS=ON             -DOCELOT_BUILD_BENCH=OFF             -DOCELOT_ENABLE_PGO=OFF             -DOCELOT_WARNINGS_AS_ERRORS=ON
+          cmake --build build -j
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
+      - name: Audit x86-64 ISA Isolation & 31-Symbol OCELOT_1.0 ABI
+        if: ${{ matrix.audit_elf }}
+        run: |
+          python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs
+      - name: Verify Relocated CMake Install, pkg-config & find_package(ocelot)
+        if: ${{ matrix.audit_elf }}
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake --install build --prefix "${RUNNER_TEMP}/ocelot-prefix"
+          PKG_CONFIG_PATH="${RUNNER_TEMP}/ocelot-prefix/lib/pkgconfig" pkg-config --modversion ocelot
+          mkdir -p "${RUNNER_TEMP}/ocelot-consumer"
+          printf '#include <ocelot.h>\nint main(void){return ocelot_api_version() == OCELOT_API_VERSION ? 0 : 1;}\n' > "${RUNNER_TEMP}/ocelot-consumer/main.c"
+          ${CC} -std=c99 "${RUNNER_TEMP}/ocelot-consumer/main.c" $(PKG_CONFIG_PATH="${RUNNER_TEMP}/ocelot-prefix/lib/pkgconfig" pkg-config --cflags --libs ocelot) -Wl,-rpath,"${RUNNER_TEMP}/ocelot-prefix/lib" -o "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
+          "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
+          printf 'cmake_minimum_required(VERSION 3.22)\nproject(ocelot_consumer C)\nfind_package(ocelot CONFIG REQUIRED)\nadd_executable(app main.c)\ntarget_link_libraries(app PRIVATE ocelot::ocelot_shared)\n' > "${RUNNER_TEMP}/ocelot-consumer/CMakeLists.txt"
+          cmake -S "${RUNNER_TEMP}/ocelot-consumer" -B "${RUNNER_TEMP}/ocelot-consumer/build" -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/ocelot-prefix"
+          cmake --build "${RUNNER_TEMP}/ocelot-consumer/build"
+          "${RUNNER_TEMP}/ocelot-consumer/build/app" 
+
+  sanitizers:
+    name: Linux x86-64 (Clang ASan + UBSan + LSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure, Build & Test (ASan + UBSan)
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S . -B build-asan -G Ninja             -DCMAKE_BUILD_TYPE=RelWithDebInfo             -DOCELOT_BUILD_SHARED=ON             -DOCELOT_BUILD_TESTS=ON             -DOCELOT_WARNINGS_AS_ERRORS=ON             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan -j
+          ctest --test-dir build-asan --output-on-failure
+      - name: Build & Smoke-Run libFuzzer Harness (ASan + UBSan)
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOCELOT_BUILD_SHARED=OFF -DOCELOT_BUILD_TESTS=OFF -DOCELOT_BUILD_FUZZERS=ON -DOCELOT_WARNINGS_AS_ERRORS=ON -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-fuzz -j
+          ./build-fuzz/fuzz_ocelot_wire_and_api -max_total_time=10 -print_final_stats=1
+
+  bindings:
+    name: Language Bindings (Rust, Go, Python)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: bindings/go/go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test Rust Bindings
+        working-directory: bindings/rust
+        run: cargo test --workspace --release
+      - name: Test Go Bindings (-race, cgocheck2)
+        working-directory: bindings/go
+        run: |
+          ./build_native.sh
+          go vet ./...
+          GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
+      - name: Test Python Bindings
+        run: |
+          python3 -m pip install --upgrade pip pytest setuptools wheel
+          python3 -m pip install --no-build-isolation ./bindings/python
+          python3 -B -m pytest bindings/python/tests
+          python3 -B -O -m pytest bindings/python/tests
+          python3 -B bindings/python/demo.py
+
+  lean-proofs:
+    name: Lean 4 Zero-Mathlib Proofs (proofs/ocelot_bounds)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan & Verify OcelotBounds + AxiomAudit
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+      - name: Build & Run AxiomAudit.lean
+        working-directory: proofs/ocelot_bounds
+        run: |
+          lake build
+          lake env lean AxiomAudit.lean
+          lake env lean Solution.lean

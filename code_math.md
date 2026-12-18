@@ -8,7 +8,7 @@ This reference links every mathematical object, `.rodata` lookup table, wire byt
 
 | Mathematical / Wire Concept | Source Symbol (`include/ocelot.h`) | Value / Layout |
 | :--- | :--- | :--- |
-| Public ABI surface | `cmake/ocelot.map` (`OCELOT_1.0`) | Exact `30` C99 exported functions (`sizeof(ocelot_config_t) == 128`) |
+| Public ABI surface | `cmake/ocelot.map` (`OCELOT_1.0`) | Exact `31` C99 exported functions (`sizeof(ocelot_config_t) == 128`) |
 | Arena alignment | `OCELOT_WORKSPACE_ALIGNMENT` | `64` bytes (`ArenaSlicer` in `src/core/ocelot_core_internal.hpp`) |
 | Anchor frame magic & size | `OCELOT_WIRE_MAGIC_ANCHOR`, `OCELOT_WIRE_HEADER_BYTES` | `0x314C434F` (`"OCL1"` LE), `48 B` fixed header |
 | Continuation frame magic & size | `OCELOT_WIRE_MAGIC_CONT`, `OCELOT_WIRE_CONT_HEADER_BYTES` | `0x434C434F` (`"OCLC"` LE), `16 B` fixed header |

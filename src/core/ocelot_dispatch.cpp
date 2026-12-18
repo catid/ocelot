@@ -7,7 +7,12 @@
  */
 
 #include "ocelot_core_internal.hpp"
-#include <stdlib.h>
+#if !(defined(__wasm__) && !defined(__wasi__) && !defined(__EMSCRIPTEN__))
+#  define OCELOT_HAS_STDLIB_ENV 1
+#  include <stdlib.h>
+#else
+#  define OCELOT_HAS_STDLIB_ENV 0
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #  if defined(_MSC_VER)
@@ -27,16 +32,20 @@
 #  include <sys/sysctl.h>
 #endif
 
-#if defined(__linux__)
+#if !defined(_WIN32) && !defined(__wasm__) && !defined(__wasi__) && !defined(__EMSCRIPTEN__) && \
+    (defined(__unix__) || defined(__unix) || defined(__APPLE__))
+#  define OCELOT_HAS_POSIX_FORK 1
 #  include <errno.h>
 #  include <fcntl.h>
+#  include <pthread.h>
+#  include <time.h>
+#  include <unistd.h>
+#else
+#  define OCELOT_HAS_POSIX_FORK 0
+#endif
+
+#if defined(__linux__)
 #  include <sys/random.h>
-#  include <time.h>
-#  include <unistd.h>
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-#  include <stdlib.h>
-#  include <time.h>
-#  include <unistd.h>
 #elif defined(__wasi__)
 #  include <wasi/api.h>
 #elif defined(__EMSCRIPTEN__)
@@ -60,27 +69,60 @@ static inline void spin_pause() noexcept {
 #endif
 }
 
-static inline uint32_t current_process_token() noexcept {
-#if defined(_WIN32) || defined(__wasi__) || defined(__EMSCRIPTEN__)
-    return 1u;
+static uint64_t g_dispatch_lock_epoch = 0ULL;
+static uint64_t g_salt_lock_epoch     = 0ULL;
+
+#if OCELOT_HAS_POSIX_FORK
+static uint64_t g_fork_epoch   = 1ULL;
+static uint32_t g_atfork_state = 0u; /* 0 = uninit, 1 = registering, 2 = registered */
+
+/*
+ * Child fork handler: executes in the single surviving child thread immediately after fork()
+ * (independent of numeric getpid(), immune to PID reuse and PID-namespace aliasing [R2-P1-04]!).
+ * Advances `g_fork_epoch` and clears any inherited spinlocks held by non-surviving parent threads.
+ */
+static void ocelot_atfork_child_handler() noexcept {
+    (void)__atomic_add_fetch(&g_fork_epoch, 1ULL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_dispatch_lock_epoch, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_salt_lock_epoch, 0ULL, __ATOMIC_RELEASE);
+}
+
+static inline void ensure_atfork_registered() noexcept {
+    uint32_t st = __atomic_load_n(&g_atfork_state, __ATOMIC_ACQUIRE);
+    if (st == 2u) return;
+    uint32_t expected = 0u;
+    if (__atomic_compare_exchange_n(
+            &g_atfork_state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        (void)pthread_atfork(nullptr, nullptr, ocelot_atfork_child_handler);
+        __atomic_store_n(&g_atfork_state, 2u, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_load_n(&g_atfork_state, __ATOMIC_ACQUIRE) != 2u) {
+        spin_pause();
+    }
+}
+#endif
+
+static inline uint64_t current_fork_epoch() noexcept {
+#if OCELOT_HAS_POSIX_FORK
+    ensure_atfork_registered();
+    const uint64_t e = __atomic_load_n(&g_fork_epoch, __ATOMIC_ACQUIRE);
+    return (e != 0ULL) ? e : 1ULL;
 #else
-    const uint32_t p = static_cast<uint32_t>(getpid());
-    return (p != 0u) ? p : 1u;
+    return 1ULL;
 #endif
 }
 
 /*
- * Fork-safe PID-tagged spinlock (`0` = unlocked, else owner `pid` token).
- * If a parent process forked while another thread held `lock_var == parent_pid`,
- * `cur_pid != parent_pid` in the child steals ownership cleanly instead of spinning
- * forever on a non-existent thread, while same-PID child threads still serialize!
+ * Fork-epoch-tagged spinlock (`0` = unlocked, else owner `fork_epoch` >= 1).
+ * Immune to numeric PID aliasing across intermediate forks or PID namespaces [R2-P1-04].
  */
-static inline void acquire_pid_spinlock(uint32_t* lock_var, uint32_t cur_pid) noexcept {
+static inline void acquire_epoch_spinlock(uint64_t* lock_var, uint64_t cur_epoch) noexcept {
     for (;;) {
-        uint32_t cur = __atomic_load_n(lock_var, __ATOMIC_ACQUIRE);
-        if (cur == 0u || cur != cur_pid) {
+        uint64_t cur = __atomic_load_n(lock_var, __ATOMIC_ACQUIRE);
+        if (cur == 0ULL || cur != cur_epoch) {
             if (__atomic_compare_exchange_n(
-                    lock_var, &cur, cur_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    lock_var, &cur, cur_epoch, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 return;
             }
         }
@@ -88,11 +130,9 @@ static inline void acquire_pid_spinlock(uint32_t* lock_var, uint32_t cur_pid) no
     }
 }
 
-static inline void release_pid_spinlock(uint32_t* lock_var) noexcept {
-    __atomic_store_n(lock_var, 0u, __ATOMIC_RELEASE);
+static inline void release_epoch_spinlock(uint64_t* lock_var) noexcept {
+    __atomic_store_n(lock_var, 0ULL, __ATOMIC_RELEASE);
 }
-
-static uint32_t g_dispatch_lock = 0u;
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 static inline uint64_t xgetbv_u64(uint32_t idx) noexcept {
@@ -183,13 +223,13 @@ static uint32_t g_x86_caps_cache = 0u;
     uint32_t cached = __atomic_load_n(&g_x86_caps_cache, __ATOMIC_ACQUIRE);
     if ((cached & kCapInitDone) != 0u) return cached;
 
-    acquire_pid_spinlock(&g_dispatch_lock, current_process_token());
+    acquire_epoch_spinlock(&g_dispatch_lock_epoch, current_fork_epoch());
     cached = __atomic_load_n(&g_x86_caps_cache, __ATOMIC_RELAXED);
     if ((cached & kCapInitDone) == 0u) {
         cached = compute_x86_caps_raw();
         __atomic_store_n(&g_x86_caps_cache, cached, __ATOMIC_RELEASE);
     }
-    release_pid_spinlock(&g_dispatch_lock);
+    release_epoch_spinlock(&g_dispatch_lock_epoch);
     return cached;
 }
 #endif
@@ -220,14 +260,14 @@ static bool detect_arm64_pmull_aes_once() noexcept {
     uint32_t cached = __atomic_load_n(&g_arm64_caps_cache, __ATOMIC_ACQUIRE);
     if ((cached & 1u) != 0u) return (cached & 2u) != 0u;
 
-    acquire_pid_spinlock(&g_dispatch_lock, current_process_token());
+    acquire_epoch_spinlock(&g_dispatch_lock_epoch, current_fork_epoch());
     cached = __atomic_load_n(&g_arm64_caps_cache, __ATOMIC_RELAXED);
     if ((cached & 1u) == 0u) {
         const bool ok = compute_arm64_pmull_aes_raw();
         cached = 1u | (ok ? 2u : 0u);
         __atomic_store_n(&g_arm64_caps_cache, cached, __ATOMIC_RELEASE);
     }
-    release_pid_spinlock(&g_dispatch_lock);
+    release_epoch_spinlock(&g_dispatch_lock_epoch);
     return (cached & 2u) != 0u;
 }
 #endif
@@ -241,6 +281,7 @@ static ocelot_isa_t parse_env_isa_locked() noexcept {
         return static_cast<ocelot_isa_t>(cached & 0xFFu);
     }
     ocelot_isa_t parsed = OCELOT_ISA_AUTO;
+#if OCELOT_HAS_STDLIB_ENV
     const char* env = getenv("OCELOT_FORCE_ISA");
     if (env && env[0]) {
         char* end = nullptr;
@@ -249,6 +290,7 @@ static ocelot_isa_t parse_env_isa_locked() noexcept {
             parsed = static_cast<ocelot_isa_t>(v);
         }
     }
+#endif
     __atomic_store_n(&g_env_isa_cache, 0x100u | static_cast<uint32_t>(parsed), __ATOMIC_RELEASE);
     return parsed;
 }
@@ -379,19 +421,44 @@ static const OcelotKernelTable* try_get_compiled_isa_unlocked(
 static const OcelotKernelTable* g_auto_kt_cache = nullptr;
 static uint32_t g_auto_status_cache = 0u; /* bit 8 = init, bits 0..7 = ocelot_status_t */
 
-/* Fork-safe per-process CSPRNG base secret for internal ArenaKeySet tables [C1, P1-05, P1-06] */
-static uint32_t g_salt_lock      = 0u;
-static uint32_t g_salt_ready_pid = 0u;
-static uint32_t g_salt_entropy_ok = 0u;
-static uint64_t g_salt_base_k0   = 0ULL;
-static uint64_t g_salt_base_k1   = 0ULL;
-static uint64_t g_salt_seq       = 0ULL;
+/* Fork-epoch-safe per-process CSPRNG base secret for internal ArenaKeySet tables [C1, R2-P1-04, N4] */
+static uint64_t g_salt_ready_epoch = 0ULL;
+static uint64_t g_salt_base_k0     = 0ULL;
+static uint64_t g_salt_base_k1     = 0ULL;
+static uint64_t g_salt_seq         = 0ULL;
 
 static inline uint64_t mix64_salt(uint64_t z) noexcept {
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     return z ^ (z >> 31);
 }
+
+#if OCELOT_HAS_POSIX_FORK && !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
+static size_t fill_from_dev_urandom(uint8_t* dst, size_t need) noexcept {
+    int fd = -1;
+    for (;;) {
+#ifdef O_CLOEXEC
+        fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+#else
+        fd = open("/dev/urandom", O_RDONLY);
+#endif
+        if (fd >= 0 || errno != EINTR) break;
+    }
+    if (fd < 0) return 0u;
+    size_t got = 0u;
+    while (got < need) {
+        const ssize_t nr = read(fd, dst + got, need - got);
+        if (nr > 0) {
+            got += static_cast<size_t>(nr);
+            continue;
+        }
+        if (nr < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(fd);
+    return got;
+}
+#endif
 
 static bool fill_os_csprng_16b(uint8_t out[16], uint64_t& out_time_mix) noexcept {
     out_time_mix = 0x243F6A8885A308D3ULL;
@@ -407,19 +474,7 @@ static bool fill_os_csprng_16b(uint8_t out[16], uint64_t& out_time_mix) noexcept
         break;
     }
     if (filled < 16u) {
-        const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            while (filled < 16u) {
-                const ssize_t nr = read(fd, out + filled, 16u - filled);
-                if (nr > 0) {
-                    filled += static_cast<size_t>(nr);
-                    continue;
-                }
-                if (nr < 0 && errno == EINTR) continue;
-                break;
-            }
-            close(fd);
-        }
+        filled += fill_from_dev_urandom(out + filled, 16u - filled);
     }
     struct timespec ts{};
     (void)clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -431,6 +486,11 @@ static bool fill_os_csprng_16b(uint8_t out[16], uint64_t& out_time_mix) noexcept
     arc4random_buf(out, 16u);
     out_time_mix = static_cast<uint64_t>(getpid());
     return true;
+#elif OCELOT_HAS_POSIX_FORK
+    /* Generic POSIX target: checked /dev/urandom entropy provider [R2-P2-07] */
+    const size_t filled = fill_from_dev_urandom(out, 16u);
+    out_time_mix = static_cast<uint64_t>(getpid());
+    return (filled == 16u);
 #elif defined(_WIN32)
     const NTSTATUS rc = BCryptGenRandom(nullptr, out, 16u, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     LARGE_INTEGER qpc{};
@@ -441,49 +501,59 @@ static bool fill_os_csprng_16b(uint8_t out[16], uint64_t& out_time_mix) noexcept
     return (__wasi_random_get(out, 16u) == 0);
 #elif defined(__EMSCRIPTEN__)
     return (getentropy(out, 16u) == 0);
+#elif defined(__wasm__)
+    /* Freestanding wasm32-unknown-unknown (no OS syscall table): deterministic domain-separated seed [N4] */
+    const uint64_t addr_mix = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out));
+    const uint64_t s0 = mix64_salt(addr_mix ^ 0x5741534D33325F30ULL);
+    const uint64_t s1 = mix64_salt((addr_mix + 0x9E3779B97F4A7C15ULL) ^ 0x5741534D33325F31ULL);
+    core_store_le64(out + 0, s0);
+    core_store_le64(out + 8, s1);
+    out_time_mix = addr_mix;
+    return true;
 #else
+    (void)out;
     return false;
 #endif
 }
 
 static bool ensure_local_salt_for_current_process() noexcept {
-    const uint32_t cur_pid = current_process_token();
-    if (__atomic_load_n(&g_salt_ready_pid, __ATOMIC_ACQUIRE) == cur_pid) {
-        return (__atomic_load_n(&g_salt_entropy_ok, __ATOMIC_RELAXED) != 0u);
+    const uint64_t cur_epoch = current_fork_epoch();
+    if (__atomic_load_n(&g_salt_ready_epoch, __ATOMIC_ACQUIRE) == cur_epoch) {
+        return true;
     }
 
-    acquire_pid_spinlock(&g_salt_lock, cur_pid);
-    if (__atomic_load_n(&g_salt_ready_pid, __ATOMIC_RELAXED) != cur_pid) {
-        uint8_t entropy[16] = {};
-        uint64_t t_mix = 0ULL;
-        const bool ok = fill_os_csprng_16b(entropy, t_mix);
-        if (ok) {
-            const uint64_t aslr0 = static_cast<uint64_t>(
-                reinterpret_cast<uintptr_t>(&ensure_local_salt_for_current_process));
-            const uint64_t aslr1 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(entropy));
-            const uint64_t e0 = core_load_le64(entropy + 0) ^
-                                mix64_salt(aslr0 ^ t_mix ^ 0x9E3779B97F4A7C15ULL);
-            const uint64_t e1 = core_load_le64(entropy + 8) ^
-                                mix64_salt(aslr1 ^ (t_mix * 0xBF58476D1CE4E5B9ULL));
-            __atomic_store_n(&g_salt_base_k0, mix64_salt(e0), __ATOMIC_RELAXED);
-            __atomic_store_n(&g_salt_base_k1, mix64_salt(e1 ^ 0x6A09E667F3BCC908ULL), __ATOMIC_RELAXED);
-            __atomic_store_n(&g_salt_seq, 0ULL, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_salt_entropy_ok, 1u, __ATOMIC_RELAXED);
-            __atomic_store_n(&g_salt_ready_pid, cur_pid, __ATOMIC_RELEASE);
-        } else {
-            __atomic_store_n(&g_salt_entropy_ok, 0u, __ATOMIC_RELAXED);
-            release_pid_spinlock(&g_salt_lock);
-            return false;
-        }
+    /* Fetch OS entropy OUTSIDE global spinlock so blocking syscalls never stall threads [Fable N4] */
+    uint8_t entropy[16] = {};
+    uint64_t t_mix = 0ULL;
+    const bool ok = fill_os_csprng_16b(entropy, t_mix);
+    if (!ok) {
+        return (__atomic_load_n(&g_salt_ready_epoch, __ATOMIC_ACQUIRE) == cur_epoch);
     }
-    const bool ready_ok = (__atomic_load_n(&g_salt_entropy_ok, __ATOMIC_RELAXED) != 0u);
-    release_pid_spinlock(&g_salt_lock);
-    return ready_ok;
+
+    acquire_epoch_spinlock(&g_salt_lock_epoch, cur_epoch);
+    if (__atomic_load_n(&g_salt_ready_epoch, __ATOMIC_RELAXED) != cur_epoch) {
+        const uint64_t aslr0 = static_cast<uint64_t>(
+            reinterpret_cast<uintptr_t>(&ensure_local_salt_for_current_process));
+        const uint64_t aslr1 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(entropy));
+        const uint64_t e0 = core_load_le64(entropy + 0) ^
+                            mix64_salt(aslr0 ^ t_mix ^ (cur_epoch * 0x9E3779B97F4A7C15ULL));
+        const uint64_t e1 = core_load_le64(entropy + 8) ^
+                            mix64_salt(aslr1 ^ (t_mix * 0xBF58476D1CE4E5B9ULL) ^ cur_epoch);
+        __atomic_store_n(&g_salt_base_k0, mix64_salt(e0), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_salt_base_k1, mix64_salt(e1 ^ 0x6A09E667F3BCC908ULL), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_salt_seq, 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_salt_ready_epoch, cur_epoch, __ATOMIC_RELEASE);
+    }
+    release_epoch_spinlock(&g_salt_lock_epoch);
+    return true;
 }
 
 } // namespace
 
-bool ocelot_next_local_hash_salt(uint64_t& out_k0, uint64_t& out_k1) noexcept {
+bool ocelot_next_local_hash_salt(
+    uint64_t& out_k0,
+    uint64_t& out_k1,
+    const OcelotPrfCtx* fallback_prf) noexcept {
     if (!ensure_local_salt_for_current_process()) {
         out_k0 = 0ULL;
         out_k1 = 0ULL;
@@ -492,8 +562,13 @@ bool ocelot_next_local_hash_salt(uint64_t& out_k0, uint64_t& out_k1) noexcept {
     const uint64_t seq = __atomic_fetch_add(&g_salt_seq, 1ULL, __ATOMIC_RELAXED) + 1ULL;
     const uint64_t b0 = __atomic_load_n(&g_salt_base_k0, __ATOMIC_RELAXED);
     const uint64_t b1 = __atomic_load_n(&g_salt_base_k1, __ATOMIC_RELAXED);
-    out_k0 = mix64_salt(b0 + seq * 0x9E3779B97F4A7C15ULL);
-    out_k1 = mix64_salt(b1 + seq * 0xBF58476D1CE4E5B9ULL);
+    uint64_t p0 = 0ULL, p1 = 0ULL;
+    if (fallback_prf) {
+        p0 = fallback_prf->sip_item_k0 ^ fallback_prf->sip_mix_k0;
+        p1 = fallback_prf->sip_item_k1 ^ fallback_prf->sip_mix_k1;
+    }
+    out_k0 = mix64_salt((b0 ^ p0) + seq * 0x9E3779B97F4A7C15ULL);
+    out_k1 = mix64_salt((b1 ^ p1) + seq * 0xBF58476D1CE4E5B9ULL);
     return true;
 }
 
@@ -507,7 +582,7 @@ const OcelotKernelTable* ocelot_resolve_kernels(
             return __atomic_load_n(&g_auto_kt_cache, __ATOMIC_RELAXED);
         }
 
-        acquire_pid_spinlock(&g_dispatch_lock, current_process_token());
+        acquire_epoch_spinlock(&g_dispatch_lock_epoch, current_fork_epoch());
         st_cached = __atomic_load_n(&g_auto_status_cache, __ATOMIC_RELAXED);
         if ((st_cached & 0x100u) == 0u) {
             const ocelot_isa_t env_req = parse_env_isa_locked();
@@ -545,7 +620,7 @@ const OcelotKernelTable* ocelot_resolve_kernels(
             __atomic_store_n(&g_auto_status_cache, st_cached, __ATOMIC_RELEASE);
         }
         const OcelotKernelTable* out_kt = __atomic_load_n(&g_auto_kt_cache, __ATOMIC_RELAXED);
-        release_pid_spinlock(&g_dispatch_lock);
+        release_epoch_spinlock(&g_dispatch_lock_epoch);
         if (status_out) *status_out = static_cast<ocelot_status_t>(st_cached & 0xFFu);
         return out_kt;
     }
