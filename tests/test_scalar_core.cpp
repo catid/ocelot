@@ -150,7 +150,7 @@ extern "C" pid_t getpid(void) noexcept {
 static std::atomic<int> g_test_atfork_mode{0};
 static std::atomic<int> g_test_atfork_paused{0};
 static std::atomic<int> g_test_atfork_release{0};
-static void (*g_test_atfork_hook)() = nullptr;
+static std::atomic<int> g_test_atfork_calls{0};
 extern "C" int __register_atfork(
     void (*prepare)(void),
     void (*parent)(void),
@@ -174,6 +174,7 @@ extern "C" int pthread_atfork(
     void (*prepare)(void),
     void (*parent)(void),
     void (*child)(void)) noexcept {
+    g_test_atfork_calls.fetch_add(1, std::memory_order_acq_rel);
     const int mode = g_test_atfork_mode.load(std::memory_order_acquire);
     if (mode == 1) {
         return ENOMEM;
@@ -192,13 +193,6 @@ extern "C" int pthread_atfork(
             usleep(500);
         }
         return rc;
-    }
-    if (mode == 4) {
-        g_test_atfork_mode.store(0, std::memory_order_release);
-        if (g_test_atfork_hook != nullptr) {
-            g_test_atfork_hook();
-        }
-        return call_real_pthread_atfork(prepare, parent, child);
     }
     return call_real_pthread_atfork(prepare, parent, child);
 }
@@ -3706,12 +3700,9 @@ static bool waitpid_bounded_ms(pid_t pid, int timeout_ms, int& out_status) noexc
     for (;;) {
         const pid_t wr = waitpid(pid, &out_status, WNOHANG);
         if (wr == pid) return true;
-        if (wr < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
+        if (wr < 0 && errno != EINTR) return false;
         if (std::chrono::steady_clock::now() >= deadline) break;
-        usleep(2000);
+        if (wr == 0) usleep(2000);
     }
     (void)kill(pid, SIGKILL);
     const auto reap_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
@@ -3803,10 +3794,10 @@ static void test_r4_613_closure_regressions() {
                     (void)ocelot::ocelot_next_local_hash_salt(a, b);
                     reg_done.store(1, std::memory_order_release);
                 });
-                int waited = 0;
-                while (g_test_atfork_paused.load(std::memory_order_acquire) == 0 && waited < 2000) {
+                const auto pause_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                while (g_test_atfork_paused.load(std::memory_order_acquire) == 0 &&
+                       std::chrono::steady_clock::now() < pause_dl) {
                     usleep(1000);
-                    ++waited;
                 }
                 if (g_test_atfork_paused.load(std::memory_order_acquire) == 0) _exit(2);
 
@@ -3852,10 +3843,10 @@ static void test_r4_613_closure_regressions() {
                 close(pfd[1]);
                 g_test_atfork_mode.store(0, std::memory_order_release);
                 g_test_atfork_release.store(1, std::memory_order_release);
-                int jwait = 0;
-                while (reg_done.load(std::memory_order_acquire) == 0 && jwait < 3000) {
+                const auto join_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+                while (reg_done.load(std::memory_order_acquire) == 0 &&
+                       std::chrono::steady_clock::now() < join_dl) {
                     usleep(1000);
-                    ++jwait;
                 }
                 if (reg_done.load(std::memory_order_acquire) == 0) _exit(16);
                 reg_th.join();
@@ -4195,6 +4186,7 @@ static void test_r5_atfork_pid_alias_regressions() {
         TCHECK(pid_conc >= 0);
         if (pid_conc == 0) {
             alarm(15);
+            g_test_atfork_calls.store(0, std::memory_order_release);
             g_test_atfork_paused.store(0, std::memory_order_release);
             g_test_atfork_release.store(0, std::memory_order_release);
             g_test_atfork_mode.store(2, std::memory_order_release);
@@ -4232,8 +4224,13 @@ static void test_r5_atfork_pid_alias_regressions() {
             th_a.join();
             if (th_a_ok.load(std::memory_order_acquire) != 1) _exit(5);
 
+            /* Inject registration failure BEFORE final salt request to prove Ready is persistently
+             * published and exactly one pthread_atfork registration occurred [R6-Nit-02]! */
+            g_test_atfork_mode.store(1, std::memory_order_release);
             uint64_t c0 = 0ULL, c1 = 0ULL;
             if (!ocelot::ocelot_next_local_hash_salt(c0, c1)) _exit(6);
+            if (g_test_atfork_calls.load(std::memory_order_acquire) != 1) _exit(7);
+            g_test_atfork_mode.store(0, std::memory_order_release);
             _exit(0);
         }
         int cwst = 0;
@@ -4677,13 +4674,79 @@ static void test_r5_613_closure_regressions() {
                 TCHECK(std::memcmp(gr, rem_A, sizeof(rem_A)) == 0 && gl[0] == loc_B[0]);
             }
 
-            /* Tampered VTC control on the 1-cell PAIR3 + PinSketch frame MUST never falsely reconcile! */
+            /* [R6-P1-01] Tampered VTC control on the 1-cell PAIR3 + PinSketch frame MUST classify as
+             * exact OCELOT_CORRUPT (NOT OCELOT_EXHAUSTED!) across BOTH membership modes & ALL 5 schedules! */
             std::vector<uint8_t> bad_pf0 = pf0;
             bad_pf0[32] ^= 0x01u;
-            TCHECK(ocelot_decoder_reset(pdec, &ps_cfg, 0) == OCELOT_OK);
-            TCHECK(ocelot_decoder_ingest_local_batch(pdec, loc_B, 1u) == OCELOT_OK);
-            TCHECK(ocelot_decoder_ingest_remote_frame(pdec, bad_pf0.data(), pw0) == OCELOT_OK);
-            TCHECK(ocelot_decoder_try_packet0(pdec) != OCELOT_OK && !pdec->reconciled);
+            for (uint32_t pre_steps : {0u, 1u, 2u, 3u, 99u}) {
+                TCHECK(ocelot_decoder_reset(pdec, &ps_cfg, 0) == OCELOT_OK);
+                TCHECK(ocelot_decoder_ingest_local_batch(pdec, loc_B, 1u) == OCELOT_OK);
+                TCHECK(ocelot_decoder_ingest_remote_frame(pdec, bad_pf0.data(), pw0) == OCELOT_OK);
+                if (pre_steps == 99u) {
+                    TCHECK(ocelot_decoder_step_peel(pdec, UINT32_MAX) == OCELOT_EXHAUSTED);
+                    TCHECK(!pdec->saw_unverified_vanish && pdec->saw_tentative_vanish);
+                } else {
+                    for (uint32_t s = 0u; s < pre_steps; ++s) {
+                        const ocelot_status_t pst = ocelot_decoder_step_peel(pdec, 1u);
+                        TCHECK(pst == OCELOT_MORE_WORK || pst == OCELOT_EXHAUSTED);
+                    }
+                }
+                TCHECK(ocelot_decoder_try_packet0(pdec) == OCELOT_CORRUPT);
+                TCHECK(!pdec->reconciled && pdec->saw_unverified_vanish);
+                /* Repeated call after definitive corruption stays OCELOT_CORRUPT! */
+                TCHECK(ocelot_decoder_try_packet0(pdec) == OCELOT_CORRUPT);
+            }
+        }
+
+        /* [R6-P1-01] Legitimate unresolved (d > 32) and stateless orientation-limit (n_c0 > 16) controls
+         * MUST remain OCELOT_EXHAUSTED (never misclassified as OCELOT_CORRUPT)! */
+        {
+            ocelot_config_t lim_cfg{};
+            TCHECK(ocelot_config_init(&lim_cfg, sizeof(lim_cfg)) == OCELOT_OK);
+            lim_cfg.profile = OCELOT_PROFILE_PAIR3_20B;
+            lim_cfg.flags = OCELOT_FLAG_PRF_AES128_MMO | OCELOT_FLAG_PINSKETCH_D32;
+            lim_cfg.key_bytes = 8u;
+            lim_cfg.max_keys = 0u;
+            lim_cfg.max_cells = 1u;
+            lim_cfg.max_diff = 40u;
+            for (uint32_t i = 0u; i < 16u; ++i) lim_cfg.session_id[i] = static_cast<uint8_t>(0xB0u + i);
+            ocelot_config_t enc_lim_cfg = lim_cfg;
+            enc_lim_cfg.max_keys = 64u;
+
+            size_t lews = 0u, ldws = 0u, lfb = 0u, lw0 = 0u;
+            TCHECK(ocelot_encoder_workspace_bytes(&enc_lim_cfg, &lews) == OCELOT_OK);
+            TCHECK(ocelot_decoder_workspace_bytes(&lim_cfg, &ldws) == OCELOT_OK);
+            TCHECK(ocelot_frame_bytes_bound(OCELOT_PROFILE_PAIR3_20B, lim_cfg.flags, 0u, 1u, &lfb) == OCELOT_OK);
+            AlignedBuf lea(lews), lda(ldws);
+            ocelot_encoder_t* lenc = nullptr;
+            ocelot_decoder_t* ldec = nullptr;
+            TCHECK(ocelot_encoder_init(&enc_lim_cfg, lea.ptr, lea.len, &lenc) == OCELOT_OK);
+            TCHECK(ocelot_decoder_init(&lim_cfg, lda.ptr, lda.len, &ldec) == OCELOT_OK);
+            std::vector<uint8_t> lf0(lfb);
+
+            /* 5a. Honest stateless orientation-limit control: 18 keys on cell 0 (n_c0 == 18 > 16) */
+            std::vector<uint64_t> lim_rem(10u), lim_loc(8u);
+            for (uint32_t i = 0u; i < 10u; ++i) lim_rem[i] = 0x10000001ULL + i;
+            for (uint32_t i = 0u; i < 8u; ++i) lim_loc[i] = 0x20000001ULL + i;
+            TCHECK(ocelot_encoder_ingest_batch(lenc, lim_rem.data(), lim_rem.size()) == OCELOT_OK);
+            TCHECK(ocelot_encoder_emit_cells(lenc, 0u, 1u, lf0.data(), lf0.size(), &lw0) == OCELOT_OK);
+            TCHECK(ocelot_decoder_ingest_local_batch(ldec, lim_loc.data(), lim_loc.size()) == OCELOT_OK);
+            TCHECK(ocelot_decoder_ingest_remote_frame(ldec, lf0.data(), lw0) == OCELOT_OK);
+            TCHECK(ocelot_decoder_try_packet0(ldec) == OCELOT_EXHAUSTED);
+            TCHECK(!ldec->reconciled && !ldec->saw_unverified_vanish);
+
+            /* 5b. Honest d > 32 unresolved control: 36 keys on 1 cell (exceeds PinSketch capacity 32) */
+            TCHECK(ocelot_encoder_reset(lenc, &enc_lim_cfg, 0) == OCELOT_OK);
+            TCHECK(ocelot_decoder_reset(ldec, &lim_cfg, 0) == OCELOT_OK);
+            std::vector<uint64_t> big_rem(20u), big_loc(16u);
+            for (uint32_t i = 0u; i < 20u; ++i) big_rem[i] = 0x30000001ULL + i;
+            for (uint32_t i = 0u; i < 16u; ++i) big_loc[i] = 0x40000001ULL + i;
+            TCHECK(ocelot_encoder_ingest_batch(lenc, big_rem.data(), big_rem.size()) == OCELOT_OK);
+            TCHECK(ocelot_encoder_emit_cells(lenc, 0u, 1u, lf0.data(), lf0.size(), &lw0) == OCELOT_OK);
+            TCHECK(ocelot_decoder_ingest_local_batch(ldec, big_loc.data(), big_loc.size()) == OCELOT_OK);
+            TCHECK(ocelot_decoder_ingest_remote_frame(ldec, lf0.data(), lw0) == OCELOT_OK);
+            TCHECK(ocelot_decoder_try_packet0(ldec) == OCELOT_EXHAUSTED);
+            TCHECK(!ldec->reconciled && !ldec->saw_unverified_vanish);
         }
     }
 

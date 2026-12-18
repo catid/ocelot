@@ -171,8 +171,9 @@ static _Atomic uint64_t g_total_arena_allocs = 0;
  *   7  = PAUSE_SCRATCH_ENTER     (inside NativeScratch.__enter__ right after publication)
  *   8  = PAUSE_SCRATCH_POST_JOIN (after joining workers, right before physical free / clear)
  *   9  = PAUSE_CTOR_PRE_SIGNAL   (inside NativeArena_new / NativeScratch_new right before PyErr_CheckSignals)
- *   10 = PAUSE_CTOR_PRE_SPAWN    (inside NativeScratch_new after cur_gen sampling, before spawn_gen recheck)
- *   11 = PAUSE_EXEC_RESET        (inside NativeArena_exec_reset while reset_active/reset_publishing held)
+ *   10 = PAUSE_CTOR_PRE_SPAWN           (localized generation mismatch on unpublished NativeScratch_new)
+ *   11 = PAUSE_EXEC_RESET               (inside NativeArena_exec_reset while reset_active/reset_publishing held)
+ *   12 = PAUSE_CTOR_PRE_SPAWN_SYNC_FAIL (localized mismatch + sync reconstruction alloc failure in NativeScratch_new)
  * ========================================================================= */
 enum {
     PY_MT_PAUSE_NONE = 0,
@@ -186,7 +187,8 @@ enum {
     PY_MT_PAUSE_SCRATCH_POST_JOIN = 8,
     PY_MT_PAUSE_CTOR_PRE_SIGNAL = 9,
     PY_MT_PAUSE_CTOR_PRE_SPAWN = 10,
-    PY_MT_PAUSE_EXEC_RESET = 11
+    PY_MT_PAUSE_EXEC_RESET = 11,
+    PY_MT_PAUSE_CTOR_PRE_SPAWN_SYNC_FAIL = 12
 };
 
 #if OCELOT_PY_ENABLE_TEST_HOOKS
@@ -196,6 +198,7 @@ static _Atomic int g_test_pause_mode = 0;
 static _Atomic int g_test_pause_hit = 0;
 static _Atomic int g_test_pause_release = 0;
 static _Atomic uint64_t g_test_pause_gen = 0;
+static _Atomic int g_test_fail_next_sync_new = 0;
 static _Thread_local int tls_test_force_null_tid = 0;
 static _Thread_local uint64_t tls_test_override_exec_id = 0ULL;
 static _Thread_local uint64_t tls_test_override_os_tid = 0ULL;
@@ -498,6 +501,13 @@ typedef struct PyMtOsSync {
 } PyMtOsSync;
 
 static PyMtOsSync *py_mt_os_sync_new(uint64_t gen) {
+#if OCELOT_PY_ENABLE_TEST_HOOKS
+    int fail_sync = 1;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_test_fail_next_sync_new, &fail_sync, 0, memory_order_acq_rel, memory_order_relaxed)) {
+        return NULL;
+    }
+#endif
     PyMtOsSync *s = (PyMtOsSync *)calloc(1u, sizeof(PyMtOsSync));
     if (!s) {
         return NULL;
@@ -1751,6 +1761,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
     int64_t st_code = (int64_t)OCELOT_BAD_STATE;
     uintptr_t out_handle_addr = 0u;
     uint64_t out_reset_epoch = 0ULL;
+    int had_claim = 0;
 
     Py_BEGIN_ALLOW_THREADS
     if (arena_monitor_acquire(in, 1, 1) == 0) {
@@ -1772,7 +1783,8 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
                     in->ws_bytes = new_ws;
                     in->fork_invalidated = 0;
                     in->poisoned = 1;
-                    if (!in->reset_active || in->reset_epoch == 0ULL) {
+                    had_claim = (in->reset_active && in->reset_epoch != 0ULL) ? 1 : 0;
+                    if (!had_claim) {
                         in->reset_epoch += 1ULL;
                         if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                     }
@@ -1793,7 +1805,8 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
                     in->ws_bytes = new_ws;
                     in->fork_invalidated = 0;
                     in->poisoned = 1;
-                    if (!in->reset_active || in->reset_epoch == 0ULL) {
+                    had_claim = (in->reset_active && in->reset_epoch != 0ULL) ? 1 : 0;
+                    if (!had_claim) {
                         in->reset_epoch += 1ULL;
                         if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                     }
@@ -1815,7 +1828,8 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
                     in->key_bytes = new_kb;
                     in->ws_bytes = new_ws;
                     in->poisoned = 1;
-                    if (!in->reset_active || in->reset_epoch == 0ULL) {
+                    had_claim = (in->reset_active && in->reset_epoch != 0ULL) ? 1 : 0;
+                    if (!had_claim) {
                         in->reset_epoch += 1ULL;
                         if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                     }
@@ -1833,7 +1847,8 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
                     in->key_bytes = new_kb;
                     in->ws_bytes = new_ws;
                     in->poisoned = 1;
-                    if (!in->reset_active || in->reset_epoch == 0ULL) {
+                    had_claim = (in->reset_active && in->reset_epoch != 0ULL) ? 1 : 0;
+                    if (!had_claim) {
                         in->reset_epoch += 1ULL;
                         if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                     }
@@ -1855,7 +1870,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
         (unsigned long long)out_handle_addr,
         (unsigned long long)out_reset_epoch
     );
-    if (!ret && out_reset_epoch != 0ULL) {
+    if (!ret && out_reset_epoch != 0ULL && !had_claim) {
         Py_BEGIN_ALLOW_THREADS
         if (arena_monitor_acquire(in, 0, 0) == 0) {
             if (in->reset_epoch == out_reset_epoch) {
@@ -1894,9 +1909,12 @@ static PyObject *NativeArena_commit_reset(NativeArenaObject *self, PyObject *con
             in->poisoned = 0;
             ok = 1;
         } else {
-            in->reset_active = 0;
-            in->reset_publishing = 0;
+            /* Keep matching-epoch reset_active & reset_publishing held so Python clears self._cfg
+             * before calling epoch-matched release_reset(epoch) [R6-P1-02]! */
             in->poisoned = 1;
+            if (in->reset_epoch != (uint64_t)req_epoch && !in->reset_active) {
+                in->reset_publishing = 0;
+            }
         }
         arena_monitor_release(in, 0, 0);
     }
@@ -1921,17 +1939,47 @@ static PyObject *NativeArena_abort_reset(NativeArenaObject *self, PyObject *cons
     Py_BEGIN_ALLOW_THREADS
     if (arena_monitor_acquire(in, 0, 0) == 0) {
         if (in->reset_epoch == (uint64_t)req_epoch) {
-            in->reset_active = 0;
             if (in->reset_publishing) {
-                in->reset_publishing = 0;
+                /* Keep reset_active & reset_publishing held across Python self._cfg = None cleanup
+                 * until epoch-matched release_reset(epoch) completes [R6-P1-02]! */
                 in->poisoned = 1;
                 did_poison = 1;
+            } else {
+                in->reset_active = 0;
             }
         }
         arena_monitor_release(in, 0, 0);
     }
     Py_END_ALLOW_THREADS
     return PyBool_FromLong(did_poison);
+}
+
+static PyObject *NativeArena_release_reset(NativeArenaObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs != 1) {
+        PyErr_SetString(PyExc_TypeError, "release_reset(epoch) expects 1 int argument");
+        return NULL;
+    }
+    unsigned long long req_epoch = PyLong_AsUnsignedLongLong(args[0]);
+    if (req_epoch == (unsigned long long)-1 && PyErr_Occurred()) {
+        return NULL;
+    }
+    NativeArenaInner *in = self->inner;
+    if (!in || req_epoch == 0ULL) {
+        Py_RETURN_NONE;
+    }
+    Py_BEGIN_ALLOW_THREADS
+    if (arena_monitor_acquire(in, 0, 0) == 0) {
+        if (in->reset_epoch == (uint64_t)req_epoch) {
+            if (in->reset_publishing) {
+                in->reset_publishing = 0;
+                in->poisoned = 1;
+            }
+            in->reset_active = 0;
+        }
+        arena_monitor_release(in, 0, 0);
+    }
+    Py_END_ALLOW_THREADS
+    Py_RETURN_NONE;
 }
 
 static PyObject *NativeArena_clear_fork_invalidated(NativeArenaObject *self, PyObject *Py_UNUSED(ignored)) {
@@ -2096,6 +2144,7 @@ static PyMethodDef NativeArena_methods[] = {
     {"exec_reset", (PyCFunction)(void (*)(void))NativeArena_exec_reset, METH_FASTCALL, "Atomically execute native init/reset and return reset epoch."},
     {"commit_reset", (PyCFunction)(void (*)(void))NativeArena_commit_reset, METH_FASTCALL, "Commit epoch-matched Python reset publication."},
     {"abort_reset", (PyCFunction)(void (*)(void))NativeArena_abort_reset, METH_FASTCALL, "Abort interrupted Python reset publication."},
+    {"release_reset", (PyCFunction)(void (*)(void))NativeArena_release_reset, METH_FASTCALL, "Release epoch-matched reset ownership after Python cleanup."},
     {"clear_fork_invalidated", (PyCFunction)NativeArena_clear_fork_invalidated, METH_NOARGS, "Clear fork invalidation after in-place init."},
     {NULL, NULL, 0, NULL},
 };
@@ -2800,16 +2849,29 @@ static PyObject *NativeScratch_new(PyTypeObject *type, PyObject *args, PyObject 
             p->worker_args = NULL;
             p->sync_only = 1;
         } else {
+            int ctor_sync_failed = 0;
             Py_BEGIN_ALLOW_THREADS
 #if OCELOT_PY_ENABLE_TEST_HOOKS
-            if (atomic_load_explicit(&g_test_pause_mode, memory_order_acquire) == PY_MT_PAUSE_CTOR_PRE_SPAWN) {
+            int ctor_mode = atomic_load_explicit(&g_test_pause_mode, memory_order_acquire);
+            if (ctor_mode == PY_MT_PAUSE_CTOR_PRE_SPAWN ||
+                ctor_mode == PY_MT_PAUSE_CTOR_PRE_SPAWN_SYNC_FAIL) {
                 int prev_hit = 0;
                 if (atomic_compare_exchange_strong_explicit(
                         &g_test_pause_hit, &prev_hit, 1, memory_order_acq_rel, memory_order_relaxed)) {
-                    uint64_t og = atomic_load_explicit(&g_fork_gen, memory_order_relaxed);
-                    atomic_store_explicit(&g_sole_survivor_tid, py_mt_tid(), memory_order_relaxed);
-                    atomic_store_explicit(&g_sole_survivor_since_gen, og, memory_order_relaxed);
-                    atomic_store_explicit(&g_fork_gen, og + 1ULL, memory_order_release);
+                    /* Localize generation-mismatch fault strictly to this unpublished constructor object:
+                     * NEVER mutate process-wide g_fork_gen while unrelated live worker pools exist [R6-P1-03]! */
+                    if (p->pool_sync_init) {
+                        pthread_cond_destroy(&p->pool_cv);
+                        pthread_mutex_destroy(&p->pool_mu);
+                        p->pool_sync_init = 0;
+                    }
+                    py_mt_os_sync_destroy_same_gen(p->sync, cur_gen);
+                    p->sync = NULL;
+                    atomic_store_explicit(&p->sync_gen, cur_gen - 1ULL, memory_order_relaxed);
+                    cur_gen -= 1ULL;
+                    if (ctor_mode == PY_MT_PAUSE_CTOR_PRE_SPAWN_SYNC_FAIL) {
+                        atomic_store_explicit(&g_test_fail_next_sync_new, 1, memory_order_release);
+                    }
                     atomic_store_explicit(&g_test_pause_mode, 0, memory_order_release);
                 }
             }
@@ -2817,11 +2879,14 @@ static PyObject *NativeScratch_new(PyTypeObject *type, PyObject *args, PyObject 
             uint64_t spawn_gen = current_fork_gen();
             if (spawn_gen != cur_gen) {
                 /* scratch_ensure_gen(p) frees p->workers / p->worker_args and sets p->sync_only = 1;
-                 * keep p->sync_only = 1 (synchronous post-fork fallback) so NULL is never dereferenced [R5-P1-01]! */
-                (void)scratch_ensure_gen(p);
+                 * keep p->sync_only = 1 (synchronous post-fork fallback) so NULL is never dereferenced [R5-P1-01],
+                 * and propagate sync reconstruction failure instead of returning an unusable object [R6-P2-02]! */
+                if (scratch_ensure_gen(p) == NULL) {
+                    ctor_sync_failed = 1;
+                }
                 p->sync_only = 1;
             }
-            if (!p->sync_only) {
+            if (!p->sync_only && !ctor_sync_failed) {
                 for (uint32_t i = 0; i < aux; ++i) {
                     p->worker_args[i].scratch = p;
                     p->worker_args[i].tid = i + 1u;
@@ -2855,6 +2920,10 @@ static PyObject *NativeScratch_new(PyTypeObject *type, PyObject *args, PyObject 
                 }
             }
             Py_END_ALLOW_THREADS
+            if (ctor_sync_failed) {
+                Py_DECREF(self);
+                return PyErr_NoMemory();
+            }
         }
     }
 #endif
@@ -3748,6 +3817,7 @@ static PyObject *py_arm_test_pause(PyObject *self, PyObject *const *args, Py_ssi
     atomic_store_explicit(&g_test_pause_mode, 0, memory_order_release);
     atomic_store_explicit(&g_test_pause_hit, 0, memory_order_release);
     atomic_store_explicit(&g_test_pause_release, 0, memory_order_release);
+    atomic_store_explicit(&g_test_fail_next_sync_new, 0, memory_order_release);
     atomic_store_explicit(&g_test_pause_gen, (mode > 0) ? current_fork_gen() : 0ULL, memory_order_release);
     atomic_store_explicit(&g_test_pause_mode, (int)mode, memory_order_release);
     Py_RETURN_NONE;
@@ -3781,6 +3851,7 @@ static PyObject *py_wait_test_pause_hit(PyObject *self, PyObject *const *args, P
 
 static PyObject *py_release_test_pause(PyObject *self, PyObject *Py_UNUSED(ignored)) {
     (void)self;
+    atomic_store_explicit(&g_test_fail_next_sync_new, 0, memory_order_release);
     atomic_store_explicit(&g_test_pause_mode, 0, memory_order_release);
     atomic_store_explicit(&g_test_pause_release, 1, memory_order_release);
     Py_RETURN_NONE;
@@ -3813,6 +3884,29 @@ static PyObject *py_set_test_exec_overrides(PyObject *self, PyObject *const *arg
     tls_test_override_exec_id = (uint64_t)exec_id;
     tls_test_override_os_tid = (uint64_t)os_tid;
     Py_RETURN_NONE;
+}
+
+static PyObject *py_arena_mut_counters(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 1 || !PyObject_TypeCheck(args[0], &NativeArenaType)) {
+        PyErr_SetString(PyExc_TypeError, "_arena_mut_counters(native_arena) expects a NativeArena");
+        return NULL;
+    }
+    NativeArenaInner *in = ((NativeArenaObject *)args[0])->inner;
+    if (!in) {
+        return Py_BuildValue("(III)", 0u, 0u, 0u);
+    }
+    uint32_t pm = 0u, ifm = 0u, ao = 0u;
+    Py_BEGIN_ALLOW_THREADS
+    PyMtOsSync *s = arena_ensure_gen(in);
+    if (s && py_mt_os_lock(s) == 0) {
+        pm = in->py_mut_depth;
+        ifm = in->in_flight_mut;
+        ao = in->active_ops;
+        py_mt_os_unlock(s);
+    }
+    Py_END_ALLOW_THREADS
+    return Py_BuildValue("(III)", (unsigned int)pm, (unsigned int)ifm, (unsigned int)ao);
 }
 #endif /* OCELOT_PY_ENABLE_TEST_HOOKS */
 
@@ -3873,13 +3967,15 @@ static PyMethodDef g_py_mt_methods[] = {
     {"last_barrier_probe_counts", py_last_barrier_probe_counts, METH_NOARGS,
      "Return (completed, expected) from the last test_barrier_sigint call."},
     {"_arm_test_pause", (PyCFunction)(void (*)(void))py_arm_test_pause, METH_FASTCALL,
-     "Internal test helper: arm deterministic pause mode (1..11, 0=off)."},
+     "Internal test helper: arm deterministic pause mode (1..12, 0=off)."},
     {"_wait_test_pause_hit", (PyCFunction)(void (*)(void))py_wait_test_pause_hit, METH_FASTCALL,
      "Internal test helper: wait up to timeout_ms for armed pause point to be hit."},
     {"_release_test_pause", py_release_test_pause, METH_NOARGS,
      "Internal test helper: release paused thread and disarm pause mode."},
     {"_set_test_exec_overrides", (PyCFunction)(void (*)(void))py_set_test_exec_overrides, METH_FASTCALL,
      "Internal test helper: simulate FLS 0ULL failure or same-OS-thread sibling-fiber contention."},
+    {"_arena_mut_counters", (PyCFunction)(void (*)(void))py_arena_mut_counters, METH_FASTCALL,
+     "Internal test helper: return (py_mut_depth, in_flight_mut, active_ops) for a NativeArena."},
 #endif
     {NULL, NULL, 0, NULL},
 };

@@ -567,7 +567,7 @@ class Encoder:
                         raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
                 else:
                     raw_addr = 0
-                st, new_handle_addr, rst_epoch = native.exec_reset(
+                st, new_handle_addr, exec_epoch = native.exec_reset(
                     False,
                     reinit,
                     _FN_ENC_INIT if reinit else _FN_ENC_RESET,
@@ -576,6 +576,8 @@ class Encoder:
                     frozen.key_bytes,
                     new_mt_unit,
                 )
+                if exec_epoch != 0:
+                    rst_epoch = exec_epoch
                 if st != _ffi.OCELOT_OK:
                     raise OcelotError(st)
                 if reinit:
@@ -585,13 +587,15 @@ class Encoder:
                 self._cfg = frozen
                 self._mt_unit_bytes = new_mt_unit
                 if not native.commit_reset(rst_epoch):
-                    self._cfg = None
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 committed = True
             finally:
                 if not committed and rst_epoch != 0:
-                    if native.abort_reset(rst_epoch):
-                        self._cfg = None
+                    try:
+                        if native.abort_reset(rst_epoch):
+                            self._cfg = None
+                    finally:
+                        native.release_reset(rst_epoch)
 
     def ingest_batch(self, keys) -> None:
         st = _py_mt.enc_ingest_batch_fast(_FN_ENC_INGEST_ST, self._native, keys)
@@ -807,7 +811,7 @@ class Decoder:
                         raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
                 else:
                     raw_addr = 0
-                st, new_handle_addr, rst_epoch = native.exec_reset(
+                st, new_handle_addr, exec_epoch = native.exec_reset(
                     True,
                     reinit,
                     _FN_DEC_INIT if reinit else _FN_DEC_RESET,
@@ -816,6 +820,8 @@ class Decoder:
                     frozen.key_bytes,
                     self._ws_bytes,
                 )
+                if exec_epoch != 0:
+                    rst_epoch = exec_epoch
                 if st != _ffi.OCELOT_OK:
                     raise OcelotError(st)
                 if reinit:
@@ -824,13 +830,15 @@ class Decoder:
                     self._handle_addr = int(new_handle_addr)
                 self._cfg = frozen
                 if not native.commit_reset(rst_epoch):
-                    self._cfg = None
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 committed = True
             finally:
                 if not committed and rst_epoch != 0:
-                    if native.abort_reset(rst_epoch):
-                        self._cfg = None
+                    try:
+                        if native.abort_reset(rst_epoch):
+                            self._cfg = None
+                    finally:
+                        native.release_reset(rst_epoch)
 
     def ingest_local_batch(self, keys) -> None:
         st = _py_mt.dec_ingest_local_batch_fast(_FN_DEC_INGEST_LOCAL, self._native, keys)

@@ -741,6 +741,7 @@ struct alignas(64) ocelot_decoder_t {
     uint64_t                          local_keys_ingested;
     bool                              first_pair_may_be_phantom;
     bool                              saw_unverified_vanish;
+    bool                              saw_tentative_vanish;
 
     bool                              anchor_received;
     bool                              peel_started;
