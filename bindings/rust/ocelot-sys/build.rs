@@ -160,6 +160,7 @@ fn main() {
         "src/internal/ocelot_kernels.hpp",
         "src/internal/ocelot_q24_tables.hpp",
         "src/kernels/ocelot_generic_ingest_impl.hpp",
+        "src/kernels/ocelot_arm64_ingest_impl.hpp",
         "src/kernels/ocelot_avx2_ingest_impl.hpp",
         "src/kernels/ocelot_avx512_ingest_impl.hpp",
         "src/core/ocelot_core_internal.hpp",
