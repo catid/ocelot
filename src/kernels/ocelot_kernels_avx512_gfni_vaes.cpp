@@ -11,6 +11,7 @@
 
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
+#include "../internal/ocelot_v2_tables.hpp"
 #include <immintrin.h>
 #include <string.h>
 
@@ -1079,6 +1080,8 @@ static inline void tu_gf64_pinsketch_accum_d32(
 #include "ocelot_avx512_ingest_impl.hpp"
 #undef OCELOT_A512_INGEST_INLINE
 
+#include "ocelot_v2_avx512_gfni_impl.hpp"
+
 static constexpr OcelotKernelTable kAvx512GfniVaesKernels = {
     OCELOT_ISA_AVX512_GFNI_VAES,
     "AVX512_GFNI_VAES",
@@ -1090,7 +1093,11 @@ static constexpr OcelotKernelTable kAvx512GfniVaesKernels = {
     &avx512_gfni_vaes_gf64_pinsketch_accum_d32,
     &avx512_gfni_vaes_gf64_mul_scalar_xor_batch,
     &avx512_gfni_vaes_cells_combine_homomorphic,
-    &tu_ingest_q24_stream
+    &tu_ingest_q24_stream,
+    &avx512_gfni_vaes_v2_feistel_vtc_batch,
+    &avx512_gfni_vaes_v2_sr_irs_encode_planes128,
+    &avx512_gfni_vaes_v2_gf256_mul_xor_batch,
+    &avx512_gfni_vaes_v2_gf4_nullspace_scan
 };
 
 } // namespace avx512_gfni_impl

@@ -25,7 +25,12 @@
     "OcelotBounds.pinsketch_distinct_roots_unique",
     "OcelotBounds.pinsketch_bch_key_equation",
     "OcelotBounds.pinsketch_zero_key_and_cell0_crosscheck",
-    "OcelotBounds.decoder_commit_exact_or_collision"
+    "OcelotBounds.decoder_commit_exact_or_collision",
+    "OcelotBounds.v2_sr_irs_palindrome_halves_muls",
+    "OcelotBounds.v2_factored_frobenius_bridge_invertible",
+    "OcelotBounds.v2_gf4_nullspace_orthogonality_soundness",
+    "OcelotBounds.v2_mod4_sign_delta_recovers_orientation",
+    "OcelotBounds.v2_oc20_slpb8_1rtt_wire_bytes_exact"
   ],
   "definition_names": [],
   "permitted_axioms": [

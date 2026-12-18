@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(ocelot
-    VERSION 1.0.1
+    VERSION 2.0.0
     LANGUAGES C CXX
 )
 
@@ -68,6 +68,9 @@ foreach(_opt_core IN ITEMS
     src/core/ocelot_slab_builder.cpp
     src/core/ocelot_peel_decoder.cpp
     src/core/ocelot_pinsketch.cpp
+    src/core/ocelot_v2_sr_irs.cpp
+    src/core/ocelot_v2_slpb8.cpp
+    src/core/ocelot_v2_t3_t5.cpp
 )
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_opt_core}")
         list(APPEND OCELOT_CORE_SOURCES "${_opt_core}")
@@ -176,7 +179,7 @@ if(OCELOT_BUILD_SHARED)
     set_target_properties(ocelot_shared PROPERTIES
         OUTPUT_NAME ocelot
         VERSION ${PROJECT_VERSION}
-        SOVERSION ${PROJECT_VERSION_MAJOR}
+        SOVERSION 1
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN YES
     )

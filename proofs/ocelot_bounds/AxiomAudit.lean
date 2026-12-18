@@ -5,7 +5,7 @@ namespace OcelotBounds.AxiomAudit
 
 open Lean Elab Command
 
-def expected25Theorems : List Name := [
+def expected30Theorems : List Name := [
   `OcelotBounds.sampler_monotone_telescopes,
   `OcelotBounds.sampler_nonhit_telescopes,
   `OcelotBounds.sampler_cell_zero_universal,
@@ -30,7 +30,12 @@ def expected25Theorems : List Name := [
   `OcelotBounds.pinsketch_distinct_roots_unique,
   `OcelotBounds.pinsketch_bch_key_equation,
   `OcelotBounds.pinsketch_zero_key_and_cell0_crosscheck,
-  `OcelotBounds.decoder_commit_exact_or_collision
+  `OcelotBounds.decoder_commit_exact_or_collision,
+  `OcelotBounds.v2_sr_irs_palindrome_halves_muls,
+  `OcelotBounds.v2_factored_frobenius_bridge_invertible,
+  `OcelotBounds.v2_gf4_nullspace_orthogonality_soundness,
+  `OcelotBounds.v2_mod4_sign_delta_recovers_orientation,
+  `OcelotBounds.v2_oc20_slpb8_1rtt_wire_bytes_exact
 ]
 
 def permittedStandardAxioms : List Name := [
@@ -39,7 +44,7 @@ def permittedStandardAxioms : List Name := [
   `Quot.sound
 ]
 
-def verifyTheoremList (names : List Name) (expectedCount : Option Nat := some 25) : CommandElabM Unit := do
+def verifyTheoremList (names : List Name) (expectedCount : Option Nat := some 30) : CommandElabM Unit := do
   if let some exp := expectedCount then
     if names.length != exp then
       throwError "AxiomAudit: expected {exp} theorems, got {names.length}"
@@ -66,17 +71,17 @@ def expected613SupplementTheorems : List Name := [
   `OcelotBounds.candDiffWeight_eq_iff_exact_sets
 ]
 
-def expectedAll28Theorems : List Name :=
-  expected25Theorems ++ expected613SupplementTheorems
+def expectedAll33Theorems : List Name :=
+  expected30Theorems ++ expected613SupplementTheorems
 
 elab "#run_ocelot_axiom_audit" : command => do
-  verifyTheoremList expected25Theorems (some 25)
+  verifyTheoremList expected30Theorems (some 30)
   verifyTheoremList expected613SupplementTheorems (some 3)
-  verifyTheoremList expectedAll28Theorems (some 28)
+  verifyTheoremList expectedAll33Theorems (some 33)
 
 #run_ocelot_axiom_audit
 
-theorem all_25_public_theorems_verified : True := trivial
-theorem all_28_audited_theorems_verified : True := trivial
+theorem all_30_public_theorems_verified : True := trivial
+theorem all_33_audited_theorems_verified : True := trivial
 
 end OcelotBounds.AxiomAudit

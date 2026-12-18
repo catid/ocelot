@@ -10,6 +10,7 @@
 
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
+#include "../internal/ocelot_v2_tables.hpp"
 #include <tmmintrin.h>
 #include <wmmintrin.h>
 #include <string.h>
@@ -542,6 +543,145 @@ static inline void tu_gf64_pinsketch_accum_d32(
 }
 #include "ocelot_generic_ingest_impl.hpp"
 
+
+/* OCELOT_2.0 (`OC20`) SSSE3 `pshufb` Kernels (`Slots 10..13`, 0 AES-NI, 0 VEX/EVEX) */
+OCELOT_NOINLINE static void tu_v2_aesenc1_16(const uint8_t s[16], const uint8_t rk[16], uint8_t out[16]) noexcept {
+    const __m128i sh_sr = _mm_setr_epi8(0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11);
+    const __m128i sh_r1 = _mm_setr_epi8(1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
+    const __m128i sh_r2 = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    const __m128i sh_r3 = _mm_setr_epi8(3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
+    alignas(16) uint8_t buf[16];
+    _mm_store_si128(reinterpret_cast<__m128i*>(buf), _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s)), sh_sr));
+    for (unsigned j = 0u; j < 16u; ++j) buf[j] = kAesSbox[buf[j]];
+    const __m128i t  = _mm_load_si128(reinterpret_cast<const __m128i*>(buf));
+    const __m128i r1 = _mm_shuffle_epi8(t, sh_r1);
+    const __m128i r2 = _mm_shuffle_epi8(t, sh_r2);
+    const __m128i r3 = _mm_shuffle_epi8(t, sh_r3);
+    const __m128i mc = _mm_xor_si128(aes_xtime_128(_mm_xor_si128(t, r1)), _mm_xor_si128(r1, _mm_xor_si128(r2, r3)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_xor_si128(mc, _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk))));
+}
+
+static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {
+    for (unsigned off = 0u; off < 128u; off += 16u) {
+        const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + off));
+        const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), _mm_xor_si128(a, b));
+    }
+}
+
+static inline void tu_v2_gf256_scale128(uint8_t* io_buf, uint8_t c) noexcept {
+    const __m128i tlo = _mm_load_si128(reinterpret_cast<const __m128i*>(kV2Gf256.mul_lo[c]));
+    const __m128i thi = _mm_load_si128(reinterpret_cast<const __m128i*>(kV2Gf256.mul_hi[c]));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    for (unsigned off = 0u; off < 128u; off += 16u) {
+        const __m128i v  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(io_buf + off));
+        const __m128i lo = _mm_and_si128(v, m0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), m0f);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(io_buf + off), _mm_xor_si128(_mm_shuffle_epi8(tlo, lo), _mm_shuffle_epi8(thi, hi)));
+    }
+}
+
+static inline void tu_v2_gf256_mul128_xor(uint8_t* io_dst, const uint8_t* src, uint8_t c) noexcept {
+    const __m128i tlo = _mm_load_si128(reinterpret_cast<const __m128i*>(kV2Gf256.mul_lo[c]));
+    const __m128i thi = _mm_load_si128(reinterpret_cast<const __m128i*>(kV2Gf256.mul_hi[c]));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    for (unsigned off = 0u; off < 128u; off += 16u) {
+        const __m128i v  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off));
+        const __m128i d  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(io_dst + off));
+        const __m128i lo = _mm_and_si128(v, m0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), m0f);
+        const __m128i p  = _mm_xor_si128(_mm_shuffle_epi8(tlo, lo), _mm_shuffle_epi8(thi, hi));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(io_dst + off), _mm_xor_si128(d, p));
+    }
+}
+
+static inline void tu_v2_gf256_mul128_dual_xor(uint8_t* io_a, uint8_t* io_b, const uint8_t* src, uint8_t c) noexcept {
+    const __m128i tlo = _mm_load_si128(reinterpret_cast<const __m128i*>(kV2Gf256.mul_lo[c]));
+    const __m128i thi = _mm_load_si128(reinterpret_cast<const __m128i*>(kV2Gf256.mul_hi[c]));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    for (unsigned off = 0u; off < 128u; off += 16u) {
+        const __m128i v  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off));
+        const __m128i lo = _mm_and_si128(v, m0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), m0f);
+        const __m128i p  = _mm_xor_si128(_mm_shuffle_epi8(tlo, lo), _mm_shuffle_epi8(thi, hi));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(io_a + off), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(io_a + off)), p));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(io_b + off), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(io_b + off)), p));
+    }
+}
+
+static inline void tu_v2_gf256_mul_xor_bytes(uint8_t c, const uint8_t* src, uint8_t* io_dst, size_t n) noexcept {
+    size_t i = 0u;
+    if (c == 1u) {
+        for (; i + 16u <= n; i += 16u) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(io_dst + i),
+                _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(io_dst + i)),
+                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i))));
+        }
+        for (; i < n; ++i) io_dst[i] ^= src[i];
+        return;
+    }
+    const __m128i tlo = _mm_load_si128(reinterpret_cast<const __m128i*>(kV2Gf256.mul_lo[c]));
+    const __m128i thi = _mm_load_si128(reinterpret_cast<const __m128i*>(kV2Gf256.mul_hi[c]));
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    for (; i + 16u <= n; i += 16u) {
+        const __m128i v  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        const __m128i d  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(io_dst + i));
+        const __m128i lo = _mm_and_si128(v, m0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), m0f);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(io_dst + i),
+            _mm_xor_si128(d, _mm_xor_si128(_mm_shuffle_epi8(tlo, lo), _mm_shuffle_epi8(thi, hi))));
+    }
+    for (; i < n; ++i) {
+        const uint8_t v = src[i];
+        io_dst[i] ^= static_cast<uint8_t>(kV2Gf256.mul_lo[c][v & 15u] ^ kV2Gf256.mul_hi[c][v >> 4u]);
+    }
+}
+
+static inline void tu_v2_aff_qword_to_nibble_luts(uint64_t A, uint8_t out_lo[16], uint8_t out_hi[16]) noexcept;
+
+static inline uint32_t tu_v2_gf4_nullspace_scan_impl(
+    const uint8_t* w8_window,
+    const uint8_t stencil_offs[11],
+    const uint8_t* const h_in_planes[5],
+    const uint64_t aff_mat8x8[5],
+    uint32_t count,
+    uint16_t* out_hit_offsets,
+    uint32_t max_hits) noexcept {
+    __m128i tlo[5], thi[5];
+    uint8_t lo16[16], hi16[16];
+    for (unsigned p = 0u; p < 5u; ++p) {
+        tu_v2_aff_qword_to_nibble_luts(aff_mat8x8[p], lo16, hi16);
+        tlo[p] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lo16));
+        thi[p] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(hi16));
+    }
+    const __m128i m0f   = _mm_set1_epi8(0x0F);
+    const __m128i vzero = _mm_setzero_si128();
+    uint32_t n_hits = 0u;
+    for (uint32_t r = 0u; r < count; r += 16u) {
+        __m128i acc = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w8_window + r + stencil_offs[0]));
+        for (unsigned k = 1u; k < 11u; ++k) {
+            acc = _mm_xor_si128(acc, _mm_loadu_si128(reinterpret_cast<const __m128i*>(w8_window + r + stencil_offs[k])));
+        }
+        for (unsigned p = 0u; p < 5u; ++p) {
+            const __m128i hv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h_in_planes[p] + r));
+            const __m128i lo = _mm_and_si128(hv, m0f);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(hv, 4), m0f);
+            acc = _mm_xor_si128(acc, _mm_xor_si128(_mm_shuffle_epi8(tlo[p], lo), _mm_shuffle_epi8(thi[p], hi)));
+        }
+        uint32_t mask = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(acc, vzero)));
+        if (r + 16u > count) mask &= (1u << (count - r)) - 1u;
+        if (mask != 0u) {
+            for (unsigned b = 0u; b < 16u; ++b) {
+                if (((mask >> b) & 1u) != 0u && n_hits < max_hits) {
+                    out_hit_offsets[n_hits++] = static_cast<uint16_t>(r + b);
+                }
+            }
+        }
+    }
+    return n_hits;
+}
+#include "ocelot_v2_generic_impl.hpp"
+
 static constexpr OcelotKernelTable kSsse3Kernels = {
     OCELOT_ISA_SSSE3,
     "SSSE3",
@@ -553,7 +693,11 @@ static constexpr OcelotKernelTable kSsse3Kernels = {
     &ssse3_gf64_pinsketch_accum_d32,
     &ssse3_gf64_mul_scalar_xor_batch,
     &ssse3_cells_combine_homomorphic,
-    &tu_ingest_q24_stream
+    &tu_ingest_q24_stream,
+    &tu_v2_feistel_vtc_batch,
+    &tu_v2_sr_irs_encode_planes128,
+    &tu_v2_gf256_mul_xor_batch,
+    &tu_v2_gf4_nullspace_scan
 };
 
 } // namespace ssse3_impl

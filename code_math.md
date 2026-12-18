@@ -1,4 +1,4 @@
-# Ocelot Code-to-Mathematics Map (`OCELOT_1.0`)
+# Ocelot Code-to-Mathematics Map (`OCELOT_1.0` + `OCELOT_2.0`)
 
 This reference links every mathematical object, `.rodata` lookup table, wire byte offset, KDF domain separator, and kernel function in [`math_details.md`](math_details.md) directly to its exact source file and symbol in `catid/ocelot`.
 
@@ -8,7 +8,8 @@ This reference links every mathematical object, `.rodata` lookup table, wire byt
 
 | Mathematical / Wire Concept | Source Symbol (`include/ocelot.h`) | Value / Layout |
 | :--- | :--- | :--- |
-| Public ABI surface | `cmake/ocelot.map` (`OCELOT_1.0`) | Exact `31` C99 exported functions (`sizeof(ocelot_config_t) == 128`) |
+| Public ABI surface | `cmake/ocelot.map` (`OCELOT_1.0` + `OCELOT_2.0`) | Exact `51` C99 exports (`31 @@OCELOT_1.0` frozen + `20 @@OCELOT_2.0`; `sizeof(ocelot_config_t) == sizeof(ocelot_v2_config_t) == 128`) |
+| `OCELOT_2.0` wire & feedback headers | `OCELOT_V2_WIRE_MAGIC`, `OCELOT_V2_WIRE_REQ_MAGIC` | `0x3032434F` (`"OC20"` LE, `48 B` header) and `0x3032524F` (`"OR20"` LE, `16 B` / `32 B` request, `sizeof(ocelot_v2_wire_req_t) == 32`) |
 | Arena alignment | `OCELOT_WORKSPACE_ALIGNMENT` | `64` bytes (`ArenaSlicer` in `src/core/ocelot_core_internal.hpp`) |
 | Anchor frame magic & size | `OCELOT_WIRE_MAGIC_ANCHOR`, `OCELOT_WIRE_HEADER_BYTES` | `0x314C434F` (`"OCL1"` LE), `48 B` fixed header |
 | Continuation frame magic & size | `OCELOT_WIRE_MAGIC_CONT`, `OCELOT_WIRE_CONT_HEADER_BYTES` | `0x434C434F` (`"OCLC"` LE), `16 B` fixed header |
@@ -64,5 +65,18 @@ This reference links every mathematical object, `.rodata` lookup table, wire byt
 
 ## 5. Kernel Vtable (`OcelotKernelTable`, `src/internal/ocelot_kernels.hpp`)
 
-All `9` isolated kernel TUs populate the exact `9` function pointers of `OcelotKernelTable`:
-`prf_eval_batch`, `splitmix64_step_batch`, `gf64_mul_batch`, `gf64_cube_batch`, `gf64_artin_schreier_batch`, `gf64_pinsketch_accum_d32`, `gf64_mul_scalar_xor_batch`, `cells_combine_homomorphic`, and `ingest_q24_stream`, selected at runtime by `src/core/ocelot_dispatch.cpp`.
+All `9` isolated kernel TUs populate the exact `13` function pointers of `OcelotKernelTable`:
+`prf_eval_batch`, `splitmix64_step_batch`, `gf64_mul_batch`, `gf64_cube_batch`, `gf64_artin_schreier_batch`, `gf64_pinsketch_accum_d32`, `gf64_mul_scalar_xor_batch`, `cells_combine_homomorphic`, `ingest_q24_stream`, `v2_feistel_vtc_batch`, `v2_sr_irs_encode_planes128`, `v2_gf256_mul_xor_batch`, and `v2_gf4_nullspace_scan`, selected at runtime by `src/core/ocelot_dispatch.cpp`.
+
+---
+
+## 6. `OCELOT_2.0` (`OC20`/`OR20`) Hybrid Stage-1, `SLPB-8` & `T3`/`T5` Tables
+
+| Mathematical Object | Source File & Symbol | Size / Implementation Notes |
+| :--- | :--- | :--- |
+| `< 2 KiB` self-reciprocal RS cache (`1 <= m <= 32`) | `src/internal/ocelot_v2_tables.hpp`: `kJrIrsRoCache`, `src/core/ocelot_v2_sr_irs.cpp` | `240 B` packed palindromic half-coefficients + `Slot 11` `v2_sr_irs_encode_planes128` (`128 B` wide-plane division; Correspondence with Jeff Reid `<jeffareid@jeffareid.net>`) |
+| Cantor-basis LCH Pruned Transposed Additive FFT (`33 <= m <= 255`) | `src/internal/ocelot_v2_tables.hpp`: `kV2Gf256.afft_skew`, `src/core/ocelot_v2_sr_irs.cpp`: `v2_lch_encode_1b_wide` | `8`-stage Cantor butterfly over $`\mathbb{F}_{2^8}`$ (`0x11B`) with top-level pruning at $`m \le 64, 128`$ (`m == 256` raw identity) |
+| `+72 B` Factored Frobenius `T -> Syn` bridge | `src/internal/ocelot_v2_tables.hpp`: `kV2FrobLch`, `src/core/ocelot_v2_sr_irs.cpp`: `v2_lch_decode_1b_wide` | `frob_c[8][8]` (`64 B`) + `inv_ckk[8]` (`8 B`), in-place $`O(m \log^2 m)`$ conversion from Cantor evaluations to monomial syndromes |
+| `GF(4)` Subspace-MUSIC & `GF(2^48)` (`0x2D`) tables | `src/internal/ocelot_v2_tables.hpp`: `kV2Slpb8Stencils`, `kV2Gf48As`; `src/core/ocelot_v2_slpb8.cpp` | `11`-tap `W = 128` ribbon stencils + `H = 18` $`\mathbb{F}_4`$ heavy rows (`Slot 13` `v2_gf4_nullspace_scan`), `48`-bit Artin–Schreier solver + `PinSketch-24` (`ocelot_v2_pinsketch_solve_cap`) |
+| `T3_INDEXED46`, `T5A_CYCLIC32` & `T5C_LOOKUP32` | `src/core/ocelot_v2_t3_t5.cpp`, `src/internal/ocelot_v2_tables.hpp`: `kV2T5AFlushMat` | `24`-divisor exact modulo ladder of `10,800`, `ocelot_v2_t5_solve_cyclic_band`, `V2LocalKeyHt` & `ocelot_v2_lookup_key_fn_t` cold-DB callback + `Subcase C/B` $`h_0`$-collision armor |
+

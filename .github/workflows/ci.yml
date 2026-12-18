@@ -75,7 +75,7 @@ jobs:
           cmake --build build -j
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure
-      - name: Audit x86-64 ISA Isolation & 31-Symbol OCELOT_1.0 ABI
+      - name: Audit x86-64 ISA Isolation & 51-Symbol OCELOT_1.0 + OCELOT_2.0 ABI
         if: ${{ matrix.audit_elf }}
         run: |
           python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs
@@ -95,7 +95,7 @@ jobs:
           "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
           ${CC} -std=c99 "${RUNNER_TEMP}/ocelot-consumer/main.c" $(PKG_CONFIG_PATH="${PC_PATH}" pkg-config --cflags --libs --static ocelot_static) -o "${RUNNER_TEMP}/ocelot-consumer/c_pkg_static"
           "${RUNNER_TEMP}/ocelot-consumer/c_pkg_static"
-          printf 'cmake_minimum_required(VERSION 3.22)\nproject(ocelot_consumer C)\nfind_package(ocelot 1.0.0...<2.0.0 CONFIG REQUIRED)\nadd_executable(app main.c)\ntarget_link_libraries(app PRIVATE ocelot::ocelot_shared)\nadd_executable(app_st main.c)\ntarget_link_libraries(app_st PRIVATE ocelot::ocelot)\n' > "${RUNNER_TEMP}/ocelot-consumer/CMakeLists.txt"
+          printf 'cmake_minimum_required(VERSION 3.22)\nproject(ocelot_consumer C)\nfind_package(ocelot 2.0.0...<3.0.0 CONFIG REQUIRED)\nadd_executable(app main.c)\ntarget_link_libraries(app PRIVATE ocelot::ocelot_shared)\nadd_executable(app_st main.c)\ntarget_link_libraries(app_st PRIVATE ocelot::ocelot)\n' > "${RUNNER_TEMP}/ocelot-consumer/CMakeLists.txt"
           cmake -S "${RUNNER_TEMP}/ocelot-consumer" -B "${RUNNER_TEMP}/ocelot-consumer/build" -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/ocelot-prefix"
           cmake --build "${RUNNER_TEMP}/ocelot-consumer/build"
           "${RUNNER_TEMP}/ocelot-consumer/build/app"

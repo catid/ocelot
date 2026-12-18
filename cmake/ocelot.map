@@ -38,3 +38,30 @@ OCELOT_1.0 {
     local:
         *;
 };
+
+OCELOT_2.0 {
+    global:
+        ocelot_v2_config_init;
+        ocelot_v2_encoder_workspace_bytes;
+        ocelot_v2_encoder_mt_scratch_bytes;
+        ocelot_v2_decoder_workspace_bytes;
+        ocelot_v2_frame_bytes_bound;
+
+        ocelot_v2_encoder_init;
+        ocelot_v2_encoder_reset;
+        ocelot_v2_encoder_ingest_batch;
+        ocelot_v2_encoder_ingest_batch_mt;
+        ocelot_v2_encoder_merge_partial;
+        ocelot_v2_encoder_emit_flight1;
+        ocelot_v2_encoder_respond;
+
+        ocelot_v2_decoder_init;
+        ocelot_v2_decoder_reset;
+        ocelot_v2_decoder_set_lookup;
+        ocelot_v2_decoder_ingest_local_batch;
+        ocelot_v2_decoder_process_frame;
+        ocelot_v2_decoder_diff_counts;
+        ocelot_v2_decoder_extract_diff;
+
+        ocelot_v2_wire_header_decode;
+} OCELOT_1.0;

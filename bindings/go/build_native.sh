@@ -85,6 +85,9 @@ CORE_SOURCES=(
   src/core/ocelot_slab_builder.cpp
   src/core/ocelot_peel_decoder.cpp
   src/core/ocelot_pinsketch.cpp
+  src/core/ocelot_v2_sr_irs.cpp
+  src/core/ocelot_v2_slpb8.cpp
+  src/core/ocelot_v2_t3_t5.cpp
   src/kernels/ocelot_kernels_scalar.cpp
 )
 

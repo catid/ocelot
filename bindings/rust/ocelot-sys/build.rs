@@ -165,6 +165,11 @@ fn main() {
         "src/core/ocelot_core_internal.hpp",
         "src/core/ocelot_gf64.hpp",
         "src/core/ocelot_sampler.hpp",
+        "src/internal/ocelot_v2_tables.hpp",
+        "src/kernels/ocelot_v2_generic_impl.hpp",
+        "src/kernels/ocelot_v2_avx512_bw_impl.hpp",
+        "src/kernels/ocelot_v2_avx512_gfni_impl.hpp",
+        "src/core/ocelot_v2_internal.hpp",
     ];
     for hdr in tracked_headers {
         println!("cargo:rerun-if-changed={}", repo_root.join(hdr).display());
@@ -211,6 +216,9 @@ fn main() {
         "src/core/ocelot_slab_builder.cpp",
         "src/core/ocelot_peel_decoder.cpp",
         "src/core/ocelot_pinsketch.cpp",
+        "src/core/ocelot_v2_sr_irs.cpp",
+        "src/core/ocelot_v2_slpb8.cpp",
+        "src/core/ocelot_v2_t3_t5.cpp",
         "src/kernels/ocelot_kernels_scalar.cpp",
     ];
 

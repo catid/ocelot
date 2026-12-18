@@ -1,12 +1,12 @@
-# Chapter 4 — 28 Audited Lean 4 Theorems, ISA Primitives & Wire Layout
+# Chapter 4 — 33 Audited Lean 4 Theorems, ISA Primitives & Wire Layout
 
-*[Back to `math_details.md`](../../math_details.md) | [Prev: Chapter 3](03-pinsketch-peeling-and-vtc.md) | [Overview](../../math.md)*
+*[Back to `math_details.md`](../../math_details.md) | [Prev: Chapter 3](03-pinsketch-peeling-and-vtc.md) | [Next: Chapter 5](05-ocelot20-slpb8-sr-irs-and-gf4.md) | [Overview](../../math.md)*
 
 ---
 
-## 4.1 Complete 28-Theorem Lean 4 Ledger (`proofs/ocelot_bounds/`)
+## 4.1 Complete 33-Theorem Lean 4 Ledger (`proofs/ocelot_bounds/`)
 
-All `28` audited theorems (`25` primary advertised theorems in `proofs/ocelot_bounds/README.md` + `3` supplemental theorems in `AxiomAudit.lean`) are checked directly inside the pure Lean 4 kernel (`leanprover/lean4:v4.35.0-rc2`, **zero Mathlib / zero external dependencies**, **`0` `sorry`s**, built with `lake build -KleanArgs=-DwarningAsError=true`, and verified by a compile-time `Lean.collectAxioms` metaprogram in `AxiomAudit.lean` rejecting any axiom outside `[propext, Quot.sound, Classical.choice]`). The Scope column preserves each theorem's exact mathematical hypotheses and abstraction boundary:
+All `33` audited theorems (`30` primary advertised theorems in `proofs/ocelot_bounds/README.md` + `3` supplemental theorems in `AxiomAudit.lean`) are checked directly inside the pure Lean 4 kernel (`leanprover/lean4:v4.35.0-rc2`, **zero Mathlib / zero external dependencies**, **`0` `sorry`s**, built with `lake build -KleanArgs=-DwarningAsError=true`, and verified by a compile-time `Lean.collectAxioms` metaprogram in `AxiomAudit.lean` rejecting any axiom outside `[propext, Quot.sound, Classical.choice]`). The Scope column preserves each theorem's exact mathematical hypotheses and abstraction boundary:
 
 | # | Lean Module | Theorem Identifier | Mathematical Statement & Exact Scope |
 | :---: | :--- | :--- | :--- |
@@ -35,15 +35,20 @@ All `28` audited theorems (`25` primary advertised theorems in `proofs/ocelot_bo
 | 23 | `PinSketch.lean` | `pinsketch_bch_key_equation` | Newton/BCH syndrome annihilation $`\bigoplus_{j=0}^{d'} C_j S_{s+1+d'-j}(R) = 0`$ |
 | 24 | `PinSketch.lean` | `pinsketch_zero_key_and_cell0_crosscheck` | Abstract signed-count model: invisibility of `key == 0` to positive $`S_{k+1}`$ & recovery of $`D(0)`$ via `cell[0].count` |
 | 25 | `Summary.lean` | `decoder_commit_exact_or_collision` | Abstract exact-or-collision commit theorem: zero residual sketch yields exact $`A \setminus B`$ / $`B \setminus A`$ (under `WellFormedDiffLists`) or witnesses a 128-bit $`G_{\mathrm{vtc}}`$ collision |
-| 26 | `Sampler.lean` | `q24_step_progress_and_monotone` | Production `Q24*Q15` transition law guarantees strict forward progress ($`i + 1 \le \mathrm{next}`$), global monotonicity in $`q_{24}`$, and sentinel ceiling $`\le \mathtt{0xFFFFFFFF}`$ |
-| 27 | `PinSketch.lean` | `cnt8_signed_unit_injective` | Modular `cnt8` (`BitVec.ofInt 8`) injectivity on $`\{-1, 0, +1\}`$ preserving unique `D(0)` recovery on packed 8-bit count profiles |
-| 28 | `Summary.lean` | `candDiffWeight_eq_iff_exact_sets` | Disjointness (`WellFormedDiffLists`) lifts signed weight equality to exact directional set membership ($`x \in \mathrm{candAOnly} \iff x \in A \setminus B`$, $`x \in \mathrm{candBOnly} \iff x \in B \setminus A`$) |
+| 26 | `V2SlpbSrIrs.lean` | `v2_sr_irs_palindrome_halves_muls` | Self-reciprocal RS generator palindrome symmetry $`c_k = c_{r-k}`$ halves interior constant multiplies ($`\lfloor r/2 \rfloor \le 15`$ for $`1 \le r \le 31`$) with `240 < 2048 B` packed `.rodata` cache |
+| 27 | `V2SlpbSrIrs.lean` | `v2_factored_frobenius_bridge_invertible` | Exact `8`-stage diagonal invertibility of the `+72 B` `kV2FrobLch` Factored Frobenius `T -> Syn` basis-change bridge over $`\mathbb{F}_{2^8}`$ (`0x11B`), exact step inversion, and `<= 4,608 < 256^2` operation bound |
+| 28 | `V2SlpbSrIrs.lean` | `v2_gf4_nullspace_orthogonality_soundness` | $`\mathbb{F}_4 = \mathbb{F}_2[u]/(u^2+u+1)`$ field laws and Subspace-MUSIC left-nullspace orthogonality ($`W A_{\mathrm{odd}} = 0 \land W Y = 0 \implies W(A_{\mathrm{hid}} X_{\mathrm{hid}}) = 0`$) |
+| 29 | `V2SlpbSrIrs.lean` | `v2_mod4_sign_delta_recovers_orientation` | $`\mathbb{Z}/4\mathbb{Z}`$ intersection cancellation, singleton orientation ($`1 \ne 3`$), and same-sign pair detection ($`1+1 = 3+3 = 2 \ne 0`$) |
+| 30 | `V2SlpbSrIrs.lean` | `v2_oc20_slpb8_1rtt_wire_bytes_exact` | Exact `OC20` `SLPB-8` Stage-1 `1K` (`1,220 B`), `Flight-1` (`1,660 B`), and `1-RTT` `1K` (`7,882 B < 8 * 996 B`) wire formulas |
+| 31 | `Sampler.lean` | `q24_step_progress_and_monotone` | Production `Q24*Q15` transition law guarantees strict forward progress ($`i + 1 \le \mathrm{next}`$), global monotonicity in $`q_{24}`$, and sentinel ceiling $`\le \mathtt{0xFFFFFFFF}`$ |
+| 32 | `PinSketch.lean` | `cnt8_signed_unit_injective` | Modular `cnt8` (`BitVec.ofInt 8`) injectivity on $`\{-1, 0, +1\}`$ preserving unique `D(0)` recovery on packed 8-bit count profiles |
+| 33 | `Summary.lean` | `candDiffWeight_eq_iff_exact_sets` | Disjointness (`WellFormedDiffLists`) lifts signed weight equality to exact directional set membership ($`x \in \mathrm{candAOnly} \iff x \in A \setminus B`$, $`x \in \mathrm{candBOnly} \iff x \in B \setminus A`$) |
 
 ---
 
 ## 4.2 9 Isolated Per-ISA Kernel Translation Units
 
-Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` runtime constructors, `0` hot-path allocations, per-function `.su <= 12,288 B`, exact `31/31 @@OCELOT_1.0` C99 ABI exports) implementing all `9` functions of `OcelotKernelTable` (including `ingest_q24_stream`). Bit-exact wire equivalence is verified across `384` configurations × `6` live x86-64 backends in `test_simd_kats`; baseline `ARMv8.0-A` NEON, `ARM64` `PMULL+AES` (fail-closed Linux `HWCAP` / Apple `sysctlbyname` gating), and decoupled `WASM SIMD128` (`OCELOT_HAS_KERNEL_WASM_SIMD128` keeping baseline `ocelot_dispatch.o` non-SIMD, live-executed on Node.js V8 resolving `OCELOT_ISA_WASM_SIMD128` bit-identical to scalar) are cross-compiled and disassembly-audited:
+Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` runtime constructors, `0` hot-path allocations, per-function `.su <= 12,288 B`, exact `51/51` C99 ABI exports: `31 @@OCELOT_1.0 + 20 @@OCELOT_2.0`) implementing all `13` functions of `OcelotKernelTable` (`9` `OCELOT_1.0` slots + `4` `OCELOT_2.0` slots `v2_feistel_vtc_batch`, `v2_sr_irs_encode_planes128`, `v2_gf256_mul_xor_batch`, and `v2_gf4_nullspace_scan`). Bit-exact wire equivalence is verified across `384` configurations × `6` live x86-64 backends in `test_simd_kats`; baseline `ARMv8.0-A` NEON, `ARM64` `PMULL+AES` (fail-closed Linux `HWCAP` / Apple `sysctlbyname` gating), and decoupled `WASM SIMD128` (`OCELOT_HAS_KERNEL_WASM_SIMD128` keeping baseline `ocelot_dispatch.o` non-SIMD, live-executed on Node.js V8 resolving `OCELOT_ISA_WASM_SIMD128` bit-identical to scalar) are cross-compiled and disassembly-audited:
 
 | Kernel TU (`src/kernels/`) | Target Flags & Isolation Guarantee | Core Field, PRF & Ingestion Primitives |
 | :--- | :--- | :--- |
@@ -104,3 +109,5 @@ All multibyte wire integers are **little-endian**. `OCELOT_1.0` uses two compact
 - <a id="ref-siphash12"></a>**[Aumasson–Bernstein 2012]** J.-P. Aumasson and D. J. Bernstein, *"SipHash: a fast short-input PRF"*, INDOCRYPT 2012, LNCS 7668, pp. 489–508. Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
 - <a id="ref-fips197"></a>**[NIST FIPS 197]** National Institute of Standards and Technology, *"Advanced Encryption Standard (AES)"*, Federal Information Processing Standards Publication 197, 2001 (updated 2023). Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
 - <a id="ref-mmo85"></a>**[Matyas–Meyer–Oseas 1985]** S. M. Matyas, C. H. Meyer, and J. Oseas, *"Generating Strong One-Way Functions with Cryptographic Algorithm"*, IBM Technical Disclosure Bulletin 27(10A), pp. 5658–5659, 1985. Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
+- <a id="ref-lch14"></a>**[Lin–Chung–Han 2014]** S.-J. Lin, W.-H. Chung, and Y. S. Han, *"Novel Polynomial Basis and Its Application to Reed-Solomon Erasure Codes"*, IEEE FOCS 2014, pp. 316–325 (Cantor-basis Additive FFT; paired in [Chapter 5](05-ocelot20-slpb8-sr-irs-and-gf4.md) with `OCELOT_2.0`'s `+72 B` Factored Frobenius `T -> Syn` basis-change bridge).
+- <a id="ref-reid26"></a>**[Reid 2026]** Correspondence with Jeff Reid (`<jeffareid@jeffareid.net>`): `< 2 KiB` self-reciprocal Reed–Solomon remainder sketch (`SR-IRS`) and retimed `128 B` wide-plane division (`1 <= m <= 32`) in [Chapter 5](05-ocelot20-slpb8-sr-irs-and-gf4.md).

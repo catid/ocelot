@@ -99,6 +99,95 @@ assert ctypes.sizeof(OcelotConfigC) == 128
 assert ctypes.sizeof(OcelotWireHeaderC) == 48
 assert ctypes.sizeof(OcelotWireContHeaderC) == 16
 
+# OCELOT_2.0 (OC20 / OR20) constants & structures
+OCELOT_V2_API_VERSION = 2
+OCELOT_V2_WIRE_MAGIC = 0x3032434F
+OCELOT_V2_WIRE_REQ_MAGIC = 0x3032524F
+OCELOT_V2_WIRE_MAJOR = 2
+OCELOT_V2_WIRE_MINOR = 0
+OCELOT_V2_WIRE_HEADER_BYTES = 48
+OCELOT_V2_WIRE_REQ16_BYTES = 16
+OCELOT_V2_WIRE_REQ32_BYTES = 32
+OCELOT_V2_MAX_DIFF_SMALL = 996
+OCELOT_V2_MAX_DIFF_10K = 10000
+OCELOT_V2_TIER_AUTO = 0xFFFFFFFF
+
+OCELOT_V2_FLAG_JR_IRS = 0x08
+OCELOT_V2_FLAG_TWO_FLIGHT = 0x40
+
+OCELOT_V2_FLIGHT_MASK = 0x03
+OCELOT_V2_FLIGHT_1RTT = 0x00
+OCELOT_V2_FLIGHT_1 = 0x01
+OCELOT_V2_FLIGHT_2 = 0x02
+OCELOT_V2_FLIGHT_STAGE_B = 0x03
+OCELOT_V2_WIRE_FLAG_MODE_10K = 0x04
+OCELOT_V2_WIRE_FLAG_JR_IRS = 0x08
+OCELOT_V2_WIRE_FLAG_PS24_ONLY = 0x10
+OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY = 0x20
+
+
+class OcelotV2ConfigC(ctypes.Structure):
+    _fields_ = [
+        ("struct_bytes", ctypes.c_uint32),
+        ("api_version", ctypes.c_uint32),
+        ("profile", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("isa_override", ctypes.c_uint32),
+        ("key_bytes", ctypes.c_uint32),
+        ("max_keys", ctypes.c_uint32),
+        ("max_diff", ctypes.c_uint32),
+        ("exporter_bytes", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("session_id", ctypes.c_uint8 * 16),
+        ("channel_exporter", ctypes.c_uint8 * 32),
+        ("reserved_pad", ctypes.c_uint8 * 40),
+    ]
+
+
+class OcelotV2WireHeaderC(ctypes.Structure):
+    _fields_ = [
+        ("magic", ctypes.c_uint32),
+        ("version_major", ctypes.c_uint8),
+        ("version_minor", ctypes.c_uint8),
+        ("profile_id", ctypes.c_uint8),
+        ("flight_flags", ctypes.c_uint8),
+        ("param_u32", ctypes.c_uint32),
+        ("payload_bytes", ctypes.c_uint32),
+        ("sender_count", ctypes.c_uint64),
+        ("g32", ctypes.c_uint32),
+        ("session_tag32", ctypes.c_uint32),
+        ("vtc_lo", ctypes.c_uint64),
+        ("vtc_hi", ctypes.c_uint64),
+    ]
+
+
+class OcelotV2WireReqC(ctypes.Structure):
+    _fields_ = [
+        ("magic", ctypes.c_uint32),
+        ("profile_id", ctypes.c_uint8),
+        ("req_flags", ctypes.c_uint8),
+        ("aux_u16", ctypes.c_uint16),
+        ("req_param_u32", ctypes.c_uint32),
+        ("req_mac32", ctypes.c_uint32),
+        ("r_e", ctypes.c_uint16 * 8),
+    ]
+
+
+if ctypes.sizeof(OcelotV2ConfigC) != 128:
+    raise AssertionError("sizeof(OcelotV2ConfigC) != 128")
+if ctypes.sizeof(OcelotV2WireHeaderC) != 48:
+    raise AssertionError("sizeof(OcelotV2WireHeaderC) != 48")
+if ctypes.sizeof(OcelotV2WireReqC) != 32:
+    raise AssertionError("sizeof(OcelotV2WireReqC) != 32")
+
+V2_LOOKUP_FN_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_uint64,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+)
+
 TASK_FN_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32)
 THREAD_FN_TYPE = ctypes.CFUNCTYPE(
     None, ctypes.c_void_p, ctypes.c_uint32, TASK_FN_TYPE, ctypes.c_void_p
@@ -346,5 +435,164 @@ _lib.ocelot_frame_bytes_bound.argtypes = [
     ctypes.POINTER(ctypes.c_size_t),
 ]
 _lib.ocelot_frame_bytes_bound.restype = ctypes.c_int32
+
+EXPORTS_20_V2 = [
+    "ocelot_v2_config_init",
+    "ocelot_v2_encoder_workspace_bytes",
+    "ocelot_v2_encoder_mt_scratch_bytes",
+    "ocelot_v2_decoder_workspace_bytes",
+    "ocelot_v2_frame_bytes_bound",
+    "ocelot_v2_encoder_init",
+    "ocelot_v2_encoder_reset",
+    "ocelot_v2_encoder_ingest_batch",
+    "ocelot_v2_encoder_ingest_batch_mt",
+    "ocelot_v2_encoder_merge_partial",
+    "ocelot_v2_encoder_emit_flight1",
+    "ocelot_v2_encoder_respond",
+    "ocelot_v2_decoder_init",
+    "ocelot_v2_decoder_reset",
+    "ocelot_v2_decoder_set_lookup",
+    "ocelot_v2_decoder_ingest_local_batch",
+    "ocelot_v2_decoder_process_frame",
+    "ocelot_v2_decoder_diff_counts",
+    "ocelot_v2_decoder_extract_diff",
+    "ocelot_v2_wire_header_decode",
+]
+if len(EXPORTS_20_V2) != 20 or len(set(EXPORTS_20_V2)) != 20:
+    raise AssertionError("EXPORTS_20_V2 count mismatch")
+
+EXPORTS_51 = EXPORTS_31 + EXPORTS_20_V2
+for _sym2 in EXPORTS_20_V2:
+    getattr(_lib, _sym2)
+
+_lib.ocelot_v2_config_init.argtypes = [ctypes.POINTER(OcelotV2ConfigC), ctypes.c_size_t]
+_lib.ocelot_v2_config_init.restype = ctypes.c_int32
+
+_lib.ocelot_v2_encoder_workspace_bytes.argtypes = [
+    ctypes.POINTER(OcelotV2ConfigC),
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_lib.ocelot_v2_encoder_workspace_bytes.restype = ctypes.c_int32
+
+_lib.ocelot_v2_encoder_mt_scratch_bytes.argtypes = [
+    ctypes.POINTER(OcelotV2ConfigC),
+    ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_lib.ocelot_v2_encoder_mt_scratch_bytes.restype = ctypes.c_int32
+
+_lib.ocelot_v2_decoder_workspace_bytes.argtypes = [
+    ctypes.POINTER(OcelotV2ConfigC),
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_lib.ocelot_v2_decoder_workspace_bytes.restype = ctypes.c_int32
+
+_lib.ocelot_v2_frame_bytes_bound.argtypes = [
+    ctypes.POINTER(OcelotV2ConfigC),
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_lib.ocelot_v2_frame_bytes_bound.restype = ctypes.c_int32
+
+_lib.ocelot_v2_encoder_init.argtypes = [
+    ctypes.POINTER(OcelotV2ConfigC),
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_void_p),
+]
+_lib.ocelot_v2_encoder_init.restype = ctypes.c_int32
+
+_lib.ocelot_v2_encoder_reset.argtypes = [ctypes.c_void_p, ctypes.POINTER(OcelotV2ConfigC)]
+_lib.ocelot_v2_encoder_reset.restype = ctypes.c_int32
+
+_lib.ocelot_v2_encoder_ingest_batch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+_lib.ocelot_v2_encoder_ingest_batch.restype = ctypes.c_int32
+
+_lib.ocelot_v2_encoder_ingest_batch_mt.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_uint32,
+    THREAD_FN_TYPE,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+]
+_lib.ocelot_v2_encoder_ingest_batch_mt.restype = ctypes.c_int32
+
+_lib.ocelot_v2_encoder_merge_partial.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+_lib.ocelot_v2_encoder_merge_partial.restype = ctypes.c_int32
+
+_lib.ocelot_v2_encoder_emit_flight1.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_lib.ocelot_v2_encoder_emit_flight1.restype = ctypes.c_int32
+
+_lib.ocelot_v2_encoder_respond.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_lib.ocelot_v2_encoder_respond.restype = ctypes.c_int32
+
+_lib.ocelot_v2_decoder_init.argtypes = [
+    ctypes.POINTER(OcelotV2ConfigC),
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_void_p),
+]
+_lib.ocelot_v2_decoder_init.restype = ctypes.c_int32
+
+_lib.ocelot_v2_decoder_reset.argtypes = [ctypes.c_void_p, ctypes.POINTER(OcelotV2ConfigC)]
+_lib.ocelot_v2_decoder_reset.restype = ctypes.c_int32
+
+_lib.ocelot_v2_decoder_set_lookup.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+]
+_lib.ocelot_v2_decoder_set_lookup.restype = ctypes.c_int32
+
+_lib.ocelot_v2_decoder_ingest_local_batch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+_lib.ocelot_v2_decoder_ingest_local_batch.restype = ctypes.c_int32
+
+_lib.ocelot_v2_decoder_process_frame.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_lib.ocelot_v2_decoder_process_frame.restype = ctypes.c_int32
+
+_lib.ocelot_v2_decoder_diff_counts.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_size_t),
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_lib.ocelot_v2_decoder_diff_counts.restype = ctypes.c_int32
+
+_lib.ocelot_v2_decoder_extract_diff.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+]
+_lib.ocelot_v2_decoder_extract_diff.restype = ctypes.c_int32
+
+_lib.ocelot_v2_wire_header_decode.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(OcelotV2WireHeaderC),
+]
+_lib.ocelot_v2_wire_header_decode.restype = ctypes.c_int32
 
 lib = _lib

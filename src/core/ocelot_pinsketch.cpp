@@ -181,17 +181,19 @@ static bool poly_div_exact_monic(const OcelotKernelTable* kt, const Poly32& f, c
 }
 
 /* Inversion-free 64-step Berlekamp-Massey producing monic Lambda(x) with 1 single field inversion */
-__attribute__((noinline)) static bool synth_monic_locator_bm64(
+__attribute__((noinline)) static bool synth_monic_locator_bm_cap(
     const OcelotKernelTable* kt,
-    const uint64_t syndromes_odd[32],
+    const uint64_t* syndromes_odd,
+    uint32_t cap,
     Poly32& out_lam,
     uint64_t& out_s1) noexcept {
+    if (cap == 0u || cap > 32u) return false;
     uint64_t S[65];
-    S[0] = 0ULL;
-    for (uint32_t j = 0; j < 32u; ++j) {
+    memset(S, 0, sizeof(S));
+    for (uint32_t j = 0; j < cap; ++j) {
         S[2u * j + 1u] = syndromes_odd[j];
     }
-    for (uint32_t k = 1u; k <= 32u; ++k) {
+    for (uint32_t k = 1u; k <= cap; ++k) {
         S[2u * k] = gf64_sq(S[k]);
     }
     out_s1 = S[1];
@@ -208,7 +210,7 @@ __attribute__((noinline)) static bool synth_monic_locator_bm64(
     uint32_t m = 1u;
     uint64_t b = 1ULL;
 
-    for (uint32_t n = 0; n < 64u; ++n) {
+    for (uint32_t n = 0; n < 2u * cap; ++n) {
         uint64_t s_rev[65];
         uint64_t prod[65];
         for (uint32_t i = 0; i <= L; ++i) {
@@ -246,7 +248,7 @@ __attribute__((noinline)) static bool synth_monic_locator_bm64(
         }
     }
 
-    if (L == 0u || L > 32u || C[0] == 0ULL) return false;
+    if (L == 0u || L > cap || C[0] == 0ULL) return false;
 
     const uint64_t inv_c0 = gf64_inv_hw(kt, C[0]);
     uint64_t c_monic[32];
@@ -322,21 +324,30 @@ OCELOT_NOINLINE static bool commit_newton_d12(
 
 } // namespace
 
-bool ocelot_pinsketch_solve_d32(
+bool ocelot_v2_pinsketch_solve_cap(
     const OcelotKernelTable* kt,
-    const uint64_t syndromes_odd[32],
+    const uint64_t* syndromes_odd,
+    uint32_t cap,
+    int32_t expected_parity,
     uint64_t out_roots[32],
     uint32_t& out_root_count) noexcept {
     out_root_count = 0u;
+    if (!kt || !syndromes_odd || !out_roots || cap == 0u || cap > 32u) return false;
 
     bool all_zero = true;
-    for (uint32_t j = 0; j < 32u; ++j) {
+    for (uint32_t j = 0; j < cap; ++j) {
         if (syndromes_odd[j] != 0ULL) {
             all_zero = false;
             break;
         }
     }
-    if (all_zero) return true;
+    if (all_zero) {
+        if (expected_parity >= 0 && ((static_cast<uint32_t>(expected_parity) & 1u) == 1u)) {
+            out_roots[0] = 0ULL;
+            out_root_count = 1u;
+        }
+        return true;
+    }
 
     /* O3: Pre-BM64 Newton-identity fast path for d = 1, 2 (0 stack bloat on d >= 3) */
     if (const uint64_t u = syndromes_odd[0]; u != 0ULL) {
@@ -366,8 +377,13 @@ bool ocelot_pinsketch_solve_d32(
 
     Poly32 lam;
     uint64_t s1 = 0ULL;
-    if (!synth_monic_locator_bm64(kt, syndromes_odd, lam, s1)) return false;
+    if (!synth_monic_locator_bm_cap(kt, syndromes_odd, cap, lam, s1)) return false;
     const uint32_t L = lam.deg;
+    const uint32_t has_zero_root =
+        (expected_parity >= 0 && ((L & 1u) != (static_cast<uint32_t>(expected_parity) & 1u))) ? 1u : 0u;
+    if (L + has_zero_root > cap) return false;
+
+    const size_t chk_bytes = static_cast<size_t>(cap) * sizeof(uint64_t);
 
     /* Fast closed-form L == 1 and L == 2 */
     if (L == 1u) {
@@ -375,9 +391,15 @@ bool ocelot_pinsketch_solve_d32(
         uint64_t chk[32];
         memset(chk, 0, sizeof(chk));
         kt->gf64_pinsketch_accum_d32(&lam.c[0], 1u, chk);
-        if (memcmp(chk, syndromes_odd, sizeof(chk)) != 0) return false;
-        out_roots[0] = lam.c[0];
-        out_root_count = 1u;
+        if (memcmp(chk, syndromes_odd, chk_bytes) != 0) return false;
+        if (has_zero_root) {
+            out_roots[0] = 0ULL;
+            out_roots[1] = lam.c[0];
+            out_root_count = 2u;
+        } else {
+            out_roots[0] = lam.c[0];
+            out_root_count = 1u;
+        }
         return true;
     }
     if (L == 2u) {
@@ -388,10 +410,17 @@ bool ocelot_pinsketch_solve_d32(
         uint64_t chk[32];
         memset(chk, 0, sizeof(chk));
         kt->gf64_pinsketch_accum_d32(pair, 2u, chk);
-        if (memcmp(chk, syndromes_odd, sizeof(chk)) != 0) return false;
-        out_roots[0] = r0;
-        out_roots[1] = r1;
-        out_root_count = 2u;
+        if (memcmp(chk, syndromes_odd, chk_bytes) != 0) return false;
+        if (has_zero_root) {
+            out_roots[0] = 0ULL;
+            out_roots[1] = r0;
+            out_roots[2] = r1;
+            out_root_count = 3u;
+        } else {
+            out_roots[0] = r0;
+            out_roots[1] = r1;
+            out_root_count = 2u;
+        }
         return true;
     }
 
@@ -478,14 +507,30 @@ bool ocelot_pinsketch_solve_d32(
         if (out_roots[i] == out_roots[i - 1u]) return false;
     }
 
-    /* Final algebraic syndrome verification across all 32 odd syndromes */
+    /* Final algebraic syndrome verification across all cap odd syndromes */
     uint64_t verify_syn[32];
     memset(verify_syn, 0, sizeof(verify_syn));
     kt->gf64_pinsketch_accum_d32(out_roots, n_roots, verify_syn);
-    if (memcmp(verify_syn, syndromes_odd, sizeof(verify_syn)) != 0) return false;
+    if (memcmp(verify_syn, syndromes_odd, chk_bytes) != 0) return false;
 
-    out_root_count = n_roots;
+    if (has_zero_root) {
+        for (uint32_t i = n_roots; i > 0u; --i) {
+            out_roots[i] = out_roots[i - 1u];
+        }
+        out_roots[0] = 0ULL;
+        out_root_count = n_roots + 1u;
+    } else {
+        out_root_count = n_roots;
+    }
     return true;
+}
+
+bool ocelot_pinsketch_solve_d32(
+    const OcelotKernelTable* kt,
+    const uint64_t syndromes_odd[32],
+    uint64_t out_roots[32],
+    uint32_t& out_root_count) noexcept {
+    return ocelot_v2_pinsketch_solve_cap(kt, syndromes_odd, 32u, -1, out_roots, out_root_count);
 }
 
 } // namespace ocelot

@@ -1,6 +1,6 @@
 [package]
 name = "ocelot"
-version = "1.0.1"
+version = "2.0.0"
 edition = "2021"
 license = "BSD-3-Clause"
 description = "Safe, zero-allocation SIMD hybrid rateless set reconciliation bindings for catid/ocelot"

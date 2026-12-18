@@ -1,8 +1,5 @@
 # <img src="docs/logo.svg" alt="Ocelot logo" width="64" height="64" align="absmiddle">&nbsp; Ocelot
 
-> [!WARNING]
-> **Work in Progress:** Ocelot is under active development — we are actively researching next-generation `OCELOT_2.0` algorithms targeting `<= 8 B/diff` wire efficiency alongside final release hardening. APIs and wire profiles may evolve before `v1.0.0` is tagged.
-
 **Zero-allocation, SIMD-accelerated rateless set reconciliation in C99 / C++20.**
 
 Two servers hold nearly identical sets of fixed-width IDs. **Ocelot** discovers which IDs each server is missing without sending both complete sets, streaming small coded summaries until the receiver has enough information — even when neither side knows how many IDs differ.
@@ -96,6 +93,22 @@ Calling `ocelot_config_init(&cfg, sizeof(cfg))` initializes safe portable defaul
 - `OCELOT_FLAG_PINSKETCH_D32`: Embeds a `256 B` odd-syndrome `PinSketch` (`4 B`/`8 B` keys) at offset `48` of Frame 0 alongside up to `min(16, max_cells)` coded cells (`640 B` Packet 0 for `PAIR3_21B`), solving up to `min(32, max_diff)` nonzero diffs (`min(33, max_diff)` with `key == 0`; detected overflow `d > max_diff` returns `OCELOT_CAPACITY`) in one datagram when `max_keys > 0` (local membership table) or when stateless (`max_keys == 0`) RREF+MitM orientation succeeds (`<= 16` cell-0-only items and `<= 8` positive-cell free variables across received Packet-0 cells).
 - `OCELOT_FLAG_S3_ESCAPE`: Adds a Frame-0 global cubic `S_3` block on singleton profiles to break 2-item peeling deadlocks automatically (ignored on `PAIR3`).
 
+
+---
+
+## `OCELOT_2.0` (`OC20` / `OR20`) Ultra-Compact Profiles & Zero-Oracle 2-Flight API
+
+In addition to the frozen `31`-symbol `OCELOT_1.0` rateless streaming API, `libocelot` exports **`20` additive `OCELOT_2.0` C99 functions** (`51` total exports under `SOVERSION 1`, available in C99, C++20, Python, Go, and Rust) for ultra-compact **1-RTT** and **zero-oracle 2-flight (`OC20 <-> OR20`)** reconciliation up to `d = 10,000`:
+
+| `OCELOT_2.0` Profile (`ocelot_v2_profile_t`) | Key Width | Mode | Wire Cost (`d = 1,000`) | When to Pick It |
+| :--- | :---: | :---: | ---: | :--- |
+| **`OCELOT_V2_PROFILE_SLPB8`** (`0x03`) | `8 B` | Stateless (`max_keys = 0`) | **`~7.9 B/diff`** | Minimum wire bandwidth on `8 B` keys (hybrid `< 2 KiB` self-reciprocal RS `1 <= m <= 32` + Cantor-LCH Pruned Transposed Additive FFT with `+72 B` Factored Frobenius bridge `33 <= m <= 255` + `GF(4)` Subspace-MUSIC + `PinSketch-24`). |
+| **`OCELOT_V2_PROFILE_T3_INDEXED46`** (`0x04`) | `8 B` | Indexed (`max_keys > 0`) | **`~9.6 B/diff`** | Fast local `46`-bit locator lookup + `18`-bit directional payload band with `16 B` $`\mathbb{F}_{2^{64}}`$ cancelled-pair healing. |
+| **`OCELOT_V2_PROFILE_T5A_CYCLIC32`** (`0x05`) | `32 B` | Stateless (`max_keys = 0`) | **`~35.8 B/diff`** | Compact stateless `32 B` digest reconciliation (`~22%` smaller wire than `KEY256_PAIR3` with zero local key index). |
+| **`OCELOT_V2_PROFILE_T5C_LOOKUP32`** (`0x07`) | `32 B` | Arena index or Cold-DB Callback | **`~22–34 B/diff`** | Sends `24 B` upper payload words **only for $`A \setminus B`$**; peels $`B \setminus A`$ locally via `max_keys > 0` or a zero-allocation `ocelot_v2_lookup_key_fn_t` cold-DB callback (`Subcase C/B` collision-armored). |
+
+- **1-RTT vs Zero-Oracle 2-Flight (`OCELOT_V2_FLAG_TWO_FLIGHT`):** Leave `OCELOT_V2_FLAG_TWO_FLIGHT` unset for a single self-contained `OC20` datagram sized to `max_diff` (or `tier_hint`). Set `OCELOT_V2_FLAG_TWO_FLIGHT` when $`d`$ is unknown: `ocelot_v2_encoder_emit_flight1` sends a compact Stage-1 `OC20` probe (`1,660 B` on `SLPB-8`, solving $`d \le 24`$ immediately in `1 RTT`), and when $`d \gt 24`$, `ocelot_v2_decoder_process_frame` returns `OCELOT_NEED_MORE` with an authenticated `16 B` / `32 B` `OR20` request so `ocelot_v2_encoder_respond` transmits only the exact Stage-2 band rows needed.
+
 ---
 
 ## Hardware ISA Scaling
@@ -108,7 +121,7 @@ Ocelot compiles **9 isolated per-ISA translation units** (`scalar`, `ssse3`, `av
 
 ## Building & Linking
 
-Ocelot has **zero runtime dependencies** (only CMake `>= 3.22` and a C99 + C++20 compiler) and exports an exact **`31`-symbol `OCELOT_1.0` C99 ABI** (`cmake/ocelot.map`).
+Ocelot has **zero runtime dependencies** (only CMake `>= 3.22` and a C99 + C++20 compiler) and exports an exact **`51`-symbol C99 ABI** (`31` frozen `OCELOT_1.0` exports + `20` additive `OCELOT_2.0` exports in `cmake/ocelot.map`, `SOVERSION 1`).
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -298,13 +311,14 @@ if prog, err := dec.TryPacket0(); err == nil && prog == ocelot.ProgressSolved {
 
 - **[`BENCHMARKS.md`](BENCHMARKS.md)** — Full 7-stage benchmark ledger across all 9 workloads, sizing policies, repetition counts, and pinned competitor revisions.
 - **[`math.md`](math.md)** — 5-minute mathematical overview of Ocelot's integer skip sampling, `PAIR3` degree-2 Artin–Schreier solver, Packet-0 `PinSketch`, and $`\mathbb{Z}/2^{128}\mathbb{Z}`$ verification.
-- **[`math_details.md`](math_details.md)** — Full mathematical specification split into four chapters under `docs/math/`:
+- **[`math_details.md`](math_details.md)** — Full mathematical specification split into five chapters under `docs/math/`:
   1. [Integer Skip Samplers & Dual Cache-Hot SIMD Ingestion](docs/math/01-skip-samplers-and-radix-slab.md)
   2. [$`\mathbb{F}_{2^{64}}`$ Algebra, 3-Core `PAIR3` Cells & Artin–Schreier Recovery](docs/math/02-gf64-pair3-and-artin-schreier.md)
   3. [Packet-0 `PinSketch`, Peeling, `S_3` Escape & $`\mathbb{Z}/2^{128}\mathbb{Z}`$ VTC](docs/math/03-pinsketch-peeling-and-vtc.md)
-  4. [28 Audited Lean 4 Theorems, ISA Primitives & Wire Layout](docs/math/04-lean4-theorems-isa-and-references.md)
+  4. [33 Audited Lean 4 Theorems, ISA Primitives & Wire Layout](docs/math/04-lean4-theorems-isa-and-references.md)
+  5. [`OCELOT_2.0` (`OC20`/`OR20`): `SLPB-8`, Hybrid Stage-1 Sketch & `GF(4)` Subspace-MUSIC](docs/math/05-ocelot20-slpb8-sr-irs-and-gf4.md)
 - **[`code_math.md`](code_math.md)** — Exact code-to-mathematics mapping linking every `.rodata` table, KDF domain tag, wire offset, and kernel routine to its source file.
-- **[`proofs/ocelot_bounds/README.md`](proofs/ocelot_bounds/README.md)** — **28 zero-`sorry`, zero-Mathlib Lean 4 theorems** (`25` primary + `3` supplemental, verified under `-DwarningAsError=true` with compile-time `AxiomAudit.lean` checking strictly `[propext, Quot.sound, Classical.choice]`).
+- **[`proofs/ocelot_bounds/README.md`](proofs/ocelot_bounds/README.md)** — **33 zero-`sorry`, zero-Mathlib Lean 4 theorems** (`30` primary + `3` supplemental, verified under `-DwarningAsError=true` with compile-time `AxiomAudit.lean` checking strictly `[propext, Quot.sound, Classical.choice]`).
 - **[`bench/scripts/plot_ocelot_benchmarks.py`](bench/scripts/plot_ocelot_benchmarks.py)** — Regenerates all four charts directly from validated `OCELOT01` JSONL logs ([`results/ocelot_shootout_9980x.jsonl`](results/ocelot_shootout_9980x.jsonl), checked via `bench/scripts/validate_results.py`).
 
 ---
@@ -316,6 +330,7 @@ Ocelot builds gratefully on decades of set-reconciliation research and open-sour
 - **Rateless IBLT:** Lei Yang, Yossi Gilad, and Mohammad Alizadeh, *"Practical Rateless Set Reconciliation"* (ACM SIGCOMM 2024; [`yangl1996/riblt`](https://github.com/yangl1996/riblt)), and open-source ecosystem implementations by Nick Gerakines ([`ngerakines/riblt-rs`](https://github.com/ngerakines/riblt-rs)), Sam Wighton ([`samWighton/rateless_iblt`](https://github.com/samWighton/rateless_iblt)), and Doug Hoyte ([`hoytech/riblet`](https://github.com/hoytech/riblet)).
 - **Invertible Bloom Lookup Tables & Self-Sizing Extensions:** Michael T. Goodrich and Michael Mitzenmacher (*"Invertible Bloom Lookup Tables"*, Allerton 2011), David Eppstein, Michael T. Goodrich, Frank Uyeda, and George Varghese (*"What's the Difference? Efficient Set Reconciliation without Prior Context"*, ACM SIGCOMM 2011), and [`whitewum/self-sizing`](https://github.com/whitewum/self-sizing).
 - **BCH / PinSketch & Algebraic Sketches:** Yaron Minsky, Ari Trachtenberg, and Richard Zippel (*"Set Reconciliation with Nearly Optimal Communication Complexity"*, IEEE Trans. Information Theory 2003), Yevgeniy Dodis, Leonid Reyzin, and Adam Smith (*"Fuzzy Extractors: How to Generate Strong Keys from Biometrics and Other Noisy Data"*, EUROCRYPT 2004) and expanded journal version with Rafail Ostrovsky (SIAM J. Comput. 2008), Gleb Naumenko, Gregory Maxwell, Pieter Wuille, Alexandra Fedorova, and Ivan Beschastnikh (*"Bandwidth-Efficient Transaction Relay for Bitcoin"*, ACM CCS 2019 / BIP-330 Erlay / [`bitcoin-core/minisketch`](https://github.com/bitcoin-core/minisketch)), [`Bulk-trade/bulksketch`](https://github.com/Bulk-trade/bulksketch), and [`djwj233/XYZ-Sketch`](https://github.com/djwj233/XYZ-Sketch).
+- **`OCELOT_2.0` Hybrid Stage-1 Self-Reciprocal RS & Cantor-LCH Transforms:** Correspondence with Jeff Reid (`<jeffareid@jeffareid.net>`) for the `< 2 KiB` self-reciprocal Reed–Solomon remainder sketch (`SR-IRS`) and retimed `128 B` wide-plane division (`1 <= m <= 32`), and S.-J. Lin, W.-H. Chung, and Y. S. Han (*"Novel Polynomial Basis and Its Application to Reed-Solomon Erasure Codes"*, IEEE FOCS 2014) for the Cantor-basis Additive FFT (`33 <= m <= 255`, paired with `OCELOT_2.0`'s `+72 B` Factored Frobenius basis-change bridge).
 - **Range-Based Set Reconciliation:** Aljoscha Meyer (*"Range-Based Set Reconciliation"*, `arXiv:2212.13567`) and Doug Hoyte ([`hoytech/negentropy`](https://github.com/hoytech/negentropy), Nostr NIP-77).
 - **PRF & Compression Primitives:** Jean-Philippe Aumasson and Daniel J. Bernstein (*"SipHash: a fast short-input PRF"*, INDOCRYPT 2012), NIST FIPS 197 (AES-128), and Stephen M. Matyas, Carl H. Meyer, and Jonathan Oseas (*"Generating Strong One-Way Functions with Cryptographic Algorithm"*, IBM Technical Disclosure Bulletin 27(10A), 1985).
 

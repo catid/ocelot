@@ -306,3 +306,140 @@ fn r4_terminal_statuses_bounded_resumption_and_extraction() {
     assert_eq!(ehdr.raw.vtc_sum128, [0u8; 16]);
     assert!(empty_frame[eh_bytes..en].iter().all(|&b| b == 0));
 }
+
+
+#[test]
+fn ocelot_v2_all_profiles_and_lookup_callback() {
+    use ocelot::{
+        V2Config, V2Decoder, V2Encoder, V2ProcessOutcome, V2Profile, V2WireHeader,
+        OCELOT_V2_FLAG_JR_IRS, OCELOT_V2_FLAG_TWO_FLIGHT, OCELOT_V2_TIER_AUTO,
+        OCELOT_V2_WIRE_MAGIC,
+    };
+    use std::collections::HashMap;
+
+    let sid = [0x42u8; 16];
+    let exp = [0x99u8; 32];
+
+    for prof in [
+        V2Profile::Slpb8,
+        V2Profile::T3Indexed46,
+        V2Profile::T5aCyclic32,
+        V2Profile::T5cLookup32,
+    ] {
+        let kb: u32 = match prof {
+            V2Profile::T5aCyclic32 | V2Profile::T5cLookup32 => 32,
+            _ => 8,
+        };
+        for two_fl in [false, true] {
+            let use_cb = prof == V2Profile::T5cLookup32 && two_fl;
+            let flags = OCELOT_V2_FLAG_JR_IRS | if two_fl { OCELOT_V2_FLAG_TWO_FLIGHT } else { 0 };
+            let cfg = V2Config::new(prof, kb, if use_cb { 0 } else { 256 }, 128)
+                .unwrap()
+                .with_flags(flags)
+                .with_session_id(sid)
+                .with_channel_exporter(exp);
+
+            let make_key = |tag: u64| -> Vec<u8> {
+                let mut v = Vec::with_capacity(kb as usize);
+                v.extend_from_slice(&(0xCAFE_0000_0000_0000u64 ^ tag.wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_le_bytes());
+                if kb == 32 {
+                    v.extend_from_slice(&tag.wrapping_mul(0xBF58_476D_1CE4_E5B9).to_le_bytes());
+                    v.extend_from_slice(&tag.wrapping_mul(0x94D0_49BB_1331_11EB).to_le_bytes());
+                    v.extend_from_slice(&(tag ^ 0xFEDC_BA98_7654_3210).to_le_bytes());
+                }
+                v
+            };
+
+            let shared: Vec<Vec<u8>> = (0..38u64).map(|i| make_key(100 + i)).collect();
+            let mut only_rem: Vec<Vec<u8>> = (0..16u64).map(|i| make_key(600 + i)).collect();
+            let mut only_loc: Vec<Vec<u8>> = (0..13u64).map(|i| make_key(900 + i)).collect();
+            only_rem.sort();
+            only_loc.sort();
+
+            let mut rem_blob = Vec::new();
+            for k in shared.iter().chain(only_rem.iter()) {
+                rem_blob.extend_from_slice(k);
+            }
+            let mut loc_blob = Vec::new();
+            let mut by_h0: HashMap<u64, Vec<[u8; 32]>> = HashMap::new();
+            for k in shared.iter().chain(only_loc.iter()) {
+                loc_blob.extend_from_slice(k);
+                if kb == 32 {
+                    let h0 = u64::from_le_bytes(k[0..8].try_into().unwrap());
+                    let arr: [u8; 32] = k.as_slice().try_into().unwrap();
+                    by_h0.entry(h0).or_default().push(arr);
+                }
+            }
+
+            let mut enc = V2Encoder::new(cfg).unwrap();
+            let mut enc2 = V2Encoder::new(cfg).unwrap();
+            let mut dec = V2Decoder::new(cfg).unwrap();
+            if use_cb {
+                dec.set_lookup(move |h0| by_h0.get(&h0).cloned().unwrap_or_default())
+                    .unwrap();
+            }
+
+            let split = 25 * (kb as usize);
+            enc.ingest_batch_mt(&rem_blob[..split], 2).unwrap();
+            enc2.ingest_batch(&rem_blob[split..]).unwrap();
+            enc.merge_partial(&enc2).unwrap();
+            dec.ingest_local_batch(&loc_blob).unwrap();
+
+            let f1 = enc.emit_flight1(OCELOT_V2_TIER_AUTO).unwrap();
+            let wh = V2WireHeader::decode(&f1).unwrap();
+            assert_eq!(wh.raw.magic, OCELOT_V2_WIRE_MAGIC);
+            assert_eq!(wh.raw.sender_count, 54);
+
+            let mut outcome = dec.process_frame(&f1).unwrap();
+            let mut rounds = 0usize;
+            while let V2ProcessOutcome::NeedMore(req) = outcome {
+                assert!(req.len() == 16 || req.len() == 32);
+                let f2 = enc.respond(&req).unwrap();
+                outcome = dec.process_frame(&f2).unwrap();
+                rounds += 1;
+                assert!(rounds <= 3);
+            }
+            assert_eq!(outcome, V2ProcessOutcome::Solved);
+
+            assert_eq!(dec.diff_counts().unwrap(), (16, 13));
+            let diff = dec.extract_diff().unwrap();
+            let got_rem: Vec<&[u8]> = diff.remote_keys().collect();
+            let got_loc: Vec<&[u8]> = diff.local_keys().collect();
+            let exp_rem: Vec<&[u8]> = only_rem.iter().map(Vec::as_slice).collect();
+            let exp_loc: Vec<&[u8]> = only_loc.iter().map(Vec::as_slice).collect();
+            assert_eq!(got_rem, exp_rem);
+            assert_eq!(got_loc, exp_loc);
+        }
+    }
+
+    // Verify Rust panic inside T5C lookup closure is caught across FFI and resumed safely in Rust
+    let p_cfg = V2Config::new(V2Profile::T5cLookup32, 32, 0, 64)
+        .unwrap()
+        .with_session_id(sid);
+    let mut k_rem = Vec::new();
+    let mut k_loc = Vec::new();
+    for i in 0..20u64 {
+        let mut k = [0u8; 32];
+        k[0..8].copy_from_slice(&(1000 + i).to_le_bytes());
+        k_rem.extend_from_slice(&k);
+    }
+    for i in 0..30u64 {
+        let mut k = [0u8; 32];
+        k[0..8].copy_from_slice(&(1000 + i).to_le_bytes());
+        k_loc.extend_from_slice(&k);
+    }
+    let mut p_enc = V2Encoder::new(p_cfg).unwrap();
+    let mut p_dec = V2Decoder::new(p_cfg).unwrap();
+    p_dec
+        .set_lookup(|_h0| -> Vec<[u8; 32]> {
+            panic!("simulated_t5c_cold_db_panic");
+        })
+        .unwrap();
+    p_enc.ingest_batch(&k_rem).unwrap();
+    p_dec.ingest_local_batch(&k_loc).unwrap();
+    let f1 = p_enc.emit_flight1(OCELOT_V2_TIER_AUTO).unwrap();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = p_dec.process_frame(&f1);
+    }));
+    assert!(caught.is_err());
+}

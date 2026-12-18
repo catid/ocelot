@@ -940,6 +940,168 @@ static void run_worker(
 
 } // namespace
 
+
+static void run_v2_adversarial_soundness(const std::vector<ocelot_isa_t>& live_isas, uint32_t trials) {
+    const uint32_t profs[4] = {
+        OCELOT_V2_PROFILE_SLPB8,
+        OCELOT_V2_PROFILE_T3_INDEXED46,
+        OCELOT_V2_PROFILE_T5A_CYCLIC32,
+        OCELOT_V2_PROFILE_T5C_LOOKUP32,
+    };
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto nxt = [&]() -> uint64_t {
+        rng += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = rng;
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31u);
+    };
+
+    ocelot_v2_config_t max_cfg{};
+    FCHECK(ocelot_v2_config_init(&max_cfg, sizeof(max_cfg)) == OCELOT_OK);
+    max_cfg.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
+    max_cfg.flags = OCELOT_V2_FLAG_TWO_FLIGHT | OCELOT_V2_FLAG_JR_IRS;
+    max_cfg.key_bytes = 32u;
+    max_cfg.max_keys = 128u;
+    max_cfg.max_diff = 64u;
+    size_t max_ews = 0u, max_dws = 0u, max_fb = 0u;
+    FCHECK(ocelot_v2_encoder_workspace_bytes(&max_cfg, &max_ews) == OCELOT_OK);
+    FCHECK(ocelot_v2_decoder_workspace_bytes(&max_cfg, &max_dws) == OCELOT_OK);
+    FCHECK(ocelot_v2_frame_bytes_bound(&max_cfg, &max_fb) == OCELOT_OK);
+
+    void* eraw = std::malloc(max_ews + 128u);
+    void* draw = std::malloc(max_dws + 128u);
+    FCHECK(eraw != nullptr && draw != nullptr);
+    void* ea = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(eraw) + 63u) & ~static_cast<uintptr_t>(63u));
+    void* da = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(draw) + 63u) & ~static_cast<uintptr_t>(63u));
+    std::vector<uint8_t> f1(max_fb), f2(max_fb);
+    std::vector<uint8_t> rem_k(96u * 32u), loc_k(96u * 32u), out_r(96u * 32u), out_l(96u * 32u);
+
+    uint64_t silent_false = 0u;
+    for (uint32_t t = 0u; t < trials; ++t) {
+        const uint32_t prof = profs[t & 3u];
+        const uint32_t kb = (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
+        ocelot_v2_config_t cfg{};
+        (void)ocelot_v2_config_init(&cfg, sizeof(cfg));
+        cfg.profile = prof;
+        cfg.flags = ((t & 4u) ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u) | ((t & 8u) ? OCELOT_V2_FLAG_JR_IRS : 0u);
+        cfg.isa_override = static_cast<uint32_t>(live_isas[t % live_isas.size()]);
+        cfg.key_bytes = kb;
+        cfg.max_keys = 128u;
+        cfg.max_diff = 24u;
+        cfg.exporter_bytes = 32u;
+        const uint64_t s0 = nxt();
+        std::memcpy(cfg.session_id, &s0, 8u);
+        std::memcpy(cfg.channel_exporter, &s0, 8u);
+
+        const uint32_t n_sh = static_cast<uint32_t>(nxt() % 16u);
+        /* Half the trials intentionally overload d > max_diff (up to 48 > 24), or tamper with wire bytes! */
+        const bool overload = ((t % 3u) == 1u);
+        const bool tamper   = ((t % 3u) == 2u);
+        const uint32_t d_r  = overload ? static_cast<uint32_t>(14u + (nxt() % 18u)) : static_cast<uint32_t>(nxt() % 11u);
+        const uint32_t d_l  = overload ? static_cast<uint32_t>(14u + (nxt() % 18u)) : static_cast<uint32_t>(nxt() % 11u);
+
+        for (uint32_t i = 0u; i < n_sh; ++i) {
+            for (uint32_t w = 0u; w < kb / 8u; ++w) {
+                uint64_t v = nxt();
+                std::memcpy(rem_k.data() + static_cast<size_t>(i) * kb + w * 8u, &v, 8u);
+            }
+            std::memcpy(loc_k.data() + static_cast<size_t>(i) * kb, rem_k.data() + static_cast<size_t>(i) * kb, kb);
+        }
+        for (uint32_t i = 0u; i < d_r; ++i) {
+            for (uint32_t w = 0u; w < kb / 8u; ++w) {
+                uint64_t v = nxt() ^ 0xA5A5000000000001ULL;
+                std::memcpy(rem_k.data() + static_cast<size_t>(n_sh + i) * kb + w * 8u, &v, 8u);
+            }
+        }
+        for (uint32_t i = 0u; i < d_l; ++i) {
+            for (uint32_t w = 0u; w < kb / 8u; ++w) {
+                uint64_t v = nxt() ^ 0x5A5A000000000003ULL;
+                std::memcpy(loc_k.data() + static_cast<size_t>(n_sh + i) * kb + w * 8u, &v, 8u);
+            }
+        }
+
+        size_t ews = 0u, dws = 0u;
+        FCHECK(ocelot_v2_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        FCHECK(ocelot_v2_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        FCHECK(ews <= max_ews && dws <= max_dws);
+
+        ocelot_status_t st = OCELOT_OK;
+        size_t rn = 0u, ln = 0u;
+        {
+            HotAllocGuard hg;
+            ocelot_v2_encoder_t* enc = nullptr;
+            ocelot_v2_decoder_t* dec = nullptr;
+            FCHECK(ocelot_v2_encoder_init(&cfg, ea, ews, &enc) == OCELOT_OK);
+            FCHECK(ocelot_v2_decoder_init(&cfg, da, dws, &dec) == OCELOT_OK);
+            FCHECK(ocelot_v2_encoder_ingest_batch(enc, rem_k.data(), n_sh + d_r) == OCELOT_OK);
+            FCHECK(ocelot_v2_decoder_ingest_local_batch(dec, loc_k.data(), n_sh + d_l) == OCELOT_OK);
+
+            size_t f1_len = 0u, req_len = 0u, f2_len = 0u;
+            uint8_t req_buf[64] = {};
+            FCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1.data(), f1.size(), &f1_len) == OCELOT_OK);
+            if (tamper && f1_len > 0u) {
+                f1[static_cast<size_t>(nxt()) % f1_len] ^= static_cast<uint8_t>((nxt() & 0xFFu) | 1u);
+            }
+            st = ocelot_v2_decoder_process_frame(dec, f1.data(), f1_len, req_buf, sizeof(req_buf), &req_len);
+            uint32_t rds = 0u;
+            while (st == OCELOT_NEED_MORE && rds < 3u) {
+                const ocelot_status_t rst = ocelot_v2_encoder_respond(
+                    enc, req_buf, req_len, f2.data(), f2.size(), &f2_len);
+                if (rst != OCELOT_OK) { st = rst; break; }
+                if (tamper && f2_len > 0u) {
+                    f2[static_cast<size_t>(nxt()) % f2_len] ^= static_cast<uint8_t>((nxt() & 0xFFu) | 1u);
+                }
+                uint8_t req2[64] = {};
+                size_t req2_len = 0u;
+                st = ocelot_v2_decoder_process_frame(dec, f2.data(), f2_len, req2, sizeof(req2), &req2_len);
+                std::memcpy(req_buf, req2, sizeof(req_buf));
+                req_len = req2_len;
+                ++rds;
+            }
+            if (st == OCELOT_OK) {
+                FCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK);
+                FCHECK(ocelot_v2_decoder_extract_diff(dec, out_r.data(), 96u, out_l.data(), 96u) == OCELOT_OK);
+            }
+        }
+
+        if (st == OCELOT_OK) {
+            if (rn != d_r || ln != d_l) {
+                ++silent_false;
+            } else {
+                auto sort_k = [&](uint8_t* p, size_t cnt) {
+                    std::vector<size_t> idx(cnt);
+                    for (size_t i = 0u; i < cnt; ++i) idx[i] = i;
+                    std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
+                        return std::memcmp(p + a * kb, p + b * kb, kb) < 0;
+                    });
+                    std::vector<uint8_t> tmp(cnt * kb);
+                    for (size_t i = 0u; i < cnt; ++i) std::memcpy(tmp.data() + i * kb, p + idx[i] * kb, kb);
+                    std::memcpy(p, tmp.data(), cnt * kb);
+                };
+                std::vector<uint8_t> exp_r(rem_k.begin() + static_cast<size_t>(n_sh) * kb,
+                                           rem_k.begin() + static_cast<size_t>(n_sh + d_r) * kb);
+                std::vector<uint8_t> exp_l(loc_k.begin() + static_cast<size_t>(n_sh) * kb,
+                                           loc_k.begin() + static_cast<size_t>(n_sh + d_l) * kb);
+                if (d_r > 0u) sort_k(exp_r.data(), d_r);
+                if (d_l > 0u) sort_k(exp_l.data(), d_l);
+                if ((d_r > 0u && std::memcmp(exp_r.data(), out_r.data(), d_r * kb) != 0) ||
+                    (d_l > 0u && std::memcmp(exp_l.data(), out_l.data(), d_l * kb) != 0)) {
+                    ++silent_false;
+                }
+            }
+        } else if (!overload && !tamper) {
+            ++silent_false;
+        }
+    }
+
+    std::free(eraw);
+    std::free(draw);
+    std::printf("[G0-SOUND-V2] OCELOT_2.0 trials=%u -> silent_false_recon=%llu\n",
+                trials, static_cast<unsigned long long>(silent_false));
+    FCHECK(silent_false == 0ULL);
+}
+
 int main(int argc, char** argv) {
     uint32_t num_threads = 8u;
     uint32_t scale_div   = 1u;
@@ -1039,6 +1201,7 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(hot_allocs));
 
     FCHECK(grand_false == 0ULL);
-    FCHECK(hot_allocs == 0ULL);
+    run_v2_adversarial_soundness(live_isas, 600u);
+    FCHECK(g_hot_heap_violations.load(std::memory_order_relaxed) == 0ULL);
     return 0;
 }

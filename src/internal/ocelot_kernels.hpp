@@ -252,6 +252,25 @@ void ocelot_prf_ctx_init(
  *      Produces 100% bit-exact identical cells, VTC, `global_s3`, and `pinsketch_odd` as scalar oracle.
  * -------------------------------------------------------------------------- */
 
+
+/* --------------------------------------------------------------------------
+ * OCELOT_2.0 (`OC20`) 4-Round AES-Feistel PRP & DualVtc Context (128 B POD)
+ * -------------------------------------------------------------------------- */
+
+enum OcelotV2PrpOp : uint32_t {
+    OCELOT_V2_PRP_FWD8_VTC      = 0u, /* 8B key -> 64b y + signed DualVtc */
+    OCELOT_V2_PRP_INV8_VTC      = 1u, /* 64b y -> 8B key + signed DualVtc */
+    OCELOT_V2_PRP_KEY32_WHITEN  = 2u, /* 32B key -> whitened h0 + full-256b DualVtc */
+    OCELOT_V2_PRP_KEY32_RAW_H0  = 3u, /* 32B key -> raw LE h0 + full-256b DualVtc */
+    OCELOT_V2_PRP_AES2_MAC16    = 4u  /* Single 16B block 2-round AES chain (in_buf=16B, count=rk_pair_code, out_buf=16B) */
+};
+
+struct alignas(64) OcelotV2PrpCtx {
+    uint8_t  rk[6][16];           /* 6 128-bit round keys derived from session_id (+ optional channel_exporter) */
+    uint64_t kseed;               /* 64-bit auxiliary domain-separated Sign / T3 / Subcase-B salt */
+    uint64_t pad_reserved[3];
+};
+
 struct OcelotKernelTable {
     ocelot_isa_t isa_id;
     const char*  isa_name;
@@ -327,6 +346,38 @@ struct OcelotKernelTable {
         uint64_t* io_vtc_hi,
         uint64_t* io_global_s3,
         uint64_t* io_pinsketch_odd) noexcept;
+
+    void (*v2_feistel_vtc_batch)(
+        const OcelotV2PrpCtx* prp,
+        const void* in_buf,
+        size_t count,
+        uint32_t op_mode,
+        void* out_buf,
+        uint64_t* io_vtc_lo,
+        uint64_t* io_vtc_hi,
+        uint32_t* io_vtc_g32,
+        int32_t vtc_sign) noexcept;
+
+    void (*v2_sr_irs_encode_planes128)(
+        const uint8_t* planes_256x128,
+        uint32_t m_checks,
+        uint8_t* out_rem_256x128,
+        uint8_t* scratch_44k) noexcept;
+
+    void (*v2_gf256_mul_xor_batch)(
+        uint8_t coeff_gf256,
+        const uint8_t* src,
+        uint8_t* io_dst,
+        size_t byte_count) noexcept;
+
+    uint32_t (*v2_gf4_nullspace_scan)(
+        const uint8_t* w8_window,
+        const uint8_t stencil_offs[11],
+        const uint8_t* const h_in_planes[5],
+        const uint64_t aff_mat8x8[5],
+        uint32_t count,
+        uint16_t* out_hit_offsets,
+        uint32_t max_hits) noexcept;
 };
 
 /* Per-TU immutable `.rodata` kernel-table getters (one per isolated translation unit) */

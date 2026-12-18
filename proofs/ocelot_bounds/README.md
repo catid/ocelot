@@ -1,6 +1,6 @@
 # OcelotBounds — Zero-Mathlib Lean 4 Formalization of Ocelot Algebraic Set Reconciliation
 
-Machine-checked Lean 4 (`leanprover/lean4:v4.35.0-rc2`, zero external dependencies / zero Mathlib) formalization of the `25` core algebraic, number-theoretic, and Verify-Then-Commit (`VTC`) soundness theorems governing `Ocelot` (`OCELOT_1.0`).
+Machine-checked Lean 4 (`leanprover/lean4:v4.35.0-rc2`, zero external dependencies / zero Mathlib) formalization of the `30` primary (`33` total audited) algebraic, number-theoretic, and Verify-Then-Commit (`VTC`) soundness theorems governing `Ocelot` (`OCELOT_1.0` + `OCELOT_2.0`).
 
 Every theorem is checked directly inside the pure Lean 4 kernel with **`0` `sorry`s**, **`0` warnings**, **`0` `Lean.ofReduceBool` / `Lean.trustCompiler` native-evaluation axioms**, and **`0` custom axioms** (`#print axioms` strictly within `[propext, Quot.sound, Classical.choice]`).
 
@@ -46,6 +46,16 @@ Every theorem is checked directly inside the pure Lean 4 kernel with **`0` `sorr
 
 6. **End-to-End VTC Commit Soundness (`OcelotBounds/Summary.lean`, `1` theorem):**
    - `decoder_commit_exact_or_collision`: Any well-formed duplicate-free disjoint transcript (`WellFormedDiffLists`) accepted by Ocelot's VTC barrier satisfies exact directional set equality $`(A \setminus B, B \setminus A)`$ across $`U`$ or witnesses a nonzero signed collision in 128-bit $`G_{\mathrm{vtc}} \in \mathbb{Z}/2^{128}\mathbb{Z}`$.
+
+7. **`OCELOT_2.0` (`OC20`/`OR20`) `SLPB-8` Hybrid Stage-1, Factored Frobenius & `GF(4)` Subspace-MUSIC (`OcelotBounds/V2SlpbSrIrs.lean`, `5` theorems):**
+   - `v2_sr_irs_palindrome_halves_muls`: Self-reciprocal RS generator symmetry $`c_k = c_{r-k}`$ halves interior constant multiplications ($`\lfloor r/2 floor \le 15`$ for $`1 \le r \le 31`$, $`2 \le m \le 32`$) with packed half-coefficient cache size $`\sum_{r=1}^{31} \lfloor r/2 floor = 240 \lt 2048`$ bytes (`< 2 KiB`; Correspondence with Jeff Reid `<jeffareid@jeffareid.net>`).
+   - `v2_factored_frobenius_bridge_invertible`: Certifies all `8` diagonal pairs $`(c_{k,k}, c_{k,k}^{-1})`$ of the `+72 B` `kV2FrobLch` Factored Frobenius `T -> Syn` basis-change bridge over $`\mathbb{F}_{2^8}`$ (`0x11B`), exact recovery $`\mathrm{invStep}(\mathrm{fwdStep}(s_{\mathrm{hi}}, \sigma), \sigma) = s_{\mathrm{hi}}`$, and the `8`-stage $`O(m \log^2 m)`$ operation bound (`<= 4,608 < 256^2`).
+   - `v2_gf4_nullspace_orthogonality_soundness`: Exact $`\mathbb{F}_4 = \mathbb{F}_2[u]/(u^2+u+1)`$ field laws and Subspace-MUSIC left-nullspace orthogonality ($`W A_{\mathrm{odd}} = 0 \land W Y = 0 \implies W(A_{\mathrm{hid}} X_{\mathrm{hid}}) = 0`$, and $`x_c 
+e 0 \implies W a_c = 0`$ for any isolated hidden collision column).
+   - `v2_mod4_sign_delta_recovers_orientation`: Over $`\mathbb{Z}/4\mathbb{Z}`$ (`BitVec 2`), shared items cancel identically, directional singletons separate ($`1 
+ot\equiv 3 \pmod 4`$), and same-sign `2`-way collisions remain nonzero ($`1+1 \equiv 3+3 \equiv 2 
+ot\equiv 0 \pmod 4`$).
+   - `v2_oc20_slpb8_1rtt_wire_bytes_exact`: Certifies the zero-header-bit hybrid Stage-1 `1K` byte count (`1,220 B`), `SLPB-8` `Flight-1` size (`1,660 B` = `48 B` + `1,612 B`), and `1-RTT` `1K` tier (`R = 996`, `n_cube = 24`) size (`7,882 B < 8 * 996 B`).
 
 ## Local Verification
 

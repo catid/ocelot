@@ -10,6 +10,7 @@
 
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
+#include "../internal/ocelot_v2_tables.hpp"
 #include <wasm_simd128.h>
 #include <string.h>
 
@@ -544,6 +545,128 @@ static inline void tu_gf64_pinsketch_accum_d32(
 }
 #include "ocelot_generic_ingest_impl.hpp"
 
+
+/* OCELOT_2.0 (`OC20`) WebAssembly SIMD128 `i8x16.swizzle` Kernels (`Slots 10..13`) */
+OCELOT_NOINLINE static void tu_v2_aesenc1_16(const uint8_t s_in[16], const uint8_t rk[16], uint8_t out[16]) noexcept {
+    uint8_t buf[16];
+    const v128_t s = wasm_v128_load(s_in);
+    wasm_v128_store(buf, wasm_i8x16_shuffle(s, s, 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11));
+    for (unsigned j = 0u; j < 16u; ++j) buf[j] = kAesSbox[buf[j]];
+    const v128_t t  = wasm_v128_load(buf);
+    const v128_t r1 = wasm_i8x16_shuffle(t, t, 1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
+    const v128_t r2 = wasm_i8x16_shuffle(t, t, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    const v128_t r3 = wasm_i8x16_shuffle(t, t, 3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
+    const v128_t mc = wasm_v128_xor(wasm_aes_xtime(wasm_v128_xor(t, r1)), wasm_v128_xor(r1, wasm_v128_xor(r2, r3)));
+    wasm_v128_store(out, wasm_v128_xor(mc, wasm_v128_load(rk)));
+}
+
+static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {
+    for (unsigned off = 0u; off < 128u; off += 16u) {
+        wasm_v128_store(dst + off, wasm_v128_xor(wasm_v128_load(dst + off), wasm_v128_load(src + off)));
+    }
+}
+
+static inline void tu_v2_gf256_scale128(uint8_t* io_buf, uint8_t c) noexcept {
+    const v128_t tlo = wasm_v128_load(kV2Gf256.mul_lo[c]);
+    const v128_t thi = wasm_v128_load(kV2Gf256.mul_hi[c]);
+    const v128_t m0f = wasm_i8x16_const_splat(0x0F);
+    for (unsigned off = 0u; off < 128u; off += 16u) {
+        const v128_t v = wasm_v128_load(io_buf + off);
+        const v128_t p = wasm_v128_xor(wasm_i8x16_swizzle(tlo, wasm_v128_and(v, m0f)), wasm_i8x16_swizzle(thi, wasm_u8x16_shr(v, 4)));
+        wasm_v128_store(io_buf + off, p);
+    }
+}
+
+static inline void tu_v2_gf256_mul128_xor(uint8_t* io_dst, const uint8_t* src, uint8_t c) noexcept {
+    const v128_t tlo = wasm_v128_load(kV2Gf256.mul_lo[c]);
+    const v128_t thi = wasm_v128_load(kV2Gf256.mul_hi[c]);
+    const v128_t m0f = wasm_i8x16_const_splat(0x0F);
+    for (unsigned off = 0u; off < 128u; off += 16u) {
+        const v128_t v = wasm_v128_load(src + off);
+        const v128_t p = wasm_v128_xor(wasm_i8x16_swizzle(tlo, wasm_v128_and(v, m0f)), wasm_i8x16_swizzle(thi, wasm_u8x16_shr(v, 4)));
+        wasm_v128_store(io_dst + off, wasm_v128_xor(wasm_v128_load(io_dst + off), p));
+    }
+}
+
+static inline void tu_v2_gf256_mul128_dual_xor(uint8_t* io_a, uint8_t* io_b, const uint8_t* src, uint8_t c) noexcept {
+    const v128_t tlo = wasm_v128_load(kV2Gf256.mul_lo[c]);
+    const v128_t thi = wasm_v128_load(kV2Gf256.mul_hi[c]);
+    const v128_t m0f = wasm_i8x16_const_splat(0x0F);
+    for (unsigned off = 0u; off < 128u; off += 16u) {
+        const v128_t v = wasm_v128_load(src + off);
+        const v128_t p = wasm_v128_xor(wasm_i8x16_swizzle(tlo, wasm_v128_and(v, m0f)), wasm_i8x16_swizzle(thi, wasm_u8x16_shr(v, 4)));
+        wasm_v128_store(io_a + off, wasm_v128_xor(wasm_v128_load(io_a + off), p));
+        wasm_v128_store(io_b + off, wasm_v128_xor(wasm_v128_load(io_b + off), p));
+    }
+}
+
+static inline void tu_v2_gf256_mul_xor_bytes(uint8_t c, const uint8_t* src, uint8_t* io_dst, size_t n) noexcept {
+    size_t i = 0u;
+    if (c == 1u) {
+        for (; i + 16u <= n; i += 16u) {
+            wasm_v128_store(io_dst + i, wasm_v128_xor(wasm_v128_load(io_dst + i), wasm_v128_load(src + i)));
+        }
+        for (; i < n; ++i) io_dst[i] ^= src[i];
+        return;
+    }
+    const v128_t tlo = wasm_v128_load(kV2Gf256.mul_lo[c]);
+    const v128_t thi = wasm_v128_load(kV2Gf256.mul_hi[c]);
+    const v128_t m0f = wasm_i8x16_const_splat(0x0F);
+    for (; i + 16u <= n; i += 16u) {
+        const v128_t v = wasm_v128_load(src + i);
+        const v128_t p = wasm_v128_xor(wasm_i8x16_swizzle(tlo, wasm_v128_and(v, m0f)), wasm_i8x16_swizzle(thi, wasm_u8x16_shr(v, 4)));
+        wasm_v128_store(io_dst + i, wasm_v128_xor(wasm_v128_load(io_dst + i), p));
+    }
+    for (; i < n; ++i) {
+        const uint8_t v = src[i];
+        io_dst[i] ^= static_cast<uint8_t>(kV2Gf256.mul_lo[c][v & 15u] ^ kV2Gf256.mul_hi[c][v >> 4u]);
+    }
+}
+
+static inline void tu_v2_aff_qword_to_nibble_luts(uint64_t A, uint8_t out_lo[16], uint8_t out_hi[16]) noexcept;
+
+static inline uint32_t tu_v2_gf4_nullspace_scan_impl(
+    const uint8_t* w8_window,
+    const uint8_t stencil_offs[11],
+    const uint8_t* const h_in_planes[5],
+    const uint64_t aff_mat8x8[5],
+    uint32_t count,
+    uint16_t* out_hit_offsets,
+    uint32_t max_hits) noexcept {
+    v128_t tlo[5], thi[5];
+    uint8_t lo16[16], hi16[16];
+    for (unsigned p = 0u; p < 5u; ++p) {
+        tu_v2_aff_qword_to_nibble_luts(aff_mat8x8[p], lo16, hi16);
+        tlo[p] = wasm_v128_load(lo16);
+        thi[p] = wasm_v128_load(hi16);
+    }
+    const v128_t m0f   = wasm_i8x16_const_splat(0x0F);
+    const v128_t vzero = wasm_i8x16_const_splat(0);
+    uint32_t n_hits = 0u;
+    for (uint32_t r = 0u; r < count; r += 16u) {
+        v128_t acc = wasm_v128_load(w8_window + r + stencil_offs[0]);
+        for (unsigned k = 1u; k < 11u; ++k) {
+            acc = wasm_v128_xor(acc, wasm_v128_load(w8_window + r + stencil_offs[k]));
+        }
+        for (unsigned p = 0u; p < 5u; ++p) {
+            const v128_t hv = wasm_v128_load(h_in_planes[p] + r);
+            const v128_t pr = wasm_v128_xor(wasm_i8x16_swizzle(tlo[p], wasm_v128_and(hv, m0f)), wasm_i8x16_swizzle(thi[p], wasm_u8x16_shr(hv, 4)));
+            acc = wasm_v128_xor(acc, pr);
+        }
+        uint32_t mask = static_cast<uint32_t>(wasm_i8x16_bitmask(wasm_i8x16_eq(acc, vzero)));
+        if (r + 16u > count) mask &= (1u << (count - r)) - 1u;
+        if (mask != 0u) {
+            for (unsigned b = 0u; b < 16u; ++b) {
+                if (((mask >> b) & 1u) != 0u && n_hits < max_hits) {
+                    out_hit_offsets[n_hits++] = static_cast<uint16_t>(r + b);
+                }
+            }
+        }
+    }
+    return n_hits;
+}
+#include "ocelot_v2_generic_impl.hpp"
+
 static constexpr OcelotKernelTable kWasmSimd128Kernels = {
     OCELOT_ISA_WASM_SIMD128,
     "WASM_SIMD128",
@@ -555,7 +678,11 @@ static constexpr OcelotKernelTable kWasmSimd128Kernels = {
     &wasm_simd128_gf64_pinsketch_accum_d32,
     &wasm_simd128_gf64_mul_scalar_xor_batch,
     &wasm_simd128_cells_combine_homomorphic,
-    &tu_ingest_q24_stream
+    &tu_ingest_q24_stream,
+    &tu_v2_feistel_vtc_batch,
+    &tu_v2_sr_irs_encode_planes128,
+    &tu_v2_gf256_mul_xor_batch,
+    &tu_v2_gf4_nullspace_scan
 };
 
 } // namespace wasm_simd128_impl

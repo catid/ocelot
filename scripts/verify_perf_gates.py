@@ -8,14 +8,14 @@ Enforces AGENTS.md Section 3 Mandatory Anti-Regression Rules:
   1. --check-source <dir> [--build-dir <bdir>]:
      - Single flush-left column-0 `### Repo Spec Anchor` heading (0 duplicate, sub-level, or indented headings)
        matching the exact verbatim whitespace-normalized 2,102-character specification (`AGENTS.md:31-35`)
-     - Exact 31-symbol OCELOT_1.0 C99 ABI parity (cmake/ocelot.map <-> include/ocelot.h, 0 wildcards)
+     - Exact 51-symbol C99 ABI parity (31 OCELOT_1.0 + 20 OCELOT_2.0 in cmake/ocelot.map <-> include/ocelot.h, 0 wildcards)
      - Zero root Rust/Go/Python manifests outside bindings/{rust,go,python}/ (and bench/adapters/)
      - CMakeLists.txt bracket-comment-safe (`#[[...]]`/`#[=[...]=]`) AST & `if/elseif/else/endif` reachability:
        `-fno-exceptions -fno-rtti -fno-lto`, PGO OFF, baseline & ARMv8.0-A `+nocrypto` flags, active per-ISA
        `ocelot_try_add_simd_tu` -> `OCELOT_DISPATCH_DEFS` -> `ocelot_core_obj` wiring, and 0 stray `.cpp` TUs
-     - 9/9 OcelotKernelTable slots across all 9 non-empty kernel TUs: every slot must resolve to a local
+     - 13/13 OcelotKernelTable slots across all 9 non-empty kernel TUs: every slot must resolve to a local
        function definition, every getter must return `&<table_var>`, and every slot & getter must be
-       reachable along live compiled execution paths from the 31 exported OCELOT_1.0 C99 ABI entry points
+       reachable along live compiled execution paths from the 51 exported OCELOT_1.0 / OCELOT_2.0 C99 ABI entry points
      - Zero heap allocations, STL dynamic containers, binary heaps, floating-point types/literals/macros/builtins,
        constant-false `#if` or `if / if constexpr` dead blocks, or exceptions/RTTI in src/
      - Zero-disk lowered C++20 `-O0 -fno-inline -g -dA -fverbose-asm -S` control-transfer-only (`call`/`jmp`,
@@ -108,7 +108,32 @@ EXPECTED_31_SYMBOLS: Tuple[str, ...] = (
     "ocelot_workspace_alignment",
 )
 
-EXPECTED_9_KERNEL_SLOTS: Tuple[str, ...] = (
+EXPECTED_20_V2_SYMBOLS: Tuple[str, ...] = (
+    "ocelot_v2_config_init",
+    "ocelot_v2_decoder_diff_counts",
+    "ocelot_v2_decoder_extract_diff",
+    "ocelot_v2_decoder_ingest_local_batch",
+    "ocelot_v2_decoder_init",
+    "ocelot_v2_decoder_process_frame",
+    "ocelot_v2_decoder_reset",
+    "ocelot_v2_decoder_set_lookup",
+    "ocelot_v2_decoder_workspace_bytes",
+    "ocelot_v2_encoder_emit_flight1",
+    "ocelot_v2_encoder_ingest_batch",
+    "ocelot_v2_encoder_ingest_batch_mt",
+    "ocelot_v2_encoder_init",
+    "ocelot_v2_encoder_merge_partial",
+    "ocelot_v2_encoder_mt_scratch_bytes",
+    "ocelot_v2_encoder_reset",
+    "ocelot_v2_encoder_respond",
+    "ocelot_v2_encoder_workspace_bytes",
+    "ocelot_v2_frame_bytes_bound",
+    "ocelot_v2_wire_header_decode",
+)
+
+EXPECTED_51_SYMBOLS: Tuple[str, ...] = tuple(sorted(EXPECTED_31_SYMBOLS + EXPECTED_20_V2_SYMBOLS))
+
+EXPECTED_13_KERNEL_SLOTS: Tuple[str, ...] = (
     "prf_eval_batch",
     "splitmix64_step_batch",
     "gf64_mul_batch",
@@ -118,6 +143,10 @@ EXPECTED_9_KERNEL_SLOTS: Tuple[str, ...] = (
     "gf64_mul_scalar_xor_batch",
     "cells_combine_homomorphic",
     "ingest_q24_stream",
+    "v2_feistel_vtc_batch",
+    "v2_sr_irs_encode_planes128",
+    "v2_gf256_mul_xor_batch",
+    "v2_gf4_nullspace_scan",
 )
 
 EXPECTED_9_KERNEL_TUS: Tuple[Tuple[str, str], ...] = (
@@ -198,10 +227,10 @@ FORBIDDEN_ROOT_MANIFESTS: Tuple[str, ...] = (
 )
 
 EXPECTED_SPEC_ANCHOR_LINES: Tuple[str, ...] = (
-    "### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)",
-    "- **Core Invariants:** BSD-3-Clause C++20 hybrid rateless set reconciliation behind a frozen `31`-symbol `OCELOT_1.0` C99 ABI (`include/ocelot.h`), reconciling unordered `4 B`, `8 B`, `16 B`, and `32 B` key sets with unknown difference `d`: pure-integer monotonic Q24*Q15 clz64 skip sampler (Beta150/120/162) + exact integer telescoping skip sampler (HARMONIC) + `SplitMix64` inner stepping, `SipHash-2-4-128` (`PRF 0`) & 10-round FIPS-197 sequential-chained `AES-128-MMO` (`PRF 1`), heap-free `512`-cell L1D radix-slab builder (`1T` & lock-free `MT`), `GF(2^64)` (`0x1B`) degree-2 3-core / `+8 B` `S_3` Artin-Schreier recovery (`H_AS`), odd-forced modular per-cell checksums + `NextIndex` self-membership purity, `Z/2^128Z` wrapping-addition Verify-Then-Commit (`G_vtc`), and Packet-0 `PinSketch` (`d <= 32`), across 7 ISA families (9 TUs incl. baseline `ARMv8.0-A` NEON, runtime-gated `ARM64_PMULL`, and `WASM_SIMD128`).",
-    "- **Banned Regressions:** Zero floating-point wire decisions, zero binary-heap bulk construction, zero `F_2`-XOR-only global checksums, zero weak non-cryptographic default wire PRFs, zero hot-path heap/VM allocations after arena init, zero speculative caller-output mutation on unverified decode, zero `%zmm` or ARM64 Q-register spills in hot loops, zero SVE/Crypto-PMULL64/AESE/SHA3 leaks in baseline `ARMv8.0-A` NEON TUs, zero root Rust/Go/Python package manifests outside `bindings/{rust,go,python}/`, zero exceptions/RTTI/LTO.",
-    "- **Primary Floors:** `0` silent false reconciliations across `>= 1,000,000` randomized & crafted adversarial trials; `0` cross-ISA golden-vector mismatches; `9980X` `1T` cold build `<= 60 ms` (`<= 100 ms` hard feasibility cap, `<= 25 ms` stretch) at `N = 1,000,000, d = 1,000` (`>= 5x` matched Go/Rust `RIBLT` cell throughput); serialized wire cost `<= 22.5 B/diff` (`SINGLETON`) / `<= 16.0 B/diff` (`PAIR3`) at `d >= 1,000` (`8 B` keys); exact `31`-symbol `@@OCELOT_1.0` C99 ABI (`scripts/audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).",
+    '### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)',
+    '- **Core Invariants:** BSD-3-Clause C++20 hybrid rateless set reconciliation behind a frozen `31`-symbol `OCELOT_1.0` C99 ABI plus an additive `20`-symbol `OCELOT_2.0` (`OC20`/`OR20`) C99 ABI (`51` total exports in `include/ocelot.h`), reconciling unordered `4 B`, `8 B`, `16 B`, and `32 B` key sets with unknown difference `d`: pure-integer monotonic Q24*Q15 clz64 skip sampler (Beta150/120/162) + exact integer telescoping skip sampler (HARMONIC) + `SplitMix64` inner stepping, `SipHash-2-4-128` (`PRF 0`) & 10-round FIPS-197 sequential-chained `AES-128-MMO` (`PRF 1`), heap-free `512`-cell L1D radix-slab builder (`1T` & lock-free `MT`), `GF(2^64)` (`0x1B`) degree-2 3-core / `+8 B` `S_3` Artin-Schreier recovery (`H_AS`), odd-forced modular per-cell checksums + `NextIndex` self-membership purity, `Z/2^128Z` wrapping-addition Verify-Then-Commit (`G_vtc`), and Packet-0 `PinSketch` (`d <= 32`), plus `OCELOT_2.0` 1-RTT & zero-oracle 2-flight `SLPB-8` (`8 B` keys, `1 <= m <= 32` `< 2 KiB` SR-IRS + `33 <= m <= 255` Cantor-LCH Pruned Transposed Additive FFT with `+72 B` Factored Frobenius bridge, `GF(4)` Subspace-MUSIC heavy-nullspace scan, `GF(2^48)` `0x2D` cubic BM/Forney + `PinSketch-24`), `T3_INDEXED46`, `T5A_CYCLIC32`, and `T5C_LOOKUP32`, across 7 ISA families (9 TUs incl. baseline `ARMv8.0-A` NEON, runtime-gated `ARM64_PMULL`, and `WASM_SIMD128`).',
+    '- **Banned Regressions:** Zero floating-point wire decisions, zero binary-heap bulk construction, zero `F_2`-XOR-only global checksums, zero weak non-cryptographic default wire PRFs, zero hot-path heap/VM allocations after arena init, zero speculative caller-output mutation on unverified decode, zero `%zmm` or ARM64 Q-register spills in hot loops, zero SVE/Crypto-PMULL64/AESE/SHA3 leaks in baseline `ARMv8.0-A` NEON TUs, zero GFNI leaks in non-GFNI TUs or `gf2p8affineinvqb` anywhere, zero root Rust/Go/Python package manifests outside `bindings/{rust,go,python}/`, zero exceptions/RTTI/LTO.',
+    '- **Primary Floors:** `0` silent false reconciliations across `>= 1,000,000` randomized & crafted adversarial trials; `0` cross-ISA golden-vector mismatches; `9980X` `1T` cold build `<= 60 ms` (`<= 100 ms` hard feasibility cap, `<= 25 ms` stretch) at `N = 1,000,000, d = 1,000` (`>= 5x` matched Go/Rust `RIBLT` cell throughput); serialized wire cost `<= 22.5 B/diff` (`SINGLETON`) / `<= 16.0 B/diff` (`PAIR3`) at `d >= 1,000` (`8 B` keys); exact `31`-symbol `@@OCELOT_1.0` + `20`-symbol `@@OCELOT_2.0` (`51` total) C99 ABI (`scripts/audit_isa.py --hooks-off --require-shared --check-linked-elfs` `exit == 0`).',
 )
 EXPECTED_SPEC_ANCHOR_BLOCK_NORM: str = " ".join(" ".join(EXPECTED_SPEC_ANCHOR_LINES).split())
 
@@ -220,6 +249,15 @@ DOCUMENTED_CORE_ALGORITHMS: Tuple[str, ...] = (
     "ocelot_unpack_and_accum_wire_cells",
     "ocelot_accum_keys_into_sketch",
     "try_vtc_and_commit",
+    "ocelot_v2_pinsketch_solve_cap",
+    "ocelot_v2_prp_ctx_init",
+    "ocelot_v2_hybrid_encode_layer256",
+    "ocelot_v2_hybrid_encode_wide_planes",
+    "ocelot_v2_hybrid_decode_layer256",
+    "ocelot_v2_slpb8_recover_short_group",
+    "ocelot_v2_slpb8_ingest_y_batch",
+    "ocelot_v2_slpb8_solve_band_gf4",
+    "ocelot_v2_t5_solve_cyclic_band",
 )
 
 # Target-canonical Itanium C++ ABI integer mangling letters for host compiler target:
@@ -246,6 +284,15 @@ CORE_ALGORITHM_PARAM_REGEX: Dict[str, re.Pattern[str]] = {
         rf"^PKNS_12OcelotPrfCtxEPKNS_17OcelotKernelTableERKNS_11ProfileSpecEjjjPKv{_ITANIUM_SIZE_T}iPhR{_ITANIUM_U64}SC_P{_ITANIUM_U64}SD_SD_jPNS_10SlabCursorE$"
     ),
     "try_vtc_and_commit": re.compile(r"^P(?:NS_)?16ocelot_decoder_t$"),
+    "ocelot_v2_pinsketch_solve_cap": re.compile(rf"^PKNS_17OcelotKernelTableEPK{_ITANIUM_U64}jiP{_ITANIUM_U64}Rj$"),
+    "ocelot_v2_prp_ctx_init": re.compile(rf"^PNS_14OcelotV2PrpCtxEP{_ITANIUM_U64}PKhS4_j$"),
+    "ocelot_v2_hybrid_encode_layer256": re.compile(r"^PKhjPh$"),
+    "ocelot_v2_hybrid_encode_wide_planes": re.compile(r"^PKNS_17OcelotKernelTableEPKhjPhS5_$"),
+    "ocelot_v2_hybrid_decode_layer256": re.compile(r"^PKhjPKjjS3_jPhRNS_11V2BumpArenaE$"),
+    "ocelot_v2_slpb8_recover_short_group": re.compile(rf"^PKNS_17OcelotKernelTableEPK{_ITANIUM_U64}PKhPKjjPtjRjRNS_11V2BumpArenaE$"),
+    "ocelot_v2_slpb8_ingest_y_batch": re.compile(rf"^PKNS_17OcelotKernelTableE{_ITANIUM_U64}PK{_ITANIUM_U64}{_ITANIUM_SIZE_T}RNS_13V2Slpb8SketchE$"),
+    "ocelot_v2_slpb8_solve_band_gf4": re.compile(rf"^PKNS_17OcelotKernelTableEPK{_ITANIUM_U64}jS4_jbPKjjP{_ITANIUM_U64}PjS7_RjRNS_11V2BumpArenaE$"),
+    "ocelot_v2_t5_solve_cyclic_band": re.compile(rf"^PKNS_17OcelotKernelTableEPK{_ITANIUM_U64}jjjPKNS_7V2Pay24ES7_iPS5_RNS_11V2BumpArenaE$"),
 }
 
 VALID_OCELOT_PAIR3_MODES: Set[str] = {
@@ -833,22 +880,51 @@ def strip_dead_runtime_if_blocks(code: str) -> Tuple[str, bool]:
 def parse_version_map_symbols(map_text: str) -> Tuple[List[str], List[str]]:
     errors: List[str] = []
     clean = strip_comments_and_strings(map_text)
-    m = re.search(r"OCELOT_1\.0\s*\{(.*?)\}\s*;", clean, re.DOTALL)
-    if not m:
+    m1 = re.search(r"OCELOT_1\.0\s*\{(.*?)\}\s*;", clean, re.DOTALL)
+    if not m1:
         return [], ["cmake/ocelot.map: missing OCELOT_1.0 { ... }; block"]
-    body = m.group(1)
-    gm = re.search(r"global\s*:(.*?)local\s*:(.*)", body, re.DOTALL)
-    if not gm:
-        return [], ["cmake/ocelot.map: missing explicit global: ... local: ... sections"]
-    global_sec, local_sec = gm.group(1), gm.group(2)
-    if "*" in global_sec or "?" in global_sec:
-        errors.append("cmake/ocelot.map: forbidden wildcard in global: export list")
-    if "*" not in local_sec:
-        errors.append("cmake/ocelot.map: local: section must hide all non-listed symbols via '*;'")
-    syms = [tok.strip() for tok in global_sec.split(";") if tok.strip()]
-    if len(syms) != len(set(syms)):
+    body1 = m1.group(1)
+    gm1 = re.search(r"global\s*:(.*?)local\s*:(.*)", body1, re.DOTALL)
+    if not gm1:
+        return [], ["cmake/ocelot.map: missing explicit global: ... local: ... sections in OCELOT_1.0"]
+    global_sec1, local_sec1 = gm1.group(1), gm1.group(2)
+    if "*" in global_sec1 or "?" in global_sec1:
+        errors.append("cmake/ocelot.map: forbidden wildcard in OCELOT_1.0 global: export list")
+    if "*" not in local_sec1:
+        errors.append("cmake/ocelot.map: OCELOT_1.0 local: section must hide all non-listed symbols via '*;'")
+    syms1 = [tok.strip() for tok in global_sec1.split(";") if tok.strip()]
+    if len(syms1) != len(set(syms1)):
         errors.append("cmake/ocelot.map: duplicate symbol in OCELOT_1.0 global list")
-    return syms, errors
+    if sorted(syms1) != list(EXPECTED_31_SYMBOLS):
+        errors.append(
+            f"cmake/ocelot.map: OCELOT_1.0 symbols ({len(syms1)}) != expected {len(EXPECTED_31_SYMBOLS)} "
+            f"(diff={sorted(set(syms1) ^ set(EXPECTED_31_SYMBOLS))})"
+        )
+
+    m2 = re.search(r"OCELOT_2\.0\s*\{(.*?)\}\s*OCELOT_1\.0\s*;", clean, re.DOTALL)
+    if not m2:
+        errors.append("cmake/ocelot.map: missing OCELOT_2.0 { ... } OCELOT_1.0; block")
+        return syms1, errors
+    body2 = m2.group(1)
+    gm2 = re.search(r"global\s*:(.*)", body2, re.DOTALL)
+    if not gm2 or re.search(r"\blocal\s*:", body2):
+        errors.append("cmake/ocelot.map: OCELOT_2.0 must contain an explicit global: list without overriding local:")
+        return syms1, errors
+    global_sec2 = gm2.group(1)
+    if "*" in global_sec2 or "?" in global_sec2:
+        errors.append("cmake/ocelot.map: forbidden wildcard in OCELOT_2.0 global: export list")
+    syms2 = [tok.strip() for tok in global_sec2.split(";") if tok.strip()]
+    if len(syms2) != len(set(syms2)):
+        errors.append("cmake/ocelot.map: duplicate symbol in OCELOT_2.0 global list")
+    if sorted(syms2) != list(EXPECTED_20_V2_SYMBOLS):
+        errors.append(
+            f"cmake/ocelot.map: OCELOT_2.0 symbols ({len(syms2)}) != expected {len(EXPECTED_20_V2_SYMBOLS)} "
+            f"(diff={sorted(set(syms2) ^ set(EXPECTED_20_V2_SYMBOLS))})"
+        )
+    all_syms = syms1 + syms2
+    if len(all_syms) != len(set(all_syms)):
+        errors.append("cmake/ocelot.map: duplicate symbol across OCELOT_1.0 and OCELOT_2.0")
+    return all_syms, errors
 
 
 def parse_header_api_symbols(hdr_text: str) -> List[str]:
@@ -2153,15 +2229,20 @@ def parse_cmake_build_graph(
     return reg_core, reg_scalar_core, reg_kernels, active_defs, simd_tu_flags, errs
 
 
-def expand_local_kernel_includes(fs: FSView, ktu_path: str, raw_code: str) -> str:
+def expand_local_kernel_includes(
+    fs: FSView, ktu_path: str, raw_code: str, seen: Optional[Set[str]] = None
+) -> str:
+    if seen is None:
+        seen = {ktu_path}
     parent = str(pathlib.PurePosixPath(ktu_path).parent)
     out_lines: List[str] = []
     for line in raw_code.splitlines():
         m = re.match(r'^\s*#\s*include\s*"([^"]+)"', line)
         if m:
             inc_rel = f"{parent}/{m.group(1)}"
-            if fs.exists(inc_rel):
-                out_lines.append(fs.read_text(inc_rel))
+            if fs.exists(inc_rel) and inc_rel not in seen:
+                seen.add(inc_rel)
+                out_lines.append(expand_local_kernel_includes(fs, inc_rel, fs.read_text(inc_rel), seen))
                 continue
         out_lines.append(line)
     return "\n".join(out_lines)
@@ -2901,12 +2982,12 @@ def verify_lowered_asm_reachability(
     if errs:
         return errs
 
-    abi_sym_set = set(EXPECTED_31_SYMBOLS)
+    abi_sym_set = set(EXPECTED_51_SYMBOLS)
     global_defs: Dict[str, Tuple[str, str]] = {}
     for gf, defs in sorted(global_defs_all.items()):
         if len(defs) > 1:
             tus = [t for t, _ in defs]
-            kind = "exported OCELOT_1.0 ABI symbol" if gf in abi_sym_set else "global function symbol"
+            kind = "exported OCELOT ABI symbol" if gf in abi_sym_set else "global function symbol"
             errs.append(f"S7-ASM: duplicate definition of {kind} {gf!r} across TUs: {tus}")
         else:
             global_defs[gf] = defs[0]
@@ -2927,7 +3008,7 @@ def verify_lowered_asm_reachability(
                 edges[(tu, fn)].add(ext_node)
 
     roots: List[Node] = []
-    for abi_sym in EXPECTED_31_SYMBOLS:
+    for abi_sym in EXPECTED_51_SYMBOLS:
         if abi_sym in global_defs_all and len(global_defs_all[abi_sym]) > 1:
             continue
         if abi_sym in global_defs and global_defs[abi_sym] in tu_per_fn:
@@ -2935,7 +3016,7 @@ def verify_lowered_asm_reachability(
         elif sys.platform == "darwin" and f"_{abi_sym}" in global_defs and global_defs[f"_{abi_sym}"] in tu_per_fn:
             roots.append(global_defs[f"_{abi_sym}"])
         else:
-            errs.append(f"S7-ASM: exported OCELOT_1.0 ABI symbol {abi_sym!r} missing from lowered core TUs")
+            errs.append(f"S7-ASM: exported OCELOT ABI symbol {abi_sym!r} missing from lowered core TUs")
 
     reachable: Set[Node] = set(roots)
     queue: List[Node] = list(roots)
@@ -2956,7 +3037,7 @@ def verify_lowered_asm_reachability(
         if not any(_symbol_matches_ocelot_core_algorithm(sym, fn_name) for sym in reachable_defined_callees):
             errs.append(
                 f"S7-ASM: documented algorithm 'ocelot::{fn_name}' (with canonical parameter signature) "
-                f"is unreachable from the {len(EXPECTED_31_SYMBOLS)} exported OCELOT_1.0 ABI entry points"
+                f"is unreachable from the {len(EXPECTED_51_SYMBOLS)} exported OCELOT ABI entry points"
             )
         # Also reject dead real definitions masked by an overload/duplicate stub in another TU!
         for (def_tu, def_sym) in sorted(tu_per_fn.keys()):
@@ -2974,10 +3055,10 @@ def verify_lowered_asm_reachability(
     for node in reachable:
         if node[0].startswith("src/core/"):
             reachable_slots |= node_called_slots.get(node, set())
-    for sl in EXPECTED_9_KERNEL_SLOTS:
+    for sl in EXPECTED_13_KERNEL_SLOTS:
         if sl not in reachable_slots:
             errs.append(
-                f"S5-ASM: OcelotKernelTable slot '->{sl}(...)' has 0 reachable typed indirect calls from OCELOT_1.0 ABI entry points"
+                f"S5-ASM: OcelotKernelTable slot '->{sl}(...)' has 0 reachable typed indirect calls from OCELOT ABI entry points"
             )
 
     dispatch_reachable_callees: Set[str] = set()
@@ -3218,19 +3299,22 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
             ("ocelot_config_t", 128),
             ("ocelot_wire_header_t", 48),
             ("ocelot_wire_cont_header_t", 16),
+            ("ocelot_v2_config_t", 128),
+            ("ocelot_v2_wire_header_t", 48),
+            ("ocelot_v2_wire_req_t", 32),
         ):
             if not re.search(rf"sizeof\s*\(\s*{struct_name}\s*\)\s*==\s*{req_sz}u?\b", hdr_clean):
                 errors.append(f"S2: include/ocelot.h missing compile-time sizeof({struct_name}) == {req_sz} check")
 
-    if sorted(map_syms) != list(EXPECTED_31_SYMBOLS):
+    if sorted(map_syms) != list(EXPECTED_51_SYMBOLS):
         errors.append(
-            f"S2: cmake/ocelot.map symbols ({len(map_syms)}) != expected {len(EXPECTED_31_SYMBOLS)} OCELOT_1.0 exports "
-            f"(diff={sorted(set(map_syms) ^ set(EXPECTED_31_SYMBOLS))})"
+            f"S2: cmake/ocelot.map symbols ({len(map_syms)}) != expected {len(EXPECTED_51_SYMBOLS)} OCELOT_1.0+OCELOT_2.0 exports "
+            f"(diff={sorted(set(map_syms) ^ set(EXPECTED_51_SYMBOLS))})"
         )
-    if sorted(hdr_syms) != list(EXPECTED_31_SYMBOLS):
+    if sorted(hdr_syms) != list(EXPECTED_51_SYMBOLS):
         errors.append(
-            f"S2: include/ocelot.h OCELOT_API symbols ({len(hdr_syms)}) != expected {len(EXPECTED_31_SYMBOLS)} OCELOT_1.0 exports "
-            f"(diff={sorted(set(hdr_syms) ^ set(EXPECTED_31_SYMBOLS))})"
+            f"S2: include/ocelot.h OCELOT_API symbols ({len(hdr_syms)}) != expected {len(EXPECTED_51_SYMBOLS)} OCELOT_1.0+OCELOT_2.0 exports "
+            f"(diff={sorted(set(hdr_syms) ^ set(EXPECTED_51_SYMBOLS))})"
         )
 
     # S3: Zero root package manifests outside bindings/{rust,go,python}/ (and bench/adapters/)
@@ -3297,8 +3381,8 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         khpp_raw = fs.read_text("src/internal/ocelot_kernels.hpp")
         slots = parse_kernel_table_slots(khpp_raw)
         slot_offsets = parse_kernel_table_slot_offsets(khpp_raw)
-        if tuple(slots) != EXPECTED_9_KERNEL_SLOTS:
-            errors.append(f"S5: OcelotKernelTable slots {slots} != expected {list(EXPECTED_9_KERNEL_SLOTS)}")
+        if tuple(slots) != EXPECTED_13_KERNEL_SLOTS:
+            errors.append(f"S5: OcelotKernelTable slots {slots} != expected {list(EXPECTED_13_KERNEL_SLOTS)}")
 
     dispatch_active = built_active_files.get("src/core/ocelot_dispatch.cpp", "")
     if not dispatch_active:
@@ -3315,11 +3399,11 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         expanded_raw = expand_local_kernel_includes(fs, ktu, fs.read_text(ktu))
         expanded_nocomment = strip_comments_and_strings(expanded_raw)
         all_ktu_defs = scan_defined_function_names(expanded_nocomment)
-        for abi_collide in sorted(all_ktu_defs & set(EXPECTED_31_SYMBOLS)):
-            errors.append(f"S5: {ktu}: kernel TU defines reserved OCELOT_1.0 ABI symbol {abi_collide!r}")
+        for abi_collide in sorted(all_ktu_defs & set(EXPECTED_51_SYMBOLS)):
+            errors.append(f"S5: {ktu}: kernel TU defines reserved OCELOT ABI symbol {abi_collide!r}")
         exp_pp, _ = strip_disabled_pp_blocks(expanded_nocomment)
         exp_active, _ = strip_dead_runtime_if_blocks(exp_pp)
-        for kerr in verify_kernel_tu_initializer(tu_active, exp_active, getter, len(EXPECTED_9_KERNEL_SLOTS)):
+        for kerr in verify_kernel_tu_initializer(tu_active, exp_active, getter, len(EXPECTED_13_KERNEL_SLOTS)):
             errors.append(f"S5: {ktu}: {kerr}")
         if dispatch_active and getter not in dispatch_inbody_calls:
             errors.append(f"S5: src/core/ocelot_dispatch.cpp never calls kernel getter {getter}()")
@@ -3953,7 +4037,10 @@ def _make_clean_virtual_repo() -> VirtualFS:
     files["cmake/ocelot.map"] = (
         "OCELOT_1.0 {\n    global:\n"
         + "".join(f"        {s};\n" for s in EXPECTED_31_SYMBOLS)
-        + "    local:\n        *;\n};\n"
+        + "    local:\n        *;\n};\n\n"
+        + "OCELOT_2.0 {\n    global:\n"
+        + "".join(f"        {s};\n" for s in EXPECTED_20_V2_SYMBOLS)
+        + "} OCELOT_1.0;\n"
     )
     files["include/ocelot.h"] = (
         "#ifndef OCELOT_H\n#define OCELOT_H\n"
@@ -3965,9 +4052,14 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "typedef struct { unsigned char _b[128]; } ocelot_config_t;\n"
         "typedef struct { unsigned char _b[48]; } ocelot_wire_header_t;\n"
         "typedef struct { unsigned char _b[16]; } ocelot_wire_cont_header_t;\n"
+        "typedef struct { unsigned char _b[128]; } ocelot_v2_config_t;\n"
+        "typedef struct { unsigned char _b[48]; } ocelot_v2_wire_header_t;\n"
+        "typedef struct { unsigned char _b[32]; } ocelot_v2_wire_req_t;\n"
         "typedef char chk[(sizeof(ocelot_config_t) == 128 && "
-        "sizeof(ocelot_wire_header_t) == 48 && sizeof(ocelot_wire_cont_header_t) == 16) ? 1 : -1];\n"
-        + "".join(f"OCELOT_API int {s}(int x);\n" for s in EXPECTED_31_SYMBOLS)
+        "sizeof(ocelot_wire_header_t) == 48 && sizeof(ocelot_wire_cont_header_t) == 16 && "
+        "sizeof(ocelot_v2_config_t) == 128 && sizeof(ocelot_v2_wire_header_t) == 48 && "
+        "sizeof(ocelot_v2_wire_req_t) == 32) ? 1 : -1];\n"
+        + "".join(f"OCELOT_API int {s}(int x);\n" for s in EXPECTED_51_SYMBOLS)
         + "#ifdef __cplusplus\n}\n#endif\n#endif\n"
     )
 
@@ -4041,12 +4133,16 @@ def _make_clean_virtual_repo() -> VirtualFS:
         '#include "ocelot.h"\n'
         "namespace ocelot {\n"
         "struct OcelotPrfCtx { uint32_t _x; };\n"
+        "struct OcelotV2PrpCtx { uint32_t _x; };\n"
+        "struct V2BumpArena { uint32_t _x; };\n"
+        "struct V2Slpb8Sketch { uint32_t _x; };\n"
+        "struct V2Pay24 { uint32_t _x; };\n"
         "struct ProfileSpec { uint32_t _x; };\n"
         "struct SlabCursor { uint32_t _x; };\n"
         "struct OcelotKernelTable {\n"
         "    int isa_id;\n"
         "    const char* isa_name;\n"
-        + "".join(f"    void (*{sl})(int);\n" for sl in EXPECTED_9_KERNEL_SLOTS)
+        + "".join(f"    void (*{sl})(int);\n" for sl in EXPECTED_13_KERNEL_SLOTS)
         + "};\n"
         "void ocelot_prf_ctx_init(OcelotPrfCtx* c, const uint8_t* s, const uint8_t* e, uint32_t eb, uint32_t pm, uint32_t kb) noexcept;\n"
         "uint32_t ocelot_pack_cells_to_wire(const ProfileSpec& sp, const uint8_t* cells, uint32_t n, uint8_t* out) noexcept;\n"
@@ -4055,8 +4151,8 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "}\n#endif\n"
     )
     for ktu, getter in EXPECTED_9_KERNEL_TUS:
-        stub_fns = "\n".join(f"static void impl_{sl}(int x) {{ (void)x; }}" for sl in EXPECTED_9_KERNEL_SLOTS)
-        init_list = ", ".join(["1", '"isa"', *(f"&impl_{sl}" for sl in EXPECTED_9_KERNEL_SLOTS)])
+        stub_fns = "\n".join(f"static void impl_{sl}(int x) {{ (void)x; }}" for sl in EXPECTED_13_KERNEL_SLOTS)
+        init_list = ", ".join(["1", '"isa"', *(f"&impl_{sl}" for sl in EXPECTED_13_KERNEL_SLOTS)])
         extra_prf = (
             "void ocelot_prf_ctx_init(OcelotPrfCtx* c, const uint8_t* s, const uint8_t* e, uint32_t eb, uint32_t pm, uint32_t kb) noexcept "
             "{ (void)c; (void)s; (void)e; (void)eb; (void)pm; (void)kb; }\n"
@@ -4103,14 +4199,14 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "}\n"
     )
 
-    slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_9_KERNEL_SLOTS)
+    slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_13_KERNEL_SLOTS)
     abi_defs = [
         'extern "C" int ocelot_active_isa(int x) { '
         "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); "
         "return ocelot::run_core(kt); }",
         *(
             f'extern "C" int {sym}(int x) {{ return x + 1; }}'
-            for sym in EXPECTED_31_SYMBOLS
+            for sym in EXPECTED_51_SYMBOLS
             if sym != "ocelot_active_isa"
         ),
     ]
@@ -4126,6 +4222,15 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "static void gf64_recover_upper_limbs(uint64_t a, uint64_t b, uint64_t inv, const uint64_t* x1, const uint64_t* x2, uint32_t l, uint64_t* oa, uint64_t* ob) { (void)a; (void)b; (void)inv; (void)x1; (void)x2; (void)l; oa[0] = 0; ob[0] = 0; }\n"
         "static void core_vtc128_accum(uint64_t& lo, uint64_t& hi, uint64_t x, uint64_t y, int32_t sgn) { (void)sgn; lo ^= x; hi ^= y; }\n"
         "bool ocelot_pinsketch_solve_d32(const OcelotKernelTable* kt, const uint64_t* syn, uint64_t* roots, uint32_t& cnt) { (void)kt; roots[0] = syn[0]; cnt = 1; return true; }\n"
+        "bool ocelot_v2_pinsketch_solve_cap(const OcelotKernelTable* kt, const uint64_t* syn, uint32_t cap, int32_t par, uint64_t* roots, uint32_t& cnt) { (void)kt; (void)cap; (void)par; roots[0] = syn[0]; cnt = 1; return true; }\n"
+        "void ocelot_v2_prp_ctx_init(OcelotV2PrpCtx* p, uint64_t* ks, const uint8_t* sid, const uint8_t* exp, uint32_t eb) { (void)p; (void)sid; (void)exp; *ks = eb; }\n"
+        "void ocelot_v2_hybrid_encode_layer256(const uint8_t* c, uint32_t m, uint8_t* o) { if (m) o[0] = c[0]; }\n"
+        "void ocelot_v2_hybrid_encode_wide_planes(const OcelotKernelTable* kt, const uint8_t* pl, uint32_t m, uint8_t* o, uint8_t* sc) { (void)kt; (void)sc; if (m) o[0] = pl[0]; }\n"
+        "bool ocelot_v2_hybrid_decode_layer256(const uint8_t* ws, uint32_t m, const uint32_t* ke, uint32_t ne, const uint32_t* cb, uint32_t nc, uint8_t* od, V2BumpArena& ar) { (void)ws; (void)m; (void)ke; (void)ne; (void)cb; (void)nc; (void)ar; od[0] = 0; return true; }\n"
+        "bool ocelot_v2_slpb8_recover_short_group(const OcelotKernelTable* kt, const uint64_t* dp, const uint8_t* wc, const uint32_t* pr, uint32_t nl, uint16_t* ol, uint32_t mo, uint32_t& oc, V2BumpArena& ar) { (void)kt; (void)dp; (void)wc; (void)pr; (void)nl; (void)mo; (void)ar; ol[0] = 0; oc = 0; return true; }\n"
+        "void ocelot_v2_slpb8_ingest_y_batch(const OcelotKernelTable* kt, uint64_t ks, const uint64_t* yv, size_t cnt, V2Slpb8Sketch& sk) { (void)kt; (void)ks; (void)yv; (void)cnt; (void)sk; }\n"
+        "bool ocelot_v2_slpb8_solve_band_gf4(const OcelotKernelTable* kt, const uint64_t* yb, uint32_t R, const uint64_t* ho, uint32_t H, bool e8, const uint32_t* ol, uint32_t no, uint64_t* xo, uint32_t* hl, uint64_t* xh, uint32_t& nh, V2BumpArena& ar) { (void)kt; (void)yb; (void)R; (void)ho; (void)H; (void)e8; (void)ol; (void)no; (void)xo; (void)hl; (void)xh; (void)ar; nh = 0; return true; }\n"
+        "bool ocelot_v2_t5_solve_cyclic_band(const OcelotKernelTable* kt, const uint64_t* lc, uint32_t d, uint32_t rf, uint32_t rs, const V2Pay24* yi, const V2Pay24* hi, int32_t hr, V2Pay24* xo, V2BumpArena& ar) { (void)kt; (void)lc; (void)d; (void)rf; (void)rs; (void)yi; (void)hi; (void)hr; (void)xo; (void)ar; return true; }\n"
         "void ocelot_accum_keys_into_sketch(const OcelotPrfCtx* pc, const OcelotKernelTable* kt, const ProfileSpec& sp, uint32_t fl, uint32_t sc, uint32_t mc, const void* k, size_t kc, int32_t sg, uint8_t* ic, uint64_t& vl, uint64_t& vh, uint64_t* gs, uint64_t* ps, uint64_t* cm, uint32_t cb, SlabCursor* cs) {\n"
         "    (void)pc; (void)kt; (void)sp; (void)fl; (void)sc; (void)mc; (void)k; (void)kc; (void)sg; (void)ic; (void)vl; (void)vh; (void)gs; (void)ps; (void)cm; (void)cb; (void)cs;\n"
         "}\n"
@@ -4138,8 +4243,9 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "    return (int)b + x;\n"
         "}\n"
         "int run_core(const OcelotKernelTable* kt) {\n"
-        "    OcelotPrfCtx pc{}; ProfileSpec sp{}; SlabCursor cs{}; uint8_t buf[16]{}; uint64_t u0 = 1, u1 = 2, u2 = 3; uint32_t cnt = 0;\n"
+        "    OcelotPrfCtx pc{}; OcelotV2PrpCtx vpc{}; V2BumpArena var{}; V2Slpb8Sketch vsk{}; V2Pay24 vp{}; ProfileSpec sp{}; SlabCursor cs{}; uint8_t buf[16]{}; uint16_t u16 = 0; uint32_t u32 = 0; uint64_t u0 = 1, u1 = 2, u2 = 3; uint32_t cnt = 0;\n"
         "    ocelot_prf_ctx_init(&pc, buf, buf, 0, 1, 8);\n"
+        "    ocelot_v2_prp_ctx_init(&vpc, &u0, buf, buf, 0);\n"
         "    uint32_t sch = ocelot_resolve_schedule(OCELOT_PROFILE_ERLAY, 0);\n"
         "    uint32_t nc = ocelot_next_cell(0, 1, sch);\n"
         "    bool hit = ocelot_item_hits_cell(1, 3, sch, nc);\n"
@@ -4148,6 +4254,14 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "    gf64_recover_upper_limbs(u0, u1, u2, &u0, &u1, 1, &u0, &u1);\n"
         "    core_vtc128_accum(u0, u1, 1, 2, 1);\n"
         "    (void)ocelot_pinsketch_solve_d32(kt, &u0, &u1, cnt);\n"
+        "    (void)ocelot_v2_pinsketch_solve_cap(kt, &u0, 24, 0, &u1, cnt);\n"
+        "    ocelot_v2_hybrid_encode_layer256(buf, 8, buf);\n"
+        "    ocelot_v2_hybrid_encode_wide_planes(kt, buf, 8, buf, buf);\n"
+        "    (void)ocelot_v2_hybrid_decode_layer256(buf, 8, &u32, 0, &u32, 0, buf, var);\n"
+        "    (void)ocelot_v2_slpb8_recover_short_group(kt, &u0, buf, &u32, 1, &u16, 1, cnt, var);\n"
+        "    ocelot_v2_slpb8_ingest_y_batch(kt, u0, &u1, 1, vsk);\n"
+        "    (void)ocelot_v2_slpb8_solve_band_gf4(kt, &u0, 8, &u1, 4, false, &u32, 0, &u2, &u32, &u2, cnt, var);\n"
+        "    (void)ocelot_v2_t5_solve_cyclic_band(kt, &u0, 0, 180, 180, &vp, &vp, 4, &vp, var);\n"
         "    cnt += ocelot_pack_cells_to_wire(sp, buf, 1, buf);\n"
         "    cnt += ocelot_unpack_and_accum_wire_cells(sp, buf, 1, buf);\n"
         "    ocelot_accum_keys_into_sketch(&pc, kt, sp, 0, sch, 16, buf, 1, 1, buf, u0, u1, &u2, &u2, &u2, 0, &cs);\n"
@@ -4302,6 +4416,8 @@ def run_self_tests() -> int:
         ("reconciling unordered `4 B`, `8 B`, `16 B`, and `32 B` key sets with unknown difference `d`",
          "reconciling `8 B` key sets", "deleted key-width / unknown-difference clause"),
         ("frozen `31`-symbol `OCELOT_1.0` C99 ABI", "REMOVED", "missing 31-symbol ABI"),
+        ("additive `20`-symbol `OCELOT_2.0`", "REMOVED", "missing 20-symbol OCELOT_2.0 ABI"),
+        ("Cantor-LCH Pruned Transposed Additive FFT with `+72 B` Factored Frobenius bridge", "REMOVED", "missing Cantor-LCH Frobenius hybrid"),
         ("`GF(2^64)` (`0x1B`)", "REMOVED", "missing GF(2^64) 0x1B"),
         ("`Z/2^128Z` wrapping-addition Verify-Then-Commit (`G_vtc`)", "REMOVED", "missing G_vtc"),
         ("baseline `ARMv8.0-A` NEON", "REMOVED", "missing ARMv8.0-A"),
@@ -4341,8 +4457,16 @@ def run_self_tests() -> int:
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "31-symbol ocelot.h not caught")
 
     mfs = clean.clone()
-    mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("== 128", "== 64")
+    mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("sizeof(ocelot_config_t) == 128", "sizeof(ocelot_config_t) == 64")
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "broken sizeof(ocelot_config_t) not caught")
+
+    mfs = clean.clone()
+    mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("sizeof(ocelot_v2_wire_req_t) == 32", "sizeof(ocelot_v2_wire_req_t) == 24")
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "broken sizeof(ocelot_v2_wire_req_t) not caught")
+
+    mfs = clean.clone()
+    mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"].replace("ocelot_v2_config_init;\n", "")
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "missing OCELOT_2.0 symbol in ocelot.map not caught")
 
     # 27..32. Forbidden root manifests vs allowed bindings/
     for root_man in ("Cargo.toml", "go.mod", "pyproject.toml", "setup.py", "package.json"):
@@ -5432,8 +5556,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             b_msg = f" + build-dir {args.build_dir} 0 FP insns" if args.build_dir else ""
             print(
-                f"PASS: --check-source {src_root} (verbatim 2102-char Spec Anchor OK, 31/31 ABI-root reachable "
-                f"call-graph across 14/14 core algorithms + 9/9 SSA indirect kernel slots + 9/9 kernel getters OK, "
+                f"PASS: --check-source {src_root} (verbatim {len(EXPECTED_SPEC_ANCHOR_BLOCK_NORM)}-char Spec Anchor OK, "
+                f"{len(EXPECTED_51_SYMBOLS)}/{len(EXPECTED_51_SYMBOLS)} ABI-root reachable "
+                f"call-graph across {len(DOCUMENTED_CORE_ALGORITHMS)}/{len(DOCUMENTED_CORE_ALGORITHMS)} core algorithms + "
+                f"{len(EXPECTED_13_KERNEL_SLOTS)}/{len(EXPECTED_13_KERNEL_SLOTS)} SSA indirect kernel slots + "
+                f"{len(EXPECTED_9_KERNEL_TUS)}/{len(EXPECTED_9_KERNEL_TUS)} kernel getters OK, "
                 f"0 stray TUs/hot allocs/floats/heaps/dead-ifs, 9/9 pinned competitor SHAs{b_msg})"
             )
 

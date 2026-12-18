@@ -733,3 +733,159 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 		}
 	}
 }
+
+
+func TestOcelotV2AllProfilesAndLookup(t *testing.T) {
+	var sid [16]byte
+	var exp [32]byte
+	for i := range sid {
+		sid[i] = byte(0x31 + i)
+	}
+	for i := range exp {
+		exp[i] = byte(0x71 + i)
+	}
+
+	profiles := []ocelot.V2Profile{
+		ocelot.V2ProfileSLPB8,
+		ocelot.V2ProfileT3Indexed46,
+		ocelot.V2ProfileT5ACyclic32,
+		ocelot.V2ProfileT5CLookup32,
+	}
+
+	for _, prof := range profiles {
+		kb := uint32(8)
+		if prof == ocelot.V2ProfileT5ACyclic32 || prof == ocelot.V2ProfileT5CLookup32 {
+			kb = 32
+		}
+		for _, twoFl := range []bool{false, true} {
+			useCB := prof == ocelot.V2ProfileT5CLookup32 && twoFl
+			flags := ocelot.V2FlagJrIRS
+			if twoFl {
+				flags |= ocelot.V2FlagTwoFlight
+			}
+			maxKeys := uint32(256)
+			if useCB {
+				maxKeys = 0
+			}
+			cfg := ocelot.V2Config{
+				Profile:         prof,
+				Flags:           flags,
+				KeyBytes:        kb,
+				MaxKeys:         maxKeys,
+				MaxDiff:         128,
+				SessionID:       sid,
+				ChannelExporter: &exp,
+			}
+
+			makeKey := func(tag uint64) []byte {
+				b := make([]byte, int(kb))
+				binary.LittleEndian.PutUint64(b[0:8], 0x55AA000000000000^(tag*0x9E3779B97F4A7C15))
+				if kb == 32 {
+					binary.LittleEndian.PutUint64(b[8:16], tag*0xBF58476D1CE4E5B9)
+					binary.LittleEndian.PutUint64(b[16:24], tag*0x94D049BB133111EB)
+					binary.LittleEndian.PutUint64(b[24:32], tag^0x123456789ABCDEF0)
+				}
+				return b
+			}
+
+			var shared, onlyRem, onlyLoc [][]byte
+			for i := 0; i < 36; i++ {
+				shared = append(shared, makeKey(uint64(100+i)))
+			}
+			for i := 0; i < 17; i++ {
+				onlyRem = append(onlyRem, makeKey(uint64(600+i)))
+			}
+			for i := 0; i < 11; i++ {
+				onlyLoc = append(onlyLoc, makeKey(uint64(900+i)))
+			}
+
+			remBlob := bytes.Join(append(append([][]byte(nil), shared...), onlyRem...), nil)
+			locKeys := append(append([][]byte(nil), shared...), onlyLoc...)
+			locBlob := bytes.Join(locKeys, nil)
+
+			byH0 := make(map[uint64][][]byte)
+			if kb == 32 {
+				for _, k := range locKeys {
+					h0 := binary.LittleEndian.Uint64(k[:8])
+					byH0[h0] = append(byH0[h0], k)
+				}
+			}
+
+			enc, err := ocelot.NewV2Encoder(cfg)
+			if err != nil {
+				t.Fatalf("NewV2Encoder(%v): %v", prof, err)
+			}
+			enc2, err := ocelot.NewV2Encoder(cfg)
+			if err != nil {
+				enc.Close()
+				t.Fatalf("NewV2Encoder2(%v): %v", prof, err)
+			}
+			dec, err := ocelot.NewV2Decoder(cfg)
+			if err != nil {
+				enc.Close()
+				enc2.Close()
+				t.Fatalf("NewV2Decoder(%v): %v", prof, err)
+			}
+
+			if useCB {
+				if err := dec.SetLookup(func(h0 uint64) [][]byte { return byH0[h0] }); err != nil {
+					t.Fatalf("SetLookup: %v", err)
+				}
+			}
+
+			split := 24 * int(kb)
+			if err := enc.IngestBatchMT(remBlob[:split], 2); err != nil {
+				t.Fatalf("IngestBatchMT: %v", err)
+			}
+			if err := enc2.IngestBatch(remBlob[split:]); err != nil {
+				t.Fatalf("IngestBatch: %v", err)
+			}
+			if err := enc.MergePartial(enc2); err != nil {
+				t.Fatalf("MergePartial: %v", err)
+			}
+			if err := dec.IngestLocalBatch(locBlob); err != nil {
+				t.Fatalf("IngestLocalBatch: %v", err)
+			}
+
+			f1, err := enc.EmitFlight1(ocelot.V2TierAuto)
+			if err != nil {
+				t.Fatalf("EmitFlight1: %v", err)
+			}
+			wh, err := ocelot.DecodeV2WireHeader(f1)
+			if err != nil || wh.Magic != ocelot.V2WireMagic || wh.SenderCount != 53 {
+				t.Fatalf("DecodeV2WireHeader = (%+v, %v)", wh, err)
+			}
+
+			req, err := dec.ProcessFrame(f1)
+			if err != nil {
+				t.Fatalf("ProcessFrame(f1): %v", err)
+			}
+			for r := 0; req != nil; r++ {
+				if r >= 3 {
+					t.Fatalf("too many flights")
+				}
+				f2, err := enc.Respond(req)
+				if err != nil {
+					t.Fatalf("Respond: %v", err)
+				}
+				req, err = dec.ProcessFrame(f2)
+				if err != nil {
+					t.Fatalf("ProcessFrame(f2): %v", err)
+				}
+			}
+
+			nr, nl, err := dec.DiffCounts()
+			if err != nil || nr != 17 || nl != 11 {
+				t.Fatalf("DiffCounts = (%d, %d, %v), want (17, 11, nil)", nr, nl, err)
+			}
+			gotRem, gotLoc, err := dec.ExtractDiff()
+			if err != nil || len(gotRem) != 17*int(kb) || len(gotLoc) != 11*int(kb) {
+				t.Fatalf("ExtractDiff len=(%d, %d), err=%v", len(gotRem), len(gotLoc), err)
+			}
+
+			enc.Close()
+			enc2.Close()
+			dec.Close()
+		}
+	}
+}

@@ -64,6 +64,190 @@ alignas(64) static uint8_t g_enc_arena[262144];
 alignas(64) static uint8_t g_enc2_arena[262144];
 alignas(64) static uint8_t g_mt_scratch[262144];
 alignas(64) static uint8_t g_dec_arena[262144];
+alignas(64) static uint8_t g_v2_enc_arena[1048576];
+alignas(64) static uint8_t g_v2_enc2_arena[1048576];
+alignas(64) static uint8_t g_v2_mt_scratch[2097152];
+alignas(64) static uint8_t g_v2_dec_arena[3145728];
+alignas(64) static uint8_t g_v2_frame1[65536];
+alignas(64) static uint8_t g_v2_frame2[65536];
+
+struct FuzzT5cCtx {
+    const uint8_t* keys;
+    uint32_t count;
+};
+
+static uint32_t fuzz_v2_lookup_cb(
+    void* lookup_ctx,
+    uint64_t h0_header64,
+    void* out_keys32,
+    uint32_t max_matches) noexcept
+{
+    const FuzzT5cCtx* db = static_cast<const FuzzT5cCtx*>(lookup_ctx);
+    if (!db || !out_keys32 || max_matches == 0u) return 0u;
+    uint8_t* dst = static_cast<uint8_t*>(out_keys32);
+    uint32_t found = 0u;
+    for (uint32_t i = 0u; i < db->count; ++i) {
+        uint64_t h0 = 0u;
+        std::memcpy(&h0, db->keys + static_cast<size_t>(i) * 32u, 8u);
+        if (h0 == h0_header64) {
+            if (found < max_matches) {
+                std::memcpy(dst + static_cast<size_t>(found) * 32u, db->keys + static_cast<size_t>(i) * 32u, 32u);
+            }
+            ++found;
+        }
+    }
+    return found;
+}
+
+static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t raw_size) noexcept {
+    ocelot_v2_wire_header_t v2_wh{};
+    (void)ocelot_v2_wire_header_decode(raw_data, raw_size, &v2_wh);
+
+    ocelot_v2_config_t cfg{};
+    (void)ocelot_v2_config_init(&cfg, sizeof(cfg));
+
+    const uint8_t sel = br.u8();
+    static constexpr uint32_t kV2Profiles[4] = {
+        OCELOT_V2_PROFILE_SLPB8,
+        OCELOT_V2_PROFILE_T3_INDEXED46,
+        OCELOT_V2_PROFILE_T5A_CYCLIC32,
+        OCELOT_V2_PROFILE_T5C_LOOKUP32,
+    };
+    if ((sel & 7u) == 7u) {
+        cfg.profile = br.u8();
+    } else {
+        cfg.profile = kV2Profiles[sel & 3u];
+    }
+
+    const uint8_t fl_byte = br.u8();
+    if ((sel & 8u) != 0u) {
+        cfg.flags = fl_byte;
+    } else {
+        uint32_t fl = 0u;
+        if (fl_byte & 1u) fl |= OCELOT_V2_FLAG_JR_IRS;
+        if (fl_byte & 2u) fl |= OCELOT_V2_FLAG_TWO_FLIGHT;
+        cfg.flags = fl;
+    }
+
+    cfg.key_bytes = (cfg.profile == OCELOT_V2_PROFILE_T5A_CYCLIC32 ||
+                     cfg.profile == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
+    if ((sel & 0x10u) != 0u) {
+        cfg.key_bytes = static_cast<uint32_t>(br.u8() & 63u);
+    }
+
+    cfg.isa_override = (fl_byte & 4u) ? static_cast<uint32_t>(br.u8() % 10u) : 0u;
+    cfg.max_keys = (fl_byte & 8u) ? 0u : static_cast<uint32_t>(16u + (br.u8() % 48u));
+    cfg.max_diff = static_cast<uint32_t>(4u + (br.u8() % 96u));
+    cfg.exporter_bytes = (fl_byte & 0x10u) ? 32u : 0u;
+    br.bytes(cfg.session_id, 16u);
+    if (cfg.exporter_bytes == 32u) {
+        br.bytes(cfg.channel_exporter, 32u);
+    }
+
+    size_t ews = 0u, dws = 0u, mtws = 0u, fb = 0u;
+    const uint32_t n_thr = (fl_byte & 0x20u) ? 2u : 1u;
+    if (ocelot_v2_encoder_workspace_bytes(&cfg, &ews) != OCELOT_OK) return;
+    if (ocelot_v2_decoder_workspace_bytes(&cfg, &dws) != OCELOT_OK) return;
+    if (ocelot_v2_encoder_mt_scratch_bytes(&cfg, n_thr, &mtws) != OCELOT_OK) return;
+    if (ocelot_v2_frame_bytes_bound(&cfg, &fb) != OCELOT_OK) return;
+    if (ews > sizeof(g_v2_enc_arena) || dws > sizeof(g_v2_dec_arena) || mtws > sizeof(g_v2_mt_scratch)) {
+        return;
+    }
+
+    ocelot_v2_encoder_t* enc = nullptr;
+    ocelot_v2_decoder_t* dec = nullptr;
+    if (ocelot_v2_encoder_init(&cfg, g_v2_enc_arena, ews, &enc) != OCELOT_OK) return;
+    if (ocelot_v2_decoder_init(&cfg, g_v2_dec_arena, dws, &dec) != OCELOT_OK) return;
+
+    alignas(8) uint8_t rem_keys[24 * 32];
+    alignas(8) uint8_t loc_keys[24 * 32];
+    const uint32_t kb = cfg.key_bytes;
+    const uint32_t n_rem = static_cast<uint32_t>(br.u8() % 20u);
+    const uint32_t n_loc = static_cast<uint32_t>(br.u8() % 20u);
+    br.bytes(rem_keys, static_cast<size_t>(n_rem) * kb);
+    br.bytes(loc_keys, static_cast<size_t>(n_loc) * kb);
+
+    FuzzT5cCtx db_ctx{loc_keys, n_loc};
+    if (cfg.profile == OCELOT_V2_PROFILE_T5C_LOOKUP32 && (fl_byte & 0x40u) == 0u) {
+        (void)ocelot_v2_decoder_set_lookup(dec, fuzz_v2_lookup_cb, &db_ctx);
+    }
+
+    if (n_thr > 1u) {
+        (void)ocelot_v2_encoder_ingest_batch_mt(
+            enc, rem_keys, n_rem, n_thr, sync_pool_dispatch, nullptr, g_v2_mt_scratch, mtws);
+    } else {
+        (void)ocelot_v2_encoder_ingest_batch(enc, rem_keys, n_rem);
+    }
+
+    if ((fl_byte & 0x80u) != 0u) {
+        ocelot_v2_encoder_t* enc2 = nullptr;
+        if (ocelot_v2_encoder_init(&cfg, g_v2_enc2_arena, ews, &enc2) == OCELOT_OK) {
+            uint8_t extra_k[32];
+            br.bytes(extra_k, kb);
+            (void)ocelot_v2_encoder_ingest_batch(enc2, extra_k, 1u);
+            (void)ocelot_v2_encoder_merge_partial(enc, enc2);
+        }
+    }
+
+    (void)ocelot_v2_decoder_ingest_local_batch(dec, loc_keys, n_loc);
+
+    const uint8_t plan = br.u8();
+    uint8_t req_buf[64];
+    size_t req_len = 0u;
+    if ((plan & 1u) != 0u) {
+        /* Raw fuzzer bytes directly into OC20 decoder & responder */
+        (void)ocelot_v2_decoder_process_frame(dec, br.p, br.rem, req_buf, sizeof(req_buf), &req_len);
+        size_t f2_raw = 0u;
+        (void)ocelot_v2_encoder_respond(enc, br.p, br.rem, g_v2_frame2, sizeof(g_v2_frame2), &f2_raw);
+    } else {
+        size_t f1_len = 0u;
+        const uint32_t tier = (plan & 2u) ? static_cast<uint32_t>(br.u8() % 10u) : OCELOT_V2_TIER_AUTO;
+        if (ocelot_v2_encoder_emit_flight1(enc, tier, g_v2_frame1, sizeof(g_v2_frame1), &f1_len) == OCELOT_OK) {
+            if (f1_len > 0u && (plan & 4u) != 0u && br.rem >= 2u) {
+                const size_t idx = static_cast<size_t>(br.u16()) % f1_len;
+                g_v2_frame1[idx] ^= static_cast<uint8_t>(br.u8() | 1u);
+            }
+            const ocelot_status_t st1 = ocelot_v2_decoder_process_frame(
+                dec, g_v2_frame1, f1_len, req_buf, sizeof(req_buf), &req_len);
+            if (st1 == OCELOT_NEED_MORE && req_len > 0u) {
+                if ((plan & 8u) != 0u && br.rem >= 2u) {
+                    req_buf[br.u8() % req_len] ^= static_cast<uint8_t>(br.u8() | 1u);
+                }
+                size_t f2_len = 0u;
+                if (ocelot_v2_encoder_respond(
+                        enc, req_buf, req_len, g_v2_frame2, sizeof(g_v2_frame2), &f2_len) == OCELOT_OK) {
+                    if (f2_len > 0u && (plan & 0x10u) != 0u && br.rem >= 2u) {
+                        const size_t idx2 = static_cast<size_t>(br.u16()) % f2_len;
+                        g_v2_frame2[idx2] ^= static_cast<uint8_t>(br.u8() | 1u);
+                    }
+                    uint8_t req2_buf[64];
+                    size_t req2_len = 0u;
+                    const ocelot_status_t st2 = ocelot_v2_decoder_process_frame(
+                        dec, g_v2_frame2, f2_len, req2_buf, sizeof(req2_buf), &req2_len);
+                    if (st2 == OCELOT_NEED_MORE && req2_len > 0u) {
+                        size_t f3_len = 0u;
+                        if (ocelot_v2_encoder_respond(
+                                enc, req2_buf, req2_len, g_v2_frame1, sizeof(g_v2_frame1), &f3_len) == OCELOT_OK) {
+                            (void)ocelot_v2_decoder_process_frame(
+                                dec, g_v2_frame1, f3_len, nullptr, 0u, nullptr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    size_t out_rn = 0u, out_ln = 0u;
+    if (ocelot_v2_decoder_diff_counts(dec, &out_rn, &out_ln) == OCELOT_OK) {
+        uint8_t out_r[32 * 32], out_l[32 * 32];
+        if (out_rn <= 32u && out_ln <= 32u) {
+            (void)ocelot_v2_decoder_extract_diff(dec, out_r, out_rn, out_l, out_ln);
+        }
+    }
+
+    (void)ocelot_v2_encoder_reset(enc, (plan & 0x20u) ? &cfg : nullptr);
+    (void)ocelot_v2_decoder_reset(dec, (plan & 0x40u) ? &cfg : nullptr);
+}
 
 } // namespace
 
@@ -101,8 +285,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             &fb_est);
     }
 
+    ocelot_v2_wire_header_t raw_v2_wh{};
+    (void)ocelot_v2_wire_header_decode(data, size, &raw_v2_wh);
     if (size < 8u) return 0;
     ByteReader br{data, size};
+    if ((data[0] & 0x80u) != 0u) {
+        (void)br.u8();
+        fuzz_ocelot_v2_path(br, data, size);
+        return 0;
+    }
 
     /* 2. Build bounded fuzzed ocelot_config_t (including occasional invalid fields to test validation) */
     ocelot_config_t cfg{};

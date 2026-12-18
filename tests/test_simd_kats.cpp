@@ -9,6 +9,7 @@
  */
 
 #include "internal/ocelot_kernels.hpp"
+#include "core/ocelot_v2_internal.hpp"
 #include "ocelot.h"
 
 #include <stddef.h>
@@ -1074,8 +1075,195 @@ static void test_dispatch_contract() noexcept {
 
 } // namespace
 
+static void test_v2_kernels_and_wire_parity(
+    const ocelot::OcelotKernelTable* ref,
+    const ocelot::OcelotKernelTable* kt) noexcept
+{
+    Rng rng(0x5245494443414E54ULL);
+
+    /* 1. Slot 10: v2_feistel_vtc_batch across all 5 OcelotV2PrpOp modes and tail lengths */
+    {
+        uint8_t sid[16], exp[32];
+        rng.fill_bytes(sid, sizeof(sid));
+        rng.fill_bytes(exp, sizeof(exp));
+        ocelot::OcelotV2PrpCtx prp{};
+        uint64_t kseed = 0u;
+        ocelot::ocelot_v2_prp_ctx_init(&prp, &kseed, sid, exp, 32u);
+
+        alignas(64) uint8_t in_buf[48 * 32];
+        alignas(64) uint8_t out_ref[48 * 8], out_got[48 * 8];
+        rng.fill_bytes(in_buf, sizeof(in_buf));
+
+        const size_t counts[] = {1u, 7u, 8u, 15u, 16u, 33u};
+        const uint32_t ops[] = {
+            ocelot::OCELOT_V2_PRP_FWD8_VTC,
+            ocelot::OCELOT_V2_PRP_INV8_VTC,
+            ocelot::OCELOT_V2_PRP_KEY32_WHITEN,
+            ocelot::OCELOT_V2_PRP_KEY32_RAW_H0,
+        };
+        for (uint32_t op : ops) {
+            const int32_t sgns[2] = {1, -1}; for (int32_t sgn : sgns) {
+                for (size_t cnt : counts) {
+                    memset(out_ref, 0, sizeof(out_ref));
+                    memset(out_got, 0, sizeof(out_got));
+                    uint64_t r_lo = 0x123456789ABCDEF0ULL, g_lo = r_lo;
+                    uint64_t r_hi = 0xFEDCBA9876543210ULL, g_hi = r_hi;
+                    uint32_t r_g32 = 0x13579BDFu, g_g32 = r_g32;
+                    ref->v2_feistel_vtc_batch(&prp, in_buf, cnt, op, out_ref, &r_lo, &r_hi, &r_g32, sgn);
+                    kt->v2_feistel_vtc_batch(&prp, in_buf, cnt, op, out_got, &g_lo, &g_hi, &g_g32, sgn);
+                    if (memcmp(out_ref, out_got, cnt * 8u) != 0 || r_lo != g_lo || r_hi != g_hi || r_g32 != g_g32) {
+                        fail_msg(kt->isa_name, "v2_feistel_vtc_batch", "output/DualVtc mismatch vs scalar");
+                        return;
+                    }
+                }
+            }
+        }
+        for (size_t n_steps = 1u; n_steps <= 4u; ++n_steps) {
+            uint8_t steps_in[4 * 32], mac_r[16] = {}, mac_g[16] = {};
+            rng.fill_bytes(steps_in, sizeof(steps_in));
+            ref->v2_feistel_vtc_batch(&prp, steps_in, n_steps, ocelot::OCELOT_V2_PRP_AES2_MAC16, mac_r, nullptr, nullptr, nullptr, 1);
+            kt->v2_feistel_vtc_batch(&prp, steps_in, n_steps, ocelot::OCELOT_V2_PRP_AES2_MAC16, mac_g, nullptr, nullptr, nullptr, 1);
+            if (memcmp(mac_r, mac_g, 16u) != 0) {
+                fail_msg(kt->isa_name, "v2_feistel_vtc_batch(AES2_MAC16)", "16B MAC mismatch vs scalar");
+                return;
+            }
+        }
+    }
+
+    /* 2. Slot 11: v2_sr_irs_encode_planes128 across r in {1, 2, 3, 5, 8, 11, 16, 23, 32} */
+    {
+        uint8_t* pl_in  = static_cast<uint8_t*>(aligned_alloc(64u, 256u * 128u));
+        uint8_t* rem_r  = static_cast<uint8_t*>(aligned_alloc(64u, 256u * 128u));
+        uint8_t* rem_g  = static_cast<uint8_t*>(aligned_alloc(64u, 256u * 128u));
+        uint8_t* scr_r  = static_cast<uint8_t*>(aligned_alloc(64u, 65536u));
+        uint8_t* scr_g  = static_cast<uint8_t*>(aligned_alloc(64u, 65536u));
+        if (!pl_in || !rem_r || !rem_g || !scr_r || !scr_g) {
+            fail_msg(kt->isa_name, "v2_sr_irs_encode_planes128", "scratch alloc failed");
+        } else {
+            rng.fill_bytes(pl_in, 256u * 128u);
+            const uint32_t m_vals[] = {1u, 2u, 3u, 5u, 8u, 11u, 16u, 23u, 32u};
+            for (uint32_t m : m_vals) {
+                memset(rem_r, 0, 256u * 128u);
+                memset(rem_g, 0, 256u * 128u);
+                ref->v2_sr_irs_encode_planes128(pl_in, m, rem_r, scr_r);
+                kt->v2_sr_irs_encode_planes128(pl_in, m, rem_g, scr_g);
+                if (memcmp(rem_r, rem_g, static_cast<size_t>(m) * 128u) != 0) {
+                    fail_msg(kt->isa_name, "v2_sr_irs_encode_planes128", "remainder plane mismatch vs scalar");
+                    break;
+                }
+            }
+        }
+        free(pl_in); free(rem_r); free(rem_g); free(scr_r); free(scr_g);
+    }
+
+    /* 3. Slot 12: v2_gf256_mul_xor_batch across coefficients & unaligned tail lengths */
+    {
+        alignas(64) uint8_t src[256], dst_r[256], dst_g[256], init_d[256];
+        rng.fill_bytes(src, sizeof(src));
+        rng.fill_bytes(init_d, sizeof(init_d));
+        const uint8_t coeffs[] = {0x00u, 0x01u, 0x02u, 0x53u, 0xCAu, 0xFFu};
+        const size_t lens[] = {1u, 15u, 16u, 31u, 32u, 63u, 64u, 127u, 193u};
+        for (uint8_t c : coeffs) {
+            for (size_t n : lens) {
+                memcpy(dst_r, init_d, sizeof(init_d));
+                memcpy(dst_g, init_d, sizeof(init_d));
+                ref->v2_gf256_mul_xor_batch(c, src, dst_r, n);
+                kt->v2_gf256_mul_xor_batch(c, src, dst_g, n);
+                if (memcmp(dst_r, dst_g, sizeof(init_d)) != 0) {
+                    fail_msg(kt->isa_name, "v2_gf256_mul_xor_batch", "GF(256) mul-xor mismatch vs scalar");
+                    return;
+                }
+            }
+        }
+    }
+
+    /* 4. Slot 13: v2_gf4_nullspace_scan parity */
+    {
+        alignas(64) uint8_t w8[1024];
+        alignas(64) uint8_t hp_buf[5][512];
+        rng.fill_bytes(w8, sizeof(w8));
+        for (unsigned j = 0u; j < 5u; ++j) rng.fill_bytes(hp_buf[j], sizeof(hp_buf[j]));
+        const uint8_t* h_ptrs[5] = {hp_buf[0], hp_buf[1], hp_buf[2], hp_buf[3], hp_buf[4]};
+        const uint8_t offs[11] = {0u, 3u, 9u, 17u, 28u, 41u, 55u, 73u, 88u, 104u, 126u};
+        uint64_t aff[5];
+        for (unsigned j = 0u; j < 5u; ++j) aff[j] = rng.next();
+        /* Plant guaranteed zero-syndrome hit at index 77 */
+        memset(w8 + 77u, 0, 128u);
+        for (unsigned j = 0u; j < 5u; ++j) hp_buf[j][77u] = 0u;
+
+        uint16_t hits_r[128] = {}, hits_g[128] = {};
+        const uint32_t g4_cnts[4] = {17u, 64u, 129u, 333u}; for (uint32_t cnt : g4_cnts) {
+            const uint32_t nr = ref->v2_gf4_nullspace_scan(w8, offs, h_ptrs, aff, cnt, hits_r, 128u);
+            const uint32_t ng = kt->v2_gf4_nullspace_scan(w8, offs, h_ptrs, aff, cnt, hits_g, 128u);
+            if (nr != ng || memcmp(hits_r, hits_g, nr * sizeof(uint16_t)) != 0) {
+                fail_msg(kt->isa_name, "v2_gf4_nullspace_scan", "hit list mismatch vs scalar");
+                return;
+            }
+        }
+    }
+
+    /* 5. End-to-end serialized OC20 / OR20 wire-frame bit-identity across all 4 OCELOT_2.0 profiles */
+    const uint32_t profs[4] = {
+        OCELOT_V2_PROFILE_SLPB8,
+        OCELOT_V2_PROFILE_T3_INDEXED46,
+        OCELOT_V2_PROFILE_T5A_CYCLIC32,
+        OCELOT_V2_PROFILE_T5C_LOOKUP32,
+    };
+    for (uint32_t prof : profs) {
+        const uint32_t kb = (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
+        ocelot_v2_config_t c_ref{}, c_kt{};
+        (void)ocelot_v2_config_init(&c_ref, sizeof(c_ref));
+        c_ref.profile = prof;
+        c_ref.flags = 0u;
+        c_ref.isa_override = OCELOT_ISA_SCALAR;
+        c_ref.key_bytes = kb;
+        c_ref.max_keys = 128u;
+        c_ref.max_diff = 96u;
+        c_ref.exporter_bytes = 32u;
+        c_ref.session_id[0] = 0x5Au;
+        c_ref.channel_exporter[0] = 0x3Cu;
+        c_kt = c_ref;
+        c_kt.isa_override = static_cast<uint32_t>(kt->isa_id);
+
+        size_t ews = 0u, fb = 0u;
+        if (ocelot_v2_encoder_workspace_bytes(&c_ref, &ews) != OCELOT_OK ||
+            ocelot_v2_frame_bytes_bound(&c_ref, &fb) != OCELOT_OK) {
+            fail_msg(kt->isa_name, "v2_wire_parity", "workspace query failed");
+            return;
+        }
+        void* raw_er = malloc(ews + 128u);
+        void* raw_ek = malloc(ews + 128u);
+        uint8_t* f_r = static_cast<uint8_t*>(malloc(fb));
+        uint8_t* f_k = static_cast<uint8_t*>(malloc(fb));
+        uint8_t keys[48 * 32];
+        rng.fill_bytes(keys, 48u * kb);
+        if (raw_er && raw_ek && f_r && f_k) {
+            void* ar_r = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw_er) + 63u) & ~static_cast<uintptr_t>(63u));
+            void* ar_k = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw_ek) + 63u) & ~static_cast<uintptr_t>(63u));
+            ocelot_v2_encoder_t* er = nullptr;
+            ocelot_v2_encoder_t* ek = nullptr;
+            size_t lr = 0u, lk = 0u;
+            if (ocelot_v2_encoder_init(&c_ref, ar_r, ews, &er) == OCELOT_OK &&
+                ocelot_v2_encoder_init(&c_kt, ar_k, ews, &ek) == OCELOT_OK &&
+                ocelot_v2_encoder_ingest_batch(er, keys, 48u) == OCELOT_OK &&
+                ocelot_v2_encoder_ingest_batch(ek, keys, 48u) == OCELOT_OK &&
+                ocelot_v2_encoder_emit_flight1(er, OCELOT_V2_TIER_AUTO, f_r, fb, &lr) == OCELOT_OK &&
+                ocelot_v2_encoder_emit_flight1(ek, OCELOT_V2_TIER_AUTO, f_k, fb, &lk) == OCELOT_OK) {
+                if (lr != lk || memcmp(f_r, f_k, lr) != 0) {
+                    fail_msg(kt->isa_name, "v2_wire_parity", "OC20 frame diverges from scalar oracle");
+                }
+            } else {
+                fail_msg(kt->isa_name, "v2_wire_parity", "OC20 encode call failed");
+            }
+        }
+        free(raw_er); free(raw_ek); free(f_r); free(f_k);
+    }
+}
+
+
 int main() {
     test_dispatch_contract();
+
 
     const ocelot::OcelotKernelTable* scalar = ocelot::ocelot_get_kernels_scalar();
     if (!scalar) {
@@ -1098,7 +1286,9 @@ int main() {
             !kt->prf_eval_batch || !kt->splitmix64_step_batch || !kt->gf64_mul_batch ||
             !kt->gf64_cube_batch || !kt->gf64_artin_schreier_batch ||
             !kt->gf64_pinsketch_accum_d32 || !kt->gf64_mul_scalar_xor_batch ||
-            !kt->cells_combine_homomorphic || !kt->ingest_q24_stream) {
+            !kt->cells_combine_homomorphic || !kt->ingest_q24_stream ||
+            !kt->v2_feistel_vtc_batch || !kt->v2_sr_irs_encode_planes128 ||
+            !kt->v2_gf256_mul_xor_batch || !kt->v2_gf4_nullspace_scan) {
             fail_msg(kt->isa_name, "vtable", "null slot or mismatched isa_id");
             continue;
         }
@@ -1111,11 +1301,13 @@ int main() {
             test_gf64_parity(scalar, kt);
             test_cells_combine_parity(scalar, kt);
             test_ingest_q24_parity(scalar, kt);
+            test_v2_kernels_and_wire_parity(scalar, kt);
         } else {
             /* Also check scalar self-consistency on algebraic laws & Artin-Schreier */
             test_gf64_parity(scalar, scalar);
+            test_v2_kernels_and_wire_parity(scalar, scalar);
         }
-        printf("  [%s] ISA %d (%s): all 9 kernel slots + FIPS-197 + SipHash-2-4-128 KATs\n",
+        printf("  [%s] ISA %d (%s): all 13 kernel slots + FIPS-197 + SipHash-2-4-128 KATs\n",
                (g_failures == before) ? "PASS" : "FAIL", id, kt->isa_name);
         ++tested;
     }

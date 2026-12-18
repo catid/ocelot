@@ -31,10 +31,14 @@ def test_exact_31_ocelot_1_0_exports_in_shared_library():
         parts = line.split()
         if len(parts) >= 3 and parts[1] == "T":
             exported.add(parts[2])
-    expected = {f"{sym}@@OCELOT_1.0" for sym in ocelot.EXPORTS_31}
+    expected = (
+        {f"{sym}@@OCELOT_1.0" for sym in ocelot.EXPORTS_31}
+        | {f"{sym}@@OCELOT_2.0" for sym in ocelot.EXPORTS_20_V2}
+    )
     assert ocelot.EXPORTS_30 == ocelot.EXPORTS_31
+    assert len(ocelot.EXPORTS_51) == 51
     assert exported == expected, f"mismatch: {exported ^ expected}"
-    assert len(exported) == 31
+    assert len(exported) == 51
 
 
 def test_diagnostics_defaults_and_wire_header():
@@ -3269,3 +3273,114 @@ def test_r7_p1_02_p2_01_reentrant_abort_reset_ownership_and_enclosing_retry():
             obj.reset(cfg_mid, keep_keys=False)
             assert obj._cfg == cfg_mid._freeze() and obj._native.is_open and not obj._native.is_poisoned
         obj.close()
+
+
+def test_ocelot_v2_all_profiles_and_lookup_callback():
+    sid = b"\x11" * 16
+    exporter = b"\x22" * 32
+
+    for prof in (
+        ocelot.V2Profile.SLPB8,
+        ocelot.V2Profile.T3_INDEXED46,
+        ocelot.V2Profile.T5A_CYCLIC32,
+        ocelot.V2Profile.T5C_LOOKUP32,
+    ):
+        kb = 32 if prof in (ocelot.V2Profile.T5A_CYCLIC32, ocelot.V2Profile.T5C_LOOKUP32) else 8
+        for two_fl in (False, True):
+            use_cb = (prof == ocelot.V2Profile.T5C_LOOKUP32 and two_fl)
+            flags = (ocelot.OCELOT_V2_FLAG_TWO_FLIGHT if two_fl else 0) | ocelot.OCELOT_V2_FLAG_JR_IRS
+            cfg = ocelot.V2Config(
+                profile=prof,
+                key_bytes=kb,
+                max_keys=0 if use_cb else 256,
+                max_diff=128,
+                flags=flags,
+                session_id=sid,
+                channel_exporter=exporter,
+            )
+            assert cfg.encoder_workspace_bytes() > 0
+            assert cfg.decoder_workspace_bytes() > 0
+            assert cfg.frame_bytes_bound() > 0
+
+            def make_k(tag: int) -> bytes:
+                if kb == 8:
+                    return struct.pack("<Q", 0x1234000000000000 ^ (tag * 0x9E3779B97F4A7C15 & 0xFFFFFFFFFFFFFFFF))
+                return struct.pack(
+                    "<4Q",
+                    (tag * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF,
+                    (tag * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF,
+                    (tag * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF,
+                    (tag ^ 0xA5A5A5A55A5A5A5A) & 0xFFFFFFFFFFFFFFFF,
+                )
+
+            shared = [make_k(100 + i) for i in range(40)]
+            only_rem = sorted(make_k(500 + i) for i in range(19))
+            only_loc = sorted(make_k(900 + i) for i in range(14))
+            rem_blob = b"".join(shared + only_rem)
+            loc_list = shared + only_loc
+            loc_blob = b"".join(loc_list)
+
+            by_h0 = {}
+            if kb == 32:
+                for k in loc_list:
+                    h0 = struct.unpack_from("<Q", k, 0)[0]
+                    by_h0.setdefault(h0, []).append(k)
+
+            with ocelot.V2Encoder(cfg) as enc, ocelot.V2Encoder(cfg) as enc2, ocelot.V2Decoder(cfg) as dec:
+                if use_cb:
+                    dec.set_lookup(lambda h0: by_h0.get(h0, ()))
+                enc.ingest_batch_mt(rem_blob[: 30 * kb], num_threads=2)
+                enc2.ingest_batch(rem_blob[30 * kb :])
+                enc.merge_partial(enc2)
+                dec.ingest_local_batch(loc_blob)
+
+                f1 = enc.emit_flight1()
+                wh = ocelot.V2WireHeader.decode(f1)
+                assert wh.magic == ocelot.OCELOT_V2_WIRE_MAGIC
+                assert wh.sender_count == 59
+
+                req = dec.process_frame(f1)
+                rounds = 0
+                while req is not None:
+                    assert len(req) in (16, 32)
+                    f2 = enc.respond(req)
+                    req = dec.process_frame(f2)
+                    rounds += 1
+                    assert rounds <= 3
+
+                assert dec.diff_counts() == (19, 14)
+                diff = dec.extract_diff()
+                assert diff.remote_keys() == only_rem
+                assert diff.local_keys() == only_loc
+
+                # Header tamper must raise OcelotError(OCELOT_SESSION_MISMATCH)
+                dec.reset()
+                if use_cb:
+                    dec.set_lookup(lambda h0: by_h0.get(h0, ()))
+                dec.ingest_local_batch(loc_blob)
+                bad = bytearray(f1)
+                bad[32] ^= 0x01
+                with pytest.raises(ocelot.OcelotError) as ei:
+                    dec.process_frame(bad)
+                assert ei.value.code == ocelot._ffi.OCELOT_SESSION_MISMATCH
+
+    # Verify Python exception inside T5C lookup callback propagates safely without crashing C++
+    cb_cfg = ocelot.V2Config(
+        profile=ocelot.V2Profile.T5C_LOOKUP32,
+        key_bytes=32,
+        max_keys=0,
+        max_diff=64,
+        session_id=sid,
+    )
+    k_rem = b"".join(struct.pack("<4Q", 10 + i, i, i, i) for i in range(30))
+    k_loc = b"".join(struct.pack("<4Q", 10 + i, i, i, i) for i in range(40))
+    with ocelot.V2Encoder(cb_cfg) as enc, ocelot.V2Decoder(cb_cfg) as dec:
+        def boom(_h0: int):
+            raise RuntimeError("cold_db_io_error")
+
+        dec.set_lookup(boom)
+        enc.ingest_batch(k_rem)
+        dec.ingest_local_batch(k_loc)
+        f1 = enc.emit_flight1()
+        with pytest.raises(RuntimeError, match="cold_db_io_error"):
+            dec.process_frame(f1)

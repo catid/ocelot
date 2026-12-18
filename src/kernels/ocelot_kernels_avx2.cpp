@@ -10,6 +10,7 @@
 
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
+#include "../internal/ocelot_v2_tables.hpp"
 #include <immintrin.h>
 #include <string.h>
 
@@ -630,6 +631,139 @@ static inline void tu_gf64_pinsketch_accum_d32(
 #include "ocelot_avx2_ingest_impl.hpp"
 #undef OCELOT_A2_INGEST_INLINE
 
+
+/* OCELOT_2.0 (`OC20`) AVX2 + AES-NI `vpshufb` Kernels (`Slots 10..13`, 0 GFNI, 0 EVEX) */
+static inline void tu_v2_aesenc1_16(const uint8_t s[16], const uint8_t rk[16], uint8_t out[16]) noexcept {
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out),
+        _mm_aesenc_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s)),
+                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk))));
+}
+
+static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {
+    for (unsigned off = 0u; off < 128u; off += 32u) {
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + off));
+        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), _mm256_xor_si256(a, b));
+    }
+}
+
+static inline __m256i avx2_bcast128(const uint8_t tbl16[16]) noexcept {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl16));
+    return _mm256_broadcastsi128_si256(v);
+}
+
+static inline void tu_v2_gf256_scale128(uint8_t* io_buf, uint8_t c) noexcept {
+    const __m256i tlo = avx2_bcast128(kV2Gf256.mul_lo[c]);
+    const __m256i thi = avx2_bcast128(kV2Gf256.mul_hi[c]);
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    for (unsigned off = 0u; off < 128u; off += 32u) {
+        const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_buf + off));
+        const __m256i lo = _mm256_and_si256(v, m0f);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0f);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_buf + off),
+            _mm256_xor_si256(_mm256_shuffle_epi8(tlo, lo), _mm256_shuffle_epi8(thi, hi)));
+    }
+}
+
+static inline void tu_v2_gf256_mul128_xor(uint8_t* io_dst, const uint8_t* src, uint8_t c) noexcept {
+    const __m256i tlo = avx2_bcast128(kV2Gf256.mul_lo[c]);
+    const __m256i thi = avx2_bcast128(kV2Gf256.mul_hi[c]);
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    for (unsigned off = 0u; off < 128u; off += 32u) {
+        const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
+        const __m256i d  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_dst + off));
+        const __m256i lo = _mm256_and_si256(v, m0f);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0f);
+        const __m256i p  = _mm256_xor_si256(_mm256_shuffle_epi8(tlo, lo), _mm256_shuffle_epi8(thi, hi));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_dst + off), _mm256_xor_si256(d, p));
+    }
+}
+
+static inline void tu_v2_gf256_mul128_dual_xor(uint8_t* io_a, uint8_t* io_b, const uint8_t* src, uint8_t c) noexcept {
+    const __m256i tlo = avx2_bcast128(kV2Gf256.mul_lo[c]);
+    const __m256i thi = avx2_bcast128(kV2Gf256.mul_hi[c]);
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    for (unsigned off = 0u; off < 128u; off += 32u) {
+        const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
+        const __m256i lo = _mm256_and_si256(v, m0f);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0f);
+        const __m256i p  = _mm256_xor_si256(_mm256_shuffle_epi8(tlo, lo), _mm256_shuffle_epi8(thi, hi));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_a + off), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_a + off)), p));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_b + off), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_b + off)), p));
+    }
+}
+
+static inline void tu_v2_gf256_mul_xor_bytes(uint8_t c, const uint8_t* src, uint8_t* io_dst, size_t n) noexcept {
+    size_t i = 0u;
+    if (c == 1u) {
+        for (; i + 32u <= n; i += 32u) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_dst + i),
+                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_dst + i)),
+                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i))));
+        }
+        for (; i < n; ++i) io_dst[i] ^= src[i];
+        return;
+    }
+    const __m256i tlo = avx2_bcast128(kV2Gf256.mul_lo[c]);
+    const __m256i thi = avx2_bcast128(kV2Gf256.mul_hi[c]);
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    for (; i + 32u <= n; i += 32u) {
+        const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        const __m256i d  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_dst + i));
+        const __m256i lo = _mm256_and_si256(v, m0f);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m0f);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_dst + i),
+            _mm256_xor_si256(d, _mm256_xor_si256(_mm256_shuffle_epi8(tlo, lo), _mm256_shuffle_epi8(thi, hi))));
+    }
+    for (; i < n; ++i) {
+        const uint8_t v = src[i];
+        io_dst[i] ^= static_cast<uint8_t>(kV2Gf256.mul_lo[c][v & 15u] ^ kV2Gf256.mul_hi[c][v >> 4u]);
+    }
+}
+
+static inline void tu_v2_aff_qword_to_nibble_luts(uint64_t A, uint8_t out_lo[16], uint8_t out_hi[16]) noexcept;
+
+static inline uint32_t tu_v2_gf4_nullspace_scan_impl(
+    const uint8_t* w8_window,
+    const uint8_t stencil_offs[11],
+    const uint8_t* const h_in_planes[5],
+    const uint64_t aff_mat8x8[5],
+    uint32_t count,
+    uint16_t* out_hit_offsets,
+    uint32_t max_hits) noexcept {
+    __m256i tlo[5], thi[5];
+    uint8_t lo16[16], hi16[16];
+    for (unsigned p = 0u; p < 5u; ++p) {
+        tu_v2_aff_qword_to_nibble_luts(aff_mat8x8[p], lo16, hi16);
+        tlo[p] = avx2_bcast128(lo16);
+        thi[p] = avx2_bcast128(hi16);
+    }
+    const __m256i m0f   = _mm256_set1_epi8(0x0F);
+    const __m256i vzero = _mm256_setzero_si256();
+    uint32_t n_hits = 0u;
+    for (uint32_t r = 0u; r < count; r += 32u) {
+        __m256i acc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w8_window + r + stencil_offs[0]));
+        for (unsigned k = 1u; k < 11u; ++k) {
+            acc = _mm256_xor_si256(acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w8_window + r + stencil_offs[k])));
+        }
+        for (unsigned p = 0u; p < 5u; ++p) {
+            const __m256i hv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(h_in_planes[p] + r));
+            const __m256i lo = _mm256_and_si256(hv, m0f);
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(hv, 4), m0f);
+            acc = _mm256_xor_si256(acc, _mm256_xor_si256(_mm256_shuffle_epi8(tlo[p], lo), _mm256_shuffle_epi8(thi[p], hi)));
+        }
+        uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(acc, vzero)));
+        if (r + 32u > count) mask &= (1u << (count - r)) - 1u;
+        while (mask != 0u) {
+            const unsigned b = static_cast<unsigned>(__builtin_ctz(mask));
+            mask &= mask - 1u;
+            if (n_hits < max_hits) out_hit_offsets[n_hits++] = static_cast<uint16_t>(r + b);
+        }
+    }
+    return n_hits;
+}
+#include "ocelot_v2_generic_impl.hpp"
+
 static constexpr OcelotKernelTable kAvx2Kernels = {
     OCELOT_ISA_AVX2,
     "AVX2",
@@ -641,7 +775,11 @@ static constexpr OcelotKernelTable kAvx2Kernels = {
     &avx2_gf64_pinsketch_accum_d32,
     &avx2_gf64_mul_scalar_xor_batch,
     &avx2_cells_combine_homomorphic,
-    &tu_ingest_q24_stream
+    &tu_ingest_q24_stream,
+    &tu_v2_feistel_vtc_batch,
+    &tu_v2_sr_irs_encode_planes128,
+    &tu_v2_gf256_mul_xor_batch,
+    &tu_v2_gf4_nullspace_scan
 };
 
 } // namespace avx2_impl

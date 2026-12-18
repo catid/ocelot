@@ -1,5 +1,5 @@
 /*
- * Ocelot (OCELOT_1.0) — Zero-Allocation SIMD Hybrid Rateless Set Reconciliation
+ * Ocelot (OCELOT_1.0 & OCELOT_2.0) — Zero-Allocation SIMD Algebraic & Rateless Set Reconciliation
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -32,9 +32,9 @@ extern "C" {
  * Version, Alignment & Wire Framing Constants
  * -------------------------------------------------------------------------- */
 
-#define OCELOT_VERSION_MAJOR            1u
+#define OCELOT_VERSION_MAJOR            2u
 #define OCELOT_VERSION_MINOR            0u
-#define OCELOT_VERSION_PATCH            1u
+#define OCELOT_VERSION_PATCH            0u
 #define OCELOT_API_VERSION              1u
 
 #define OCELOT_WIRE_MAGIC_ANCHOR        0x314C434Fu /* "OCL1" LE */
@@ -415,6 +415,231 @@ OCELOT_API ocelot_status_t ocelot_frame_bytes_bound(
     uint32_t cell_start,
     uint32_t cell_count,
     size_t *bytes_out);
+
+
+/* ==========================================================================
+ * 6. OCELOT_2.0 (`OC20` / `OR20`) Algebraic & Zero-Oracle 2-Flight C99 API
+ *    (20 additive exports under `OCELOT_2.0`; all 31 `OCELOT_1.0` exports frozen)
+ *
+ *    Stage-1 < 2 KiB self-reciprocal RS remainder sketch & 128 B wide-plane
+ *    retiming (`OCELOT_V2_FLAG_JR_IRS`):
+ *    Correspondence with Jeff Reid <jeffareid@jeffareid.net>
+ * ========================================================================== */
+
+#define OCELOT_V2_API_VERSION               2u
+#define OCELOT_V2_WIRE_MAGIC                0x3032434Fu /* "OC20" LE */
+#define OCELOT_V2_WIRE_REQ_MAGIC            0x3032524Fu /* "OR20" LE */
+#define OCELOT_V2_WIRE_MAJOR                2u
+#define OCELOT_V2_WIRE_MINOR                0u
+#define OCELOT_V2_WIRE_HEADER_BYTES         48u
+#define OCELOT_V2_WIRE_REQ16_BYTES          16u
+#define OCELOT_V2_WIRE_REQ32_BYTES          32u
+#define OCELOT_V2_MAX_DIFF_SMALL            996u
+#define OCELOT_V2_MAX_DIFF_10K              10000u
+#define OCELOT_V2_TIER_AUTO                 UINT32_C(0xffffffff)
+
+typedef enum ocelot_v2_profile_t {
+    /* 8B keys: Short-Label Pooled-Band (GF(2^8) Stage-1 RS + GF(2)/GF(4) band + GF(2^48) cubic + Mod-4 Sign + DualVtc) */
+    OCELOT_V2_PROFILE_SLPB8        = 0x03,
+    /* 8B keys: 46b locator + 18b directional payload + 16B GF(2^64) (S_1, S_3) cancelled-pair healer */
+    OCELOT_V2_PROFILE_T3_INDEXED46 = 0x04,
+    /* 32B keys: Feistel-whitened Stage-A SLPB-8 + cyclic W<=127 folded 24B payload band + 256b DualVtc */
+    OCELOT_V2_PROFILE_T5A_CYCLIC32 = 0x05,
+    /* 32B keys: Stage-A SLPB-8 + cold-DB full-key lookup peel + directional A\\B band + Subcase C/B armor */
+    OCELOT_V2_PROFILE_T5C_LOOKUP32 = 0x07,
+
+    OCELOT_V2_PROFILE_PADDING      = 0x7fffffff
+} ocelot_v2_profile_t;
+
+/* OCELOT_2.0 session configuration flags (valid mask: 0x48u) */
+#define OCELOT_V2_FLAG_JR_IRS               0x08u /* < 2 KiB self-reciprocal RS Stage-1 sketch (Jeff Reid) */
+#define OCELOT_V2_FLAG_TWO_FLIGHT           0x40u /* Zero-oracle 2-flight OC20 <-> OR20 escalation */
+
+/* OC20 wire header flight_flags bits */
+#define OCELOT_V2_FLIGHT_MASK               0x03u
+#define OCELOT_V2_FLIGHT_1RTT               0x00u
+#define OCELOT_V2_FLIGHT_1                  0x01u
+#define OCELOT_V2_FLIGHT_2                  0x02u
+#define OCELOT_V2_FLIGHT_STAGE_B            0x03u
+#define OCELOT_V2_WIRE_FLAG_MODE_10K        0x04u
+#define OCELOT_V2_WIRE_FLAG_JR_IRS          0x08u
+#define OCELOT_V2_WIRE_FLAG_PS24_ONLY       0x10u
+#define OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY     0x20u
+
+typedef struct ocelot_v2_encoder_t ocelot_v2_encoder_t;
+typedef struct ocelot_v2_decoder_t ocelot_v2_decoder_t;
+
+/*
+ * Cold-DB 32-byte key lookup hook for `OCELOT_V2_PROFILE_T5C_LOOKUP32`:
+ * Writes up to `max_matches` local 32-byte keys whose leading 64-bit little-endian
+ * word equals `h0_header64` into `out_keys32`, and returns the number of matches
+ * written (or total matches found; values > `max_matches` are clamped safely).
+ */
+typedef uint32_t (*ocelot_v2_lookup_key_fn_t)(
+    void *lookup_ctx,
+    uint64_t h0_header64,
+    void *out_keys32,
+    uint32_t max_matches);
+
+/* Exact 128-byte pointer-free OCELOT_2.0 session configuration structure */
+typedef struct ocelot_v2_config_t {
+    uint32_t struct_bytes;            /* 0..3:   Must be sizeof(ocelot_v2_config_t) == 128 */
+    uint32_t api_version;             /* 4..7:   Must be OCELOT_V2_API_VERSION == 2 */
+    uint32_t profile;                 /* 8..11:  ocelot_v2_profile_t */
+    uint32_t flags;                   /* 12..15: OCELOT_V2_FLAG_* bitmask */
+    uint32_t isa_override;            /* 16..19: ocelot_isa_t (0 = OCELOT_ISA_AUTO) */
+    uint32_t key_bytes;               /* 20..23: 8 or 32 */
+    uint32_t max_keys;                /* 24..27: 0 = stateless/callback mode; >0 = arena local index capacity */
+    uint32_t max_diff;                /* 28..31: Provisioned difference ceiling in [0, 10000] */
+    uint32_t exporter_bytes;          /* 32..35: 0 or 32 */
+    uint32_t reserved0;               /* 36..39: Must be 0 */
+    uint8_t  session_id[16];          /* 40..55: 128-bit session nonce / salt ID */
+    uint8_t  channel_exporter[32];    /* 56..87: Optional 256-bit authenticated channel exporter */
+    uint8_t  reserved_pad[40];        /* 88..127: Must be 0 */
+} ocelot_v2_config_t;
+
+/* Exact 48-byte authenticated OC20 wire frame header */
+typedef struct ocelot_v2_wire_header_t {
+    uint32_t magic;                   /* 0..3:   OCELOT_V2_WIRE_MAGIC ("OC20" LE) */
+    uint8_t  version_major;           /* 4:      2 */
+    uint8_t  version_minor;           /* 5:      0 */
+    uint8_t  profile_id;              /* 6:      Serialized profile identifier */
+    uint8_t  flight_flags;            /* 7:      OCELOT_V2_FLIGHT_* | OCELOT_V2_WIRE_FLAG_* */
+    uint32_t param_u32;               /* 8..11:  Self-describing band/cube/layer/tier parameters */
+    uint32_t payload_bytes;           /* 12..15: Exact payload byte count following this 48 B header */
+    uint64_t sender_count;            /* 16..23: Exact sender set cardinality |A| */
+    uint32_t g32;                     /* 24..27: Odd-forced Z/2^32Z guard sum */
+    uint32_t session_tag32;           /* 28..31: Exporter-keyed AES header authentication tag */
+    uint64_t vtc_lo;                  /* 32..39: Odd-forced Z/2^128Z wrapping VTC low 64 bits */
+    uint64_t vtc_hi;                  /* 40..47: Z/2^128Z wrapping VTC high 64 bits */
+} ocelot_v2_wire_header_t;
+
+/* Exact 32-byte decoded OR20 feedback request representation (16 B or 32 B on wire) */
+typedef struct ocelot_v2_wire_req_t {
+    uint32_t magic;                   /* 0..3:   OCELOT_V2_WIRE_REQ_MAGIC ("OR20" LE) */
+    uint8_t  profile_id;              /* 4:      Serialized profile identifier */
+    uint8_t  req_flags;               /* 5:      bit0=need_10k, bit1=jr_irs, bit2=stage_b, bit3=band_req */
+    uint16_t aux_u16;                 /* 6..7:   Requested n_cube or H_rows */
+    uint32_t req_param_u32;           /* 8..11:  Requested R_band (or 0 for 10K per-eighth array) */
+    uint32_t req_mac32;               /* 12..15: Exporter-keyed AES request authentication tag */
+    uint16_t r_e[8];                  /* 16..31: Per-eighth band rows in 10K 2-flight mode */
+} ocelot_v2_wire_req_t;
+
+typedef char ocelot_v2_abi_static_checks[
+    (sizeof(ocelot_v2_profile_t) == 4 &&
+     sizeof(ocelot_v2_config_t) == 128 &&
+     sizeof(ocelot_v2_wire_header_t) == 48 &&
+     sizeof(ocelot_v2_wire_req_t) == 32) ? 1 : -1];
+
+OCELOT_API ocelot_status_t ocelot_v2_config_init(
+    ocelot_v2_config_t *config_out,
+    size_t struct_bytes);
+
+OCELOT_API ocelot_status_t ocelot_v2_encoder_workspace_bytes(
+    const ocelot_v2_config_t *config,
+    size_t *bytes_out);
+
+OCELOT_API ocelot_status_t ocelot_v2_encoder_mt_scratch_bytes(
+    const ocelot_v2_config_t *config,
+    uint32_t num_threads,
+    size_t *bytes_out);
+
+OCELOT_API ocelot_status_t ocelot_v2_decoder_workspace_bytes(
+    const ocelot_v2_config_t *config,
+    size_t *bytes_out);
+
+OCELOT_API ocelot_status_t ocelot_v2_frame_bytes_bound(
+    const ocelot_v2_config_t *config,
+    size_t *bytes_out);
+
+OCELOT_API ocelot_status_t ocelot_v2_encoder_init(
+    const ocelot_v2_config_t *config,
+    void *arena,
+    size_t arena_bytes,
+    ocelot_v2_encoder_t **encoder_out);
+
+OCELOT_API ocelot_status_t ocelot_v2_encoder_reset(
+    ocelot_v2_encoder_t *encoder,
+    const ocelot_v2_config_t *config);
+
+OCELOT_API ocelot_status_t ocelot_v2_encoder_ingest_batch(
+    ocelot_v2_encoder_t *encoder,
+    const void *keys,
+    size_t key_count);
+
+OCELOT_API ocelot_status_t ocelot_v2_encoder_ingest_batch_mt(
+    ocelot_v2_encoder_t *encoder,
+    const void *keys,
+    size_t key_count,
+    uint32_t num_threads,
+    ocelot_thread_fn_t thread_fn,
+    void *pool_ctx,
+    void *mt_scratch,
+    size_t mt_scratch_bytes);
+
+OCELOT_API ocelot_status_t ocelot_v2_encoder_merge_partial(
+    ocelot_v2_encoder_t *dst,
+    const ocelot_v2_encoder_t *src);
+
+OCELOT_API ocelot_status_t ocelot_v2_encoder_emit_flight1(
+    ocelot_v2_encoder_t *encoder,
+    uint32_t tier_hint,
+    void *dst,
+    size_t dst_bytes,
+    size_t *written_out);
+
+OCELOT_API ocelot_status_t ocelot_v2_encoder_respond(
+    ocelot_v2_encoder_t *encoder,
+    const void *req_frame,
+    size_t req_bytes,
+    void *dst,
+    size_t dst_bytes,
+    size_t *written_out);
+
+OCELOT_API ocelot_status_t ocelot_v2_decoder_init(
+    const ocelot_v2_config_t *config,
+    void *arena,
+    size_t arena_bytes,
+    ocelot_v2_decoder_t **decoder_out);
+
+OCELOT_API ocelot_status_t ocelot_v2_decoder_reset(
+    ocelot_v2_decoder_t *decoder,
+    const ocelot_v2_config_t *config);
+
+OCELOT_API ocelot_status_t ocelot_v2_decoder_set_lookup(
+    ocelot_v2_decoder_t *decoder,
+    ocelot_v2_lookup_key_fn_t lookup_fn,
+    void *lookup_ctx);
+
+OCELOT_API ocelot_status_t ocelot_v2_decoder_ingest_local_batch(
+    ocelot_v2_decoder_t *decoder,
+    const void *keys,
+    size_t key_count);
+
+OCELOT_API ocelot_status_t ocelot_v2_decoder_process_frame(
+    ocelot_v2_decoder_t *decoder,
+    const void *remote_frame,
+    size_t remote_bytes,
+    void *req_out,
+    size_t req_capacity,
+    size_t *req_written_out);
+
+OCELOT_API ocelot_status_t ocelot_v2_decoder_diff_counts(
+    const ocelot_v2_decoder_t *decoder,
+    size_t *only_remote_count_out,
+    size_t *only_local_count_out);
+
+OCELOT_API ocelot_status_t ocelot_v2_decoder_extract_diff(
+    const ocelot_v2_decoder_t *decoder,
+    void *only_remote,
+    size_t remote_capacity,
+    void *only_local,
+    size_t local_capacity);
+
+OCELOT_API ocelot_status_t ocelot_v2_wire_header_decode(
+    const void *src,
+    size_t src_bytes,
+    ocelot_v2_wire_header_t *header_out);
 
 #ifdef __cplusplus
 }

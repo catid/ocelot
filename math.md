@@ -1,6 +1,6 @@
 # Ocelot Mathematics — 5-Minute Overview
 
-This page summarizes the algebraic, combinatorial, and cryptographic foundations behind **Ocelot** (`OCELOT_1.0`). Full derivations, concrete worked examples, all `28` audited Lean 4 theorems (`25` primary + `3` supplemental), and hardware kernel mappings live in [`math_details.md`](math_details.md), [`code_math.md`](code_math.md), and the four split chapters under [`docs/math/`](docs/math/).
+This page summarizes the algebraic, combinatorial, and cryptographic foundations behind **Ocelot** (`OCELOT_1.0` + `OCELOT_2.0`). Full derivations, concrete worked examples, all `33` audited Lean 4 theorems (`30` primary + `3` supplemental), and hardware kernel mappings live in [`math_details.md`](math_details.md), [`code_math.md`](code_math.md), and the five split chapters under [`docs/math/`](docs/math/).
 
 ---
 
@@ -93,9 +93,20 @@ a_\ell = (M_\ell \oplus \tilde{b}_0 \Delta_\ell)\, s_1^{-1}, \qquad b_\ell = a_\
 
 ---
 
-## 5. Machine-Checked Lean 4 Formalization (`28` Audited Theorems)
+## 5. `OCELOT_2.0` (`OC20`/`OR20`): `SLPB-8`, Hybrid Stage-1 Sketch & `GF(4)` Subspace-MUSIC
 
-All `28` audited algebraic, sampler, and abstract VTC theorems (`25` primary advertised theorems + `3` supplemental audited theorems) live in [`proofs/ocelot_bounds/`](proofs/ocelot_bounds/README.md) (`leanprover/lean4:v4.35.0-rc2`, zero Mathlib, **`0` `sorry`s**, built with `-DwarningAsError=true` and checked by a compile-time `AxiomAudit.lean` `Lean.collectAxioms` metaprogram enforcing strictly `[propext, Quot.sound, Classical.choice]`). Note that Lean certifies the mathematical field, sampler, peeling, and abstract residual-sketch soundness (`Sep_H`), while C++ memory safety, SIMD parity, and runtime API behavior are tested separately by `ctest` and `test_simd_kats`:
+Alongside `OCELOT_1.0`'s rateless `PAIR3` cells, `OCELOT_2.0` adds `20` C99 exports (`SLPB8`, `T3_INDEXED46`, `T5A_CYCLIC32`, `T5C_LOOKUP32`) in **1-RTT** and **zero-oracle 2-flight (`OC20 <-> OR20`)** modes, reaching **`~7.9 B/diff`** on `8 B` keys (`SLPB-8`) and **`~22–36 B/diff`** on `32 B` keys (`T5C`/`T5A`):
+
+1. **Zero-Header-Bit Hybrid Stage-1 Sketch over $`\mathbb{F}_{2^8}`$ (`0x11B`):** After mapping each `8 B` key through a 4-round AES-Feistel PRP $`y = \pi_K(k)`$, Stage 1 compresses `256`-bucket odd power-sum layers into $`m \in [1, 256]`$ check bytes using deterministic $`m`$-threshold dispatch (`0` extra wire bits):
+   - **$`1 \le m \le 32`$ (`< 2 KiB` `SR-IRS`):** Centered self-reciprocal Reed–Solomon division (`g_{r,k} = g_{r,r-k}`) halves interior constant multiplications (`240 B` packed half-coefficients in `kJrIrsRoCache`) and batches `128` byte columns in `2` ZMM registers via `Slot 11` (`Correspondence with Jeff Reid <jeffareid@jeffareid.net>`).
+   - **$`33 \le m \le 255`$ (Cantor-LCH Pruned Transposed Additive FFT + `+72 B` Factored Frobenius Bridge):** The encoder evaluates Cantor-basis syndrome sums $`T_r`$ in `8` pruned in-place butterfly stages, while the decoder converts Cantor evaluations $`T_r`$ back into standard monomial RS power sums $`\mathrm{Syn}_r = \bigoplus c_u u^r`$ via an in-place **`+72 B` (`kV2FrobLch`) 8-stage upper-triangular Factored Frobenius solve** in $`O(m \log^2 m)`$ operations (`0` spills), separating the encoder's Cantor LCH butterfly from the decoder's Frobenius basis-change bridge (`m = 256` uses raw identity with `0` multiplies).
+2. **`GF(4)` Subspace-MUSIC, `GF(2^48)` (`0x2D`) Cubic Split & `PinSketch-24`:** Stage 2 pairs an `11`-tap $`\mathbb{F}_2`$ ribbon band with `18` $`\mathbb{F}_4`$ heavy check rows (`Slot 13` `v2_gf4_nullspace_scan` locates hidden even-multiplicity short-label collisions via $`W \in \mathrm{LeftNull}([A_{\mathrm{odd}}, Y])`$), splits `2`-way payload collisions over $`\mathbb{F}_{2^{48}}`$ (`0x2D`), heals residual `3`-way/`4`-way collisions via `PinSketch-24`, orients signs via a `Mod-4` ($`\mathbb{Z}/4\mathbb{Z}`$) sketch, and verifies a `160`-bit `DualVtc` commitment before touching caller outputs.
+
+---
+
+## 6. Machine-Checked Lean 4 Formalization (`33` Audited Theorems)
+
+All `33` audited algebraic, sampler, and abstract VTC theorems (`30` primary advertised theorems + `3` supplemental audited theorems) live in [`proofs/ocelot_bounds/`](proofs/ocelot_bounds/README.md) (`leanprover/lean4:v4.35.0-rc2`, zero Mathlib, **`0` `sorry`s**, built with `-DwarningAsError=true` and checked by a compile-time `AxiomAudit.lean` `Lean.collectAxioms` metaprogram enforcing strictly `[propext, Quot.sound, Classical.choice]`). Note that Lean certifies the mathematical field, sampler, peeling, and abstract residual-sketch soundness (`Sep_H`), while C++ memory safety, SIMD parity, and runtime API behavior are tested separately by `ctest` and `test_simd_kats`:
 
 | Module | Theorems | Certified Core Property |
 | :--- | :---: | :--- |
@@ -105,12 +116,13 @@ All `28` audited algebraic, sampler, and abstract VTC theorems (`25` primary adv
 | `BchPairCell.lean` | `5` | Cubic identity, unique Artin–Schreier recovery, modular swap orientation, `(4, 7, 9, 10)` all-16-sign XOR-kernel rejection by $`\mathbb{Z}/2^{128}\mathbb{Z}`$, Feistel multi-limb |
 | `PinSketch.lean` | `5` | Odd-sum cancellation & even squaring, reciprocal roots, Newton/BCH key equation, `cnt8` signed-unit injectivity (`cnt8_signed_unit_injective`), `key == 0` count identity |
 | `Summary.lean` | `2` | Well-formed directional set equivalence (`WellFormedDiffLists`, `candDiffWeight_eq_iff_exact_sets`) & exact-or-collision VTC commit (`decoder_commit_exact_or_collision`) |
+| `V2SlpbSrIrs.lean` | `5` | `< 2 KiB` self-reciprocal RS halving (`240 B`), `+72 B` Factored Frobenius `T -> Syn` invertibility, `GF(4)` Subspace-MUSIC nullspace orthogonality, `Mod-4` sign orientation, `OC20` wire formulas |
 
 ---
 
 ## Next Reading
 
 - **[`BENCHMARKS.md`](BENCHMARKS.md)** — Full 7-stage benchmark report across all 9 workloads.
-- **[`math_details.md`](math_details.md)** — Notation hub, wire/RAM cell layouts, and index to Chapters 1–4.
+- **[`math_details.md`](math_details.md)** — Notation hub, wire/RAM cell layouts, and index to Chapters 1–5.
 - **[`code_math.md`](code_math.md)** — Code-to-mathematics map linking every table, KDF tag, and wire offset to source.
-- **[Chapter 1 — Skip Samplers & Dual Ingestion](docs/math/01-skip-samplers-and-radix-slab.md)** · **[Chapter 2 — $`\mathbb{F}_{2^{64}}`$ & `PAIR3`](docs/math/02-gf64-pair3-and-artin-schreier.md)** · **[Chapter 3 — `PinSketch`, Peeling & `VTC`](docs/math/03-pinsketch-peeling-and-vtc.md)** · **[Chapter 4 — Lean 4, ISAs & Wire Format](docs/math/04-lean4-theorems-isa-and-references.md)**
+- **[Chapter 1 — Skip Samplers & Dual Ingestion](docs/math/01-skip-samplers-and-radix-slab.md)** · **[Chapter 2 — $`\mathbb{F}_{2^{64}}`$ & `PAIR3`](docs/math/02-gf64-pair3-and-artin-schreier.md)** · **[Chapter 3 — `PinSketch`, Peeling & `VTC`](docs/math/03-pinsketch-peeling-and-vtc.md)** · **[Chapter 4 — Lean 4, ISAs & Wire Format](docs/math/04-lean4-theorems-isa-and-references.md)** · **[Chapter 5 — `OCELOT_2.0` `SLPB-8` & Hybrid Stage-1](docs/math/05-ocelot20-slpb8-sr-irs-and-gf4.md)**

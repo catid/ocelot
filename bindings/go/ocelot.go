@@ -243,6 +243,46 @@ static ocelot_status_t ocelot_go_ingest_batch_mt(
         enc, keys, key_count, num_threads, ocelot_go_pthread_runner, pool, scratch, scratch_bytes
     );
 }
+ocelot_status_t ocelot_go_v2_ingest_batch_mt(
+    ocelot_v2_encoder_t *enc,
+    const void *keys,
+    size_t key_count,
+    uint32_t num_threads,
+    ocelot_go_mt_pool_t *pool,
+    void *scratch,
+    size_t scratch_bytes
+) {
+    return ocelot_v2_encoder_ingest_batch_mt(
+        enc, keys, key_count, num_threads, ocelot_go_pthread_runner, pool, scratch, scratch_bytes
+    );
+}
+
+extern uint32_t ocelotGoV2LookupTrampoline(
+    uintptr_t handle_id,
+    uint64_t h0_header64,
+    void *out_keys32,
+    uint32_t max_matches
+);
+
+static uint32_t ocelot_go_v2_lookup_c_cb(
+    void *lookup_ctx,
+    uint64_t h0_header64,
+    void *out_keys32,
+    uint32_t max_matches
+) {
+    return ocelotGoV2LookupTrampoline((uintptr_t)lookup_ctx, h0_header64, out_keys32, max_matches);
+}
+
+ocelot_status_t ocelot_go_v2_set_lookup(
+    ocelot_v2_decoder_t *dec,
+    uintptr_t handle_id
+) {
+    if (handle_id == 0u) {
+        return ocelot_v2_decoder_set_lookup(dec, NULL, NULL);
+    }
+    return ocelot_v2_decoder_set_lookup(dec, ocelot_go_v2_lookup_c_cb, (void *)handle_id);
+}
+
 */
 import "C"
 

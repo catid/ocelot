@@ -6,6 +6,7 @@
 #include <ocelot/ocelot.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(cond) do { \
@@ -14,6 +15,320 @@
         return 1; \
     } \
 } while (0)
+
+
+struct c99_t5c_db {
+    const uint8_t *keys;
+    size_t count;
+};
+
+static uint32_t c99_t5c_lookup_cb(
+    void *lookup_ctx,
+    uint64_t h0_header64,
+    void *out_keys32,
+    uint32_t max_matches)
+{
+    const struct c99_t5c_db *db = (const struct c99_t5c_db *)lookup_ctx;
+    uint8_t *dst = (uint8_t *)out_keys32;
+    uint32_t found = 0u;
+    size_t i;
+    if (!db || !dst || max_matches == 0u) return 0u;
+    for (i = 0u; i < db->count; ++i) {
+        uint64_t h0 = 0u;
+        memcpy(&h0, db->keys + i * 32u, 8u);
+        if (h0 == h0_header64) {
+            if (found < max_matches) {
+                memcpy(dst + (size_t)found * 32u, db->keys + i * 32u, 32u);
+            }
+            ++found;
+        }
+    }
+    return found;
+}
+
+static void c99_sync_pool(
+    void *pool_ctx,
+    uint32_t num_threads,
+    ocelot_task_fn_t task_fn,
+    void *task_ctx)
+{
+    uint32_t tid;
+    (void)pool_ctx;
+    for (tid = 0u; tid < num_threads; ++tid) {
+        task_fn(task_ctx, tid, num_threads);
+    }
+}
+
+static void c99_bad_skip_pool(
+    void *pool_ctx,
+    uint32_t num_threads,
+    ocelot_task_fn_t task_fn,
+    void *task_ctx)
+{
+    uint32_t tid;
+    (void)pool_ctx;
+    /* Intentionally skip worker 0 to verify fail-closed OCELOT_BAD_STATE rollback */
+    for (tid = 1u; tid < num_threads; ++tid) {
+        task_fn(task_ctx, tid, num_threads);
+    }
+}
+
+static int test_ocelot_v2_c99_abi(void) {
+    /* 6. Verify OCELOT_2.0 struct sizes, field offsets, and all 20 versioned exports */
+    const void *v2_ptrs[20];
+    ocelot_v2_config_t v2_cfg;
+    size_t enc_ws = 0u, dec_ws = 0u, mt_ws = 0u, fb = 0u;
+    void *enc_raw = NULL, *enc2_raw = NULL, *dec_raw = NULL, *mt_raw = NULL;
+    uint8_t *enc_arena = NULL, *enc2_arena = NULL, *dec_arena = NULL, *mt_arena = NULL;
+    uint8_t *f1 = NULL, *f2 = NULL;
+    uint8_t req[64];
+    size_t i;
+
+    CHECK(OCELOT_VERSION_MAJOR == 2u);
+    CHECK(OCELOT_API_VERSION == 1u);
+    CHECK(OCELOT_V2_API_VERSION == 2u);
+    CHECK(sizeof(ocelot_v2_config_t) == 128u);
+    CHECK(sizeof(ocelot_v2_wire_header_t) == 48u);
+    CHECK(sizeof(ocelot_v2_wire_req_t) == 32u);
+    CHECK(offsetof(ocelot_v2_config_t, struct_bytes) == 0u);
+    CHECK(offsetof(ocelot_v2_config_t, api_version) == 4u);
+    CHECK(offsetof(ocelot_v2_config_t, profile) == 8u);
+    CHECK(offsetof(ocelot_v2_config_t, flags) == 12u);
+    CHECK(offsetof(ocelot_v2_config_t, isa_override) == 16u);
+    CHECK(offsetof(ocelot_v2_config_t, key_bytes) == 20u);
+    CHECK(offsetof(ocelot_v2_config_t, max_keys) == 24u);
+    CHECK(offsetof(ocelot_v2_config_t, max_diff) == 28u);
+    CHECK(offsetof(ocelot_v2_config_t, exporter_bytes) == 32u);
+    CHECK(offsetof(ocelot_v2_config_t, reserved0) == 36u);
+    CHECK(offsetof(ocelot_v2_config_t, session_id) == 40u);
+    CHECK(offsetof(ocelot_v2_config_t, channel_exporter) == 56u);
+    CHECK(offsetof(ocelot_v2_config_t, reserved_pad) == 88u);
+
+    CHECK(offsetof(ocelot_v2_wire_header_t, magic) == 0u);
+    CHECK(offsetof(ocelot_v2_wire_header_t, version_major) == 4u);
+    CHECK(offsetof(ocelot_v2_wire_header_t, version_minor) == 5u);
+    CHECK(offsetof(ocelot_v2_wire_header_t, profile_id) == 6u);
+    CHECK(offsetof(ocelot_v2_wire_header_t, flight_flags) == 7u);
+    CHECK(offsetof(ocelot_v2_wire_header_t, param_u32) == 8u);
+    CHECK(offsetof(ocelot_v2_wire_header_t, payload_bytes) == 12u);
+    CHECK(offsetof(ocelot_v2_wire_header_t, sender_count) == 16u);
+    CHECK(offsetof(ocelot_v2_wire_header_t, g32) == 24u);
+    CHECK(offsetof(ocelot_v2_wire_header_t, session_tag32) == 28u);
+    CHECK(offsetof(ocelot_v2_wire_header_t, vtc_lo) == 32u);
+    CHECK(offsetof(ocelot_v2_wire_header_t, vtc_hi) == 40u);
+
+    CHECK(offsetof(ocelot_v2_wire_req_t, magic) == 0u);
+    CHECK(offsetof(ocelot_v2_wire_req_t, profile_id) == 4u);
+    CHECK(offsetof(ocelot_v2_wire_req_t, req_flags) == 5u);
+    CHECK(offsetof(ocelot_v2_wire_req_t, aux_u16) == 6u);
+    CHECK(offsetof(ocelot_v2_wire_req_t, req_param_u32) == 8u);
+    CHECK(offsetof(ocelot_v2_wire_req_t, req_mac32) == 12u);
+    CHECK(offsetof(ocelot_v2_wire_req_t, r_e) == 16u);
+
+    v2_ptrs[0]  = (const void *)(uintptr_t)&ocelot_v2_config_init;
+    v2_ptrs[1]  = (const void *)(uintptr_t)&ocelot_v2_encoder_workspace_bytes;
+    v2_ptrs[2]  = (const void *)(uintptr_t)&ocelot_v2_encoder_mt_scratch_bytes;
+    v2_ptrs[3]  = (const void *)(uintptr_t)&ocelot_v2_decoder_workspace_bytes;
+    v2_ptrs[4]  = (const void *)(uintptr_t)&ocelot_v2_frame_bytes_bound;
+    v2_ptrs[5]  = (const void *)(uintptr_t)&ocelot_v2_encoder_init;
+    v2_ptrs[6]  = (const void *)(uintptr_t)&ocelot_v2_encoder_reset;
+    v2_ptrs[7]  = (const void *)(uintptr_t)&ocelot_v2_encoder_ingest_batch;
+    v2_ptrs[8]  = (const void *)(uintptr_t)&ocelot_v2_encoder_ingest_batch_mt;
+    v2_ptrs[9]  = (const void *)(uintptr_t)&ocelot_v2_encoder_merge_partial;
+    v2_ptrs[10] = (const void *)(uintptr_t)&ocelot_v2_encoder_emit_flight1;
+    v2_ptrs[11] = (const void *)(uintptr_t)&ocelot_v2_encoder_respond;
+    v2_ptrs[12] = (const void *)(uintptr_t)&ocelot_v2_decoder_init;
+    v2_ptrs[13] = (const void *)(uintptr_t)&ocelot_v2_decoder_reset;
+    v2_ptrs[14] = (const void *)(uintptr_t)&ocelot_v2_decoder_set_lookup;
+    v2_ptrs[15] = (const void *)(uintptr_t)&ocelot_v2_decoder_ingest_local_batch;
+    v2_ptrs[16] = (const void *)(uintptr_t)&ocelot_v2_decoder_process_frame;
+    v2_ptrs[17] = (const void *)(uintptr_t)&ocelot_v2_decoder_diff_counts;
+    v2_ptrs[18] = (const void *)(uintptr_t)&ocelot_v2_decoder_extract_diff;
+    v2_ptrs[19] = (const void *)(uintptr_t)&ocelot_v2_wire_header_decode;
+    for (i = 0u; i < 20u; ++i) {
+        CHECK(v2_ptrs[i] != NULL);
+    }
+
+    /* Config validation & negative checks */
+    CHECK(ocelot_v2_config_init(NULL, sizeof(v2_cfg)) == OCELOT_INVALID_INPUT);
+    CHECK(ocelot_v2_config_init(&v2_cfg, 64u) == OCELOT_INVALID_SIZE);
+    CHECK(ocelot_v2_config_init(&v2_cfg, sizeof(v2_cfg)) == OCELOT_OK);
+    CHECK(v2_cfg.struct_bytes == 128u && v2_cfg.api_version == OCELOT_V2_API_VERSION);
+
+    {
+        ocelot_v2_config_t bad_cfg = v2_cfg;
+        bad_cfg.reserved0 = 1u;
+        CHECK(ocelot_v2_encoder_workspace_bytes(&bad_cfg, &enc_ws) == OCELOT_RESERVED_NONZERO);
+        bad_cfg = v2_cfg;
+        bad_cfg.flags = 0x8000u;
+        CHECK(ocelot_v2_encoder_workspace_bytes(&bad_cfg, &enc_ws) == OCELOT_UNSUPPORTED_FLAGS);
+        bad_cfg = v2_cfg;
+        bad_cfg.profile = 0x99u;
+        CHECK(ocelot_v2_encoder_workspace_bytes(&bad_cfg, &enc_ws) == OCELOT_UNSUPPORTED_PROFILE);
+    }
+
+    /* 7. End-to-end C99 2-Flight SLPB-8 (with MT ingest, bad-pool rollback, merge_partial, wire header decode) */
+    v2_cfg.profile = (uint32_t)OCELOT_V2_PROFILE_SLPB8;
+    v2_cfg.flags = OCELOT_V2_FLAG_JR_IRS | OCELOT_V2_FLAG_TWO_FLIGHT;
+    v2_cfg.key_bytes = 8u;
+    v2_cfg.max_keys = 128u;
+    v2_cfg.max_diff = 128u;
+    v2_cfg.exporter_bytes = 32u;
+    v2_cfg.session_id[0] = 0x77u;
+    v2_cfg.channel_exporter[0] = 0xA5u;
+
+    CHECK(ocelot_v2_encoder_workspace_bytes(&v2_cfg, &enc_ws) == OCELOT_OK);
+    CHECK(ocelot_v2_encoder_mt_scratch_bytes(&v2_cfg, 2u, &mt_ws) == OCELOT_OK);
+    CHECK(ocelot_v2_decoder_workspace_bytes(&v2_cfg, &dec_ws) == OCELOT_OK);
+    CHECK(ocelot_v2_frame_bytes_bound(&v2_cfg, &fb) == OCELOT_OK);
+
+    enc_raw  = malloc(enc_ws + 128u);
+    enc2_raw = malloc(enc_ws + 128u);
+    dec_raw  = malloc(dec_ws + 128u);
+    mt_raw   = malloc(mt_ws + 128u);
+    f1       = (uint8_t *)malloc(fb);
+    f2       = (uint8_t *)malloc(fb);
+    CHECK(enc_raw && enc2_raw && dec_raw && mt_raw && f1 && f2);
+    enc_arena  = (uint8_t *)(((uintptr_t)enc_raw + 63u) & ~(uintptr_t)63u);
+    enc2_arena = (uint8_t *)(((uintptr_t)enc2_raw + 63u) & ~(uintptr_t)63u);
+    dec_arena  = (uint8_t *)(((uintptr_t)dec_raw + 63u) & ~(uintptr_t)63u);
+    mt_arena   = (uint8_t *)(((uintptr_t)mt_raw + 63u) & ~(uintptr_t)63u);
+
+    {
+        ocelot_v2_encoder_t *enc = NULL, *enc2 = NULL;
+        ocelot_v2_decoder_t *dec = NULL;
+        uint64_t shared_k[40], rem_extra[18], loc_extra[12];
+        uint64_t out_rem[32], out_loc[32];
+        size_t f1_len = 0u, req_len = 0u, f2_len = 0u, rem_n = 0u, loc_n = 0u;
+        ocelot_v2_wire_header_t v2_wh, v2_wh_sentinel;
+        ocelot_status_t st;
+
+        /* Unaligned arena must fail closed */
+        CHECK(ocelot_v2_encoder_init(&v2_cfg, enc_arena + 8u, enc_ws, &enc) == OCELOT_UNALIGNED_ARENA);
+
+        CHECK(ocelot_v2_encoder_init(&v2_cfg, enc_arena, enc_ws, &enc) == OCELOT_OK);
+        CHECK(ocelot_v2_encoder_init(&v2_cfg, enc2_arena, enc_ws, &enc2) == OCELOT_OK);
+        CHECK(ocelot_v2_decoder_init(&v2_cfg, dec_arena, dec_ws, &dec) == OCELOT_OK);
+
+        for (i = 0u; i < 40u; ++i) shared_k[i] = 0x100000ULL + (uint64_t)i * 17ULL;
+        for (i = 0u; i < 18u; ++i) rem_extra[i] = 0x900000ULL + (uint64_t)i * 31ULL;
+        for (i = 0u; i < 12u; ++i) loc_extra[i] = 0xB00000ULL + (uint64_t)i * 29ULL;
+
+        /* Bad MT thread pool skipping worker 0 must fail closed with OCELOT_BAD_STATE and 0 partial commit */
+        CHECK(ocelot_v2_encoder_ingest_batch_mt(
+            enc, shared_k, 40u, 2u, c99_bad_skip_pool, NULL, mt_arena, mt_ws) == OCELOT_BAD_STATE);
+
+        CHECK(ocelot_v2_encoder_ingest_batch_mt(
+            enc, shared_k, 40u, 2u, c99_sync_pool, NULL, mt_arena, mt_ws) == OCELOT_OK);
+        CHECK(ocelot_v2_encoder_ingest_batch(enc2, rem_extra, 18u) == OCELOT_OK);
+        CHECK(ocelot_v2_encoder_merge_partial(enc, enc2) == OCELOT_OK);
+
+        CHECK(ocelot_v2_decoder_ingest_local_batch(dec, shared_k, 40u) == OCELOT_OK);
+        CHECK(ocelot_v2_decoder_ingest_local_batch(dec, loc_extra, 12u) == OCELOT_OK);
+
+        CHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1, fb, &f1_len) == OCELOT_OK);
+        CHECK(ocelot_v2_wire_header_decode(f1, f1_len, &v2_wh) == OCELOT_OK);
+        CHECK(v2_wh.magic == OCELOT_V2_WIRE_MAGIC && v2_wh.sender_count == 58u);
+
+        /* Negative wire header decode check with zero-mutation canary */
+        memset(&v2_wh_sentinel, 0x5Au, sizeof(v2_wh_sentinel));
+        v2_wh = v2_wh_sentinel;
+        CHECK(ocelot_v2_wire_header_decode(f1, 12u, &v2_wh) == OCELOT_INCOMPLETE);
+        CHECK(memcmp(&v2_wh, &v2_wh_sentinel, sizeof(v2_wh_sentinel)) == 0);
+
+        st = ocelot_v2_decoder_process_frame(dec, f1, f1_len, req, sizeof(req), &req_len);
+        if (st == OCELOT_NEED_MORE) {
+            CHECK(req_len == 16u || req_len == 32u);
+            CHECK(ocelot_v2_encoder_respond(enc, req, req_len, f2, fb, &f2_len) == OCELOT_OK);
+            CHECK(ocelot_v2_decoder_process_frame(dec, f2, f2_len, NULL, 0u, NULL) == OCELOT_OK);
+        } else {
+            CHECK(st == OCELOT_OK);
+        }
+
+        CHECK(ocelot_v2_decoder_diff_counts(dec, &rem_n, &loc_n) == OCELOT_OK);
+        CHECK(rem_n == 18u && loc_n == 12u);
+        CHECK(ocelot_v2_decoder_extract_diff(dec, out_rem, 32u, out_loc, 32u) == OCELOT_OK);
+
+        CHECK(ocelot_v2_encoder_reset(enc, NULL) == OCELOT_OK);
+        CHECK(ocelot_v2_decoder_reset(dec, NULL) == OCELOT_OK);
+    }
+
+    free(enc_raw);
+    free(enc2_raw);
+    free(dec_raw);
+    free(mt_raw);
+    free(f1);
+    free(f2);
+
+    /* 8. End-to-end C99 T5C_LOOKUP32 cold-DB callback reconciliation (stateless max_keys=0 decoder) */
+    {
+        ocelot_v2_config_t t5_cfg;
+        uint8_t local_db[24 * 32], remote_set[26 * 32];
+        uint8_t out_rem32[16 * 32], out_loc32[16 * 32];
+        struct c99_t5c_db db_ctx;
+        void *t5_eraw = NULL, *t5_draw = NULL;
+        uint8_t *t5_ea = NULL, *t5_da = NULL, *t5_f = NULL;
+        ocelot_v2_encoder_t *t5_enc = NULL;
+        ocelot_v2_decoder_t *t5_dec = NULL;
+        size_t t5_ews = 0u, t5_dws = 0u, t5_fb = 0u, t5_flen = 0u, rn = 0u, ln = 0u;
+
+        CHECK(ocelot_v2_config_init(&t5_cfg, sizeof(t5_cfg)) == OCELOT_OK);
+        t5_cfg.profile = (uint32_t)OCELOT_V2_PROFILE_T5C_LOOKUP32;
+        t5_cfg.flags = OCELOT_V2_FLAG_JR_IRS;
+        t5_cfg.key_bytes = 32u;
+        t5_cfg.max_keys = 0u; /* stateless cold-DB lookup mode! */
+        t5_cfg.max_diff = 32u;
+        t5_cfg.session_id[0] = 0x33u;
+
+        for (i = 0u; i < 20u; ++i) {
+            uint64_t w0 = 0x550000ULL + (uint64_t)i * 13ULL;
+            memset(local_db + i * 32u, (int)(0x20u + i), 32u);
+            memcpy(local_db + i * 32u, &w0, 8u);
+            memcpy(remote_set + i * 32u, local_db + i * 32u, 32u);
+        }
+        for (i = 20u; i < 24u; ++i) {
+            uint64_t w0 = 0x770000ULL + (uint64_t)i * 19ULL;
+            memset(local_db + i * 32u, (int)(0x60u + i), 32u);
+            memcpy(local_db + i * 32u, &w0, 8u);
+        }
+        for (i = 20u; i < 26u; ++i) {
+            uint64_t w0 = 0x990000ULL + (uint64_t)i * 23ULL;
+            memset(remote_set + i * 32u, (int)(0x90u + i), 32u);
+            memcpy(remote_set + i * 32u, &w0, 8u);
+        }
+
+        CHECK(ocelot_v2_encoder_workspace_bytes(&t5_cfg, &t5_ews) == OCELOT_OK);
+        CHECK(ocelot_v2_decoder_workspace_bytes(&t5_cfg, &t5_dws) == OCELOT_OK);
+        CHECK(ocelot_v2_frame_bytes_bound(&t5_cfg, &t5_fb) == OCELOT_OK);
+        t5_eraw = malloc(t5_ews + 128u);
+        t5_draw = malloc(t5_dws + 128u);
+        t5_f    = (uint8_t *)malloc(t5_fb);
+        CHECK(t5_eraw && t5_draw && t5_f);
+        t5_ea = (uint8_t *)(((uintptr_t)t5_eraw + 63u) & ~(uintptr_t)63u);
+        t5_da = (uint8_t *)(((uintptr_t)t5_draw + 63u) & ~(uintptr_t)63u);
+
+        CHECK(ocelot_v2_encoder_init(&t5_cfg, t5_ea, t5_ews, &t5_enc) == OCELOT_OK);
+        CHECK(ocelot_v2_decoder_init(&t5_cfg, t5_da, t5_dws, &t5_dec) == OCELOT_OK);
+
+        db_ctx.keys = local_db;
+        db_ctx.count = 24u;
+        CHECK(ocelot_v2_decoder_set_lookup(t5_dec, c99_t5c_lookup_cb, &db_ctx) == OCELOT_OK);
+
+        CHECK(ocelot_v2_encoder_ingest_batch(t5_enc, remote_set, 26u) == OCELOT_OK);
+        CHECK(ocelot_v2_decoder_ingest_local_batch(t5_dec, local_db, 24u) == OCELOT_OK);
+        CHECK(ocelot_v2_encoder_emit_flight1(t5_enc, OCELOT_V2_TIER_AUTO, t5_f, t5_fb, &t5_flen) == OCELOT_OK);
+        CHECK(ocelot_v2_decoder_process_frame(t5_dec, t5_f, t5_flen, NULL, 0u, NULL) == OCELOT_OK);
+        CHECK(ocelot_v2_decoder_diff_counts(t5_dec, &rn, &ln) == OCELOT_OK);
+        CHECK(rn == 6u && ln == 4u);
+        CHECK(ocelot_v2_decoder_extract_diff(t5_dec, out_rem32, 16u, out_loc32, 16u) == OCELOT_OK);
+
+        free(t5_eraw);
+        free(t5_draw);
+        free(t5_f);
+    }
+
+    return 0;
+}
 
 int main(void) {
     /* 1. Verify exact struct sizes & every field offset across all 3 ABI structs */
@@ -169,6 +484,7 @@ int main(void) {
         CHECK(memcmp(&dec, &sentinel, sizeof(sentinel)) == 0 && bad_hbytes == 777u);
     }
 
-    printf("test_c99_abi: 31/31 OCELOT_1.0 symbols & wire header KATs PASS\n");
+    if (test_ocelot_v2_c99_abi() != 0) return 1;
+    printf("test_c99_abi: 51/51 OCELOT_1.0 + OCELOT_2.0 symbols & wire header KATs PASS\n");
     return 0;
 }

@@ -4,3 +4,4 @@ import OcelotBounds.Peeling
 import OcelotBounds.BchPairCell
 import OcelotBounds.PinSketch
 import OcelotBounds.Summary
+import OcelotBounds.V2SlpbSrIrs

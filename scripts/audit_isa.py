@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 # ============================================================================
-# 1. Frozen 31-Symbol OCELOT_1.0 C99 ABI Manifest (Zero Drift Allowed)
+# 1. Frozen 31-Symbol OCELOT_1.0 + 20-Symbol OCELOT_2.0 C99 ABI Manifest (51 Total)
 # ============================================================================
 
 EXPECTED_ELF_VERSION_NODE = "OCELOT_1.0"
-EXPECTED_DEFAULT_VERSION_SUFFIX = f"@@{EXPECTED_ELF_VERSION_NODE}"
+EXPECTED_ELF_V2_VERSION_NODE = "OCELOT_2.0"
+EXPECTED_ELF_VERSION_NODES: Tuple[str, ...] = (EXPECTED_ELF_VERSION_NODE, EXPECTED_ELF_V2_VERSION_NODE)
 
 FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = frozenset({
     # Version, Diagnostics & Config (5)
@@ -62,8 +63,42 @@ FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = frozenset({
     "ocelot_frame_bytes_bound",
 })
 
+FROZEN_OCELOT_2_0_EXPORTS: FrozenSet[str] = frozenset({
+    # OCELOT_2.0 Config & Arena Sizing (5)
+    "ocelot_v2_config_init",
+    "ocelot_v2_encoder_workspace_bytes",
+    "ocelot_v2_encoder_mt_scratch_bytes",
+    "ocelot_v2_decoder_workspace_bytes",
+    "ocelot_v2_frame_bytes_bound",
+    # OCELOT_2.0 Encoder & 2-Flight Responder (7)
+    "ocelot_v2_encoder_init",
+    "ocelot_v2_encoder_reset",
+    "ocelot_v2_encoder_ingest_batch",
+    "ocelot_v2_encoder_ingest_batch_mt",
+    "ocelot_v2_encoder_merge_partial",
+    "ocelot_v2_encoder_emit_flight1",
+    "ocelot_v2_encoder_respond",
+    # OCELOT_2.0 Decoder, Cold-DB Lookup & Wire Header (8)
+    "ocelot_v2_decoder_init",
+    "ocelot_v2_decoder_reset",
+    "ocelot_v2_decoder_set_lookup",
+    "ocelot_v2_decoder_ingest_local_batch",
+    "ocelot_v2_decoder_process_frame",
+    "ocelot_v2_decoder_diff_counts",
+    "ocelot_v2_decoder_extract_diff",
+    "ocelot_v2_wire_header_decode",
+})
+
+FROZEN_ALL_OCELOT_EXPORTS: FrozenSet[str] = FROZEN_OCELOT_1_0_EXPORTS | FROZEN_OCELOT_2_0_EXPORTS
+EXPECTED_SYMBOL_VERSIONS: Dict[str, str] = {
+    **{s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_1_0_EXPORTS},
+    **{s: EXPECTED_ELF_V2_VERSION_NODE for s in FROZEN_OCELOT_2_0_EXPORTS},
+}
+
 if len(FROZEN_OCELOT_1_0_EXPORTS) != 31:
     raise RuntimeError(f"Corrupted FROZEN_OCELOT_1_0_EXPORTS count: {len(FROZEN_OCELOT_1_0_EXPORTS)}")
+if len(FROZEN_OCELOT_2_0_EXPORTS) != 20 or len(FROZEN_ALL_OCELOT_EXPORTS) != 51:
+    raise RuntimeError(f"Corrupted FROZEN_OCELOT_2_0_EXPORTS count: {len(FROZEN_OCELOT_2_0_EXPORTS)}")
 
 # ============================================================================
 # 2. Per-ISA Disassembly Patterns (x86-64, ARM64 v8.0 & PMULL, WASM SIMD128)
@@ -119,8 +154,8 @@ FORBIDDEN_SSSE3_EXTRA_MNEM = re.compile(
 )
 
 FORBIDDEN_GFNI_MNEMONIC = re.compile(r"^v?gf2p8[a-z0-9]*$")
-# Pure-binary Ocelot uses ONLY vgf2p8affineqb (for H_AS 8x8 GF(2) bit-panels) — ZERO GF(2^8) mul/inv!
-FORBIDDEN_GF8_GFNI_MNEMONIC = re.compile(r"^v?gf2p8(?:mulb|affineinvqb)$")
+# GFNI tiers allow v?gf2p8affineqb (GF(2) 8x8 bit-panels) and v?gf2p8mulb (OCELOT_2.0 GF(2^8) 0x11B); inverse S-box v?gf2p8affineinvqb is forbidden everywhere.
+FORBIDDEN_GF8_GFNI_MNEMONIC = re.compile(r"^v?gf2p8affineinvqb$")
 FORBIDDEN_AES_ANY_MNEM = re.compile(r"^v?aes[a-z0-9]*$")
 FORBIDDEN_FMA_MNEM = re.compile(r"^vfn?m(?:add|sub)(?:add|sub)?(?:132|213|231)?[ps][sd]$")
 FORBIDDEN_F16C_MNEM = re.compile(r"^vcvt(?:ph2ps|ps2ph)$")
@@ -489,12 +524,12 @@ def scan_avx512_hot_loop_zmm_spills(
 
 
 def audit_pure_binary_gfni(label: str, fn_mnemonics: Dict[str, List[str]]) -> List[str]:
-    """Pure-binary Ocelot forbids GF(2^8) mul/inv GFNI instructions (only vgf2p8affineqb allowed)."""
+    """GFNI tiers allow only v?gf2p8affineqb and v?gf2p8mulb (v?gf2p8affineinvqb is forbidden)."""
     errors: List[str] = []
     for fn, mnems in fn_mnemonics.items():
         bad = next((m for m in mnems if FORBIDDEN_GF8_GFNI_MNEMONIC.match(m)), None)
         if bad:
-            errors.append(f"{label}:{fn}: forbidden GF(2^8) GFNI instruction '{bad}' in pure-binary Ocelot")
+            errors.append(f"{label}:{fn}: forbidden GFNI inverse instruction '{bad}'")
     return errors
 
 
@@ -1074,33 +1109,49 @@ def audit_hooks_off_symbols(artifacts: Iterable[Path]) -> Tuple[int, List[str]]:
 # 6. Frozen 31-Symbol OCELOT_1.0 Shared-Library & Header/Map ABI Verification
 # ============================================================================
 
-def parse_expected_map_symbols(map_path: Path) -> Tuple[Set[str], List[str]]:
+def parse_expected_map_versioned_symbols(map_path: Path) -> Tuple[Dict[str, Set[str]], List[str]]:
     errors: List[str] = []
     text = map_path.read_text(encoding="utf-8")
-    blk_m = re.search(r"OCELOT_1\.0\s*\{([^}]*)\}", text, re.S)
-    if not blk_m:
-        return set(), [f"{map_path}: missing OCELOT_1.0 version block"]
-    syms: Set[str] = set()
-    in_global = False
-    for raw in blk_m.group(1).splitlines():
-        s = raw.split("#", 1)[0].strip()
-        if not s:
+    by_ver: Dict[str, Set[str]] = {}
+    for vnode, tail_re in (
+        (EXPECTED_ELF_VERSION_NODE, r"OCELOT_1\.0\s*\{([^}]*)\}\s*;"),
+        (EXPECTED_ELF_V2_VERSION_NODE, r"OCELOT_2\.0\s*\{([^}]*)\}\s*OCELOT_1\.0\s*;"),
+    ):
+        blk_m = re.search(tail_re, text, re.S)
+        if not blk_m:
+            errors.append(f"{map_path}: missing or malformed {vnode} version block")
+            by_ver[vnode] = set()
             continue
-        if s == "global:":
-            in_global = True
-            continue
-        if s == "local:":
-            in_global = False
-            continue
-        if in_global:
-            if "*" in s or "?" in s:
-                errors.append(f"{map_path}: forbidden wildcard in global section: '{s}'")
+        syms: Set[str] = set()
+        in_global = False
+        for raw in blk_m.group(1).splitlines():
+            s = raw.split("#", 1)[0].strip()
+            if not s:
                 continue
-            if s.endswith(";"):
-                name = s[:-1].strip()
-                if name:
-                    syms.add(name)
-    return syms, errors
+            if s == "global:":
+                in_global = True
+                continue
+            if s == "local:":
+                in_global = False
+                continue
+            if in_global:
+                if "*" in s or "?" in s:
+                    errors.append(f"{map_path}: forbidden wildcard in {vnode} global section: '{s}'")
+                    continue
+                if s.endswith(";"):
+                    name = s[:-1].strip()
+                    if name:
+                        syms.add(name)
+        by_ver[vnode] = syms
+    return by_ver, errors
+
+
+def parse_expected_map_symbols(map_path: Path) -> Tuple[Set[str], List[str]]:
+    by_ver, errors = parse_expected_map_versioned_symbols(map_path)
+    merged: Set[str] = set()
+    for sset in by_ver.values():
+        merged |= sset
+    return merged, errors
 
 
 def parse_header_c_exports(header_path: Path) -> Set[str]:
@@ -1176,24 +1227,32 @@ def parse_shared_readelf(
                     )
 
     version_errors: List[str] = []
-    expected_ver_idx: Optional[int] = None
+    ver_idx_by_node: Dict[str, int] = {}
     if not saw_verdef:
         version_errors.append("missing ELF '.gnu.version_d' section")
     if not saw_versym:
         version_errors.append("missing ELF '.gnu.version' section")
 
-    matching_verdefs = [
-        (idx, flags)
-        for idx, flags in verdefs.get(EXPECTED_ELF_VERSION_NODE, [])
-        if flags != "BASE" and idx >= 2
-    ]
-    if len(matching_verdefs) == 1:
-        expected_ver_idx = matching_verdefs[0][0]
-    else:
-        version_errors.append(
-            f"expected unique non-BASE '.gnu.version_d' entry for '{EXPECTED_ELF_VERSION_NODE}' "
-            f"(index >= 2), found {matching_verdefs}"
-        )
+    for vnode in EXPECTED_ELF_VERSION_NODES:
+        matching_verdefs = [
+            (idx, flags)
+            for idx, flags in verdefs.get(vnode, [])
+            if flags != "BASE" and idx >= 2
+        ]
+        if len(matching_verdefs) == 1:
+            ver_idx_by_node[vnode] = matching_verdefs[0][0]
+        else:
+            version_errors.append(
+                f"expected unique non-BASE '.gnu.version_d' entry for '{vnode}' "
+                f"(index >= 2), found {matching_verdefs}"
+            )
+    if len(set(ver_idx_by_node.values())) != len(ver_idx_by_node):
+        version_errors.append(f"colliding '.gnu.version_d' indices across version nodes: {ver_idx_by_node}")
+
+    allowed_abs_markers: Dict[str, str] = {}
+    for vnode in EXPECTED_ELF_VERSION_NODES:
+        allowed_abs_markers[vnode] = vnode
+        allowed_abs_markers[f"{vnode}@@{vnode}"] = vnode
 
     defined_ocelot: Set[str] = set()
     non_ocelot: List[str] = []
@@ -1225,33 +1284,36 @@ def parse_shared_readelf(
         if sym_type in LINKER_DATA_READELF_TYPES and raw_name in IGNORED_LINKER_DATA_DYNSYMS:
             continue
 
-        # Accept the ELF version definition marker symbol ONLY as OBJECT GLOBAL DEFAULT ABS OCELOT_1.0
+        # Accept ELF version definition marker symbols ONLY as OBJECT GLOBAL DEFAULT ABS OCELOT_1.0 / OCELOT_2.0
         if (
             ndx == "ABS"
             and sym_type == "OBJECT"
             and bind == "GLOBAL"
             and vis == "DEFAULT"
-            and raw_name in (
-                EXPECTED_ELF_VERSION_NODE,
-                f"{EXPECTED_ELF_VERSION_NODE}{EXPECTED_DEFAULT_VERSION_SUFFIX}",
-            )
+            and raw_name in allowed_abs_markers
         ):
+            vnode = allowed_abs_markers[raw_name]
+            exp_vidx = ver_idx_by_node.get(vnode)
             vs = versym.get(sym_num)
-            if expected_ver_idx is not None and vs is not None:
-                if vs[1] or vs[0] not in (1, expected_ver_idx):
+            if exp_vidx is not None and vs is not None:
+                if vs[1] or vs[0] not in (1, exp_vidx):
                     non_ocelot.append(f"{sym_type} {bind} {vis} {ndx} {raw_name} [versym={vs}]")
             continue
 
-        # Every exported API symbol must be FUNC GLOBAL DEFAULT with numeric section index and @@OCELOT_1.0
-        if raw_name.endswith(EXPECTED_DEFAULT_VERSION_SUFFIX):
-            base = raw_name[: -len(EXPECTED_DEFAULT_VERSION_SUFFIX)]
+        # Every exported API symbol must be FUNC GLOBAL DEFAULT with numeric section index and exact @@OCELOT_{1.0,2.0}
+        if "@@" in raw_name:
+            base, vtag = raw_name.split("@@", 1)
+            exp_vnode = EXPECTED_SYMBOL_VERSIONS.get(base)
+            exp_vidx = ver_idx_by_node.get(exp_vnode) if exp_vnode else None
             vs = versym.get(sym_num)
             versym_ok = (
-                expected_ver_idx is not None
+                exp_vnode is not None
+                and vtag == exp_vnode
+                and exp_vidx is not None
                 and vs is not None
-                and vs[0] == expected_ver_idx
+                and vs[0] == exp_vidx
                 and not vs[1]
-                and vs[2] == EXPECTED_ELF_VERSION_NODE
+                and vs[2] == exp_vnode
             )
             if (
                 base.startswith("ocelot_")
@@ -1267,7 +1329,7 @@ def parse_shared_readelf(
         else:
             non_ocelot.append(f"{sym_type} {bind} {vis} {ndx} {raw_name}")
 
-    has_valid_verdef = (expected_ver_idx is not None) and not version_errors
+    has_valid_verdef = (len(ver_idx_by_node) == len(EXPECTED_ELF_VERSION_NODES)) and not version_errors
     return defined_ocelot, non_ocelot, sorted(set(bad_undef)), has_valid_verdef, version_errors
 
 
@@ -1282,21 +1344,29 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     if not hdr_path.is_file():
         return 0, [f"Missing public header {hdr_path}"]
 
-    exp_map, map_errs = parse_expected_map_symbols(map_path)
+    by_ver, map_errs = parse_expected_map_versioned_symbols(map_path)
     errors.extend(map_errs)
-    if exp_map != FROZEN_OCELOT_1_0_EXPORTS:
+    if by_ver.get(EXPECTED_ELF_VERSION_NODE) != FROZEN_OCELOT_1_0_EXPORTS:
+        got1 = by_ver.get(EXPECTED_ELF_VERSION_NODE, set())
         errors.append(
             f"{map_path}: OCELOT_1.0 manifest drift vs frozen 31-symbol ABI! "
-            f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - exp_map)}, "
-            f"extra={sorted(exp_map - FROZEN_OCELOT_1_0_EXPORTS)}"
+            f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - got1)}, "
+            f"extra={sorted(got1 - FROZEN_OCELOT_1_0_EXPORTS)}"
+        )
+    if by_ver.get(EXPECTED_ELF_V2_VERSION_NODE) != FROZEN_OCELOT_2_0_EXPORTS:
+        got2 = by_ver.get(EXPECTED_ELF_V2_VERSION_NODE, set())
+        errors.append(
+            f"{map_path}: OCELOT_2.0 manifest drift vs frozen 20-symbol ABI! "
+            f"missing={sorted(FROZEN_OCELOT_2_0_EXPORTS - got2)}, "
+            f"extra={sorted(got2 - FROZEN_OCELOT_2_0_EXPORTS)}"
         )
 
     hdr_syms = parse_header_c_exports(hdr_path)
-    if hdr_syms != FROZEN_OCELOT_1_0_EXPORTS:
+    if hdr_syms != FROZEN_ALL_OCELOT_EXPORTS:
         errors.append(
-            f"{hdr_path}: OCELOT_1.0 header drift vs frozen 31-symbol ABI! "
-            f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - hdr_syms)}, "
-            f"extra={sorted(hdr_syms - FROZEN_OCELOT_1_0_EXPORTS)}"
+            f"{hdr_path}: header drift vs frozen 51-symbol (31 OCELOT_1.0 + 20 OCELOT_2.0) ABI! "
+            f"missing={sorted(FROZEN_ALL_OCELOT_EXPORTS - hdr_syms)}, "
+            f"extra={sorted(hdr_syms - FROZEN_ALL_OCELOT_EXPORTS)}"
         )
 
     raw_magic = so_path.read_bytes()[:4]
@@ -1306,10 +1376,10 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
         res = subprocess.run([nm_bin, "-gU", str(so_path)], check=True, capture_output=True, text=True)
         got_all, mo_errs = parse_macho_nm_exports(res.stdout)
         errors.extend(f"{so_path}: {e}" for e in mo_errs)
-        if got_all != FROZEN_OCELOT_1_0_EXPORTS:
+        if got_all != FROZEN_ALL_OCELOT_EXPORTS:
             errors.append(
-                f"{so_path}: Mach-O export mismatch: missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - got_all)}, "
-                f"extra={sorted(got_all - FROZEN_OCELOT_1_0_EXPORTS)}"
+                f"{so_path}: Mach-O export mismatch: missing={sorted(FROZEN_ALL_OCELOT_EXPORTS - got_all)}, "
+                f"extra={sorted(got_all - FROZEN_ALL_OCELOT_EXPORTS)}"
             )
         return len(got_all), errors
 
@@ -1322,16 +1392,16 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     for ve in ver_errs:
         errors.append(f"{so_path}: ELF version metadata error: {ve}")
     if not has_verdef and not ver_errs:
-        errors.append(f"{so_path}: missing valid {EXPECTED_ELF_VERSION_NODE} version definition")
+        errors.append(f"{so_path}: missing valid OCELOT_1.0 / OCELOT_2.0 version definitions")
     if non_ocelot:
         errors.append(f"{so_path}: unexpected/malformed dynamic exports: {non_ocelot[:8]}")
     if bad_undef:
         errors.append(f"{so_path}: forbidden undefined C++ runtime imports: {bad_undef}")
-    if got_syms != FROZEN_OCELOT_1_0_EXPORTS:
+    if got_syms != FROZEN_ALL_OCELOT_EXPORTS:
         errors.append(
-            f"{so_path}: OCELOT_1.0 symbol set mismatch: "
-            f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - got_syms)}, "
-            f"extra={sorted(got_syms - FROZEN_OCELOT_1_0_EXPORTS)}"
+            f"{so_path}: OCELOT_1.0/2.0 symbol set mismatch: "
+            f"missing={sorted(FROZEN_ALL_OCELOT_EXPORTS - got_syms)}, "
+            f"extra={sorted(got_syms - FROZEN_ALL_OCELOT_EXPORTS)}"
         )
     return len(got_syms), errors
 
@@ -1734,8 +1804,16 @@ def run_selftest() -> None:
            "AVX2_GFNI falsely rejected 256b vgf2p8affineqb")
     expect(check_x86_single_insn("AVX2_GFNI", "vaesenc", "vaesenc %ymm1, %ymm0, %ymm0", "c4 e2 7d dc c1") is None,
            "AVX2_GFNI falsely rejected 256b vaesenc")
-    expect(check_x86_single_insn("AVX2_GFNI", "vgf2p8mulb", "vgf2p8mulb %ymm1, %ymm0, %ymm2", "c4 e2 7d cf d1") is not None,
-           "AVX2_GFNI missed forbidden GF(2^8) vgf2p8mulb")
+    expect(check_x86_single_insn("AVX2_GFNI", "vgf2p8mulb", "vgf2p8mulb %ymm1, %ymm0, %ymm2", "c4 e2 7d cf d1") is None,
+           "AVX2_GFNI falsely rejected 256b vgf2p8mulb")
+    expect(check_x86_single_insn("AVX2_GFNI", "vgf2p8affineinvqb", "vgf2p8affineinvqb $0x0, %ymm1, %ymm0, %ymm2", "c4 e3 fd cf d1 00") is not None,
+           "AVX2_GFNI missed forbidden vgf2p8affineinvqb")
+    expect(check_x86_single_insn("AVX2", "vgf2p8mulb", "vgf2p8mulb %ymm1, %ymm0, %ymm2", "c4 e2 7d cf d1") is not None,
+           "AVX2 missed GFNI vgf2p8mulb leak")
+    expect(check_x86_single_insn("AVX512", "vgf2p8mulb", "vgf2p8mulb %zmm1, %zmm0, %zmm2", "62 f2 7d 48 cf d1") is not None,
+           "AVX512 missed GFNI vgf2p8mulb leak")
+    expect(check_x86_single_insn("AVX512_GFNI", "vgf2p8mulb", "vgf2p8mulb %zmm1, %zmm0, %zmm2", "62 f2 7d 48 cf d1") is None,
+           "AVX512_GFNI falsely rejected 512b vgf2p8mulb")
     expect(check_x86_single_insn("AVX2_GFNI", "kmovw", "kmovw %eax, %k1", "c5 f8 92 c8") is not None,
            "AVX2_GFNI missed standalone kmovw")
     expect(check_x86_single_insn("AVX512", "vgf2p8affineqb", "vgf2p8affineqb $0x0, %zmm1, %zmm0, %zmm2", "62 f3 fd 48 ce d1 00") is not None,
@@ -1825,27 +1903,40 @@ def run_selftest() -> None:
     expect(bool(parse_su_text("dyn_unb.su", "src/a.cpp:10:1:void f()\t128\tdynamic,unbounded\n", 12288)), "dynamic,unbounded .su not caught")
     expect(bool(parse_su_text("empty.su", "   \n\n", 12288)), "empty .su not caught")
 
-    # 6. Frozen 31-export ELF readelf --dyn-syms / -V + Mach-O + ocelot.map fixtures
+    # 6. Frozen 51-export (31 @@OCELOT_1.0 + 20 @@OCELOT_2.0) ELF readelf + Mach-O + ocelot.map fixtures
     sorted_31 = sorted(FROZEN_OCELOT_1_0_EXPORTS)
+    sorted_20 = sorted(FROZEN_OCELOT_2_0_EXPORTS)
+    sorted_51 = sorted(FROZEN_ALL_OCELOT_EXPORTS)
     dynsym_lines = ["   0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND "]
     versym_entries = ["0 (*local*)"]
     for idx, s in enumerate(sorted_31, start=1):
         dynsym_lines.append(f"   {idx}: 0000000000001000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_1.0")
-        versym_entries.append(f"2 (OCELOT_1.0)")
+        versym_entries.append("2 (OCELOT_1.0)")
+    for idx, s in enumerate(sorted_20, start=len(sorted_31) + 1):
+        dynsym_lines.append(f"   {idx}: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_2.0")
+        versym_entries.append("3 (OCELOT_2.0)")
     ver_lines = [
-        "Version symbols section '.gnu.version' contains 32 entries:",
+        "Version symbols section '.gnu.version' contains 52 entries:",
         " Addr: 0x0000000000000500  Offset: 0x000500  Link: 4 (.dynsym)",
     ]
     for off in range(0, len(versym_entries), 4):
         ver_lines.append(f"  {off:03x}:   " + "   ".join(versym_entries[off:off + 4]))
     ver_lines.extend([
-        "Version definition section '.gnu.version_d' contains 2 entries:",
+        "Version definition section '.gnu.version_d' contains 3 entries:",
         "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: libocelot.so.1",
         "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: OCELOT_1.0",
+        "  0x0038: Rev: 1  Flags: none  Index: 3  Cnt: 2  Name: OCELOT_2.0",
+        "  0x0054: Parent 1: OCELOT_1.0",
     ])
     got, non_oc, bad_u, ok_vd, v_errs = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(ver_lines))
-    expect(got == FROZEN_OCELOT_1_0_EXPORTS and not non_oc and not bad_u and ok_vd and not v_errs,
-           f"valid 31-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
+    expect(got == FROZEN_ALL_OCELOT_EXPORTS and not non_oc and not bad_u and ok_vd and not v_errs,
+           f"valid 51-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
+
+    # Cross-version symbol tag drift (ocelot_v2_* tagged @@OCELOT_1.0) must fail
+    wrong_ver_dynsym = list(dynsym_lines)
+    wrong_ver_dynsym[-1] = f"   51: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {sorted_20[-1]}@@OCELOT_1.0"
+    _, non_oc_wv, _, _, _ = parse_shared_readelf("\n".join(wrong_ver_dynsym), "\n".join(ver_lines))
+    expect(bool(non_oc_wv), "cross-version @@OCELOT_1.0 tag on OCELOT_2.0 symbol was not rejected")
 
     # Missing verdef must fail
     _, _, _, ok_vd_no, v_errs_no = parse_shared_readelf("\n".join(dynsym_lines), "")
@@ -1853,16 +1944,16 @@ def run_selftest() -> None:
 
     # Hidden @OCELOT_1.0 + forbidden __cxa_throw must fail
     bad_dynsym = "\n".join(dynsym_lines) + (
-        "\n  31: 0000000000002000    16 FUNC    GLOBAL DEFAULT   12 ocelot_extra@OCELOT_1.0"
-        "\n  32: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND __cxa_throw"
+        "\n  52: 0000000000002000    16 FUNC    GLOBAL DEFAULT   12 ocelot_extra@OCELOT_1.0"
+        "\n  53: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND __cxa_throw"
     )
     _, non_oc_b, bad_u_b, _, _ = parse_shared_readelf(bad_dynsym, "\n".join(ver_lines))
     expect(bool(non_oc_b) and "__cxa_throw" in bad_u_b, "hidden export / __cxa_throw not rejected")
 
     # Mach-O nm -gU
-    macho_txt = "\n".join(f"0000000000001000 T _{s}" for s in sorted_31)
+    macho_txt = "\n".join(f"0000000000001000 T _{s}" for s in sorted_51)
     mo_syms, mo_errs = parse_macho_nm_exports(macho_txt)
-    expect(not mo_errs and mo_syms == FROZEN_OCELOT_1_0_EXPORTS, f"Mach-O export parser failed: {mo_errs}")
+    expect(not mo_errs and mo_syms == FROZEN_ALL_OCELOT_EXPORTS, f"Mach-O export parser failed: {mo_errs}")
 
     # ocelot.map wildcard & drift check + @rsp -march=native check
     with tempfile.TemporaryDirectory() as td:
@@ -1956,7 +2047,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_selftest()
 
     ap = argparse.ArgumentParser(
-        description="Audit Ocelot 7-ISA per-TU isolation, .su stack ceiling, Hooks-OFF, linked ELFs & 31-symbol OCELOT_1.0 ABI."
+        description="Audit Ocelot 7-ISA per-TU isolation, .su stack ceiling, Hooks-OFF, linked ELFs & 51-symbol OCELOT_1.0/2.0 ABI."
     )
     ap.add_argument("build_dir_pos", nargs="?", type=Path, help="Optional positional CMake build directory.")
     ap.add_argument("--build-dir", default=None, type=Path, help="CMake build directory.")
@@ -1988,8 +2079,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.selftest_only:
         print(
             "PASS: audit_isa.py 7-ISA (x86-64/ARMv8.0-A/ARM64-PMULL/WASM-SIMD128), EVEX/VEX/opmask, "
-            "ZMM/Q-spill, pure-binary GFNI, .su stack ceiling, linked-ELF, @rsp/-march=native & "
-            "frozen 31-export OCELOT_1.0 ELF/Mach-O ABI self-tests passed."
+            "ZMM/Q-spill, GFNI isolation, .su stack ceiling, linked-ELF, @rsp/-march=native & "
+            "frozen 51-export (31 OCELOT_1.0 + 20 OCELOT_2.0) ELF/Mach-O ABI self-tests passed."
         )
         return 0
 
@@ -2150,13 +2241,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     parts: List[str] = []
     if n_objs > 0:
-        parts.append(f"audited {n_objs} object(s) (0 ISA/VEX/EVEX/opmask leaks, 0 ZMM/Q spills, 0 GF8 GFNI, 0 .init_array/COMDAT/weak-FUNC, .su <= {args.max_stack_bytes} B)")
+        parts.append(f"audited {n_objs} object(s) (0 ISA/VEX/EVEX/opmask leaks, 0 ZMM/Q spills, 0 non-GFNI/inv leaks, 0 .init_array/COMDAT/weak-FUNC, .su <= {args.max_stack_bytes} B)")
     if verified_cc:
         parts.append("compile_commands verified (-fno-exceptions -fno-rtti -fno-lto, 0 -march=native)")
     if verified_hooks > 0:
         parts.append(f"hooks-off verified ({verified_hooks} artifact(s))")
     if verified_shared:
-        parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_OCELOT_1_0_EXPORTS)} @@OCELOT_1.0 exports)")
+        parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_ALL_OCELOT_EXPORTS)} exports: 31 @@OCELOT_1.0 + 20 @@OCELOT_2.0)")
     if verified_linked > 0:
         parts.append(f"linked-ELF per-symbol ISA verified ({verified_linked} binary/binaries)")
 
