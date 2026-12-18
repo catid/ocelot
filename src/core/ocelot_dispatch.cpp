@@ -89,26 +89,19 @@ static uint64_t g_fork_epoch  = 1ULL;
  *      but BEFORE the parent thread stored `kAtforkReady`, libc runs `ocelot_atfork_child_handler()`
  *      in the child, which advances `g_fork_epoch`, clears locks, and publishes `kAtforkReady` (`0` duplicate registrations).
  *   2. If `fork()` fires BEFORE `pthread_atfork` completed in the parent, the registering thread vanishes
- *      and `ocelot_atfork_child_handler` did not run; the child observes `owner_pid != child_pid` (or bounded
- *      wait timeout under PID-namespace reuse), takes over `kAtforkBusy | child_pid`, repairs `g_fork_epoch`
- *      and inherited locks once, and installs `pthread_atfork` with checked `rc == 0`.
+ *      and `ocelot_atfork_child_handler` did not run; the child observes `owner_pid != child_pid`,
+ *      takes over `kAtforkBusy | child_pid` via CAS, repairs `g_fork_epoch` and inherited locks once,
+ *      and installs `pthread_atfork` with CAS-validated publication (`0` live same-process displacement [R5-P1-05]).
  */
 static constexpr uint64_t kAtforkStateMask = 3ULL << 62;
-static constexpr uint64_t kAtforkTagMask   = (1ULL << 62) - 1ULL;
-static constexpr uint64_t kAtforkPidShift  = 31u;
-static constexpr uint64_t kAtforkHalfMask  = (1ULL << 31) - 1ULL;
+static constexpr uint64_t kAtforkPidMask   = (1ULL << 62) - 1ULL;
 static constexpr uint64_t kAtforkBusy      = 1ULL << 62;
 static constexpr uint64_t kAtforkReady     = 2ULL << 62;
 static uint64_t g_atfork_word = 0ULL;
 
-static inline uint64_t current_atfork_owner_tag(uint64_t& out_pid31, uint64_t& out_tid31) noexcept {
-    const uint64_t raw_pid = static_cast<uint64_t>(getpid()) & kAtforkHalfMask;
-    out_pid31 = (raw_pid != 0ULL) ? raw_pid : 1ULL;
-    uint64_t raw_tid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pthread_self()));
-    raw_tid ^= (raw_tid >> 32);
-    raw_tid &= kAtforkHalfMask;
-    out_tid31 = (raw_tid != 0ULL) ? raw_tid : 1ULL;
-    return (out_pid31 << kAtforkPidShift) | out_tid31;
+static inline uint64_t current_atfork_pid_tag() noexcept {
+    const uint64_t raw_pid = static_cast<uint64_t>(getpid()) & kAtforkPidMask;
+    return (raw_pid != 0ULL) ? raw_pid : 1ULL;
 }
 
 static void ocelot_atfork_child_handler() noexcept {
@@ -122,12 +115,8 @@ static bool ensure_atfork_registered() noexcept {
     uint64_t w = __atomic_load_n(&g_atfork_word, __ATOMIC_ACQUIRE);
     if ((w & kAtforkStateMask) == kAtforkReady) return true;
 
-    uint64_t my_pid = 0ULL, my_tid = 0ULL;
-    const uint64_t my_tag = current_atfork_owner_tag(my_pid, my_tid);
-    const uint64_t my_busy = kAtforkBusy | my_tag;
-    /* Track whether THIS thread ever entered kAtforkBusy in this call; if not, seeing owner_tag == my_tag
-     * proves 100% deterministically that kAtforkBusy was inherited across a PID-aliased fork() [R4-P2-03]! */
-    bool self_claimed = false;
+    const uint64_t my_pid = current_atfork_pid_tag();
+    const uint64_t my_busy = kAtforkBusy | my_pid;
 
     for (uint32_t spins = 0u; spins < 500000u; ++spins) {
         w = __atomic_load_n(&g_atfork_word, __ATOMIC_ACQUIRE);
@@ -138,37 +127,40 @@ static bool ensure_atfork_registered() noexcept {
             uint64_t expected = 0ULL;
             if (__atomic_compare_exchange_n(
                     &g_atfork_word, &expected, my_busy, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                self_claimed = true;
                 const int rc = pthread_atfork(nullptr, nullptr, ocelot_atfork_child_handler);
                 if (rc != 0) {
-                    __atomic_store_n(&g_atfork_word, 0ULL, __ATOMIC_RELEASE);
-                    return false;
+                    uint64_t exp_fail = my_busy;
+                    (void)__atomic_compare_exchange_n(
+                        &g_atfork_word, &exp_fail, 0ULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                    return (exp_fail & kAtforkStateMask) == kAtforkReady;
                 }
-                __atomic_store_n(&g_atfork_word, kAtforkReady, __ATOMIC_RELEASE);
+                uint64_t exp_done = my_busy;
+                (void)__atomic_compare_exchange_n(
+                    &g_atfork_word, &exp_done, kAtforkReady, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
                 return true;
             }
             continue;
         }
 
-        const uint64_t owner_tag = w & kAtforkTagMask;
-        const uint64_t owner_pid = (owner_tag >> kAtforkPidShift) & kAtforkHalfMask;
-        const bool same_tag_inherited = (!self_claimed && owner_tag == my_tag);
-        const bool timed_out_aliased_sibling = (spins + 1u == 500000u);
-        if (owner_pid != my_pid || same_tag_inherited || timed_out_aliased_sibling) {
+        const uint64_t owner_pid = w & kAtforkPidMask;
+        if (owner_pid != my_pid) {
             uint64_t expected = w;
             if (__atomic_compare_exchange_n(
                     &g_atfork_word, &expected, my_busy, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                self_claimed = true;
-                /* Missed fork boundary (including PID-namespace aliasing): repair epoch/locks & install idempotent handler */
+                /* Verified process transition across pre-install fork(): repair epoch/locks & install handler */
                 (void)__atomic_add_fetch(&g_fork_epoch, 1ULL, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&g_dispatch_lock_epoch, 0ULL, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_salt_lock_epoch, 0ULL, __ATOMIC_RELEASE);
                 const int rc = pthread_atfork(nullptr, nullptr, ocelot_atfork_child_handler);
                 if (rc != 0) {
-                    __atomic_store_n(&g_atfork_word, 0ULL, __ATOMIC_RELEASE);
-                    return false;
+                    uint64_t exp_fail = my_busy;
+                    (void)__atomic_compare_exchange_n(
+                        &g_atfork_word, &exp_fail, 0ULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                    return (exp_fail & kAtforkStateMask) == kAtforkReady;
                 }
-                __atomic_store_n(&g_atfork_word, kAtforkReady, __ATOMIC_RELEASE);
+                uint64_t exp_done = my_busy;
+                (void)__atomic_compare_exchange_n(
+                    &g_atfork_word, &exp_done, kAtforkReady, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
                 return true;
             }
             continue;

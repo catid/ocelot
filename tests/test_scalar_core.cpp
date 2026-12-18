@@ -3702,39 +3702,46 @@ static void test_r3_613_and_fable_regressions() {
 
 #if defined(OCELOT_HAS_ENTROPY_PID_INTERPOSE)
 static bool waitpid_bounded_ms(pid_t pid, int timeout_ms, int& out_status) noexcept {
-    int elapsed_ms = 0;
-    while (elapsed_ms <= timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
         const pid_t wr = waitpid(pid, &out_status, WNOHANG);
         if (wr == pid) return true;
         if (wr < 0) {
             if (errno == EINTR) continue;
             return false;
         }
+        if (std::chrono::steady_clock::now() >= deadline) break;
         usleep(2000);
-        elapsed_ms += 2;
     }
     (void)kill(pid, SIGKILL);
-    (void)waitpid(pid, &out_status, 0);
+    const auto reap_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    for (;;) {
+        const pid_t wr = waitpid(pid, &out_status, WNOHANG);
+        if (wr == pid || (wr < 0 && errno != EINTR)) break;
+        if (std::chrono::steady_clock::now() >= reap_deadline) break;
+        usleep(1000);
+    }
     return false;
 }
 
 static bool read_full_bounded_ms(int fd, void* dst, size_t nbytes, int timeout_ms) noexcept {
     uint8_t* out = static_cast<uint8_t*>(dst);
     size_t got = 0u;
-    int rem_ms = timeout_ms;
-    while (got < nbytes && rem_ms >= 0) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (got < nbytes) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
         struct pollfd pfd{};
         pfd.fd = fd;
         pfd.events = POLLIN;
-        const int pr = poll(&pfd, 1, (rem_ms > 50) ? 50 : rem_ms);
+        const int wait_slice = (rem > 50) ? 50 : static_cast<int>(rem > 0 ? rem : 1);
+        const int pr = poll(&pfd, 1, wait_slice);
         if (pr < 0) {
             if (errno == EINTR) continue;
             return false;
         }
-        if (pr == 0) {
-            rem_ms -= 50;
-            continue;
-        }
+        if (pr == 0) continue;
         const ssize_t nr = read(fd, out + got, nbytes - got);
         if (nr < 0) {
             if (errno == EINTR) continue;
@@ -4176,11 +4183,63 @@ static void test_r4_613_closure_regressions() {
 }
 
 static void test_r5_atfork_pid_alias_regressions() {
-    /* 1. [R4-P2-03] Pre-install PID-aliasing recovery across fork (both vanished sibling TID & identical PID+TID)!
-     *    Executed FIRST in main() while g_atfork_word == 0 in the parent (parent never calls ocelot here)! */
+    /* 1. [R5-P1-05] Same-process delayed pthread_atfork() concurrency MUST NEVER displace a live
+     *    initializer, reset epoch locks, or clobber kAtforkReady (and pre-install PID-aliased
+     *    vanished initializers fail closed cleanly in bounded time)!
+     *    Executed FIRST in main() while g_atfork_word == 0 in the parent! */
 #if defined(OCELOT_HAS_ENTROPY_PID_INTERPOSE)
     {
-        /* 1a. Vanished sibling thread holding kAtforkBusy pre-install while child getpid() aliases parent PID! */
+        /* 1a. Live Thread A paused in pthread_atfork while same-process Thread B exhausts 500k spins:
+         *     Thread B MUST fail closed without stealing g_atfork_word; once Thread A finishes, Ready holds! */
+        const pid_t pid_conc = fork();
+        TCHECK(pid_conc >= 0);
+        if (pid_conc == 0) {
+            alarm(15);
+            g_test_atfork_paused.store(0, std::memory_order_release);
+            g_test_atfork_release.store(0, std::memory_order_release);
+            g_test_atfork_mode.store(2, std::memory_order_release);
+            std::atomic<int> th_a_done{0};
+            std::atomic<int> th_a_ok{0};
+            std::thread th_a([&]() {
+                uint64_t a = 0ULL, b = 0ULL;
+                const bool ok = ocelot::ocelot_next_local_hash_salt(a, b);
+                th_a_ok.store(ok ? 1 : 0, std::memory_order_release);
+                th_a_done.store(1, std::memory_order_release);
+            });
+            const auto pause_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+            while (g_test_atfork_paused.load(std::memory_order_acquire) == 0 &&
+                   std::chrono::steady_clock::now() < pause_dl) {
+                usleep(1000);
+            }
+            if (g_test_atfork_paused.load(std::memory_order_acquire) == 0) _exit(2);
+
+            /* Disarm mode=2 before Thread B runs so if Thread B mistakenly stole g_atfork_word and called
+             * pthread_atfork, Thread B would wrongly return true instead of failing closed! */
+            g_test_atfork_mode.store(0, std::memory_order_release);
+            std::atomic<int> th_b_while_busy{-1};
+            std::thread th_b([&]() {
+                uint64_t b0 = 0ULL, b1 = 0ULL;
+                const bool ok = ocelot::ocelot_next_local_hash_salt(b0, b1);
+                th_b_while_busy.store(ok ? 1 : 0, std::memory_order_release);
+            });
+            th_b.join();
+            /* Thread B MUST NOT have stolen g_atfork_word from live Thread A! */
+            if (th_b_while_busy.load(std::memory_order_acquire) != 0) _exit(3);
+            if (th_a_done.load(std::memory_order_acquire) != 0) _exit(4);
+
+            /* Release Thread A -> publishes kAtforkReady cleanly via CAS! */
+            g_test_atfork_release.store(1, std::memory_order_release);
+            th_a.join();
+            if (th_a_ok.load(std::memory_order_acquire) != 1) _exit(5);
+
+            uint64_t c0 = 0ULL, c1 = 0ULL;
+            if (!ocelot::ocelot_next_local_hash_salt(c0, c1)) _exit(6);
+            _exit(0);
+        }
+        int cwst = 0;
+        TCHECK(waitpid_bounded_ms(pid_conc, 15000, cwst) && WIFEXITED(cwst) && WEXITSTATUS(cwst) == 0);
+
+        /* 1b. Pre-install PID-aliased vanished sibling fails closed cleanly (OCELOT_BAD_STATE) in bounded time! */
         const pid_t pid_sib = fork();
         TCHECK(pid_sib >= 0);
         if (pid_sib == 0) {
@@ -4197,10 +4256,10 @@ static void test_r5_atfork_pid_alias_regressions() {
                 (void)ocelot::ocelot_next_local_hash_salt(a, b);
                 reg_done.store(1, std::memory_order_release);
             });
-            int waited = 0;
-            while (g_test_atfork_paused.load(std::memory_order_acquire) == 0 && waited < 2000) {
+            const auto pause_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+            while (g_test_atfork_paused.load(std::memory_order_acquire) == 0 &&
+                   std::chrono::steady_clock::now() < pause_dl) {
                 usleep(1000);
-                ++waited;
             }
             if (g_test_atfork_paused.load(std::memory_order_acquire) == 0) _exit(2);
 
@@ -4211,18 +4270,16 @@ static void test_r5_atfork_pid_alias_regressions() {
                 if (static_cast<int>(getpid()) != aliased) _exit(4);
                 g_test_atfork_mode.store(0, std::memory_order_release);
                 g_test_atfork_release.store(1, std::memory_order_release);
-                uint64_t gk0 = 0ULL, gk1 = 0ULL, gk2 = 0ULL, gk3 = 0ULL;
-                /* Must recover via bounded aliased-sibling takeover and transition to permanent kAtforkReady! */
-                if (!ocelot::ocelot_next_local_hash_salt(gk0, gk1)) _exit(5);
-                if (!ocelot::ocelot_next_local_hash_salt(gk2, gk3)) _exit(6);
+                uint64_t gk0 = 0ULL, gk1 = 0ULL;
+                if (ocelot::ocelot_next_local_hash_salt(gk0, gk1)) _exit(5);
                 _exit(0);
             }
             g_test_atfork_mode.store(0, std::memory_order_release);
             g_test_atfork_release.store(1, std::memory_order_release);
-            int jwait = 0;
-            while (reg_done.load(std::memory_order_acquire) == 0 && jwait < 3000) {
+            const auto join_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+            while (reg_done.load(std::memory_order_acquire) == 0 &&
+                   std::chrono::steady_clock::now() < join_dl) {
                 usleep(1000);
-                ++jwait;
             }
             if (reg_done.load(std::memory_order_acquire) == 0) _exit(7);
             reg_th.join();
@@ -4232,41 +4289,6 @@ static void test_r5_atfork_pid_alias_regressions() {
         }
         int swst = 0;
         TCHECK(waitpid_bounded_ms(pid_sib, 15000, swst) && WIFEXITED(swst) && WEXITSTATUS(swst) == 0);
-
-        /* 1b. Same-TID + Same-PID pre-install fork (exact owner_tag == my_tag collision -> immediate spin-0 takeover)! */
-        const pid_t pid_same = fork();
-        TCHECK(pid_same >= 0);
-        if (pid_same == 0) {
-            alarm(15);
-            const int aliased = static_cast<int>(getpid());
-            g_test_aliased_pid.store(aliased, std::memory_order_release);
-            g_test_force_alias_pid.store(1, std::memory_order_release);
-            static int s_hook_err = 0;
-            g_test_atfork_hook = []() {
-                const pid_t gc = fork();
-                if (gc < 0) {
-                    s_hook_err = 1;
-                    return;
-                }
-                if (gc == 0) {
-                    alarm(10);
-                    uint64_t ck0 = 0ULL, ck1 = 0ULL;
-                    const bool ok = ocelot::ocelot_next_local_hash_salt(ck0, ck1);
-                    _exit(ok ? 0 : 9);
-                }
-                int gcw = 0;
-                if (!waitpid_bounded_ms(gc, 10000, gcw) || !WIFEXITED(gcw) || WEXITSTATUS(gcw) != 0) {
-                    s_hook_err = 2;
-                }
-            };
-            g_test_atfork_mode.store(4, std::memory_order_release);
-            uint64_t pk0 = 0ULL, pk1 = 0ULL;
-            const bool pok = ocelot::ocelot_next_local_hash_salt(pk0, pk1);
-            g_test_atfork_hook = nullptr;
-            _exit((pok && s_hook_err == 0) ? 0 : 10);
-        }
-        int twst = 0;
-        TCHECK(waitpid_bounded_ms(pid_same, 15000, twst) && WIFEXITED(twst) && WEXITSTATUS(twst) == 0);
     }
 #endif
 }
@@ -4600,7 +4622,72 @@ static void test_r5_613_closure_regressions() {
         }
     }
 
-    std::puts("[PASS] test_r5_613_closure_regressions (R4-P1-01..02, R4-P2-01..04, R4-Nit-01)");
+    /* 5. [R5-P1-04] Full-receipt 1-cell PAIR3 + PINSKETCH_D32 phantom witness (both stateful max_keys > 0
+     *    and stateless max_keys == 0, direct try_packet0() and paused/completed step_peel -> try_packet0())
+     *    MUST solve via PinSketch on the restored checkpoint with full 128-bit VTC verification! */
+    {
+        const uint64_t rem_A[3] = {
+            0x0000000000354977ULL, 0x497f7d7109cc811eULL, 0xc79455d1d3c7b9c0ULL
+        };
+        const uint64_t loc_B[1] = {0x8eeb28a0da0d429aULL};
+
+        for (uint32_t max_k : {16u, 0u}) {
+            ocelot_config_t ps_cfg{};
+            TCHECK(ocelot_config_init(&ps_cfg, sizeof(ps_cfg)) == OCELOT_OK);
+            ps_cfg.profile = OCELOT_PROFILE_PAIR3_20B;
+            ps_cfg.flags = OCELOT_FLAG_PRF_AES128_MMO | OCELOT_FLAG_PINSKETCH_D32;
+            ps_cfg.key_bytes = 8u;
+            ps_cfg.max_keys = max_k;
+            ps_cfg.max_cells = 1u;
+            ps_cfg.max_diff = 4u;
+            for (uint32_t i = 0u; i < 16u; ++i) ps_cfg.session_id[i] = static_cast<uint8_t>(0xA0u + i);
+
+            size_t pews = 0u, pdws = 0u, pfb = 0u, pw0 = 0u;
+            TCHECK(ocelot_encoder_workspace_bytes(&ps_cfg, &pews) == OCELOT_OK);
+            TCHECK(ocelot_decoder_workspace_bytes(&ps_cfg, &pdws) == OCELOT_OK);
+            TCHECK(ocelot_frame_bytes_bound(OCELOT_PROFILE_PAIR3_20B, ps_cfg.flags, 0u, 1u, &pfb) == OCELOT_OK);
+            AlignedBuf pea(pews), pda(pdws);
+            ocelot_encoder_t* penc = nullptr;
+            ocelot_decoder_t* pdec = nullptr;
+            TCHECK(ocelot_encoder_init(&ps_cfg, pea.ptr, pea.len, &penc) == OCELOT_OK);
+            TCHECK(ocelot_decoder_init(&ps_cfg, pda.ptr, pda.len, &pdec) == OCELOT_OK);
+            TCHECK(ocelot_encoder_ingest_batch(penc, rem_A, 3u) == OCELOT_OK);
+            std::vector<uint8_t> pf0(pfb);
+            TCHECK(ocelot_encoder_emit_cells(penc, 0u, 1u, pf0.data(), pf0.size(), &pw0) == OCELOT_OK);
+
+            /* Test 0 pre-peel steps (direct try_packet0), 1..3 paused step_peel(1) steps, and full step_peel drain! */
+            for (uint32_t pre_steps : {0u, 1u, 2u, 3u, 99u}) {
+                TCHECK(ocelot_decoder_reset(pdec, &ps_cfg, 0) == OCELOT_OK);
+                TCHECK(ocelot_decoder_ingest_local_batch(pdec, loc_B, 1u) == OCELOT_OK);
+                TCHECK(ocelot_decoder_ingest_remote_frame(pdec, pf0.data(), pw0) == OCELOT_OK);
+                if (pre_steps == 99u) {
+                    TCHECK(ocelot_decoder_step_peel(pdec, UINT32_MAX) == OCELOT_EXHAUSTED);
+                    TCHECK(!pdec->saw_unverified_vanish);
+                } else {
+                    for (uint32_t s = 0u; s < pre_steps; ++s) {
+                        const ocelot_status_t pst = ocelot_decoder_step_peel(pdec, 1u);
+                        TCHECK(pst == OCELOT_MORE_WORK || pst == OCELOT_EXHAUSTED);
+                    }
+                    TCHECK(!pdec->saw_unverified_vanish);
+                }
+                TCHECK(ocelot_decoder_try_packet0(pdec) == OCELOT_OK);
+                uint64_t gr[3] = {}, gl[1] = {};
+                TCHECK(ocelot_decoder_extract_diff(pdec, gr, 3u, gl, 1u) == OCELOT_OK);
+                std::sort(gr, gr + 3);
+                TCHECK(std::memcmp(gr, rem_A, sizeof(rem_A)) == 0 && gl[0] == loc_B[0]);
+            }
+
+            /* Tampered VTC control on the 1-cell PAIR3 + PinSketch frame MUST never falsely reconcile! */
+            std::vector<uint8_t> bad_pf0 = pf0;
+            bad_pf0[32] ^= 0x01u;
+            TCHECK(ocelot_decoder_reset(pdec, &ps_cfg, 0) == OCELOT_OK);
+            TCHECK(ocelot_decoder_ingest_local_batch(pdec, loc_B, 1u) == OCELOT_OK);
+            TCHECK(ocelot_decoder_ingest_remote_frame(pdec, bad_pf0.data(), pw0) == OCELOT_OK);
+            TCHECK(ocelot_decoder_try_packet0(pdec) != OCELOT_OK && !pdec->reconciled);
+        }
+    }
+
+    std::puts("[PASS] test_r5_613_closure_regressions (R4-P1-01..02, R4-P2-01..04, R4-Nit-01, R5-P1-04..05)");
 }
 
 int main() {

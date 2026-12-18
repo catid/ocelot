@@ -2434,11 +2434,169 @@ def test_r5_p0_01_02_fork_reclaim_post_join_and_nested_repair_sync_storm():
     assert _py_mt.live_arena_bytes() == base_bytes
     assert _py_mt.live_worker_count() == base_workers
 
+
+def test_r6_p1_01_02_03_spawn_gen_fallback_fork_reset_recovery_and_rejected_fiber_close():
+    """R5-P1-01, R5-P1-02, R5-P1-03, and R5-P2-05:
+    1) R5-P1-01: NativeScratch_new generation mismatch at spawn_gen != cur_gen (mode 10) keeps
+       sync_only=1 without dereferencing NULL p->worker_args and executes MT batches bit-identically.
+    2) R5-P1-02 & R5-P2-05: Cross-thread fork() while Thread A is mid-reset() (mode 5) never leaves
+       a stuck Python _resetting flag in the child — documented reset(keep_keys=False) child recovery
+       succeeds cleanly; pre-exec_reset validation errors leave healthy open handles unpoisoned.
+    3) R5-P1-03: Rejected same-OS-thread fiber close() on Encoder (with reserved _mt_scratch) and
+       Decoder preserves _arena, _handle, _handle_addr, and _mt_scratch so the owning fiber remains
+       100% functional across both C fastpaths and Python metadata-dependent methods."""
+    if _delegate_if_hooks_compiled_out(
+        "test_r6_p1_01_02_03_spawn_gen_fallback_fork_reset_recovery_and_rejected_fiber_close"
+    ):
+        return
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=32,
+        max_diff=16,
+        flags=ocelot.OCELOT_FLAG_PINSKETCH_D32,
+        session_id=b"\xC6" * 16,
+    )
+    keys = _pack_u64s(range(1, 17))
+    gc.collect()
+    base_bytes = _py_mt.live_arena_bytes()
+    base_workers = _py_mt.live_worker_count()
+
+    # 1. R5-P1-01: Direct spawn_gen != cur_gen fallback inside NativeScratch_new (mode 10)
+    _py_mt._arm_test_pause(10)
+    try:
+        scr_fb = ocelot.MtScratch(cfg, 4)
+    finally:
+        _py_mt._release_test_pause()
+    wc, sc, sync_only = scr_fb._native.stats()
+    assert (wc, sc, sync_only) == (0, 0, True)
+    with ocelot.Encoder(cfg) as e_fb, ocelot.Encoder(cfg) as e_ref:
+        e_fb.ingest_batch_mt_with_scratch(keys, num_threads=4, scratch=scr_fb)
+        e_ref.ingest_batch(keys)
+        assert e_fb.emit_packet0() == e_ref.emit_packet0()
+    scr_fb.close()
+    assert scr_fb._native.is_closed and scr_fb._native.is_reclaimed
+    del scr_fb
+    gc.collect()
+    assert _py_mt.live_arena_bytes() == base_bytes
+    assert _py_mt.live_worker_count() == base_workers
+
+    # 2a. R5-P2-05: Failed reset validation BEFORE native mutation must leave healthy handle open & unpoisoned!
+    bad_kb_cfg = ocelot.Config(
+        profile=ocelot.Profile.KEY128_PAIR3,
+        key_bytes=16,
+        max_keys=64,
+        max_cells=32,
+        max_diff=16,
+        session_id=b"\xC6" * 16,
+    )
+    for is_dec in (False, True):
+        obj_ok = ocelot.Decoder(cfg) if is_dec else ocelot.Encoder(cfg)
+        with pytest.raises(ocelot.OcelotError) as exc_bad:
+            obj_ok.reset(bad_kb_cfg, keep_keys=False)
+        assert exc_bad.value.code == ocelot._ffi.OCELOT_INVALID_SIZE
+        assert obj_ok._native.is_open and not obj_ok._native.is_poisoned and obj_ok._cfg == cfg._freeze()
+        if is_dec:
+            obj_ok.ingest_local_batch(keys)
+        else:
+            obj_ok.ingest_batch(keys)
+            assert len(obj_ok.emit_packet0()) > 0
+        obj_ok.close()
+        del obj_ok
+
+    # 2b. R5-P1-02: Cross-thread fork() while Thread A is paused inside exec_reset (mode 5)!
+    if hasattr(os, "fork"):
+        for is_dec in (False, True):
+            obj = ocelot.Decoder(cfg) if is_dec else ocelot.Encoder(cfg)
+            rst_errs = []
+
+            def run_reset():
+                try:
+                    obj.reset(cfg, keep_keys=False)
+                except BaseException as exc:
+                    rst_errs.append(exc)
+
+            _py_mt._arm_test_pause(11)
+            rth = threading.Thread(target=run_reset)
+            rth.start()
+            try:
+                assert _py_mt._wait_test_pause_hit(2000), "exec_reset pause mode 11 was not hit"
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        # Thread A vanished mid-reset! Child MUST recover cleanly via reset(keep_keys=False)!
+                        if not obj._native.is_fork_invalidated:
+                            os._exit(2)
+                        obj.reset(cfg, keep_keys=False)
+                        if not obj._native.is_open or obj._native.is_poisoned:
+                            os._exit(3)
+                        if is_dec:
+                            with ocelot.Encoder(cfg) as c_enc:
+                                c_enc.ingest_batch(keys[:48])
+                                obj.ingest_remote_frame(c_enc.emit_packet0())
+                            if obj.try_packet0() != ocelot.DecodeProgress.SOLVED:
+                                os._exit(4)
+                        else:
+                            obj.ingest_batch(keys[:48])
+                            if len(obj.emit_packet0()) == 0:
+                                os._exit(5)
+                        obj.close()
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(6)
+                _py_mt._release_test_pause()
+                rth.join(timeout=3.0)
+                assert not rth.is_alive() and not rst_errs
+                st = _waitpid_bounded(pid, 10.0)
+                assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"R5-P1-02 child failed: {st}"
+            finally:
+                _py_mt._release_test_pause()
+                obj.close()
+            del obj
+
+    # 3. R5-P1-03: Rejected same-OS-thread fiber close() preserves wrapper metadata & owner usability!
+    enc_live = ocelot.Encoder(cfg)
+    enc_live.reserve_mt_scratch(3)
+    dec_live = ocelot.Decoder(cfg)
+    shared_os_tid = 0x888801
+    try:
+        _py_mt._set_test_exec_overrides(False, 0xF2A001, shared_os_tid)
+        enc_live._native.__enter__()
+        dec_live._native.__enter__()
+        try:
+            _py_mt._set_test_exec_overrides(False, 0xF2A002, shared_os_tid)
+            with pytest.raises(RuntimeError, match="same OS thread"):
+                enc_live.close()
+            with pytest.raises(RuntimeError, match="same OS thread"):
+                dec_live.close()
+            assert not enc_live._native.is_closed and enc_live._handle is not None and enc_live._mt_scratch is not None
+            assert not dec_live._native.is_closed and dec_live._handle is not None and dec_live._arena is not None
+        finally:
+            _py_mt._set_test_exec_overrides(False, 0xF2A001, shared_os_tid)
+            dec_live._native.__exit__(None, None, None)
+            enc_live._native.__exit__(None, None, None)
+    finally:
+        _py_mt._set_test_exec_overrides(False, 0, 0)
+
+    # Owning context resumes and uses BOTH fastpath and metadata-dependent methods cleanly!
+    enc_live.ingest_batch_mt(keys[:48], num_threads=3)
+    pkt0 = enc_live.emit_packet0()
+    dec_live.ingest_remote_frame(pkt0)
+    assert dec_live.try_packet0() == ocelot.DecodeProgress.SOLVED
+    assert len(dec_live.extract_diff().remote_keys()) == 6
+    enc_live.close()
+    dec_live.close()
+    assert enc_live._native.is_closed and dec_live._native.is_closed
+    del enc_live, dec_live
+    gc.collect()
+    assert _py_mt.live_arena_bytes() == base_bytes
+    assert _py_mt.live_worker_count() == base_workers
+
     # 2. Concurrent close() + fork() + nested grandchild repair storm (R4-P0-01 + R4-P0-02 old_sync race)
     for _round in range(10):
         arenas = [ocelot.Encoder(cfg) for _ in range(4)]
         scratches = [ocelot.MtScratch(cfg, 3) for _ in range(4)]
-        stop_churn = threading.Event()
 
         def close_half():
             for idx in range(0, 4, 2):
@@ -2485,7 +2643,6 @@ def test_r5_p0_01_02_fork_reclaim_post_join_and_nested_repair_sync_storm():
                 os._exit(0 if (os.WIFEXITED(st2) and os.WEXITSTATUS(st2) == 0) else 7)
             except BaseException:
                 os._exit(8)
-        stop_churn.set()
         t_close.join(timeout=3.0)
         st1 = _waitpid_bounded(pid1, 10.0)
         for s in scratches:
@@ -2532,9 +2689,17 @@ def test_r5_p0_03_returning_signal_handler_fork_during_scratch_and_arena_new():
                 child_pids.append(pid)
             # Return normally without raising KeyboardInterrupt!
 
+        helper_errs = []
+
         def queue_sigint_on_ctor_pause():
-            if _py_mt._wait_test_pause_hit(2000):
+            try:
+                if not _py_mt._wait_test_pause_hit(2000):
+                    helper_errs.append("ctor pause mode 9 timeout")
+                    return
                 signal.raise_signal(signal.SIGINT)
+            except BaseException as exc:
+                helper_errs.append(repr(exc))
+            finally:
                 _py_mt._release_test_pause()
 
         _py_mt._arm_test_pause(9)
@@ -2576,6 +2741,7 @@ def test_r5_p0_03_returning_signal_handler_fork_during_scratch_and_arena_new():
                 obj.close()
                 del obj
 
+        assert not helper_errs, f"ctor helper errors: {helper_errs}"
         assert len(child_pids) == 1, f"expected returning SIGINT fork inside {ctor_kind} ctor, got {child_pids}"
         st = _waitpid_bounded(child_pids[0], 10.0)
         assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"R4-P0-03 {ctor_kind} child failed: {st}"
@@ -2724,6 +2890,18 @@ def test_r5_p1_04_05_06_null_id_returning_handler_exit_fiber_contention_and_mut_
                         ok_all = False
                     except (RuntimeError, MemoryError):
                         pass
+                    try:
+                        nat.__exit__(None, None, None)
+                        ok_all = False
+                    except RuntimeError:
+                        pass
+                    try:
+                        nat.close()
+                        ok_all = False
+                    except RuntimeError:
+                        pass
+                    if nat.is_closed:
+                        ok_all = False
                 try:
                     enc0.ingest_batch(keys)
                     ok_all = False
@@ -2786,15 +2964,33 @@ def test_r5_p1_04_05_06_null_id_returning_handler_exit_fiber_contention_and_mut_
             hth.join(timeout=2.0)
 
         assert handler_ran[0]
-        # Verify an enclosing acquisition is ALSO never stolen if outer had depth=1!
+        # Verify an enclosing acquisition (depth=1) stays intact when inner depth=2 entry is consumed [R5-P2-09]!
+        enter_pause_mode = 6 if kind == "arena" else 7
         with nat:
             handler_ran[0] = False
+
+            def queue_nested_sigint():
+                try:
+                    if _py_mt._wait_test_pause_hit(2000):
+                        signal.raise_signal(signal.SIGINT)
+                finally:
+                    _py_mt._release_test_pause()
+
+            _py_mt._arm_test_pause(enter_pause_mode)
+            nth = threading.Thread(target=queue_nested_sigint)
             signal.signal(signal.SIGINT, returning_consume_sigint)
             try:
-                # Queue SIGINT via helper while outer already holds depth=1: verify outer token stays intact!
-                pass
+                nth.start()
+                with pytest.raises(RuntimeError, match="returning signal handler"):
+                    nat.__enter__()
             finally:
+                _py_mt._release_test_pause()
                 signal.signal(signal.SIGINT, old_handler)
+                nth.join(timeout=2.0)
+            assert handler_ran[0]
+        # Outer `with nat:` exited depth 1 -> 0 cleanly; any extra __exit__ now fails as unbalanced!
+        with pytest.raises(RuntimeError):
+            nat.__exit__(None, None, None)
         obj.close()
         del nat, obj
 
@@ -2872,6 +3068,165 @@ def test_r5_p1_04_05_06_null_id_returning_handler_exit_fiber_contention_and_mut_
             enc_m.close()
         del nat_m, enc_m
 
+    gc.collect()
+    assert _py_mt.live_arena_bytes() == base_bytes
+    assert _py_mt.live_worker_count() == base_workers
+
+
+def test_r6_p1_01_02_03_spawn_gen_fallback_fork_reset_recovery_and_rejected_fiber_close():
+    """R5-P1-01, R5-P1-02, R5-P1-03, and R5-P2-05:
+    1) R5-P1-01: NativeScratch_new generation mismatch at spawn_gen != cur_gen (mode 10) keeps
+       sync_only=1 without dereferencing NULL p->worker_args and executes MT batches bit-identically.
+    2) R5-P1-02 & R5-P2-05: Cross-thread fork() while Thread A is mid-reset() (mode 5) never leaves
+       a stuck Python _resetting flag in the child — documented reset(keep_keys=False) child recovery
+       succeeds cleanly; pre-exec_reset validation errors leave healthy open handles unpoisoned.
+    3) R5-P1-03: Rejected same-OS-thread fiber close() on Encoder (with reserved _mt_scratch) and
+       Decoder preserves _arena, _handle, _handle_addr, and _mt_scratch so the owning fiber remains
+       100% functional across both C fastpaths and Python metadata-dependent methods."""
+    if _delegate_if_hooks_compiled_out(
+        "test_r6_p1_01_02_03_spawn_gen_fallback_fork_reset_recovery_and_rejected_fiber_close"
+    ):
+        return
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=32,
+        max_diff=16,
+        flags=ocelot.OCELOT_FLAG_PINSKETCH_D32,
+        session_id=b"\xC6" * 16,
+    )
+    keys = _pack_u64s(range(1, 17))
+    gc.collect()
+    base_bytes = _py_mt.live_arena_bytes()
+    base_workers = _py_mt.live_worker_count()
+
+    # 1. R5-P1-01: Direct spawn_gen != cur_gen fallback inside NativeScratch_new (mode 10)
+    _py_mt._arm_test_pause(10)
+    try:
+        scr_fb = ocelot.MtScratch(cfg, 4)
+    finally:
+        _py_mt._release_test_pause()
+    wc, sc, sync_only = scr_fb._native.stats()
+    assert (wc, sc, sync_only) == (0, 0, True)
+    with ocelot.Encoder(cfg) as e_fb, ocelot.Encoder(cfg) as e_ref:
+        e_fb.ingest_batch_mt_with_scratch(keys, num_threads=4, scratch=scr_fb)
+        e_ref.ingest_batch(keys)
+        assert e_fb.emit_packet0() == e_ref.emit_packet0()
+    scr_fb.close()
+    assert scr_fb._native.is_closed and scr_fb._native.is_reclaimed
+    del scr_fb
+    gc.collect()
+    assert _py_mt.live_arena_bytes() == base_bytes
+    assert _py_mt.live_worker_count() == base_workers
+
+    # 2a. R5-P2-05: Failed reset validation BEFORE native mutation must leave healthy handle open & unpoisoned!
+    bad_kb_cfg = ocelot.Config(
+        profile=ocelot.Profile.KEY128_PAIR3,
+        key_bytes=16,
+        max_keys=64,
+        max_cells=32,
+        max_diff=16,
+        session_id=b"\xC6" * 16,
+    )
+    for is_dec in (False, True):
+        obj_ok = ocelot.Decoder(cfg) if is_dec else ocelot.Encoder(cfg)
+        with pytest.raises(ocelot.OcelotError) as exc_bad:
+            obj_ok.reset(bad_kb_cfg, keep_keys=False)
+        assert exc_bad.value.code == ocelot._ffi.OCELOT_INVALID_SIZE
+        assert obj_ok._native.is_open and not obj_ok._native.is_poisoned and obj_ok._cfg == cfg._freeze()
+        if is_dec:
+            obj_ok.ingest_local_batch(keys)
+        else:
+            obj_ok.ingest_batch(keys)
+            assert len(obj_ok.emit_packet0()) > 0
+        obj_ok.close()
+        del obj_ok
+
+    # 2b. R5-P1-02: Cross-thread fork() while Thread A is paused inside exec_reset (mode 5)!
+    if hasattr(os, "fork"):
+        for is_dec in (False, True):
+            obj = ocelot.Decoder(cfg) if is_dec else ocelot.Encoder(cfg)
+            rst_errs = []
+
+            def run_reset():
+                try:
+                    obj.reset(cfg, keep_keys=False)
+                except BaseException as exc:
+                    rst_errs.append(exc)
+
+            _py_mt._arm_test_pause(11)
+            rth = threading.Thread(target=run_reset)
+            rth.start()
+            try:
+                assert _py_mt._wait_test_pause_hit(2000), "exec_reset pause mode 11 was not hit"
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        # Thread A vanished mid-reset! Child MUST recover cleanly via reset(keep_keys=False)!
+                        if not obj._native.is_fork_invalidated:
+                            os._exit(2)
+                        obj.reset(cfg, keep_keys=False)
+                        if not obj._native.is_open or obj._native.is_poisoned:
+                            os._exit(3)
+                        if is_dec:
+                            with ocelot.Encoder(cfg) as c_enc:
+                                c_enc.ingest_batch(keys[:48])
+                                obj.ingest_remote_frame(c_enc.emit_packet0())
+                            if obj.try_packet0() != ocelot.DecodeProgress.SOLVED:
+                                os._exit(4)
+                        else:
+                            obj.ingest_batch(keys[:48])
+                            if len(obj.emit_packet0()) == 0:
+                                os._exit(5)
+                        obj.close()
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(6)
+                _py_mt._release_test_pause()
+                rth.join(timeout=3.0)
+                assert not rth.is_alive() and not rst_errs
+                st = _waitpid_bounded(pid, 10.0)
+                assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"R5-P1-02 child failed: {st}"
+            finally:
+                _py_mt._release_test_pause()
+                obj.close()
+            del obj
+
+    # 3. R5-P1-03: Rejected same-OS-thread fiber close() preserves wrapper metadata & owner usability!
+    enc_live = ocelot.Encoder(cfg)
+    enc_live.reserve_mt_scratch(3)
+    dec_live = ocelot.Decoder(cfg)
+    shared_os_tid = 0x888801
+    try:
+        _py_mt._set_test_exec_overrides(False, 0xF2A001, shared_os_tid)
+        enc_live._native.__enter__()
+        dec_live._native.__enter__()
+        try:
+            _py_mt._set_test_exec_overrides(False, 0xF2A002, shared_os_tid)
+            with pytest.raises(RuntimeError, match="same OS thread"):
+                enc_live.close()
+            with pytest.raises(RuntimeError, match="same OS thread"):
+                dec_live.close()
+            assert not enc_live._native.is_closed and enc_live._handle is not None and enc_live._mt_scratch is not None
+            assert not dec_live._native.is_closed and dec_live._handle is not None and dec_live._arena is not None
+        finally:
+            _py_mt._set_test_exec_overrides(False, 0xF2A001, shared_os_tid)
+            dec_live._native.__exit__(None, None, None)
+            enc_live._native.__exit__(None, None, None)
+    finally:
+        _py_mt._set_test_exec_overrides(False, 0, 0)
+
+    # Owning context resumes and uses BOTH fastpath and metadata-dependent methods cleanly!
+    enc_live.ingest_batch_mt(keys[:48], num_threads=3)
+    pkt0 = enc_live.emit_packet0()
+    dec_live.ingest_remote_frame(pkt0)
+    assert dec_live.try_packet0() == ocelot.DecodeProgress.SOLVED
+    assert len(dec_live.extract_diff().remote_keys()) == 6
+    enc_live.close()
+    dec_live.close()
+    assert enc_live._native.is_closed and dec_live._native.is_closed
+    del enc_live, dec_live
     gc.collect()
     assert _py_mt.live_arena_bytes() == base_bytes
     assert _py_mt.live_worker_count() == base_workers

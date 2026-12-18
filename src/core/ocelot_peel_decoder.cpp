@@ -507,17 +507,18 @@ static bool is_vanish_tentative_phantom(const ocelot_decoder_t* dec) noexcept {
     if (!dec->spec.is_pair3 || dec->pair_peels_applied == 0u) return false;
     if (dec->last_vtc_commit_mismatch) return false;
     if (!dec->first_pair_may_be_phantom) return false;
-    if (dec->rx_cell_count >= dec->cfg.max_cells) return false;
     if ((dec->cfg.flags & OCELOT_FLAG_PINSKETCH_D32) != 0u) {
-        bool ps_all_zero = true;
+        /* When PinSketch odd power sums remain nonzero after a speculative PAIR3 phantom vanish,
+         * even at full receipt (e.g. max_cells == 1), allow PinSketch to run on the restored checkpoint
+         * before classifying terminal corruption [R5-P1-04]! */
         for (uint32_t j = 0u; j < 32u; ++j) {
             if (dec->diff_pinsketch_odd[j] != 0ULL) {
-                ps_all_zero = false;
-                break;
+                return true;
             }
         }
-        if (ps_all_zero) return false;
+        return false;
     }
+    if (dec->rx_cell_count >= dec->cfg.max_cells) return false;
     return true;
 }
 
@@ -2941,7 +2942,23 @@ ocelot_status_t ocelot_decoder_try_packet0(ocelot_decoder_t *decoder) {
 
     /* Fast path 1: d == 0 (or residual == 0) identical sets check */
     {
-        const ocelot_status_t vst = ocelot::try_vtc_and_commit(decoder);
+        ocelot_status_t vst = ocelot::try_vtc_and_commit(decoder);
+        if (vst == OCELOT_CORRUPT && ocelot::is_vanish_tentative_phantom(decoder)) {
+            /* Unwind unverified PAIR3 phantom pair before running PinSketch [R5-P1-04]! */
+            decoder->last_undo_rx_cells = decoder->rx_cell_count;
+            decoder->recovery_bad_cell = decoder->first_pair_cell;
+            decoder->recovery_pre_corrupt = false;
+            decoder->recovery_saw_corrupt = false;
+            decoder->recovery_saw_capacity = false;
+            decoder->recovery_pure_singletons = 0u;
+            decoder->recovery_cursor = 0u;
+            decoder->recovery_phase = 1u;
+            uint32_t rec_pops = 0u;
+            const ocelot_status_t rst = ocelot::step_recovery_bounded(decoder, rec_pops, UINT32_MAX);
+            ocelot::update_decoder_progress(decoder);
+            if (rst != OCELOT_NEED_MORE) return rst;
+            vst = ocelot::try_vtc_and_commit(decoder);
+        }
         if (vst == OCELOT_CORRUPT && !ocelot::is_vanish_tentative_phantom(decoder)) {
             decoder->saw_unverified_vanish = true;
         }
@@ -3316,7 +3333,8 @@ ocelot_status_t ocelot_decoder_step_peel(ocelot_decoder_t *decoder, uint32_t pop
          at_stall_boundary)) {
         decoder->last_undo_rx_cells = decoder->rx_cell_count;
         decoder->recovery_bad_cell = decoder->first_pair_cell;
-        decoder->recovery_pre_corrupt = (vst == OCELOT_CORRUPT);
+        decoder->recovery_pre_corrupt =
+            (vst == OCELOT_CORRUPT && !ocelot::is_vanish_tentative_phantom(decoder));
         decoder->recovery_saw_corrupt = false;
         decoder->recovery_saw_capacity = hit_speculative_capacity;
         decoder->recovery_pure_singletons = 0u;

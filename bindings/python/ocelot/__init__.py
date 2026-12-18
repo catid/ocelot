@@ -420,7 +420,6 @@ class Encoder:
         self._ws_bytes: int = 0
         self._mt_unit_bytes: int = 0
         self._cfg: Optional[_FrozenConfig] = None
-        self._resetting: bool = False
 
         frozen = config._freeze()
         raw = frozen.to_c()
@@ -453,15 +452,16 @@ class Encoder:
         try:
             native.close()
         finally:
-            ms = getattr(self, "_mt_scratch", None)
-            self._mt_scratch = None
-            try:
-                if ms is not None:
-                    ms.close()
-            finally:
-                self._arena = None
-                self._handle = None
-                self._handle_addr = 0
+            if native.is_closed:
+                ms = getattr(self, "_mt_scratch", None)
+                self._mt_scratch = None
+                try:
+                    if ms is not None:
+                        ms.close()
+                finally:
+                    self._arena = None
+                    self._handle = None
+                    self._handle_addr = 0
 
     def __enter__(self) -> "Encoder":
         return self
@@ -541,13 +541,12 @@ class Encoder:
         if native is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
-            if self._resetting:
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            self._resetting = True
-            st = -1
             rst_epoch = 0
-            exec_called = False
+            committed = False
             try:
+                rst_epoch = native.begin_reset()
+                if rst_epoch == 0:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 fork_inv = native.is_fork_invalidated
                 poisoned = native.is_poisoned
                 if (fork_inv or poisoned) and keep_keys:
@@ -568,7 +567,6 @@ class Encoder:
                         raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
                 else:
                     raw_addr = 0
-                exec_called = True
                 st, new_handle_addr, rst_epoch = native.exec_reset(
                     False,
                     reinit,
@@ -589,13 +587,11 @@ class Encoder:
                 if not native.commit_reset(rst_epoch):
                     self._cfg = None
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            except BaseException:
-                if exec_called and (st == -1 or st == _ffi.OCELOT_OK):
-                    native.abort_reset(rst_epoch)
-                    self._cfg = None
-                raise
+                committed = True
             finally:
-                self._resetting = False
+                if not committed and rst_epoch != 0:
+                    if native.abort_reset(rst_epoch):
+                        self._cfg = None
 
     def ingest_batch(self, keys) -> None:
         st = _py_mt.enc_ingest_batch_fast(_FN_ENC_INGEST_ST, self._native, keys)
@@ -712,7 +708,6 @@ class Decoder:
         self._handle_addr: int = 0
         self._ws_bytes: int = 0
         self._cfg: Optional[_FrozenConfig] = None
-        self._resetting: bool = False
 
         frozen = config._freeze()
         raw = frozen.to_c()
@@ -742,9 +737,10 @@ class Decoder:
         try:
             native.close()
         finally:
-            self._arena = None
-            self._handle = None
-            self._handle_addr = 0
+            if native.is_closed:
+                self._arena = None
+                self._handle = None
+                self._handle_addr = 0
 
     def __enter__(self) -> "Decoder":
         return self
@@ -788,13 +784,12 @@ class Decoder:
         if native is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
-            if self._resetting:
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            self._resetting = True
-            st = -1
             rst_epoch = 0
-            exec_called = False
+            committed = False
             try:
+                rst_epoch = native.begin_reset()
+                if rst_epoch == 0:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 fork_inv = native.is_fork_invalidated
                 poisoned = native.is_poisoned
                 if (fork_inv or poisoned) and keep_keys:
@@ -812,7 +807,6 @@ class Decoder:
                         raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
                 else:
                     raw_addr = 0
-                exec_called = True
                 st, new_handle_addr, rst_epoch = native.exec_reset(
                     True,
                     reinit,
@@ -832,13 +826,11 @@ class Decoder:
                 if not native.commit_reset(rst_epoch):
                     self._cfg = None
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            except BaseException:
-                if exec_called and (st == -1 or st == _ffi.OCELOT_OK):
-                    native.abort_reset(rst_epoch)
-                    self._cfg = None
-                raise
+                committed = True
             finally:
-                self._resetting = False
+                if not committed and rst_epoch != 0:
+                    if native.abort_reset(rst_epoch):
+                        self._cfg = None
 
     def ingest_local_batch(self, keys) -> None:
         st = _py_mt.dec_ingest_local_batch_fast(_FN_DEC_INGEST_LOCAL, self._native, keys)
