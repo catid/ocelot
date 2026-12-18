@@ -298,12 +298,10 @@ OCELOT_NOINLINE static bool commit_newton_d12(
     }
     const uint64_t u_inv = gf64_inv_hw(kt, u);
     const uint64_t u_inv2 = gf64_sq(u_inv);
-    uint64_t prod2[2];
-    const uint64_t lhs2[2] = {u_inv2, v};
-    const uint64_t rhs2[2] = {u_inv, 0ULL};
-    kt->gf64_mul_batch(lhs2, rhs2, prod2, 1u); /* prod2[0] = u^(-3) */
+    uint64_t u_inv3 = 0ULL;
+    kt->gf64_mul_batch(&u_inv2, &u_inv, &u_inv3, 1u); /* u^(-3) */
     uint64_t vu_inv3 = 0ULL;
-    kt->gf64_mul_batch(&v, &prod2[0], &vu_inv3, 1u);
+    kt->gf64_mul_batch(&v, &u_inv3, &vu_inv3, 1u);
     const uint64_t h = 1ULL ^ vu_inv3;
     uint64_t root_u = 0ULL;
     uint8_t valid = 0u;

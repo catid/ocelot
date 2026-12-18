@@ -409,11 +409,12 @@ OCELOT_NOINLINE static void tu_gf64_inv8_batch(
     const uint64_t a63 = gf64_mul_wasm(sq_n(a56, 7u), a7);
     uint64_t inv_acc = gf64_sqr_wasm(a63);
     for (int i = 7; i >= 0; --i) {
-        if (a1_in[i] == 0ULL) {
+        const uint64_t x = a1_in[i];
+        if (x == 0ULL) {
             out[i] = 0ULL;
         } else {
             out[i] = gf64_mul_wasm(inv_acc, pref[i]);
-            inv_acc = gf64_mul_wasm(inv_acc, a1_in[i]);
+            inv_acc = gf64_mul_wasm(inv_acc, x);
         }
     }
 }

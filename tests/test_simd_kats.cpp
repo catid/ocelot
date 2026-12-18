@@ -530,6 +530,53 @@ static void test_gf64_parity(
             }
         }
     }
+    /* 4a-inv8. Fused 8-lane Itoh-Tsujii inversion (b == nullptr, count == 8) + in-place aliasing */
+    {
+        const uint64_t cases[4][8] = {
+            {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL},
+            {1ULL, 2ULL, 0x1BULL, (1ULL << 63), ~0ULL, 0ULL, 0x0123456789ABCDEFULL, 0x8000000000000001ULL},
+            {0ULL, 1ULL, 0ULL, 0xFEDCBA9876543210ULL, 0ULL, 0x5555555555555555ULL, 0ULL, 0xAAAAAAAAAAAAAAAAULL},
+            {rng.next(), rng.next(), rng.next(), rng.next(), rng.next(), rng.next(), rng.next(), rng.next()},
+        };
+        for (unsigned c = 0; c < 4u; ++c) {
+            alignas(64) uint64_t inv_r[8] = {}, inv_t[8] = {}, inv_inpl[8] = {};
+            memcpy(inv_inpl, cases[c], sizeof(inv_inpl));
+            ref->gf64_mul_batch(cases[c], nullptr, inv_r, 8u);
+            kt->gf64_mul_batch(cases[c], nullptr, inv_t, 8u);
+            kt->gf64_mul_batch(inv_inpl, nullptr, inv_inpl, 8u);
+            if (memcmp(inv_r, inv_t, sizeof(inv_r)) != 0 ||
+                memcmp(inv_r, inv_inpl, sizeof(inv_r)) != 0) {
+                fail_msg(kt->isa_name, "gf64_mul_batch(inv8)", "mismatch vs scalar or in-place");
+                return;
+            }
+            for (unsigned i = 0; i < 8u; ++i) {
+                const uint64_t expected = (cases[c][i] == 0ULL) ? 0ULL : 1ULL;
+                if (ref_gf64_mul(cases[c][i], inv_t[i]) != expected) {
+                    fail_msg(kt->isa_name, "gf64_mul_batch(inv8)", "a * inv(a) != 1 (or 0 for 0)");
+                    return;
+                }
+            }
+        }
+        /* Randomized 64-batch parity across all 8 lanes */
+        for (unsigned t = 0; t < 64u; ++t) {
+            alignas(64) uint64_t v[8], ir[8], it[8];
+            for (unsigned i = 0; i < 8u; ++i) {
+                v[i] = ((t + i) % 13u == 0u) ? 0ULL : rng.next();
+            }
+            ref->gf64_mul_batch(v, nullptr, ir, 8u);
+            kt->gf64_mul_batch(v, nullptr, it, 8u);
+            if (memcmp(ir, it, sizeof(ir)) != 0) {
+                fail_msg(kt->isa_name, "gf64_mul_batch(inv8)", "random parity mismatch");
+                return;
+            }
+            for (unsigned i = 0; i < 8u; ++i) {
+                if (ref_gf64_mul(v[i], it[i]) != ((v[i] == 0ULL) ? 0ULL : 1ULL)) {
+                    fail_msg(kt->isa_name, "gf64_mul_batch(inv8)", "random inverse law failed");
+                    return;
+                }
+            }
+        }
+    }
 
     /* 4b. gf64_cube_batch (all 4 nullability combinations + pre-seeded s3) */
     for (size_t n : kCounts) {

@@ -228,7 +228,9 @@ void ocelot_prf_ctx_init(
  *      `z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;`
  *      `out_rand[i] = z ^ (z >> 31);`
  *
- *   3. `gf64_mul_batch`: `out[i] = a[i] * b[i] mod (T^64 + T^4 + T^3 + T + 1)`.
+ *   3. `gf64_mul_batch`: `out[i] = a[i] * b[i] mod (T^64 + T^4 + T^3 + T + 1)`;
+ *      when `b == nullptr && count == 8`, computes fused 8-lane Itoh-Tsujii inversion
+ *      `out[i] = a[i]^(2^64 - 2)` (`0 -> 0`, alias-safe for `out == a`).
  *   4. `gf64_cube_batch`: `x3 = x[i]^3`; writes `out_x3[i]` (if non-null) & XORs into `*io_global_s3` (if non-null).
  *   5. `gf64_artin_schreier_batch`: checks `((h[i]>>63)^(h[i]>>61))&1 == 0` -> `out_valid[i]`, `out_u[i] = H_AS * h[i]`.
  *   6. `gf64_pinsketch_accum_d32`: XOR-accumulates `x[i]^(2*j + 1)` (`j = 0..31`) into `syndromes_odd[0..31]`.

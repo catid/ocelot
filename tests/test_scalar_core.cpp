@@ -3591,6 +3591,81 @@ static void test_r3_613_and_fable_regressions() {
                 bad2[1] ^= 1ULL; /* Corrupt S_3 while leaving S_5..S_63 untouched */
                 TCHECK(!ocelot::ocelot_pinsketch_solve_d32(kt, bad2, g1, gn));
                 TCHECK(!textbook_ref_pinsketch_solve_d32(kt, bad2, r1, rn));
+
+                /* O3 adversarial Newton (S_1, S_3, S_5) collision with bit-flips in S_7..S_63 */
+                const uint64_t d1_key[1] = {0x9E3779B97F4A7C15ULL};
+                const uint64_t d2_keys[2] = {0x123456789ABCDEF1ULL, 0xFEDCBA9876543217ULL};
+                for (int mode = 0; mode < 2; ++mode) {
+                    alignas(64) uint64_t syn_orig[32] = {};
+                    if (mode == 0) kt->gf64_pinsketch_accum_d32(d1_key, 1u, syn_orig);
+                    else           kt->gf64_pinsketch_accum_d32(d2_keys, 2u, syn_orig);
+                    for (uint32_t j = 3u; j < 32u; ++j) {
+                        alignas(64) uint64_t syn_corrupt[32];
+                        std::memcpy(syn_corrupt, syn_orig, sizeof(syn_orig));
+                        syn_corrupt[j] ^= (1ULL << (j & 63u));
+                        uint64_t og[32] = {};
+                        std::memset(og, 0xA5, sizeof(og));
+                        uint32_t ogn = 77u;
+                        TCHECK(!ocelot::ocelot_pinsketch_solve_d32(kt, syn_corrupt, og, ogn));
+                        TCHECK(ogn == 0u);
+                        TCHECK(!textbook_ref_pinsketch_solve_d32(kt, syn_corrupt, r1, rn));
+                    }
+                }
+                /* O3 Newton d=2 filter passing with invalid Artin-Schreier trace (Tr(1 ^ v*u^-3) == 1) */
+                {
+                    alignas(64) uint64_t bad_tr[32] = {};
+                    const uint64_t u = 1ULL;
+                    const uint64_t v = (1ULL << 63); /* h = 1 ^ v has bit 63 = 1, bit 61 = 0 -> Tr = 1 */
+                    bad_tr[0] = u;
+                    bad_tr[1] = v;
+                    bad_tr[2] = ocelot::gf64_sq(v ^ u) ^ v; /* passes u*S_5 == (v^w)^2 ^ w*v with w = 1 */
+                    uint32_t ogn = 55u;
+                    TCHECK(!ocelot::ocelot_pinsketch_solve_d32(kt, bad_tr, g1, ogn));
+                    TCHECK(ogn == 0u);
+                    TCHECK(!textbook_ref_pinsketch_solve_d32(kt, bad_tr, r1, rn));
+                }
+                /* O3 fallback: valid d=4 set crafted with S_3 == S_1^3 (v == w) must fall through to BM64 */
+                {
+                    /* For u3 = a^b^c, (u3^e)^3 == s3_3 ^ e^3 iff (e/u3)^2 ^ (e/u3) == 1 ^ s3_3 * u3^(-3) */
+                    const uint64_t a = 3ULL, b = 5ULL;
+                    uint64_t c_found = 0ULL, e_found = 0ULL;
+                    for (uint64_t c = 7ULL; c < 64ULL; ++c) {
+                        if (c == a || c == b) continue;
+                        const uint64_t u3 = a ^ b ^ c;
+                        if (u3 == 0ULL) continue;
+                        const uint64_t s3_3 = ocelot::gf64_mul(ocelot::gf64_sq(a), a)
+                                            ^ ocelot::gf64_mul(ocelot::gf64_sq(b), b)
+                                            ^ ocelot::gf64_mul(ocelot::gf64_sq(c), c);
+                        const uint64_t u3_cube = ocelot::gf64_mul(ocelot::gf64_sq(u3), u3);
+                        const uint64_t inv_in[8] = {u3_cube, 1ULL, 1ULL, 1ULL, 1ULL, 1ULL, 1ULL, 1ULL};
+                        uint64_t inv_out[8] = {};
+                        kt->gf64_mul_batch(inv_in, nullptr, inv_out, 8u);
+                        const uint64_t h = 1ULL ^ ocelot::gf64_mul(s3_3, inv_out[0]);
+                        uint64_t root_y = 0ULL;
+                        uint8_t valid_y = 0u;
+                        kt->gf64_artin_schreier_batch(&h, &root_y, &valid_y, 1u);
+                        if (!valid_y) continue;
+                        const uint64_t cand = ocelot::gf64_mul(u3, root_y);
+                        if (cand != 0ULL && cand != a && cand != b && cand != c && (u3 ^ cand) != 0ULL) {
+                            c_found = c;
+                            e_found = cand;
+                            break;
+                        }
+                    }
+                    TCHECK(e_found != 0ULL);
+                    std::vector<uint64_t> d4 = {a, b, c_found, e_found};
+                    std::sort(d4.begin(), d4.end());
+                    alignas(64) uint64_t syn4[32] = {};
+                    kt->gf64_pinsketch_accum_d32(d4.data(), 4u, syn4);
+                    const uint64_t s1_3 = ocelot::gf64_mul(ocelot::gf64_sq(syn4[0]), syn4[0]);
+                    TCHECK(syn4[0] != 0ULL && syn4[1] == s1_3);
+                    uint32_t gn4 = 0u, rn4 = 0u;
+                    TCHECK(ocelot::ocelot_pinsketch_solve_d32(kt, syn4, g1, gn4));
+                    TCHECK(textbook_ref_pinsketch_solve_d32(kt, syn4, r1, rn4));
+                    TCHECK(gn4 == 4u && rn4 == 4u);
+                    TCHECK(std::memcmp(g1, d4.data(), 4u * sizeof(uint64_t)) == 0);
+                    TCHECK(std::memcmp(g1, r1, 4u * sizeof(uint64_t)) == 0);
+                }
             }
         }
 
