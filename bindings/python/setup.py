@@ -83,12 +83,18 @@ CORE_SOURCES = [
 ]
 
 
+def _is_bundle_complete(root: pathlib.Path) -> bool:
+    if not (root / "include" / "ocelot.h").is_file() or not (root / "cmake" / "ocelot.map").is_file():
+        return False
+    return all((root / rel).is_file() for rel in CORE_SOURCES)
+
+
 def _resolve_native_root() -> pathlib.Path:
-    if (BUNDLED_ROOT / "include" / "ocelot.h").is_file():
+    if _is_bundle_complete(BUNDLED_ROOT):
         return BUNDLED_ROOT
-    if (REPO_ROOT / "include" / "ocelot.h").is_file():
+    if _is_bundle_complete(REPO_ROOT):
         return REPO_ROOT
-    raise RuntimeError("unable to locate native ocelot sources (neither _ocelot_native nor repository root found)")
+    raise RuntimeError("unable to locate complete native ocelot sources (neither _ocelot_native nor repository root found)")
 
 
 def _darwin_arch_info() -> tuple:
@@ -130,26 +136,32 @@ def _win_python_link_args() -> list:
 
 
 class SdistWithNative(_sdist):
-    """Stage native headers, sources, and version script inside sdist so tarballs build standalone [R3-P1-12]."""
+    """Stage native headers, sources, and version script inside sdist so tarballs build standalone [R3-P1-12, R4-P2-08]."""
 
     def run(self):
         created_bundle = False
-        if not BUNDLED_ROOT.exists() and (REPO_ROOT / "include" / "ocelot.h").is_file():
-            created_bundle = True
-            (BUNDLED_ROOT / "include").mkdir(parents=True, exist_ok=True)
-            (BUNDLED_ROOT / "cmake").mkdir(parents=True, exist_ok=True)
-            shutil.copy2(REPO_ROOT / "include" / "ocelot.h", BUNDLED_ROOT / "include" / "ocelot.h")
-            shutil.copy2(REPO_ROOT / "cmake" / "ocelot.map", BUNDLED_ROOT / "cmake" / "ocelot.map")
-            for sub in ("core", "internal", "kernels"):
-                src_sub = REPO_ROOT / "src" / sub
-                dst_sub = BUNDLED_ROOT / "src" / sub
-                if src_sub.is_dir():
-                    shutil.copytree(
-                        src_sub,
-                        dst_sub,
-                        ignore=shutil.ignore_patterns(".*", "__pycache__", "*.o", "*.obj"),
-                    )
         try:
+            if not _is_bundle_complete(BUNDLED_ROOT):
+                if not _is_bundle_complete(REPO_ROOT):
+                    raise RuntimeError("cannot create sdist without complete repository or pre-staged _ocelot_native sources")
+                created_bundle = True
+                if BUNDLED_ROOT.exists():
+                    shutil.rmtree(BUNDLED_ROOT)
+                (BUNDLED_ROOT / "include").mkdir(parents=True, exist_ok=True)
+                (BUNDLED_ROOT / "cmake").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / "include" / "ocelot.h", BUNDLED_ROOT / "include" / "ocelot.h")
+                shutil.copy2(REPO_ROOT / "cmake" / "ocelot.map", BUNDLED_ROOT / "cmake" / "ocelot.map")
+                for sub in ("core", "internal", "kernels"):
+                    src_sub = REPO_ROOT / "src" / sub
+                    dst_sub = BUNDLED_ROOT / "src" / sub
+                    if src_sub.is_dir():
+                        shutil.copytree(
+                            src_sub,
+                            dst_sub,
+                            ignore=shutil.ignore_patterns(".*", "__pycache__", "*.o", "*.obj"),
+                        )
+                if not _is_bundle_complete(BUNDLED_ROOT):
+                    raise RuntimeError("staged _ocelot_native bundle is incomplete")
             super().run()
         finally:
             if created_bundle and BUNDLED_ROOT.exists():
@@ -171,46 +183,47 @@ class BuildOcelotShared(build_ext):
             return "msvc"
         return "gnu"
 
-    def _resolve_msvc_cl(self, default_bin: str) -> str:
+    def _resolve_msvc_cl_cmd(self, default_bin: str, prefer_c: bool = False) -> list:
+        env_raw = (os.environ.get("CC") or os.environ.get("CXX") or "") if prefer_c else (
+            os.environ.get("CXX") or os.environ.get("CC") or ""
+        )
+        if env_raw.strip():
+            return shlex.split(env_raw, posix=False)
         if hasattr(self.compiler, "initialized") and not self.compiler.initialized:
             self.compiler.initialize()
         cc_attr = getattr(self.compiler, "cc", None)
-        if cc_attr and "CXX" not in os.environ and "CC" not in os.environ:
-            return cc_attr
-        return os.environ.get("CXX", os.environ.get("CC", default_bin))
+        if cc_attr:
+            return [cc_attr]
+        return [default_bin]
 
-    def _build_py_mt(self, ext):
-        native_root = _resolve_native_root()
-        enable_hooks = "1" if os.environ.get("OCELOT_PY_ENABLE_TEST_HOOKS") == "1" else "0"
-        drv = self._compiler_driver_kind()
-        if drv in ("msvc", "clang-cl"):
-            ext.include_dirs = [str(native_root / "include")]
-            c_args = ["/std:c11", "/O2", "/DNDEBUG", "/W4", f"/DOCELOT_PY_ENABLE_TEST_HOOKS={enable_hooks}"]
-            if drv == "msvc":
-                c_args.append("/experimental:c11atomics")
-            ext.extra_compile_args = c_args
-            super().build_extension(ext)
-            return
+    def _win_msvc_python_libs(self) -> list:
+        args = []
+        for cand in (
+            pathlib.Path(sys.base_prefix) / "libs",
+            pathlib.Path(sys.prefix) / "libs",
+            pathlib.Path(sysconfig.get_config_var("LIBDIR") or "") if sysconfig.get_config_var("LIBDIR") else None,
+        ):
+            if cand and cand.is_dir():
+                flag = f"/LIBPATH:{cand}"
+                if flag not in args:
+                    args.append(flag)
+        py_lib = f"python{sys.version_info.major}{sys.version_info.minor}.lib"
+        args.append(py_lib)
+        return args
 
-        cc = os.environ.get("CC", "gcc" if sys.platform == "win32" else "cc")
-        darwin_flags, darwin_archs = _darwin_arch_info()
-        if len(darwin_archs) > 1:
-            arch = "universal2"
-        elif len(darwin_archs) == 1:
-            arch = next(iter(darwin_archs))
-        else:
-            arch = os.environ.get("OCELOT_TARGET_ARCH", platform.machine()).lower()
-
-        out_path = pathlib.Path(self.get_ext_fullpath(ext.name)).resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        src = HERE / "ocelot" / "_py_mt.c"
-        inc_dirs = []
-        for key in ("include", "platinclude"):
-            p = sysconfig.get_path(key)
-            if p and p not in inc_dirs:
-                inc_dirs.append(p)
+    def _build_py_mt_gnu_single_arch(
+        self,
+        cc_cmd: list,
+        native_root: pathlib.Path,
+        src: pathlib.Path,
+        out_path: pathlib.Path,
+        inc_dirs: list,
+        enable_hooks: str,
+        arch: str,
+        arch_flags: list,
+    ) -> None:
         cmd = [
-            cc,
+            *cc_cmd,
             "-std=c11",
             "-O3",
             "-DNDEBUG",
@@ -223,7 +236,7 @@ class BuildOcelotShared(build_ext):
             "-fno-lto",
             "-fvisibility=hidden",
             "-shared",
-            *darwin_flags,
+            *arch_flags,
         ]
         if sys.platform != "win32":
             cmd.extend(["-fPIC", "-pthread"])
@@ -242,6 +255,71 @@ class BuildOcelotShared(build_ext):
         cmd.extend(["-o", str(out_path)])
         subprocess.run(cmd, check=True)
 
+    def _build_py_mt(self, ext):
+        native_root = _resolve_native_root()
+        enable_hooks = "1" if os.environ.get("OCELOT_PY_ENABLE_TEST_HOOKS") == "1" else "0"
+        out_path = pathlib.Path(self.get_ext_fullpath(ext.name)).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        src = HERE / "ocelot" / "_py_mt.c"
+        inc_dirs = []
+        for key in ("include", "platinclude"):
+            p = sysconfig.get_path(key)
+            if p and p not in inc_dirs:
+                inc_dirs.append(p)
+
+        drv = self._compiler_driver_kind()
+        if drv in ("msvc", "clang-cl"):
+            is_clang_cl = (drv == "clang-cl")
+            cl_cmd = self._resolve_msvc_cl_cmd("clang-cl.exe" if is_clang_cl else "cl.exe", prefer_c=True)
+            arch = os.environ.get("OCELOT_TARGET_ARCH", platform.machine()).lower()
+            obj_dir = pathlib.Path(self.build_temp).resolve() / "py_mt_objs"
+            obj_dir.mkdir(parents=True, exist_ok=True)
+            obj_file = obj_dir / "_py_mt.obj"
+            c_args = [
+                "/nologo", "/std:c11", "/O2", "/DNDEBUG", "/MD", "/W4",
+                f"/DOCELOT_PY_ENABLE_TEST_HOOKS={enable_hooks}",
+                f"/I{native_root / 'include'}",
+            ]
+            if not is_clang_cl:
+                c_args.append("/experimental:c11atomics")
+            elif arch in ("x86_64", "amd64"):
+                c_args.extend([f"-clang:{f}" for f in X86_BASELINE_FLAGS])
+            elif arch in ("aarch64", "arm64"):
+                c_args.extend(["-clang:-march=armv8-a+nosimd+nocrypto", "-clang:-mgeneral-regs-only"])
+            for inc in inc_dirs:
+                c_args.append(f"/I{inc}")
+            subprocess.run([*cl_cmd, *c_args, "/c", str(src), f"/Fo{obj_file}"], check=True)
+            subprocess.run(
+                [*cl_cmd, "/nologo", "/LD", str(obj_file), f"/Fe{out_path}", "/link", *self._win_msvc_python_libs()],
+                check=True,
+            )
+            return
+
+        cc_raw = os.environ.get("CC", "gcc" if sys.platform == "win32" else "cc")
+        cc_cmd = shlex.split(cc_raw) if cc_raw.strip() else ["cc"]
+        darwin_flags, darwin_archs = _darwin_arch_info()
+        if len(darwin_archs) > 1:
+            slice_dir = pathlib.Path(self.build_temp).resolve() / "py_mt_slices"
+            if slice_dir.exists():
+                shutil.rmtree(slice_dir)
+            slice_dir.mkdir(parents=True, exist_ok=True)
+            slices = []
+            for s_arch in sorted(darwin_archs):
+                s_out = slice_dir / f"_py_mt_{s_arch}.so"
+                self._build_py_mt_gnu_single_arch(
+                    cc_cmd, native_root, src, s_out, inc_dirs, enable_hooks, s_arch, ["-arch", s_arch]
+                )
+                slices.append(str(s_out))
+            subprocess.run(["lipo", "-create", *slices, "-output", str(out_path)], check=True)
+            return
+
+        arch = next(iter(darwin_archs)) if len(darwin_archs) == 1 else os.environ.get(
+            "OCELOT_TARGET_ARCH", platform.machine()
+        ).lower()
+        self._build_py_mt_gnu_single_arch(
+            cc_cmd, native_root, src, out_path, inc_dirs, enable_hooks, arch, darwin_flags
+        )
+
     def _build_libocelot_msvc(
         self,
         native_root: pathlib.Path,
@@ -251,7 +329,7 @@ class BuildOcelotShared(build_ext):
         is_arm64: bool,
         is_clang_cl: bool,
     ):
-        cl = self._resolve_msvc_cl("clang-cl.exe" if is_clang_cl else "cl.exe")
+        cl_cmd = self._resolve_msvc_cl_cmd("clang-cl.exe" if is_clang_cl else "cl.exe", prefer_c=False)
         common = [
             "/nologo", "/std:c++20", "/O2", "/DNDEBUG", "/MD", "/EHs-c-", "/GR-", "/W4",
             "/DOCELOT_BUILDING=1", "/DOCELOT_DLL=1", "/DOCELOT_ENABLE_TEST_HOOKS=0",
@@ -265,52 +343,36 @@ class BuildOcelotShared(build_ext):
             if src.is_file():
                 obj = obj_dir / f"{src.stem}.obj"
                 tu_flags = [f"-clang:{f}" for f in gnu_flags] if is_clang_cl else msvc_flags
-                subprocess.run([cl, *common, *tu_flags, "/c", str(src), f"/Fo{obj}"], check=True)
+                subprocess.run([*cl_cmd, *common, *tu_flags, "/c", str(src), f"/Fo{obj}"], check=True)
                 objs.append(str(obj))
                 dispatch_defs.append(f"/D{define}")
-        base_flags = [f"-clang:{f}" for f in X86_BASELINE_FLAGS] if (is_clang_cl and is_x86) else []
+        if is_clang_cl and is_x86:
+            base_flags = [f"-clang:{f}" for f in X86_BASELINE_FLAGS]
+        elif is_clang_cl and is_arm64:
+            base_flags = ["-clang:-march=armv8-a+nosimd+nocrypto", "-clang:-mgeneral-regs-only"]
+        else:
+            base_flags = []
         for rel in CORE_SOURCES:
             src = native_root / rel
             if src.is_file():
                 obj = obj_dir / f"{src.stem}.obj"
-                subprocess.run([cl, *common, *base_flags, *dispatch_defs, "/c", str(src), f"/Fo{obj}"], check=True)
+                subprocess.run([*cl_cmd, *common, *base_flags, *dispatch_defs, "/c", str(src), f"/Fo{obj}"], check=True)
                 objs.append(str(obj))
-        subprocess.run([cl, "/nologo", "/LD", *objs, "bcrypt.lib", f"/Fe{out_path}"], check=True)
+        subprocess.run([*cl_cmd, "/nologo", "/LD", *objs, "bcrypt.lib", f"/Fe{out_path}"], check=True)
 
-    def build_extension(self, ext):
-        if ext.name == "ocelot._py_mt":
-            self._build_py_mt(ext)
-            return
-        if ext.name != "ocelot._libocelot":
-            super().build_extension(ext)
-            return
-
-        native_root = _resolve_native_root()
-        darwin_flags, darwin_archs = _darwin_arch_info()
-        if len(darwin_archs) > 1:
-            arch = "universal2"
-        elif len(darwin_archs) == 1:
-            arch = next(iter(darwin_archs))
-        else:
-            arch = os.environ.get("OCELOT_TARGET_ARCH", platform.machine()).lower()
-
+    def _build_libocelot_gnu_single_arch(
+        self,
+        cxx_cmd: list,
+        native_root: pathlib.Path,
+        out_path: pathlib.Path,
+        obj_dir: pathlib.Path,
+        arch: str,
+        arch_flags: list,
+    ) -> None:
         is_x86 = arch in ("x86_64", "amd64")
         is_arm64 = arch in ("aarch64", "arm64")
         is_wasm = arch.startswith("wasm")
 
-        out_path = pathlib.Path(self.get_ext_fullpath(ext.name)).resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        obj_dir = pathlib.Path(self.build_temp).resolve() / "ocelot_objs"
-        if obj_dir.exists():
-            shutil.rmtree(obj_dir)
-        obj_dir.mkdir(parents=True, exist_ok=True)
-
-        drv = self._compiler_driver_kind()
-        if drv in ("msvc", "clang-cl"):
-            self._build_libocelot_msvc(native_root, out_path, obj_dir, is_x86, is_arm64, drv == "clang-cl")
-            return
-
-        cxx = os.environ.get("CXX", "g++" if sys.platform != "darwin" else "clang++")
         common = [
             "-std=c++20", "-O3", "-DNDEBUG",
             "-Wall", "-Wextra", "-Wpedantic", "-Wvla",
@@ -318,7 +380,7 @@ class BuildOcelotShared(build_ext):
             "-fvisibility=hidden", "-fvisibility-inlines-hidden",
             "-DOCELOT_BUILDING=1", "-DOCELOT_DLL=1", "-DOCELOT_ENABLE_TEST_HOOKS=0",
             f"-I{native_root / 'include'}",
-            *darwin_flags,
+            *arch_flags,
         ]
         if sys.platform != "win32":
             common.append("-fPIC")
@@ -343,7 +405,7 @@ class BuildOcelotShared(build_ext):
             src = native_root / rel
             if src.is_file():
                 obj = obj_dir / f"{src.stem}.o"
-                subprocess.run([cxx, *common, *isa_flags, "-c", str(src), "-o", str(obj)], check=True)
+                subprocess.run([*cxx_cmd, *common, *isa_flags, "-c", str(src), "-o", str(obj)], check=True)
                 objs.append(str(obj))
                 dispatch_defs.append(f"-D{define}")
 
@@ -352,12 +414,12 @@ class BuildOcelotShared(build_ext):
             if src.is_file():
                 obj = obj_dir / f"{src.stem}.o"
                 subprocess.run(
-                    [cxx, *common, *baseline_flags, *dispatch_defs, "-c", str(src), "-o", str(obj)],
+                    [*cxx_cmd, *common, *baseline_flags, *dispatch_defs, "-c", str(src), "-o", str(obj)],
                     check=True,
                 )
                 objs.append(str(obj))
 
-        link_cmd = [cxx, "-shared", "-fno-lto", "-fvisibility=hidden", *darwin_flags]
+        link_cmd = [*cxx_cmd, "-shared", "-fno-lto", "-fvisibility=hidden", *arch_flags]
         version_script = native_root / "cmake" / "ocelot.map"
         if sys.platform.startswith("linux"):
             if not version_script.is_file():
@@ -370,6 +432,57 @@ class BuildOcelotShared(build_ext):
             link_cmd.append("-pthread")
         link_cmd.extend(["-o", str(out_path)])
         subprocess.run(link_cmd, check=True)
+
+    def build_extension(self, ext):
+        if ext.name == "ocelot._py_mt":
+            self._build_py_mt(ext)
+            return
+        if ext.name != "ocelot._libocelot":
+            super().build_extension(ext)
+            return
+
+        native_root = _resolve_native_root()
+        darwin_flags, darwin_archs = _darwin_arch_info()
+        out_path = pathlib.Path(self.get_ext_fullpath(ext.name)).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        obj_dir = pathlib.Path(self.build_temp).resolve() / "ocelot_objs"
+        if obj_dir.exists():
+            shutil.rmtree(obj_dir)
+        obj_dir.mkdir(parents=True, exist_ok=True)
+
+        drv = self._compiler_driver_kind()
+        if drv in ("msvc", "clang-cl"):
+            arch = os.environ.get("OCELOT_TARGET_ARCH", platform.machine()).lower()
+            self._build_libocelot_msvc(
+                native_root,
+                out_path,
+                obj_dir,
+                arch in ("x86_64", "amd64"),
+                arch in ("aarch64", "arm64"),
+                drv == "clang-cl",
+            )
+            return
+
+        cxx_raw = os.environ.get("CXX", "g++" if sys.platform != "darwin" else "clang++")
+        cxx_cmd = shlex.split(cxx_raw) if cxx_raw.strip() else ["g++"]
+
+        if len(darwin_archs) > 1:
+            slices = []
+            for s_arch in sorted(darwin_archs):
+                s_obj_dir = obj_dir / s_arch
+                s_obj_dir.mkdir(parents=True, exist_ok=True)
+                s_out = obj_dir / f"libocelot_{s_arch}.dylib"
+                self._build_libocelot_gnu_single_arch(
+                    cxx_cmd, native_root, s_out, s_obj_dir, s_arch, ["-arch", s_arch]
+                )
+                slices.append(str(s_out))
+            subprocess.run(["lipo", "-create", *slices, "-output", str(out_path)], check=True)
+            return
+
+        arch = next(iter(darwin_archs)) if len(darwin_archs) == 1 else os.environ.get(
+            "OCELOT_TARGET_ARCH", platform.machine()
+        ).lower()
+        self._build_libocelot_gnu_single_arch(cxx_cmd, native_root, out_path, obj_dir, arch, darwin_flags)
 
 
 setup(

@@ -82,9 +82,10 @@ target_compile_definitions(ocelot_core_obj PRIVATE OCELOT_BUILDING OCELOT_DLL)
 target_compile_options(ocelot_core_obj PRIVATE ${OCELOT_COMMON_CXX_FLAGS} ${OCELOT_BASELINE_ISA_FLAGS})
 
 set(OCELOT_OBJ_TARGETS $<TARGET_OBJECTS:ocelot_core_obj>)
+set(OCELOT_FUZZ_SIMD_OBJ_TARGETS "")
 set(OCELOT_DISPATCH_DEFS "")
 
-# Helper macro: add isolated per-TU SIMD object library automatically when source file exists
+# Helper macro: add isolated per-TU SIMD object library (and matching fuzzer object when enabled) [P2-22, R4-P2-06]
 macro(ocelot_try_add_simd_tu _name _src_rel _def_name)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_src_rel}")
         add_library(${_name} OBJECT "${_src_rel}")
@@ -93,6 +94,13 @@ macro(ocelot_try_add_simd_tu _name _src_rel _def_name)
         target_compile_options(${_name} PRIVATE ${OCELOT_COMMON_CXX_FLAGS} ${ARGN})
         list(APPEND OCELOT_OBJ_TARGETS $<TARGET_OBJECTS:${_name}>)
         list(APPEND OCELOT_DISPATCH_DEFS "${_def_name}=1")
+        if(OCELOT_BUILD_FUZZERS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_ocelot_wire_and_api.cpp")
+            add_library(${_name}_fuzz OBJECT "${_src_rel}")
+            target_include_directories(${_name}_fuzz PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+            target_compile_definitions(${_name}_fuzz PRIVATE OCELOT_STATIC)
+            target_compile_options(${_name}_fuzz PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer-no-link ${ARGN})
+            list(APPEND OCELOT_FUZZ_SIMD_OBJ_TARGETS $<TARGET_OBJECTS:${_name}_fuzz>)
+        endif()
     endif()
 endmacro()
 
@@ -260,69 +268,23 @@ if(OCELOT_BUILD_BENCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/adapters/ben
 endif()
 
 if(OCELOT_BUILD_FUZZERS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_ocelot_wire_and_api.cpp")
-    # Build isolated SanitizerCoverage-instrumented core & per-ISA SIMD objects strictly for fuzzing
-    # so OCELOT_BUILD_FUZZERS=OFF production artifacts stay SHA-256 identical [P2-22]!
+    # Build isolated SanitizerCoverage-instrumented core & shared per-ISA SIMD objects strictly for fuzzing
+    # so OCELOT_BUILD_FUZZERS=OFF production artifacts stay SHA-256 identical [P2-22, R4-P2-06]!
     add_library(ocelot_fuzz_core_obj OBJECT ${OCELOT_CORE_SOURCES})
     target_include_directories(ocelot_fuzz_core_obj PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_compile_definitions(ocelot_fuzz_core_obj PRIVATE OCELOT_STATIC ${OCELOT_DISPATCH_DEFS})
     target_compile_options(ocelot_fuzz_core_obj PRIVATE
         ${OCELOT_COMMON_CXX_FLAGS} ${OCELOT_BASELINE_ISA_FLAGS} -fsanitize=fuzzer-no-link)
-    set(OCELOT_FUZZ_OBJ_TARGETS $<TARGET_OBJECTS:ocelot_fuzz_core_obj>)
-
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-        add_library(ocelot_fuzz_k_ssse3 OBJECT src/kernels/ocelot_kernels_ssse3.cpp)
-        target_include_directories(ocelot_fuzz_k_ssse3 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-        target_compile_options(ocelot_fuzz_k_ssse3 PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer-no-link
-            -mssse3 -mpclmul -mno-avx -mno-avx2 -mno-avx512f -mno-aes -mno-gfni -mno-bmi -mno-bmi2)
-
-        add_library(ocelot_fuzz_k_avx2 OBJECT src/kernels/ocelot_kernels_avx2.cpp)
-        target_include_directories(ocelot_fuzz_k_avx2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-        target_compile_options(ocelot_fuzz_k_avx2 PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer-no-link
-            -mavx2 -mpclmul -maes -mbmi -mbmi2 -mlzcnt -mpopcnt -mno-avx512f -mno-gfni -mno-vpclmulqdq -mno-vaes)
-
-        add_library(ocelot_fuzz_k_avx2_gfni OBJECT src/kernels/ocelot_kernels_avx2_gfni.cpp)
-        target_include_directories(ocelot_fuzz_k_avx2_gfni PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-        target_compile_options(ocelot_fuzz_k_avx2_gfni PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer-no-link
-            -mavx2 -mpclmul -maes -mbmi -mbmi2 -mlzcnt -mpopcnt -mgfni -mvpclmulqdq -mvaes -mno-avx512f)
-
-        add_library(ocelot_fuzz_k_avx512 OBJECT src/kernels/ocelot_kernels_avx512.cpp)
-        target_include_directories(ocelot_fuzz_k_avx512 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-        target_compile_options(ocelot_fuzz_k_avx512 PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer-no-link
-            -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mbmi -mbmi2 -mlzcnt -mpopcnt -mno-gfni -mno-vaes)
-
-        add_library(ocelot_fuzz_k_avx512_gfni_vaes OBJECT src/kernels/ocelot_kernels_avx512_gfni_vaes.cpp)
-        target_include_directories(ocelot_fuzz_k_avx512_gfni_vaes PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-        target_compile_options(ocelot_fuzz_k_avx512_gfni_vaes PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer-no-link
-            -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mvaes -mgfni -mbmi -mbmi2 -mlzcnt -mpopcnt)
-
-        list(APPEND OCELOT_FUZZ_OBJ_TARGETS
-            $<TARGET_OBJECTS:ocelot_fuzz_k_ssse3>
-            $<TARGET_OBJECTS:ocelot_fuzz_k_avx2>
-            $<TARGET_OBJECTS:ocelot_fuzz_k_avx2_gfni>
-            $<TARGET_OBJECTS:ocelot_fuzz_k_avx512>
-            $<TARGET_OBJECTS:ocelot_fuzz_k_avx512_gfni_vaes>)
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-        add_library(ocelot_fuzz_k_neon_v80 OBJECT src/kernels/ocelot_kernels_neon_v80.cpp)
-        target_include_directories(ocelot_fuzz_k_neon_v80 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-        target_compile_options(ocelot_fuzz_k_neon_v80 PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer-no-link
-            -march=armv8-a+simd+nocrypto)
-
-        add_library(ocelot_fuzz_k_neon_pmull OBJECT src/kernels/ocelot_kernels_neon_pmull.cpp)
-        target_include_directories(ocelot_fuzz_k_neon_pmull PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-        target_compile_options(ocelot_fuzz_k_neon_pmull PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer-no-link
-            -march=armv8-a+simd+crypto)
-
-        list(APPEND OCELOT_FUZZ_OBJ_TARGETS
-            $<TARGET_OBJECTS:ocelot_fuzz_k_neon_v80>
-            $<TARGET_OBJECTS:ocelot_fuzz_k_neon_pmull>)
-    endif()
+    set(OCELOT_FUZZ_OBJ_TARGETS $<TARGET_OBJECTS:ocelot_fuzz_core_obj> ${OCELOT_FUZZ_SIMD_OBJ_TARGETS})
 
     add_executable(fuzz_ocelot_wire_and_api fuzz/fuzz_ocelot_wire_and_api.cpp ${OCELOT_FUZZ_OBJ_TARGETS})
     target_include_directories(fuzz_ocelot_wire_and_api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_compile_definitions(fuzz_ocelot_wire_and_api PRIVATE OCELOT_STATIC)
     target_compile_options(fuzz_ocelot_wire_and_api PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer)
     target_link_options(fuzz_ocelot_wire_and_api PRIVATE -fsanitize=fuzzer)
-    if(OCELOT_NEEDS_POSIX_THREADS)
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
+        target_link_libraries(fuzz_ocelot_wire_and_api PRIVATE bcrypt)
+    elseif(OCELOT_NEEDS_POSIX_THREADS)
         target_link_libraries(fuzz_ocelot_wire_and_api PRIVATE Threads::Threads)
     endif()
 endif()
@@ -350,9 +312,9 @@ endif()
 if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
     set(OCELOT_PC_LIBS_PRIVATE "-lbcrypt")
 elseif(OCELOT_NEEDS_POSIX_THREADS)
-    if(DEFINED CMAKE_THREAD_LIBS_INIT AND NOT "${CMAKE_THREAD_LIBS_INIT}" STREQUAL "")
+    if(DEFINED CMAKE_THREAD_LIBS_INIT)
         set(OCELOT_PC_LIBS_PRIVATE "${CMAKE_THREAD_LIBS_INIT}")
-    elseif(CMAKE_HAVE_PTHREADS_CREATE OR CMAKE_USE_PTHREADS_INIT)
+    elseif(CMAKE_USE_PTHREADS_INIT)
         set(OCELOT_PC_LIBS_PRIVATE "-pthread")
     else()
         set(OCELOT_PC_LIBS_PRIVATE "")

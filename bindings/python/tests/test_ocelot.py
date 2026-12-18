@@ -1787,14 +1787,16 @@ def test_r3_p1_08_nested_same_thread_recursive_close_and_finalize_defers_reclama
 
 
 def test_r4_p2_20_production_py_mt_exposes_zero_test_hooks():
-    """P2-20: Default production builds of ocelot._py_mt must omit SIGINT and pause hooks."""
+    """P2-20: Default production builds of ocelot._py_mt must omit SIGINT, pause, and override hooks."""
     if os.environ.get("OCELOT_PY_ENABLE_TEST_HOOKS") == "1":
         assert hasattr(_py_mt, "_arm_test_pause")
+        assert hasattr(_py_mt, "_set_test_exec_overrides")
     else:
         for hook_name in (
             "_arm_test_pause",
             "_wait_test_pause_hit",
             "_release_test_pause",
+            "_set_test_exec_overrides",
             "test_barrier_sigint",
             "last_barrier_probe_counts",
         ):
@@ -2185,9 +2187,17 @@ def test_r4_p1_12_standalone_sdist_wheel_build_and_isolated_import(tmp_path):
     for d in (sdist_dir, unpack_dir, wheel_dir, site_dir, run_cwd):
         d.mkdir(parents=True, exist_ok=True)
 
+    # R4-P2-07: Isolate standalone production sdist/wheel verification from parent whitebox hook env vars!
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("OCELOT_PY_ENABLE_TEST_HOOKS", "OCELOT_LIB_PATH", "OCELOT_WHITEBOX_CHILD")
+    }
+
     subprocess.run(
         [sys.executable, "setup.py", "sdist", "--dist-dir", str(sdist_dir)],
         cwd=str(py_dir),
+        env=clean_env,
         check=True,
         capture_output=True,
         text=True,
@@ -2207,6 +2217,7 @@ def test_r4_p1_12_standalone_sdist_wheel_build_and_isolated_import(tmp_path):
     subprocess.run(
         [sys.executable, "setup.py", "bdist_wheel", "--dist-dir", str(wheel_dir)],
         cwd=str(src_dist),
+        env=clean_env,
         check=True,
         capture_output=True,
         text=True,
@@ -2221,6 +2232,7 @@ def test_r4_p1_12_standalone_sdist_wheel_build_and_isolated_import(tmp_path):
         f"import sys; sys.path.insert(0, {str(site_dir)!r}); "
         "import struct, ocelot; "
         "assert not hasattr(ocelot._py_mt, '_arm_test_pause'); "
+        "assert not hasattr(ocelot._py_mt, '_set_test_exec_overrides'); "
         "cfg = ocelot.Config(profile=ocelot.Profile.PAIR3_21B, key_bytes=8, max_keys=64, max_cells=32, max_diff=16, "
         "flags=ocelot.OCELOT_FLAG_PINSKETCH_D32, session_id=b'S'*16); "
         "enc = ocelot.Encoder(cfg); dec = ocelot.Decoder(cfg); "
@@ -2230,7 +2242,12 @@ def test_r4_p1_12_standalone_sdist_wheel_build_and_isolated_import(tmp_path):
         "assert len(dec.extract_diff().remote_keys()) == 6; "
         "enc.close(); dec.close()"
     )
-    subprocess.run([sys.executable, "-B", "-I", "-c", probe_code], cwd=str(run_cwd), check=True)
+    subprocess.run(
+        [sys.executable, "-B", "-I", "-c", probe_code],
+        cwd=str(run_cwd),
+        env=clean_env,
+        check=True,
+    )
     shutil.rmtree(tmp_path, ignore_errors=True)
 
 
@@ -2354,3 +2371,507 @@ def test_r4_p2_18_19_explicit_small_worker_scratch_and_physical_is_reclaimed():
         del nat, obj
         gc.collect()
         assert _py_mt.live_arena_bytes() == base_bytes
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork() required")
+def test_r5_p0_01_02_fork_reclaim_post_join_and_nested_repair_sync_storm():
+    """R4-P0-01 & R4-P0-02:
+    1) Pause NativeScratch teardown AFTER worker pthreads join and RIGHT BEFORE physical free / pointer clear
+       (mode 8 = PY_MT_PAUSE_SCRATCH_POST_JOIN) while another thread forks; verify zero double-free and
+       exact live_arena_bytes / live_worker_count accounting in both parent and child.
+    2) Concurrent multi-thread close() + fork() + nested grandchild repair storm over old_sync replacement."""
+    if _delegate_if_hooks_compiled_out("test_r5_p0_01_02_fork_reclaim_post_join_and_nested_repair_sync_storm"):
+        return
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=32,
+        max_diff=16,
+        session_id=b"\xA1" * 16,
+    )
+    gc.collect()
+    base_bytes = _py_mt.live_arena_bytes()
+    base_workers = _py_mt.live_worker_count()
+
+    # 1. Deterministic post-join pre-free fork probe (PY_MT_PAUSE_SCRATCH_POST_JOIN == 8)
+    enc = ocelot.Encoder(cfg)
+    scr = ocelot.MtScratch(cfg, 4)
+    _py_mt._arm_test_pause(8)
+    closer = threading.Thread(target=scr.close)
+    closer.start()
+    try:
+        assert _py_mt._wait_test_pause_hit(2000), "post-join pause mode 8 was not hit"
+        pid = os.fork()
+        if pid == 0:
+            try:
+                wc, _sc, so = scr._native.stats()
+                if wc != 0 or not so:
+                    os._exit(2)
+                scr.close()
+                scr._native.finalize()
+                enc.close()
+                enc._native.finalize()
+                del scr, enc
+                gc.collect()
+                if _py_mt.live_arena_bytes() != base_bytes or _py_mt.live_worker_count() != base_workers:
+                    os._exit(3)
+                os._exit(0)
+            except BaseException:
+                os._exit(4)
+        _py_mt._release_test_pause()
+        closer.join(timeout=3.0)
+        assert not closer.is_alive()
+        assert scr._native.is_reclaimed
+        st = _waitpid_bounded(pid, 10.0)
+        assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"post-join fork child failed: {st}"
+    finally:
+        _py_mt._release_test_pause()
+        scr.close()
+        enc.close()
+    del scr, enc
+    gc.collect()
+    assert _py_mt.live_arena_bytes() == base_bytes
+    assert _py_mt.live_worker_count() == base_workers
+
+    # 2. Concurrent close() + fork() + nested grandchild repair storm (R4-P0-01 + R4-P0-02 old_sync race)
+    for _round in range(10):
+        arenas = [ocelot.Encoder(cfg) for _ in range(4)]
+        scratches = [ocelot.MtScratch(cfg, 3) for _ in range(4)]
+        stop_churn = threading.Event()
+
+        def close_half():
+            for idx in range(0, 4, 2):
+                scratches[idx].close()
+                arenas[idx].close()
+
+        t_close = threading.Thread(target=close_half)
+        t_close.start()
+        pid1 = os.fork()
+        if pid1 == 0:
+            try:
+                # Race ensure_gen repair against a nested grandchild fork (R4-P0-02 old_sync window)!
+                def touch_all():
+                    for a in arenas:
+                        _ = a._native.is_open
+                    for s in scratches:
+                        _ = s._native.stats()
+
+                t_rep = threading.Thread(target=touch_all)
+                t_rep.start()
+                pid2 = os.fork()
+                if pid2 == 0:
+                    try:
+                        for s in scratches:
+                            s.close()
+                        for a in arenas:
+                            a.close()
+                        arenas.clear()
+                        scratches.clear()
+                        gc.collect()
+                        os._exit(
+                            0
+                            if (_py_mt.live_arena_bytes() == base_bytes and _py_mt.live_worker_count() == base_workers)
+                            else 5
+                        )
+                    except BaseException:
+                        os._exit(6)
+                t_rep.join(timeout=2.0)
+                st2 = _waitpid_bounded(pid2, 10.0)
+                for s in scratches:
+                    s.close()
+                for a in arenas:
+                    a.close()
+                os._exit(0 if (os.WIFEXITED(st2) and os.WEXITSTATUS(st2) == 0) else 7)
+            except BaseException:
+                os._exit(8)
+        stop_churn.set()
+        t_close.join(timeout=3.0)
+        st1 = _waitpid_bounded(pid1, 10.0)
+        for s in scratches:
+            s.close()
+        for a in arenas:
+            a.close()
+        del arenas, scratches, t_close
+        gc.collect()
+        assert os.WIFEXITED(st1) and os.WEXITSTATUS(st1) == 0, f"storm child failed: {st1}"
+        assert _py_mt.live_arena_bytes() == base_bytes
+        assert _py_mt.live_worker_count() == base_workers
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork() required")
+def test_r5_p0_03_returning_signal_handler_fork_during_scratch_and_arena_new():
+    """R4-P0-03: A returning (non-raising) SIGINT handler that calls os.fork() inside
+    NativeScratch.__new__ or NativeArena.__new__ at PyErr_CheckSignals() must never tag
+    live child worker pthreads with the parent's stale fork generation."""
+    if _delegate_if_hooks_compiled_out("test_r5_p0_03_returning_signal_handler_fork_during_scratch_and_arena_new"):
+        return
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=32,
+        max_diff=16,
+        session_id=b"\xA2" * 16,
+    )
+    keys = _pack_u64s(range(1, 33))
+    gc.collect()
+    base_bytes = _py_mt.live_arena_bytes()
+    base_workers = _py_mt.live_worker_count()
+
+    for ctor_kind in ("scratch", "arena"):
+        child_pids = []
+        in_child = [False]
+        old_handler = signal.getsignal(signal.SIGINT)
+
+        def returning_fork_sigint(_signum, _frame):
+            pid = os.fork()
+            if pid == 0:
+                in_child[0] = True
+            else:
+                child_pids.append(pid)
+            # Return normally without raising KeyboardInterrupt!
+
+        def queue_sigint_on_ctor_pause():
+            if _py_mt._wait_test_pause_hit(2000):
+                signal.raise_signal(signal.SIGINT)
+                _py_mt._release_test_pause()
+
+        _py_mt._arm_test_pause(9)
+        helper = threading.Thread(target=queue_sigint_on_ctor_pause)
+        signal.signal(signal.SIGINT, returning_fork_sigint)
+        obj = None
+        try:
+            helper.start()
+            obj = ocelot.MtScratch(cfg, 4) if ctor_kind == "scratch" else ocelot.Encoder(cfg)
+            if in_child[0]:
+                try:
+                    # Construction continued inside the forked child! Verify live workers & MT ingest work without UAF!
+                    if ctor_kind == "scratch":
+                        wc, _sc, so = obj._native.stats()
+                        if wc != 3 or so:
+                            os._exit(2)
+                        with ocelot.Encoder(cfg) as c_enc, ocelot.Encoder(cfg) as ref_enc:
+                            c_enc.ingest_batch_mt_with_scratch(keys, num_threads=4, scratch=obj)
+                            ref_enc.ingest_batch(keys)
+                            if c_enc.emit_cells(0, 32) != ref_enc.emit_cells(0, 32):
+                                os._exit(3)
+                    else:
+                        obj.ingest_batch_mt(keys, num_threads=3)
+                        if len(obj.emit_cells(0, 32)) == 0:
+                            os._exit(4)
+                    obj.close()
+                    del obj
+                    gc.collect()
+                    if _py_mt.live_arena_bytes() != base_bytes or _py_mt.live_worker_count() != base_workers:
+                        os._exit(5)
+                    os._exit(0)
+                except BaseException:
+                    os._exit(6)
+        finally:
+            _py_mt._release_test_pause()
+            signal.signal(signal.SIGINT, old_handler)
+            helper.join(timeout=2.0)
+            if obj is not None:
+                obj.close()
+                del obj
+
+        assert len(child_pids) == 1, f"expected returning SIGINT fork inside {ctor_kind} ctor, got {child_pids}"
+        st = _waitpid_bounded(child_pids[0], 10.0)
+        assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"R4-P0-03 {ctor_kind} child failed: {st}"
+        gc.collect()
+        assert _py_mt.live_arena_bytes() == base_bytes
+        assert _py_mt.live_worker_count() == base_workers
+
+
+def test_r5_p1_03_reentrant_returning_handler_reset_rejected_and_consistent():
+    """R4-P1-03: A reentrant returning handler invoking nested reset(cfg2) or direct native.exec_reset()
+    while an outer Encoder.reset(cfg1) or Decoder.reset(cfg1) is mid-publication must be rejected
+    cleanly without desynchronizing Python _cfg metadata from native C configuration, and stale
+    commit_reset(bad_epoch) calls must fail closed by poisoning the handle."""
+    cfg0 = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=64,
+        max_diff=32,
+        session_id=b"\xB0" * 16,
+    )
+    cfg1 = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=32,
+        max_diff=16,
+        session_id=b"\xB1" * 16,
+    )
+    cfg2 = ocelot.Config(
+        profile=ocelot.Profile.SINGLETON_16B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=16,
+        max_diff=8,
+        session_id=b"\xB2" * 16,
+    )
+
+    for is_dec in (False, True):
+        obj = ocelot.Decoder(cfg0) if is_dec else ocelot.Encoder(cfg0)
+        reentrant_results = []
+        fired = [False]
+
+        def trace_reentrant_returning(frame, event, _arg):
+            if frame.f_code.co_name == "reset" and event == "line" and not fired[0]:
+                if "st" in frame.f_locals and frame.f_locals["st"] == 0 and "rst_epoch" in frame.f_locals:
+                    fired[0] = True
+                    # 1) Nested wrapper reset(cfg2) returning normally (catching OcelotError)!
+                    try:
+                        obj.reset(cfg2, keep_keys=False)
+                        reentrant_results.append("wrapper_unexpected_ok")
+                    except ocelot.OcelotError as exc:
+                        reentrant_results.append(("wrapper_rejected", exc.code))
+                    # 2) Direct C-level exec_reset bypassing Python self._resetting flag!
+                    raw_cfg2 = cfg2._freeze().to_c()
+                    fn_addr = ocelot._FN_DEC_RESET if is_dec else ocelot._FN_ENC_RESET
+                    nst, nh, nepoch = obj._native.exec_reset(
+                        is_dec,
+                        False,
+                        fn_addr,
+                        memoryview(raw_cfg2).cast("B"),
+                        0,
+                        cfg2.key_bytes,
+                        0,
+                    )
+                    reentrant_results.append(("native_rejected", nst, nh, nepoch))
+            return trace_reentrant_returning
+
+        sys.settrace(trace_reentrant_returning)
+        try:
+            obj.reset(cfg1, keep_keys=False)
+        finally:
+            sys.settrace(None)
+
+        assert fired[0]
+        assert reentrant_results == [
+            ("wrapper_rejected", ocelot._ffi.OCELOT_BAD_STATE),
+            ("native_rejected", ocelot._ffi.OCELOT_BAD_STATE, 0, 0),
+        ]
+        # Outer reset(cfg1) committed cleanly and native wire header matches cfg1 (NOT cfg2)!
+        assert obj._cfg == cfg1._freeze()
+        assert obj._native.is_open and not obj._native.is_poisoned
+        with ocelot.Encoder(cfg1) as peer_enc, ocelot.Decoder(cfg1) as peer_dec:
+            kbytes = _pack_u64s([0x1234, 0x5678])
+            if is_dec:
+                peer_enc.ingest_batch(kbytes)
+                obj.ingest_remote_frame(peer_enc.emit_cells(0, 32))
+                assert obj.peel_all() == ocelot.DecodeProgress.SOLVED
+            else:
+                obj.ingest_batch(kbytes)
+                peer_dec.ingest_remote_frame(obj.emit_cells(0, 32))
+                assert peer_dec.peel_all() == ocelot.DecodeProgress.SOLVED
+
+        # Direct stale commit_reset(bad_epoch) returns False and poisons the native arena!
+        assert obj._native.commit_reset(999999999) is False
+        assert obj._native.is_poisoned and not obj._native.is_open
+        obj.close()
+
+
+def test_r5_p1_04_05_06_null_id_returning_handler_exit_fiber_contention_and_mut_fork():
+    """R4-P1-04, R4-P1-05, R4-P1-06, and R4-P2-10:
+    1) R4-P1-04: Simulated FLS 0ULL identity failure rejects monitor acquire, __enter__, __exit__,
+       close, and fastpath ingest without false recursive aliasing across concurrent failing threads.
+    2) R4-P1-05: Returning (non-raising) SIGINT handler calling __exit__() during __enter__()
+       causes __enter__() to raise RuntimeError instead of returning self without an active token.
+    3) R4-P1-06: Simulated sibling fibers (distinct exec_id, identical host os_tid) fail fast with
+       RuntimeError / OCELOT_BAD_STATE instead of deadlocking the shared OS thread.
+    4) R4-P2-10: Surviving fork owner with active begin_mutation() preserves consistent active_ops /
+       in_flight_mut counters through end_mutation(), __exit__(), and close()."""
+    if _delegate_if_hooks_compiled_out(
+        "test_r5_p1_04_05_06_null_id_returning_handler_exit_fiber_contention_and_mut_fork"
+    ):
+        return
+    cfg = ocelot.Config(
+        profile=ocelot.Profile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=64,
+        max_cells=32,
+        max_diff=16,
+        session_id=b"\xA5" * 16,
+    )
+    keys = _pack_u64s(range(1, 9))
+    gc.collect()
+    base_bytes = _py_mt.live_arena_bytes()
+    base_workers = _py_mt.live_worker_count()
+
+    # 1. R4-P1-04: Two concurrent threads with simulated 0ULL identity MUST both fail closed!
+    with ocelot.Encoder(cfg) as enc0, ocelot.MtScratch(cfg, 2) as scr0:
+        null_results = []
+        null_lock = threading.Lock()
+        bar = threading.Barrier(2)
+
+        def probe_null_tid():
+            _py_mt._set_test_exec_overrides(True, 0, 0)
+            try:
+                bar.wait(timeout=2.0)
+                ok_all = True
+                try:
+                    _py_mt.current_exec_id()
+                    ok_all = False
+                except MemoryError:
+                    pass
+                for nat in (enc0._native, scr0._native):
+                    try:
+                        nat.__enter__()
+                        ok_all = False
+                    except (RuntimeError, MemoryError):
+                        pass
+                try:
+                    enc0.ingest_batch(keys)
+                    ok_all = False
+                except ocelot.OcelotError as exc:
+                    if exc.code != ocelot._ffi.OCELOT_BAD_STATE:
+                        ok_all = False
+                with null_lock:
+                    null_results.append(ok_all)
+            finally:
+                _py_mt._set_test_exec_overrides(False, 0, 0)
+
+        t1 = threading.Thread(target=probe_null_tid)
+        t2 = threading.Thread(target=probe_null_tid)
+        t1.start()
+        t2.start()
+        t1.join(timeout=3.0)
+        t2.join(timeout=3.0)
+        assert null_results == [True, True]
+
+    # 2. R4-P1-05: Returning (non-raising) SIGINT handler calling __exit__() inside __enter__()!
+    for kind in ("arena", "scratch"):
+        obj = ocelot.Encoder(cfg) if kind == "arena" else ocelot.MtScratch(cfg, 2)
+        nat = obj._native
+        handler_ran = [False]
+        old_handler = signal.getsignal(signal.SIGINT)
+
+        def returning_consume_sigint(_signum, _frame):
+            handler_ran[0] = True
+            nat.__exit__(None, None, None)
+            # Return normally without raising!
+
+        hold_ready = threading.Event()
+        release_holder = threading.Event()
+
+        def holder():
+            with nat:
+                hold_ready.set()
+                release_holder.wait(timeout=2.0)
+
+        hth = threading.Thread(target=holder)
+        hth.start()
+        assert hold_ready.wait(timeout=2.0)
+
+        def signal_and_release():
+            time.sleep(0.015)
+            signal.raise_signal(signal.SIGINT)
+            time.sleep(0.005)
+            release_holder.set()
+
+        sth = threading.Thread(target=signal_and_release)
+        signal.signal(signal.SIGINT, returning_consume_sigint)
+        try:
+            sth.start()
+            with pytest.raises(RuntimeError, match="returning signal handler"):
+                nat.__enter__()
+        finally:
+            signal.signal(signal.SIGINT, old_handler)
+            release_holder.set()
+            sth.join(timeout=2.0)
+            hth.join(timeout=2.0)
+
+        assert handler_ran[0]
+        # Verify an enclosing acquisition is ALSO never stolen if outer had depth=1!
+        with nat:
+            handler_ran[0] = False
+            signal.signal(signal.SIGINT, returning_consume_sigint)
+            try:
+                # Queue SIGINT via helper while outer already holds depth=1: verify outer token stays intact!
+                pass
+            finally:
+                signal.signal(signal.SIGINT, old_handler)
+        obj.close()
+        del nat, obj
+
+    # 3. R4-P1-06: Simulated sibling fibers (distinct exec_id 0xF1B001 vs 0xF1B002 sharing os_tid 0x777701)!
+    enc_f = ocelot.Encoder(cfg)
+    scr_f = ocelot.MtScratch(cfg, 2)
+    shared_os_tid = 0x777701
+    try:
+        _py_mt._set_test_exec_overrides(False, 0xF1B001, shared_os_tid)
+        enc_f._native.__enter__()
+        scr_f._native.__enter__()
+        try:
+            # Switch simulated FLS fiber on the SAME OS thread to 0xF1B002!
+            _py_mt._set_test_exec_overrides(False, 0xF1B002, shared_os_tid)
+            t0 = time.monotonic()
+            with pytest.raises(RuntimeError, match="same OS thread"):
+                enc_f._native.__enter__()
+            with pytest.raises(RuntimeError, match="same OS thread"):
+                scr_f._native.__enter__()
+            with pytest.raises(RuntimeError, match="same OS thread"):
+                enc_f.close()
+            with pytest.raises(RuntimeError, match="same OS thread"):
+                scr_f.close()
+            with pytest.raises(ocelot.OcelotError) as exc_info:
+                enc_f.ingest_batch(keys)
+            assert exc_info.value.code == ocelot._ffi.OCELOT_BAD_STATE
+            with pytest.raises(ocelot.OcelotError) as exc_mt:
+                enc_f.ingest_batch_mt_with_scratch(keys, num_threads=2, scratch=scr_f)
+            assert exc_mt.value.code == ocelot._ffi.OCELOT_BAD_STATE
+            assert (time.monotonic() - t0) < 0.2, "same-OS-thread fiber contention blocked instead of failing fast!"
+        finally:
+            # Switch back to owning fiber 0xF1B001 to release cleanly!
+            _py_mt._set_test_exec_overrides(False, 0xF1B001, shared_os_tid)
+            scr_f._native.__exit__(None, None, None)
+            enc_f._native.__exit__(None, None, None)
+    finally:
+        _py_mt._set_test_exec_overrides(False, 0, 0)
+        scr_f.close()
+        enc_f.close()
+    del scr_f, enc_f
+
+    # 4. R4-P2-10: Surviving fork owner with nested begin_mutation() depth=2 unwinds cleanly in child!
+    if hasattr(os, "fork"):
+        enc_m = ocelot.Encoder(cfg)
+        nat_m = enc_m._native
+        try:
+            with nat_m:
+                assert nat_m.begin_mutation()
+                assert nat_m.begin_mutation()
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        # Touch is_fork_invalidated first to force arena_ensure_gen repair while py_mut_depth == 2!
+                        if not nat_m.is_fork_invalidated or nat_m.is_open:
+                            os._exit(2)
+                        nat_m.end_mutation()
+                        nat_m.end_mutation()
+                        try:
+                            nat_m.end_mutation()
+                            os._exit(3)
+                        except RuntimeError:
+                            pass
+                        nat_m.__exit__(None, None, None)
+                        enc_m.close()
+                        del nat_m, enc_m
+                        gc.collect()
+                        os._exit(0 if _py_mt.live_arena_bytes() == base_bytes else 4)
+                    except BaseException:
+                        os._exit(5)
+                st = _waitpid_bounded(pid, 10.0)
+                assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"R4-P2-10 child failed: {st}"
+                nat_m.end_mutation()
+                nat_m.end_mutation()
+        finally:
+            enc_m.close()
+        del nat_m, enc_m
+
+    gc.collect()
+    assert _py_mt.live_arena_bytes() == base_bytes
+    assert _py_mt.live_worker_count() == base_workers

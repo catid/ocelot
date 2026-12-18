@@ -571,7 +571,12 @@ impl PersistentWorkerPool {
 
 impl Drop for PersistentWorkerPool {
     fn drop(&mut self) {
-        if self.workers.is_empty() || self.owner_pid != std::process::id() {
+        if self.workers.is_empty() {
+            return;
+        }
+        if self.owner_pid != std::process::id() {
+            // Suppress JoinHandle::drop (pthread_detach) on inherited parent thread IDs after fork() [R4-P2-05]!
+            core::mem::forget(core::mem::take(&mut self.workers));
             return;
         }
         {

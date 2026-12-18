@@ -252,4 +252,57 @@ fn r4_terminal_statuses_bounded_resumption_and_extraction() {
     ex_dec.ingest_remote_frame(&frame[..wn]).unwrap();
     let err = ex_dec.peel_all().unwrap_err();
     assert_eq!(err.code(), ocelot_sys::OCELOT_EXHAUSTED);
+
+    // Forced DecodeProgress::Stalled (OCELOT_STALLED == 21) on try_packet0 and peel_all [Nit-16]
+    let st_cfg = Config::new(Profile::Singleton16B, 8, 0, 96, 8)
+        .unwrap()
+        .with_flags(ocelot_sys::OCELOT_FLAG_PINSKETCH_D32);
+    let mut st_enc = Encoder::new(st_cfg).unwrap();
+    let mut many_keys = Vec::with_capacity(2048 * 8);
+    for i in 0..2048u64 {
+        many_keys.extend_from_slice(&(0x77_0000u64 + i * 11u64).to_le_bytes());
+    }
+    st_enc.ingest_batch(&many_keys).unwrap();
+    let st_cap = frame_bytes_bound(Profile::Singleton16B, st_cfg.flags(), 0, 48).unwrap();
+    let (mut st_f0, mut st_f1) = (vec![0u8; st_cap], vec![0u8; st_cap]);
+    let n0 = st_enc.emit_cells(0, 48, &mut st_f0).unwrap();
+    let n1 = st_enc.emit_cells(48, 48, &mut st_f1).unwrap();
+    let mut st_dec = Decoder::new(st_cfg).unwrap();
+    st_dec.ingest_remote_frame(&st_f0[..n0]).unwrap();
+    st_dec.ingest_remote_frame(&st_f1[..n1]).unwrap();
+    assert_eq!(st_dec.try_packet0().unwrap(), DecodeProgress::Stalled);
+    assert_eq!(st_dec.peel_all().unwrap(), DecodeProgress::Stalled);
+
+    // Explicit zero-fill checks on 16B continuation wire header decode & reset(keep_keys=false) [Nit-16]
+    let cont_in = WireHeader {
+        raw: ocelot_sys::ocelot_wire_header_t {
+            magic: ocelot_sys::OCELOT_WIRE_MAGIC_CONT,
+            version_major: 1,
+            version_minor: 0,
+            profile: Profile::Pair3_21B as u8,
+            flags: OCELOT_FLAG_PINSKETCH_D32 as u8,
+            cell_start: 16,
+            cell_count: 4,
+            session_id: [0xAA; 16],
+            vtc_sum128: [0xBB; 16],
+        },
+    };
+    let mut cont_wire = [0xFFu8; 32];
+    let cn = cont_in.encode(&mut cont_wire).unwrap();
+    assert_eq!(cn, ocelot_sys::OCELOT_WIRE_CONT_HEADER_BYTES);
+    let (cont_out, c_consumed) = WireHeader::decode(&cont_wire[..cn]).unwrap();
+    assert_eq!(c_consumed, ocelot_sys::OCELOT_WIRE_CONT_HEADER_BYTES);
+    assert_eq!(cont_out.raw.version_major, 1);
+    assert_eq!(cont_out.raw.version_minor, 0);
+    assert_eq!(cont_out.raw.flags, OCELOT_FLAG_PINSKETCH_D32 as u8);
+    assert_eq!(&cont_out.raw.session_id[..4], &[0xAAu8; 4]);
+    assert_eq!(&cont_out.raw.session_id[4..], &[0u8; 12]);
+    assert_eq!(cont_out.raw.vtc_sum128, [0u8; 16]);
+
+    enc.reset(cfg, false).unwrap();
+    let mut empty_frame = vec![0xFFu8; 4096];
+    let en = enc.emit_cells(0, 4, &mut empty_frame).unwrap();
+    let (ehdr, eh_bytes) = WireHeader::decode(&empty_frame[..en]).unwrap();
+    assert_eq!(ehdr.raw.vtc_sum128, [0u8; 16]);
+    assert!(empty_frame[eh_bytes..en].iter().all(|&b| b == 0));
 }

@@ -488,8 +488,8 @@ static bool first_pair_could_be_phantom(
     const ocelot_decoder_t* dec,
     int32_t cell_cnt,
     uint32_t p_pure) noexcept {
-    const uint32_t half_mod = (dec->cfg.profile == OCELOT_PROFILE_PAIR3_21B) ? 2048u : 32768u;
-    if (dec->cfg.max_diff >= half_mod) return true;
+    /* Packed `cnt8` cells wrap modulo 256 (conservative half-modulus 128); 32-bit `cnt32` (`!is_cnt8`) never wraps [R4-P2-01]. */
+    if (dec->spec.is_cnt8 && dec->cfg.max_diff >= 128u) return true;
     /* Classify using strictly proven pre-pair keys `0 .. p_pure - 1`, never counting the 2 speculative pair keys [R3-P1-02]! */
     const uint32_t rem_budget = (dec->cfg.max_diff > p_pure) ? (dec->cfg.max_diff - p_pure) : 0u;
     if (rem_budget < 4u) return false;
@@ -2375,9 +2375,9 @@ __attribute__((noinline)) static ocelot_status_t step_recovery_bounded(
                 dec->needs_requeue_on_rx = true;
             }
             dec->recovery_phase = 0u;
-            if (dec->rx_cell_count >= dec->cfg.max_cells && dec->recovery_saw_capacity) {
-                return abort_recovery(OCELOT_CAPACITY);
-            }
+            /* Never promote speculative phantom overflow (`recovery_saw_capacity`) to sticky `capacity_exceeded`
+             * at full receipt [R4-P1-02]; Phase 2 already latches proven pure-singleton overflow, and full
+             * receipt with unresolved PAIR3 candidates reports terminal EXHAUSTED / STALLED in `step_peel`! */
             if (dec->recovery_saw_corrupt ||
                 dec->saw_unverified_vanish ||
                 (dec->recovery_pre_corrupt && dec->rx_cell_count >= dec->cfg.max_cells)) {
@@ -2932,6 +2932,13 @@ ocelot_status_t ocelot_decoder_try_packet0(ocelot_decoder_t *decoder) {
 
     decoder->peel_started = true;
 
+    if (decoder->recovery_phase != 0u) {
+        uint32_t rec_pops = 0u;
+        const ocelot_status_t rst = ocelot::step_recovery_bounded(decoder, rec_pops, UINT32_MAX);
+        ocelot::update_decoder_progress(decoder);
+        if (rst != OCELOT_NEED_MORE) return rst;
+    }
+
     /* Fast path 1: d == 0 (or residual == 0) identical sets check */
     {
         const ocelot_status_t vst = ocelot::try_vtc_and_commit(decoder);
@@ -3057,12 +3064,22 @@ ocelot_status_t ocelot_decoder_try_s3_escape(ocelot_decoder_t *decoder) {
         return OCELOT_NEED_MORE;
     }
 
+    if (decoder->spec.is_pair3 && decoder->recovery_phase != 0u) {
+        return OCELOT_NEED_MORE;
+    }
+
     decoder->peel_started = true;
 
     {
         const ocelot_status_t vst = ocelot::try_vtc_and_commit(decoder);
-        if (vst == OCELOT_CORRUPT) decoder->saw_unverified_vanish = true;
-        if (vst == OCELOT_OK || vst == OCELOT_CORRUPT) return vst;
+        if (vst == OCELOT_OK) return OCELOT_OK;
+        if (vst == OCELOT_CORRUPT) {
+            if (!ocelot::is_vanish_tentative_phantom(decoder)) {
+                decoder->saw_unverified_vanish = true;
+                return OCELOT_CORRUPT;
+            }
+            return OCELOT_NEED_MORE;
+        }
     }
 
     if (decoder->spec.is_pair3 || (decoder->cfg.flags & OCELOT_FLAG_S3_ESCAPE) == 0u) {

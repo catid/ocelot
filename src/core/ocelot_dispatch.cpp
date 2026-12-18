@@ -94,10 +94,22 @@ static uint64_t g_fork_epoch  = 1ULL;
  *      and inherited locks once, and installs `pthread_atfork` with checked `rc == 0`.
  */
 static constexpr uint64_t kAtforkStateMask = 3ULL << 62;
-static constexpr uint64_t kAtforkPidMask   = (1ULL << 62) - 1ULL;
+static constexpr uint64_t kAtforkTagMask   = (1ULL << 62) - 1ULL;
+static constexpr uint64_t kAtforkPidShift  = 31u;
+static constexpr uint64_t kAtforkHalfMask  = (1ULL << 31) - 1ULL;
 static constexpr uint64_t kAtforkBusy      = 1ULL << 62;
 static constexpr uint64_t kAtforkReady     = 2ULL << 62;
 static uint64_t g_atfork_word = 0ULL;
+
+static inline uint64_t current_atfork_owner_tag(uint64_t& out_pid31, uint64_t& out_tid31) noexcept {
+    const uint64_t raw_pid = static_cast<uint64_t>(getpid()) & kAtforkHalfMask;
+    out_pid31 = (raw_pid != 0ULL) ? raw_pid : 1ULL;
+    uint64_t raw_tid = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pthread_self()));
+    raw_tid ^= (raw_tid >> 32);
+    raw_tid &= kAtforkHalfMask;
+    out_tid31 = (raw_tid != 0ULL) ? raw_tid : 1ULL;
+    return (out_pid31 << kAtforkPidShift) | out_tid31;
+}
 
 static void ocelot_atfork_child_handler() noexcept {
     (void)__atomic_add_fetch(&g_fork_epoch, 1ULL, __ATOMIC_SEQ_CST);
@@ -110,9 +122,12 @@ static bool ensure_atfork_registered() noexcept {
     uint64_t w = __atomic_load_n(&g_atfork_word, __ATOMIC_ACQUIRE);
     if ((w & kAtforkStateMask) == kAtforkReady) return true;
 
-    const uint64_t raw_pid = static_cast<uint64_t>(getpid()) & kAtforkPidMask;
-    const uint64_t my_pid = (raw_pid != 0ULL) ? raw_pid : 1ULL;
-    const uint64_t my_busy = kAtforkBusy | my_pid;
+    uint64_t my_pid = 0ULL, my_tid = 0ULL;
+    const uint64_t my_tag = current_atfork_owner_tag(my_pid, my_tid);
+    const uint64_t my_busy = kAtforkBusy | my_tag;
+    /* Track whether THIS thread ever entered kAtforkBusy in this call; if not, seeing owner_tag == my_tag
+     * proves 100% deterministically that kAtforkBusy was inherited across a PID-aliased fork() [R4-P2-03]! */
+    bool self_claimed = false;
 
     for (uint32_t spins = 0u; spins < 500000u; ++spins) {
         w = __atomic_load_n(&g_atfork_word, __ATOMIC_ACQUIRE);
@@ -123,6 +138,7 @@ static bool ensure_atfork_registered() noexcept {
             uint64_t expected = 0ULL;
             if (__atomic_compare_exchange_n(
                     &g_atfork_word, &expected, my_busy, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                self_claimed = true;
                 const int rc = pthread_atfork(nullptr, nullptr, ocelot_atfork_child_handler);
                 if (rc != 0) {
                     __atomic_store_n(&g_atfork_word, 0ULL, __ATOMIC_RELEASE);
@@ -134,13 +150,16 @@ static bool ensure_atfork_registered() noexcept {
             continue;
         }
 
-        /* st == kAtforkBusy: check if inherited from parent process across fork() before handler install! */
-        const uint64_t owner_pid = w & kAtforkPidMask;
-        if (owner_pid != my_pid) {
+        const uint64_t owner_tag = w & kAtforkTagMask;
+        const uint64_t owner_pid = (owner_tag >> kAtforkPidShift) & kAtforkHalfMask;
+        const bool same_tag_inherited = (!self_claimed && owner_tag == my_tag);
+        const bool timed_out_aliased_sibling = (spins + 1u == 500000u);
+        if (owner_pid != my_pid || same_tag_inherited || timed_out_aliased_sibling) {
             uint64_t expected = w;
             if (__atomic_compare_exchange_n(
                     &g_atfork_word, &expected, my_busy, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                /* Missed fork boundary because parent had not finished pthread_atfork(): advance epoch & clear locks */
+                self_claimed = true;
+                /* Missed fork boundary (including PID-namespace aliasing): repair epoch/locks & install idempotent handler */
                 (void)__atomic_add_fetch(&g_fork_epoch, 1ULL, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&g_dispatch_lock_epoch, 0ULL, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_salt_lock_epoch, 0ULL, __ATOMIC_RELEASE);
@@ -221,7 +240,67 @@ static uint32_t g_x86_caps_cache = 0u;
 
 [[maybe_unused]] static uint32_t compute_x86_caps_raw() noexcept {
     uint32_t c = kCapInitDone;
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    int regs0[4] = {0, 0, 0, 0};
+    __cpuid(regs0, 0);
+    const unsigned max_leaf = static_cast<unsigned>(regs0[0]);
+    if (max_leaf >= 1u) {
+        int regs1[4] = {0, 0, 0, 0};
+        __cpuid(regs1, 1);
+        const unsigned ecx = static_cast<unsigned>(regs1[2]);
+        const bool has_ssse3   = (ecx & (1u << 9))  != 0;
+        const bool has_pclmul  = (ecx & (1u << 1))  != 0;
+        const bool has_popcnt  = (ecx & (1u << 23)) != 0;
+        const bool has_aesni   = (ecx & (1u << 25)) != 0;
+        const bool has_osxsave = (ecx & (1u << 27)) != 0;
+        const bool has_avx     = (ecx & (1u << 28)) != 0;
+        if (has_ssse3 && has_pclmul) c |= kCapSsse3Pclmul;
+        if (has_osxsave && has_avx && max_leaf >= 7u) {
+            const uint64_t xcr0 = xgetbv_u64(0);
+            const bool os_ymm = (xcr0 & 0x6ULL) == 0x6ULL;
+            const bool os_zmm = (xcr0 & 0xE6ULL) == 0xE6ULL;
+            if (os_ymm) {
+                int regs7[4] = {0, 0, 0, 0};
+                __cpuidex(regs7, 7, 0);
+                const unsigned ebx7 = static_cast<unsigned>(regs7[1]);
+                const unsigned ecx7 = static_cast<unsigned>(regs7[2]);
+                const bool has_bmi1     = (ebx7 & (1u << 3))  != 0;
+                const bool has_avx2     = (ebx7 & (1u << 5))  != 0;
+                const bool has_bmi2     = (ebx7 & (1u << 8))  != 0;
+                const bool has_gfni     = (ecx7 & (1u << 8))  != 0;
+                const bool has_vaes     = (ecx7 & (1u << 9))  != 0;
+                const bool has_vpclmul  = (ecx7 & (1u << 10)) != 0;
+                const bool has_avx512f  = (ebx7 & (1u << 16)) != 0;
+                const bool has_avx512dq = (ebx7 & (1u << 17)) != 0;
+                const bool has_avx512bw = (ebx7 & (1u << 30)) != 0;
+                const bool has_avx512vl = (ebx7 & (1u << 31)) != 0;
+                bool has_lzcnt = false;
+                int ext0[4] = {0, 0, 0, 0};
+                __cpuid(ext0, static_cast<int>(0x80000000u));
+                if (static_cast<unsigned>(ext0[0]) >= 0x80000001u) {
+                    int ext1[4] = {0, 0, 0, 0};
+                    __cpuid(ext1, static_cast<int>(0x80000001u));
+                    has_lzcnt = (static_cast<unsigned>(ext1[2]) & (1u << 5)) != 0;
+                }
+                const bool base_avx2 = has_avx2 && has_pclmul && has_aesni &&
+                                       has_bmi1 && has_bmi2 && has_lzcnt && has_popcnt;
+                if (base_avx2) {
+                    c |= kCapAvx2Pclmul;
+                    if (has_gfni && has_vpclmul && has_vaes) {
+                        c |= kCapAvx2GfniVpclmul;
+                    }
+                    if (os_zmm && has_avx512f && has_avx512bw && has_avx512vl &&
+                        has_avx512dq && has_vpclmul) {
+                        c |= kCapAvx512Vpclmul;
+                        if (has_gfni && has_vaes) {
+                            c |= kCapAvx512GfniVaes;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
     unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
     if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) && eax >= 1u) {
         const unsigned max_leaf = eax;

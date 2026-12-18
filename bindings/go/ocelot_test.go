@@ -633,4 +633,103 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	}
 	_, err = exDec.PeelAll()
 	assertStatusCode(t, err, ocelot.StatusExhausted)
+
+	// 4. Forced ProgressStalled (OCELOT_STALLED == 21) on TryPacket0 and PeelAll [Nit-16]
+	stCfg := ocelot.NewConfig(ocelot.ProfileSingleton16B, 8, 0, 96, 8)
+	stCfg.Flags = ocelot.FlagPinSketchD32
+	stEnc, err := ocelot.NewEncoder(stCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stEnc.Close()
+	manyKeys := make([]byte, 2048*8)
+	for i := 0; i < 2048; i++ {
+		binary.LittleEndian.PutUint64(manyKeys[i*8:(i+1)*8], uint64(0x770000+i*11))
+	}
+	if err := stEnc.IngestBatch(manyKeys); err != nil {
+		t.Fatal(err)
+	}
+	stCap, err := ocelot.FrameBytesBound(stCfg.Profile, stCfg.Flags, 0, 48)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stF0 := make([]byte, stCap)
+	stF1 := make([]byte, stCap)
+	n0, err := stEnc.EmitCells(0, 48, stF0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n1, err := stEnc.EmitCells(48, 48, stF1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stDec, err := ocelot.NewDecoder(stCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stDec.Close()
+	if err := stDec.IngestRemoteFrame(stF0[:n0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := stDec.IngestRemoteFrame(stF1[:n1]); err != nil {
+		t.Fatal(err)
+	}
+	if pSt, err := stDec.TryPacket0(); err != nil || pSt != ocelot.ProgressStalled {
+		t.Fatalf("TryPacket0 stalled = (%v, %v), want ProgressStalled", pSt, err)
+	}
+	if pSt2, err := stDec.PeelAll(); err != nil || pSt2 != ocelot.ProgressStalled {
+		t.Fatalf("PeelAll stalled = (%v, %v), want ProgressStalled", pSt2, err)
+	}
+
+	// 5. Explicit zero-fill checks on 16B continuation wire header decode & Reset(keepKeys=false) [Nit-16]
+	contIn := ocelot.WireHeader{
+		Magic:        ocelot.WireMagicCont,
+		VersionMajor: 1,
+		VersionMinor: 0,
+		Profile:      uint8(ocelot.ProfilePair3_21B),
+		Flags:        uint8(ocelot.FlagPinSketchD32),
+		CellStart:    16,
+		CellCount:    4,
+	}
+	for i := 0; i < 16; i++ {
+		contIn.SessionID[i] = 0xAA
+		contIn.VTCSum128[i] = 0xBB
+	}
+	contBuf := make([]byte, 32)
+	for i := range contBuf {
+		contBuf[i] = 0xFF
+	}
+	cn, err := ocelot.EncodeWireHeader(contIn, contBuf)
+	if err != nil || cn != ocelot.WireContHeaderBytes {
+		t.Fatalf("EncodeWireHeader(CONT) = (%d, %v)", cn, err)
+	}
+	contOut, cConsumed, err := ocelot.DecodeWireHeader(contBuf[:cn])
+	if err != nil || cConsumed != ocelot.WireContHeaderBytes {
+		t.Fatalf("DecodeWireHeader(CONT) = (%d, %v)", cConsumed, err)
+	}
+	var zero16 [16]byte
+	wantSess := [16]byte{0xAA, 0xAA, 0xAA, 0xAA}
+	if contOut.VersionMajor != 1 || contOut.VersionMinor != 0 ||
+		contOut.Flags != uint8(ocelot.FlagPinSketchD32) ||
+		contOut.SessionID != wantSess || contOut.VTCSum128 != zero16 {
+		t.Fatalf("continuation DecodeWireHeader did not zero-fill session_id[4:16] & vtc_sum128: %+v", contOut)
+	}
+
+	if err := enc.Reset(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	emptyBuf := bytes.Repeat([]byte{0xFF}, 4096)
+	en, err := enc.EmitCells(0, 4, emptyBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ehdr, ehBytes, err := ocelot.DecodeWireHeader(emptyBuf[:en])
+	if err != nil || ehdr.VTCSum128 != zero16 {
+		t.Fatalf("reset(keepKeys=false) VTC not zero-filled: err=%v hdr=%+v", err, ehdr)
+	}
+	for i := ehBytes; i < en; i++ {
+		if emptyBuf[i] != 0 {
+			t.Fatalf("reset(keepKeys=false) emitted non-zero cell byte at %d: 0x%02x", i, emptyBuf[i])
+		}
+	}
 }
