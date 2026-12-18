@@ -38,9 +38,43 @@ static inline uint32_t ocelot_resolve_schedule(ocelot_profile_t profile, uint32_
 
 /* Exact 128-by-64 unsigned division given strict precondition hi < d (quotient fits in uint64_t) */
 static inline uint64_t div128_by_64(uint64_t hi, uint64_t lo, uint64_t d) noexcept {
-#if defined(__SIZEOF_INT128__)
+#if defined(__SIZEOF_INT128__) && !defined(__aarch64__) && !defined(_M_ARM64)
     const __uint128_t num = (static_cast<__uint128_t>(hi) << 64) | static_cast<__uint128_t>(lo);
     return static_cast<uint64_t>(num / static_cast<__uint128_t>(d));
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    /* Inline normalized base-2^32 2-by-1 division (avoids out-of-line libgcc __udivti3 call on ARM64;
+     * uses a single 64/32 hardware udiv whenever quotient < 2^32, i.e., un1 < vn1). */
+    const uint32_t s = clz64_gpr(d);
+    const uint64_t dn = d << s;
+    const uint64_t un1 = (s == 0u) ? hi : ((hi << s) | (lo >> (64u - s)));
+    const uint64_t un0 = lo << s;
+
+    const uint64_t vn1 = dn >> 32;
+    const uint64_t vn0 = dn & 0xFFFFFFFFULL;
+    const uint64_t un0_hi = un0 >> 32;
+    const uint64_t un0_lo = un0 & 0xFFFFFFFFULL;
+
+    uint64_t q1 = 0ULL;
+    uint64_t un21 = (un1 << 32) | un0_hi;
+    if (__builtin_expect(un1 >= vn1, 0)) {
+        q1 = un1 / vn1;
+        uint64_t rhat = un1 - q1 * vn1;
+        while (q1 >= (1ULL << 32) || q1 * vn0 > (rhat << 32) + un0_hi) {
+            --q1;
+            rhat += vn1;
+            if (rhat >= (1ULL << 32)) break;
+        }
+        un21 = (un1 << 32) + un0_hi - q1 * dn;
+    }
+
+    uint64_t q0 = un21 / vn1;
+    uint64_t rhat0 = un21 - q0 * vn1;
+    while (q0 >= (1ULL << 32) || q0 * vn0 > (rhat0 << 32) + un0_lo) {
+        --q0;
+        rhat0 += vn1;
+        if (rhat0 >= (1ULL << 32)) break;
+    }
+    return (q1 << 32) | q0;
 #else
     uint64_t q = 0ULL;
     uint64_t rem = hi;
@@ -56,16 +90,42 @@ static inline uint64_t div128_by_64(uint64_t hi, uint64_t lo, uint64_t d) noexce
 #endif
 }
 
-/* Exact floor(sqrt(x)) for 64-bit unsigned integer x */
+struct IsqrtSeedTable {
+    uint16_t tbl[192];
+};
+
+consteval IsqrtSeedTable make_isqrt_seed_table() noexcept {
+    IsqrtSeedTable t{};
+    for (uint32_t i = 0; i < 192u; ++i) {
+        const uint32_t mid4 = (2u * (64u + i) + 1u) * 512u;
+        uint32_t r2 = 256u;
+        while ((r2 + 1u) * (r2 + 1u) <= mid4) ++r2;
+        t.tbl[i] = static_cast<uint16_t>((r2 + 1u) >> 1);
+    }
+    return t;
+}
+
+inline constexpr IsqrtSeedTable kIsqrtSeedTable = make_isqrt_seed_table();
+
+/* Exact floor(sqrt(x)) for 64-bit unsigned integer x (0 udivs for x < 65536, 1 for x < 2^30, 2 otherwise) */
 static inline uint64_t isqrt64(uint64_t x) noexcept {
     if (x < 2ULL) return x;
-    const uint32_t shift = ((63u - clz64_gpr(x)) >> 1) + 1u;
-    uint64_t r = 1ULL << shift;
-    uint64_t r1 = (r + x / r) >> 1;
-    while (r1 < r) {
-        r = r1;
-        r1 = (r + x / r) >> 1;
+    const uint32_t lz = clz64_gpr(x) & ~1u;
+    const uint32_t top8 = static_cast<uint32_t>((x << lz) >> 56);
+    const uint32_t half_shift = (64u - lz) >> 1;
+    const uint64_t seed = kIsqrtSeedTable.tbl[top8 - 64u];
+    if (half_shift <= 8u) {
+        uint64_t r = (seed >> (8u - half_shift)) + 1ULL;
+        while (r * r > x) --r;
+        return r;
     }
+    uint64_t r = seed << (half_shift - 8u);
+    r = (r + x / r) >> 1;
+    if (half_shift > 15u) {
+        r = (r + x / r) >> 1;
+        if (r > 0xFFFFFFFFULL) r = 0xFFFFFFFFULL;
+    }
+    if (r * r > x) --r;
     return r;
 }
 
@@ -104,6 +164,35 @@ static inline uint32_t ocelot_next_cell(uint32_t idx, uint64_t u_rand, uint32_t 
             return (j <= static_cast<uint64_t>(idx)) ? (idx + 1u) : static_cast<uint32_t>(j);
         }
     }
+}
+
+/* Bounded next-cell advance for sketch builders that terminate as soon as next_cell >= max_cells.
+ * For kSchedHarmonic, harmonic_f_end = uint64_t(max_cells) * uint64_t(max_cells + 1u), allowing an
+ * exact 1-umulh exit check (`mul_hi64(u_rand, harmonic_f_end) < fi <=> q >= harmonic_f_end <=> j >= max_cells`). */
+static inline uint32_t ocelot_next_cell_bounded(
+    uint32_t idx,
+    uint64_t u_rand,
+    uint32_t sched_id,
+    uint32_t max_cells,
+    uint64_t harmonic_f_end) noexcept {
+    if (sched_id != kSchedHarmonic) {
+        return ocelot_next_cell(idx, u_rand, sched_id);
+    }
+    if (idx + 1u >= max_cells || idx >= OCELOT_MAX_CELL || u_rand == 0ULL) return OCELOT_CELL_END;
+    const uint64_t fi = static_cast<uint64_t>(idx + 1u) * static_cast<uint64_t>(idx + 2u);
+    if (idx < 4095u) {
+        const uint64_t f_nxt = static_cast<uint64_t>(idx + 2u) * static_cast<uint64_t>(idx + 3u);
+        if (mul_hi64(u_rand, f_nxt) >= fi) return idx + 1u;
+        if (idx < 128u && idx + 2u < max_cells) {
+            const uint64_t f_nxt2 = static_cast<uint64_t>(idx + 3u) * static_cast<uint64_t>(idx + 4u);
+            if (mul_hi64(u_rand, f_nxt2) >= fi) return idx + 2u;
+        }
+    }
+    if (mul_hi64(u_rand, harmonic_f_end) < fi) return OCELOT_CELL_END;
+    const uint64_t q = div128_by_64(fi - 1ULL, ~uint64_t(0), u_rand);
+    const uint64_t s = isqrt64(q);
+    const uint64_t j = (s * (s + 1ULL) <= q) ? s : (s - 1ULL);
+    return (j <= static_cast<uint64_t>(idx)) ? (idx + 1u) : static_cast<uint32_t>(j);
 }
 
 /* Exact self-membership purity check: returns true iff item with (prng_lo, prng_hi_odd) hits target_cell */
