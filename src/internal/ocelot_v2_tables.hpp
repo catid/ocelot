@@ -65,6 +65,8 @@ struct alignas(64) V2Gf256RoTables {
     alignas(64) uint8_t mul_hi[256][16];
     alignas(64) uint8_t z8_quad_root[256];
     alignas(64) uint8_t z8_odd_pow[256][32];
+    uint8_t cantor_basis[8];
+    uint8_t cantor_pt[256];
     alignas(64) uint8_t afft_skew[8][256];
 
     constexpr inline uint8_t mul(uint8_t a, uint8_t b) const noexcept {
@@ -113,8 +115,21 @@ consteval V2Gf256RoTables make_v2_gf256_ro_tables() {
             cur = t.mul(cur, z2);
         }
     }
+    /* Literal 8-step Cantor (1989) recurrence over GF(2^8) (0x11B):
+     *   beta_0 = 0x01, beta_k^2 + beta_k = beta_{k-1} (canonical bit-0 == 0 root):
+     *   {0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84}.
+     * Automatically satisfies W_k(beta_k) == 1 at every level k = 0..7! */
+    constexpr uint8_t kCantor8[8] = {0x01u, 0xBCu, 0x5Cu, 0x0Cu, 0xAEu, 0x5Au, 0x0Eu, 0x84u};
+    for (unsigned b = 0u; b < 8u; ++b) t.cantor_basis[b] = kCantor8[b];
+    for (unsigned u = 0u; u < 256u; ++u) {
+        uint8_t pt = 0u;
+        for (unsigned b = 0u; b < 8u; ++b) {
+            if ((u >> b) & 1u) pt ^= kCantor8[b];
+        }
+        t.cantor_pt[u] = pt;
+    }
     uint8_t W[8][256] = {};
-    for (unsigned u = 0u; u < 256u; ++u) W[0][u] = static_cast<uint8_t>(u);
+    for (unsigned u = 0u; u < 256u; ++u) W[0][u] = t.cantor_pt[u];
     for (unsigned k = 1u; k < 8u; ++k) {
         const uint8_t inv_sk = t.inv[W[k - 1u][1u << (k - 1u)]];
         for (unsigned u = 0u; u < 256u; ++u) {
@@ -324,19 +339,20 @@ struct alignas(64) V2T5AFlushRoMatrix {
 };
 
 consteval V2T5AFlushRoMatrix make_v2_t5a_flush_ro_matrix() {
+    /* Exact 232 x 24 Cauchy matrix over GF(2^8) (0x11B):
+     *   bins b in [0..231] (4 disjoint 58-bin pools -> 58^4 = 11,316,496 tuples)
+     *   use x_b = b; rows r in [0..23] use disjoint y_r = 232 + r (232 + 24 = 256).
+     *   Every k x k minor (1 <= k <= 24) is an exact non-vanishing Cauchy determinant. */
     V2T5AFlushRoMatrix m{};
-    uint64_t s = 0x5A5A12349876FEDCULL;
-    for (unsigned b = 0u; b < 256u; ++b) {
-        const uint64_t v0 = v2_splitmix64(s);
-        const uint64_t v1 = v2_splitmix64(s);
-        const uint64_t v2 = v2_splitmix64(s);
-        for (unsigned r = 0u; r < 8u; ++r) {
-            const uint8_t c0 = static_cast<uint8_t>((v0 >> (8u * r)) & 0xFFu);
-            const uint8_t c1 = static_cast<uint8_t>((v1 >> (8u * r)) & 0xFFu);
-            const uint8_t c2 = static_cast<uint8_t>((v2 >> (8u * r)) & 0xFFu);
-            m.M[b][r]       = c0 ? c0 : 1u;
-            m.M[b][8u + r]  = c1 ? c1 : 1u;
-            m.M[b][16u + r] = c2 ? c2 : 1u;
+    for (unsigned b = 0u; b < 232u; ++b) {
+        for (unsigned r = 0u; r < 24u; ++r) {
+            m.M[b][r] = kV2Gf256.inv[static_cast<uint8_t>(b ^ (232u + r))];
+        }
+    }
+    for (unsigned b = 232u; b < 256u; ++b) {
+        for (unsigned r = 0u; r < 24u; ++r) {
+            const uint8_t d = kV2Gf256.inv[static_cast<uint8_t>((b - 232u) ^ (232u + ((r + 1u) % 24u)))];
+            m.M[b][r] = d ? d : 1u;
         }
     }
     return m;
@@ -355,16 +371,17 @@ inline constexpr V2T5AFlushRoMatrix kV2T5AFlushMat = make_v2_t5a_flush_ro_matrix
 
 inline constexpr uint32_t kV2HybridLchMinM = 33u;
 
-struct alignas(64) V2FrobLchRoBridge {
+struct alignas(8) V2FrobLchRoBridge {
     uint8_t frob_c[8][8];
     uint8_t inv_ckk[8];
 };
+static_assert(sizeof(V2FrobLchRoBridge) == 72u, "kV2FrobLch must occupy exact 72 B");
 
 consteval V2FrobLchRoBridge make_v2_frob_lch_ro_bridge() {
     V2FrobLchRoBridge f{};
     uint8_t w_vals[8][256]{};
     uint8_t w_poly[8][256]{};
-    for (unsigned u = 0u; u < 256u; ++u) w_vals[0][u] = static_cast<uint8_t>(u);
+    for (unsigned u = 0u; u < 256u; ++u) w_vals[0][u] = kV2Gf256.cantor_pt[u];
     w_poly[0][1] = 1u;
     for (unsigned k = 1u; k < 8u; ++k) {
         const uint8_t inv_sk = kV2Gf256.inv[w_vals[k - 1u][1u << (k - 1u)]];

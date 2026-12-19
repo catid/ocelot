@@ -639,7 +639,16 @@ static inline void tu_v2_aesenc1_16(const uint8_t s[16], const uint8_t rk[16], u
                          _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk))));
 }
 
+#if defined(__clang__)
+#  define OCELOT_A2_NOUNROLL _Pragma("clang loop unroll(disable)")
+#elif defined(__GNUC__)
+#  define OCELOT_A2_NOUNROLL _Pragma("GCC unroll 1")
+#else
+#  define OCELOT_A2_NOUNROLL
+#endif
+
 static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {
+    OCELOT_A2_NOUNROLL
     for (unsigned off = 0u; off < 128u; off += 32u) {
         const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + off));
         const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
@@ -656,6 +665,7 @@ static inline void tu_v2_gf256_scale128(uint8_t* io_buf, uint8_t c) noexcept {
     const __m256i tlo = avx2_bcast128(kV2Gf256.mul_lo[c]);
     const __m256i thi = avx2_bcast128(kV2Gf256.mul_hi[c]);
     const __m256i m0f = _mm256_set1_epi8(0x0F);
+    OCELOT_A2_NOUNROLL
     for (unsigned off = 0u; off < 128u; off += 32u) {
         const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_buf + off));
         const __m256i lo = _mm256_and_si256(v, m0f);
@@ -669,6 +679,7 @@ static inline void tu_v2_gf256_mul128_xor(uint8_t* io_dst, const uint8_t* src, u
     const __m256i tlo = avx2_bcast128(kV2Gf256.mul_lo[c]);
     const __m256i thi = avx2_bcast128(kV2Gf256.mul_hi[c]);
     const __m256i m0f = _mm256_set1_epi8(0x0F);
+    OCELOT_A2_NOUNROLL
     for (unsigned off = 0u; off < 128u; off += 32u) {
         const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
         const __m256i d  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_dst + off));
@@ -683,6 +694,7 @@ static inline void tu_v2_gf256_mul128_dual_xor(uint8_t* io_a, uint8_t* io_b, con
     const __m256i tlo = avx2_bcast128(kV2Gf256.mul_lo[c]);
     const __m256i thi = avx2_bcast128(kV2Gf256.mul_hi[c]);
     const __m256i m0f = _mm256_set1_epi8(0x0F);
+    OCELOT_A2_NOUNROLL
     for (unsigned off = 0u; off < 128u; off += 32u) {
         const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
         const __m256i lo = _mm256_and_si256(v, m0f);
@@ -731,28 +743,68 @@ static inline uint32_t tu_v2_gf4_nullspace_scan_impl(
     uint32_t count,
     uint16_t* out_hit_offsets,
     uint32_t max_hits) noexcept {
-    __m256i tlo[5], thi[5];
-    uint8_t lo16[16], hi16[16];
+    alignas(16) uint8_t lut_all[160];
+    uint8_t* lut_p = lut_all;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+r"(lut_p));
+#endif
     for (unsigned p = 0u; p < 5u; ++p) {
-        tu_v2_aff_qword_to_nibble_luts(aff_mat8x8[p], lo16, hi16);
-        tlo[p] = avx2_bcast128(lo16);
-        thi[p] = avx2_bcast128(hi16);
+        tu_v2_aff_qword_to_nibble_luts(aff_mat8x8[p], lut_p + p * 32u, lut_p + p * 32u + 16u);
     }
-    const __m256i m0f   = _mm256_set1_epi8(0x0F);
-    const __m256i vzero = _mm256_setzero_si256();
+    const __m256i tlo0 = avx2_bcast128(lut_p + 0u),   thi0 = avx2_bcast128(lut_p + 16u);
+    const __m256i tlo1 = avx2_bcast128(lut_p + 32u),  thi1 = avx2_bcast128(lut_p + 48u);
+    const __m256i tlo2 = avx2_bcast128(lut_p + 64u),  thi2 = avx2_bcast128(lut_p + 80u);
+    const __m256i tlo3 = avx2_bcast128(lut_p + 96u),  thi3 = avx2_bcast128(lut_p + 112u);
+    const __m256i tlo4 = avx2_bcast128(lut_p + 128u), thi4 = avx2_bcast128(lut_p + 144u);
+
+    const uint8_t* const p0 = h_in_planes[0];
+    const uint8_t* const p1 = h_in_planes[1];
+    const uint8_t* const p2 = h_in_planes[2];
+    const uint8_t* const p3 = h_in_planes[3];
+    const uint8_t* const p4 = h_in_planes[4];
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
     uint32_t n_hits = 0u;
+
+    #define OCELOT_A2_GF4_STEP(PTR, TLO, THI) do { \
+        __m256i hv_ = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((PTR) + r)); \
+        __m256i nib_ = _mm256_and_si256(hv_, m0f); \
+        nib_ = _mm256_shuffle_epi8((TLO), nib_); \
+        acc = _mm256_xor_si256(acc, nib_); \
+        hv_ = _mm256_srli_epi16(hv_, 4); \
+        hv_ = _mm256_and_si256(hv_, m0f); \
+        hv_ = _mm256_shuffle_epi8((THI), hv_); \
+        acc = _mm256_xor_si256(acc, hv_); \
+    } while (0)
+
+    OCELOT_A2_NOUNROLL
     for (uint32_t r = 0u; r < count; r += 32u) {
-        __m256i acc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w8_window + r + stencil_offs[0]));
+        const uint8_t* const wbase = w8_window + r;
+        __m256i acc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wbase + stencil_offs[0]));
+        OCELOT_A2_NOUNROLL
         for (unsigned k = 1u; k < 11u; ++k) {
-            acc = _mm256_xor_si256(acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w8_window + r + stencil_offs[k])));
+            acc = _mm256_xor_si256(acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wbase + stencil_offs[k])));
         }
-        for (unsigned p = 0u; p < 5u; ++p) {
-            const __m256i hv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(h_in_planes[p] + r));
-            const __m256i lo = _mm256_and_si256(hv, m0f);
-            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(hv, 4), m0f);
-            acc = _mm256_xor_si256(acc, _mm256_xor_si256(_mm256_shuffle_epi8(tlo[p], lo), _mm256_shuffle_epi8(thi[p], hi)));
-        }
-        uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(acc, vzero)));
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+x"(acc));
+#endif
+        OCELOT_A2_GF4_STEP(p0, tlo0, thi0);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+x"(acc));
+#endif
+        OCELOT_A2_GF4_STEP(p1, tlo1, thi1);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+x"(acc));
+#endif
+        OCELOT_A2_GF4_STEP(p2, tlo2, thi2);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+x"(acc));
+#endif
+        OCELOT_A2_GF4_STEP(p3, tlo3, thi3);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+x"(acc));
+#endif
+        OCELOT_A2_GF4_STEP(p4, tlo4, thi4);
+        uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(acc, _mm256_setzero_si256())));
         if (r + 32u > count) mask &= (1u << (count - r)) - 1u;
         while (mask != 0u) {
             const unsigned b = static_cast<unsigned>(__builtin_ctz(mask));
@@ -760,6 +812,7 @@ static inline uint32_t tu_v2_gf4_nullspace_scan_impl(
             if (n_hits < max_hits) out_hit_offsets[n_hits++] = static_cast<uint16_t>(r + b);
         }
     }
+    #undef OCELOT_A2_GF4_STEP
     return n_hits;
 }
 #include "ocelot_v2_generic_impl.hpp"

@@ -14,7 +14,7 @@ mkdir -p "$OBJ_DIR"
 
 COMMON_FLAGS=(
   -std=c++20 -O3 -DNDEBUG -fPIC
-  -Wall -Wextra -Wpedantic -Wvla
+  -Wall -Wextra -Wpedantic -Wvla -Werror -fstack-usage
   -fno-exceptions -fno-rtti -fno-lto
   -fvisibility=hidden -fvisibility-inlines-hidden
   -DOCELOT_BUILDING=1 -DOCELOT_STATIC=1 -DOCELOT_ENABLE_TEST_HOOKS=0
@@ -32,6 +32,9 @@ case "$ARCH" in
     ;;
   aarch64|arm64)
     BASELINE_FLAGS=(-march=armv8-a+nosimd+nocrypto -mgeneral-regs-only)
+    if [ "$(uname -s)" != "Darwin" ]; then
+      BASELINE_FLAGS+=(-mno-outline-atomics)
+    fi
     ;;
 esac
 

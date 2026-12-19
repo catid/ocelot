@@ -1,5 +1,5 @@
 /*
- * Ocelot libFuzzer Harness — Wire Format Parser & All 31 OCELOT_1.0 C99 ABI Exports
+ * Ocelot libFuzzer Harness — Wire Format Parser & All 51 OCELOT_1.0 + OCELOT_2.0 C99 ABI Exports
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -64,12 +64,12 @@ alignas(64) static uint8_t g_enc_arena[262144];
 alignas(64) static uint8_t g_enc2_arena[262144];
 alignas(64) static uint8_t g_mt_scratch[262144];
 alignas(64) static uint8_t g_dec_arena[262144];
-alignas(64) static uint8_t g_v2_enc_arena[1048576];
-alignas(64) static uint8_t g_v2_enc2_arena[1048576];
-alignas(64) static uint8_t g_v2_mt_scratch[2097152];
-alignas(64) static uint8_t g_v2_dec_arena[3145728];
-alignas(64) static uint8_t g_v2_frame1[65536];
-alignas(64) static uint8_t g_v2_frame2[65536];
+alignas(64) static uint8_t g_v2_enc_arena[2621440];
+alignas(64) static uint8_t g_v2_enc2_arena[2621440];
+alignas(64) static uint8_t g_v2_mt_scratch[4194304];
+alignas(64) static uint8_t g_v2_dec_arena[5242880];
+alignas(64) static uint8_t g_v2_frame1[131072];
+alignas(64) static uint8_t g_v2_frame2[131072];
 
 struct FuzzT5cCtx {
     const uint8_t* keys;
@@ -137,7 +137,7 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
 
     cfg.isa_override = (fl_byte & 4u) ? static_cast<uint32_t>(br.u8() % 10u) : 0u;
     cfg.max_keys = (fl_byte & 8u) ? 0u : static_cast<uint32_t>(16u + (br.u8() % 48u));
-    cfg.max_diff = static_cast<uint32_t>(4u + (br.u8() % 96u));
+    cfg.max_diff = ((sel & 0x20u) != 0u) ? static_cast<uint32_t>(997u + (br.u8() % 64u)) : static_cast<uint32_t>(4u + (br.u8() % 96u));
     cfg.exporter_bytes = (fl_byte & 0x10u) ? 32u : 0u;
     br.bytes(cfg.session_id, 16u);
     if (cfg.exporter_bytes == 32u) {
@@ -237,11 +237,36 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
         }
     }
 
-    size_t out_rn = 0u, out_ln = 0u;
-    if (ocelot_v2_decoder_diff_counts(dec, &out_rn, &out_ln) == OCELOT_OK) {
+    size_t out_rn = 0x7777u, out_ln = 0x8888u;
+    const ocelot_status_t dc_st = ocelot_v2_decoder_diff_counts(dec, &out_rn, &out_ln);
+    if (dc_st == OCELOT_OK) {
         uint8_t out_r[32 * 32], out_l[32 * 32];
         if (out_rn <= 32u && out_ln <= 32u) {
-            (void)ocelot_v2_decoder_extract_diff(dec, out_r, out_rn, out_l, out_ln);
+            if (ocelot_v2_decoder_extract_diff(dec, out_r, out_rn, out_l, out_ln) != OCELOT_OK) {
+                __builtin_trap();
+            }
+            /* Every committed output MUST be strictly sorted (duplicate-free) and mutually disjoint! */
+            for (size_t i = 1u; i < out_rn; ++i) {
+                if (std::memcmp(out_r + (i - 1u) * kb, out_r + i * kb, kb) >= 0) __builtin_trap();
+            }
+            for (size_t i = 1u; i < out_ln; ++i) {
+                if (std::memcmp(out_l + (i - 1u) * kb, out_l + i * kb, kb) >= 0) __builtin_trap();
+            }
+            for (size_t i = 0u; i < out_rn; ++i) {
+                for (size_t j = 0u; j < out_ln; ++j) {
+                    if (std::memcmp(out_r + i * kb, out_l + j * kb, kb) == 0) __builtin_trap();
+                }
+            }
+        }
+    } else {
+        /* Failure output canaries MUST remain untouched! */
+        if (out_rn != 0x7777u || out_ln != 0x8888u) __builtin_trap();
+        uint8_t can_r[32], can_l[32];
+        std::memset(can_r, 0xA5, sizeof(can_r));
+        std::memset(can_l, 0x5A, sizeof(can_l));
+        if (ocelot_v2_decoder_extract_diff(dec, can_r, 1u, can_l, 1u) == OCELOT_OK) __builtin_trap();
+        for (size_t i = 0u; i < sizeof(can_r); ++i) {
+            if (can_r[i] != 0xA5u || can_l[i] != 0x5Au) __builtin_trap();
         }
     }
 

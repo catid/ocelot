@@ -22,7 +22,7 @@ def _pack_u64s(vals):
 
 
 def test_exact_31_ocelot_1_0_exports_in_shared_library():
-    """P1-27 / C8: Assert exact 31 @@OCELOT_1.0 versioned exports (never strip version tags)."""
+    """P1-27 / C8: Assert exact 51 (31 @@OCELOT_1.0 + 20 @@OCELOT_2.0) versioned exports (never strip version tags)."""
     out = subprocess.check_output(
         ["nm", "-D", "--defined-only", str(ocelot.LIB_PATH)], text=True
     )
@@ -3384,3 +3384,161 @@ def test_ocelot_v2_all_profiles_and_lookup_callback():
         f1 = enc.emit_flight1()
         with pytest.raises(RuntimeError, match="cold_db_io_error"):
             dec.process_frame(f1)
+
+
+def test_v2_r2_callback_reset_reentry_copy_scratch_and_collision_hardening():
+    sid = bytes(range(1, 17))
+    # 1. R1-P0-05: set_lookup rejected on non-T5C profiles
+    for bad_prof, kb, mk in (
+        (ocelot.V2Profile.SLPB8, 8, 0),
+        (ocelot.V2Profile.T3_INDEXED46, 8, 64),
+        (ocelot.V2Profile.T5A_CYCLIC32, 32, 0),
+    ):
+        cfg_bad = ocelot.V2Config(profile=bad_prof, key_bytes=kb, max_keys=mk, max_diff=24, session_id=sid)
+        with ocelot.V2Decoder(cfg_bad) as dec:
+            with pytest.raises(ocelot.OcelotError) as ei:
+                dec.set_lookup(lambda _h0: ())
+            assert ei.value.code == ocelot._ffi.OCELOT_UNSUPPORTED_PROFILE
+
+    # 2. R1-P1-09: V2MtScratch, V2Encoder, V2Decoder forbid copy / deepcopy
+    t5c_cfg = ocelot.V2Config(
+        profile=ocelot.V2Profile.T5C_LOOKUP32,
+        key_bytes=32,
+        max_keys=0,
+        max_diff=64,
+        session_id=sid,
+    )
+    with ocelot.V2MtScratch(t5c_cfg, 2) as scr, ocelot.V2Encoder(t5c_cfg) as enc, ocelot.V2Decoder(t5c_cfg) as dec:
+        for obj in (scr, enc, dec):
+            with pytest.raises(TypeError):
+                copy.copy(obj)
+            with pytest.raises(TypeError):
+                copy.deepcopy(obj)
+
+    # 3. R1-P2-13 & R1-P2-16: Exact native MT scratch sizing & 0/1025 thread rejection
+    for thr in (2, 3, 4, 8):
+        with ocelot.V2MtScratch(t5c_cfg, thr) as scr:
+            assert scr.byte_len == t5c_cfg.encoder_mt_scratch_bytes(thr)
+    for bad_thr in (0, 1025):
+        with pytest.raises(ocelot.OcelotError) as ei:
+            ocelot.V2MtScratch(t5c_cfg, bad_thr)
+        assert ei.value.code == ocelot._ffi.OCELOT_INVALID_SIZE
+        with ocelot.V2Encoder(t5c_cfg) as enc:
+            with pytest.raises(ocelot.OcelotError) as ei2:
+                enc.ingest_batch_mt(b"", num_threads=bad_thr)
+            assert ei2.value.code == ocelot._ffi.OCELOT_INVALID_SIZE
+
+    # 4. R1-P2-16: Uniform empty-input statuses (OCELOT_INCOMPLETE)
+    tf_cfg = ocelot.V2Config(
+        profile=ocelot.V2Profile.SLPB8,
+        key_bytes=8,
+        max_keys=0,
+        max_diff=64,
+        flags=ocelot.OCELOT_V2_FLAG_TWO_FLIGHT,
+        session_id=sid,
+    )
+    with pytest.raises(ocelot.OcelotError) as ei_h:
+        ocelot.V2WireHeader.decode(b"")
+    assert ei_h.value.code == ocelot._ffi.OCELOT_INCOMPLETE
+    with ocelot.V2Encoder(tf_cfg) as enc, ocelot.V2Decoder(tf_cfg) as dec:
+        with pytest.raises(ocelot.OcelotError) as ei_p:
+            dec.process_frame(b"")
+        assert ei_p.value.code == ocelot._ffi.OCELOT_INCOMPLETE
+        with pytest.raises(ocelot.OcelotError) as ei_r:
+            enc.respond(b"")
+        assert ei_r.value.code == ocelot._ffi.OCELOT_INCOMPLETE
+
+    # 5. R1-P0-06, R1-P0-07, R1-P1-08 & R1-P0-13:
+    #    - Failed reset preserves callback; successful reset(None)/reset(cfg) clears callback
+    #    - Reentrant calls inside callback raise BAD_STATE
+    #    - Malformed candidates (wrong len, wrong prefix, duplicate) rejected cleanly
+    #    - T5C opposite-side (1,1) & (2,2) prefix collisions recover 100%
+    # First test (2,2) opposite-side collision + distinct non-colliding keys, then (1,1) opposite-side collision
+    rem_keys_11 = [
+        struct.pack("<4Q", 0xCAFE_BABE_1234_5678, 0x1111, 0x2222, 0x3333),
+        struct.pack("<4Q", 0x0102_0304_0506_0708, 0x7777, 0x8888, 0x9999),
+    ]
+    loc_keys_11 = [
+        struct.pack("<4Q", 0xCAFE_BABE_1234_5678, 0x4444, 0x5555, 0x6666),
+        struct.pack("<4Q", 0x1122_3344_5566_7788, 0x1357, 0x2468, 0xACE0),
+    ]
+    by_h0_11 = {}
+    for k in loc_keys_11:
+        by_h0_11.setdefault(struct.unpack_from("<Q", k, 0)[0], []).append(k)
+    with ocelot.V2Encoder(t5c_cfg) as enc11, ocelot.V2Decoder(t5c_cfg) as dec11:
+        enc11.ingest_batch(b"".join(rem_keys_11))
+        dec11.set_lookup(lambda h0: by_h0_11.get(h0, ()))
+        dec11.ingest_local_batch(b"".join(loc_keys_11))
+        assert dec11.process_frame(enc11.emit_flight1()) is None
+        d11 = dec11.extract_diff()
+        assert d11.only_remote == b"".join(sorted(rem_keys_11))
+        assert d11.only_local == b"".join(sorted(loc_keys_11))
+
+    rem_keys = [
+        struct.pack("<4Q", 0xDEAD_BEEF_9999_0001, 0xAAAA, 0xBBBB, 0xCCCC),
+        struct.pack("<4Q", 0xDEAD_BEEF_9999_0001, 0xDDDD, 0xEEEE, 0xFFFF),
+        struct.pack("<4Q", 0x5555_6666_7777_8888, 0x1010, 0x2020, 0x3030),
+    ]
+    loc_keys = [
+        struct.pack("<4Q", 0xDEAD_BEEF_9999_0001, 0x1234, 0x5678, 0x9ABC),
+        struct.pack("<4Q", 0xDEAD_BEEF_9999_0001, 0x9876, 0x5432, 0x10FE),
+        struct.pack("<4Q", 0xAAAA_BBBB_CCCC_DDDD, 0x4040, 0x5050, 0x6060),
+    ]
+    by_h0 = {}
+    for k in loc_keys:
+        by_h0.setdefault(struct.unpack_from("<Q", k, 0)[0], []).append(k)
+
+    with ocelot.V2Encoder(t5c_cfg) as enc, ocelot.V2Decoder(t5c_cfg) as dec:
+        enc.ingest_batch(b"".join(rem_keys))
+        f1 = enc.emit_flight1()
+
+        reentry_codes = []
+        def good_cb(h0: int):
+            for fn in (
+                lambda: dec.reset(),
+                lambda: dec.set_lookup(None),
+                lambda: dec.close(),
+                lambda: dec.ingest_local_batch(b""),
+                lambda: dec.process_frame(f1),
+            ):
+                try:
+                    fn()
+                except ocelot.OcelotError as e:
+                    reentry_codes.append(e.code)
+            return by_h0.get(h0, ())
+
+        dec.set_lookup(good_cb)
+        # Failed reset (invalid key_bytes=4 for T5C) MUST preserve good_cb!
+        bad_reset_cfg = ocelot.V2Config(
+            profile=ocelot.V2Profile.T5C_LOOKUP32, key_bytes=4, max_keys=0, max_diff=64, session_id=sid
+        )
+        with pytest.raises(ocelot.OcelotError):
+            dec.reset(bad_reset_cfg)
+
+        dec.ingest_local_batch(b"".join(loc_keys))
+        assert dec.process_frame(f1) is None
+        assert all(c == ocelot._ffi.OCELOT_BAD_STATE for c in reentry_codes) and len(reentry_codes) >= 5
+        diff = dec.extract_diff()
+        assert diff.only_remote == b"".join(sorted(rem_keys))
+        assert diff.only_local == b"".join(sorted(loc_keys))
+
+        # Successful reset(None) MUST clear callback (missing local key -> MISSING_KEY / STALLED instead of calling old cb)
+        calls = []
+        dec.set_lookup(lambda h0: (calls.append(h0), by_h0.get(h0, ()))[1])
+        dec.reset(None)
+        dec.ingest_local_batch(b"".join(loc_keys))
+        with pytest.raises(ocelot.OcelotError):
+            dec.process_frame(f1)
+        assert calls == []
+
+        # Malformed candidate prefix & duplicate candidate must raise ValueError cleanly
+        for bad_cb in (
+            lambda h0: [b"short"],
+            lambda h0: [struct.pack("<4Q", h0 ^ 1, 1, 2, 3)],
+            lambda h0: [struct.pack("<4Q", h0, 1, 2, 3), struct.pack("<4Q", h0, 1, 2, 3)],
+        ):
+            dec.reset(t5c_cfg)
+            dec.set_lookup(bad_cb)
+            dec.ingest_local_batch(b"".join(loc_keys))
+            with pytest.raises(ValueError):
+                dec.process_frame(f1)

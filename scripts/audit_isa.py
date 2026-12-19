@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Strict Per-TU 7-ISA Isolation, Pure-Binary GFNI, ARM64 NEON/PMULL, WASM SIMD128,
-.su Stack Ceiling, -fno-lto, Hooks-OFF, Linked-ELF & Frozen 31-Symbol OCELOT_1.0 ABI Auditor."""
+.su Stack Ceiling, -fno-lto, Hooks-OFF, Linked-ELF & Frozen 51-Symbol OCELOT_1.0 + OCELOT_2.0 ABI Auditor."""
 
 from __future__ import annotations
 
@@ -441,7 +441,7 @@ def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[st
             base_mnem = first_low
             inst_clean = inst_no_comment
         else:
-            inst_clean = re.sub(r"<[^>]*>", "", inst_no_comment).strip()
+            inst_clean = re.sub(r"\s*<.*>\s*$", "", inst_no_comment).strip()
             if not inst_clean:
                 continue
             toks = inst_clean.split()
@@ -453,11 +453,83 @@ def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[st
     return mnemonics, "\n".join(operands_lines), fn_mnemonics
 
 
+STACK_SLOT_DISP_RE = re.compile(r"(-?(?:0x[0-9a-fA-F]+|\d+)?)\(%r([sb])p(?:,[^)]*)?\)")
+
+
+def _extract_stack_slot_key(code: str, has_rbp_frame: bool) -> Optional[str]:
+    for m in STACK_SLOT_DISP_RE.finditer(code):
+        disp_raw, base_ch = m.group(1), m.group(2)
+        if base_ch == "b" and not has_rbp_frame:
+            continue
+        disp = int(disp_raw, 0) if disp_raw not in ("", "-", None) else 0
+        return f"r{base_ch}p:{disp}"
+    return None
+
+
+def _find_natural_loops(
+    insns: Sequence[Tuple[int, str, str, str, str, str]]
+) -> List[FrozenSet[int]]:
+    """Construct exact intra-function CFG natural-loop instruction-index sets
+    L(h, t) = {v in B(h, t) : h ->* v inside B(h, t)}, excluding one-shot prologues
+    and ret/exit epilogues while capturing out-of-line cold loop blocks."""
+    n_ins = len(insns)
+    if n_ins == 0:
+        return []
+    addr_to_idx = {ins[0]: idx for idx, ins in enumerate(insns)}
+    succs: List[List[int]] = [[] for _ in range(n_ins)]
+    preds: List[List[int]] = [[] for _ in range(n_ins)]
+    back_edges: List[Tuple[int, int]] = []
+
+    for i, ins in enumerate(insns):
+        mnem, raw_code = ins[1].lower(), ins[3]
+        resolved_uncond_jmp = False
+        if mnem.startswith("j"):
+            mb = X86_BRANCH_TARGET_RE.match(raw_code)
+            if mb:
+                tgt_idx = addr_to_idx.get(int(mb.group(1), 16))
+                if tgt_idx is not None:
+                    succs[i].append(tgt_idx)
+                    preds[tgt_idx].append(i)
+                    if mnem in ("jmp", "jmpq"):
+                        resolved_uncond_jmp = True
+                    if tgt_idx <= i:
+                        back_edges.append((tgt_idx, i))
+        if mnem not in ("ret", "retq", "ud2", "hlt") and not resolved_uncond_jmp and (i + 1) < n_ins:
+            succs[i].append(i + 1)
+            preds[i + 1].append(i)
+
+    if not back_edges:
+        return []
+
+    by_hdr: Dict[int, Set[int]] = {}
+    for hdr, tail in back_edges:
+        bwd: Set[int] = {hdr, tail}
+        st = [tail] if tail != hdr else []
+        while st:
+            u = st.pop()
+            for pr in preds[u]:
+                if pr not in bwd:
+                    bwd.add(pr)
+                    st.append(pr)
+        fwd: Set[int] = {hdr}
+        st = [hdr]
+        while st:
+            u = st.pop()
+            for nx in succs[u]:
+                if nx in bwd and nx not in fwd:
+                    fwd.add(nx)
+                    st.append(nx)
+        if tail in fwd:
+            by_hdr.setdefault(hdr, set()).update(fwd)
+
+    return [frozenset(nodes) for _hdr, nodes in sorted(by_hdr.items())]
+
+
 def scan_avx512_hot_loop_zmm_spills(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
 ) -> List[Tuple[str, str]]:
-    """Detect 64-byte %zmm stack spills/reloads (%rsp/%rbp) inside innermost SIMD loops
-    (including call-bearing loops inside AVX-512 kernel functions)."""
+    """Detect 64-byte %zmm stack spills/reloads (%rsp/%rbp) across ALL loop nesting levels
+    (innermost and outer loops, including call-bearing loops and folded memory operands)."""
     spills: List[Tuple[str, str]] = []
     for fn_name, insns in func_insns:
         if not insns:
@@ -466,58 +538,128 @@ def scan_avx512_hot_loop_zmm_spills(
             bool(re.match(r"^(?:movq?\s+%rsp\s*,\s*%rbp|leaq?\s+[^,]*\(%rsp\)[^,]*,\s*%rbp)$", ins[2]))
             for ins in insns[:24]
         )
-        seen_addrs: Set[int] = set()
-        fn_lo = insns[0][0]
-        fn_hi = insns[-1][0]
-        addr_set = {ins[0] for ins in insns}
-        loops: List[Tuple[int, int]] = []
-        for ins in insns:
-            addr, mnem, _code, raw_code = ins[0], ins[1], ins[2], ins[3]
-            if not mnem.startswith("j"):
-                continue
-            mb = X86_BRANCH_TARGET_RE.match(raw_code)
-            if not mb:
-                continue
-            tgt = int(mb.group(1), 16)
-            if fn_lo <= tgt <= addr <= fn_hi and tgt in addr_set:
-                loops.append((tgt, addr))
-        if not loops:
+        natural_loops = _find_natural_loops(insns)
+        if not natural_loops:
             continue
+        # Track stack slots written by ZMM move stores anywhere in the function (allocator spill provenance)
+        zmm_store_slots: Set[str] = set()
+        for ins in insns:
+            mnem, code = ins[1], ins[2]
+            if "%zmm" in code and ZMM_MOVE_MNEM_RE.match(mnem):
+                parts = [p.strip() for p in code.split(",")]
+                if len(parts) >= 2 and "%zmm" in parts[0]:
+                    sk = _extract_stack_slot_key(parts[-1], has_rbp_frame)
+                    if sk is not None:
+                        zmm_store_slots.add(sk)
 
-        max_hi_by_hdr: Dict[int, int] = {}
-        for lo, hi in loops:
-            if lo not in max_hi_by_hdr or hi > max_hi_by_hdr[lo]:
-                max_hi_by_hdr[lo] = hi
-        natural_loops = sorted(max_hi_by_hdr.items())
-        innermost = [
-            (lo, hi) for lo, hi in natural_loops
-            if not any((lo < lo2 and hi2 <= hi) for lo2, hi2 in natural_loops)
-        ]
-        for lo, hi in innermost:
-            body = [ins for ins in insns if lo <= ins[0] <= hi]
+        innermost = {
+            lp for lp in natural_loops
+            if not any((lp2 < lp) for lp2 in natural_loops)
+        }
+        seen_addrs: Set[int] = set()
+        for lp in natural_loops:
+            is_inner = lp in innermost
+            body = [insns[idx] for idx in sorted(lp)]
             has_call = any(ins[1] in ("call", "callq") for ins in body)
             zmm_compute_ops = sum(
                 1 for ins in body if ("%zmm" in ins[2] and not ZMM_MOVE_MNEM_RE.match(ins[1]))
             )
-            zmm_stack_ops = sum(
-                1 for ins in body
-                if "%zmm" in ins[2]
-                and ZMM_MOVE_MNEM_RE.match(ins[1])
-                and (
-                    bool(RSP_STACK_OPERAND_RE.search(ins[2]))
-                    or (has_rbp_frame and bool(RBP_STACK_OPERAND_RE.search(ins[2])))
-                )
-            )
-            if zmm_compute_ops < 1 and not (has_call and zmm_stack_ops > 0):
+            if zmm_compute_ops < 1 and not has_call:
                 continue
+            # For outer loops around inner array/chunk setup, require a store+reload pair inside the loop
+            loop_store_slots: Set[str] = set()
+            loop_load_slots: Set[str] = set()
+            for ins in body:
+                mnem, code = ins[1], ins[2]
+                if "%zmm" not in code:
+                    continue
+                sk = _extract_stack_slot_key(code, has_rbp_frame)
+                if sk is None:
+                    continue
+                parts = [p.strip() for p in code.split(",")]
+                if ZMM_MOVE_MNEM_RE.match(mnem) and len(parts) >= 2 and "%zmm" in parts[0] and _extract_stack_slot_key(parts[-1], has_rbp_frame) == sk:
+                    loop_store_slots.add(sk)
+                elif sk in zmm_store_slots:
+                    loop_load_slots.add(sk)
+            active_outer_spill_slots = loop_store_slots & loop_load_slots
             for ins in body:
                 addr, mnem, code, _raw_code, orig = ins[0], ins[1], ins[2], ins[3], ins[4]
-                if addr in seen_addrs:
+                if addr in seen_addrs or "%zmm" not in code:
                     continue
-                is_stack_op = bool(RSP_STACK_OPERAND_RE.search(code)) or (
-                    has_rbp_frame and bool(RBP_STACK_OPERAND_RE.search(code))
+                sk = _extract_stack_slot_key(code, has_rbp_frame)
+                if sk is None:
+                    continue
+                if is_inner and (ZMM_MOVE_MNEM_RE.match(mnem) or sk in zmm_store_slots):
+                    seen_addrs.add(addr)
+                    spills.append((fn_name, orig))
+                elif not is_inner and sk in active_outer_spill_slots:
+                    seen_addrs.add(addr)
+                    spills.append((fn_name, orig))
+    return spills
+
+
+YMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa|dqu|ap[sd]|up[sd]|ntdq[a]?)$")
+
+
+def scan_avx2_v2_hot_loop_ymm_spills(
+    func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
+) -> List[Tuple[str, str]]:
+    """Detect 32-byte %ymm allocator stack spills and folded reloads (%rsp/%rbp) across all
+    natural loop levels in OCELOT_2.0 AVX2 / AVX2+GFNI kernels (distinguishing explicit GPR-filled arrays)."""
+    spills: List[Tuple[str, str]] = []
+    for fn_name, insns in func_insns:
+        if not insns or ("tu_v2_" not in fn_name and "v2_" not in fn_name):
+            continue
+        has_rbp_frame = any(
+            bool(re.match(r"^(?:movq?\s+%rsp\s*,\s*%rbp|leaq?\s+[^,]*\(%rsp\)[^,]*,\s*%rbp)$", ins[2]))
+            for ins in insns[:24]
+        )
+        natural_loops = _find_natural_loops(insns)
+        if not natural_loops:
+            continue
+        ymm_store_slots: Set[str] = set()
+        for ins in insns:
+            mnem, code = ins[1], ins[2]
+            if "%ymm" in code and YMM_MOVE_MNEM_RE.match(mnem):
+                parts = [p.strip() for p in code.split(",")]
+                if len(parts) >= 2 and "%ymm" in parts[0]:
+                    sk = _extract_stack_slot_key(parts[-1], has_rbp_frame)
+                    if sk is not None:
+                        ymm_store_slots.add(sk)
+        if not ymm_store_slots:
+            continue
+        seen_addrs: Set[int] = set()
+        for lp in natural_loops:
+            body = [insns[idx] for idx in sorted(lp)]
+            if not any("%ymm" in ins[2] and not YMM_MOVE_MNEM_RE.match(ins[1]) for ins in body):
+                continue
+            # Flag any loop-resident reload (including folded loads like vpand disp(%rsp), %ymm1, %ymm2)
+            # or store+reload spill slot backed by a YMM store in this function.
+            body_loads: Set[str] = set()
+            for ins in body:
+                mnem, code = ins[1], ins[2]
+                if "%ymm" not in code:
+                    continue
+                sk = _extract_stack_slot_key(code, has_rbp_frame)
+                if sk is None or sk not in ymm_store_slots:
+                    continue
+                parts = [p.strip() for p in code.split(",")]
+                is_pure_store = (
+                    bool(YMM_MOVE_MNEM_RE.match(mnem))
+                    and len(parts) >= 2
+                    and "%ymm" in parts[0]
+                    and _extract_stack_slot_key(parts[-1], has_rbp_frame) == sk
                 )
-                if "%zmm" in code and is_stack_op and ZMM_MOVE_MNEM_RE.match(mnem):
+                if not is_pure_store:
+                    body_loads.add(sk)
+            if not body_loads:
+                continue
+            for ins in body:
+                addr, _mnem, code, _raw_code, orig = ins[0], ins[1], ins[2], ins[3], ins[4]
+                if addr in seen_addrs or "%ymm" not in code:
+                    continue
+                sk = _extract_stack_slot_key(code, has_rbp_frame)
+                if sk is not None and sk in body_loads:
                     seen_addrs.add(addr)
                     spills.append((fn_name, orig))
     return spills
@@ -699,8 +841,11 @@ def check_x86_tu_isa_rules(
             if len(errors) >= 8:
                 break
         if check_zmm_spills and tier in ("AVX512", "AVX512_GFNI"):
-            for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parsed_funcs)[:5]:
+            for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parsed_funcs):
                 errors.append(f"{label}: hot-loop ZMM stack spill in '{fn_sp}': '{ln_sp}'")
+        if check_zmm_spills and tier in ("AVX2", "AVX2_GFNI"):
+            for fn_sp, ln_sp in scan_avx2_v2_hot_loop_ymm_spills(parsed_funcs):
+                errors.append(f"{label}: hot-loop AVX2 YMM stack spill in '{fn_sp}': '{ln_sp}'")
     else:
         for line in asm.splitlines():
             toks = line.split()
@@ -736,6 +881,7 @@ def check_arm64_disassembly_rules(
     allow_crypto_pmull_aes: bool = False,
     check_q_spills: bool = True,
     forbid_all_simd: bool = False,
+    raw_dis_text: str = "",
 ) -> List[str]:
     """Audit ARM64 disassembly for strict baseline ARMv8.0-A (NEON or -mgeneral-regs-only)
     or runtime-gated FEAT_PMULL + FEAT_AES, plus 0 Q-spills."""
@@ -757,7 +903,7 @@ def check_arm64_disassembly_rules(
             break
 
     for raw_line in asm.splitlines():
-        line = raw_line.lower()
+        line = re.sub(r"\s*<.*>\s*$", "", raw_line.lower()).strip()
         toks = line.split(None, 1)
         if not toks:
             continue
@@ -765,7 +911,15 @@ def check_arm64_disassembly_rules(
         base_m = raw_m if raw_m.startswith(".") else raw_m.split(".")[0]
         ops = toks[1] if len(toks) > 1 else ""
 
-        if forbid_all_simd and ARM_SIMD_FP_REG_RE.search(ops):
+        ops_reg = ops
+        if forbid_all_simd:
+            if base_m in ("b", "bl", "bc") or raw_m.startswith(("b.", "bc.")):
+                ops_reg = ""
+            elif base_m in ("cbz", "cbnz", "tbz", "tbnz", "adr", "adrp") and "," in ops:
+                ops_reg = ops.rsplit(",", 1)[0]
+            elif base_m in ("ldr", "ldrsw", "prfm") and "," in ops and "[" not in ops.split(",", 1)[1]:
+                ops_reg = ops.split(",", 1)[0]
+        if forbid_all_simd and ARM_SIMD_FP_REG_RE.search(ops_reg):
             errors.append(f"{label}: forbidden SIMD/FP register in -mgeneral-regs-only ARM64 baseline TU: '{raw_line}'")
             break
 
@@ -794,9 +948,24 @@ def check_arm64_disassembly_rules(
         if FORBIDDEN_ARM_SVE_REG_RE.search(ops):
             errors.append(f"{label}: forbidden SVE/SME register leak: '{raw_line}'")
             break
-        if check_q_spills and ARM_Q_STACK_SPILL_RE.match(line):
+        if check_q_spills and not raw_dis_text and ARM_Q_STACK_SPILL_RE.match(line):
             errors.append(f"{label}: 128-bit NEON q-register stack spill detected: '{raw_line}'")
-            break
+
+    if check_q_spills and raw_dis_text:
+        cur_arm_fn = "<unknown>"
+        arm_hdr_re = re.compile(r"^(?:[0-9a-fA-F]+\s+)?<([^>]+)>:\s*$|^(_[A-Za-z0-9_.$]+):\s*$")
+        arm_ins_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{8}|(?:[0-9a-fA-F]{2}\s+){3}[0-9a-fA-F]{2})\s+(.*)$")
+        for rline in raw_dis_text.splitlines():
+            sline = rline.strip()
+            m_hdr = arm_hdr_re.match(sline)
+            if m_hdr:
+                cur_arm_fn = m_hdr.group(1) or m_hdr.group(2) or "<unknown>"
+                continue
+            m_ins = arm_ins_re.match(rline)
+            cand = m_ins.group(1).strip() if m_ins else sline
+            cand_clean = re.split(r"\s*(?://|;|@)\s*", cand, maxsplit=1)[0].strip()
+            if ARM_Q_STACK_SPILL_RE.match(cand_clean.lower()):
+                errors.append(f"{label}:{cur_arm_fn}: 128-bit NEON q-register stack spill detected: '{sline}'")
     return errors
 
 
@@ -833,8 +1002,8 @@ def check_wasm_simd128_disassembly_rules(label: str, text: str, require_simd_ops
 
 def audit_obj_hygiene(obj_path: Path, use_llvm: bool = False) -> List[str]:
     errors: List[str] = []
-    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump") if use_llvm else "objdump"
-    nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm") if use_llvm else "nm"
+    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "aarch64-linux-gnu-objdump", "objdump") if use_llvm else "objdump"
+    nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "aarch64-linux-gnu-nm", "nm") if use_llvm else "nm"
 
     sec = subprocess.run([objdump_bin, "-h", str(obj_path)], check=True, capture_output=True, text=True)
     if any(s in sec.stdout for s in (".init_array", ".ctors", "__mod_init_func")):
@@ -844,7 +1013,7 @@ def audit_obj_hygiene(obj_path: Path, use_llvm: bool = False) -> List[str]:
 
     raw_magic = obj_path.read_bytes()[:4]
     if raw_magic == b"\x7fELF":
-        readelf_bin = shutil.which("readelf")
+        readelf_bin = (shutil.which("readelf") or shutil.which("llvm-readelf-20") or shutil.which("llvm-readelf") or shutil.which("aarch64-linux-gnu-readelf"))
         if not readelf_bin:
             errors.append(f"{obj_path}: 'readelf' tool not found; cannot verify ELF COMDAT / weak-FUNC hygiene")
         else:
@@ -944,7 +1113,7 @@ def audit_arm64_obj(
     errors: List[str] = []
     if not obj_path.exists():
         return [f"Missing ARM64 object {obj_path}"]
-    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
+    objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "aarch64-linux-gnu-objdump", "objdump")
     hdr = subprocess.run([objdump_bin, "-h", str(obj_path)], check=True, capture_output=True, text=True)
     fmt_m = re.search(r"file format\s+([^\r\n]+)", hdr.stdout, re.IGNORECASE)
     fmt_str = fmt_m.group(1).strip().lower() if fmt_m else ""
@@ -952,7 +1121,7 @@ def audit_arm64_obj(
         return [f"{obj_path}: expected AArch64/arm64 object format, got '{fmt_str or '?'}'"]
     errors.extend(audit_su_for_obj(obj_path, max_stack_bytes=max_stack_bytes, require_su=require_su))
     errors.extend(audit_obj_hygiene(obj_path, use_llvm=True))
-    res = subprocess.run([objdump_bin, "-d", str(obj_path)], check=True, capture_output=True, text=True)
+    res = subprocess.run([objdump_bin, "-d", "-C", str(obj_path)], check=True, capture_output=True, text=True)
     mnemonics, asm, _ = parse_disassembly_text(res.stdout)
     errors.extend(
         check_arm64_disassembly_rules(
@@ -962,6 +1131,7 @@ def audit_arm64_obj(
             allow_crypto_pmull_aes=allow_crypto_pmull_aes,
             check_q_spills=check_q_spills,
             forbid_all_simd=forbid_all_simd,
+            raw_dis_text=res.stdout,
         )
     )
     return errors
@@ -1091,7 +1261,7 @@ def audit_compile_commands(build_dir: Path) -> Tuple[List[Path], Dict[Path, Set[
 def audit_hooks_off_symbols(artifacts: Iterable[Path]) -> Tuple[int, List[str]]:
     errors: List[str] = []
     checked = 0
-    nm_bin = pick_tool("nm", "llvm-nm-20", "llvm-nm")
+    nm_bin = pick_tool("nm", "llvm-nm-20", "llvm-nm", "aarch64-linux-gnu-nm")
     for art in artifacts:
         if not art.is_file():
             continue
@@ -1193,6 +1363,8 @@ def parse_shared_readelf(
     """Fail-closed ELF dynamic export & GNU symbol-version parser using readelf --dyn-syms -W and -V -W."""
     ver_section = ""
     verdefs: Dict[str, List[Tuple[int, str]]] = {}
+    verdef_parents: Dict[str, List[str]] = {}
+    last_verdef_name: Optional[str] = None
     versym: Dict[int, Tuple[int, bool, str]] = {}
     saw_verdef = False
     saw_versym = False
@@ -1201,13 +1373,16 @@ def parse_shared_readelf(
         if "Version definition section '.gnu.version_d'" in line:
             ver_section = "verdef"
             saw_verdef = True
+            last_verdef_name = None
             continue
         if "Version symbols section '.gnu.version'" in line:
             ver_section = "versym"
             saw_versym = True
+            last_verdef_name = None
             continue
         if "Version needs section" in line:
             ver_section = "verneed"
+            last_verdef_name = None
             continue
 
         if ver_section == "verdef":
@@ -1215,6 +1390,11 @@ def parse_shared_readelf(
             if mv:
                 flags, idx_s, _, vname = mv.groups()
                 verdefs.setdefault(vname, []).append((int(idx_s), flags))
+                last_verdef_name = vname
+                continue
+            mp = re.search(r"Parent\s+\d+:\s+(\S+)", line)
+            if mp and last_verdef_name is not None:
+                verdef_parents.setdefault(last_verdef_name, []).append(mp.group(1).strip())
         elif ver_section == "versym":
             mr = READELF_VERSYM_ROW_RE.match(line)
             if mr:
@@ -1248,6 +1428,15 @@ def parse_shared_readelf(
             )
     if len(set(ver_idx_by_node.values())) != len(ver_idx_by_node):
         version_errors.append(f"colliding '.gnu.version_d' indices across version nodes: {ver_idx_by_node}")
+    v2_parents = verdef_parents.get(EXPECTED_ELF_V2_VERSION_NODE, [])
+    if EXPECTED_ELF_VERSION_NODE not in v2_parents:
+        version_errors.append(
+            f"'{EXPECTED_ELF_V2_VERSION_NODE}' must inherit parent '{EXPECTED_ELF_VERSION_NODE}' "
+            f"in '.gnu.version_d' (found parents={v2_parents})"
+        )
+    base_sonames = [nm for nm, entries in verdefs.items() if any(fl == "BASE" for _, fl in entries)]
+    if base_sonames and "libocelot.so.1" not in base_sonames:
+        version_errors.append(f"BASE '.gnu.version_d' entry must be 'libocelot.so.1' (found {base_sonames})")
 
     allowed_abs_markers: Dict[str, str] = {}
     for vnode in EXPECTED_ELF_VERSION_NODES:
@@ -1279,6 +1468,9 @@ def parse_shared_readelf(
                 or any(sub in undef_base for sub in FORBIDDEN_SHARED_UNDEF_SUBSTRINGS)
             ):
                 bad_undef.append(undef_base)
+            continue
+
+        if sym_type == "SECTION" and bind == "LOCAL":
             continue
 
         if sym_type in LINKER_DATA_READELF_TYPES and raw_name in IGNORED_LINKER_DATA_DYNSYMS:
@@ -1372,7 +1564,7 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     raw_magic = so_path.read_bytes()[:4]
     is_macho = raw_magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe")
     if is_macho:
-        nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm")
+        nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "aarch64-linux-gnu-nm", "nm")
         res = subprocess.run([nm_bin, "-gU", str(so_path)], check=True, capture_output=True, text=True)
         got_all, mo_errs = parse_macho_nm_exports(res.stdout)
         errors.extend(f"{so_path}: {e}" for e in mo_errs)
@@ -1383,9 +1575,14 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
             )
         return len(got_all), errors
 
-    readelf_bin = shutil.which("readelf")
+    readelf_bin = (shutil.which("readelf") or shutil.which("llvm-readelf-20") or shutil.which("llvm-readelf") or shutil.which("aarch64-linux-gnu-readelf"))
     if not readelf_bin:
         return 0, [f"{so_path}: 'readelf' tool not found; cannot verify ELF dynamic ABI"]
+    dyn_out = subprocess.run([readelf_bin, "-d", "-W", str(so_path)], check=True, capture_output=True, text=True).stdout
+    m_soname = re.search(r"\(SONAME\)\s+Library soname:\s*\[([^\]]+)\]", dyn_out)
+    if not m_soname or m_soname.group(1).strip() != "libocelot.so.1":
+        got_sn = m_soname.group(1).strip() if m_soname else "<missing>"
+        errors.append(f"{so_path}: ELF DT_SONAME mismatch: expected 'libocelot.so.1', got '{got_sn}'")
     dynsym_out = subprocess.run([readelf_bin, "--dyn-syms", "-W", str(so_path)], check=True, capture_output=True, text=True).stdout
     ver_out = subprocess.run([readelf_bin, "-V", "-W", str(so_path)], check=True, capture_output=True, text=True).stdout
     got_syms, non_ocelot, bad_undef, has_verdef, ver_errs = parse_shared_readelf(dynsym_out, ver_out)
@@ -1435,7 +1632,7 @@ def audit_objects(
     if not objs:
         return 0, {}, {}, [f"No compiled Ocelot object files found under {build_dir}"]
 
-    objdump_hdr_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
+    objdump_hdr_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "aarch64-linux-gnu-objdump", "objdump")
     objs_by_tier: Dict[str, List[Path]] = {}
     tier_flags: Dict[str, Set[str]] = {}
 
@@ -1517,9 +1714,9 @@ def audit_objects(
 def build_symbol_tier_map(objs_by_tier: Dict[str, List[Path]], errors: List[str]) -> Dict[str, str]:
     sym_to_tier: Dict[str, str] = {}
     norm_to_tier: Dict[str, str] = {}
-    nm_bin = pick_tool("nm", "llvm-nm-20", "llvm-nm")
+    nm_bin = pick_tool("nm", "llvm-nm-20", "llvm-nm", "aarch64-linux-gnu-nm")
     for tier, objs in objs_by_tier.items():
-        if tier in ("NEON_V80", "NEON_PMULL", "WASM_SIMD128"):
+        if tier == "WASM_SIMD128":
             continue
         for obj in objs:
             nm_out = subprocess.run([nm_bin, "-C", "--defined-only", str(obj)], check=True, capture_output=True, text=True).stdout
@@ -1543,19 +1740,28 @@ def build_symbol_tier_map(objs_by_tier: Dict[str, List[Path]], errors: List[str]
     return sym_to_tier
 
 
-def verify_x86_64_linked_elf(elf_path: Path) -> Optional[str]:
+def verify_linked_elf_arch(elf_path: Path) -> Tuple[Optional[str], int]:
     if not elf_path.is_file():
-        return f"linked ELF does not exist: {elf_path}"
+        return f"linked ELF does not exist: {elf_path}", 0
     raw = elf_path.read_bytes()[:20]
     if len(raw) < 20 or raw[:4] != b"\x7fELF":
-        return f"not an ELF file: {elf_path}"
+        return f"not an ELF file: {elf_path}", 0
     if raw[4] != 2 or raw[5] != 1:
-        return f"expected 64-bit little-endian ELF: {elf_path}"
+        return f"expected 64-bit little-endian ELF: {elf_path}", 0
     e_type, e_machine = struct.unpack_from("<HH", raw, 16)
     if e_type not in (2, 3):  # ET_EXEC=2, ET_DYN=3
-        return f"expected ET_EXEC/ET_DYN linked ELF, got e_type={e_type} (ET_REL rejected)"
-    if e_machine != 62:  # EM_X86_64=62
-        return f"expected x86-64 linked ELF (EM_X86_64=62), got e_machine={e_machine}"
+        return f"expected ET_EXEC/ET_DYN linked ELF, got e_type={e_type} (ET_REL rejected)", 0
+    if e_machine not in (62, 183):  # EM_X86_64=62, EM_AARCH64=183
+        return f"expected x86-64 (62) or AArch64 (183) linked ELF, got e_machine={e_machine}", 0
+    return None, e_machine
+
+
+def verify_x86_64_linked_elf(elf_path: Path) -> Optional[str]:
+    err, mach = verify_linked_elf_arch(elf_path)
+    if err is not None:
+        return err
+    if mach != 62:
+        return f"expected x86-64 linked ELF (EM_X86_64=62), got e_machine={mach}"
     return None
 
 
@@ -1640,6 +1846,74 @@ def audit_disassembly_by_symbol_tier(
     return insn_count, leaks
 
 
+def audit_arm64_disassembly_by_symbol_tier(
+    label: str,
+    dis_text: str,
+    sym_to_tier: Dict[str, str],
+    errors: List[str],
+    *,
+    default_unmapped_tier: str = "BASELINE",
+) -> int:
+    norm_to_tier: Dict[str, str] = {}
+    ambiguous_norms: Set[str] = set()
+    for k, t in sym_to_tier.items():
+        nk = normalize_clone_name(k)
+        prev = norm_to_tier.get(nk)
+        if prev is not None and prev != t:
+            ambiguous_norms.add(nk)
+            errors.append(f"{label}: ambiguous canonical symbol ownership for '{nk}': {prev} vs {t}")
+        else:
+            norm_to_tier[nk] = t
+
+    cur_sec = ".text"
+    cur_sym = ""
+    fn_lines: Dict[str, List[str]] = {}
+    fn_tier: Dict[str, str] = {}
+    insn_count = 0
+    arm_ins_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{8}|(?:[0-9a-fA-F]{2}\s+){3}[0-9a-fA-F]{2})\s+(.*)$")
+    for line in dis_text.splitlines():
+        ms = X86_SEC_HDR_RE.match(line.strip())
+        if ms:
+            cur_sec = ms.group(1)
+            cur_sym = ""
+            continue
+        mh = X86_SYM_HDR_RE.match(line.strip())
+        if mh and "\t" not in line:
+            cur_sym = mh.group(1)
+            continue
+        if cur_sec.startswith(".plt") or cur_sym.endswith("@plt"):
+            continue
+        if cur_sym not in sym_to_tier:
+            if cur_sec in (".init", ".fini") or cur_sym in CRT_TEXT_SKIP_SYMS:
+                continue
+        mi = arm_ins_re.match(line)
+        if not mi:
+            continue
+        cand = re.split(r"\s*(?://|;|@)\s*", mi.group(1).strip(), maxsplit=1)[0].strip()
+        if not cand:
+            continue
+        insn_count += 1
+        tier = resolve_symbol_tier(cur_sym, sym_to_tier, norm_to_tier, ambiguous_norms, default_unmapped_tier)
+        if tier == "HOST_BASELINE":
+            continue
+        fn_tier[cur_sym] = tier
+        fn_lines.setdefault(cur_sym, []).append(cand)
+
+    for fn, lines in fn_lines.items():
+        tier = fn_tier[fn]
+        mnems = [ln.split()[0].split(".")[0] for ln in lines if ln.split()]
+        errs = check_arm64_disassembly_rules(
+            f"{label}:{fn}",
+            mnems,
+            "\n".join(lines),
+            allow_crypto_pmull_aes=(tier == "NEON_PMULL"),
+            check_q_spills=(tier in ("NEON_V80", "NEON_PMULL")),
+            forbid_all_simd=(tier in ("BASELINE", "SCALAR")),
+        )
+        errors.extend(errs)
+    return insn_count
+
+
 def audit_linked_elf(
     elf_path: Path,
     sym_to_tier: Dict[str, str],
@@ -1648,10 +1922,29 @@ def audit_linked_elf(
     *,
     is_library_so: bool,
 ) -> int:
-    elf_err = verify_x86_64_linked_elf(elf_path)
+    elf_err, e_machine = verify_linked_elf_arch(elf_path)
     if elf_err is not None:
         errors.append(f"{elf_path.name}: {elf_err}")
         return 0
+    if e_machine == 183:
+        objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "aarch64-linux-gnu-objdump", "objdump")
+        dis = subprocess.run(
+            [objdump_bin, "-d", "-C", str(elf_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        default_tier = "BASELINE" if is_library_so else "HOST_BASELINE"
+        insn_count = audit_arm64_disassembly_by_symbol_tier(
+            elf_path.name,
+            dis,
+            sym_to_tier,
+            errors,
+            default_unmapped_tier=default_tier,
+        )
+        if insn_count == 0:
+            errors.append(f"{elf_path.name}: decoded 0 machine instructions in linked ARM64 ELF")
+        return insn_count
     objdump_bin = pick_tool("objdump", "llvm-objdump-20", "llvm-objdump")
     dis = subprocess.run(
         [objdump_bin, "-d", "-C", "--show-raw-insn", "--insn-width=16", str(elf_path)],
@@ -1937,6 +2230,38 @@ def run_selftest() -> None:
     wrong_ver_dynsym[-1] = f"   51: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {sorted_20[-1]}@@OCELOT_1.0"
     _, non_oc_wv, _, _, _ = parse_shared_readelf("\n".join(wrong_ver_dynsym), "\n".join(ver_lines))
     expect(bool(non_oc_wv), "cross-version @@OCELOT_1.0 tag on OCELOT_2.0 symbol was not rejected")
+
+    # Missing OCELOT_2.0 -> Parent 1: OCELOT_1.0 inheritance must fail (R1-P2-06)
+    no_parent_ver_lines = [ln for ln in ver_lines if "Parent 1: OCELOT_1.0" not in ln]
+    _, _, _, ok_vd_np, v_errs_np = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(no_parent_ver_lines))
+    expect(not ok_vd_np and any("inherit parent" in e for e in v_errs_np),
+           f"missing OCELOT_2.0 -> OCELOT_1.0 parent inheritance not rejected: {v_errs_np}")
+
+    # Multi-function ARM64 Q-spill reporting must report ALL hits with function names (R1-P1-15)
+    multi_q_arm = (
+        "0000000000000000 <fn_alpha>:\n"
+        "       0:\t3dc003e0\tldr\tq0, [sp]\n"
+        "       4:\td65f03c0\tret\n"
+        "0000000000000008 <fn_beta>:\n"
+        "       8:\t3d8007e1\tstr\tq1, [sp, #16]\n"
+        "       c:\td65f03c0\tret\n"
+    )
+    m_mq, a_mq, _ = parse_disassembly_text(multi_q_arm)
+    mq_errs = check_arm64_disassembly_rules("arm_multi.o", m_mq, a_mq, raw_dis_text=multi_q_arm)
+    expect(len(mq_errs) == 2 and any("fn_alpha" in e for e in mq_errs) and any("fn_beta" in e for e in mq_errs),
+           f"multi-spill ARM64 disassembly did not report all function-tagged spills: {mq_errs}")
+
+    # Outer-loop folded YMM reload (`vpand 0x40(%rsp), %ymm1, %ymm2`) in v2 AVX2 kernel must fail (R1-P1-15)
+    avx2_outer_ymm = (
+        "0000000000000000 <tu_v2_sr_irs_encode_planes128>:\n"
+        "       0:\tc5 fd 7f 44 24 40\tvmovdqa %ymm0,0x40(%rsp)\n"
+        "      10:\tc5 f5 db 54 24 40\tvpand 0x40(%rsp),%ymm1,%ymm2\n"
+        "      20:\tc5 ed ef db\tvpxor %ymm3,%ymm2,%ymm3\n"
+        "      24:\t75 fa\tjne 20 <tu_v2_sr_irs_encode_planes128+0x20>\n"
+        "      28:\t75 e6\tjne 10 <tu_v2_sr_irs_encode_planes128+0x10>\n"
+    )
+    expect(len(scan_avx2_v2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(avx2_outer_ymm))) == 1,
+           "missed outer-loop folded vpand YMM spill in tu_v2_sr_irs_encode_planes128")
 
     # Missing verdef must fail
     _, _, _, ok_vd_no, v_errs_no = parse_shared_readelf("\n".join(dynsym_lines), "")

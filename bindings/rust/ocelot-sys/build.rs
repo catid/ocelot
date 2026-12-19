@@ -98,6 +98,8 @@ fn compile_tu(
         "-Wextra",
         "-Wpedantic",
         "-Wvla",
+        "-Werror",
+        "-fstack-usage",
         "-fno-exceptions",
         "-fno-rtti",
         "-fno-lto",
@@ -205,6 +207,11 @@ fn main() {
     // Core & scalar TUs compiled strictly with baseline ISA isolation flags!
     let baseline_flags: &[&str] = match target_arch.as_str() {
         "x86_64" => X86_BASELINE_FLAGS,
+        "aarch64" if target_os != "macos" && target_os != "ios" => &[
+            "-march=armv8-a+nosimd+nocrypto",
+            "-mgeneral-regs-only",
+            "-mno-outline-atomics",
+        ],
         "aarch64" => &["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"],
         _ => &[],
     };

@@ -104,7 +104,7 @@ static void encode_r1_pshufb_128(const uint8_t (*planes)[128], uint8_t beta, uin
 template <uint32_t R>
 __attribute__((noinline))
 static void encode_small_pshufb_64x2(const uint8_t (*planes)[128], const uint8_t* c, uint8_t beta, uint8_t (*out_rem)[128]) noexcept {
-    static_assert(R >= 2u && R <= 7u, "R in [2..7]");
+    static_assert(R == 2u || R == 3u || R == 5u, "Production-reachable R in {2,3,5}");
     constexpr uint32_t H = R >> 1;
     const __m512i m0f = _mm512_set1_epi8(0x0F);
     __m512i blo, bhi, tlo0, thi0, tlo1 = _mm512_setzero_si512(), thi1 = _mm512_setzero_si512(), tlo2 = _mm512_setzero_si512(), thi2 = _mm512_setzero_si512();
@@ -318,18 +318,20 @@ static void encode_ring4_pshufb_128(
         for (uint32_t i = 0u; i < r; ++i) {
             _mm512_store_si512(ring64[i], _mm512_setzero_si512());
         }
-        if (K >= 4u) {
+        const bool use_r4 = (K >= 4u && r >= 8u);
+        if (use_r4) {
             _mm512_store_si512(tcache[2u * H + 2u], _mm512_setzero_si512());
         }
 
         uint32_t w = 0u;
         uint32_t j = 0u;
+        const uint32_t K_r4 = use_r4 ? K : 0u;
         #if defined(__clang__)
         #pragma clang loop unroll(disable)
         #elif defined(__GNUC__)
         #pragma GCC unroll 1
         #endif
-        for (; j + 4u <= K; j += 4u) {
+        for (; j + 4u <= K_r4; j += 4u) {
             if (j + 12u <= K) {
                 _mm_prefetch(reinterpret_cast<const char*>(planes[254u - j - 8u] + off), _MM_HINT_T0);
                 _mm_prefetch(reinterpret_cast<const char*>(planes[254u - j - 9u] + off), _MM_HINT_T0);
@@ -460,7 +462,7 @@ static void encode_ring4_pshufb_128(
 
         const __m512i blo = _mm512_load_si512(tcache[2u * H + 0u]);
         const __m512i bhi = _mm512_load_si512(tcache[2u * H + 1u]);
-        __m512i e = (K >= 4u) ? _mm512_load_si512(tcache[2u * H + 2u]) : _mm512_setzero_si512();
+        __m512i e = use_r4 ? _mm512_load_si512(tcache[2u * H + 2u]) : _mm512_setzero_si512();
         auto step_e = [&](__m512i ev, __m512i dv) noexcept -> __m512i {
             return _mm512_ternarylogic_epi64(
                 dv,
@@ -736,14 +738,13 @@ static void avx512_bw_v2_sr_irs_encode_planes128(
     (void)b_unused;
     const uint32_t r = m_checks - 1u;
 
+    /* Production-reachable wide SR-IRS degrees are r in {1, 2, 3, 5, 9, 17, 31};
+     * arbitrary r >= 4 (e.g., full m=1..256 KATs) routes through encode_ring4_pshufb_128. */
     switch (r) {
         case 1u: v2_jr_bw_detail::encode_r1_pshufb_128(planes, beta, out_rem); break;
         case 2u: v2_jr_bw_detail::encode_small_pshufb_64x2<2u>(planes, c, beta, out_rem); break;
         case 3u: v2_jr_bw_detail::encode_small_pshufb_64x2<3u>(planes, c, beta, out_rem); break;
-        case 4u: v2_jr_bw_detail::encode_small_pshufb_64x2<4u>(planes, c, beta, out_rem); break;
         case 5u: v2_jr_bw_detail::encode_small_pshufb_64x2<5u>(planes, c, beta, out_rem); break;
-        case 6u: v2_jr_bw_detail::encode_small_pshufb_64x2<6u>(planes, c, beta, out_rem); break;
-        case 7u: v2_jr_bw_detail::encode_small_pshufb_64x2<7u>(planes, c, beta, out_rem); break;
         default: v2_jr_bw_detail::encode_ring4_pshufb_128(planes, r, c, beta, out_rem, ring); break;
     }
 }

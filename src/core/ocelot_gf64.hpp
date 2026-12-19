@@ -15,6 +15,14 @@
 
 namespace ocelot {
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define OCELOT_GF64_FORCEINLINE __attribute__((always_inline)) inline
+#elif defined(_MSC_VER)
+#  define OCELOT_GF64_FORCEINLINE __forceinline
+#else
+#  define OCELOT_GF64_FORCEINLINE inline
+#endif
+
 static inline uint32_t core_load_le32(const uint8_t* p) noexcept {
     return static_cast<uint32_t>(p[0]) |
            (static_cast<uint32_t>(p[1]) << 8) |
@@ -27,19 +35,19 @@ static inline uint64_t core_load_le64(const uint8_t* p) noexcept {
            (static_cast<uint64_t>(core_load_le32(p + 4)) << 32);
 }
 
-static inline void core_store_le16(uint8_t* p, uint16_t v) noexcept {
+static OCELOT_GF64_FORCEINLINE void core_store_le16(uint8_t* p, uint16_t v) noexcept {
     p[0] = static_cast<uint8_t>(v);
     p[1] = static_cast<uint8_t>(v >> 8);
 }
 
-static inline void core_store_le32(uint8_t* p, uint32_t v) noexcept {
+static OCELOT_GF64_FORCEINLINE void core_store_le32(uint8_t* p, uint32_t v) noexcept {
     p[0] = static_cast<uint8_t>(v);
     p[1] = static_cast<uint8_t>(v >> 8);
     p[2] = static_cast<uint8_t>(v >> 16);
     p[3] = static_cast<uint8_t>(v >> 24);
 }
 
-static inline void core_store_le64(uint8_t* p, uint64_t v) noexcept {
+static OCELOT_GF64_FORCEINLINE void core_store_le64(uint8_t* p, uint64_t v) noexcept {
     core_store_le32(p, static_cast<uint32_t>(v));
     core_store_le32(p + 4, static_cast<uint32_t>(v >> 32));
 }

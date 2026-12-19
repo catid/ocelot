@@ -1,12 +1,12 @@
-//! Raw C99 FFI bindings to `libocelot` (`OCELOT_1.0`, exact 31 exports).
+//! Raw C99 FFI bindings to `libocelot` (`OCELOT_1.0` + `OCELOT_2.0`, exact 51 exports).
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
 use core::ffi::{c_char, c_void};
 
-pub const OCELOT_VERSION_MAJOR: u32 = 1;
+pub const OCELOT_VERSION_MAJOR: u32 = 2;
 pub const OCELOT_VERSION_MINOR: u32 = 0;
-pub const OCELOT_VERSION_PATCH: u32 = 1;
+pub const OCELOT_VERSION_PATCH: u32 = 0;
 pub const OCELOT_API_VERSION: u32 = 1;
 
 pub const OCELOT_WIRE_MAGIC_ANCHOR: u32 = 0x314C_434F; // "OCL1" LE
@@ -342,6 +342,11 @@ pub const OCELOT_V2_PROFILE_T5C_LOOKUP32: ocelot_v2_profile_t = 0x07;
 
 pub const OCELOT_V2_FLAG_JR_IRS: u32 = 0x08;
 pub const OCELOT_V2_FLAG_TWO_FLIGHT: u32 = 0x40;
+
+pub const OCELOT_V2_REQ_FLAG_NEED_10K: u8 = 0x01;
+pub const OCELOT_V2_REQ_FLAG_JR_IRS: u8 = 0x02;
+pub const OCELOT_V2_REQ_FLAG_STAGE_A_BAND: u8 = 0x04;
+pub const OCELOT_V2_REQ_FLAG_STAGE_B_BAND: u8 = 0x08;
 
 pub const OCELOT_V2_FLIGHT_MASK: u8 = 0x03;
 pub const OCELOT_V2_FLIGHT_1RTT: u8 = 0x00;

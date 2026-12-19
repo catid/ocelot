@@ -5,7 +5,7 @@ project(ocelot
     LANGUAGES C CXX
 )
 
-option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with OCELOT_1.0 version script" ON)
+option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 51-export OCELOT_1.0 + OCELOT_2.0 version script" ON)
 option(OCELOT_BUILD_TESTS "Build C99 ABI & C++20 unit/differential test suite" ON)
 option(OCELOT_BUILD_V2_SHOOTOUT "Build OCELOT_2.0 unified T0..T5 AVX-512 shootout" OFF)
 option(OCELOT_BUILD_BENCH "Build native OCELOT01 JSONL benchmark adapter (requires OpenSSL libcrypto)" OFF)
@@ -53,6 +53,9 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         )
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
         list(APPEND OCELOT_BASELINE_ISA_FLAGS -march=armv8-a+nosimd+nocrypto -mgeneral-regs-only)
+        if(NOT APPLE)
+            list(APPEND OCELOT_COMMON_CXX_FLAGS -mno-outline-atomics)
+        endif()
     endif()
 endif()
 
@@ -172,7 +175,7 @@ elseif(OCELOT_NEEDS_POSIX_THREADS)
     target_link_libraries(ocelot PUBLIC Threads::Threads)
 endif()
 
-# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with frozen 31-export OCELOT_1.0 map)
+# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with 51-export OCELOT_1.0 + OCELOT_2.0 map)
 if(OCELOT_BUILD_SHARED)
     add_library(ocelot_shared SHARED ${OCELOT_OBJ_TARGETS})
     add_library(ocelot::ocelot_shared ALIAS ocelot_shared)

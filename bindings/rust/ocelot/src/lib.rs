@@ -1,4 +1,4 @@
-//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0`, all 31 exports).
+//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0` + `OCELOT_2.0`, all 51 exports).
 //!
 //! All workspaces are 64-byte aligned, owned by RAII [`Encoder`] / [`Decoder`] / [`MtScratch`]
 //! handles, and freed deterministically on [`Drop`]. All handle types implement [`Send`] and
@@ -1245,8 +1245,9 @@ impl V2WireHeader {
             vtc_lo: 0,
             vtc_hi: 0,
         };
+        let dummy = [0u8; 1];
         let ptr = if src.is_empty() {
-            core::ptr::null()
+            dummy.as_ptr().cast::<c_void>()
         } else {
             src.as_ptr().cast::<c_void>()
         };
@@ -1323,7 +1324,7 @@ impl V2Encoder {
 
     /// Multi-threaded batch ingestion via persistent worker pool (`0` hot thread spawns).
     pub fn ingest_batch_mt(&mut self, keys: &[u8], num_threads: u32) -> Result<()> {
-        if num_threads == 0 {
+        if num_threads == 0 || num_threads > 1024 {
             return Err(Error {
                 code: sys::OCELOT_INVALID_SIZE,
             });
@@ -1393,8 +1394,9 @@ impl V2Encoder {
     pub fn respond(&mut self, req_frame: &[u8]) -> Result<Vec<u8>> {
         let mut out = vec![0u8; self.frame_bound];
         let mut written = 0usize;
+        let dummy = [0u8; 1];
         let req_ptr = if req_frame.is_empty() {
-            core::ptr::null()
+            dummy.as_ptr().cast::<c_void>()
         } else {
             req_frame.as_ptr().cast::<c_void>()
         };
@@ -1413,9 +1415,24 @@ impl V2Encoder {
     }
 }
 
-struct V2LookupState {
-    cb: Box<dyn FnMut(u64) -> Vec<[u8; 32]> + Send>,
+type V2LookupBox = Box<dyn FnMut(u64) -> Vec<[u8; 32]> + Send>;
+
+struct V2LookupOp<'a> {
+    cb: &'a mut V2LookupBox,
     panic_payload: Option<Box<dyn core::any::Any + Send>>,
+    bad_candidate: bool,
+}
+
+struct V2ScopedNativeLookup {
+    dec: *mut sys::ocelot_v2_decoder_t,
+}
+
+impl Drop for V2ScopedNativeLookup {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = sys::ocelot_v2_decoder_set_lookup(self.dec, None, core::ptr::null_mut());
+        }
+    }
 }
 
 unsafe extern "C" fn v2_rust_lookup_trampoline(
@@ -1427,28 +1444,45 @@ unsafe extern "C" fn v2_rust_lookup_trampoline(
     if lookup_ctx.is_null() {
         return 0;
     }
-    let state = unsafe { &mut *(lookup_ctx as *mut V2LookupState) };
-    if state.panic_payload.is_some() {
+    // SAFETY: `lookup_ctx` points to a stack-pinned `UnsafeCell<V2LookupOp>` in `process_frame`,
+    // invoked synchronously and non-reentrantly by C before `V2ScopedNativeLookup` drops.
+    let op = unsafe { &mut *(lookup_ctx as *mut V2LookupOp<'_>) };
+    if op.panic_payload.is_some() || op.bad_candidate {
         return 0;
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
-        let matches = (state.cb)(h0_header64);
+        let matches = (op.cb)(h0_header64);
         if matches.is_empty() || out_keys32.is_null() || max_matches == 0 {
-            return matches.len().min(u32::MAX as usize) as u32;
+            return 0u32;
         }
         let cap = max_matches as usize;
         let dst = out_keys32 as *mut u8;
-        for (i, k) in matches.iter().take(cap).enumerate() {
+        unsafe {
+            core::ptr::write_bytes(dst, 0, cap * 32);
+        }
+        for (idx, k) in matches.iter().enumerate() {
+            let mut pfx = [0u8; 8];
+            pfx.copy_from_slice(&k[0..8]);
+            if u64::from_le_bytes(pfx) != h0_header64 || matches[..idx].contains(k) {
+                unsafe {
+                    core::ptr::write_bytes(dst, 0, cap * 32);
+                }
+                op.bad_candidate = true;
+                return 0u32;
+            }
+        }
+        let written = matches.len().min(cap);
+        for (i, k) in matches.iter().take(written).enumerate() {
             unsafe {
                 core::ptr::copy_nonoverlapping(k.as_ptr(), dst.add(i * 32), 32);
             }
         }
-        matches.len().min(u32::MAX as usize) as u32
+        written as u32
     }));
     match res {
         Ok(cnt) => cnt,
         Err(p) => {
-            state.panic_payload = Some(p);
+            op.panic_payload = Some(p);
             0
         }
     }
@@ -1468,7 +1502,7 @@ pub struct V2Decoder {
     handle: NonNull<sys::ocelot_v2_decoder_t>,
     _arena: AlignedArena,
     config: V2Config,
-    lookup: Option<Box<V2LookupState>>,
+    lookup: Option<V2LookupBox>,
 }
 
 unsafe impl Send for V2Decoder {}
@@ -1493,29 +1527,30 @@ impl V2Decoder {
         })
     }
 
-    /// Installs a panic-safe cold-DB 32-byte key lookup callback for `V2Profile::T5cLookup32`.
+    /// Installs a panic-safe cold-DB 32-byte key lookup callback strictly for `V2Profile::T5cLookup32`.
     pub fn set_lookup<F>(&mut self, lookup_fn: F) -> Result<()>
     where
         F: FnMut(u64) -> Vec<[u8; 32]> + Send + 'static,
     {
-        let mut boxed = Box::new(V2LookupState {
-            cb: Box::new(lookup_fn),
-            panic_payload: None,
-        });
-        let ctx_ptr = (&mut *boxed as *mut V2LookupState).cast::<c_void>();
+        if self.config.raw.profile != V2Profile::T5cLookup32 as u32 {
+            return Err(Error {
+                code: sys::OCELOT_UNSUPPORTED_PROFILE,
+            });
+        }
         check(unsafe {
-            sys::ocelot_v2_decoder_set_lookup(
-                self.handle.as_ptr(),
-                Some(v2_rust_lookup_trampoline),
-                ctx_ptr,
-            )
+            sys::ocelot_v2_decoder_set_lookup(self.handle.as_ptr(), None, core::ptr::null_mut())
         })?;
-        self.lookup = Some(boxed);
+        self.lookup = Some(Box::new(lookup_fn));
         Ok(())
     }
 
-    /// Clears any installed cold-DB lookup callback.
+    /// Clears any installed cold-DB lookup callback (strictly for `V2Profile::T5cLookup32`).
     pub fn clear_lookup(&mut self) -> Result<()> {
+        if self.config.raw.profile != V2Profile::T5cLookup32 as u32 {
+            return Err(Error {
+                code: sys::OCELOT_UNSUPPORTED_PROFILE,
+            });
+        }
         check(unsafe {
             sys::ocelot_v2_decoder_set_lookup(self.handle.as_ptr(), None, core::ptr::null_mut())
         })?;
@@ -1523,22 +1558,23 @@ impl V2Decoder {
         Ok(())
     }
 
-    /// Resets the decoder (clearing any installed lookup callback).
+    /// Resets the decoder (clearing any installed lookup callback on success and preserving it on failure).
     pub fn reset(&mut self, config: Option<V2Config>) -> Result<()> {
-        let res = match config {
-            None => check(unsafe {
-                sys::ocelot_v2_decoder_reset(self.handle.as_ptr(), core::ptr::null())
-            }),
+        match config {
+            None => {
+                check(unsafe {
+                    sys::ocelot_v2_decoder_reset(self.handle.as_ptr(), core::ptr::null())
+                })?;
+                self.lookup = None;
+                Ok(())
+            }
             Some(cfg) => {
                 check(unsafe { sys::ocelot_v2_decoder_reset(self.handle.as_ptr(), cfg.as_raw()) })?;
                 self.config = cfg;
+                self.lookup = None;
                 Ok(())
             }
-        };
-        if res.is_ok() {
-            self.lookup = None;
         }
-        res
     }
 
     /// Ingests local keys into the decoder (`keys.len() % key_bytes == 0`).
@@ -1562,25 +1598,62 @@ impl V2Decoder {
     pub fn process_frame(&mut self, remote_frame: &[u8]) -> Result<V2ProcessOutcome> {
         let mut req_buf = [0u8; 64];
         let mut req_written = 0usize;
+        let dummy = [0u8; 1];
         let frm_ptr = if remote_frame.is_empty() {
-            core::ptr::null()
+            dummy.as_ptr().cast::<c_void>()
         } else {
             remote_frame.as_ptr().cast::<c_void>()
         };
-        let st = unsafe {
-            sys::ocelot_v2_decoder_process_frame(
-                self.handle.as_ptr(),
-                frm_ptr,
-                remote_frame.len(),
-                req_buf.as_mut_ptr().cast::<c_void>(),
-                req_buf.len(),
-                &mut req_written,
-            )
+
+        let dec_ptr = self.handle.as_ptr();
+        let (st, panic_opt, bad_cand) = if let Some(cb) = self.lookup.as_mut() {
+            let op_cell = core::cell::UnsafeCell::new(V2LookupOp {
+                cb,
+                panic_payload: None,
+                bad_candidate: false,
+            });
+            check(unsafe {
+                sys::ocelot_v2_decoder_set_lookup(
+                    dec_ptr,
+                    Some(v2_rust_lookup_trampoline),
+                    op_cell.get().cast::<c_void>(),
+                )
+            })?;
+            let guard = V2ScopedNativeLookup { dec: dec_ptr };
+            let st_inner = unsafe {
+                sys::ocelot_v2_decoder_process_frame(
+                    dec_ptr,
+                    frm_ptr,
+                    remote_frame.len(),
+                    req_buf.as_mut_ptr().cast::<c_void>(),
+                    req_buf.len(),
+                    &mut req_written,
+                )
+            };
+            drop(guard);
+            let op_res = op_cell.into_inner();
+            (st_inner, op_res.panic_payload, op_res.bad_candidate)
+        } else {
+            let st_inner = unsafe {
+                sys::ocelot_v2_decoder_process_frame(
+                    dec_ptr,
+                    frm_ptr,
+                    remote_frame.len(),
+                    req_buf.as_mut_ptr().cast::<c_void>(),
+                    req_buf.len(),
+                    &mut req_written,
+                )
+            };
+            (st_inner, None, false)
         };
-        if let Some(lk) = self.lookup.as_mut() {
-            if let Some(p) = lk.panic_payload.take() {
-                std::panic::resume_unwind(p);
-            }
+
+        if let Some(p) = panic_opt {
+            std::panic::resume_unwind(p);
+        }
+        if bad_cand {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_INPUT,
+            });
         }
         match st {
             sys::OCELOT_OK => Ok(V2ProcessOutcome::Solved),

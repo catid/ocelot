@@ -443,3 +443,133 @@ fn ocelot_v2_all_profiles_and_lookup_callback() {
     }));
     assert!(caught.is_err());
 }
+
+
+#[test]
+fn v2_r2_version_callback_reset_empty_and_collision_hardening() {
+    use ocelot::*;
+
+    assert_eq!(ocelot_sys::OCELOT_VERSION_MAJOR, 2);
+    assert_eq!(ocelot_sys::OCELOT_VERSION_MINOR, 0);
+    assert_eq!(ocelot_sys::OCELOT_VERSION_PATCH, 0);
+    assert_eq!(ocelot_sys::OCELOT_API_VERSION, 1);
+    assert_eq!(ocelot_sys::OCELOT_V2_API_VERSION, 2);
+
+    let sid = [7u8; 16];
+
+    // 1. set_lookup rejected on non-T5C profiles (R1-P0-05)
+    for (prof, kb, mk) in [
+        (V2Profile::Slpb8, 8, 0),
+        (V2Profile::T3Indexed46, 8, 64),
+        (V2Profile::T5aCyclic32, 32, 0),
+    ] {
+        let cfg = V2Config::new(prof, kb, mk, 24).unwrap().with_session_id(sid);
+        let mut dec = V2Decoder::new(cfg).unwrap();
+        let err = dec.set_lookup(|_h0| Vec::new()).unwrap_err();
+        assert_eq!(err.code(), ocelot_sys::OCELOT_UNSUPPORTED_PROFILE);
+    }
+
+    // 2. Uniform empty-input statuses (OCELOT_INCOMPLETE) & 0/1025 thread validation (R1-P2-16)
+    let tf_cfg = V2Config::new(V2Profile::Slpb8, 8, 0, 64)
+        .unwrap()
+        .with_flags(OCELOT_V2_FLAG_TWO_FLIGHT)
+        .with_session_id(sid);
+    assert_eq!(V2WireHeader::decode(&[]).unwrap_err().code(), ocelot_sys::OCELOT_INCOMPLETE);
+    let mut enc_e = V2Encoder::new(tf_cfg).unwrap();
+    let mut dec_e = V2Decoder::new(tf_cfg).unwrap();
+    assert_eq!(dec_e.process_frame(&[]).unwrap_err().code(), ocelot_sys::OCELOT_INCOMPLETE);
+    assert_eq!(enc_e.respond(&[]).unwrap_err().code(), ocelot_sys::OCELOT_INCOMPLETE);
+    assert_eq!(enc_e.ingest_batch_mt(&[], 0).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_SIZE);
+    assert_eq!(enc_e.ingest_batch_mt(&[], 1025).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_SIZE);
+
+    // 3. T5C opposite-side (1,1) & (2,2) collision recovery + reset clears / bad-candidate rejected
+    let mk32 = |w0: u64, w1: u64, w2: u64, w3: u64| -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[0..8].copy_from_slice(&w0.to_le_bytes());
+        b[8..16].copy_from_slice(&w1.to_le_bytes());
+        b[16..24].copy_from_slice(&w2.to_le_bytes());
+        b[24..32].copy_from_slice(&w3.to_le_bytes());
+        b
+    };
+    let t5c_cfg = V2Config::new(V2Profile::T5cLookup32, 32, 0, 64)
+        .unwrap()
+        .with_session_id(sid);
+    {
+        let mut r11 = [
+            mk32(0x1234_5678_9ABC_DEF0, 1, 2, 3),
+            mk32(0x0102_0304_0506_0708, 7, 8, 9),
+        ];
+        let mut l11 = vec![
+            mk32(0x1234_5678_9ABC_DEF0, 4, 5, 6),
+            mk32(0xA1A2_A3A4_A5A6_A7A8, 9, 8, 7),
+        ];
+        r11.sort();
+        l11.sort();
+        let rb11: Vec<u8> = r11.iter().flat_map(|k| *k).collect();
+        let lb11: Vec<u8> = l11.iter().flat_map(|k| *k).collect();
+        let mut e11 = V2Encoder::new(t5c_cfg).unwrap();
+        let mut d11 = V2Decoder::new(t5c_cfg).unwrap();
+        e11.ingest_batch(&rb11).unwrap();
+        let f11 = e11.emit_flight1(OCELOT_V2_TIER_AUTO).unwrap();
+        let l11_cb = l11.clone();
+        d11.set_lookup(move |h0| {
+            l11_cb.iter().copied().filter(|k| u64::from_le_bytes(k[0..8].try_into().unwrap()) == h0).collect()
+        }).unwrap();
+        d11.ingest_local_batch(&lb11).unwrap();
+        assert_eq!(d11.process_frame(&f11).unwrap(), V2ProcessOutcome::Solved);
+        let df11 = d11.extract_diff().unwrap();
+        assert_eq!(df11.only_remote, rb11);
+        assert_eq!(df11.only_local, lb11);
+    }
+
+    let mut rem_keys = [
+        mk32(0xFEED_FACE_CAFE_BEEF, 10, 20, 30),
+        mk32(0xFEED_FACE_CAFE_BEEF, 40, 50, 60),
+        mk32(0x3333_4444_5555_6666, 70, 80, 90),
+    ];
+    let mut loc_keys = vec![
+        mk32(0xFEED_FACE_CAFE_BEEF, 11, 22, 33),
+        mk32(0xFEED_FACE_CAFE_BEEF, 44, 55, 66),
+        mk32(0x7777_8888_9999_AAAA, 77, 88, 99),
+    ];
+    rem_keys.sort();
+    loc_keys.sort();
+    let rem_blob: Vec<u8> = rem_keys.iter().flat_map(|k| *k).collect();
+    let loc_blob: Vec<u8> = loc_keys.iter().flat_map(|k| *k).collect();
+
+    let mut enc = V2Encoder::new(t5c_cfg).unwrap();
+    let mut dec = V2Decoder::new(t5c_cfg).unwrap();
+    enc.ingest_batch(&rem_blob).unwrap();
+    let f1 = enc.emit_flight1(OCELOT_V2_TIER_AUTO).unwrap();
+
+    let loc_for_cb = loc_keys.clone();
+    dec.set_lookup(move |h0| {
+        loc_for_cb
+            .iter()
+            .copied()
+            .filter(|k| u64::from_le_bytes(k[0..8].try_into().unwrap()) == h0)
+            .collect()
+    })
+    .unwrap();
+    dec.ingest_local_batch(&loc_blob).unwrap();
+    assert_eq!(dec.process_frame(&f1).unwrap(), V2ProcessOutcome::Solved);
+    let diff = dec.extract_diff().unwrap();
+    assert_eq!(diff.only_remote, rem_blob);
+    assert_eq!(diff.only_local, loc_blob);
+
+    // Successful reset(None) must clear callback
+    dec.reset(None).unwrap();
+    dec.ingest_local_batch(&loc_blob).unwrap();
+    assert!(dec.process_frame(&f1).is_err());
+
+    // Malformed candidate prefix must return OCELOT_INVALID_INPUT
+    dec.reset(Some(t5c_cfg)).unwrap();
+    dec.set_lookup(|h0| vec![{
+        let mut b = [0u8; 32];
+        b[0..8].copy_from_slice(&(h0 ^ 1).to_le_bytes());
+        b
+    }])
+    .unwrap();
+    dec.ingest_local_batch(&loc_blob).unwrap();
+    assert_eq!(dec.process_frame(&f1).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_INPUT);
+}

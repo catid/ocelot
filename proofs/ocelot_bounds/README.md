@@ -2,11 +2,11 @@
 
 Machine-checked Lean 4 (`leanprover/lean4:v4.35.0-rc2`, zero external dependencies / zero Mathlib) formalization of the `30` primary (`33` total audited) algebraic, number-theoretic, and Verify-Then-Commit (`VTC`) soundness theorems governing `Ocelot` (`OCELOT_1.0` + `OCELOT_2.0`).
 
-Every theorem is checked directly inside the pure Lean 4 kernel with **`0` `sorry`s**, **`0` warnings**, **`0` `Lean.ofReduceBool` / `Lean.trustCompiler` native-evaluation axioms**, and **`0` custom axioms** (`#print axioms` strictly within `[propext, Quot.sound, Classical.choice]`).
+Every theorem is checked directly inside the pure Lean 4 kernel with **`0` `sorry`s**, **`0` warnings** (`warningAsError = true` enforced in `lakefile.toml` and CI), **`0` `Lean.ofReduceBool` / `Lean.trustCompiler` native-evaluation axioms**, and **`0` custom axioms** (`#print axioms` strictly within `[propext, Quot.sound, Classical.choice]`).
 
-## Principal Results (`25` Advertised Theorems Across `6` Modules)
+## Principal Results (`30` Primary + `3` Supplemental = `33` Audited Theorems Across `7` Modules)
 
-1. **Scale-Free Integer Skip Samplers (`OcelotBounds/Sampler.lean`, `5` theorems):**
+1. **Scale-Free Integer Skip Samplers (`OcelotBounds/Sampler.lean`, `5` primary + `1` supplemental = `6` theorems):**
    - `sampler_monotone_telescopes` & `sampler_nonhit_telescopes`: General survival telescoping and exact Yang Harmonic non-hit telescoping identity:
 
 ```math
@@ -14,7 +14,7 @@ Every theorem is checked directly inside the pure Lean 4 kernel with **`0` `sorr
 ```
 
    - `sampler_cell_zero_universal`: Every item cursor deterministically hits `cell[0]`, establishing `cell[0].keyXor` $`= S_1`$ and `cell[0].count` $`= \lvert A \rvert - \lvert B \rvert`$.
-   - `sampler_isqrt_step_monotone`: Uniqueness and strict forward progress ($`i + 1 \le j`$) of the integer bracket $`W F(j) \le N \lt W F(j+1)`$ for any strictly increasing cumulative denominator $`F`$.
+   - `sampler_isqrt_step_monotone` & `q24_step_progress_and_monotone`: Uniqueness and strict forward progress ($`i + 1 \le j`$) of the integer bracket $`W F(j) \le N \lt W F(j+1)`$ and production `Q24*Q15` transition monotonicity.
    - `sampler_step_no_overflow`: Exact 64/128-bit range bounds $`M = (2^{32}-1)2^{32} \lt 2^{64}`$, $`W M \lt 2^{128}`$, $`Q = \lfloor N/W \rfloor \lt M \lt 2^{64}`$, and exhaustion-sentinel separation $`j \le 2^{32} - 2 \lt \mathtt{0xFFFFFFFF}`$.
 
 2. **`GF(2^64)` (`0x1B`) Field Algebra, `2`-CLMUL Reduction & `H_AS` (`OcelotBounds/Gf64Poly0x1B.lean`, `6` theorems):**
@@ -35,31 +35,29 @@ Every theorem is checked directly inside the pure Lean 4 kernel with **`0` `sorr
    - `bch_cubic_identity_and_nonzero_sum`: For all $`a, b \in \mathbb{F}_{2^{64}}`$ (including $`0`$), $`a \ne b \iff s_1 = a \oplus b \ne 0`$ and $`s_3 \oplus s_1^3 = s_1 a b = s_1 a^2 \oplus s_1^2 a`$.
    - `bch_artin_schreier_unique_pair`: Exact pair recovery $`\{a, b\} = \{s_1 u, s_1(u \oplus 1)\}`$ via $`H_{\mathrm{AS}}`$ with guaranteed $`\mathrm{Tr}(h) = 0`$ and quadratic root uniqueness.
    - `additive_checksum_breaks_swap_symmetry`: Over $`\mathbb{Z}/2^{32}\mathbb{Z}`$, $`t_a - t_b \not\equiv t_b - t_a \iff 2(t_a - t_b) \not\equiv 0 \pmod{2^{32}}`$, orienting `count == 0` mixed-sign pairs.
-   - `vtc128_breaks_f2_kernel`: Explicit 4-distinct-element $`\mathbb{F}_2`$-XOR kernel witness $`(4, 7, 9, 10)`$ ($`v_1 \oplus v_2 \oplus v_3 \oplus v_4 = 0`$, `yangl1996/riblt#3`) rejected across all $`2^4 = 16`$ independent $`\pm 1`$ sign orientations by $`\mathbb{Z}/2^{128}\mathbb{Z}`$ wrapping $`G_{\mathrm{vtc}}`$.
+   - `vtc128_breaks_f2_kernel`: Existential 4-distinct-element $`\mathbb{F}_2`$-XOR kernel witness $`(4, 7, 9, 10)`$ ($`4 \oplus 7 \oplus 9 \oplus 10 = 0`$, `yangl1996/riblt#3`) rejected across all $`2^4 = 16`$ independent $`\pm 1`$ sign orientations by $`\mathbb{Z}/2^{128}\mathbb{Z}`$ wrapping $`G_{\mathrm{vtc}}`$.
    - `multi_limb_whitened_linear_recovery`: 1-round Feistel lane-0 whitening bijection and closed-form linear upper-limb recovery $`x_\ell = (M_\ell \oplus \tilde{y}_0 \Delta_\ell) s_1^{-1}`$ for `128/256`-bit keys.
 
-5. **Packet-0 `PinSketch` Algebra (`OcelotBounds/PinSketch.lean`, `4` theorems):**
+5. **Packet-0 `PinSketch` Algebra (`OcelotBounds/PinSketch.lean`, `4` primary + `1` supplemental = `5` theorems):**
    - `pinsketch_odd_sum_cancel_and_even_square`: $`S_k(A) \oplus S_k(B) = S_k(A \bigtriangleup B)`$ and $`S_{2k}(\Delta) = S_k(\Delta)^2`$.
    - `pinsketch_distinct_roots_unique`: Exact reciprocal locator root characterization $`\Lambda_R(z^{-1}) = 0 \iff z \in R`$ over $`\mathbb{F}_{2^{64}}^\times`$.
    - `pinsketch_bch_key_equation`: Newton/BCH syndrome annihilation $`\bigoplus_{j=0}^{d} \Lambda_j S_{s + 1 + d - j}(R) = 0`$ for all $`s \ge 0`$.
-   - `pinsketch_zero_key_and_cell0_crosscheck`: Invisibility of `key == 0` to positive power sums $`S_{k+1}`$ and exact recovery of $`D(0) \in \{-1, 0, +1\}`$ from `cell[0].count` (including mod-`256` `cnt8` injectivity `cnt8_signed_unit_injective`) once nonzero difference multiplicities are known.
+   - `pinsketch_zero_key_and_cell0_crosscheck` & `cnt8_signed_unit_injective`: Invisibility of `key == 0` to positive power sums $`S_{k+1}`$ and exact recovery of $`D(0) \in \{-1, 0, +1\}`$ from `cell[0].count` (including mod-`256` `cnt8` injectivity) once nonzero difference multiplicities are known.
 
-6. **End-to-End VTC Commit Soundness (`OcelotBounds/Summary.lean`, `1` theorem):**
-   - `decoder_commit_exact_or_collision`: Any well-formed duplicate-free disjoint transcript (`WellFormedDiffLists`) accepted by Ocelot's VTC barrier satisfies exact directional set equality $`(A \setminus B, B \setminus A)`$ across $`U`$ or witnesses a nonzero signed collision in 128-bit $`G_{\mathrm{vtc}} \in \mathbb{Z}/2^{128}\mathbb{Z}`$.
+6. **End-to-End VTC Commit Soundness (`OcelotBounds/Summary.lean`, `1` primary + `1` supplemental = `2` theorems):**
+   - `decoder_commit_exact_or_collision` & `candDiffWeight_eq_iff_exact_sets`: Any well-formed duplicate-free disjoint transcript (`WellFormedDiffLists`) accepted by Ocelot's VTC barrier satisfies exact directional set equality $`(A \setminus B, B \setminus A)`$ across $`U`$ or witnesses a nonzero signed collision in 128-bit $`G_{\mathrm{vtc}} \in \mathbb{Z}/2^{128}\mathbb{Z}`$.
 
 7. **`OCELOT_2.0` (`OC20`/`OR20`) `SLPB-8` Hybrid Stage-1, Factored Frobenius & `GF(4)` Subspace-MUSIC (`OcelotBounds/V2SlpbSrIrs.lean`, `5` theorems):**
-   - `v2_sr_irs_palindrome_halves_muls`: Self-reciprocal RS generator symmetry $`c_k = c_{r-k}`$ halves interior constant multiplications ($`\lfloor r/2 floor \le 15`$ for $`1 \le r \le 31`$, $`2 \le m \le 32`$) with packed half-coefficient cache size $`\sum_{r=1}^{31} \lfloor r/2 floor = 240 \lt 2048`$ bytes (`< 2 KiB`; Correspondence with Jeff Reid `<jeffareid@jeffareid.net>`).
-   - `v2_factored_frobenius_bridge_invertible`: Certifies all `8` diagonal pairs $`(c_{k,k}, c_{k,k}^{-1})`$ of the `+72 B` `kV2FrobLch` Factored Frobenius `T -> Syn` basis-change bridge over $`\mathbb{F}_{2^8}`$ (`0x11B`), exact recovery $`\mathrm{invStep}(\mathrm{fwdStep}(s_{\mathrm{hi}}, \sigma), \sigma) = s_{\mathrm{hi}}`$, and the `8`-stage $`O(m \log^2 m)`$ operation bound (`<= 4,608 < 256^2`).
-   - `v2_gf4_nullspace_orthogonality_soundness`: Exact $`\mathbb{F}_4 = \mathbb{F}_2[u]/(u^2+u+1)`$ field laws and Subspace-MUSIC left-nullspace orthogonality ($`W A_{\mathrm{odd}} = 0 \land W Y = 0 \implies W(A_{\mathrm{hid}} X_{\mathrm{hid}}) = 0`$, and $`x_c 
-e 0 \implies W a_c = 0`$ for any isolated hidden collision column).
-   - `v2_mod4_sign_delta_recovers_orientation`: Over $`\mathbb{Z}/4\mathbb{Z}`$ (`BitVec 2`), shared items cancel identically, directional singletons separate ($`1 
-ot\equiv 3 \pmod 4`$), and same-sign `2`-way collisions remain nonzero ($`1+1 \equiv 3+3 \equiv 2 
-ot\equiv 0 \pmod 4`$).
-   - `v2_oc20_slpb8_1rtt_wire_bytes_exact`: Certifies the zero-header-bit hybrid Stage-1 `1K` byte count (`1,220 B`), `SLPB-8` `Flight-1` size (`1,660 B` = `48 B` + `1,612 B`), and `1-RTT` `1K` tier (`R = 996`, `n_cube = 24`) size (`7,882 B < 8 * 996 B`).
+   - `v2_sr_irs_palindrome_halves_muls`: Constructs the production centered Reed–Solomon generator polynomial $`g_r(Z)`$ over $`\mathbb{F}_{2^8}`$ (`0x11B`, primitive root `0x03`) and proves directly (without assuming `h_pal`) that $`g_{r,0} = g_{r,r} = 1`$ and $`g_{r,k} = g_{r,r-k}`$ for all $`1 \le r \le 31`$ ($`2 \le m \le 32`$), halving wide-plane interior constant multiplications ($`\lfloor r/2 \rfloor \le 15`$) and certifying ideal small-regime (`240 B`), cached small-regime (`110 B` across `20` widths), total populated (`790 B` across `34` widths in `896 B`), and physical `alignas(64)` `sizeof(JrSelfRecipRoCache)` (`1,984 B` $`\lt 2,048`$ B; `Correspondence with Jeff Reid <jeffareid@jeffareid.net>`).
+   - `v2_factored_frobenius_bridge_invertible`: Certifies the literal 8-step Cantor (1989) basis `{0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84}` ($`\beta_0 = 1`$, $`\beta_k^2 \oplus \beta_k = \beta_{k-1}`$, $`W_k(\beta_k) = 1`$), concrete diagonal invertibility of the exact `72 B` `kV2FrobLch` (`sizeof(V2FrobLchRoBridge) == 72`) Factored Frobenius `T -> Syn` bridge without assuming `h_inv`, complete 8-stage ascending in-place triangular roundtrip and prefix invariance across any $`m \le 256`$, and the $`\le 4,608 \lt 256^2`$ operation bound.
+   - `v2_gf4_nullspace_orthogonality_soundness`: Exact $`\mathbb{F}_4 = \mathbb{F}_2[u]/(u^2+u+1)`$ field laws, Subspace-MUSIC left-nullspace orthogonality ($`W A_{\mathrm{odd}} = 0 \land W Y = 0 \implies W(A_{\mathrm{hid}} X_{\mathrm{hid}}) = 0`$), isolated column identification ($`x_c \ne 0 \implies W a_c = 0`$), multi-column identification under full hidden-payload row rank ($`\mathbb{F}_4`$ crumb right-selector), and an explicit dependent-payload counterexample showing why rank independence is necessary.
+   - `v2_mod4_sign_delta_recovers_orientation`: Over $`\mathbb{Z}/4\mathbb{Z}`$ (`BitVec 2`), shared items cancel identically, directional singletons separate ($`1 \not\equiv 3 \pmod 4`$), and same-sign `2`-way collisions remain nonzero ($`1+1 \equiv 3+3 \equiv 2 \not\equiv 0 \pmod 4`$).
+   - `v2_oc20_slpb8_1rtt_wire_bytes_exact`: Certifies the zero-header-bit hybrid Stage-1 `1K` byte count (`1,220 B`), `SLPB-8` `Flight-1` size (`1,660 B` = `48 B` + `1,612 B`), production default `1-RTT` `1K` tier (`R = 996`, `n_cube = 20` -> `7,858 B` $`\lt 8 \cdot 996`$ B), parameterized `(R, n_cube)` formula (including `n_cube = 24` -> `7,882 B`), and production default `10K` tier (`d = 997..2,500`, `R_e = 420`, `n_cube = 20` -> `41,231 B`).
 
 ## Local Verification
 
 ```bash
 cd proofs/ocelot_bounds
 lake build
+lake env lean -DwarningAsError=true AxiomAudit.lean
 ```

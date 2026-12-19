@@ -1,4 +1,4 @@
-"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot and ocelot/_py_mt (exact 31 OCELOT_1.0 exports)."""
+"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot and ocelot/_py_mt (exact 51 OCELOT_1.0 + OCELOT_2.0 exports)."""
 import os
 import pathlib
 import platform
@@ -236,6 +236,7 @@ class BuildOcelotShared(build_ext):
             "-Wpedantic",
             "-Wvla",
             "-Werror",
+            "-fstack-usage",
             "-fno-lto",
             "-fvisibility=hidden",
             "-shared",
@@ -247,6 +248,8 @@ class BuildOcelotShared(build_ext):
             cmd.extend(X86_BASELINE_FLAGS)
         elif arch in ("aarch64", "arm64"):
             cmd.extend(["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"])
+            if sys.platform != "darwin":
+                cmd.append("-mno-outline-atomics")
         if sys.platform == "darwin":
             cmd.extend(["-undefined", "dynamic_lookup"])
         cmd.append(f"-I{native_root / 'include'}")
@@ -378,7 +381,7 @@ class BuildOcelotShared(build_ext):
 
         common = [
             "-std=c++20", "-O3", "-DNDEBUG",
-            "-Wall", "-Wextra", "-Wpedantic", "-Wvla",
+            "-Wall", "-Wextra", "-Wpedantic", "-Wvla", "-Werror", "-fstack-usage",
             "-fno-exceptions", "-fno-rtti", "-fno-lto",
             "-fvisibility=hidden", "-fvisibility-inlines-hidden",
             "-DOCELOT_BUILDING=1", "-DOCELOT_DLL=1", "-DOCELOT_ENABLE_TEST_HOOKS=0",
@@ -393,7 +396,7 @@ class BuildOcelotShared(build_ext):
             baseline_flags = X86_BASELINE_FLAGS
         elif is_arm64:
             simd_table = ARM64_SIMD_TUS
-            baseline_flags = ["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"]
+            baseline_flags = ["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"] + ([] if sys.platform == "darwin" else ["-mno-outline-atomics"])
         elif is_wasm:
             simd_table = WASM_SIMD_TUS
             baseline_flags = []

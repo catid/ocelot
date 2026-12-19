@@ -3726,7 +3726,7 @@ inline bool t5a_sync_2flight_zero_oracle(
     return ok;
 }
 
-/* T5C Zero-Oracle 2-Flight OC20 (VT512 & Jeff Reid <2 KiB SR-IRS!):
+/* T5C Zero-Oracle 2-Flight OC20 (VT512 & <2 KiB SR-IRS; Correspondence with Jeff Reid <jeffareid@jeffareid.net>):
  * ZERO d_scale oracle AND ZERO a_rem oracle!
  * - When nr == 0 (0/100 skew): 0 Stage-B payload bytes!
  * - When nr > 0: folds fixed R_dir band uniformly to exact R_send(nr) + H_send(nr)! */

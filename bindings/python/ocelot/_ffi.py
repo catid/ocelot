@@ -1,4 +1,4 @@
-"""Low-level ctypes bindings for all 31 OCELOT_1.0 C99 exports."""
+"""Low-level ctypes bindings for all 51 OCELOT_1.0 + OCELOT_2.0 C99 exports."""
 import ctypes
 import ctypes.util
 import os
@@ -95,9 +95,12 @@ class OcelotWireContHeaderC(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(OcelotConfigC) == 128
-assert ctypes.sizeof(OcelotWireHeaderC) == 48
-assert ctypes.sizeof(OcelotWireContHeaderC) == 16
+if ctypes.sizeof(OcelotConfigC) != 128:
+    raise AssertionError("sizeof(OcelotConfigC) != 128")
+if ctypes.sizeof(OcelotWireHeaderC) != 48:
+    raise AssertionError("sizeof(OcelotWireHeaderC) != 48")
+if ctypes.sizeof(OcelotWireContHeaderC) != 16:
+    raise AssertionError("sizeof(OcelotWireContHeaderC) != 16")
 
 # OCELOT_2.0 (OC20 / OR20) constants & structures
 OCELOT_V2_API_VERSION = 2
@@ -187,6 +190,7 @@ V2_LOOKUP_FN_TYPE = ctypes.CFUNCTYPE(
     ctypes.c_void_p,
     ctypes.c_uint32,
 )
+NULL_V2_LOOKUP_FN = V2_LOOKUP_FN_TYPE()
 
 TASK_FN_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32)
 THREAD_FN_TYPE = ctypes.CFUNCTYPE(
@@ -274,7 +278,8 @@ EXPORTS_31 = [
     "ocelot_wire_header_decode",
     "ocelot_frame_bytes_bound",
 ]
-assert len(EXPORTS_31) == 31
+if len(EXPORTS_31) != 31:
+    raise AssertionError("len(EXPORTS_31) != 31")
 EXPORTS_30 = EXPORTS_31
 
 # Bind all 31 functions
@@ -554,7 +559,7 @@ _lib.ocelot_v2_decoder_reset.restype = ctypes.c_int32
 
 _lib.ocelot_v2_decoder_set_lookup.argtypes = [
     ctypes.c_void_p,
-    ctypes.c_void_p,
+    V2_LOOKUP_FN_TYPE,
     ctypes.c_void_p,
 ]
 _lib.ocelot_v2_decoder_set_lookup.restype = ctypes.c_int32

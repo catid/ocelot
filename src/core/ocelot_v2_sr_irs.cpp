@@ -35,14 +35,7 @@ static void v2_jr_encode_1b_small(
     const uint8_t* half_c = jr_sr_get_half_coefs(m_checks, gtmp, b_unused, beta);
     (void)b_unused;
 
-    uint8_t g_low[32] = {};
-    g_low[0] = 1u;
     const uint32_t h_len = r >> 1u;
-    for (uint32_t k = 1u; k <= h_len; ++k) {
-        const uint8_t c = half_c[k - 1u];
-        g_low[k] = c;
-        g_low[r - k] = c;
-    }
 
     uint8_t rem[32] = {};
     uint8_t acc_last = 0u;
@@ -51,9 +44,14 @@ static void v2_jr_encode_1b_small(
         acc_last = static_cast<uint8_t>(kV2Gf256.mul(acc_last, beta) ^ s);
         const uint8_t fb = rem[r - 1u];
         for (uint32_t k = r - 1u; k >= 1u; --k) {
-            rem[k] = static_cast<uint8_t>(rem[k - 1u] ^ kV2Gf256.mul(fb, g_low[k]));
+            rem[k] = rem[k - 1u];
         }
         rem[0] = static_cast<uint8_t>(s ^ fb); /* g_low[0] == 1 */
+        for (uint32_t k = 1u; k <= h_len; ++k) {
+            const uint8_t p = kV2Gf256.mul(fb, half_c[k - 1u]);
+            rem[k] ^= p;
+            if (r - k != k) rem[r - k] ^= p;
+        }
     }
 
     out_sig[0] = static_cast<uint8_t>(acc_last ^ col_256[255]);
@@ -63,10 +61,11 @@ static void v2_jr_encode_1b_small(
 static void v2_lch_encode_1b_wide(
     const uint8_t col_256[256],
     uint32_t m_checks,
-    uint8_t out_sig[256]) noexcept
+    uint8_t out_sig[256],
+    const OcelotKernelTable* opt_kt) noexcept
 {
-    /* Precondition: 33 <= m_checks <= 255 */
-    uint8_t work[256];
+    /* Precondition: 33 <= m_checks <= 255 (Literal 8-step Cantor basis) */
+    alignas(64) uint8_t work[256];
     memcpy(work, col_256, 256u);
 
     for (uint32_t k = 0u; k < 8u; ++k) {
@@ -86,11 +85,16 @@ static void v2_lch_encode_1b_wide(
                 continue;
             }
             const uint8_t w = kV2Gf256.afft_skew[k][base];
-            for (uint32_t i = 0u; i < half; ++i) {
-                const uint8_t y0 = static_cast<uint8_t>(work[base + i] ^ work[base + half + i]);
-                const uint8_t y1 = static_cast<uint8_t>(work[base + half + i] ^ kV2Gf256.mul(y0, w));
-                work[base + i] = y0;
-                work[base + half + i] = y1;
+            if (opt_kt && half >= 32u) {
+                opt_kt->v2_gf256_mul_xor_batch(1u, work + base + half, work + base, half);
+                opt_kt->v2_gf256_mul_xor_batch(w,  work + base, work + base + half, half);
+            } else {
+                for (uint32_t i = 0u; i < half; ++i) {
+                    const uint8_t y0 = static_cast<uint8_t>(work[base + i] ^ work[base + half + i]);
+                    const uint8_t y1 = static_cast<uint8_t>(work[base + half + i] ^ kV2Gf256.mul(y0, w));
+                    work[base + i] = y0;
+                    work[base + half + i] = y1;
+                }
             }
         }
     }
@@ -389,7 +393,7 @@ static bool v2_lch_decode_1b_wide(
         memset(Gamma, 0, 256u);
         Gamma[0] = 1u;
         for (uint32_t idx = 0u; idx < n_ke_nz; ++idx) {
-            const uint8_t xu = static_cast<uint8_t>(ke_nz[idx]); /* X_u == u in GF(2^8)^* */
+            const uint8_t xu = kV2Gf256.cantor_pt[ke_nz[idx]];
             for (int j = static_cast<int>(idx) + 1; j >= 1; --j) {
                 Gamma[j] ^= kV2Gf256.mul(Gamma[j - 1], xu);
             }
@@ -420,7 +424,7 @@ static bool v2_lch_decode_1b_wide(
 
             for (uint32_t ci = 0u; ci < n_cand_nz; ++ci) {
                 const uint32_t u = cand_nz[ci];
-                const uint8_t z = kV2Gf256.inv[u];
+                const uint8_t z = kV2Gf256.inv[kV2Gf256.cantor_pt[u]];
                 uint8_t acc = Lambda[deg_L];
                 for (int j = static_cast<int>(deg_L) - 1; j >= 0; --j) {
                     acc = static_cast<uint8_t>(kV2Gf256.mul(acc, z) ^ Lambda[j]);
@@ -459,8 +463,8 @@ static bool v2_lch_decode_1b_wide(
 
             for (uint32_t idx = 0u; idx < A; ++idx) {
                 const uint32_t u = all_u[idx];
-                const uint8_t u8 = static_cast<uint8_t>(u);
-                const uint8_t z = kV2Gf256.inv[u8];
+                const uint8_t xu = kV2Gf256.cantor_pt[u];
+                const uint8_t z = kV2Gf256.inv[xu];
                 uint8_t num = Omega[A - 1u];
                 uint8_t den = Psi_d[A - 1u];
                 for (int j = static_cast<int>(A) - 2; j >= 0; --j) {
@@ -468,9 +472,9 @@ static bool v2_lch_decode_1b_wide(
                     den = static_cast<uint8_t>(kV2Gf256.mul(den, z) ^ Psi_d[j]);
                 }
                 if (den == 0u) return false;
-                /* drop_0 == true: b=1 => val = num / den; drop_0 == false: b=0 => val = u * num / den */
+                /* drop_0 == true: b=1 => val = num / den; drop_0 == false: b=0 => val = X_u * num / den */
                 uint8_t val = kV2Gf256.mul(num, kV2Gf256.inv[den]);
-                if (!drop_0) val = kV2Gf256.mul(val, u8);
+                if (!drop_0) val = kV2Gf256.mul(val, xu);
                 out_D[u] = val;
                 xor_nz ^= val;
             }
@@ -489,7 +493,7 @@ static bool v2_lch_decode_1b_wide(
             const uint32_t u = all_u[idx];
             const uint8_t val = out_D[u];
             if (val == 0u) continue;
-            const uint32_t step_e = kV2Gf256.log[u];
+            const uint32_t step_e = kV2Gf256.log[kV2Gf256.cantor_pt[u]];
             uint32_t e = step_e;
             for (uint32_t k = 1u; k < m; ++k) {
                 chk[k] ^= kV2Gf256.mul(val, kV2Gf256.exp[e]);
@@ -519,6 +523,8 @@ static bool v2_gf256_pin_odd(
     uint8_t out_roots[20],
     int& out_deg) noexcept
 {
+    static constexpr int kMaxS1Layers = 20;
+    if (t_avail <= 0 || t_avail > kMaxS1Layers) return false;
     if (t_avail == 1) {
         if (parity_bit == 1u) { out_roots[0] = S_odd[0]; out_deg = 1; return true; }
         if (S_odd[0] == 0u)   { out_deg = 0; return true; }
@@ -560,13 +566,13 @@ static bool v2_gf256_pin_odd(
         return false;
     }
 
-    uint8_t S[40] = {};
+    uint8_t S[44] = {};
     for (int i = 0; i < t_avail; ++i) S[2 * i + 1] = S_odd[i];
     for (int k = 2; k <= 2 * t_avail; k += 2) S[k] = kV2Gf256.mul(S[k >> 1], S[k >> 1]);
 
-    uint8_t C[40] = {1u};
-    uint8_t B[40] = {1u};
-    uint8_t T[40];
+    uint8_t C[44] = {1u};
+    uint8_t B[44] = {1u};
+    uint8_t T[44];
     int L = 0;
     int m = 1;
     uint8_t b = 1u;
@@ -579,7 +585,7 @@ static bool v2_gf256_pin_odd(
             memcpy(T, C, sizeof(T));
             const uint8_t coef = kV2Gf256.mul(d, kV2Gf256.inv[b]);
             if (2 * L <= n && (n + 1 - L) > t_avail) return false;
-            const int lim = (t_avail < (38 - m)) ? t_avail : (38 - m);
+            const int lim = (t_avail < (42 - m)) ? t_avail : (42 - m);
             for (int i = 0; i <= lim; ++i) C[i + m] ^= kV2Gf256.mul(coef, B[i]);
             if (2 * L <= n) {
                 L = n + 1 - L;
@@ -593,7 +599,7 @@ static bool v2_gf256_pin_odd(
     }
     if (L <= 0 || L > t_avail) return false;
     const int has_zero = ((L & 1) != (parity_bit & 1)) ? 1 : 0;
-    if (L + has_zero > 19) return false;
+    if (L + has_zero > kMaxS1Layers) return false;
     if (C[L] == 0u) return false;
 
     int nr = 0;
@@ -628,7 +634,8 @@ static bool v2_gf256_pin_odd(
 OCELOT_NOINLINE void ocelot_v2_hybrid_encode_layer256(
     const uint8_t col_256[256],
     uint32_t m_checks,
-    uint8_t out_sig[256]) noexcept
+    uint8_t out_sig[256],
+    const OcelotKernelTable* opt_kt) noexcept
 {
     if (m_checks == 0u || m_checks > 256u) return;
     if (m_checks == 1u) {
@@ -642,7 +649,7 @@ OCELOT_NOINLINE void ocelot_v2_hybrid_encode_layer256(
         return;
     }
     if (m_checks >= kV2HybridLchMinM) {
-        v2_lch_encode_1b_wide(col_256, m_checks, out_sig);
+        v2_lch_encode_1b_wide(col_256, m_checks, out_sig, opt_kt);
     } else {
         v2_jr_encode_1b_small(col_256, m_checks, out_sig);
     }
@@ -708,8 +715,7 @@ OCELOT_NOINLINE bool ocelot_v2_slpb8_recover_short_group(
     uint32_t& out_cnt,
     V2BumpArena& arena) noexcept
 {
-    (void)kt;
-    if (n_lay > 20u) return false;
+    if (n_lay == 0u || n_lay > 18u) return false;
 
     const size_t mark = arena.mark();
     /* Keep all 256x20 tables in arena so stack frame stays <= 512 B! */
@@ -756,7 +762,7 @@ OCELOT_NOINLINE bool ocelot_v2_slpb8_recover_short_group(
 
         const uint8_t* wsig = wire_checks_diff + j * 256u;
         if (pred_any) {
-            ocelot_v2_hybrid_encode_layer256(pred_col, m_rows, pred_sig);
+            ocelot_v2_hybrid_encode_layer256(pred_col, m_rows, pred_sig, kt);
             for (uint32_t r = 0u; r < m_rows; ++r) {
                 diff_sig1[r] = static_cast<uint8_t>(wsig[r] ^ pred_sig[r]);
             }

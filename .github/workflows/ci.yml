@@ -33,8 +33,8 @@ jobs:
         run: |
           python3 -B -W error scripts/verify_perf_gates.py --self-test --check-source .
           python3 -B -O -W error scripts/verify_perf_gates.py --self-test --check-source .
-          python3 -B bench/scripts/verify_github_math.py README.md BENCHMARKS.md math.md math_details.md code_math.md docs/math
-          python3 -B bench/scripts/verify_github_math.py --skip-api README.md BENCHMARKS.md math.md math_details.md code_math.md docs/math
+          python3 -B bench/scripts/verify_github_math.py README.md BENCHMARKS.md math.md math_details.md code_math.md docs/math bindings/README.md proofs/ocelot_bounds/README.md
+          python3 -B bench/scripts/verify_github_math.py --skip-api README.md BENCHMARKS.md math.md math_details.md code_math.md docs/math bindings/README.md proofs/ocelot_bounds/README.md
 
   build-test-audit:
     name: ${{ matrix.name }}
@@ -44,43 +44,91 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux x86-64 (GCC Release + Shared + ISA Audit)
+          - name: Linux x86-64 (GCC -O3 Release + Shared + ISA/ELF Audit)
             os: ubuntu-24.04
             cc: gcc
             cxx: g++
-            audit_elf: true
-          - name: Linux x86-64 (Clang Release + Shared + ISA Audit)
+            opt_flags: "-O3 -DNDEBUG"
+            audit_shared: true
+            audit_linked_elf: true
+            test_install: true
+          - name: Linux x86-64 (GCC Genuine -O2 + Shared + ISA/ELF Audit)
+            os: ubuntu-24.04
+            cc: gcc
+            cxx: g++
+            opt_flags: "-O2 -DNDEBUG"
+            audit_shared: true
+            audit_linked_elf: true
+            test_install: false
+          - name: Linux x86-64 (Clang -O3 Release + Shared + ISA/ELF Audit)
             os: ubuntu-24.04
             cc: clang
             cxx: clang++
-            audit_elf: true
-          - name: Linux ARM64 (GCC Release, NEON)
+            opt_flags: "-O3 -DNDEBUG"
+            audit_shared: true
+            audit_linked_elf: true
+            test_install: true
+          - name: Linux x86-64 (Clang Genuine -O2 + Shared + ISA/ELF Audit)
+            os: ubuntu-24.04
+            cc: clang
+            cxx: clang++
+            opt_flags: "-O2 -DNDEBUG"
+            audit_shared: true
+            audit_linked_elf: true
+            test_install: false
+          - name: Linux ARM64 (GCC -O3 Release + NEON + Shared/ELF Audit)
             os: ubuntu-24.04-arm
             cc: gcc
             cxx: g++
-            audit_elf: false
-          - name: macOS ARM64 (Apple Clang Release, NEON)
+            opt_flags: "-O3 -DNDEBUG"
+            audit_shared: true
+            audit_linked_elf: true
+            test_install: false
+          - name: Linux ARM64 (GCC Genuine -O2 + NEON + Shared/ELF Audit)
+            os: ubuntu-24.04-arm
+            cc: gcc
+            cxx: g++
+            opt_flags: "-O2 -DNDEBUG"
+            audit_shared: true
+            audit_linked_elf: true
+            test_install: false
+          - name: macOS ARM64 (Apple Clang Release, NEON + Shared Audit)
             os: macos-15
             cc: clang
             cxx: clang++
-            audit_elf: false
+            opt_flags: "-O3 -DNDEBUG"
+            audit_shared: true
+            audit_linked_elf: false
+            test_install: false
     steps:
       - uses: actions/checkout@v4
-      - name: Configure & Build Release
+      - name: Configure & Build
         env:
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
         run: |
-          cmake -S . -B build -G Ninja             -DCMAKE_BUILD_TYPE=Release             -DOCELOT_BUILD_SHARED=ON             -DOCELOT_BUILD_TESTS=ON             -DOCELOT_BUILD_BENCH=OFF             -DOCELOT_ENABLE_PGO=OFF             -DOCELOT_WARNINGS_AS_ERRORS=ON
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS_RELEASE="${{ matrix.opt_flags }}" \
+            -DCMAKE_CXX_FLAGS_RELEASE="${{ matrix.opt_flags }}" \
+            -DOCELOT_BUILD_SHARED=ON \
+            -DOCELOT_BUILD_TESTS=ON \
+            -DOCELOT_BUILD_BENCH=OFF \
+            -DOCELOT_ENABLE_PGO=OFF \
+            -DOCELOT_WARNINGS_AS_ERRORS=ON
           cmake --build build -j
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure
-      - name: Audit x86-64 ISA Isolation & 51-Symbol OCELOT_1.0 + OCELOT_2.0 ABI
-        if: ${{ matrix.audit_elf }}
+      - name: Audit Per-TU ISA Isolation, Hot-Loop Spills & 51-Symbol OCELOT_1.0 + OCELOT_2.0 ABI
+        if: ${{ matrix.audit_shared && matrix.audit_linked_elf }}
         run: |
           python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs
+      - name: Audit Per-TU ISA Isolation & Mach-O 51-Symbol Shared Exports
+        if: ${{ matrix.audit_shared && !matrix.audit_linked_elf }}
+        run: |
+          python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared
       - name: Verify Relocated CMake Install, pkg-config & find_package(ocelot)
-        if: ${{ matrix.audit_elf }}
+        if: ${{ matrix.test_install }}
         env:
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
@@ -90,7 +138,7 @@ jobs:
           PKG_CONFIG_PATH="${PC_PATH}" pkg-config --modversion ocelot
           PKG_CONFIG_PATH="${PC_PATH}" pkg-config --modversion ocelot_static
           mkdir -p "${RUNNER_TEMP}/ocelot-consumer"
-          printf '#include <ocelot.h>\nint main(void){return ocelot_api_version() == OCELOT_API_VERSION ? 0 : 1;}\n' > "${RUNNER_TEMP}/ocelot-consumer/main.c"
+          printf '#include <ocelot.h>\nint main(void){ocelot_v2_config_t c; return (ocelot_api_version() == OCELOT_API_VERSION && ocelot_v2_config_init(&c, sizeof(c)) == OCELOT_OK) ? 0 : 1;}\n' > "${RUNNER_TEMP}/ocelot-consumer/main.c"
           ${CC} -std=c99 "${RUNNER_TEMP}/ocelot-consumer/main.c" $(PKG_CONFIG_PATH="${PC_PATH}" pkg-config --cflags --libs ocelot) -Wl,-rpath,"${RUNNER_TEMP}/ocelot-prefix/lib:${RUNNER_TEMP}/ocelot-prefix/lib/x86_64-linux-gnu" -o "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
           "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
           ${CC} -std=c99 "${RUNNER_TEMP}/ocelot-consumer/main.c" $(PKG_CONFIG_PATH="${PC_PATH}" pkg-config --cflags --libs --static ocelot_static) -o "${RUNNER_TEMP}/ocelot-consumer/c_pkg_static"
@@ -99,7 +147,7 @@ jobs:
           cmake -S "${RUNNER_TEMP}/ocelot-consumer" -B "${RUNNER_TEMP}/ocelot-consumer/build" -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/ocelot-prefix"
           cmake --build "${RUNNER_TEMP}/ocelot-consumer/build"
           "${RUNNER_TEMP}/ocelot-consumer/build/app"
-          "${RUNNER_TEMP}/ocelot-consumer/build/app_st" 
+          "${RUNNER_TEMP}/ocelot-consumer/build/app_st"
 
   sanitizers:
     name: Linux x86-64 (Clang ASan + UBSan + LSan)
@@ -115,7 +163,15 @@ jobs:
           CC: clang
           CXX: clang++
         run: |
-          cmake -S . -B build-asan -G Ninja             -DCMAKE_BUILD_TYPE=RelWithDebInfo             -DOCELOT_BUILD_SHARED=ON             -DOCELOT_BUILD_TESTS=ON             -DOCELOT_WARNINGS_AS_ERRORS=ON             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DOCELOT_BUILD_SHARED=ON \
+            -DOCELOT_BUILD_TESTS=ON \
+            -DOCELOT_WARNINGS_AS_ERRORS=ON \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-asan -j
           ctest --test-dir build-asan --output-on-failure
       - name: Build & Smoke-Run libFuzzer Harness (ASan + UBSan)
@@ -143,19 +199,22 @@ jobs:
           python-version: "3.12"
       - name: Test Rust Bindings
         working-directory: bindings/rust
-        run: cargo test --workspace --release
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --release
       - name: Test Go Bindings (-race, cgocheck2)
         working-directory: bindings/go
         run: |
           ./build_native.sh
           go vet ./...
           GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
-      - name: Test Python Bindings
+      - name: Test Python Bindings (Installed & In-Place)
         run: |
           python3 -m pip install --upgrade pip pytest setuptools wheel
           python3 -m pip install --no-build-isolation ./bindings/python
           python3 -B -m pytest bindings/python/tests
           python3 -B -O -m pytest bindings/python/tests
+          (cd bindings/python && python3 setup.py build_ext --inplace && python3 -m pytest -v && python3 -B -m pytest -v && python3 -B -O -m pytest -v)
           (cd "${RUNNER_TEMP}" && python3 -B -I "${GITHUB_WORKSPACE}/bindings/python/demo.py")
 
   lean-proofs:
@@ -168,9 +227,9 @@ jobs:
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
-      - name: Build & Run AxiomAudit.lean
+      - name: Build (-DwarningAsError=true) & Run AxiomAudit.lean
         working-directory: proofs/ocelot_bounds
         run: |
-          lake build
-          lake env lean AxiomAudit.lean
-          lake env lean Solution.lean
+          lake build -KleanArgs=-DwarningAsError=true
+          lake env lean -DwarningAsError=true AxiomAudit.lean
+          lake env lean -DwarningAsError=true Solution.lean

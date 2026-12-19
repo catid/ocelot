@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Verifies 100% bit-exact parity across all compiled & CPU-supported ISAs against
- * `ocelot_get_kernels_scalar()` across all 9 `OcelotKernelTable` slots, plus
+ * `ocelot_get_kernels_scalar()` across all 13 `OcelotKernelTable` slots and 51 C99 ABI exports (`OCELOT_1.0 + OCELOT_2.0`), plus
  * official NIST FIPS-197 AES-128 & SipHash-2-4-128 reference KATs and GF(2^64) laws.
  */
 
@@ -1130,7 +1130,7 @@ static void test_v2_kernels_and_wire_parity(
         }
     }
 
-    /* 2. Slot 11: v2_sr_irs_encode_planes128 across r in {1, 2, 3, 5, 8, 11, 16, 23, 32} */
+    /* 2. Slot 11 & Hybrid Stage-1 across ALL widths m = 1..256 (SR-IRS 1..32, Cantor-LCH 33..255, Identity 256) */
     {
         uint8_t* pl_in  = static_cast<uint8_t*>(aligned_alloc(64u, 256u * 128u));
         uint8_t* rem_r  = static_cast<uint8_t*>(aligned_alloc(64u, 256u * 128u));
@@ -1138,17 +1138,32 @@ static void test_v2_kernels_and_wire_parity(
         uint8_t* scr_r  = static_cast<uint8_t*>(aligned_alloc(64u, 65536u));
         uint8_t* scr_g  = static_cast<uint8_t*>(aligned_alloc(64u, 65536u));
         if (!pl_in || !rem_r || !rem_g || !scr_r || !scr_g) {
-            fail_msg(kt->isa_name, "v2_sr_irs_encode_planes128", "scratch alloc failed");
+            fail_msg(kt->isa_name, "v2_hybrid_encode_all_256", "scratch alloc failed");
         } else {
             rng.fill_bytes(pl_in, 256u * 128u);
-            const uint32_t m_vals[] = {1u, 2u, 3u, 5u, 8u, 11u, 16u, 23u, 32u};
-            for (uint32_t m : m_vals) {
+            for (uint32_t m = 1u; m <= 256u; ++m) {
                 memset(rem_r, 0, 256u * 128u);
                 memset(rem_g, 0, 256u * 128u);
-                ref->v2_sr_irs_encode_planes128(pl_in, m, rem_r, scr_r);
-                kt->v2_sr_irs_encode_planes128(pl_in, m, rem_g, scr_g);
+                if (m <= 32u) {
+                    ref->v2_sr_irs_encode_planes128(pl_in, m, rem_r, scr_r);
+                    kt->v2_sr_irs_encode_planes128(pl_in, m, rem_g, scr_g);
+                    if (memcmp(rem_r, rem_g, static_cast<size_t>(m) * 128u) != 0) {
+                        fail_msg(kt->isa_name, "v2_sr_irs_encode_planes128", "m=1..32 plane mismatch vs scalar");
+                        break;
+                    }
+                }
+                ocelot::ocelot_v2_hybrid_encode_wide_planes(ref, pl_in, m, rem_r, scr_r);
+                ocelot::ocelot_v2_hybrid_encode_wide_planes(kt,  pl_in, m, rem_g, scr_g);
                 if (memcmp(rem_r, rem_g, static_cast<size_t>(m) * 128u) != 0) {
-                    fail_msg(kt->isa_name, "v2_sr_irs_encode_planes128", "remainder plane mismatch vs scalar");
+                    fail_msg(kt->isa_name, "ocelot_v2_hybrid_encode_wide_planes", "m=1..256 plane mismatch vs scalar");
+                    break;
+                }
+                uint8_t col[256], sig_r[256] = {}, sig_g[256] = {};
+                for (uint32_t u = 0u; u < 256u; ++u) col[u] = pl_in[u * 128u];
+                ocelot::ocelot_v2_hybrid_encode_layer256(col, m, sig_r, ref);
+                ocelot::ocelot_v2_hybrid_encode_layer256(col, m, sig_g, kt);
+                if (memcmp(sig_r, sig_g, m) != 0) {
+                    fail_msg(kt->isa_name, "ocelot_v2_hybrid_encode_layer256", "m=1..256 layer mismatch vs scalar");
                     break;
                 }
             }
@@ -1202,7 +1217,7 @@ static void test_v2_kernels_and_wire_parity(
         }
     }
 
-    /* 5. End-to-end serialized OC20 / OR20 wire-frame bit-identity across all 4 OCELOT_2.0 profiles */
+    /* 5. End-to-end 1-RTT & 2-Flight OC20 / OR20 transcript & directional extraction parity across all 4 profiles (R1-P2-07) */
     const uint32_t profs[4] = {
         OCELOT_V2_PROFILE_SLPB8,
         OCELOT_V2_PROFILE_T3_INDEXED46,
@@ -1210,53 +1225,117 @@ static void test_v2_kernels_and_wire_parity(
         OCELOT_V2_PROFILE_T5C_LOOKUP32,
     };
     for (uint32_t prof : profs) {
-        const uint32_t kb = (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
-        ocelot_v2_config_t c_ref{}, c_kt{};
-        (void)ocelot_v2_config_init(&c_ref, sizeof(c_ref));
-        c_ref.profile = prof;
-        c_ref.flags = 0u;
-        c_ref.isa_override = OCELOT_ISA_SCALAR;
-        c_ref.key_bytes = kb;
-        c_ref.max_keys = 128u;
-        c_ref.max_diff = 96u;
-        c_ref.exporter_bytes = 32u;
-        c_ref.session_id[0] = 0x5Au;
-        c_ref.channel_exporter[0] = 0x3Cu;
-        c_kt = c_ref;
-        c_kt.isa_override = static_cast<uint32_t>(kt->isa_id);
+        for (uint32_t two_fl = 0u; two_fl <= 1u; ++two_fl) {
+            const uint32_t kb = (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
+            ocelot_v2_config_t c_ref{}, c_kt{};
+            (void)ocelot_v2_config_init(&c_ref, sizeof(c_ref));
+            c_ref.profile = prof;
+            c_ref.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+            c_ref.isa_override = OCELOT_ISA_SCALAR;
+            c_ref.key_bytes = kb;
+            c_ref.max_keys = 128u;
+            c_ref.max_diff = 96u;
+            c_ref.exporter_bytes = 32u;
+            c_ref.session_id[0] = static_cast<uint8_t>(0x5Au + two_fl);
+            c_ref.channel_exporter[0] = 0x3Cu;
+            c_kt = c_ref;
+            c_kt.isa_override = static_cast<uint32_t>(kt->isa_id);
 
-        size_t ews = 0u, fb = 0u;
-        if (ocelot_v2_encoder_workspace_bytes(&c_ref, &ews) != OCELOT_OK ||
-            ocelot_v2_frame_bytes_bound(&c_ref, &fb) != OCELOT_OK) {
-            fail_msg(kt->isa_name, "v2_wire_parity", "workspace query failed");
-            return;
-        }
-        void* raw_er = malloc(ews + 128u);
-        void* raw_ek = malloc(ews + 128u);
-        uint8_t* f_r = static_cast<uint8_t*>(malloc(fb));
-        uint8_t* f_k = static_cast<uint8_t*>(malloc(fb));
-        uint8_t keys[48 * 32];
-        rng.fill_bytes(keys, 48u * kb);
-        if (raw_er && raw_ek && f_r && f_k) {
-            void* ar_r = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw_er) + 63u) & ~static_cast<uintptr_t>(63u));
-            void* ar_k = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw_ek) + 63u) & ~static_cast<uintptr_t>(63u));
-            ocelot_v2_encoder_t* er = nullptr;
-            ocelot_v2_encoder_t* ek = nullptr;
-            size_t lr = 0u, lk = 0u;
-            if (ocelot_v2_encoder_init(&c_ref, ar_r, ews, &er) == OCELOT_OK &&
-                ocelot_v2_encoder_init(&c_kt, ar_k, ews, &ek) == OCELOT_OK &&
-                ocelot_v2_encoder_ingest_batch(er, keys, 48u) == OCELOT_OK &&
-                ocelot_v2_encoder_ingest_batch(ek, keys, 48u) == OCELOT_OK &&
+            size_t ews = 0u, dws = 0u, fb = 0u;
+            if (ocelot_v2_encoder_workspace_bytes(&c_ref, &ews) != OCELOT_OK ||
+                ocelot_v2_decoder_workspace_bytes(&c_ref, &dws) != OCELOT_OK ||
+                ocelot_v2_frame_bytes_bound(&c_ref, &fb) != OCELOT_OK) {
+                fail_msg(kt->isa_name, "v2_wire_parity", "workspace query failed");
+                return;
+            }
+            void* raw_er = malloc(ews + 128u);
+            void* raw_ek = malloc(ews + 128u);
+            void* raw_dr = malloc(dws + 128u);
+            void* raw_dk = malloc(dws + 128u);
+            uint8_t* f_r  = static_cast<uint8_t*>(malloc(fb));
+            uint8_t* f_k  = static_cast<uint8_t*>(malloc(fb));
+            uint8_t* f2_r = static_cast<uint8_t*>(malloc(fb));
+            uint8_t* f2_k = static_cast<uint8_t*>(malloc(fb));
+            if (!raw_er || !raw_ek || !raw_dr || !raw_dk || !f_r || !f_k || !f2_r || !f2_k) {
+                fail_msg(kt->isa_name, "v2_wire_parity", "test heap allocation failed");
+                free(raw_er); free(raw_ek); free(raw_dr); free(raw_dk);
+                free(f_r); free(f_k); free(f2_r); free(f2_k);
+                return;
+            }
+            uint8_t rem_keys[44 * 32], loc_keys[36 * 32];
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                uint64_t w0 = 0x11000000ULL + i * 101ULL;
+                memset(rem_keys + i * kb, static_cast<int>(i + 1u), kb);
+                memcpy(rem_keys + i * kb, &w0, 8u);
+                memcpy(loc_keys + i * kb, rem_keys + i * kb, kb);
+            }
+            for (uint32_t i = 16u; i < 44u; ++i) {
+                uint64_t w0 = 0x22000000ULL + i * 131ULL;
+                memset(rem_keys + i * kb, static_cast<int>(0x40u + i), kb);
+                memcpy(rem_keys + i * kb, &w0, 8u);
+            }
+            for (uint32_t i = 16u; i < 36u; ++i) {
+                uint64_t w0 = 0x33000000ULL + i * 149ULL;
+                memset(loc_keys + i * kb, static_cast<int>(0x80u + i), kb);
+                memcpy(loc_keys + i * kb, &w0, 8u);
+            }
+
+            void* ar_er = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw_er) + 63u) & ~static_cast<uintptr_t>(63u));
+            void* ar_ek = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw_ek) + 63u) & ~static_cast<uintptr_t>(63u));
+            void* ar_dr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw_dr) + 63u) & ~static_cast<uintptr_t>(63u));
+            void* ar_dk = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw_dk) + 63u) & ~static_cast<uintptr_t>(63u));
+            ocelot_v2_encoder_t *er = nullptr, *ek = nullptr;
+            ocelot_v2_decoder_t *dr = nullptr, *dk = nullptr;
+            size_t lr = 0u, lk = 0u, rqr = 0u, rqk = 0u, l2r = 0u, l2k = 0u;
+            uint8_t req_r[64] = {}, req_k[64] = {};
+            if (ocelot_v2_encoder_init(&c_ref, ar_er, ews, &er) == OCELOT_OK &&
+                ocelot_v2_encoder_init(&c_kt,  ar_ek, ews, &ek) == OCELOT_OK &&
+                ocelot_v2_decoder_init(&c_ref, ar_dr, dws, &dr) == OCELOT_OK &&
+                ocelot_v2_decoder_init(&c_kt,  ar_dk, dws, &dk) == OCELOT_OK &&
+                ocelot_v2_encoder_ingest_batch(er, rem_keys, 44u) == OCELOT_OK &&
+                ocelot_v2_encoder_ingest_batch(ek, rem_keys, 44u) == OCELOT_OK &&
+                ocelot_v2_decoder_ingest_local_batch(dr, loc_keys, 36u) == OCELOT_OK &&
+                ocelot_v2_decoder_ingest_local_batch(dk, loc_keys, 36u) == OCELOT_OK &&
                 ocelot_v2_encoder_emit_flight1(er, OCELOT_V2_TIER_AUTO, f_r, fb, &lr) == OCELOT_OK &&
                 ocelot_v2_encoder_emit_flight1(ek, OCELOT_V2_TIER_AUTO, f_k, fb, &lk) == OCELOT_OK) {
                 if (lr != lk || memcmp(f_r, f_k, lr) != 0) {
-                    fail_msg(kt->isa_name, "v2_wire_parity", "OC20 frame diverges from scalar oracle");
+                    fail_msg(kt->isa_name, "v2_wire_parity", "Flight-1 OC20 frame diverges from scalar");
+                }
+                ocelot_status_t sr = ocelot_v2_decoder_process_frame(dr, f_r, lr, req_r, sizeof(req_r), &rqr);
+                ocelot_status_t sk = ocelot_v2_decoder_process_frame(dk, f_k, lk, req_k, sizeof(req_k), &rqk);
+                if (sr != sk || rqr != rqk || (rqr > 0u && memcmp(req_r, req_k, rqr) != 0)) {
+                    fail_msg(kt->isa_name, "v2_wire_parity", "OR20 request diverges from scalar");
+                } else if (sr == OCELOT_NEED_MORE) {
+                    if (ocelot_v2_encoder_respond(er, req_r, rqr, f2_r, fb, &l2r) != OCELOT_OK ||
+                        ocelot_v2_encoder_respond(ek, req_k, rqk, f2_k, fb, &l2k) != OCELOT_OK ||
+                        l2r != l2k || memcmp(f2_r, f2_k, l2r) != 0) {
+                        fail_msg(kt->isa_name, "v2_wire_parity", "Flight-2 OC20 frame diverges from scalar");
+                    } else {
+                        sr = ocelot_v2_decoder_process_frame(dr, f2_r, l2r, nullptr, 0u, nullptr);
+                        sk = ocelot_v2_decoder_process_frame(dk, f2_k, l2k, nullptr, 0u, nullptr);
+                    }
+                }
+                if (sr != OCELOT_OK || sk != OCELOT_OK) {
+                    fail_msg(kt->isa_name, "v2_wire_parity", "OC20 decode did not return OCELOT_OK");
+                } else {
+                    size_t rnr = 0u, lnr = 0u, rnk = 0u, lnk = 0u;
+                    uint8_t out_rr[32 * 32], out_lr[32 * 32], out_rk[32 * 32], out_lk[32 * 32];
+                    if (ocelot_v2_decoder_diff_counts(dr, &rnr, &lnr) != OCELOT_OK ||
+                        ocelot_v2_decoder_diff_counts(dk, &rnk, &lnk) != OCELOT_OK ||
+                        rnr != 28u || lnr != 20u || rnk != 28u || lnk != 20u ||
+                        ocelot_v2_decoder_extract_diff(dr, out_rr, 32u, out_lr, 32u) != OCELOT_OK ||
+                        ocelot_v2_decoder_extract_diff(dk, out_rk, 32u, out_lk, 32u) != OCELOT_OK ||
+                        memcmp(out_rr, out_rk, 28u * kb) != 0 ||
+                        memcmp(out_lr, out_lk, 20u * kb) != 0) {
+                        fail_msg(kt->isa_name, "v2_wire_parity", "extracted directional keys diverge from scalar");
+                    }
                 }
             } else {
-                fail_msg(kt->isa_name, "v2_wire_parity", "OC20 encode call failed");
+                fail_msg(kt->isa_name, "v2_wire_parity", "OC20 setup/encode call failed");
             }
+            free(raw_er); free(raw_ek); free(raw_dr); free(raw_dk);
+            free(f_r); free(f_k); free(f2_r); free(f2_k);
         }
-        free(raw_er); free(raw_ek); free(f_r); free(f_k);
     }
 }
 

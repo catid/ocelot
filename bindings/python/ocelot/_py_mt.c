@@ -156,6 +156,40 @@ _Static_assert(
     "ABI signature mismatch: ocelot_wire_header_decode"
 );
 
+typedef ocelot_status_t (*ocelot_v2_encoder_ingest_batch_fn_t)(
+    ocelot_v2_encoder_t *encoder,
+    const void *keys,
+    size_t key_count
+);
+typedef ocelot_status_t (*ocelot_v2_encoder_ingest_batch_mt_fn_t)(
+    ocelot_v2_encoder_t *encoder,
+    const void *keys,
+    size_t key_count,
+    uint32_t num_threads,
+    ocelot_thread_fn_t thread_fn,
+    void *pool_ctx,
+    void *mt_scratch,
+    size_t mt_scratch_bytes
+);
+typedef ocelot_status_t (*ocelot_v2_decoder_ingest_local_batch_fn_t)(
+    ocelot_v2_decoder_t *decoder,
+    const void *keys,
+    size_t key_count
+);
+
+_Static_assert(
+    _Generic(&ocelot_v2_encoder_ingest_batch, ocelot_v2_encoder_ingest_batch_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_v2_encoder_ingest_batch"
+);
+_Static_assert(
+    _Generic(&ocelot_v2_encoder_ingest_batch_mt, ocelot_v2_encoder_ingest_batch_mt_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_v2_encoder_ingest_batch_mt"
+);
+_Static_assert(
+    _Generic(&ocelot_v2_decoder_ingest_local_batch, ocelot_v2_decoder_ingest_local_batch_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_v2_decoder_ingest_local_batch"
+);
+
 static _Atomic uint64_t g_live_workers = 0;
 static _Atomic uint64_t g_live_arena_bytes = 0;
 static _Atomic uint64_t g_total_arena_allocs = 0;
@@ -3642,6 +3676,224 @@ static PyObject *py_dec_ingest_local_batch_fast(PyObject *self, PyObject *const 
     return PyLong_FromLongLong((long long)ret_code);
 }
 
+
+static PyObject *py_v2_enc_ingest_batch_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "v2_enc_ingest_batch_fast expects 3 arguments");
+        return NULL;
+    }
+    uintptr_t fn_addr = 0;
+    if (parse_uintptr(args[0], &fn_addr) != 0) {
+        return NULL;
+    }
+    if (!Py_IS_TYPE(args[1], &NativeArenaType)) {
+        PyErr_SetString(PyExc_TypeError, "encoder arena must be NativeArena");
+        return NULL;
+    }
+    NativeArenaInner *enc = ((NativeArenaObject *)args[1])->inner;
+    if (fn_addr == 0u || !enc || atomic_load_explicit(&enc->closed, memory_order_acquire)) {
+        return PyLong_FromLongLong((long long)OCELOT_BAD_STATE);
+    }
+
+    Py_buffer view;
+    const void *ptr = NULL;
+    size_t nbytes = 0;
+    void *tmp_buf = NULL;
+    if (pin_ro_buffer(args[2], &view, &ptr, &nbytes, &tmp_buf) != 0) {
+        return NULL;
+    }
+
+    ocelot_v2_encoder_ingest_batch_fn_t fn = NULL;
+    memcpy(&fn, &fn_addr, sizeof(fn));
+
+    int64_t ret_code = (int64_t)OCELOT_OK;
+    Py_BEGIN_ALLOW_THREADS
+    if (arena_monitor_acquire(enc, 1, 1) != 0) {
+        ret_code = (int64_t)OCELOT_BAD_STATE;
+    } else {
+        if (atomic_load_explicit(&enc->closed, memory_order_relaxed) ||
+            enc->fork_invalidated || enc->poisoned || !enc->handle) {
+            ret_code = (int64_t)OCELOT_BAD_STATE;
+        } else if (enc->key_bytes == 0u || (nbytes % enc->key_bytes) != 0u) {
+            ret_code = (int64_t)OCELOT_INVALID_SIZE;
+        } else {
+            size_t key_count = nbytes / enc->key_bytes;
+            if (key_count > 0u) {
+                ret_code = (int64_t)fn((ocelot_v2_encoder_t *)enc->handle, ptr, key_count);
+                py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
+            }
+        }
+        arena_monitor_release(enc, 1, 1);
+    }
+    Py_END_ALLOW_THREADS
+
+    unpin_ro_buffer(&view, tmp_buf);
+    return PyLong_FromLongLong((long long)ret_code);
+}
+
+static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 8) {
+        PyErr_SetString(PyExc_TypeError, "v2_enc_ingest_batch_mt_fast expects 8 arguments");
+        return NULL;
+    }
+    uintptr_t st_fn_addr = 0;
+    uintptr_t mt_fn_addr = 0;
+    uint32_t num_threads = 0;
+    uint32_t allow_need_scratch = 0;
+    size_t need_bytes = 0;
+    if (parse_uintptr(args[0], &st_fn_addr) != 0 ||
+        parse_uintptr(args[1], &mt_fn_addr) != 0 ||
+        parse_u32(args[4], &num_threads) != 0 ||
+        parse_u32(args[6], &allow_need_scratch) != 0 ||
+        parse_size_t(args[7], &need_bytes) != 0) {
+        return NULL;
+    }
+    if (!Py_IS_TYPE(args[2], &NativeArenaType)) {
+        PyErr_SetString(PyExc_TypeError, "encoder arena must be NativeArena");
+        return NULL;
+    }
+    NativeScratchInner *scratch = NULL;
+    if (args[5] != Py_None) {
+        if (!Py_IS_TYPE(args[5], &NativeScratchType)) {
+            PyErr_SetString(PyExc_TypeError, "scratch must be NativeScratch or None");
+            return NULL;
+        }
+        scratch = ((NativeScratchObject *)args[5])->inner;
+    }
+    if (num_threads == 0u || num_threads > 1024u) {
+        return PyLong_FromLongLong((long long)OCELOT_INVALID_SIZE);
+    }
+    NativeArenaInner *enc = ((NativeArenaObject *)args[2])->inner;
+    if (st_fn_addr == 0u || mt_fn_addr == 0u || !enc ||
+        atomic_load_explicit(&enc->closed, memory_order_acquire)) {
+        return PyLong_FromLongLong((long long)OCELOT_BAD_STATE);
+    }
+    if (allow_need_scratch == 0u && (!scratch || atomic_load_explicit(&scratch->closed, memory_order_acquire))) {
+        return PyLong_FromLongLong((long long)OCELOT_BAD_STATE);
+    }
+
+    Py_buffer view;
+    const void *ptr = NULL;
+    size_t nbytes = 0;
+    void *tmp_buf = NULL;
+    if (pin_ro_buffer(args[3], &view, &ptr, &nbytes, &tmp_buf) != 0) {
+        return NULL;
+    }
+
+    ocelot_v2_encoder_ingest_batch_fn_t st_fn = NULL;
+    ocelot_v2_encoder_ingest_batch_mt_fn_t mt_fn = NULL;
+    memcpy(&st_fn, &st_fn_addr, sizeof(st_fn));
+    memcpy(&mt_fn, &mt_fn_addr, sizeof(mt_fn));
+
+    int64_t ret_code = (int64_t)OCELOT_OK;
+    Py_BEGIN_ALLOW_THREADS
+    if (arena_monitor_acquire(enc, 1, 1) != 0) {
+        ret_code = (int64_t)OCELOT_BAD_STATE;
+    } else {
+        if (atomic_load_explicit(&enc->closed, memory_order_relaxed) ||
+            enc->fork_invalidated || enc->poisoned || !enc->handle) {
+            ret_code = (int64_t)OCELOT_BAD_STATE;
+        } else if (enc->key_bytes == 0u || (nbytes % enc->key_bytes) != 0u) {
+            ret_code = (int64_t)OCELOT_INVALID_SIZE;
+        } else {
+            size_t key_count = nbytes / enc->key_bytes;
+            if (key_count == 0u) {
+                ret_code = (int64_t)OCELOT_OK;
+            } else if (key_count <= 1u || num_threads <= 1u) {
+                ret_code = (int64_t)st_fn((ocelot_v2_encoder_t *)enc->handle, ptr, key_count);
+                py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
+            } else if (!scratch) {
+                ret_code = allow_need_scratch ? -(int64_t)num_threads : (int64_t)OCELOT_BAD_STATE;
+            } else if (scratch_monitor_acquire(scratch, 1) != 0) {
+                ret_code = (int64_t)OCELOT_BAD_STATE;
+            } else {
+                if (atomic_load_explicit(&scratch->closed, memory_order_relaxed) || !scratch->arena_ptr) {
+                    ret_code = allow_need_scratch ? -(int64_t)num_threads : (int64_t)OCELOT_BAD_STATE;
+                } else if (allow_need_scratch &&
+                           (scratch->arena_bytes < need_bytes || scratch->max_threads < num_threads)) {
+                    ret_code = -(int64_t)num_threads;
+                } else if (scratch->arena_bytes < need_bytes) {
+                    ret_code = (int64_t)OCELOT_BUFFER_TOO_SMALL;
+                } else {
+                    ret_code = (int64_t)mt_fn(
+                        (ocelot_v2_encoder_t *)enc->handle,
+                        ptr,
+                        key_count,
+                        num_threads,
+                        ocelot_py_mt_dispatch,
+                        (void *)scratch,
+                        scratch->arena_ptr,
+                        scratch->arena_bytes
+                    );
+                }
+                scratch_monitor_release(scratch, 1);
+            }
+        }
+        arena_monitor_release(enc, 1, 1);
+    }
+    Py_END_ALLOW_THREADS
+
+    unpin_ro_buffer(&view, tmp_buf);
+    return PyLong_FromLongLong((long long)ret_code);
+}
+
+static PyObject *py_v2_dec_ingest_local_batch_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 3) {
+        PyErr_SetString(PyExc_TypeError, "v2_dec_ingest_local_batch_fast expects 3 arguments");
+        return NULL;
+    }
+    uintptr_t fn_addr = 0;
+    if (parse_uintptr(args[0], &fn_addr) != 0) {
+        return NULL;
+    }
+    if (!Py_IS_TYPE(args[1], &NativeArenaType)) {
+        PyErr_SetString(PyExc_TypeError, "decoder arena must be NativeArena");
+        return NULL;
+    }
+    NativeArenaInner *dec = ((NativeArenaObject *)args[1])->inner;
+    if (fn_addr == 0u || !dec || atomic_load_explicit(&dec->closed, memory_order_acquire)) {
+        return PyLong_FromLongLong((long long)OCELOT_BAD_STATE);
+    }
+
+    Py_buffer view;
+    const void *ptr = NULL;
+    size_t nbytes = 0;
+    void *tmp_buf = NULL;
+    if (pin_ro_buffer(args[2], &view, &ptr, &nbytes, &tmp_buf) != 0) {
+        return NULL;
+    }
+
+    ocelot_v2_decoder_ingest_local_batch_fn_t fn = NULL;
+    memcpy(&fn, &fn_addr, sizeof(fn));
+
+    int64_t ret_code = (int64_t)OCELOT_OK;
+    Py_BEGIN_ALLOW_THREADS
+    if (arena_monitor_acquire(dec, 1, 1) != 0) {
+        ret_code = (int64_t)OCELOT_BAD_STATE;
+    } else {
+        if (atomic_load_explicit(&dec->closed, memory_order_relaxed) ||
+            dec->fork_invalidated || dec->poisoned || !dec->handle) {
+            ret_code = (int64_t)OCELOT_BAD_STATE;
+        } else if (dec->key_bytes == 0u || (nbytes % dec->key_bytes) != 0u) {
+            ret_code = (int64_t)OCELOT_INVALID_SIZE;
+        } else {
+            size_t key_count = nbytes / dec->key_bytes;
+            if (key_count > 0u) {
+                ret_code = (int64_t)fn((ocelot_v2_decoder_t *)dec->handle, ptr, key_count);
+                py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
+            }
+        }
+        arena_monitor_release(dec, 1, 1);
+    }
+    Py_END_ALLOW_THREADS
+
+    unpin_ro_buffer(&view, tmp_buf);
+    return PyLong_FromLongLong((long long)ret_code);
+}
+
 static PyObject *py_dec_ingest_remote_frame_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 3) {
@@ -3957,6 +4209,12 @@ static PyMethodDef g_py_mt_methods[] = {
      "Zero-copy, zero-alloc encoder add_key / remove_key."},
     {"dec_ingest_local_batch_fast", (PyCFunction)(void (*)(void))py_dec_ingest_local_batch_fast, METH_FASTCALL,
      "Zero-copy, zero-alloc decoder ingest_local_batch."},
+    {"v2_enc_ingest_batch_fast", (PyCFunction)(void (*)(void))py_v2_enc_ingest_batch_fast, METH_FASTCALL,
+     "Zero-copy, zero-alloc v2 single-thread encoder batch ingest."},
+    {"v2_enc_ingest_batch_mt_fast", (PyCFunction)(void (*)(void))py_v2_enc_ingest_batch_mt_fast, METH_FASTCALL,
+     "Zero-copy, zero-alloc v2 MT encoder batch ingest via native pthread epoch barrier."},
+    {"v2_dec_ingest_local_batch_fast", (PyCFunction)(void (*)(void))py_v2_dec_ingest_local_batch_fast, METH_FASTCALL,
+     "Zero-copy, zero-alloc v2 decoder ingest_local_batch."},
     {"dec_ingest_remote_frame_fast", (PyCFunction)(void (*)(void))py_dec_ingest_remote_frame_fast, METH_FASTCALL,
      "Zero-copy, zero-alloc decoder ingest_remote_frame."},
     {"wire_header_decode_fast", (PyCFunction)(void (*)(void))py_wire_header_decode_fast, METH_FASTCALL,

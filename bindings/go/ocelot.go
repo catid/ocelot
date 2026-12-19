@@ -1,4 +1,4 @@
-// Package ocelot provides safe, idiomatic Go bindings for catid/ocelot (OCELOT_1.0, all 31 exports).
+// Package ocelot provides safe, idiomatic Go bindings for catid/ocelot (OCELOT_1.0 + OCELOT_2.0, all 51 exports).
 package ocelot
 
 /*
@@ -15,7 +15,7 @@ package ocelot
 #include <malloc.h>
 #endif
 
-static void *ocelot_go_alloc_aligned(size_t align, size_t bytes) {
+void *ocelot_go_alloc_aligned(size_t align, size_t bytes) {
     void *ptr = NULL;
     if (bytes < align) bytes = align;
 #ifdef _WIN32
@@ -28,7 +28,7 @@ static void *ocelot_go_alloc_aligned(size_t align, size_t bytes) {
     return ptr;
 }
 
-static void ocelot_go_free_aligned(void *ptr) {
+void ocelot_go_free_aligned(void *ptr) {
     if (!ptr) return;
 #ifdef _WIN32
     _aligned_free(ptr);

@@ -116,11 +116,16 @@ OCELOT_NOINLINE OCELOT_GEN_SCATTER_ATTR void gen_scatter_chunk(
     uint32_t is_first,
     uint32_t is_last,
     size_t total_keys) noexcept {
-    uint64_t c0_words[8];
+    uint64_t* c0_words = sb->c0_words;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__("" : "+r"(c0_words));
+#endif
     uint32_t c0_tag = is_first ? 0u : sb->c0_tag;
-    OCELOT_GEN_NO_AUTOVEC
-    for (uint32_t w = 0; w < NumWords; ++w) {
-        c0_words[w] = is_first ? 0ULL : sb->c0_words[w];
+    if (is_first) {
+        OCELOT_GEN_NO_AUTOVEC
+        for (uint32_t w = 0; w < NumWords; ++w) {
+            c0_words[w] = 0ULL;
+        }
     }
 
     for (size_t i = 0; i < ch; ++i) {
@@ -162,8 +167,6 @@ OCELOT_NOINLINE OCELOT_GEN_SCATTER_ATTR void gen_scatter_chunk(
         tp0[1] += static_cast<uint32_t>(total_keys) * signed_cnt;
         OCELOT_GEN_MEMCPY(io_cells + Stride - 8u, tp0, sizeof(tp0));
     } else {
-        OCELOT_GEN_NO_AUTOVEC
-        for (uint32_t w = 0; w < NumWords; ++w) sb->c0_words[w] = c0_words[w];
         sb->c0_tag = c0_tag;
     }
 }

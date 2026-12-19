@@ -797,7 +797,7 @@ static inline uint32_t slpb8_param_ncube(uint32_t p)  noexcept { return (p >> 12
 static inline uint32_t slpb8_param_nlay(uint32_t p)   noexcept { return (p >> 18) & 0x1Fu; }
 static inline uint32_t slpb8_param_tier(uint32_t p)   noexcept { return (p >> 23) & 0x7u; }
 
-/* Encode 1-byte Stage-1 RS checks (supports both baseline VT512 and Jeff Reid <2 KiB SR-IRS!) */
+/* Encode 1-byte Stage-1 RS checks (VT512 and <2 KiB SR-IRS; Correspondence with Jeff Reid <jeffareid@jeffareid.net>) */
 static inline void slpb8_encode_s1_layer(const uint8_t col[256], uint32_t m, bool use_jr_irs, uint8_t out[256]) noexcept {
     if (use_jr_irs) jr_irs1_encode_layer256(col, m, out);
     else            irs1_encode_layer256(col, m, out);
@@ -3465,7 +3465,7 @@ inline bool slpb8_decode_wire_zero_oracle(
 }
 
 /* ============================================================================
- * 13. Honest Zero-Oracle 2-Flight OC20 SLPB-8 Protocol (VT512 & Jeff Reid JR-IRS!)
+ * 13. Honest Zero-Oracle 2-Flight OC20 SLPB-8 Protocol (VT512 & <2 KiB SR-IRS; Correspondence with Jeff Reid <jeffareid@jeffareid.net>)
  * ============================================================================ */
 struct Slpb8Flight1State {
     bool       resolved_f1 = false;

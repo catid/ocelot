@@ -178,6 +178,9 @@ ocelot_status_t v2_unpack_and_auth_header48(
         static_cast<size_t>(out_hdr.payload_bytes) + 48u != wire_len) {
         return OCELOT_CORRUPT;
     }
+    static constexpr uint64_t kV2MaxSetCard = (1ULL << 60u);
+    if (out_hdr.sender_count > kV2MaxSetCard) return OCELOT_CORRUPT;
+    if ((out_hdr.flight_flags & ~0x3Fu) != 0u) return OCELOT_CORRUPT;
     const uint32_t exp_tag = v2_compute_header_tag32(kt, prp, out_hdr);
     if (out_hdr.session_tag32 != exp_tag) return OCELOT_SESSION_MISMATCH;
 
@@ -240,6 +243,7 @@ ocelot_status_t v2_unpack_and_auth_req(
     ocelot_v2_wire_req_t& out_req) noexcept
 {
     if (!src) return OCELOT_INVALID_INPUT;
+    if (len < 16u) return OCELOT_INCOMPLETE;
     if (len != 16u && len != 32u) return OCELOT_CORRUPT;
     memset(&out_req, 0, sizeof(out_req));
     out_req.magic         = core_load_le32(src + 0u);
@@ -250,7 +254,20 @@ ocelot_status_t v2_unpack_and_auth_req(
     out_req.req_mac32     = core_load_le32(src + 12u);
     if (out_req.magic != OCELOT_V2_WIRE_REQ_MAGIC) return OCELOT_CORRUPT;
     if (out_req.profile_id != expected_profile) return OCELOT_UNSUPPORTED_PROFILE;
+    if ((out_req.req_flags & ~0x0Fu) != 0u) return OCELOT_CORRUPT;
+    const uint8_t act_flags = static_cast<uint8_t>(out_req.req_flags & ~OCELOT_V2_REQ_FLAG_JR_IRS);
+    if (act_flags == 0u) return OCELOT_CORRUPT;
+    const size_t exp_len = (act_flags == (OCELOT_V2_REQ_FLAG_NEED_10K | OCELOT_V2_REQ_FLAG_STAGE_A_BAND)) ? 32u : 16u;
+    if (len != exp_len) return OCELOT_CORRUPT;
+    if (expected_profile == OCELOT_V2_PROFILE_SLPB8 && (act_flags & OCELOT_V2_REQ_FLAG_STAGE_B_BAND) != 0u) {
+        return OCELOT_CORRUPT;
+    }
+    if ((act_flags & OCELOT_V2_REQ_FLAG_NEED_10K) != 0u &&
+        (act_flags & OCELOT_V2_REQ_FLAG_STAGE_B_BAND) != 0u) {
+        return OCELOT_CORRUPT;
+    }
     if (len == 32u) {
+        if (out_req.req_param_u32 != 0u) return OCELOT_CORRUPT;
         for (unsigned e = 0u; e < 8u; ++e) {
             out_req.r_e[e] = v2_load_le16(src + 16u + e * 2u);
         }
@@ -658,9 +675,17 @@ static bool v2_mod4_sign_decode(
             const uint8_t bit = static_cast<uint8_t>((mat[static_cast<size_t>(col) * n_words + (rem_cnt >> 6u)] >> (rem_cnt & 63u)) & 1ULL);
             out_is_local[rem_ids[col]] = bit;
         }
-    } else if (rhs_dense32 != 0u) {
-        arena.rewind(mark);
-        return false;
+    } else {
+        if (rhs_dense32 != 0u) {
+            arena.rewind(mark);
+            return false;
+        }
+        for (uint32_t r = 0u; r < M3; ++r) {
+            if (rhs_sp[r] != 0u) {
+                arena.rewind(mark);
+                return false;
+            }
+        }
     }
 
     arena.rewind(mark);
@@ -836,11 +861,11 @@ static size_t v2_slpb8_pack_bits_u64(
         const uint32_t sh = static_cast<uint32_t>(bit_pos & 7u);
         const size_t rem = tot_bytes - byte_off;
         const size_t nb = (rem < 8u) ? rem : 8u;
-        uint64_t cur = 0ULL;
-        memcpy(&cur, dst + byte_off, nb);
-        cur |= (v << sh);
-        memcpy(dst + byte_off, &cur, nb);
-        if (sh + bits > 64u && byte_off + 8u < tot_bytes) {
+        const uint64_t lo_part = (sh == 0u) ? v : (v << sh);
+        for (size_t b = 0u; b < nb; ++b) {
+            dst[byte_off + b] |= static_cast<uint8_t>((lo_part >> (b * 8u)) & 0xFFULL);
+        }
+        if (sh > 0u && sh + bits > 64u && byte_off + 8u < tot_bytes) {
             dst[byte_off + 8u] |= static_cast<uint8_t>(v >> (64u - sh));
         }
         bit_pos += bits;
@@ -863,9 +888,11 @@ static size_t v2_slpb8_unpack_bits_u64(
         const size_t rem = tot_bytes - byte_off;
         const size_t nb = (rem < 8u) ? rem : 8u;
         uint64_t cur = 0ULL;
-        memcpy(&cur, src + byte_off, nb);
-        uint64_t v = cur >> sh;
-        if (sh + bits > 64u && byte_off + 8u < tot_bytes) {
+        for (size_t b = 0u; b < nb; ++b) {
+            cur |= static_cast<uint64_t>(src[byte_off + b]) << (b * 8u);
+        }
+        uint64_t v = (sh == 0u) ? cur : (cur >> sh);
+        if (sh > 0u && sh + bits > 64u && byte_off + 8u < tot_bytes) {
             v |= static_cast<uint64_t>(src[byte_off + 8u]) << (64u - sh);
         }
         dst[i] = v & mask;
@@ -1780,6 +1807,8 @@ static ocelot_status_t v2_slpb8_finalize_y(
         }
         if (y_cnt + n_fix > max_y_buf) return OCELOT_CAPACITY;
         for (uint32_t k = 0u; k < n_fix; ++k) y_list[y_cnt++] = fix_roots[k];
+    }
+    if (y_cnt > 1u) {
         v2_sort_u64_num(y_list, y_cnt, arena);
         uint32_t wr = 0u;
         uint32_t i = 0u;
@@ -1801,7 +1830,9 @@ static ocelot_status_t v2_slpb8_finalize_y(
     uint8_t* is_loc = arena.alloc_zero<uint8_t>(y_cnt, 64u);
     uint64_t* y_rem = arena.alloc<uint64_t>(y_cnt, 64u);
     uint64_t* y_loc = arena.alloc<uint64_t>(y_cnt, 64u);
-    if (!is_loc || !y_rem || !y_loc) {
+    uint64_t* k_rem = arena.alloc<uint64_t>(y_cnt, 64u);
+    uint64_t* k_loc = arena.alloc<uint64_t>(y_cnt, 64u);
+    if (!is_loc || !y_rem || !y_loc || !k_rem || !k_loc) {
         arena.rewind(mark);
         return OCELOT_CAPACITY;
     }
@@ -1824,12 +1855,12 @@ static ocelot_status_t v2_slpb8_finalize_y(
 
     V2DualVtc chk = dvtc;
     if (nr > 0u) {
-        kt->v2_feistel_vtc_batch(prp, y_rem, nr, OCELOT_V2_PRP_INV8_VTC, out_remote,
+        kt->v2_feistel_vtc_batch(prp, y_rem, nr, OCELOT_V2_PRP_INV8_VTC, k_rem,
                                  &chk.lo, &chk.hi, &chk.g32, -1);
         chk.cnt -= static_cast<int64_t>(nr);
     }
     if (nl > 0u) {
-        kt->v2_feistel_vtc_batch(prp, y_loc, nl, OCELOT_V2_PRP_INV8_VTC, out_local,
+        kt->v2_feistel_vtc_batch(prp, y_loc, nl, OCELOT_V2_PRP_INV8_VTC, k_loc,
                                  &chk.lo, &chk.hi, &chk.g32, 1);
         chk.cnt += static_cast<int64_t>(nl);
     }
@@ -1839,8 +1870,22 @@ static ocelot_status_t v2_slpb8_finalize_y(
         return OCELOT_NEED_MORE;
     }
 
-    if (nr > 1u) v2_sort_u64_num(out_remote, nr, arena);
-    if (nl > 1u) v2_sort_u64_num(out_local, nl, arena);
+    if (nr > 1u) v2_sort_u64_num(k_rem, nr, arena);
+    if (nl > 1u) v2_sort_u64_num(k_loc, nl, arena);
+    for (uint32_t i = 1u; i < nr; ++i) {
+        if (k_rem[i] == k_rem[i - 1u]) { arena.rewind(mark); return OCELOT_NEED_MORE; }
+    }
+    for (uint32_t i = 1u; i < nl; ++i) {
+        if (k_loc[i] == k_loc[i - 1u]) { arena.rewind(mark); return OCELOT_NEED_MORE; }
+    }
+    uint32_t ir = 0u, il = 0u;
+    while (ir < nr && il < nl) {
+        if (k_rem[ir] == k_loc[il]) { arena.rewind(mark); return OCELOT_NEED_MORE; }
+        if (k_rem[ir] < k_loc[il]) ++ir;
+        else ++il;
+    }
+    if (nr > 0u) memcpy(out_remote, k_rem, static_cast<size_t>(nr) * sizeof(uint64_t));
+    if (nl > 0u) memcpy(out_local,  k_loc, static_cast<size_t>(nl) * sizeof(uint64_t));
     out_rem_cnt = nr;
     out_loc_cnt = nl;
     arena.rewind(mark);
@@ -1959,7 +2004,7 @@ size_t v2_slpb8_encode_frame(
             } else {
                 uint8_t col[256];
                 for (uint32_t u = 0u; u < 256u; ++u) col[u] = sk_a.s1_small[u][j];
-                ocelot_v2_hybrid_encode_layer256(col, m_j, sig);
+                ocelot_v2_hybrid_encode_layer256(col, m_j, sig, kt);
             }
             if (j == 0u && m_j >= kV2HybridLchMinM) {
                 memcpy(wire_out + pos, sig + 1u, m_j - 1u);
@@ -2058,6 +2103,21 @@ size_t v2_slpb8_encode_frame(
     return pos;
 }
 
+static ocelot_status_t v2_slpb8_decode_body_checked(
+    const OcelotKernelTable* kt,
+    const OcelotV2PrpCtx* prp,
+    uint64_t kseed,
+    const V2Slpb8Sketch& local_b,
+    const ocelot_v2_wire_header_t& hdr,
+    const V2DualVtc& dvtc,
+    const uint8_t* wire_in,
+    uint64_t* out_remote,
+    size_t& out_rem_cnt,
+    uint64_t* out_local,
+    size_t& out_loc_cnt,
+    uint32_t max_out,
+    V2BumpArena& arena) noexcept;
+
 ocelot_status_t v2_slpb8_decode_frame_1rtt(
     const OcelotKernelTable* kt,
     const OcelotV2PrpCtx* prp,
@@ -2083,6 +2143,26 @@ ocelot_status_t v2_slpb8_decode_frame_1rtt(
         local_b.vtc, hdr, dvtc);
     if (hst != OCELOT_OK) return hst;
     if ((hdr.flight_flags & OCELOT_V2_FLIGHT_MASK) != OCELOT_V2_FLIGHT_1RTT) return OCELOT_CORRUPT;
+    return v2_slpb8_decode_body_checked(
+        kt, prp, kseed, local_b, hdr, dvtc, wire_in,
+        out_remote, out_rem_cnt, out_local, out_loc_cnt, max_out, arena);
+}
+
+static ocelot_status_t v2_slpb8_decode_body_checked(
+    const OcelotKernelTable* kt,
+    const OcelotV2PrpCtx* prp,
+    uint64_t kseed,
+    const V2Slpb8Sketch& local_b,
+    const ocelot_v2_wire_header_t& hdr,
+    const V2DualVtc& dvtc,
+    const uint8_t* wire_in,
+    uint64_t* out_remote,
+    size_t& out_rem_cnt,
+    uint64_t* out_local,
+    size_t& out_loc_cnt,
+    uint32_t max_out,
+    V2BumpArena& arena) noexcept
+{
 
     if ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY) != 0u) {
         if (hdr.payload_bytes != 0u) return OCELOT_CORRUPT;
@@ -2177,7 +2257,7 @@ ocelot_status_t v2_slpb8_decode_frame_1rtt(
             const uint32_t m_j = prof[j];
             uint8_t loc_col[256], loc_sig[256];
             for (uint32_t u = 0u; u < 256u; ++u) loc_col[u] = local_b.s1_small[u][j];
-            ocelot_v2_hybrid_encode_layer256(loc_col, m_j, loc_sig);
+            ocelot_v2_hybrid_encode_layer256(loc_col, m_j, loc_sig, kt);
             uint8_t* dst_sig = wchecks_diff + j * 256u;
             if (j == 0u && m_j >= kV2HybridLchMinM) {
                 for (uint32_t r = 1u; r < m_j; ++r) {
@@ -2417,7 +2497,7 @@ size_t v2_slpb8_emit_f1(
         const uint32_t m_j = kV2Slpb8Prof1K[j];
         uint8_t col[256], sig[256];
         for (uint32_t u = 0u; u < 256u; ++u) col[u] = sk.s1_small[u][j];
-        ocelot_v2_hybrid_encode_layer256(col, m_j, sig);
+        ocelot_v2_hybrid_encode_layer256(col, m_j, sig, kt);
         if (j == 0u) {
             memcpy(wire_out + pos, sig + 1u, m_j - 1u);
             pos += (m_j - 1u);
@@ -2443,8 +2523,10 @@ size_t v2_slpb8_emit_f2(
     V2BumpArena& arena) noexcept
 {
     if (!kt || !prp || !wire_out) return 0u;
-    const bool need_10k = ((req.req_flags & 0x01u) != 0u);
-    const bool has_s1   = ((req.req_flags & 0x04u) != 0u);
+    const uint8_t act_flags = static_cast<uint8_t>(req.req_flags & ~OCELOT_V2_REQ_FLAG_JR_IRS);
+    if ((act_flags & OCELOT_V2_REQ_FLAG_STAGE_B_BAND) != 0u) return 0u;
+    const bool need_10k = ((act_flags & OCELOT_V2_REQ_FLAG_NEED_10K) != 0u);
+    const bool has_s1   = ((act_flags & OCELOT_V2_REQ_FLAG_STAGE_A_BAND) != 0u);
 
     if (!need_10k) {
         if (!has_s1 || sk_small.mode_10k) return 0u;
@@ -2481,58 +2563,34 @@ size_t v2_slpb8_emit_f2(
     }
 
     if (!sk_10k || !sk_10k->mode_10k) return 0u;
-    const size_t mark = arena.mark();
 
     if (!has_s1) {
-        uint8_t* planes = arena.alloc_zero<uint8_t>(256u * 128u, 64u);
-        uint8_t* rem_p  = arena.alloc_zero<uint8_t>(256u * 128u, 64u);
-        uint8_t* scr44  = arena.alloc<uint8_t>(45056u, 64u);
-        if (!planes || !rem_p || !scr44) { arena.rewind(mark); return 0u; }
-
-        size_t pos = 48u;
-        for (unsigned r = 0u; r < 24u; ++r) {
-            core_store_le64(wire_out + pos, sk_10k->ps24[r]);
-            pos += 8u;
-        }
-        v2_sign_serialize_1639(sk_10k->sign_sk, wire_out + pos);
-        pos += 1639u;
-        for (unsigned g = 0u; g < 16u; ++g) {
-            for (unsigned i = 0u; i < 4u; ++i) {
-                core_store_le64(wire_out + pos, sk_10k->par_10k[g][i]);
-                pos += 8u;
-            }
-        }
-        for (uint32_t j = 0u; j < 16u; ++j) {
-            const uint32_t m_j = kV2Slpb8Prof10K[j];
-            for (uint32_t u = 0u; u < 256u; ++u) {
-                uint8_t* dst16 = planes + u * 128u;
-                for (uint32_t g = 0u; g < 16u; ++g) dst16[g] = sk_10k->s1_10k[g][u][j];
-            }
-            ocelot_v2_hybrid_encode_wide_planes(kt, planes, m_j, rem_p, scr44);
-            for (uint32_t r = 0u; r < m_j; ++r) {
-                memcpy(wire_out + pos, rem_p + r * 128u, 16u);
-                pos += 16u;
-            }
-        }
-        const uint32_t param = v2_slpb8_pack_param(0u, 0u, 16u, 5u);
+        /* True 2-Flight 10K escalation: emit complete 10K SLPB-8 frame on Flight 2! */
+        if (req.aux_u16 != 0u) return 0u;
+        uint32_t tier_10k = req.req_param_u32;
+        if (tier_10k == 0u) tier_10k = OCELOT_V2_MAX_DIFF_10K;
+        if (tier_10k <= OCELOT_V2_MAX_DIFF_SMALL || tier_10k > OCELOT_V2_MAX_DIFF_10K) return 0u;
+        const size_t len = v2_slpb8_encode_frame(kt, prp, 0ULL, *sk_10k, tier_10k, wire_out, arena);
+        if (len < 48u) return 0u;
+        const uint32_t param = core_load_le32(wire_out + 8u);
+        const uint32_t pay_b = core_load_le32(wire_out + 12u);
+        const uint8_t  ff    = static_cast<uint8_t>(
+            (wire_out[7] & ~OCELOT_V2_FLIGHT_MASK) | OCELOT_V2_FLIGHT_2 | OCELOT_V2_WIRE_FLAG_MODE_10K);
         v2_pack_header48(kt, prp, sk_10k->vtc, static_cast<uint8_t>(OCELOT_V2_PROFILE_SLPB8),
-                         static_cast<uint8_t>(OCELOT_V2_FLIGHT_2 | OCELOT_V2_WIRE_FLAG_MODE_10K),
-                         param, static_cast<uint32_t>(pos - 48u), wire_out);
-        arena.rewind(mark);
-        return pos;
+                         ff, param, pay_b, wire_out);
+        return len;
     }
 
+    /* Optional 32-byte per-eighth band response (retained for explicit 0x05 requests) */
     const uint32_t nc_10k = req.aux_u16;
-    if (nc_10k == 0u || nc_10k > 24u) { arena.rewind(mark); return 0u; }
+    if (nc_10k == 0u || nc_10k > 24u) return 0u;
     for (unsigned e = 0u; e < 8u; ++e) {
-        if (req.r_e[e] != 0u && (req.r_e[e] < 64u || req.r_e[e] > 1396u)) {
-            arena.rewind(mark);
-            return 0u;
-        }
+        if (req.r_e[e] != 0u && (req.r_e[e] < 64u || req.r_e[e] > 1396u)) return 0u;
     }
 
+    const size_t mark = arena.mark();
     uint64_t* y_fold = arena.alloc<uint64_t>(1420u, 64u);
-    if (!y_fold) { arena.rewind(mark); return 0u; }
+    if (!y_fold) return 0u;
 
     size_t pos = 48u;
     for (unsigned e = 0u; e < 8u; ++e) {
@@ -2558,6 +2616,10 @@ size_t v2_slpb8_emit_f2(
     return pos;
 }
 
+static inline bool v2_dvtc_eq(const V2DualVtc& a, const V2DualVtc& b) noexcept {
+    return a.lo == b.lo && a.hi == b.hi && a.g32 == b.g32 && a.cnt == b.cnt;
+}
+
 ocelot_status_t v2_slpb8_process_2flight(
     const OcelotKernelTable* kt,
     const OcelotV2PrpCtx* prp,
@@ -2581,6 +2643,7 @@ ocelot_status_t v2_slpb8_process_2flight(
     out_rem_cnt = 0u;
     out_loc_cnt = 0u;
     if (!kt || !prp || !wire_in) return OCELOT_INVALID_INPUT;
+    if (req_cap > 0u && !req_out) return OCELOT_INVALID_INPUT;
     if (wire_len < OCELOT_V2_WIRE_HEADER_BYTES) return OCELOT_INCOMPLETE;
 
     const bool wire_is_10k = ((wire_in[7] & OCELOT_V2_WIRE_FLAG_MODE_10K) != 0u);
@@ -2591,12 +2654,24 @@ ocelot_status_t v2_slpb8_process_2flight(
         kt, prp, wire_in, wire_len, static_cast<uint8_t>(OCELOT_V2_PROFILE_SLPB8),
         auth_local.vtc, hdr, dvtc);
     if (hst != OCELOT_OK) return hst;
+    if ((hdr.flight_flags & (OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY | OCELOT_V2_WIRE_FLAG_PS24_ONLY)) != 0u) {
+        return OCELOT_CORRUPT;
+    }
     const uint8_t fl = hdr.flight_flags & OCELOT_V2_FLIGHT_MASK;
 
     const size_t mark = arena.mark();
 
     if (fl == OCELOT_V2_FLIGHT_1) {
-        if (hdr.payload_bytes != (192u + 168u + 32u + 1220u)) {
+        if (fst.phase != 0u) {
+            arena.rewind(mark);
+            return OCELOT_OUT_OF_ORDER;
+        }
+        if (wire_is_10k || hdr.payload_bytes != (192u + 168u + 32u + 1220u)) {
+            arena.rewind(mark);
+            return OCELOT_CORRUPT;
+        }
+        if (v2_slpb8_param_nlay(hdr.param_u32) != 18u || v2_slpb8_param_tier(hdr.param_u32) != 4u ||
+            v2_slpb8_param_R(hdr.param_u32) != 0u || v2_slpb8_param_ncube(hdr.param_u32) != 0u) {
             arena.rewind(mark);
             return OCELOT_CORRUPT;
         }
@@ -2606,27 +2681,29 @@ ocelot_status_t v2_slpb8_process_2flight(
             return OCELOT_OK;
         }
 
+        uint64_t tmp_diff_ps[24];
+        uint8_t  tmp_sign_small[168];
         size_t pos = 48u;
         for (unsigned r = 0u; r < 24u; ++r) {
-            fst.diff_ps[r] = core_load_le64(wire_in + pos) ^ local_small.ps24[r];
+            tmp_diff_ps[r] = core_load_le64(wire_in + pos) ^ local_small.ps24[r];
             pos += 8u;
         }
-        memcpy(fst.sign_small, wire_in + pos, 168u);
+        memcpy(tmp_sign_small, wire_in + pos, 168u);
         pos += 168u;
-        fst.dvtc = dvtc;
 
         {
             uint64_t y_fast[64] = {};
             const ocelot_status_t pst = v2_slpb8_finalize_y(
-                kt, prp, kseed, dvtc, fst.diff_ps, local_small.sign_sk, fst.sign_small, false,
+                kt, prp, kseed, dvtc, tmp_diff_ps, local_small.sign_sk, tmp_sign_small, false,
                 y_fast, 0u, 64u, out_remote, out_rem_cnt, out_local, out_loc_cnt, max_out, arena);
             if (pst == OCELOT_OK || pst == OCELOT_CAPACITY) {
-                fst.phase = 0u;
+                if (pst == OCELOT_OK) fst.phase = 0u;
                 arena.rewind(mark);
                 return pst;
             }
         }
 
+        /* Validate req_out BEFORE mutating fst so BUFFER_TOO_SMALL is 100% retry-safe (R1-P1-04) */
         if (!req_out || req_cap < 16u) {
             arena.rewind(mark);
             return OCELOT_BUFFER_TOO_SMALL;
@@ -2649,14 +2726,14 @@ ocelot_status_t v2_slpb8_process_2flight(
             const uint32_t m_j = kV2Slpb8Prof1K[j];
             uint8_t loc_col[256], loc_sig[256];
             for (uint32_t u = 0u; u < 256u; ++u) loc_col[u] = local_small.s1_small[u][j];
-            ocelot_v2_hybrid_encode_layer256(loc_col, m_j, loc_sig);
+            ocelot_v2_hybrid_encode_layer256(loc_col, m_j, loc_sig, kt);
             uint8_t* dst_sig = wchecks_diff + j * 256u;
             if (j == 0u) {
                 for (uint32_t r = 1u; r < 256u; ++r) {
                     dst_sig[r] = static_cast<uint8_t>(wire_in[pos + (r - 1u)] ^ loc_sig[r]);
                 }
                 pos += 255u;
-                uint8_t acc = static_cast<uint8_t>((fst.diff_ps[0] >> 48u) & 0xFFULL);
+                uint8_t acc = static_cast<uint8_t>((tmp_diff_ps[0] >> 48u) & 0xFFULL);
                 for (uint32_t u = 1u; u < 256u; ++u) acc ^= dst_sig[u];
                 dst_sig[0] = acc;
             } else {
@@ -2676,22 +2753,28 @@ ocelot_status_t v2_slpb8_process_2flight(
                 arena.rewind(mark);
                 return OCELOT_CAPACITY;
             }
+            memcpy(fst.diff_ps, tmp_diff_ps, sizeof(tmp_diff_ps));
+            memcpy(fst.sign_small, tmp_sign_small, sizeof(tmp_sign_small));
+            fst.dvtc = dvtc;
             for (uint32_t i = 0u; i < n_odd; ++i) fst.odd_L_small[i] = tmp_L16[i];
             fst.n_odd_small = n_odd;
             fst.used_10k = false;
             fst.phase = 1u;
 
-            uint32_t nc_req = (n_odd * n_odd) / 32768u + 8u;
-            if (nc_req < 4u)  nc_req = 4u;
+            uint32_t nc_req = (n_odd * n_odd) / 24576u + 8u;
+            if (nc_req < 6u)  nc_req = 6u;
             if (nc_req > 24u) nc_req = 24u;
-            uint32_t R_req = ((n_odd + nc_req) * 118u) / 100u + 24u;
-            if (R_req < 64u)  R_req = 64u;
-            if (R_req > 996u) R_req = 996u;
+            uint32_t R_req = 996u;
+            if (n_odd <= 260u) {
+                R_req = ((n_odd + nc_req) * 140u) / 100u + 36u;
+                if (R_req < 84u)  R_req = 84u;
+                if (R_req > 498u) R_req = 498u; /* 498 divides 996 evenly (996 / 2)! */
+            }
 
             fst.req_R_small  = R_req;
             fst.req_nc_small = nc_req;
             v2_pack_req16(kt, prp, static_cast<uint8_t>(OCELOT_V2_PROFILE_SLPB8),
-                          0x04u, static_cast<uint16_t>(nc_req), R_req, req_out);
+                          OCELOT_V2_REQ_FLAG_STAGE_A_BAND, static_cast<uint16_t>(nc_req), R_req, req_out);
             req_written = 16u;
             arena.rewind(mark);
             return OCELOT_NEED_MORE;
@@ -2701,10 +2784,15 @@ ocelot_status_t v2_slpb8_process_2flight(
             arena.rewind(mark);
             return OCELOT_CAPACITY;
         }
+        memcpy(fst.diff_ps, tmp_diff_ps, sizeof(tmp_diff_ps));
+        memcpy(fst.sign_small, tmp_sign_small, sizeof(tmp_sign_small));
+        fst.dvtc = dvtc;
         fst.used_10k = true;
         fst.phase = 2u;
+        const uint32_t tier_10k = (max_out > OCELOT_V2_MAX_DIFF_SMALL && max_out <= OCELOT_V2_MAX_DIFF_10K)
+            ? max_out : OCELOT_V2_MAX_DIFF_10K;
         v2_pack_req16(kt, prp, static_cast<uint8_t>(OCELOT_V2_PROFILE_SLPB8),
-                      0x01u, 0u, 0u, req_out);
+                      OCELOT_V2_REQ_FLAG_NEED_10K, 0u, tier_10k, req_out);
         req_written = 16u;
         arena.rewind(mark);
         return OCELOT_NEED_MORE;
@@ -2712,10 +2800,19 @@ ocelot_status_t v2_slpb8_process_2flight(
 
     if (fl != OCELOT_V2_FLIGHT_2) {
         arena.rewind(mark);
-        return OCELOT_CORRUPT;
+        return (fl == OCELOT_V2_FLIGHT_STAGE_B) ? OCELOT_OUT_OF_ORDER : OCELOT_CORRUPT;
     }
 
     if (fst.phase == 1u) {
+        if (wire_is_10k) {
+            arena.rewind(mark);
+            return OCELOT_CORRUPT;
+        }
+        /* Enforce sender snapshot continuity across Flight 1 -> Flight 2 (R1-P1-01) */
+        if (!v2_dvtc_eq(dvtc, fst.dvtc)) {
+            arena.rewind(mark);
+            return OCELOT_SESSION_MISMATCH;
+        }
         const uint32_t R_band = v2_slpb8_param_R(hdr.param_u32);
         const uint32_t n_cube = v2_slpb8_param_ncube(hdr.param_u32);
         if (R_band != fst.req_R_small || n_cube != fst.req_nc_small) {
@@ -2749,7 +2846,7 @@ ocelot_status_t v2_slpb8_process_2flight(
             xor_rows ^= Y_band[r];
             pos += 6u;
         }
-        Y_band[R_band - 1u] = xor_rows;
+        Y_band[R_band - 1u] = xor_rows & kV2Gf48Mask;
 
         uint64_t H_diff[18];
         for (uint32_t h = 0u; h < 18u; ++h) {
@@ -2767,201 +2864,47 @@ ocelot_status_t v2_slpb8_process_2flight(
                                             fst.odd_L_small, fst.n_odd_small, X_odd,
                                             hid_L, X_hid, n_hid, arena)) {
             arena.rewind(mark);
-            return OCELOT_NEED_MORE;
-        }
-        uint32_t y_cnt = 0u;
-        if (!v2_slpb8_recover_cubes(kt, C_diff, n_cube, false, 0u,
-                                    fst.odd_L_small, X_odd, fst.n_odd_small, hid_L, X_hid, n_hid,
-                                    y_rec, max_out + 128u, y_cnt, arena)) {
-            arena.rewind(mark);
-            return OCELOT_NEED_MORE;
+            return OCELOT_STALLED;
         }
 
-        const ocelot_status_t st = v2_slpb8_finalize_y(
+        uint32_t y_cnt = 0u;
+        if (!v2_slpb8_recover_cubes(kt, C_diff, n_cube, false, 0u,
+                                    fst.odd_L_small, X_odd, fst.n_odd_small,
+                                    hid_L, X_hid, n_hid, y_rec, max_out + 128u, y_cnt, arena)) {
+            arena.rewind(mark);
+            return OCELOT_STALLED;
+        }
+
+        ocelot_status_t st = v2_slpb8_finalize_y(
             kt, prp, kseed, fst.dvtc, fst.diff_ps, local_small.sign_sk, fst.sign_small, false,
             y_rec, y_cnt, max_out + 128u, out_remote, out_rem_cnt, out_local, out_loc_cnt, max_out, arena);
+        if (st == OCELOT_NEED_MORE) st = OCELOT_STALLED;
         if (st == OCELOT_OK) fst.phase = 0u;
         arena.rewind(mark);
         return st;
     }
 
     if (fst.phase == 2u) {
-        if (!local_10k || (hdr.flight_flags & OCELOT_V2_WIRE_FLAG_MODE_10K) == 0u) {
+        /* Complete 10K Flight 2: exact 2-sender-frame completion (R1-P0-15) */
+        if (!local_10k || !wire_is_10k) {
             arena.rewind(mark);
             return OCELOT_CORRUPT;
         }
-        if (!req_out || req_cap < 32u) {
+        if (!v2_dvtc_eq(dvtc, fst.dvtc)) {
             arena.rewind(mark);
-            return OCELOT_BUFFER_TOO_SMALL;
+            return OCELOT_SESSION_MISMATCH;
         }
-        size_t s1_10k_bytes = 0u;
-        for (uint32_t j = 0u; j < 16u; ++j) s1_10k_bytes += 16u * kV2Slpb8Prof10K[j];
-        if (hdr.payload_bytes != (192u + 1639u + 512u + s1_10k_bytes)) {
-            arena.rewind(mark);
-            return OCELOT_CORRUPT;
-        }
-
-        fst.dvtc = dvtc;
-        size_t pos = 48u;
-        for (unsigned r = 0u; r < 24u; ++r) {
-            fst.diff_ps[r] = core_load_le64(wire_in + pos) ^ local_10k->ps24[r];
-            pos += 8u;
-        }
-        memcpy(fst.sign_10k, wire_in + pos, 1639u);
-        pos += 1639u;
-
-        uint64_t diff_par10[16][4];
-        for (unsigned g = 0u; g < 16u; ++g) {
-            for (unsigned i = 0u; i < 4u; ++i) {
-                diff_par10[g][i] = core_load_le64(wire_in + pos) ^ local_10k->par_10k[g][i];
-                pos += 8u;
-            }
-        }
-
-        uint8_t* planes   = arena.alloc_zero<uint8_t>(256u * 128u, 64u);
-        uint8_t* rem_p    = arena.alloc_zero<uint8_t>(256u * 128u, 64u);
-        uint8_t* scr44    = arena.alloc<uint8_t>(45056u, 64u);
-        uint8_t* wc_all   = arena.alloc_zero<uint8_t>(16u * 20u * 256u, 64u);
-        uint16_t* tmp_L16 = arena.alloc<uint16_t>(2048u, 64u);
-        if (!planes || !rem_p || !scr44 || !wc_all || !tmp_L16) {
-            arena.rewind(mark);
-            return OCELOT_CAPACITY;
-        }
-
-        for (uint32_t j = 0u; j < 16u; ++j) {
-            const uint32_t m_j = kV2Slpb8Prof10K[j];
-            for (uint32_t u = 0u; u < 256u; ++u) {
-                uint8_t* dst16 = planes + u * 128u;
-                for (uint32_t g = 0u; g < 16u; ++g) dst16[g] = local_10k->s1_10k[g][u][j];
-            }
-            ocelot_v2_hybrid_encode_wide_planes(kt, planes, m_j, rem_p, scr44);
-            for (uint32_t r = 0u; r < m_j; ++r) {
-                const uint8_t* loc16 = rem_p + r * 128u;
-                for (uint32_t g = 0u; g < 16u; ++g) {
-                    wc_all[(g * 20u + j) * 256u + r] = static_cast<uint8_t>(wire_in[pos + g] ^ loc16[g]);
-                }
-                pos += 16u;
-            }
-        }
-
-        uint32_t tot_odd = 0u;
-        for (uint32_t e = 0u; e < 8u; ++e) {
-            uint32_t n_e = 0u;
-            uint32_t* dst_e = fst.odd_L_10k + e * 3072u;
-            for (uint32_t b1 = 0u; b1 < 2u; ++b1) {
-                const uint32_t g = (e << 1u) | b1;
-                uint32_t cnt_g = 0u;
-                if (!ocelot_v2_slpb8_recover_short_group(
-                        kt, diff_par10[g], wc_all + (g * 20u) * 256u,
-                        kV2Slpb8Prof10K, 16u, tmp_L16, 2048u, cnt_g, arena)) {
-                    arena.rewind(mark);
-                    return OCELOT_CAPACITY;
-                }
-                if (n_e + cnt_g > 3072u) {
-                    arena.rewind(mark);
-                    return OCELOT_CAPACITY;
-                }
-                for (uint32_t i = 0u; i < cnt_g; ++i) {
-                    dst_e[n_e++] = (static_cast<uint32_t>(tmp_L16[i]) << 1u) | b1;
-                }
-            }
-            fst.n_odd_10k[e] = n_e;
-            tot_odd += n_e;
-            uint32_t re = ((n_e + 16u) * 118u) / 100u + 28u;
-            if (re < 64u)   re = 64u;
-            if (re > 1396u) re = 1396u;
-            fst.req_re_10k[e] = static_cast<uint16_t>(re);
-        }
-        if (tot_odd > max_out) {
-            arena.rewind(mark);
-            return OCELOT_CAPACITY;
-        }
-        fst.req_nc_10k = 20u;
-        fst.phase = 3u;
-        v2_pack_req32(kt, prp, static_cast<uint8_t>(OCELOT_V2_PROFILE_SLPB8),
-                      0x05u, static_cast<uint16_t>(fst.req_nc_10k), fst.req_re_10k, req_out);
-        req_written = 32u;
-        arena.rewind(mark);
-        return OCELOT_NEED_MORE;
-    }
-
-    if (fst.phase == 3u) {
-        if (!local_10k || (hdr.flight_flags & OCELOT_V2_WIRE_FLAG_MODE_10K) == 0u) {
-            arena.rewind(mark);
-            return OCELOT_CORRUPT;
-        }
-        const uint32_t n_cube = v2_slpb8_param_ncube(hdr.param_u32);
-        if (n_cube != fst.req_nc_10k) {
-            arena.rewind(mark);
-            return OCELOT_CORRUPT;
-        }
-        size_t exp_pay = 0u;
-        for (unsigned e = 0u; e < 8u; ++e) {
-            const uint32_t re = fst.req_re_10k[e];
-            if (re == 0u) continue;
-            exp_pay += ((static_cast<size_t>(re + 18u) * 44u + 7u) >> 3u) + static_cast<size_t>(n_cube) * 6u;
-        }
-        if (hdr.payload_bytes != exp_pay) {
-            arena.rewind(mark);
-            return OCELOT_CORRUPT;
-        }
-
-        uint64_t* Y_band = arena.alloc<uint64_t>(1420u, 64u);
-        uint64_t* X_odd  = arena.alloc<uint64_t>(3072u, 64u);
-        uint32_t* hid_L  = arena.alloc<uint32_t>(64u, 64u);
-        uint64_t* X_hid  = arena.alloc<uint64_t>(64u, 64u);
-        uint64_t* y_rec  = arena.alloc<uint64_t>(max_out + 128u, 64u);
-        if (!Y_band || !X_odd || !hid_L || !X_hid || !y_rec) {
-            arena.rewind(mark);
-            return OCELOT_CAPACITY;
-        }
-
-        size_t pos = 48u;
-        uint32_t y_cnt = 0u;
-        for (uint32_t e = 0u; e < 8u; ++e) {
-            const uint32_t re = fst.req_re_10k[e];
-            if (re == 0u) continue;
-            pos += v2_slpb8_unpack_bits_u64(wire_in + pos, Y_band, re + 18u, 44u);
-            for (uint32_t rf = 0u; rf < 1396u; ++rf) {
-                const uint32_t r = (re == 1396u) ? rf : (rf % re);
-                Y_band[r] ^= (local_10k->band10k[e][rf] & kV2Gf44Mask);
-            }
-            uint64_t H_diff[18];
-            for (uint32_t h = 0u; h < 18u; ++h) {
-                H_diff[h] = (Y_band[re + h] ^ local_10k->heavy10k[e][h]) & kV2Gf44Mask;
-            }
-            uint64_t C_diff[24] = {};
-            for (uint32_t c = 0u; c < n_cube; ++c) {
-                C_diff[c] = (v2_load_le48(wire_in + pos) ^ local_10k->cube10k[e][c]) & kV2Gf48Mask;
-                pos += 6u;
-            }
-
-            uint32_t n_hid_e = 0u;
-            const uint32_t* odd_e = fst.odd_L_10k + e * 3072u;
-            const uint32_t  n_odd_e = fst.n_odd_10k[e];
-            if (!ocelot_v2_slpb8_solve_band_gf4(kt, Y_band, re, H_diff, 18u, true,
-                                                odd_e, n_odd_e, X_odd, hid_L, X_hid, n_hid_e, arena)) {
-                arena.rewind(mark);
-                return OCELOT_NEED_MORE;
-            }
-            if (!v2_slpb8_recover_cubes(kt, C_diff, n_cube, true, e,
-                                        odd_e, X_odd, n_odd_e, hid_L, X_hid, n_hid_e,
-                                        y_rec, max_out + 128u, y_cnt, arena)) {
-                arena.rewind(mark);
-                return OCELOT_NEED_MORE;
-            }
-        }
-
-        const ocelot_status_t st = v2_slpb8_finalize_y(
-            kt, prp, kseed, fst.dvtc, fst.diff_ps, local_10k->sign_sk, fst.sign_10k, true,
-            y_rec, y_cnt, max_out + 128u, out_remote, out_rem_cnt, out_local, out_loc_cnt, max_out, arena);
+        ocelot_status_t st = v2_slpb8_decode_body_checked(
+            kt, prp, kseed, *local_10k, hdr, dvtc, wire_in,
+            out_remote, out_rem_cnt, out_local, out_loc_cnt, max_out, arena);
+        if (st == OCELOT_NEED_MORE) st = OCELOT_STALLED;
         if (st == OCELOT_OK) fst.phase = 0u;
         arena.rewind(mark);
         return st;
     }
 
     arena.rewind(mark);
-    return OCELOT_BAD_STATE;
+    return OCELOT_OUT_OF_ORDER;
 }
 
 } // namespace ocelot
@@ -2973,6 +2916,25 @@ ocelot_status_t v2_slpb8_process_2flight(
 namespace {
 
 static constexpr uint32_t kV2ValidFlagsMask = (OCELOT_V2_FLAG_JR_IRS | OCELOT_V2_FLAG_TWO_FLIGHT);
+static constexpr uint64_t kV2MaxSetCardinality = (1ULL << 60u);
+
+static bool v2_is_known_isa_u32(uint32_t raw_isa) noexcept {
+    switch (raw_isa) {
+        case 0u: /* OCELOT_ISA_AUTO */
+        case 1u: /* OCELOT_ISA_SCALAR */
+        case 2u: /* OCELOT_ISA_SSSE3 */
+        case 3u: /* OCELOT_ISA_AVX2 */
+        case 4u: /* OCELOT_ISA_AVX2_GFNI */
+        case 5u: /* OCELOT_ISA_AVX512 */
+        case 6u: /* OCELOT_ISA_AVX512_GFNI_VAES */
+        case 7u: /* OCELOT_ISA_NEON_V80 */
+        case 8u: /* OCELOT_ISA_NEON_PMULL */
+        case 9u: /* OCELOT_ISA_WASM_SIMD128 */
+            return true;
+        default:
+            return false;
+    }
+}
 
 static ocelot_status_t v2_validate_config(const ocelot_v2_config_t* cfg) noexcept {
     if (!cfg) return OCELOT_INVALID_INPUT;
@@ -2999,6 +2961,8 @@ static ocelot_status_t v2_validate_config(const ocelot_v2_config_t* cfg) noexcep
             return OCELOT_UNSUPPORTED_PROFILE;
     }
 
+    /* Validate raw uint32_t selector BEFORE enum conversion (R1-P0-12) */
+    if (!v2_is_known_isa_u32(cfg->isa_override)) return OCELOT_UNSUPPORTED_ISA;
     ocelot_status_t isa_st = OCELOT_OK;
     (void)ocelot::ocelot_resolve_kernels(static_cast<ocelot_isa_t>(cfg->isa_override), &isa_st);
     if (isa_st != OCELOT_OK) return isa_st;
@@ -3009,7 +2973,44 @@ static bool v2_spans_overlap(const void* a, size_t a_len, const void* b, size_t 
     if (a_len == 0u || b_len == 0u || !a || !b) return false;
     const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
     const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
-    return (pa < pb + b_len) && (pb < pa + a_len);
+    if (pa == pb) return true;
+    return (pa < pb) ? ((pb - pa) < a_len) : ((pa - pb) < b_len);
+}
+
+struct V2ScopedBusy {
+    uint32_t* depth_ptr;
+    bool      acquired;
+
+    explicit V2ScopedBusy(uint32_t& depth) noexcept : depth_ptr(&depth), acquired(false) {
+        if (__atomic_exchange_n(depth_ptr, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            acquired = true;
+        }
+    }
+    ~V2ScopedBusy() noexcept {
+        if (acquired) {
+            __atomic_store_n(depth_ptr, 0u, __ATOMIC_RELEASE);
+        }
+    }
+};
+
+static uint64_t v2_encoder_ingested_count(const ocelot_v2_encoder_t* enc) noexcept {
+    if (enc->cfg.profile == OCELOT_V2_PROFILE_SLPB8) {
+        return static_cast<uint64_t>(enc->slpb_small.vtc.cnt);
+    }
+    if (enc->cfg.profile == OCELOT_V2_PROFILE_T3_INDEXED46) {
+        return static_cast<uint64_t>(enc->t3_small.full_vtc64.cnt);
+    }
+    return static_cast<uint64_t>(enc->t5_small.full_vtc32.cnt);
+}
+
+static uint64_t v2_decoder_ingested_count(const ocelot_v2_decoder_t* dec) noexcept {
+    if (dec->cfg.profile == OCELOT_V2_PROFILE_SLPB8) {
+        return static_cast<uint64_t>(dec->slpb_small.vtc.cnt);
+    }
+    if (dec->cfg.profile == OCELOT_V2_PROFILE_T3_INDEXED46) {
+        return static_cast<uint64_t>(dec->t3_small.full_vtc64.cnt);
+    }
+    return static_cast<uint64_t>(dec->t5_small.full_vtc32.cnt);
 }
 
 static uint32_t v2_next_pow2_ht(uint32_t max_keys, bool& ok_out) noexcept {
@@ -3080,11 +3081,11 @@ static void v2_plan_slpb8_sketch(V2ArenaPlanner& pl, ocelot::V2Slpb8Sketch* sk, 
             sk->cube10k = nullptr;
         }
     } else {
-        auto* s1 = reinterpret_cast<uint8_t (*)[256][16]>(pl.slice(16u, 256u * 16u, 64u));
-        auto* p1 = reinterpret_cast<uint64_t (*)[4]>(pl.slice(16u, 4u * sizeof(uint64_t), 64u));
-        auto* b1 = reinterpret_cast<uint64_t (*)[1400]>(pl.slice(8u, 1400u * sizeof(uint64_t), 64u));
-        auto* h1 = reinterpret_cast<uint64_t (*)[24]>(pl.slice(8u, 24u * sizeof(uint64_t), 64u));
-        auto* c1 = reinterpret_cast<uint64_t (*)[24]>(pl.slice(8u, 24u * sizeof(uint64_t), 64u));
+        auto* s1_10 = reinterpret_cast<uint8_t (*)[256][16]>(pl.slice(16u, 256u * 16u, 64u));
+        auto* p10   = reinterpret_cast<uint64_t (*)[4]>(pl.slice(16u, 4u * sizeof(uint64_t), 64u));
+        auto* b10   = reinterpret_cast<uint64_t (*)[1400]>(pl.slice(8u, 1400u * sizeof(uint64_t), 64u));
+        auto* h10   = reinterpret_cast<uint64_t (*)[24]>(pl.slice(8u, 24u * sizeof(uint64_t), 64u));
+        auto* c10   = reinterpret_cast<uint64_t (*)[24]>(pl.slice(8u, 24u * sizeof(uint64_t), 64u));
         if (sk) {
             sk->mode_10k = true;
             sk->sign_sk.has_fine = true;
@@ -3092,11 +3093,11 @@ static void v2_plan_slpb8_sketch(V2ArenaPlanner& pl, ocelot::V2Slpb8Sketch* sk, 
             sk->sign_sk.c_bins = cbins;
             sk->s1_small = nullptr;
             sk->band996 = nullptr;
-            sk->s1_10k = s1;
-            sk->par_10k = p1;
-            sk->band10k = b1;
-            sk->heavy10k = h1;
-            sk->cube10k = c1;
+            sk->s1_10k = s1_10;
+            sk->par_10k = p10;
+            sk->band10k = b10;
+            sk->heavy10k = h10;
+            sk->cube10k = c10;
         }
     }
 }
@@ -3113,21 +3114,20 @@ static void v2_compute_t3_t5_dims(
         return;
     }
     const bool two_fl = ((cfg.flags & OCELOT_V2_FLAG_TWO_FLIGHT) != 0u);
+    /* Always compute all 24 Cauchy heavy rows so every small-tier planner request is populated (R1-P1-05) */
+    out_H = 24;
     if (!mode_10k) {
         if (two_fl) {
             out_R = 1024u;
-            out_H = 24;
         } else {
             uint32_t d_eff = (cfg.max_diff < OCELOT_V2_MAX_DIFF_SMALL) ? cfg.max_diff : OCELOT_V2_MAX_DIFF_SMALL;
             if (d_eff < 24u) d_eff = 24u;
             uint32_t r_s = 0u, h_s = 0u;
             ocelot::v2_t5_plan_exact_band(d_eff, 1024u, r_s, h_s);
             out_R = (r_s < 64u) ? 64u : r_s;
-            out_H = static_cast<int32_t>(h_s);
         }
     } else {
         out_R = 10800u;
-        out_H = 24;
     }
 }
 
@@ -3208,6 +3208,7 @@ static bool v2_layout_decoder(
         if (dec) {
             dec->local_ht.cap       = cap;
             dec->local_ht.mask      = cap - 1u;
+            dec->local_ht.count     = 0u;
             dec->local_ht.max_keys  = cfg.max_keys;
             dec->local_ht.key_bytes = cfg.key_bytes;
             dec->local_ht.tags      = tags;
@@ -3258,7 +3259,8 @@ static bool v2_layout_decoder(
     uint8_t* fr = static_cast<uint8_t*>(pl.slice(out_cap, cfg.key_bytes, 64u));
     uint8_t* fl = static_cast<uint8_t*>(pl.slice(out_cap, cfg.key_bytes, 64u));
 
-    const size_t scr_bytes = has_10k ? 8388608u : 2097152u;
+    /* 20 MiB 10K scratch bounds worst-case dense Mod-4 sign fallback (R1-P2-03) */
+    const size_t scr_bytes = has_10k ? 20971520u : 2097152u;
     uint8_t* scr = static_cast<uint8_t*>(pl.slice(scr_bytes, 1u, 64u));
 
     if (dec) {
@@ -3283,6 +3285,7 @@ struct V2MtIngestCtx {
     uint8_t*                  worker_arenas;
     size_t                    per_worker_bytes;
     ocelot_v2_encoder_t**     worker_encs;
+    uint32_t*                 started;
     uint32_t*                 completed;
     uint32_t                  bad_callback;
 };
@@ -3293,19 +3296,103 @@ static void v2_mt_worker_cb(void* ctx_ptr, uint32_t tid, uint32_t tcount) noexce
         if (ctx) __atomic_store_n(&ctx->bad_callback, 1u, __ATOMIC_RELEASE);
         return;
     }
-    const uint32_t prev = __atomic_exchange_n(&ctx->completed[tid], 1u, __ATOMIC_ACQ_REL);
-    if (prev != 0u) {
+    if (__atomic_exchange_n(&ctx->started[tid], 1u, __ATOMIC_ACQ_REL) != 0u) {
         __atomic_store_n(&ctx->bad_callback, 1u, __ATOMIC_RELEASE);
         return;
     }
-    const size_t start = (ctx->key_count * static_cast<size_t>(tid)) / static_cast<size_t>(ctx->eff_threads);
-    const size_t end   = (ctx->key_count * static_cast<size_t>(tid + 1u)) / static_cast<size_t>(ctx->eff_threads);
-    if (end > start) {
+    /* Overflow-free 32/64-bit quotient + remainder partition (R1-P0-04) */
+    const size_t nt    = static_cast<size_t>(ctx->eff_threads);
+    const size_t q     = ctx->key_count / nt;
+    const size_t rem   = ctx->key_count % nt;
+    const size_t t_sz  = static_cast<size_t>(tid);
+    const size_t start = t_sz * q + ((t_sz < rem) ? t_sz : rem);
+    const size_t len   = q + ((t_sz < rem) ? 1u : 0u);
+    if (len > 0u) {
         const uint8_t* slice_keys = ctx->keys + start * ctx->cfg->key_bytes;
-        if (ocelot_v2_encoder_ingest_batch(ctx->worker_encs[tid], slice_keys, end - start) != OCELOT_OK) {
+        if (ocelot_v2_encoder_ingest_batch(ctx->worker_encs[tid], slice_keys, len) != OCELOT_OK) {
             __atomic_store_n(&ctx->bad_callback, 1u, __ATOMIC_RELEASE);
+            return;
         }
     }
+    __atomic_store_n(&ctx->completed[tid], 1u, __ATOMIC_RELEASE);
+}
+
+static ocelot_status_t v2_encoder_init_impl(
+    const ocelot_v2_config_t& cfg_copy,
+    void* arena,
+    size_t arena_bytes,
+    ocelot_v2_encoder_t** encoder_out) noexcept
+{
+    if ((reinterpret_cast<uintptr_t>(arena) & (OCELOT_WORKSPACE_ALIGNMENT - 1u)) != 0u) {
+        return OCELOT_UNALIGNED_ARENA;
+    }
+    size_t req = 0u;
+    const ocelot_status_t st = ocelot_v2_encoder_workspace_bytes(&cfg_copy, &req);
+    if (st != OCELOT_OK) return st;
+    if (arena_bytes < req) return OCELOT_BUFFER_TOO_SMALL;
+
+    ocelot_status_t isa_st = OCELOT_OK;
+    const ocelot::OcelotKernelTable* kt =
+        ocelot::ocelot_resolve_kernels(static_cast<ocelot_isa_t>(cfg_copy.isa_override), &isa_st);
+    if (isa_st != OCELOT_OK || !kt) return OCELOT_UNSUPPORTED_ISA;
+
+    V2ArenaPlanner pl{};
+    pl.init_arena(arena, arena_bytes);
+    if (!v2_layout_encoder(pl, cfg_copy, nullptr)) return OCELOT_BUFFER_TOO_SMALL;
+
+    ocelot_v2_encoder_t* enc = static_cast<ocelot_v2_encoder_t*>(arena);
+    enc->cfg = cfg_copy;
+    enc->arena_bytes = arena_bytes;
+    enc->kt = kt;
+    enc->busy_depth = 0u;
+
+    ocelot::ocelot_v2_prp_ctx_init(
+        &enc->prp, &enc->kseed, cfg_copy.session_id,
+        (cfg_copy.exporter_bytes == 32u) ? cfg_copy.channel_exporter : nullptr,
+        cfg_copy.exporter_bytes);
+
+    *encoder_out = enc;
+    return OCELOT_OK;
+}
+
+static ocelot_status_t v2_decoder_init_impl(
+    const ocelot_v2_config_t& cfg_copy,
+    void* arena,
+    size_t arena_bytes,
+    ocelot_v2_decoder_t** decoder_out) noexcept
+{
+    if ((reinterpret_cast<uintptr_t>(arena) & (OCELOT_WORKSPACE_ALIGNMENT - 1u)) != 0u) {
+        return OCELOT_UNALIGNED_ARENA;
+    }
+    size_t req = 0u;
+    const ocelot_status_t st = ocelot_v2_decoder_workspace_bytes(&cfg_copy, &req);
+    if (st != OCELOT_OK) return st;
+    if (arena_bytes < req) return OCELOT_BUFFER_TOO_SMALL;
+
+    ocelot_status_t isa_st = OCELOT_OK;
+    const ocelot::OcelotKernelTable* kt =
+        ocelot::ocelot_resolve_kernels(static_cast<ocelot_isa_t>(cfg_copy.isa_override), &isa_st);
+    if (isa_st != OCELOT_OK || !kt) return OCELOT_UNSUPPORTED_ISA;
+
+    V2ArenaPlanner pl{};
+    pl.init_arena(arena, arena_bytes);
+    if (!v2_layout_decoder(pl, cfg_copy)) return OCELOT_BUFFER_TOO_SMALL;
+
+    ocelot_v2_decoder_t* dec = static_cast<ocelot_v2_decoder_t*>(arena);
+    dec->cfg = cfg_copy;
+    dec->arena_bytes = arena_bytes;
+    dec->kt = kt;
+    dec->lookup_fn = nullptr;
+    dec->lookup_ctx = nullptr;
+    dec->busy_depth = 0u;
+
+    ocelot::ocelot_v2_prp_ctx_init(
+        &dec->prp, &dec->kseed, cfg_copy.session_id,
+        (cfg_copy.exporter_bytes == 32u) ? cfg_copy.channel_exporter : nullptr,
+        cfg_copy.exporter_bytes);
+
+    *decoder_out = dec;
+    return OCELOT_OK;
 }
 
 } // namespace
@@ -3356,6 +3443,7 @@ ocelot_status_t ocelot_v2_encoder_mt_scratch_bytes(
     pl.init_sizing();
     (void)pl.slice(num_threads, sizeof(ocelot_v2_encoder_t*), 64u);
     (void)pl.slice(num_threads, sizeof(uint32_t), 64u);
+    (void)pl.slice(num_threads, sizeof(uint32_t), 64u);
     (void)pl.slice(num_threads, enc_ws, 64u);
     if (pl.overflow) return OCELOT_INVALID_SIZE;
     *bytes_out = (pl.off + 63u) & ~static_cast<size_t>(63u);
@@ -3396,41 +3484,26 @@ ocelot_status_t ocelot_v2_encoder_init(
     size_t arena_bytes,
     ocelot_v2_encoder_t** encoder_out)
 {
-    if (!arena || !encoder_out) return OCELOT_INVALID_INPUT;
-    *encoder_out = nullptr;
-    if ((reinterpret_cast<uintptr_t>(arena) & (OCELOT_WORKSPACE_ALIGNMENT - 1u)) != 0u) {
-        return OCELOT_UNALIGNED_ARENA;
+    if (!config || !arena || !encoder_out) return OCELOT_INVALID_INPUT;
+    if (v2_spans_overlap(config, sizeof(*config), arena, arena_bytes) ||
+        v2_spans_overlap(encoder_out, sizeof(*encoder_out), arena, arena_bytes) ||
+        v2_spans_overlap(config, sizeof(*config), encoder_out, sizeof(*encoder_out))) {
+        return OCELOT_INVALID_INPUT;
     }
-    size_t req = 0u;
-    const ocelot_status_t st = ocelot_v2_encoder_workspace_bytes(config, &req);
-    if (st != OCELOT_OK) return st;
-    if (arena_bytes < req) return OCELOT_BUFFER_TOO_SMALL;
-
-    V2ArenaPlanner pl{};
-    pl.init_arena(arena, arena_bytes);
-    if (!v2_layout_encoder(pl, *config, nullptr)) return OCELOT_BUFFER_TOO_SMALL;
-
-    ocelot_v2_encoder_t* enc = static_cast<ocelot_v2_encoder_t*>(arena);
-    enc->cfg = *config;
-    enc->arena_bytes = arena_bytes;
-    ocelot_status_t isa_st = OCELOT_OK;
-    enc->kt = ocelot::ocelot_resolve_kernels(static_cast<ocelot_isa_t>(config->isa_override), &isa_st);
-    if (isa_st != OCELOT_OK || !enc->kt) return OCELOT_UNSUPPORTED_ISA;
-
-    ocelot::ocelot_v2_prp_ctx_init(
-        &enc->prp, &enc->kseed, config->session_id,
-        (config->exporter_bytes == 32u) ? config->channel_exporter : nullptr,
-        config->exporter_bytes);
-
-    *encoder_out = enc;
-    return OCELOT_OK;
+    const ocelot_v2_config_t cfg_copy = *config;
+    return v2_encoder_init_impl(cfg_copy, arena, arena_bytes, encoder_out);
 }
 
 ocelot_status_t ocelot_v2_encoder_reset(ocelot_v2_encoder_t* encoder, const ocelot_v2_config_t* config) {
     if (!encoder) return OCELOT_INVALID_INPUT;
-    const ocelot_v2_config_t cfg = config ? *config : encoder->cfg;
+    if (config && v2_spans_overlap(config, sizeof(*config), encoder, encoder->arena_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
+    V2ScopedBusy guard(encoder->busy_depth);
+    if (!guard.acquired) return OCELOT_BAD_STATE;
+    const ocelot_v2_config_t cfg_copy = config ? *config : encoder->cfg;
     ocelot_v2_encoder_t* out = nullptr;
-    return ocelot_v2_encoder_init(&cfg, encoder, encoder->arena_bytes, &out);
+    return v2_encoder_init_impl(cfg_copy, encoder, encoder->arena_bytes, &out);
 }
 
 ocelot_status_t ocelot_v2_encoder_ingest_batch(
@@ -3439,9 +3512,17 @@ ocelot_status_t ocelot_v2_encoder_ingest_batch(
     size_t key_count)
 {
     if (!encoder) return OCELOT_INVALID_INPUT;
+    V2ScopedBusy guard(encoder->busy_depth);
+    if (!guard.acquired) return OCELOT_BAD_STATE;
     if (key_count == 0u) return OCELOT_OK;
     if (!keys) return OCELOT_INVALID_INPUT;
     if (key_count > (~static_cast<size_t>(0)) / encoder->cfg.key_bytes) return OCELOT_INVALID_SIZE;
+    const size_t key_span = key_count * encoder->cfg.key_bytes;
+    if (v2_spans_overlap(keys, key_span, encoder, encoder->arena_bytes)) return OCELOT_INVALID_INPUT;
+    const uint64_t cur_cnt = v2_encoder_ingested_count(encoder);
+    if (static_cast<uint64_t>(key_count) > kV2MaxSetCardinality || cur_cnt > kV2MaxSetCardinality - static_cast<uint64_t>(key_count)) {
+        return OCELOT_CAPACITY;
+    }
 
     ocelot::V2BumpArena arena{encoder->scratch_base, encoder->scratch_bytes, 0u};
 
@@ -3497,10 +3578,15 @@ ocelot_status_t ocelot_v2_encoder_ingest_batch_mt(
     size_t mt_scratch_bytes)
 {
     if (!encoder) return OCELOT_INVALID_INPUT;
+    if (__atomic_load_n(&encoder->busy_depth, __ATOMIC_ACQUIRE) != 0u) return OCELOT_BAD_STATE;
     if (num_threads == 0u || num_threads > 1024u) return OCELOT_INVALID_SIZE;
     if (key_count == 0u) return OCELOT_OK;
     if (!keys) return OCELOT_INVALID_INPUT;
     if (key_count > (~static_cast<size_t>(0)) / encoder->cfg.key_bytes) return OCELOT_INVALID_SIZE;
+    const uint64_t cur_cnt = v2_encoder_ingested_count(encoder);
+    if (static_cast<uint64_t>(key_count) > kV2MaxSetCardinality || cur_cnt > kV2MaxSetCardinality - static_cast<uint64_t>(key_count)) {
+        return OCELOT_CAPACITY;
+    }
 
     if (num_threads == 1u || !thread_fn || key_count < 2u) {
         return ocelot_v2_encoder_ingest_batch(encoder, keys, key_count);
@@ -3509,6 +3595,9 @@ ocelot_status_t ocelot_v2_encoder_ingest_batch_mt(
     uint32_t eff_threads = num_threads;
     if (static_cast<size_t>(eff_threads) > key_count) eff_threads = static_cast<uint32_t>(key_count);
     if (eff_threads <= 1u) return ocelot_v2_encoder_ingest_batch(encoder, keys, key_count);
+
+    V2ScopedBusy guard(encoder->busy_depth);
+    if (!guard.acquired) return OCELOT_BAD_STATE;
 
     if (!mt_scratch) return OCELOT_INVALID_INPUT;
     if ((reinterpret_cast<uintptr_t>(mt_scratch) & (OCELOT_WORKSPACE_ALIGNMENT - 1u)) != 0u) {
@@ -3523,8 +3612,8 @@ ocelot_status_t ocelot_v2_encoder_ingest_batch_mt(
     if (mt_scratch_bytes < req_scr) return OCELOT_BUFFER_TOO_SMALL;
 
     const size_t key_span = key_count * encoder->cfg.key_bytes;
-    if (v2_spans_overlap(mt_scratch, req_scr, encoder, encoder->arena_bytes) ||
-        v2_spans_overlap(mt_scratch, req_scr, keys, key_span) ||
+    if (v2_spans_overlap(mt_scratch, mt_scratch_bytes, encoder, encoder->arena_bytes) ||
+        v2_spans_overlap(mt_scratch, mt_scratch_bytes, keys, key_span) ||
         v2_spans_overlap(keys, key_span, encoder, encoder->arena_bytes)) {
         return OCELOT_INVALID_INPUT;
     }
@@ -3533,19 +3622,20 @@ ocelot_status_t ocelot_v2_encoder_ingest_batch_mt(
     pl.init_arena(mt_scratch, mt_scratch_bytes);
     ocelot_v2_encoder_t** w_encs = static_cast<ocelot_v2_encoder_t**>(
         pl.slice(eff_threads, sizeof(ocelot_v2_encoder_t*), 64u));
+    uint32_t* started   = static_cast<uint32_t*>(pl.slice(eff_threads, sizeof(uint32_t), 64u));
     uint32_t* completed = static_cast<uint32_t*>(pl.slice(eff_threads, sizeof(uint32_t), 64u));
     uint8_t* w_arenas   = static_cast<uint8_t*>(pl.slice(eff_threads, enc_ws, 64u));
-    if (pl.overflow || !w_encs || !completed || !w_arenas) return OCELOT_BUFFER_TOO_SMALL;
+    if (pl.overflow || !w_encs || !started || !completed || !w_arenas) return OCELOT_BUFFER_TOO_SMALL;
 
     for (uint32_t w = 0u; w < eff_threads; ++w) {
-        const ocelot_status_t ist = ocelot_v2_encoder_init(
-            &encoder->cfg, w_arenas + static_cast<size_t>(w) * enc_ws, enc_ws, &w_encs[w]);
+        const ocelot_status_t ist = v2_encoder_init_impl(
+            encoder->cfg, w_arenas + static_cast<size_t>(w) * enc_ws, enc_ws, &w_encs[w]);
         if (ist != OCELOT_OK) return ist;
     }
 
     V2MtIngestCtx task{
         &encoder->cfg, static_cast<const uint8_t*>(keys), key_count, eff_threads,
-        w_arenas, enc_ws, w_encs, completed, 0u
+        w_arenas, enc_ws, w_encs, started, completed, 0u
     };
     thread_fn(pool_ctx, eff_threads, v2_mt_worker_cb, &task);
 
@@ -3556,8 +3646,16 @@ ocelot_status_t ocelot_v2_encoder_ingest_batch_mt(
     if (!all_ok) return OCELOT_BAD_STATE;
 
     for (uint32_t w = 0u; w < eff_threads; ++w) {
-        const ocelot_status_t mst = ocelot_v2_encoder_merge_partial(encoder, w_encs[w]);
-        if (mst != OCELOT_OK) return mst;
+        if (encoder->cfg.profile == OCELOT_V2_PROFILE_SLPB8) {
+            encoder->slpb_small.merge_from(w_encs[w]->slpb_small);
+            if (encoder->has_10k && w_encs[w]->has_10k) encoder->slpb_10k.merge_from(w_encs[w]->slpb_10k);
+        } else if (encoder->cfg.profile == OCELOT_V2_PROFILE_T3_INDEXED46) {
+            encoder->t3_small.merge_from(w_encs[w]->t3_small);
+            if (encoder->has_10k && w_encs[w]->has_10k) encoder->t3_10k.merge_from(w_encs[w]->t3_10k);
+        } else {
+            encoder->t5_small.merge_from(w_encs[w]->t5_small);
+            if (encoder->has_10k && w_encs[w]->has_10k) encoder->t5_10k.merge_from(w_encs[w]->t5_10k);
+        }
     }
     return OCELOT_OK;
 }
@@ -3567,6 +3665,11 @@ ocelot_status_t ocelot_v2_encoder_merge_partial(
     const ocelot_v2_encoder_t* src)
 {
     if (!dst || !src || dst == src) return OCELOT_INVALID_INPUT;
+    if (v2_spans_overlap(dst, dst->arena_bytes, src, src->arena_bytes)) return OCELOT_INVALID_INPUT;
+    V2ScopedBusy guard(dst->busy_depth);
+    if (!guard.acquired) return OCELOT_BAD_STATE;
+    if (__atomic_load_n(&src->busy_depth, __ATOMIC_ACQUIRE) != 0u) return OCELOT_BAD_STATE;
+
     if (dst->cfg.profile != src->cfg.profile ||
         dst->cfg.key_bytes != src->cfg.key_bytes ||
         dst->cfg.max_diff != src->cfg.max_diff ||
@@ -3576,6 +3679,12 @@ ocelot_status_t ocelot_v2_encoder_merge_partial(
         (dst->cfg.exporter_bytes == 32u &&
          memcmp(dst->cfg.channel_exporter, src->cfg.channel_exporter, 32u) != 0)) {
         return OCELOT_INVALID_INPUT;
+    }
+
+    const uint64_t dst_cnt = v2_encoder_ingested_count(dst);
+    const uint64_t src_cnt = v2_encoder_ingested_count(src);
+    if (src_cnt > kV2MaxSetCardinality || dst_cnt > kV2MaxSetCardinality - src_cnt) {
+        return OCELOT_CAPACITY;
     }
 
     if (dst->cfg.profile == OCELOT_V2_PROFILE_SLPB8) {
@@ -3599,7 +3708,13 @@ ocelot_status_t ocelot_v2_encoder_emit_flight1(
     size_t* written_out)
 {
     if (!encoder || !dst || !written_out) return OCELOT_INVALID_INPUT;
-    *written_out = 0u;
+    if (v2_spans_overlap(dst, dst_bytes, encoder, encoder->arena_bytes) ||
+        v2_spans_overlap(written_out, sizeof(*written_out), encoder, encoder->arena_bytes) ||
+        v2_spans_overlap(written_out, sizeof(*written_out), dst, dst_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
+    V2ScopedBusy guard(encoder->busy_depth);
+    if (!guard.acquired) return OCELOT_BAD_STATE;
 
     uint32_t tier_budget = (tier_hint == OCELOT_V2_TIER_AUTO) ? encoder->cfg.max_diff : tier_hint;
     if (tier_budget > encoder->cfg.max_diff) tier_budget = encoder->cfg.max_diff;
@@ -3633,13 +3748,15 @@ ocelot_status_t ocelot_v2_encoder_emit_flight1(
         return OCELOT_OK;
     }
 
+    size_t wr = 0u;
+    ocelot_status_t st = OCELOT_OK;
     if (encoder->cfg.profile == OCELOT_V2_PROFILE_T3_INDEXED46) {
-        return ocelot::v2_t3_emit_flight1(
-            encoder, tier_budget, static_cast<uint8_t*>(dst), dst_bytes, *written_out, arena);
+        st = ocelot::v2_t3_emit_flight1(encoder, tier_budget, static_cast<uint8_t*>(dst), dst_bytes, wr, arena);
+    } else {
+        st = ocelot::v2_t5_emit_flight1(encoder, tier_budget, static_cast<uint8_t*>(dst), dst_bytes, wr, arena);
     }
-
-    return ocelot::v2_t5_emit_flight1(
-        encoder, tier_budget, static_cast<uint8_t*>(dst), dst_bytes, *written_out, arena);
+    if (st == OCELOT_OK) *written_out = wr;
+    return st;
 }
 
 ocelot_status_t ocelot_v2_encoder_respond(
@@ -3651,7 +3768,16 @@ ocelot_status_t ocelot_v2_encoder_respond(
     size_t* written_out)
 {
     if (!encoder || !req_frame || !dst || !written_out) return OCELOT_INVALID_INPUT;
-    *written_out = 0u;
+    if (v2_spans_overlap(req_frame, req_bytes, encoder, encoder->arena_bytes) ||
+        v2_spans_overlap(dst, dst_bytes, encoder, encoder->arena_bytes) ||
+        v2_spans_overlap(req_frame, req_bytes, dst, dst_bytes) ||
+        v2_spans_overlap(written_out, sizeof(*written_out), encoder, encoder->arena_bytes) ||
+        v2_spans_overlap(written_out, sizeof(*written_out), dst, dst_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
+    if ((encoder->cfg.flags & OCELOT_V2_FLAG_TWO_FLIGHT) == 0u) return OCELOT_BAD_STATE;
+    V2ScopedBusy guard(encoder->busy_depth);
+    if (!guard.acquired) return OCELOT_BAD_STATE;
 
     ocelot_v2_wire_req_t req{};
     const ocelot_status_t rst = ocelot::v2_unpack_and_auth_req(
@@ -3674,13 +3800,15 @@ ocelot_status_t ocelot_v2_encoder_respond(
         return OCELOT_OK;
     }
 
+    size_t wr = 0u;
+    ocelot_status_t st = OCELOT_OK;
     if (encoder->cfg.profile == OCELOT_V2_PROFILE_T3_INDEXED46) {
-        return ocelot::v2_t3_respond(
-            encoder, req, static_cast<uint8_t*>(dst), dst_bytes, *written_out, arena);
+        st = ocelot::v2_t3_respond(encoder, req, static_cast<uint8_t*>(dst), dst_bytes, wr, arena);
+    } else {
+        st = ocelot::v2_t5_respond(encoder, req, static_cast<uint8_t*>(dst), dst_bytes, wr, arena);
     }
-
-    return ocelot::v2_t5_respond(
-        encoder, req, static_cast<uint8_t*>(dst), dst_bytes, *written_out, arena);
+    if (st == OCELOT_OK) *written_out = wr;
+    return st;
 }
 
 ocelot_status_t ocelot_v2_decoder_init(
@@ -3689,47 +3817,28 @@ ocelot_status_t ocelot_v2_decoder_init(
     size_t arena_bytes,
     ocelot_v2_decoder_t** decoder_out)
 {
-    if (!arena || !decoder_out) return OCELOT_INVALID_INPUT;
-    *decoder_out = nullptr;
-    if ((reinterpret_cast<uintptr_t>(arena) & (OCELOT_WORKSPACE_ALIGNMENT - 1u)) != 0u) {
-        return OCELOT_UNALIGNED_ARENA;
+    if (!config || !arena || !decoder_out) return OCELOT_INVALID_INPUT;
+    if (v2_spans_overlap(config, sizeof(*config), arena, arena_bytes) ||
+        v2_spans_overlap(decoder_out, sizeof(*decoder_out), arena, arena_bytes) ||
+        v2_spans_overlap(config, sizeof(*config), decoder_out, sizeof(*decoder_out))) {
+        return OCELOT_INVALID_INPUT;
     }
-    size_t req = 0u;
-    const ocelot_status_t st = ocelot_v2_decoder_workspace_bytes(config, &req);
-    if (st != OCELOT_OK) return st;
-    if (arena_bytes < req) return OCELOT_BUFFER_TOO_SMALL;
-
-    V2ArenaPlanner pl{};
-    pl.init_arena(arena, arena_bytes);
-    if (!v2_layout_decoder(pl, *config)) return OCELOT_BUFFER_TOO_SMALL;
-
-    ocelot_v2_decoder_t* dec = static_cast<ocelot_v2_decoder_t*>(arena);
-    dec->cfg = *config;
-    dec->arena_bytes = arena_bytes;
-    ocelot_status_t isa_st = OCELOT_OK;
-    dec->kt = ocelot::ocelot_resolve_kernels(static_cast<ocelot_isa_t>(config->isa_override), &isa_st);
-    if (isa_st != OCELOT_OK || !dec->kt) return OCELOT_UNSUPPORTED_ISA;
-
-    ocelot::ocelot_v2_prp_ctx_init(
-        &dec->prp, &dec->kseed, config->session_id,
-        (config->exporter_bytes == 32u) ? config->channel_exporter : nullptr,
-        config->exporter_bytes);
-
-    *decoder_out = dec;
-    return OCELOT_OK;
+    const ocelot_v2_config_t cfg_copy = *config;
+    return v2_decoder_init_impl(cfg_copy, arena, arena_bytes, decoder_out);
 }
 
 ocelot_status_t ocelot_v2_decoder_reset(ocelot_v2_decoder_t* decoder, const ocelot_v2_config_t* config) {
     if (!decoder) return OCELOT_INVALID_INPUT;
-    const ocelot_v2_config_t cfg = config ? *config : decoder->cfg;
-    ocelot_v2_lookup_key_fn_t saved_fn = decoder->lookup_fn;
-    void* saved_ctx = decoder->lookup_ctx;
+    if (config && v2_spans_overlap(config, sizeof(*config), decoder, decoder->arena_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
+    V2ScopedBusy guard(decoder->busy_depth);
+    if (!guard.acquired) return OCELOT_BAD_STATE;
+    /* Copy config first; on validation/capacity error, existing decoder & lookup stay untouched.
+     * On successful reset, lookup_fn and lookup_ctx are uniformly cleared (R1-P0-06). */
+    const ocelot_v2_config_t cfg_copy = config ? *config : decoder->cfg;
     ocelot_v2_decoder_t* out = nullptr;
-    const ocelot_status_t st = ocelot_v2_decoder_init(&cfg, decoder, decoder->arena_bytes, &out);
-    if (st != OCELOT_OK) return st;
-    out->lookup_fn  = saved_fn;
-    out->lookup_ctx = saved_ctx;
-    return OCELOT_OK;
+    return v2_decoder_init_impl(cfg_copy, decoder, decoder->arena_bytes, &out);
 }
 
 ocelot_status_t ocelot_v2_decoder_set_lookup(
@@ -3738,8 +3847,13 @@ ocelot_status_t ocelot_v2_decoder_set_lookup(
     void* lookup_ctx)
 {
     if (!decoder) return OCELOT_INVALID_INPUT;
+    V2ScopedBusy guard(decoder->busy_depth);
+    if (!guard.acquired) return OCELOT_BAD_STATE;
+    if (decoder->cfg.profile != OCELOT_V2_PROFILE_T5C_LOOKUP32) {
+        return OCELOT_UNSUPPORTED_PROFILE;
+    }
     decoder->lookup_fn  = lookup_fn;
-    decoder->lookup_ctx = lookup_ctx;
+    decoder->lookup_ctx = lookup_fn ? lookup_ctx : nullptr;
     return OCELOT_OK;
 }
 
@@ -3749,11 +3863,24 @@ ocelot_status_t ocelot_v2_decoder_ingest_local_batch(
     size_t key_count)
 {
     if (!decoder) return OCELOT_INVALID_INPUT;
+    V2ScopedBusy guard(decoder->busy_depth);
+    if (!guard.acquired) return OCELOT_BAD_STATE;
     if (decoder->reconciled || decoder->fstate.phase != 0u) return OCELOT_BAD_STATE;
     if (key_count == 0u) return OCELOT_OK;
     if (!keys) return OCELOT_INVALID_INPUT;
     if (key_count > (~static_cast<size_t>(0)) / decoder->cfg.key_bytes) return OCELOT_INVALID_SIZE;
+    const size_t key_span = key_count * decoder->cfg.key_bytes;
+    if (v2_spans_overlap(keys, key_span, decoder, decoder->arena_bytes)) return OCELOT_INVALID_INPUT;
 
+    const uint64_t cur_cnt = v2_decoder_ingested_count(decoder);
+    if (static_cast<uint64_t>(key_count) > kV2MaxSetCardinality || cur_cnt > kV2MaxSetCardinality - static_cast<uint64_t>(key_count)) {
+        return OCELOT_CAPACITY;
+    }
+
+    /* T3 requires an arena local index (`max_keys > 0`) whenever local keys are ingested (R1-P0-05) */
+    if (decoder->cfg.profile == OCELOT_V2_PROFILE_T3_INDEXED46 && decoder->local_ht.cap == 0u) {
+        return OCELOT_CAPACITY;
+    }
     if (decoder->local_ht.cap > 0u && key_count > decoder->local_ht.max_keys - decoder->local_ht.count) {
         return OCELOT_CAPACITY;
     }
@@ -3780,8 +3907,71 @@ ocelot_status_t ocelot_v2_decoder_ingest_local_batch(
         return OCELOT_OK;
     }
 
+    /* Transactional duplicate preflight for arena-indexed T3 & T5C decoders (R1-P1-07) */
+    const uint8_t* kp = static_cast<const uint8_t*>(keys);
+    if (decoder->local_ht.cap > 0u) {
+        const size_t mark = arena.mark();
+        if (decoder->cfg.profile == OCELOT_V2_PROFILE_T3_INDEXED46) {
+            uint64_t* batch_sorted = arena.alloc<uint64_t>(key_count, 64u);
+            if (batch_sorted) {
+                for (size_t i = 0u; i < key_count; ++i) batch_sorted[i] = ocelot::core_load_le64(kp + i * 8u);
+                if (key_count > 1u) {
+                    ocelot::v2_sort_bytes_lex(reinterpret_cast<uint8_t*>(batch_sorted), key_count, 8u, arena);
+                    for (size_t i = 1u; i < key_count; ++i) {
+                        if (batch_sorted[i] == batch_sorted[i - 1u]) {
+                            arena.rewind(mark);
+                            return OCELOT_INVALID_INPUT;
+                        }
+                    }
+                }
+            }
+            arena.rewind(mark);
+            for (size_t i = 0u; i < key_count; ++i) {
+                const uint64_t kv = ocelot::core_load_le64(kp + i * 8u);
+                uint32_t L = static_cast<uint32_t>(kv), R = static_cast<uint32_t>(kv >> 32u);
+                for (unsigned r = 0u; r < 4u; ++r) {
+                    const uint64_t rk = ocelot::v2_mix64(decoder->kseed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(r + 1u));
+                    const uint32_t f  = static_cast<uint32_t>(ocelot::v2_mix64(static_cast<uint64_t>(R) ^ rk) >> 32u);
+                    const uint32_t nR = L ^ f; L = R; R = nR;
+                }
+                const uint64_t y = (static_cast<uint64_t>(R) << 32u) | static_cast<uint64_t>(L);
+                const uint64_t loc46 = ((y >> 18u) << 1u) | 1ULL;
+                if (decoder->local_ht.contains_8b(loc46, kv)) return OCELOT_INVALID_INPUT;
+                if (batch_sorted == nullptr) {
+                    for (size_t j = 0u; j < i; ++j) {
+                        if (ocelot::core_load_le64(kp + j * 8u) == kv) return OCELOT_INVALID_INPUT;
+                    }
+                }
+            }
+        } else {
+            uint8_t* batch_sorted = arena.alloc<uint8_t>(key_count * 32u, 64u);
+            if (batch_sorted) {
+                memcpy(batch_sorted, kp, key_count * 32u);
+                if (key_count > 1u) {
+                    ocelot::v2_sort_bytes_lex(batch_sorted, key_count, 32u, arena);
+                    for (size_t i = 1u; i < key_count; ++i) {
+                        if (memcmp(batch_sorted + i * 32u, batch_sorted + (i - 1u) * 32u, 32u) == 0) {
+                            arena.rewind(mark);
+                            return OCELOT_INVALID_INPUT;
+                        }
+                    }
+                }
+            }
+            arena.rewind(mark);
+            for (size_t i = 0u; i < key_count; ++i) {
+                const uint8_t* ki = kp + i * 32u;
+                const uint64_t h0 = ocelot::core_load_le64(ki);
+                if (decoder->local_ht.contains_32b(h0, ki)) return OCELOT_INVALID_INPUT;
+                if (batch_sorted == nullptr) {
+                    for (size_t j = 0u; j < i; ++j) {
+                        if (memcmp(kp + j * 32u, ki, 32u) == 0) return OCELOT_INVALID_INPUT;
+                    }
+                }
+            }
+        }
+    }
+
     if (decoder->cfg.profile == OCELOT_V2_PROFILE_T3_INDEXED46) {
-        const uint8_t* kp = static_cast<const uint8_t*>(keys);
         ocelot::V2LocalKeyHt* ht = (decoder->local_ht.cap > 0u) ? &decoder->local_ht : nullptr;
         ocelot::v2_t3_ingest_batch(decoder->kt, &decoder->prp, decoder->kseed, kp, key_count,
                                    decoder->t3_small, ht, &decoder->local_overflow, arena);
@@ -3792,7 +3982,6 @@ ocelot_status_t ocelot_v2_decoder_ingest_local_batch(
         return decoder->local_overflow ? OCELOT_CAPACITY : OCELOT_OK;
     }
 
-    const uint8_t* kp = static_cast<const uint8_t*>(keys);
     ocelot::V2LocalKeyHt* ht = (decoder->local_ht.cap > 0u) ? &decoder->local_ht : nullptr;
     ocelot::v2_t5_ingest_batch(decoder->kt, &decoder->prp, decoder->kseed, kp, key_count,
                                decoder->t5_small, ht, &decoder->local_overflow, arena);
@@ -3811,16 +4000,25 @@ ocelot_status_t ocelot_v2_decoder_process_frame(
     size_t req_capacity,
     size_t* req_written_out)
 {
-    if (req_written_out) *req_written_out = 0u;
     if (!decoder || !remote_frame) return OCELOT_INVALID_INPUT;
+    if (req_capacity > 0u && !req_out) return OCELOT_INVALID_INPUT;
+    if (v2_spans_overlap(remote_frame, remote_bytes, decoder, decoder->arena_bytes) ||
+        v2_spans_overlap(req_out, req_capacity, decoder, decoder->arena_bytes) ||
+        v2_spans_overlap(remote_frame, remote_bytes, req_out, req_capacity) ||
+        (req_written_out && (v2_spans_overlap(req_written_out, sizeof(*req_written_out), decoder, decoder->arena_bytes) ||
+                             v2_spans_overlap(req_written_out, sizeof(*req_written_out), req_out, req_capacity)))) {
+        return OCELOT_INVALID_INPUT;
+    }
+    V2ScopedBusy guard(decoder->busy_depth);
+    if (!guard.acquired) return OCELOT_BAD_STATE;
     if (decoder->reconciled) return OCELOT_BAD_STATE;
+    if (remote_bytes < OCELOT_V2_WIRE_HEADER_BYTES) return OCELOT_INCOMPLETE;
 
     ocelot::V2BumpArena arena{decoder->scratch_base, decoder->scratch_bytes, 0u};
     size_t req_wr = 0u;
 
     if (decoder->cfg.profile == OCELOT_V2_PROFILE_SLPB8) {
         const uint8_t* frm = static_cast<const uint8_t*>(remote_frame);
-        if (remote_bytes < OCELOT_V2_WIRE_HEADER_BYTES) return OCELOT_INCOMPLETE;
         const uint8_t fl = frm[7] & OCELOT_V2_FLIGHT_MASK;
         const size_t cap = (decoder->max_out_cap > 0u) ? decoder->max_out_cap : 1u;
         uint64_t* rem_u64 = arena.alloc<uint64_t>(cap, 64u);
@@ -3838,12 +4036,12 @@ ocelot_status_t ocelot_v2_decoder_process_frame(
                 decoder->kt, &decoder->prp, decoder->kseed, lb, frm, remote_bytes,
                 rem_u64, nr, loc_u64, nl, decoder->max_out_cap, arena);
         } else {
+            if ((decoder->cfg.flags & OCELOT_V2_FLAG_TWO_FLIGHT) == 0u) return OCELOT_CORRUPT;
             st = ocelot::v2_slpb8_process_2flight(
                 decoder->kt, &decoder->prp, decoder->kseed, decoder->slpb_small,
                 decoder->has_10k ? &decoder->slpb_10k : nullptr, decoder->fstate,
                 frm, remote_bytes, static_cast<uint8_t*>(req_out), req_capacity, req_wr,
                 rem_u64, nr, loc_u64, nl, decoder->max_out_cap, arena);
-            if (req_written_out) *req_written_out = req_wr;
         }
         if (st == OCELOT_OK) {
             if (nr + nl > decoder->max_out_cap) return OCELOT_CAPACITY;
@@ -3854,22 +4052,26 @@ ocelot_status_t ocelot_v2_decoder_process_frame(
             decoder->final_remote_cnt = nr;
             decoder->final_local_cnt  = nl;
             decoder->reconciled = true;
+            if (req_written_out) *req_written_out = 0u;
+        } else if (st == OCELOT_NEED_MORE) {
+            if (req_written_out) *req_written_out = req_wr;
         }
         return st;
     }
 
+    ocelot_status_t st = OCELOT_OK;
     if (decoder->cfg.profile == OCELOT_V2_PROFILE_T3_INDEXED46) {
-        const ocelot_status_t st = ocelot::v2_t3_process_frame(
+        st = ocelot::v2_t3_process_frame(
             decoder, static_cast<const uint8_t*>(remote_frame), remote_bytes,
             static_cast<uint8_t*>(req_out), req_capacity, req_wr, arena);
-        if (req_written_out) *req_written_out = req_wr;
-        return st;
+    } else {
+        st = ocelot::v2_t5_process_frame(
+            decoder, static_cast<const uint8_t*>(remote_frame), remote_bytes,
+            static_cast<uint8_t*>(req_out), req_capacity, req_wr, arena);
     }
-
-    const ocelot_status_t st = ocelot::v2_t5_process_frame(
-        decoder, static_cast<const uint8_t*>(remote_frame), remote_bytes,
-        static_cast<uint8_t*>(req_out), req_capacity, req_wr, arena);
-    if (req_written_out) *req_written_out = req_wr;
+    if ((st == OCELOT_OK || st == OCELOT_NEED_MORE) && req_written_out) {
+        *req_written_out = req_wr;
+    }
     return st;
 }
 
@@ -3879,6 +4081,12 @@ ocelot_status_t ocelot_v2_decoder_diff_counts(
     size_t* only_local_count_out)
 {
     if (!decoder || !only_remote_count_out || !only_local_count_out) return OCELOT_INVALID_INPUT;
+    if (only_remote_count_out == only_local_count_out ||
+        v2_spans_overlap(only_remote_count_out, sizeof(*only_remote_count_out), decoder, decoder->arena_bytes) ||
+        v2_spans_overlap(only_local_count_out, sizeof(*only_local_count_out), decoder, decoder->arena_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
+    if (__atomic_load_n(&decoder->busy_depth, __ATOMIC_ACQUIRE) != 0u) return OCELOT_BAD_STATE;
     if (!decoder->reconciled) return OCELOT_BAD_STATE;
     *only_remote_count_out = decoder->final_remote_cnt;
     *only_local_count_out  = decoder->final_local_cnt;
@@ -3893,17 +4101,28 @@ ocelot_status_t ocelot_v2_decoder_extract_diff(
     size_t local_capacity)
 {
     if (!decoder) return OCELOT_INVALID_INPUT;
+    if (__atomic_load_n(&decoder->busy_depth, __ATOMIC_ACQUIRE) != 0u) return OCELOT_BAD_STATE;
     if (!decoder->reconciled) return OCELOT_BAD_STATE;
     if (remote_capacity < decoder->final_remote_cnt || local_capacity < decoder->final_local_cnt) {
         return OCELOT_BUFFER_TOO_SMALL;
     }
     if (decoder->final_remote_cnt > 0u && !only_remote) return OCELOT_INVALID_INPUT;
     if (decoder->final_local_cnt > 0u && !only_local) return OCELOT_INVALID_INPUT;
+    if (remote_capacity > (~static_cast<size_t>(0)) / decoder->cfg.key_bytes ||
+        local_capacity  > (~static_cast<size_t>(0)) / decoder->cfg.key_bytes) {
+        return OCELOT_INVALID_SIZE;
+    }
+
+    const size_t rcap_b = remote_capacity * decoder->cfg.key_bytes;
+    const size_t lcap_b = local_capacity  * decoder->cfg.key_bytes;
+    if ((only_remote && v2_spans_overlap(only_remote, rcap_b, decoder, decoder->arena_bytes)) ||
+        (only_local  && v2_spans_overlap(only_local,  lcap_b, decoder, decoder->arena_bytes)) ||
+        (only_remote && only_local && v2_spans_overlap(only_remote, rcap_b, only_local, lcap_b))) {
+        return OCELOT_INVALID_INPUT;
+    }
 
     const size_t rb = decoder->final_remote_cnt * decoder->cfg.key_bytes;
     const size_t lb = decoder->final_local_cnt  * decoder->cfg.key_bytes;
-    if (v2_spans_overlap(only_remote, rb, only_local, lb)) return OCELOT_INVALID_INPUT;
-
     if (rb > 0u) memcpy(only_remote, decoder->final_remote, rb);
     if (lb > 0u) memcpy(only_local,  decoder->final_local,  lb);
     return OCELOT_OK;
@@ -3915,6 +4134,7 @@ ocelot_status_t ocelot_v2_wire_header_decode(
     ocelot_v2_wire_header_t* header_out)
 {
     if (!src || !header_out) return OCELOT_INVALID_INPUT;
+    if (v2_spans_overlap(src, src_bytes, header_out, sizeof(*header_out))) return OCELOT_INVALID_INPUT;
     if (src_bytes < OCELOT_V2_WIRE_HEADER_BYTES) return OCELOT_INCOMPLETE;
     const uint8_t* p = static_cast<const uint8_t*>(src);
     ocelot_v2_wire_header_t h{};
@@ -3941,6 +4161,8 @@ ocelot_status_t ocelot_v2_wire_header_decode(
         h.profile_id != OCELOT_V2_PROFILE_T5C_LOOKUP32) {
         return OCELOT_UNSUPPORTED_PROFILE;
     }
+    if ((h.flight_flags & ~0x3Fu) != 0u) return OCELOT_CORRUPT;
+    if (h.sender_count > kV2MaxSetCardinality) return OCELOT_CORRUPT;
     *header_out = h;
     return OCELOT_OK;
 }

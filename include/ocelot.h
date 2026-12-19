@@ -443,9 +443,9 @@ typedef enum ocelot_v2_profile_t {
     OCELOT_V2_PROFILE_SLPB8        = 0x03,
     /* 8B keys: 46b locator + 18b directional payload + 16B GF(2^64) (S_1, S_3) cancelled-pair healer */
     OCELOT_V2_PROFILE_T3_INDEXED46 = 0x04,
-    /* 32B keys: Feistel-whitened Stage-A SLPB-8 + cyclic W<=127 folded 24B payload band + 256b DualVtc */
+    /* 32B keys: Feistel-whitened Stage-A SLPB-8 + cyclic W<=127 folded 24B payload band + 128b+32b+count full-key DualVtc */
     OCELOT_V2_PROFILE_T5A_CYCLIC32 = 0x05,
-    /* 32B keys: Stage-A SLPB-8 + cold-DB full-key lookup peel + directional A\\B band + Subcase C/B armor */
+    /* 32B keys: Stage-A SLPB-8 + cold-DB full-key lookup peel + directional A\\B 32B band + 56B F_{2^192}xF_{2^64} Subcase A/B/C prefix-collision anchor */
     OCELOT_V2_PROFILE_T5C_LOOKUP32 = 0x07,
 
     OCELOT_V2_PROFILE_PADDING      = 0x7fffffff
@@ -466,14 +466,24 @@ typedef enum ocelot_v2_profile_t {
 #define OCELOT_V2_WIRE_FLAG_PS24_ONLY       0x10u
 #define OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY     0x20u
 
+/* OR20 feedback request req_flags bits (valid mask: 0x0Fu) */
+#define OCELOT_V2_REQ_FLAG_NEED_10K         0x01u
+#define OCELOT_V2_REQ_FLAG_JR_IRS           0x02u
+#define OCELOT_V2_REQ_FLAG_STAGE_A_BAND     0x04u
+#define OCELOT_V2_REQ_FLAG_STAGE_B_BAND     0x08u
+
 typedef struct ocelot_v2_encoder_t ocelot_v2_encoder_t;
 typedef struct ocelot_v2_decoder_t ocelot_v2_decoder_t;
 
 /*
- * Cold-DB 32-byte key lookup hook for `OCELOT_V2_PROFILE_T5C_LOOKUP32`:
- * Writes up to `max_matches` local 32-byte keys whose leading 64-bit little-endian
- * word equals `h0_header64` into `out_keys32`, and returns the number of matches
- * written (or total matches found; values > `max_matches` are clamped safely).
+ * Cold-DB 32-byte key lookup hook strictly for `OCELOT_V2_PROFILE_T5C_LOOKUP32`
+ * (rejected with `OCELOT_UNSUPPORTED_PROFILE` on other profiles, and cleared on
+ * successful `ocelot_v2_decoder_reset`):
+ * Writes up to `max_matches` distinct local 32-byte keys whose leading 64-bit
+ * little-endian word equals `h0_header64` into `out_keys32`, and returns the
+ * number of matches written (`<= max_matches`; values `> max_matches` are clamped).
+ * Invoked synchronously during `ocelot_v2_decoder_process_frame`; re-entering the
+ * same decoder handle from inside the callback is rejected with `OCELOT_BAD_STATE`.
  */
 typedef uint32_t (*ocelot_v2_lookup_key_fn_t)(
     void *lookup_ctx,
@@ -518,7 +528,7 @@ typedef struct ocelot_v2_wire_header_t {
 typedef struct ocelot_v2_wire_req_t {
     uint32_t magic;                   /* 0..3:   OCELOT_V2_WIRE_REQ_MAGIC ("OR20" LE) */
     uint8_t  profile_id;              /* 4:      Serialized profile identifier */
-    uint8_t  req_flags;               /* 5:      bit0=need_10k, bit1=jr_irs, bit2=stage_b, bit3=band_req */
+    uint8_t  req_flags;               /* 5:      OCELOT_V2_REQ_FLAG_* (bit0=need_10k, bit1=jr_irs, bit2=stage_a_band, bit3=stage_b_band) */
     uint16_t aux_u16;                 /* 6..7:   Requested n_cube or H_rows */
     uint32_t req_param_u32;           /* 8..11:  Requested R_band (or 0 for 10K per-eighth array) */
     uint32_t req_mac32;               /* 12..15: Exporter-keyed AES request authentication tag */

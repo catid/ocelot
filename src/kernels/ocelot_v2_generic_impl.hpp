@@ -312,38 +312,44 @@ static void tu_v2_sr_irs_encode_planes128(
         return;
     }
 
+    (void)fb_buf;
     const uint32_t H = r >> 1u;
     const uint32_t K = 255u - r;
-    memset(ring, 0, 256u * 128u);
-    memset(e_acc, 0, 128u);
+    for (uint32_t u = 0u; u < r; ++u) {
+        uint8_t* zslot = ring + u * 128u;
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ __volatile__("" : "+r"(zslot));
+#endif
+        memset(zslot, 0, 128u);
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" ::: "memory");
+#endif
 
     uint32_t w = 0u;
     for (uint32_t j = 0u; j < K; ++j) {
         const uint8_t* dj = planes_256x128 + (254u - j) * 128u;
-        tu_v2_gf256_scale128(e_acc, beta);
-        tu_v2_xor128(e_acc, dj);
-
-        memcpy(fb_buf, dj, 128u);
-        tu_v2_xor128(fb_buf, ring + (w & 255u) * 128u);
-        memcpy(ring + ((w + r) & 255u) * 128u, fb_buf, 128u);
+        uint8_t* fb_slot = ring + ((w + r) & 255u) * 128u;
+        memcpy(fb_slot, dj, 128u);
+        tu_v2_xor128(fb_slot, ring + (w & 255u) * 128u);
 
         for (uint32_t i = 0u; i + 1u < H; ++i) {
             tu_v2_gf256_mul128_dual_xor(
                 ring + ((w + 1u + i) & 255u) * 128u,
                 ring + ((w + r - 1u - i) & 255u) * 128u,
-                fb_buf,
+                fb_slot,
                 c[i]);
         }
         if ((r & 1u) == 0u) {
             tu_v2_gf256_mul128_xor(
                 ring + ((w + H) & 255u) * 128u,
-                fb_buf,
+                fb_slot,
                 c[H - 1u]);
         } else {
             tu_v2_gf256_mul128_dual_xor(
                 ring + ((w + H) & 255u) * 128u,
                 ring + ((w + H + 1u) & 255u) * 128u,
-                fb_buf,
+                fb_slot,
                 c[H - 1u]);
         }
         ++w;
@@ -354,8 +360,13 @@ static void tu_v2_sr_irs_encode_planes128(
         uint8_t* dst = out_rem_256x128 + static_cast<uint32_t>(1 + u) * 128u;
         memcpy(dst, ring + ((w + r - 1u - static_cast<uint32_t>(u)) & 255u) * 128u, 128u);
         tu_v2_xor128(dst, su);
+    }
+
+    /* Separate register-friendly Horner pass for out_rem[0] (avoids holding e_acc live across ring division). */
+    memcpy(e_acc, planes_256x128 + 254u * 128u, 128u);
+    for (int u = 253; u >= 0; --u) {
         tu_v2_gf256_scale128(e_acc, beta);
-        tu_v2_xor128(e_acc, su);
+        tu_v2_xor128(e_acc, planes_256x128 + static_cast<uint32_t>(u) * 128u);
     }
     memcpy(out_rem_256x128, e_acc, 128u);
     tu_v2_xor128(out_rem_256x128, planes_256x128 + 255u * 128u);

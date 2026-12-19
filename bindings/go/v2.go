@@ -1,10 +1,8 @@
 package ocelot
 
 /*
-#define _POSIX_C_SOURCE 200112L
 #include <ocelot.h>
 #include <stdint.h>
-#include <stdlib.h>
 
 extern void *ocelot_go_alloc_aligned(size_t align, size_t bytes);
 extern void ocelot_go_free_aligned(void *ptr);
@@ -22,13 +20,6 @@ extern ocelot_status_t ocelot_go_v2_set_lookup(
     ocelot_v2_decoder_t *dec,
     uintptr_t handle_id
 );
-
-static void *ocelot_go_v2_alloc(size_t align, size_t bytes) {
-    void *ptr = NULL;
-    if (bytes < align) bytes = align;
-    if (posix_memalign(&ptr, align, bytes) != 0 || !ptr) return NULL;
-    return ptr;
-}
 */
 import "C"
 
@@ -36,6 +27,7 @@ import (
 	"runtime"
 	"runtime/cgo"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -76,27 +68,61 @@ type V2Config struct {
 	ChannelExporter *[32]byte
 }
 
-func (c V2Config) toC() (C.ocelot_v2_config_t, error) {
+// v2FrozenConfig stores an immutable deep-copied snapshot of V2Config (R1-P1-12).
+type v2FrozenConfig struct {
+	profile     V2Profile
+	flags       uint32
+	isaOverride ISA
+	keyBytes    uint32
+	maxKeys     uint32
+	maxDiff     uint32
+	sessionID   [16]byte
+	hasExporter bool
+	exporter    [32]byte
+}
+
+func (c V2Config) freeze() v2FrozenConfig {
+	f := v2FrozenConfig{
+		profile:     c.Profile,
+		flags:       c.Flags,
+		isaOverride: c.ISAOverride,
+		keyBytes:    c.KeyBytes,
+		maxKeys:     c.MaxKeys,
+		maxDiff:     c.MaxDiff,
+		sessionID:   c.SessionID,
+	}
+	if c.ChannelExporter != nil {
+		f.hasExporter = true
+		f.exporter = *c.ChannelExporter
+	}
+	return f
+}
+
+func (f v2FrozenConfig) toC() (C.ocelot_v2_config_t, error) {
 	var raw C.ocelot_v2_config_t
 	if err := checkStatus(C.ocelot_v2_config_init(&raw, C.size_t(unsafe.Sizeof(raw)))); err != nil {
 		return raw, err
 	}
-	raw.profile = C.uint32_t(c.Profile)
-	raw.flags = C.uint32_t(c.Flags)
-	raw.isa_override = C.uint32_t(c.ISAOverride)
-	raw.key_bytes = C.uint32_t(c.KeyBytes)
-	raw.max_keys = C.uint32_t(c.MaxKeys)
-	raw.max_diff = C.uint32_t(c.MaxDiff)
+	raw.profile = C.uint32_t(f.profile)
+	raw.flags = C.uint32_t(f.flags)
+	raw.isa_override = C.uint32_t(f.isaOverride)
+	raw.key_bytes = C.uint32_t(f.keyBytes)
+	raw.max_keys = C.uint32_t(f.maxKeys)
+	raw.max_diff = C.uint32_t(f.maxDiff)
 	for i := 0; i < 16; i++ {
-		raw.session_id[i] = C.uint8_t(c.SessionID[i])
+		raw.session_id[i] = C.uint8_t(f.sessionID[i])
 	}
-	if c.ChannelExporter != nil {
+	if f.hasExporter {
 		raw.exporter_bytes = 32
 		for i := 0; i < 32; i++ {
-			raw.channel_exporter[i] = C.uint8_t(c.ChannelExporter[i])
+			raw.channel_exporter[i] = C.uint8_t(f.exporter[i])
 		}
 	}
 	return raw, nil
+}
+
+func (c V2Config) toC() (C.ocelot_v2_config_t, error) {
+	return c.freeze().toC()
 }
 
 func (c V2Config) EncoderWorkspaceBytes() (int, error) {
@@ -112,6 +138,9 @@ func (c V2Config) EncoderWorkspaceBytes() (int, error) {
 }
 
 func (c V2Config) EncoderMtScratchBytes(numThreads uint32) (int, error) {
+	if numThreads == 0 || numThreads > 1024 {
+		return 0, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
 	raw, err := c.toC()
 	if err != nil {
 		return 0, err
@@ -167,7 +196,8 @@ type V2WireHeader struct {
 func DecodeV2WireHeader(src []byte) (V2WireHeader, error) {
 	var out V2WireHeader
 	var raw C.ocelot_v2_wire_header_t
-	var ptr unsafe.Pointer
+	var dummy byte
+	ptr := unsafe.Pointer(&dummy)
 	if len(src) > 0 {
 		ptr = unsafe.Pointer(&src[0])
 	}
@@ -191,7 +221,7 @@ func DecodeV2WireHeader(src []byte) (V2WireHeader, error) {
 
 // NewV2MtScratch allocates a reusable MT scratch buffer and persistent pthread pool for V2Encoder.
 func NewV2MtScratch(cfg V2Config, maxThreads uint32) (*MtScratch, error) {
-	if maxThreads == 0 {
+	if maxThreads == 0 || maxThreads > 1024 {
 		return nil, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
 	raw, err := cfg.toC()
@@ -214,7 +244,7 @@ type v2EncoderState struct {
 	arena      unsafe.Pointer
 	wsBytes    C.size_t
 	frameBound C.size_t
-	cfg        V2Config
+	cfg        v2FrozenConfig
 	mtScratch  *MtScratch
 	closed     bool
 }
@@ -239,7 +269,7 @@ func (st *v2EncoderState) closeImpl(asyncJoin bool) {
 		st.mtScratch = nil
 	}
 	if st.arena != nil {
-		C.free(st.arena)
+		C.ocelot_go_free_aligned(st.arena)
 		st.arena = nil
 	}
 	st.handle = nil
@@ -262,7 +292,8 @@ type V2Encoder struct {
 
 // NewV2Encoder initializes a 64-byte-aligned OCELOT_2.0 encoder.
 func NewV2Encoder(cfg V2Config) (*V2Encoder, error) {
-	raw, err := cfg.toC()
+	frozen := cfg.freeze()
+	raw, err := frozen.toC()
 	if err != nil {
 		return nil, err
 	}
@@ -273,16 +304,16 @@ func NewV2Encoder(cfg V2Config) (*V2Encoder, error) {
 	if err := checkStatus(C.ocelot_v2_frame_bytes_bound(&raw, &fb)); err != nil {
 		return nil, err
 	}
-	arena := C.ocelot_go_v2_alloc(C.ocelot_workspace_alignment(), ws)
+	arena := C.ocelot_go_alloc_aligned(C.ocelot_workspace_alignment(), ws)
 	if arena == nil {
 		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
 	}
 	var enc *C.ocelot_v2_encoder_t
 	if err := checkStatus(C.ocelot_v2_encoder_init(&raw, arena, ws, &enc)); err != nil {
-		C.free(arena)
+		C.ocelot_go_free_aligned(arena)
 		return nil, err
 	}
-	st := &v2EncoderState{handle: enc, arena: arena, wsBytes: ws, frameBound: fb, cfg: cfg}
+	st := &v2EncoderState{handle: enc, arena: arena, wsBytes: ws, frameBound: fb, cfg: frozen}
 	runtime.SetFinalizer(st, (*v2EncoderState).finalizeAsync)
 	return &V2Encoder{state: st}, nil
 }
@@ -307,7 +338,8 @@ func (e *V2Encoder) Reset(cfg *V2Config) error {
 	if cfg == nil {
 		return checkStatus(C.ocelot_v2_encoder_reset(st.handle, nil))
 	}
-	raw, err := cfg.toC()
+	frozen := cfg.freeze()
+	raw, err := frozen.toC()
 	if err != nil {
 		return err
 	}
@@ -318,7 +350,7 @@ func (e *V2Encoder) Reset(cfg *V2Config) error {
 	if err := checkStatus(C.ocelot_v2_encoder_reset(st.handle, &raw)); err != nil {
 		return err
 	}
-	st.cfg = *cfg
+	st.cfg = frozen
 	st.frameBound = fb
 	return nil
 }
@@ -334,7 +366,7 @@ func (e *V2Encoder) IngestBatch(keys []byte) error {
 	if err := st.ensureOpenLocked(); err != nil {
 		return err
 	}
-	kb := int(st.cfg.KeyBytes)
+	kb := int(st.cfg.keyBytes)
 	if kb <= 0 || len(keys)%kb != 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
@@ -345,11 +377,12 @@ func (e *V2Encoder) IngestBatch(keys []byte) error {
 	return checkStatus(C.ocelot_v2_encoder_ingest_batch(st.handle, unsafe.Pointer(&keys[0]), C.size_t(cnt)))
 }
 
-func (e *V2Encoder) IngestBatchMT(keys []byte, numThreads uint32) error {
-	if e == nil || e.state == nil {
+// IngestBatchMTWithScratch ingests keys across numThreads using caller-provided reusable MtScratch (R1-P2-14).
+func (e *V2Encoder) IngestBatchMTWithScratch(keys []byte, numThreads uint32, scratch *MtScratch) error {
+	if e == nil || e.state == nil || scratch == nil || scratch.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
-	if numThreads == 0 {
+	if numThreads == 0 || numThreads > 1024 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
 	st := e.state
@@ -359,7 +392,61 @@ func (e *V2Encoder) IngestBatchMT(keys []byte, numThreads uint32) error {
 	if err := st.ensureOpenLocked(); err != nil {
 		return err
 	}
-	kb := int(st.cfg.KeyBytes)
+	kb := int(st.cfg.keyBytes)
+	if kb <= 0 || len(keys)%kb != 0 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	sst := scratch.state
+	sst.mu.Lock()
+	defer sst.mu.Unlock()
+	defer runtime.KeepAlive(sst)
+	if sst.closed || (sst.arenaBytes > 0 && sst.arena == nil) {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	raw, err := st.cfg.toC()
+	if err != nil {
+		return err
+	}
+	var need C.size_t
+	if err := checkStatus(C.ocelot_v2_encoder_mt_scratch_bytes(&raw, C.uint32_t(numThreads), &need)); err != nil {
+		return err
+	}
+	if numThreads > 1 && (sst.arenaBytes < need || sst.maxThreads < numThreads) {
+		return StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
+	}
+	cnt := len(keys) / kb
+	if cnt == 0 {
+		return nil
+	}
+	if numThreads == 1 || cnt <= 1 {
+		return checkStatus(C.ocelot_v2_encoder_ingest_batch(st.handle, unsafe.Pointer(&keys[0]), C.size_t(cnt)))
+	}
+	return checkStatus(C.ocelot_go_v2_ingest_batch_mt(
+		st.handle,
+		unsafe.Pointer(&keys[0]),
+		C.size_t(cnt),
+		C.uint32_t(numThreads),
+		sst.pool,
+		sst.arena,
+		sst.arenaBytes,
+	))
+}
+
+func (e *V2Encoder) IngestBatchMT(keys []byte, numThreads uint32) error {
+	if e == nil || e.state == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	if numThreads == 0 || numThreads > 1024 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	st := e.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	defer runtime.KeepAlive(st)
+	if err := st.ensureOpenLocked(); err != nil {
+		return err
+	}
+	kb := int(st.cfg.keyBytes)
 	if kb <= 0 || len(keys)%kb != 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
@@ -449,7 +536,7 @@ func (e *V2Encoder) EmitFlight1(tierHint uint32) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, fb)
+	buf := make([]byte, max(fb, 1))
 	var written C.size_t
 	if err := checkStatus(C.ocelot_v2_encoder_emit_flight1(
 		st.handle, C.uint32_t(tierHint), unsafe.Pointer(&buf[0]), st.frameBound, &written,
@@ -463,9 +550,6 @@ func (e *V2Encoder) Respond(reqFrame []byte) ([]byte, error) {
 	if e == nil || e.state == nil {
 		return nil, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
-	if len(reqFrame) == 0 {
-		return nil, StatusError{Code: int32(C.OCELOT_INCOMPLETE)}
-	}
 	st := e.state
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -477,10 +561,15 @@ func (e *V2Encoder) Respond(reqFrame []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, fb)
+	buf := make([]byte, max(fb, 1))
+	var dummy byte
+	reqPtr := unsafe.Pointer(&dummy)
+	if len(reqFrame) > 0 {
+		reqPtr = unsafe.Pointer(&reqFrame[0])
+	}
 	var written C.size_t
 	if err := checkStatus(C.ocelot_v2_encoder_respond(
-		st.handle, unsafe.Pointer(&reqFrame[0]), C.size_t(len(reqFrame)),
+		st.handle, reqPtr, C.size_t(len(reqFrame)),
 		unsafe.Pointer(&buf[0]), st.frameBound, &written,
 	)); err != nil {
 		return nil, err
@@ -489,46 +578,41 @@ func (e *V2Encoder) Respond(reqFrame []byte) ([]byte, error) {
 }
 
 type v2DecoderState struct {
-	mu           sync.Mutex
-	handle       *C.ocelot_v2_decoder_t
-	arena        unsafe.Pointer
-	wsBytes      C.size_t
-	cfg          V2Config
-	lookupHandle cgo.Handle
-	hasLookup    bool
-	closed       bool
+	inCallback atomic.Bool
+	mu         sync.Mutex
+	handle     *C.ocelot_v2_decoder_t
+	arena      unsafe.Pointer
+	wsBytes    C.size_t
+	cfg        v2FrozenConfig
+	lookupFn   V2LookupFunc
+	closed     bool
 }
 
-func (st *v2DecoderState) clearLookupLocked() {
-	if st.hasLookup {
-		if st.handle != nil {
-			_ = C.ocelot_go_v2_set_lookup(st.handle, 0)
-		}
-		st.lookupHandle.Delete()
-		st.lookupHandle = 0
-		st.hasLookup = false
-	}
-}
-
-func (st *v2DecoderState) close() {
+func (st *v2DecoderState) close() error {
 	if st == nil {
-		return
+		return nil
+	}
+	if st.inCallback.Load() {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	defer runtime.KeepAlive(st)
 	if st.closed {
-		return
+		return nil
 	}
 	st.closed = true
-	st.clearLookupLocked()
+	st.lookupFn = nil
 	if st.arena != nil {
-		C.free(st.arena)
+		C.ocelot_go_free_aligned(st.arena)
 		st.arena = nil
 	}
 	st.handle = nil
 	runtime.SetFinalizer(st, nil)
+	return nil
 }
+
+func (st *v2DecoderState) finalize() { _ = st.close() }
 
 func (st *v2DecoderState) ensureOpenLocked() error {
 	if st.closed || st.handle == nil || st.arena == nil {
@@ -537,14 +621,15 @@ func (st *v2DecoderState) ensureOpenLocked() error {
 	return nil
 }
 
-// V2Decoder owns a 64-byte-aligned OCELOT_2.0 decoder workspace and optional cgo.Handle lookup hook.
+// V2Decoder owns a 64-byte-aligned OCELOT_2.0 decoder workspace and optional Go lookup hook.
 type V2Decoder struct {
 	state *v2DecoderState
 }
 
 // NewV2Decoder initializes a 64-byte-aligned OCELOT_2.0 decoder.
 func NewV2Decoder(cfg V2Config) (*V2Decoder, error) {
-	raw, err := cfg.toC()
+	frozen := cfg.freeze()
+	raw, err := frozen.toC()
 	if err != nil {
 		return nil, err
 	}
@@ -552,29 +637,30 @@ func NewV2Decoder(cfg V2Config) (*V2Decoder, error) {
 	if err := checkStatus(C.ocelot_v2_decoder_workspace_bytes(&raw, &ws)); err != nil {
 		return nil, err
 	}
-	arena := C.ocelot_go_v2_alloc(C.ocelot_workspace_alignment(), ws)
+	arena := C.ocelot_go_alloc_aligned(C.ocelot_workspace_alignment(), ws)
 	if arena == nil {
 		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
 	}
 	var dec *C.ocelot_v2_decoder_t
 	if err := checkStatus(C.ocelot_v2_decoder_init(&raw, arena, ws, &dec)); err != nil {
-		C.free(arena)
+		C.ocelot_go_free_aligned(arena)
 		return nil, err
 	}
-	st := &v2DecoderState{handle: dec, arena: arena, wsBytes: ws, cfg: cfg}
-	runtime.SetFinalizer(st, (*v2DecoderState).close)
+	st := &v2DecoderState{handle: dec, arena: arena, wsBytes: ws, cfg: frozen}
+	runtime.SetFinalizer(st, (*v2DecoderState).finalize)
 	return &V2Decoder{state: st}, nil
 }
 
+// Close releases the native arena (safe and no-op if called during or after closure; ignored if re-entered inside callback).
 func (d *V2Decoder) Close() {
 	if d != nil && d.state != nil {
-		d.state.close()
+		_ = d.state.close()
 	}
 }
 
-// SetLookup installs (or clears when fn == nil) a cold-DB 32-byte key lookup callback for T5C_LOOKUP32.
+// SetLookup installs (or clears when fn == nil) a cold-DB 32-byte key lookup callback strictly for T5C_LOOKUP32.
 func (d *V2Decoder) SetLookup(fn V2LookupFunc) error {
-	if d == nil || d.state == nil {
+	if d == nil || d.state == nil || d.state.inCallback.Load() {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st := d.state
@@ -584,22 +670,19 @@ func (d *V2Decoder) SetLookup(fn V2LookupFunc) error {
 	if err := st.ensureOpenLocked(); err != nil {
 		return err
 	}
-	st.clearLookupLocked()
-	if fn == nil {
-		return checkStatus(C.ocelot_go_v2_set_lookup(st.handle, 0))
+	if st.cfg.profile != V2ProfileT5CLookup32 {
+		return StatusError{Code: int32(C.OCELOT_UNSUPPORTED_PROFILE)}
 	}
-	h := cgo.NewHandle(fn)
-	if err := checkStatus(C.ocelot_go_v2_set_lookup(st.handle, C.uintptr_t(h))); err != nil {
-		h.Delete()
+	if err := checkStatus(C.ocelot_go_v2_set_lookup(st.handle, 0)); err != nil {
 		return err
 	}
-	st.lookupHandle = h
-	st.hasLookup = true
+	st.lookupFn = fn
 	return nil
 }
 
+// Reset resets the decoder, clearing any installed lookup callback on success and preserving it on failure.
 func (d *V2Decoder) Reset(cfg *V2Config) error {
-	if d == nil || d.state == nil {
+	if d == nil || d.state == nil || d.state.inCallback.Load() {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st := d.state
@@ -609,23 +692,28 @@ func (d *V2Decoder) Reset(cfg *V2Config) error {
 	if err := st.ensureOpenLocked(); err != nil {
 		return err
 	}
-	st.clearLookupLocked()
 	if cfg == nil {
-		return checkStatus(C.ocelot_v2_decoder_reset(st.handle, nil))
+		if err := checkStatus(C.ocelot_v2_decoder_reset(st.handle, nil)); err != nil {
+			return err
+		}
+		st.lookupFn = nil
+		return nil
 	}
-	raw, err := cfg.toC()
+	frozen := cfg.freeze()
+	raw, err := frozen.toC()
 	if err != nil {
 		return err
 	}
 	if err := checkStatus(C.ocelot_v2_decoder_reset(st.handle, &raw)); err != nil {
 		return err
 	}
-	st.cfg = *cfg
+	st.cfg = frozen
+	st.lookupFn = nil
 	return nil
 }
 
 func (d *V2Decoder) IngestLocalBatch(keys []byte) error {
-	if d == nil || d.state == nil {
+	if d == nil || d.state == nil || d.state.inCallback.Load() {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st := d.state
@@ -635,7 +723,7 @@ func (d *V2Decoder) IngestLocalBatch(keys []byte) error {
 	if err := st.ensureOpenLocked(); err != nil {
 		return err
 	}
-	kb := int(st.cfg.KeyBytes)
+	kb := int(st.cfg.keyBytes)
 	if kb <= 0 || len(keys)%kb != 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
@@ -649,29 +737,61 @@ func (d *V2Decoder) IngestLocalBatch(keys []byte) error {
 // ProcessFrame ingests an `OC20` frame. It returns `(nil, nil)` when reconciled (`OCELOT_OK`),
 // or `(reqBytes, nil)` when a second flight is required (`OCELOT_NEED_MORE`).
 func (d *V2Decoder) ProcessFrame(remoteFrame []byte) ([]byte, error) {
-	if d == nil || d.state == nil {
+	if d == nil || d.state == nil || d.state.inCallback.Load() {
 		return nil, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
-	}
-	if len(remoteFrame) == 0 {
-		return nil, StatusError{Code: int32(C.OCELOT_INCOMPLETE)}
 	}
 	st := d.state
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	defer runtime.KeepAlive(st)
+
 	if err := st.ensureOpenLocked(); err != nil {
+		st.mu.Unlock()
 		return nil, err
 	}
+
+	var dummy byte
+	frmPtr := unsafe.Pointer(&dummy)
+	if len(remoteFrame) > 0 {
+		frmPtr = unsafe.Pointer(&remoteFrame[0])
+	}
+
+	var op *v2LookupOp
+	var h cgo.Handle
+	hasOp := false
+	if st.lookupFn != nil && st.cfg.profile == V2ProfileT5CLookup32 {
+		op = &v2LookupOp{st: st, fn: st.lookupFn}
+		h = cgo.NewHandle(op)
+		if err := checkStatus(C.ocelot_go_v2_set_lookup(st.handle, C.uintptr_t(h))); err != nil {
+			h.Delete()
+			st.mu.Unlock()
+			return nil, err
+		}
+		hasOp = true
+	}
+
 	var reqBuf [64]byte
 	var reqWr C.size_t
 	rc := C.ocelot_v2_decoder_process_frame(
 		st.handle,
-		unsafe.Pointer(&remoteFrame[0]),
+		frmPtr,
 		C.size_t(len(remoteFrame)),
 		unsafe.Pointer(&reqBuf[0]),
 		C.size_t(len(reqBuf)),
 		&reqWr,
 	)
+
+	if hasOp {
+		_ = C.ocelot_go_v2_set_lookup(st.handle, 0)
+		h.Delete()
+	}
+	st.mu.Unlock()
+
+	if op != nil && op.panicked {
+		panic(op.panicVal)
+	}
+	if op != nil && op.badCandErr != nil {
+		return nil, op.badCandErr
+	}
 	if rc == C.OCELOT_OK {
 		return nil, nil
 	}
@@ -684,7 +804,7 @@ func (d *V2Decoder) ProcessFrame(remoteFrame []byte) ([]byte, error) {
 }
 
 func (d *V2Decoder) DiffCounts() (int, int, error) {
-	if d == nil || d.state == nil {
+	if d == nil || d.state == nil || d.state.inCallback.Load() {
 		return 0, 0, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st := d.state
@@ -710,7 +830,7 @@ func (d *V2Decoder) DiffCounts() (int, int, error) {
 }
 
 func (d *V2Decoder) ExtractDiff() ([]byte, []byte, error) {
-	if d == nil || d.state == nil {
+	if d == nil || d.state == nil || d.state.inCallback.Load() {
 		return nil, nil, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st := d.state
@@ -724,11 +844,11 @@ func (d *V2Decoder) ExtractDiff() ([]byte, []byte, error) {
 	if err := checkStatus(C.ocelot_v2_decoder_diff_counts(st.handle, &nr, &nl)); err != nil {
 		return nil, nil, err
 	}
-	rBytes, err := checkedMulSize(nr, st.cfg.KeyBytes)
+	rBytes, err := checkedMulSize(nr, st.cfg.keyBytes)
 	if err != nil {
 		return nil, nil, err
 	}
-	lBytes, err := checkedMulSize(nl, st.cfg.KeyBytes)
+	lBytes, err := checkedMulSize(nl, st.cfg.keyBytes)
 	if err != nil {
 		return nil, nil, err
 	}
