@@ -1,4 +1,4 @@
-//! Raw C99 FFI bindings to `libocelot` (`OCELOT_1.0` + `OCELOT_2.0`, exact 51 exports).
+//! Raw C99 FFI bindings to `libocelot` (`OCELOT_1.0` + `OCELOT_2.0`, exact 59 exports).
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
@@ -319,7 +319,7 @@ extern "C" {
 
 
 // =========================================================================
-// OCELOT_2.0 (`OC20` / `OR20`) Additive 20-Export C99 ABI
+// OCELOT_2.0 (`OC20` / `OR20`) Additive 28-Export C99 ABI
 // =========================================================================
 
 pub const OCELOT_V2_API_VERSION: u32 = 2;
@@ -333,6 +333,7 @@ pub const OCELOT_V2_WIRE_REQ32_BYTES: usize = 32;
 pub const OCELOT_V2_MAX_DIFF_SMALL: u32 = 996;
 pub const OCELOT_V2_MAX_DIFF_10K: u32 = 10_000;
 pub const OCELOT_V2_TIER_AUTO: u32 = 0xFFFF_FFFF;
+pub const OCELOT_V2_LOOKUP_ERROR: u32 = 0xFFFF_FFFF;
 
 pub type ocelot_v2_profile_t = u32;
 pub const OCELOT_V2_PROFILE_SLPB8: ocelot_v2_profile_t = 0x03;
@@ -541,5 +542,39 @@ extern "C" {
         src: *const c_void,
         src_bytes: usize,
         header_out: *mut ocelot_v2_wire_header_t,
+    ) -> ocelot_status_t;
+
+    // Additive OCELOT_2.0 streaming transport, stateless MT receiver & peel-gate exports (8)
+    pub fn ocelot_burst_interleave32_frame(slot_idx: u32) -> u32;
+    pub fn ocelot_schedule_tx_frame(
+        tx_slot: u32,
+        anchor_dup_slot: u32,
+        use_interleave32: u32,
+    ) -> u32;
+    pub fn ocelot_decoder_has_anchor(decoder: *const ocelot_decoder_t) -> u32;
+    pub fn ocelot_decoder_contiguous_prefix_cells(decoder: *const ocelot_decoder_t) -> u32;
+    pub fn ocelot_decoder_mt_scratch_bytes(
+        config: *const ocelot_config_t,
+        num_threads: u32,
+        bytes_out: *mut usize,
+    ) -> ocelot_status_t;
+    pub fn ocelot_decoder_ingest_local_batch_mt(
+        decoder: *mut ocelot_decoder_t,
+        keys: *const c_void,
+        key_count: usize,
+        num_threads: u32,
+        thread_fn: ocelot_thread_fn_t,
+        pool_ctx: *mut c_void,
+        mt_scratch: *mut c_void,
+        mt_scratch_bytes: usize,
+    ) -> ocelot_status_t;
+    pub fn ocelot_decoder_set_peel_gate(
+        decoder: *mut ocelot_decoder_t,
+        threshold_x100: u32,
+    ) -> ocelot_status_t;
+    pub fn ocelot_decoder_step_peel_gated(
+        decoder: *mut ocelot_decoder_t,
+        pop_budget: u32,
+        force_final_peel: u32,
     ) -> ocelot_status_t;
 }

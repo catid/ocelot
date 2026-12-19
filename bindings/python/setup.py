@@ -1,4 +1,4 @@
-"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot and ocelot/_py_mt (exact 51 OCELOT_1.0 + OCELOT_2.0 exports)."""
+"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot and ocelot/_py_mt (exact 59 OCELOT_1.0 + OCELOT_2.0 exports)."""
 import os
 import pathlib
 import platform
@@ -399,8 +399,10 @@ class BuildOcelotShared(build_ext):
         elif is_arm64:
             if sys.platform == "darwin":
                 common.extend(["-mcpu=generic", "-mtune=apple-m1"])
+            else:
+                common.append("-mno-outline-atomics")
             simd_table = ARM64_SIMD_TUS
-            baseline_flags = ["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"] + ([] if sys.platform == "darwin" else ["-mno-outline-atomics"])
+            baseline_flags = ["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"]
         elif is_wasm:
             simd_table = WASM_SIMD_TUS
             baseline_flags = []

@@ -112,10 +112,16 @@ fn compile_tu(
     for d in extra_defs {
         cmd.arg(format!("-D{d}"));
     }
-    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
-        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
-    {
-        cmd.args(["-mcpu=generic", "-mtune=apple-m1"]);
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+        match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+            Ok("macos") => {
+                cmd.args(["-mcpu=generic", "-mtune=apple-m1"]);
+            }
+            Ok("ios") => {}
+            _ => {
+                cmd.arg("-mno-outline-atomics");
+            }
+        }
     }
     cmd.args(isa_flags);
     cmd.arg(format!("-I{}", inc_dir.display()));
@@ -221,7 +227,6 @@ fn main() {
         "aarch64" if target_os != "macos" && target_os != "ios" => &[
             "-march=armv8-a+nosimd+nocrypto",
             "-mgeneral-regs-only",
-            "-mno-outline-atomics",
         ],
         "aarch64" => &["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"],
         _ => &[],

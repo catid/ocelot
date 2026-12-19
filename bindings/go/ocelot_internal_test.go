@@ -3,6 +3,7 @@ package ocelot
 import (
 	"bytes"
 	"encoding/binary"
+	"runtime/cgo"
 	"testing"
 )
 
@@ -187,5 +188,24 @@ func TestMtPersistentWorkerPoolReuseAndZeroAllocs(t *testing.T) {
 	}
 	if cachedDispatches < 20 {
 		t.Fatalf("expected >= 20 cached MT dispatches, got %d", cachedDispatches)
+	}
+}
+
+func TestR2P214TrampolineInvalidHandleRecovery(t *testing.T) {
+	// Zero handle returns OCELOT_V2_LOOKUP_ERROR without panic.
+	if got := callV2TrampolineForTest(0, 42); got != V2LookupError {
+		t.Fatalf("handle 0 returned %d, want %d", got, V2LookupError)
+	}
+	// Retired nonzero cgo.Handle triggers panic inside cgo.Handle.Value(), which MUST be caught at trampoline entry!
+	h := cgo.NewHandle(12345)
+	h.Delete()
+	if got := callV2TrampolineForTest(uintptr(h), 42); got != V2LookupError {
+		t.Fatalf("deleted handle returned %d, want %d", got, V2LookupError)
+	}
+	// Valid cgo.Handle holding wrong type returns OCELOT_V2_LOOKUP_ERROR cleanly.
+	hWrong := cgo.NewHandle("wrong_type")
+	defer hWrong.Delete()
+	if got := callV2TrampolineForTest(uintptr(hWrong), 42); got != V2LookupError {
+		t.Fatalf("wrong-type handle returned %d, want %d", got, V2LookupError)
 	}
 }

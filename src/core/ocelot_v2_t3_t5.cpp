@@ -15,17 +15,79 @@ namespace ocelot {
  * 1. Arena Local Key Hash Index (`max_keys > 0` for T3 & T5C)
  * ========================================================================== */
 
+static OCELOT_V2_FORCEINLINE uint64_t v2_full_hash_32b(const uint8_t key32[32]) noexcept {
+    const uint64_t w0 = core_load_le64(key32 + 0u);
+    const uint64_t w1 = core_load_le64(key32 + 8u);
+    const uint64_t w2 = core_load_le64(key32 + 16u);
+    const uint64_t w3 = core_load_le64(key32 + 24u);
+    return v2_mix64(w0 ^ v2_mix64(w1 + 0x9E3779B97F4A7C15ULL) ^
+                    v2_mix64(w2 + 0xBF58476D1CE4E5B9ULL) ^
+                    v2_mix64(w3 + 0x94D049BB133111EBULL));
+}
+
+static OCELOT_V2_FORCEINLINE void v2_ht_link_prefix(
+    V2LocalKeyHt& ht, uint32_t slot, uint64_t tag) noexcept
+{
+    const uint32_t b = static_cast<uint32_t>(v2_mix64(tag)) & ht.mask;
+    const uint32_t old_head = ht.prefix_head[b];
+    ht.prefix_prev[slot] = V2LocalKeyHt::kNilSlot;
+    ht.prefix_next[slot] = old_head;
+    if (old_head != V2LocalKeyHt::kNilSlot) {
+        ht.prefix_prev[old_head] = slot;
+    }
+    ht.prefix_head[b] = slot;
+}
+
+static OCELOT_V2_FORCEINLINE void v2_ht_unlink_prefix(
+    V2LocalKeyHt& ht, uint32_t slot, uint64_t tag) noexcept
+{
+    const uint32_t b = static_cast<uint32_t>(v2_mix64(tag)) & ht.mask;
+    const uint32_t prv = ht.prefix_prev[slot];
+    const uint32_t nxt = ht.prefix_next[slot];
+    if (prv != V2LocalKeyHt::kNilSlot) {
+        ht.prefix_next[prv] = nxt;
+    } else {
+        ht.prefix_head[b] = nxt;
+    }
+    if (nxt != V2LocalKeyHt::kNilSlot) {
+        ht.prefix_prev[nxt] = prv;
+    }
+    ht.prefix_prev[slot] = V2LocalKeyHt::kNilSlot;
+    ht.prefix_next[slot] = V2LocalKeyHt::kNilSlot;
+}
+
+static OCELOT_V2_FORCEINLINE void v2_ht_relocate_prefix_node(
+    V2LocalKeyHt& ht, uint32_t old_slot, uint32_t new_slot, uint64_t tag) noexcept
+{
+    const uint32_t b = static_cast<uint32_t>(v2_mix64(tag)) & ht.mask;
+    const uint32_t prv = ht.prefix_prev[old_slot];
+    const uint32_t nxt = ht.prefix_next[old_slot];
+    ht.prefix_prev[new_slot] = prv;
+    ht.prefix_next[new_slot] = nxt;
+    if (prv != V2LocalKeyHt::kNilSlot) {
+        ht.prefix_next[prv] = new_slot;
+    } else {
+        ht.prefix_head[b] = new_slot;
+    }
+    if (nxt != V2LocalKeyHt::kNilSlot) {
+        ht.prefix_prev[nxt] = new_slot;
+    }
+    ht.prefix_prev[old_slot] = V2LocalKeyHt::kNilSlot;
+    ht.prefix_next[old_slot] = V2LocalKeyHt::kNilSlot;
+}
+
 void V2LocalKeyHt::clear() noexcept {
     count = 0u;
-    if (tags && cap > 0u) {
-        memset(tags, 0, static_cast<size_t>(cap) * sizeof(uint64_t));
+    if (cap > 0u) {
+        if (tags) memset(tags, 0, static_cast<size_t>(cap) * sizeof(uint64_t));
+        if (prefix_head) memset(prefix_head, 0xFF, static_cast<size_t>(cap) * sizeof(uint32_t));
     }
 }
 
 bool V2LocalKeyHt::contains_8b(uint64_t loc46, uint64_t key64) const noexcept {
     if (cap == 0u || !tags || !vals) return false;
     const uint64_t tag = loc46 | 1ULL;
-    uint32_t slot = static_cast<uint32_t>(v2_mix64(tag)) & mask;
+    uint32_t slot = static_cast<uint32_t>(v2_mix64(key64)) & mask;
     for (uint32_t probe = 0u; probe < cap; ++probe) {
         const uint64_t cur = tags[slot];
         if (cur == 0ULL) return false;
@@ -38,15 +100,16 @@ bool V2LocalKeyHt::contains_8b(uint64_t loc46, uint64_t key64) const noexcept {
 }
 
 V2HtInsertStatus V2LocalKeyHt::insert_8b(uint64_t loc46, uint64_t key64) noexcept {
-    if (cap == 0u || !tags || !vals) return V2HtInsertStatus::kFull;
+    if (cap == 0u || !tags || !vals || !prefix_head || !prefix_prev || !prefix_next) return V2HtInsertStatus::kFull;
     const uint64_t tag = loc46 | 1ULL;
-    uint32_t slot = static_cast<uint32_t>(v2_mix64(tag)) & mask;
+    uint32_t slot = static_cast<uint32_t>(v2_mix64(key64)) & mask;
     for (uint32_t probe = 0u; probe < cap; ++probe) {
         const uint64_t cur = tags[slot];
         if (cur == 0ULL) {
             if (count >= max_keys) return V2HtInsertStatus::kFull;
             tags[slot] = tag;
             core_store_le64(vals + static_cast<size_t>(slot) * 8u, key64);
+            v2_ht_link_prefix(*this, slot, tag);
             ++count;
             return V2HtInsertStatus::kInserted;
         }
@@ -58,29 +121,58 @@ V2HtInsertStatus V2LocalKeyHt::insert_8b(uint64_t loc46, uint64_t key64) noexcep
     return V2HtInsertStatus::kFull;
 }
 
-uint32_t V2LocalKeyHt::lookup_8b(uint64_t loc46, uint64_t out_keys[8], uint32_t max_out) const noexcept {
-    if (cap == 0u || !tags || !vals || max_out == 0u) return 0u;
+bool V2LocalKeyHt::remove_8b(uint64_t loc46, uint64_t key64) noexcept {
+    if (cap == 0u || !tags || !vals || !prefix_head || !prefix_prev || !prefix_next) return false;
     const uint64_t tag = loc46 | 1ULL;
-    uint32_t slot = static_cast<uint32_t>(v2_mix64(tag)) & mask;
-    uint32_t found = 0u;
+    uint32_t slot = static_cast<uint32_t>(v2_mix64(key64)) & mask;
     for (uint32_t probe = 0u; probe < cap; ++probe) {
         const uint64_t cur = tags[slot];
-        if (cur == 0ULL) break;
-        if (cur == tag) {
-            if (found < max_out) {
-                out_keys[found] = core_load_le64(vals + static_cast<size_t>(slot) * 8u);
+        if (cur == 0ULL) return false;
+        if (cur == tag && core_load_le64(vals + static_cast<size_t>(slot) * 8u) == key64) {
+            v2_ht_unlink_prefix(*this, slot, cur);
+            --count;
+            uint32_t empty = slot;
+            uint32_t scan = (empty + 1u) & mask;
+            for (uint32_t step = 0u; step < cap && tags[scan] != 0ULL; ++step) {
+                const uint64_t scan_tag = tags[scan];
+                const uint64_t scan_key = core_load_le64(vals + static_cast<size_t>(scan) * 8u);
+                const uint32_t home = static_cast<uint32_t>(v2_mix64(scan_key)) & mask;
+                if (((empty - home) & mask) < ((scan - home) & mask)) {
+                    tags[empty] = scan_tag;
+                    core_store_le64(vals + static_cast<size_t>(empty) * 8u, scan_key);
+                    v2_ht_relocate_prefix_node(*this, scan, empty, scan_tag);
+                    empty = scan;
+                }
+                scan = (scan + 1u) & mask;
             }
-            ++found;
+            tags[empty] = 0ULL;
+            return true;
         }
         slot = (slot + 1u) & mask;
     }
-    return (found < max_out) ? found : max_out;
+    return false;
+}
+
+uint32_t V2LocalKeyHt::lookup_8b(uint64_t loc46, uint64_t out_keys[8], uint32_t max_out) const noexcept {
+    if (cap == 0u || !tags || !vals || !prefix_head || !prefix_next || max_out == 0u) return 0u;
+    const uint64_t tag = loc46 | 1ULL;
+    const uint32_t b = static_cast<uint32_t>(v2_mix64(tag)) & mask;
+    uint32_t found = 0u;
+    uint32_t cur_slot = prefix_head[b];
+    for (uint32_t guard = 0u; cur_slot != kNilSlot && guard < cap; ++guard) {
+        if (tags[cur_slot] == tag) {
+            out_keys[found++] = core_load_le64(vals + static_cast<size_t>(cur_slot) * 8u);
+            if (found >= max_out) break;
+        }
+        cur_slot = prefix_next[cur_slot];
+    }
+    return found;
 }
 
 bool V2LocalKeyHt::contains_32b(uint64_t h0, const uint8_t key32[32]) const noexcept {
     if (cap == 0u || !tags || !vals) return false;
     const uint64_t tag = (h0 >> 1u) | (1ULL << 63u);
-    uint32_t slot = static_cast<uint32_t>(v2_mix64(h0)) & mask;
+    uint32_t slot = static_cast<uint32_t>(v2_full_hash_32b(key32)) & mask;
     for (uint32_t probe = 0u; probe < cap; ++probe) {
         const uint64_t cur = tags[slot];
         if (cur == 0ULL) return false;
@@ -94,9 +186,9 @@ bool V2LocalKeyHt::contains_32b(uint64_t h0, const uint8_t key32[32]) const noex
 }
 
 V2HtInsertStatus V2LocalKeyHt::insert_32b(uint64_t h0, const uint8_t key32[32]) noexcept {
-    if (cap == 0u || !tags || !vals) return V2HtInsertStatus::kFull;
+    if (cap == 0u || !tags || !vals || !prefix_head || !prefix_prev || !prefix_next) return V2HtInsertStatus::kFull;
     const uint64_t tag = (h0 >> 1u) | (1ULL << 63u);
-    uint32_t slot = static_cast<uint32_t>(v2_mix64(h0)) & mask;
+    uint32_t slot = static_cast<uint32_t>(v2_full_hash_32b(key32)) & mask;
     for (uint32_t probe = 0u; probe < cap; ++probe) {
         const uint64_t cur = tags[slot];
         uint8_t* vp = vals + static_cast<size_t>(slot) * 32u;
@@ -104,6 +196,7 @@ V2HtInsertStatus V2LocalKeyHt::insert_32b(uint64_t h0, const uint8_t key32[32]) 
             if (count >= max_keys) return V2HtInsertStatus::kFull;
             tags[slot] = tag;
             memcpy(vp, key32, 32u);
+            v2_ht_link_prefix(*this, slot, tag);
             ++count;
             return V2HtInsertStatus::kInserted;
         }
@@ -115,33 +208,65 @@ V2HtInsertStatus V2LocalKeyHt::insert_32b(uint64_t h0, const uint8_t key32[32]) 
     return V2HtInsertStatus::kFull;
 }
 
-uint32_t V2LocalKeyHt::lookup_32b(uint64_t h0, uint8_t* out_keys32, uint32_t max_out) const noexcept {
-    if (cap == 0u || !tags || !vals || max_out == 0u) return 0u;
+bool V2LocalKeyHt::remove_32b(uint64_t h0, const uint8_t key32[32]) noexcept {
+    if (cap == 0u || !tags || !vals || !prefix_head || !prefix_prev || !prefix_next) return false;
     const uint64_t tag = (h0 >> 1u) | (1ULL << 63u);
-    uint32_t slot = static_cast<uint32_t>(v2_mix64(h0)) & mask;
-    uint32_t found = 0u;
+    uint32_t slot = static_cast<uint32_t>(v2_full_hash_32b(key32)) & mask;
     for (uint32_t probe = 0u; probe < cap; ++probe) {
         const uint64_t cur = tags[slot];
-        if (cur == 0ULL) break;
+        if (cur == 0ULL) return false;
         const uint8_t* vp = vals + static_cast<size_t>(slot) * 32u;
-        if (cur == tag && core_load_le64(vp) == h0) {
-            if (found < max_out) {
-                memcpy(out_keys32 + static_cast<size_t>(found) * 32u, vp, 32u);
+        if (cur == tag && memcmp(vp, key32, 32u) == 0) {
+            v2_ht_unlink_prefix(*this, slot, cur);
+            --count;
+            uint32_t empty = slot;
+            uint32_t scan = (empty + 1u) & mask;
+            for (uint32_t step = 0u; step < cap && tags[scan] != 0ULL; ++step) {
+                const uint64_t scan_tag = tags[scan];
+                const uint8_t* scan_vp = vals + static_cast<size_t>(scan) * 32u;
+                const uint32_t home = static_cast<uint32_t>(v2_full_hash_32b(scan_vp)) & mask;
+                if (((empty - home) & mask) < ((scan - home) & mask)) {
+                    tags[empty] = scan_tag;
+                    memcpy(vals + static_cast<size_t>(empty) * 32u, scan_vp, 32u);
+                    v2_ht_relocate_prefix_node(*this, scan, empty, scan_tag);
+                    empty = scan;
+                }
+                scan = (scan + 1u) & mask;
             }
-            ++found;
+            tags[empty] = 0ULL;
+            return true;
         }
         slot = (slot + 1u) & mask;
     }
-    return (found < max_out) ? found : max_out;
+    return false;
+}
+
+uint32_t V2LocalKeyHt::lookup_32b(uint64_t h0, uint8_t* out_keys32, uint32_t max_out) const noexcept {
+    if (cap == 0u || !tags || !vals || !prefix_head || !prefix_next || max_out == 0u) return 0u;
+    const uint64_t tag = (h0 >> 1u) | (1ULL << 63u);
+    const uint32_t b = static_cast<uint32_t>(v2_mix64(tag)) & mask;
+    uint32_t found = 0u;
+    uint32_t cur_slot = prefix_head[b];
+    for (uint32_t guard = 0u; cur_slot != kNilSlot && guard < cap; ++guard) {
+        const uint8_t* vp = vals + static_cast<size_t>(cur_slot) * 32u;
+        if (tags[cur_slot] == tag && core_load_le64(vp) == h0) {
+            memcpy(out_keys32 + static_cast<size_t>(found) * 32u, vp, 32u);
+            ++found;
+            if (found >= max_out) break;
+        }
+        cur_slot = prefix_next[cur_slot];
+    }
+    return found;
 }
 
 /* ==========================================================================
- * 2. T3 & T5 Sketch Maintenance, Portable LE Bit-Packing & GF(2^192) Anchor
+ * 2. T3 & T5 Sketch Maintenance, Portable LE Bit-Packing & 96 B GF(2^192) Anchor
  * ========================================================================== */
 
 namespace {
 
 static constexpr size_t kMaxEmbeddedSlpb8Bytes = 114688u;
+static constexpr size_t kT5CAnchorWireBytes    = 96u;
 
 static inline bool v2_dvtc_eq(const V2DualVtc& a, const V2DualVtc& b) noexcept {
     return a.lo == b.lo && a.hi == b.hi && a.g32 == b.g32 && a.cnt == b.cnt;
@@ -176,22 +301,6 @@ static inline uint64_t v2_t3_loc46_pay18_to_key(uint64_t loc46, uint32_t pay18, 
     return (static_cast<uint64_t>(R) << 32u) | static_cast<uint64_t>(L);
 }
 
-static inline uint64_t v2_t3_loc46_to_stage_a_pre(
-    const OcelotKernelTable* kt,
-    const OcelotV2PrpCtx* prp,
-    uint64_t loc46,
-    bool mode_10k) noexcept
-{
-    const uint64_t raw46 = loc46 >> 1u;
-    const uint64_t y_loc = mode_10k
-        ? (((raw46 >> 26u) << 44u) | (raw46 & ((1ULL << 26u) - 1ULL)))
-        : (((raw46 >> 30u) << 48u) | (raw46 & ((1ULL << 30u) - 1ULL)));
-    uint8_t in_b[8], out_b[8];
-    core_store_le64(in_b, y_loc);
-    kt->v2_feistel_vtc_batch(prp, in_b, 1u, OCELOT_V2_PRP_INV8_VTC, out_b, nullptr, nullptr, nullptr, 1);
-    return core_load_le64(out_b);
-}
-
 static inline uint64_t v2_t3_stage_a_pre_to_loc46(
     const OcelotKernelTable* kt,
     const OcelotV2PrpCtx* prp,
@@ -206,6 +315,27 @@ static inline uint64_t v2_t3_stage_a_pre_to_loc46(
         ? (((y_loc >> 44u) << 26u) | (y_loc & ((1ULL << 26u) - 1ULL)))
         : (((y_loc >> 48u) << 30u) | (y_loc & ((1ULL << 30u) - 1ULL)));
     return (raw46 << 1u) | 1ULL;
+}
+
+static void v2_accum_vtc8_u64_array(
+    const OcelotKernelTable* kt,
+    const OcelotV2PrpCtx* prp,
+    const uint64_t* keys,
+    size_t count,
+    V2DualVtc& io_vtc,
+    int32_t sign) noexcept
+{
+    uint8_t le_buf[64u * 8u];
+    for (size_t base = 0u; base < count; base += 64u) {
+        const size_t n = (count - base < 64u) ? (count - base) : 64u;
+        for (size_t i = 0u; i < n; ++i) {
+            core_store_le64(le_buf + i * 8u, keys[base + i]);
+        }
+        kt->v2_feistel_vtc_batch(prp, le_buf, n, OCELOT_V2_PRP_FWD8_VTC, nullptr,
+                                 &io_vtc.lo, &io_vtc.hi, &io_vtc.g32, sign);
+    }
+    if (sign >= 0) io_vtc.cnt += static_cast<int64_t>(count);
+    else           io_vtc.cnt -= static_cast<int64_t>(count);
 }
 
 static size_t v2_pack_bits_u64(uint8_t* dst, const uint64_t* src, uint32_t count, uint32_t bits) noexcept {
@@ -267,6 +397,7 @@ static inline bool v2_gf192_is_zero(const V2Gf192& a) noexcept {
     return (a.w[0] | a.w[1] | a.w[2]) == 0ULL;
 }
 
+/* Extension field F_{2^192} = F_{2^64}[u] / (u^3 + u + 1) over F_{2^64} (0x1B) */
 static inline V2Gf192 v2_gf192_mul(const V2Gf192& a, const V2Gf192& b) noexcept {
     const uint64_t c0 = gf64_mul(a.w[0], b.w[0]);
     const uint64_t c1 = gf64_mul(a.w[0], b.w[1]) ^ gf64_mul(a.w[1], b.w[0]);
@@ -321,7 +452,9 @@ static bool v2_gf192_solve_pair3(
     const V2Gf192 U{{u0, u1, u2}};
     out_p1 = v2_gf192_mul(s1, U);
     out_p2 = v2_gf192_xor(out_p1, s1);
-    return !v2_gf192_is_zero(v2_gf192_xor(out_p1, out_p2));
+    if (v2_gf192_is_zero(v2_gf192_xor(out_p1, out_p2))) return false;
+    const V2Gf192 chk_s3 = v2_gf192_xor(v2_gf192_cube(out_p1), v2_gf192_cube(out_p2));
+    return v2_gf192_is_zero(v2_gf192_xor(chk_s3, s3));
 }
 
 static inline uint64_t v2_t5c_tail_phi(uint64_t kseed, uint64_t w1, uint64_t w2, uint64_t w3) noexcept {
@@ -349,20 +482,66 @@ static inline void v2_t5c_anchor_acc_key(
     anc.cubic_z[0] ^= c3.w[0];
     anc.cubic_z[1] ^= c3.w[1];
     anc.cubic_z[2] ^= c3.w[2];
-    anc.lh_sum ^= out_lh;
+    anc.lh_s1[0]   ^= gf64_mul(h0, w1);
+    anc.lh_s1[1]   ^= gf64_mul(h0, w2);
+    anc.lh_s1[2]   ^= gf64_mul(h0, w3);
+    anc.lh_s3[0]   ^= gf64_mul(h0, c3.w[0]);
+    anc.lh_s3[1]   ^= gf64_mul(h0, c3.w[1]);
+    anc.lh_s3[2]   ^= gf64_mul(h0, c3.w[2]);
 }
 
-static inline void v2_pack_t5c_anchor56(const V2T5CAnchor& anc, uint8_t dst[56]) noexcept {
+static inline bool v2_t5c_anchor_is_zero(const V2T5CAnchor& anc) noexcept {
+    uint64_t acc = 0ULL;
+    for (unsigned c = 0u; c < 3u; ++c) {
+        acc |= anc.xor_tail[c] | anc.cubic_z[c] | anc.lh_s1[c] | anc.lh_s3[c];
+    }
+    return acc == 0ULL;
+}
+
+static bool v2_t5c_anchor_recover_h0(const V2T5CAnchor& anc, uint64_t& out_h0) noexcept {
+    bool have = false;
+    uint64_t cand = 0ULL;
+    for (unsigned c = 0u; c < 3u; ++c) {
+        if (anc.xor_tail[c] != 0ULL) {
+            cand = gf64_mul(anc.lh_s1[c], gf64_inv(anc.xor_tail[c]));
+            have = true;
+            break;
+        }
+    }
+    if (!have) {
+        for (unsigned c = 0u; c < 3u; ++c) {
+            if (anc.cubic_z[c] != 0ULL) {
+                cand = gf64_mul(anc.lh_s3[c], gf64_inv(anc.cubic_z[c]));
+                have = true;
+                break;
+            }
+        }
+    }
+    if (!have) return false;
+    for (unsigned c = 0u; c < 3u; ++c) {
+        if (gf64_mul(cand, anc.xor_tail[c]) != anc.lh_s1[c]) return false;
+        if (gf64_mul(cand, anc.cubic_z[c])  != anc.lh_s3[c]) return false;
+    }
+    out_h0 = cand;
+    return true;
+}
+
+static inline void v2_pack_t5c_anchor96(const V2T5CAnchor& anc, uint8_t dst[96]) noexcept {
     core_store_le64(dst + 0u,  anc.xor_tail[0]);
     core_store_le64(dst + 8u,  anc.xor_tail[1]);
     core_store_le64(dst + 16u, anc.xor_tail[2]);
     core_store_le64(dst + 24u, anc.cubic_z[0]);
     core_store_le64(dst + 32u, anc.cubic_z[1]);
     core_store_le64(dst + 40u, anc.cubic_z[2]);
-    core_store_le64(dst + 48u, anc.lh_sum);
+    core_store_le64(dst + 48u, anc.lh_s1[0]);
+    core_store_le64(dst + 56u, anc.lh_s1[1]);
+    core_store_le64(dst + 64u, anc.lh_s1[2]);
+    core_store_le64(dst + 72u, anc.lh_s3[0]);
+    core_store_le64(dst + 80u, anc.lh_s3[1]);
+    core_store_le64(dst + 88u, anc.lh_s3[2]);
 }
 
-static inline V2T5CAnchor v2_unpack_diff_t5c_anchor56(const uint8_t src[56], const V2T5CAnchor& loc) noexcept {
+static inline V2T5CAnchor v2_unpack_diff_t5c_anchor96(const uint8_t src[96], const V2T5CAnchor& loc) noexcept {
     V2T5CAnchor d{};
     d.xor_tail[0] = core_load_le64(src + 0u)  ^ loc.xor_tail[0];
     d.xor_tail[1] = core_load_le64(src + 8u)  ^ loc.xor_tail[1];
@@ -370,61 +549,13 @@ static inline V2T5CAnchor v2_unpack_diff_t5c_anchor56(const uint8_t src[56], con
     d.cubic_z[0]  = core_load_le64(src + 24u) ^ loc.cubic_z[0];
     d.cubic_z[1]  = core_load_le64(src + 32u) ^ loc.cubic_z[1];
     d.cubic_z[2]  = core_load_le64(src + 40u) ^ loc.cubic_z[2];
-    d.lh_sum      = core_load_le64(src + 48u) ^ loc.lh_sum;
+    d.lh_s1[0]    = core_load_le64(src + 48u) ^ loc.lh_s1[0];
+    d.lh_s1[1]    = core_load_le64(src + 56u) ^ loc.lh_s1[1];
+    d.lh_s1[2]    = core_load_le64(src + 64u) ^ loc.lh_s1[2];
+    d.lh_s3[0]    = core_load_le64(src + 72u) ^ loc.lh_s3[0];
+    d.lh_s3[1]    = core_load_le64(src + 80u) ^ loc.lh_s3[1];
+    d.lh_s3[2]    = core_load_le64(src + 88u) ^ loc.lh_s3[2];
     return d;
-}
-
-static void v2_flush_pay24_bins(
-    const OcelotKernelTable* kt,
-    const V2Pay24 bins[256],
-    V2Pay24* heavy_io,
-    int32_t H_rows) noexcept
-{
-    for (uint32_t b = 0u; b < 232u; ++b) {
-        if ((bins[b].w[0] | bins[b].w[1] | bins[b].w[2]) == 0ULL) continue;
-        uint8_t src24[24];
-        core_store_le64(src24 + 0u,  bins[b].w[0]);
-        core_store_le64(src24 + 8u,  bins[b].w[1]);
-        core_store_le64(src24 + 16u, bins[b].w[2]);
-        for (int32_t r = 0; r < H_rows; ++r) {
-            uint8_t dst24[24];
-            core_store_le64(dst24 + 0u,  heavy_io[r].w[0]);
-            core_store_le64(dst24 + 8u,  heavy_io[r].w[1]);
-            core_store_le64(dst24 + 16u, heavy_io[r].w[2]);
-            kt->v2_gf256_mul_xor_batch(kV2T5AFlushMat.M[b][r], src24, dst24, 24u);
-            heavy_io[r].w[0] = core_load_le64(dst24 + 0u);
-            heavy_io[r].w[1] = core_load_le64(dst24 + 8u);
-            heavy_io[r].w[2] = core_load_le64(dst24 + 16u);
-        }
-    }
-}
-
-static void v2_scale_pay24_gf256(const OcelotKernelTable* kt, V2Pay24& p, uint8_t c) noexcept {
-    if (c == 1u) return;
-    if (c == 0u) { p.w[0] = p.w[1] = p.w[2] = 0ULL; return; }
-    uint8_t src24[24], dst24[24] = {};
-    core_store_le64(src24 + 0u,  p.w[0]);
-    core_store_le64(src24 + 8u,  p.w[1]);
-    core_store_le64(src24 + 16u, p.w[2]);
-    kt->v2_gf256_mul_xor_batch(c, src24, dst24, 24u);
-    p.w[0] = core_load_le64(dst24 + 0u);
-    p.w[1] = core_load_le64(dst24 + 8u);
-    p.w[2] = core_load_le64(dst24 + 16u);
-}
-
-static void v2_fmadd_pay24_gf256(const OcelotKernelTable* kt, V2Pay24& dst, const V2Pay24& src, uint8_t c) noexcept {
-    if (c == 0u) return;
-    uint8_t src24[24], dst24[24];
-    core_store_le64(src24 + 0u,  src.w[0]);
-    core_store_le64(src24 + 8u,  src.w[1]);
-    core_store_le64(src24 + 16u, src.w[2]);
-    core_store_le64(dst24 + 0u,  dst.w[0]);
-    core_store_le64(dst24 + 8u,  dst.w[1]);
-    core_store_le64(dst24 + 16u, dst.w[2]);
-    kt->v2_gf256_mul_xor_batch(c, src24, dst24, 24u);
-    dst.w[0] = core_load_le64(dst24 + 0u);
-    dst.w[1] = core_load_le64(dst24 + 8u);
-    dst.w[2] = core_load_le64(dst24 + 16u);
 }
 
 } // namespace
@@ -435,28 +566,7 @@ void V2T3Sketch::clear() noexcept {
     heal_s1 = 0ULL;
     heal_s3 = 0ULL;
     if (pay_band && R_pay > 0u) memset(pay_band, 0, static_cast<size_t>(R_pay) * sizeof(uint32_t));
-    memset(pay_bins, 0, sizeof(pay_bins));
     memset(pay_heavy, 0, sizeof(pay_heavy));
-    finalized = false;
-}
-
-void V2T3Sketch::finalize_heavy(const OcelotKernelTable* kt) noexcept {
-    if (finalized) return;
-    memset(pay_heavy, 0, sizeof(pay_heavy));
-    if (R_pay > 0u && H_pay > 0) {
-        for (uint32_t b = 0u; b < 232u; ++b) {
-            if (pay_bins[b] == 0u) continue;
-            uint8_t src3[3];
-            v2_store_le24(src3, pay_bins[b]);
-            for (int32_t r = 0; r < H_pay; ++r) {
-                uint8_t dst3[3];
-                v2_store_le24(dst3, pay_heavy[r]);
-                kt->v2_gf256_mul_xor_batch(kV2T5AFlushMat.M[b][r], src3, dst3, 3u);
-                pay_heavy[r] = v2_load_le24(dst3);
-            }
-        }
-    }
-    finalized = true;
 }
 
 void V2T3Sketch::merge_from(const V2T3Sketch& o) noexcept {
@@ -465,8 +575,7 @@ void V2T3Sketch::merge_from(const V2T3Sketch& o) noexcept {
     heal_s1 ^= o.heal_s1;
     heal_s3 ^= o.heal_s3;
     for (uint32_t r = 0u; r < R_pay; ++r) pay_band[r] ^= o.pay_band[r];
-    for (uint32_t b = 0u; b < 232u; ++b) pay_bins[b] ^= o.pay_bins[b];
-    finalized = false;
+    for (unsigned h = 0u; h < 24u; ++h) pay_heavy[h] ^= o.pay_heavy[h];
 }
 
 void V2T5Sketch::clear() noexcept {
@@ -474,18 +583,7 @@ void V2T5Sketch::clear() noexcept {
     full_vtc32.clear();
     t5c_anchor.clear();
     if (band_y && R_band > 0u) memset(band_y, 0, static_cast<size_t>(R_band) * sizeof(V2Pay24));
-    memset(bins, 0, sizeof(bins));
     memset(heavy, 0, sizeof(heavy));
-    finalized = false;
-}
-
-void V2T5Sketch::finalize_heavy(const OcelotKernelTable* kt) noexcept {
-    if (finalized) return;
-    memset(heavy, 0, sizeof(heavy));
-    if (R_band > 0u && H_rows > 0) {
-        v2_flush_pay24_bins(kt, bins, heavy, H_rows);
-    }
-    finalized = true;
 }
 
 void V2T5Sketch::merge_from(const V2T5Sketch& o) noexcept {
@@ -493,8 +591,7 @@ void V2T5Sketch::merge_from(const V2T5Sketch& o) noexcept {
     full_vtc32.merge_add(o.full_vtc32);
     t5c_anchor.xor_from(o.t5c_anchor);
     for (uint32_t r = 0u; r < R_band; ++r) v2_xor_pay24(band_y[r], o.band_y[r]);
-    for (uint32_t b = 0u; b < 232u; ++b) v2_xor_pay24(bins[b], o.bins[b]);
-    finalized = false;
+    for (unsigned h = 0u; h < 24u; ++h) v2_xor_pay24(heavy[h], o.heavy[h]);
 }
 
 void v2_t5_hash_w96(
@@ -566,19 +663,19 @@ void v2_t5_plan_exact_band(uint32_t n_unk, uint32_t R_full, uint32_t& out_R_send
         out_H_send = 0u;
         return;
     }
+    /* Always transmit all 24 GF(2^64) Vandermonde heavy rows when n_unk > 0 (R2-P0-03, R2-P0-04) */
+    out_H_send = 24u;
     if (n_unk <= 132u) {
         uint32_t r1 = n_unk + 28u;
         if (r1 < 36u)  r1 = 36u;
         if (r1 > 160u) r1 = 160u;
         out_R_send = (r1 < R_full) ? r1 : R_full;
-        out_H_send = 12u;
         return;
     }
     if (n_unk <= 460u) {
         uint32_t rs = n_unk + 36u;
         if (rs > 512u) rs = 512u;
         out_R_send = (rs < R_full) ? rs : R_full;
-        out_H_send = 24u;
         return;
     }
     if (R_full == 10800u) {
@@ -586,7 +683,6 @@ void v2_t5_plan_exact_band(uint32_t n_unk, uint32_t R_full, uint32_t& out_R_send
             540u, 600u, 675u, 720u, 900u, 1080u,
             1200u, 1350u, 1800u, 2160u, 2700u, 3600u, 5400u, 10800u
         };
-        out_H_send = 24u;
         const uint32_t need = n_unk + (n_unk / 20u) + 48u;
         out_R_send = 10800u;
         for (unsigned i = 0u; i < 14u; ++i) {
@@ -597,13 +693,11 @@ void v2_t5_plan_exact_band(uint32_t n_unk, uint32_t R_full, uint32_t& out_R_send
         }
         return;
     }
-    /* For R_full <= 1024 and n_unk > 460, send full unfolded R_full (exact divisor, W < 96) + 24 Cauchy rows */
-    out_H_send = 24u;
     out_R_send = R_full;
 }
 
 /* ==========================================================================
- * 3. Universal Cyclic Minimum-Cut + Cauchy Solver & GF(2) Nullspace Extractor
+ * 3. Universal Cyclic Minimum-Cut + GF(2^64) Vandermonde Solver & Annihilator
  * ========================================================================== */
 
 namespace {
@@ -613,9 +707,8 @@ struct alignas(64) V2T5FusedRow {
     uint64_t wm[4];
 };
 
-static bool v2_solve_gf256_heavy_system(
-    const OcelotKernelTable* kt,
-    uint8_t (*hmat)[32],
+static bool v2_solve_gf64_heavy_system(
+    uint64_t (*hmat)[32],
     V2Pay24* hrhs,
     int32_t H_rows,
     int32_t nu) noexcept
@@ -624,12 +717,12 @@ static bool v2_solve_gf256_heavy_system(
     for (int32_t col = 0; col < nu; ++col) {
         int32_t piv = -1;
         for (int32_t r = col; r < H_rows; ++r) {
-            if (hmat[r][col] != 0u) { piv = r; break; }
+            if (hmat[r][col] != 0ULL) { piv = r; break; }
         }
         if (piv < 0) return false;
         if (piv != col) {
             for (int32_t c2 = col; c2 < nu; ++c2) {
-                const uint8_t t = hmat[col][c2];
+                const uint64_t t = hmat[col][c2];
                 hmat[col][c2] = hmat[piv][c2];
                 hmat[piv][c2] = t;
             }
@@ -637,24 +730,228 @@ static bool v2_solve_gf256_heavy_system(
             hrhs[col] = hrhs[piv];
             hrhs[piv] = tp;
         }
-        const uint8_t invp = kV2Gf256.inv[hmat[col][col]];
-        for (int32_t c2 = col; c2 < nu; ++c2) {
-            hmat[col][c2] = kV2Gf256.mul(hmat[col][c2], invp);
+        const uint64_t invp = gf64_inv(hmat[col][col]);
+        hmat[col][col] = 1ULL;
+        for (int32_t c2 = col + 1; c2 < nu; ++c2) {
+            hmat[col][c2] = gf64_mul(hmat[col][c2], invp);
         }
-        v2_scale_pay24_gf256(kt, hrhs[col], invp);
+        hrhs[col].w[0] = gf64_mul(hrhs[col].w[0], invp);
+        hrhs[col].w[1] = gf64_mul(hrhs[col].w[1], invp);
+        hrhs[col].w[2] = gf64_mul(hrhs[col].w[2], invp);
+        hrhs[col].w[3] = 0ULL;
+
         for (int32_t r = 0; r < H_rows; ++r) {
-            if (r != col && hmat[r][col] != 0u) {
-                const uint8_t f = hmat[r][col];
-                for (int32_t c2 = col; c2 < nu; ++c2) {
-                    hmat[r][c2] ^= kV2Gf256.mul(f, hmat[col][c2]);
+            if (r != col && hmat[r][col] != 0ULL) {
+                const uint64_t f = hmat[r][col];
+                hmat[r][col] = 0ULL;
+                for (int32_t c2 = col + 1; c2 < nu; ++c2) {
+                    hmat[r][c2] ^= gf64_mul(f, hmat[col][c2]);
                 }
-                v2_fmadd_pay24_gf256(kt, hrhs[r], hrhs[col], f);
+                hrhs[r].w[0] ^= gf64_mul(f, hrhs[col].w[0]);
+                hrhs[r].w[1] ^= gf64_mul(f, hrhs[col].w[1]);
+                hrhs[r].w[2] ^= gf64_mul(f, hrhs[col].w[2]);
             }
         }
     }
     for (int32_t r = nu; r < H_rows; ++r) {
         if ((hrhs[r].w[0] | hrhs[r].w[1] | hrhs[r].w[2]) != 0ULL) return false;
     }
+    return true;
+}
+
+static bool v2_eval_and_solve_gf64_heavy(
+    const OcelotKernelTable* kt,
+    const uint64_t* locs,
+    uint32_t d,
+    V2Pay24* X_io,
+    const uint32_t* opt_km,
+    int32_t nu,
+    const V2Pay24* H_in,
+    int32_t H_rows,
+    V2BumpArena& arena) noexcept
+{
+    if (nu > 0 && (nu > H_rows || !H_in)) return false;
+    if (nu == 0 && (H_rows <= 0 || !H_in)) {
+        for (uint32_t j = 0u; j < d; ++j) X_io[j].w[3] = 0ULL;
+        return true;
+    }
+
+    const size_t mark = arena.mark();
+    uint64_t* p_cur = arena.alloc<uint64_t>(d, 64u);
+    uint64_t* p_nxt = arena.alloc<uint64_t>(d, 64u);
+    uint64_t* x0    = arena.alloc<uint64_t>(d, 64u);
+    uint64_t* x1    = arena.alloc<uint64_t>(d, 64u);
+    uint64_t* x2    = arena.alloc<uint64_t>(d, 64u);
+    uint64_t* tmp   = arena.alloc<uint64_t>(d, 64u);
+    auto*     hmat  = reinterpret_cast<uint64_t (*)[32]>(arena.alloc_zero<uint64_t>(24u * 32u, 64u));
+    V2Pay24*  hrhs  = arena.alloc_zero<V2Pay24>(24u, 64u);
+    if (!p_cur || !p_nxt || !x0 || !x1 || !x2 || !tmp || !hmat || !hrhs) {
+        arena.rewind(mark);
+        return false;
+    }
+
+    for (int32_t r = 0; r < H_rows; ++r) {
+        hrhs[r] = H_in ? H_in[r] : V2Pay24{};
+        hrhs[r].w[3] = 0ULL;
+    }
+
+    uint64_t or0 = 0ULL, or1 = 0ULL, or2 = 0ULL;
+    for (uint32_t j = 0u; j < d; ++j) {
+        p_cur[j] = 1ULL;
+        x0[j] = X_io[j].w[0]; or0 |= x0[j];
+        x1[j] = X_io[j].w[1]; or1 |= x1[j];
+        x2[j] = X_io[j].w[2]; or2 |= x2[j];
+    }
+
+    for (int32_t r = 0; r < H_rows; ++r) {
+        if (r == 0) {
+            if (or0 != 0ULL) {
+                uint64_t acc = 0ULL;
+                for (uint32_t j = 0u; j < d; ++j) acc ^= x0[j];
+                hrhs[0].w[0] ^= acc;
+            }
+            if (or1 != 0ULL) {
+                uint64_t acc = 0ULL;
+                for (uint32_t j = 0u; j < d; ++j) acc ^= x1[j];
+                hrhs[0].w[1] ^= acc;
+            }
+            if (or2 != 0ULL) {
+                uint64_t acc = 0ULL;
+                for (uint32_t j = 0u; j < d; ++j) acc ^= x2[j];
+                hrhs[0].w[2] ^= acc;
+            }
+        } else {
+            if (or0 != 0ULL) {
+                kt->gf64_mul_batch(p_cur, x0, tmp, d);
+                uint64_t acc = 0ULL;
+                for (uint32_t j = 0u; j < d; ++j) acc ^= tmp[j];
+                hrhs[r].w[0] ^= acc;
+            }
+            if (or1 != 0ULL) {
+                kt->gf64_mul_batch(p_cur, x1, tmp, d);
+                uint64_t acc = 0ULL;
+                for (uint32_t j = 0u; j < d; ++j) acc ^= tmp[j];
+                hrhs[r].w[1] ^= acc;
+            }
+            if (or2 != 0ULL) {
+                kt->gf64_mul_batch(p_cur, x2, tmp, d);
+                uint64_t acc = 0ULL;
+                for (uint32_t j = 0u; j < d; ++j) acc ^= tmp[j];
+                hrhs[r].w[2] ^= acc;
+            }
+        }
+
+        if (nu > 0) {
+            for (uint32_t j = 0u; j < d; ++j) {
+                uint32_t km = opt_km ? opt_km[j] : static_cast<uint32_t>(X_io[j].w[3]);
+                while (km != 0u) {
+                    const uint32_t m = v2_ctz32(km);
+                    km &= km - 1u;
+                    hmat[r][m] ^= p_cur[j];
+                }
+            }
+        }
+
+        if (r + 1 < H_rows) {
+            kt->gf64_mul_batch(p_cur, locs, p_nxt, d);
+            uint64_t* sw = p_cur;
+            p_cur = p_nxt;
+            p_nxt = sw;
+        }
+    }
+
+    if (nu > 0) {
+        if (!v2_solve_gf64_heavy_system(hmat, hrhs, H_rows, nu)) {
+            arena.rewind(mark);
+            return false;
+        }
+        for (uint32_t j = 0u; j < d; ++j) {
+            uint32_t km = opt_km ? opt_km[j] : static_cast<uint32_t>(X_io[j].w[3]);
+            X_io[j].w[3] = 0ULL;
+            while (km != 0u) {
+                const uint32_t m = v2_ctz32(km);
+                km &= km - 1u;
+                v2_xor_pay24(X_io[j], hrhs[m]);
+            }
+        }
+    } else {
+        for (int32_t r = 0; r < H_rows; ++r) {
+            if ((hrhs[r].w[0] | hrhs[r].w[1] | hrhs[r].w[2]) != 0ULL) {
+                arena.rewind(mark);
+                return false;
+            }
+        }
+        for (uint32_t j = 0u; j < d; ++j) X_io[j].w[3] = 0ULL;
+    }
+
+    arena.rewind(mark);
+    return true;
+}
+
+/* Monic GF(2^64) Vandermonde annihilator for m_vis <= 22 visible locators + 1 hidden locator (R2-P0-02, R2-P0-04) */
+static bool v2_vandermonde_annihilate_single_hidden(
+    const uint64_t* vis_locs,
+    uint32_t m_vis,
+    const V2Pay24* H_work,
+    int32_t H_rows,
+    uint64_t& out_loc,
+    V2Pay24& out_delta) noexcept
+{
+    out_loc = 0ULL;
+    out_delta = V2Pay24{};
+    if (!H_work || m_vis > 22u || H_rows < static_cast<int32_t>(m_vis + 2u) || (m_vis > 0u && !vis_locs)) {
+        return false;
+    }
+
+    uint64_t poly[24] = {};
+    poly[0] = 1ULL;
+    uint32_t deg = 0u;
+    for (uint32_t i = 0u; i < m_vis; ++i) {
+        const uint64_t mi = vis_locs[i];
+        poly[deg + 1u] = poly[deg];
+        for (uint32_t k = deg; k > 0u; --k) {
+            poly[k] = poly[k - 1u] ^ gf64_mul(mi, poly[k]);
+        }
+        poly[0] = gf64_mul(mi, poly[0]);
+        ++deg;
+    }
+
+    uint64_t z0[3] = {0ULL, 0ULL, 0ULL};
+    uint64_t z1[3] = {0ULL, 0ULL, 0ULL};
+    for (uint32_t k = 0u; k <= deg; ++k) {
+        const uint64_t ck = poly[k];
+        if (ck == 0ULL) continue;
+        for (unsigned c = 0u; c < 3u; ++c) {
+            z0[c] ^= gf64_mul(ck, H_work[k].w[c]);
+            z1[c] ^= gf64_mul(ck, H_work[k + 1u].w[c]);
+        }
+    }
+
+    int piv_c = -1;
+    for (unsigned c = 0u; c < 3u; ++c) {
+        if (z0[c] != 0ULL) { piv_c = static_cast<int>(c); break; }
+    }
+    if (piv_c < 0) return false;
+
+    const uint64_t L = gf64_mul(z1[piv_c], gf64_inv(z0[piv_c]));
+    for (unsigned c = 0u; c < 3u; ++c) {
+        if (gf64_mul(L, z0[c]) != z1[c]) return false;
+    }
+
+    uint64_t pL = 1ULL;
+    for (uint32_t i = 0u; i < m_vis; ++i) {
+        const uint64_t diff = L ^ vis_locs[i];
+        if (diff == 0ULL) return false;
+        pL = gf64_mul(pL, diff);
+    }
+    if (pL == 0ULL) return false;
+
+    const uint64_t inv_pL = gf64_inv(pL);
+    out_loc = L;
+    out_delta.w[0] = gf64_mul(z0[0], inv_pL);
+    out_delta.w[1] = gf64_mul(z0[1], inv_pL);
+    out_delta.w[2] = gf64_mul(z0[2], inv_pL);
+    out_delta.w[3] = 0ULL;
     return true;
 }
 
@@ -1181,7 +1478,7 @@ OCELOT_NOINLINE bool ocelot_v2_t5_solve_cyclic_band(
 
     if (R_send == 0u) {
         if (d > static_cast<uint32_t>(H_rows) || d > 24u || !H_in) return false;
-        auto* hmat = reinterpret_cast<uint8_t (*)[32]>(arena.alloc_zero<uint8_t>(24u * 32u, 64u));
+        auto* hmat = reinterpret_cast<uint64_t (*)[32]>(arena.alloc_zero<uint64_t>(24u * 32u, 64u));
         V2Pay24* hrhs = arena.alloc_zero<V2Pay24>(24u, 64u);
         if (!hmat || !hrhs) { arena.rewind(mark); return false; }
 
@@ -1190,16 +1487,14 @@ OCELOT_NOINLINE bool ocelot_v2_t5_solve_cyclic_band(
             hrhs[r].w[3] = 0ULL;
         }
         for (uint32_t j = 0u; j < d; ++j) {
-            uint32_t s = 0u;
-            uint8_t offs[11], bins4[4];
-            v2_t5_hash_w96(locs[j], R_full, s, offs, bins4);
-            for (int32_t r = 0; r < H_rows; ++r) {
-                hmat[r][j] = static_cast<uint8_t>(
-                    kV2T5AFlushMat.M[bins4[0]][r] ^ kV2T5AFlushMat.M[bins4[1]][r] ^
-                    kV2T5AFlushMat.M[bins4[2]][r] ^ kV2T5AFlushMat.M[bins4[3]][r]);
+            uint64_t pw = 1ULL;
+            hmat[0][j] = 1ULL;
+            for (int32_t r = 1; r < H_rows; ++r) {
+                pw = gf64_mul(pw, locs[j]);
+                hmat[r][j] = pw;
             }
         }
-        if (!v2_solve_gf256_heavy_system(kt, hmat, hrhs, H_rows, static_cast<int32_t>(d))) {
+        if (!v2_solve_gf64_heavy_system(hmat, hrhs, H_rows, static_cast<int32_t>(d))) {
             arena.rewind(mark);
             return false;
         }
@@ -1218,11 +1513,7 @@ OCELOT_NOINLINE bool ocelot_v2_t5_solve_cyclic_band(
         DenseRow* rows = arena.alloc_zero<DenseRow>(R_send, 64u);
         V2Pay24*  X_y  = arena.alloc_zero<V2Pay24>(512u, 64u);
         uint32_t* X_km = arena.alloc_zero<uint32_t>(512u, 64u);
-        V2Pay24*  bins = arena.alloc_zero<V2Pay24>(256u, 64u);
-        auto*     hmat = reinterpret_cast<uint8_t (*)[32]>(arena.alloc_zero<uint8_t>(24u * 32u, 64u));
-        V2Pay24*  hrhs = arena.alloc_zero<V2Pay24>(24u, 64u);
-        auto*     ib4  = reinterpret_cast<uint8_t (*)[4]>(arena.alloc_zero<uint8_t>(512u * 4u, 64u));
-        if (!rows || !X_y || !X_km || !bins || !hmat || !hrhs || !ib4) {
+        if (!rows || !X_y || !X_km) {
             arena.rewind(mark);
             return false;
         }
@@ -1234,8 +1525,8 @@ OCELOT_NOINLINE bool ocelot_v2_t5_solve_cyclic_band(
         }
         for (uint32_t j = 0u; j < d; ++j) {
             uint32_t s = 0u;
-            uint8_t offs[11];
-            v2_t5_hash_w96(locs[j], R_full, s, offs, ib4[j]);
+            uint8_t offs[11], bins4[4];
+            v2_t5_hash_w96(locs[j], R_full, s, offs, bins4);
             for (unsigned k = 0u; k < 11u; ++k) {
                 uint32_t r0 = s + offs[k];
                 if (r0 >= R_full) r0 -= R_full;
@@ -1294,48 +1585,9 @@ OCELOT_NOINLINE bool ocelot_v2_t5_solve_cyclic_band(
             X_y[col] = ay;
             X_km[col] = ak;
         }
-        if (nu > 0) {
-            if (nu > H_rows || !H_in) { arena.rewind(mark); return false; }
-            for (int32_t r = 0; r < H_rows; ++r) { hrhs[r] = H_in[r]; hrhs[r].w[3] = 0ULL; }
-            for (uint32_t j = 0u; j < d; ++j) {
-                V2Pay24 pj = X_y[j];
-                pj.w[3] = X_km[j];
-                for (unsigned bi = 0u; bi < 4u; ++bi) v2_xor_pay24(bins[ib4[j][bi]], pj);
-            }
-            for (uint32_t b = 0u; b < 232u; ++b) {
-                uint32_t km = static_cast<uint32_t>(bins[b].w[3]);
-                bins[b].w[3] = 0ULL;
-                while (km != 0u) {
-                    const uint32_t m = v2_ctz32(km);
-                    km &= km - 1u;
-                    for (int32_t r = 0; r < H_rows; ++r) hmat[r][m] ^= kV2T5AFlushMat.M[b][r];
-                }
-            }
-            v2_flush_pay24_bins(kt, bins, hrhs, H_rows);
-            if (!v2_solve_gf256_heavy_system(kt, hmat, hrhs, H_rows, nu)) {
-                arena.rewind(mark);
-                return false;
-            }
-            for (uint32_t j = 0u; j < d; ++j) {
-                uint32_t km = X_km[j];
-                while (km != 0u) {
-                    const uint32_t m = v2_ctz32(km);
-                    km &= km - 1u;
-                    v2_xor_pay24(X_y[j], hrhs[m]);
-                }
-            }
-        } else if (H_rows > 0 && H_in) {
-            for (int32_t r = 0; r < H_rows; ++r) { hrhs[r] = H_in[r]; hrhs[r].w[3] = 0ULL; }
-            for (uint32_t j = 0u; j < d; ++j) {
-                for (unsigned bi = 0u; bi < 4u; ++bi) v2_xor_pay24(bins[ib4[j][bi]], X_y[j]);
-            }
-            v2_flush_pay24_bins(kt, bins, hrhs, H_rows);
-            for (int32_t r = 0; r < H_rows; ++r) {
-                if ((hrhs[r].w[0] | hrhs[r].w[1] | hrhs[r].w[2]) != 0ULL) {
-                    arena.rewind(mark);
-                    return false;
-                }
-            }
+        if (!v2_eval_and_solve_gf64_heavy(kt, locs, d, X_y, X_km, nu, H_in, H_rows, arena)) {
+            arena.rewind(mark);
+            return false;
         }
         for (uint32_t j = 0u; j < d; ++j) X_out[j] = X_y[j];
         arena.rewind(mark);
@@ -1349,10 +1601,9 @@ OCELOT_NOINLINE bool ocelot_v2_t5_solve_cyclic_band(
     auto*     item_offs  = reinterpret_cast<uint16_t (*)[11]>(arena.alloc<uint16_t>(static_cast<size_t>(d) * 11u, 64u));
     uint8_t*  item_cnt   = arena.alloc<uint8_t>(d, 64u);
     uint16_t* item_mo    = arena.alloc<uint16_t>(d, 64u);
-    auto*     item_bins  = reinterpret_cast<uint8_t (*)[4]>(arena.alloc<uint8_t>(static_cast<size_t>(d) * 4u, 64u));
     int32_t*  starts_cnt = arena.alloc_zero<int32_t>(R + 2u, 64u);
     int32_t*  diff_cross = arena.alloc_zero<int32_t>(R + 2u, 64u);
-    if (!item_st || !item_offs || !item_cnt || !item_mo || !item_bins || !starts_cnt || !diff_cross) {
+    if (!item_st || !item_offs || !item_cnt || !item_mo || !starts_cnt || !diff_cross) {
         arena.rewind(mark);
         return false;
     }
@@ -1360,8 +1611,8 @@ OCELOT_NOINLINE bool ocelot_v2_t5_solve_cyclic_band(
     int32_t init_cross0 = 0;
     for (uint32_t i = 0u; i < d; ++i) {
         uint32_t s_full = 0u;
-        uint8_t offs_full[11];
-        v2_t5_hash_w96(locs[i], R_full, s_full, offs_full, item_bins[i]);
+        uint8_t offs_full[11], bins4[4];
+        v2_t5_hash_w96(locs[i], R_full, s_full, offs_full, bins4);
 
         if (R == R_full) {
             item_st[i] = s_full;
@@ -1694,53 +1945,9 @@ OCELOT_NOINLINE bool ocelot_v2_t5_solve_cyclic_band(
         v2_xor_pay24(X_work[op >> 16u], X_work[op & 0xFFFFu]);
     }
 
-    if (nu > 0 || (H_rows > 0 && H_in != nullptr)) {
-        V2Pay24* bins = arena.alloc_zero<V2Pay24>(256u, 64u);
-        auto*    hmat = reinterpret_cast<uint8_t (*)[32]>(arena.alloc_zero<uint8_t>(24u * 32u, 64u));
-        V2Pay24* hrhs = arena.alloc_zero<V2Pay24>(24u, 64u);
-        if (!bins || !hmat || !hrhs) { arena.rewind(mark); return false; }
-
-        for (int32_t r = 0; r < H_rows; ++r) {
-            hrhs[r] = H_in ? H_in[r] : V2Pay24{};
-            hrhs[r].w[3] = 0ULL;
-        }
-        for (uint32_t j = 0u; j < d; ++j) {
-            for (unsigned bi = 0u; bi < 4u; ++bi) v2_xor_pay24(bins[item_bins[j][bi]], X_work[j]);
-        }
-        for (uint32_t b = 0u; b < 232u; ++b) {
-            uint32_t km = static_cast<uint32_t>(bins[b].w[3]);
-            bins[b].w[3] = 0ULL;
-            while (km != 0u) {
-                const uint32_t m = v2_ctz32(km);
-                km &= km - 1u;
-                for (int32_t r = 0; r < H_rows; ++r) hmat[r][m] ^= kV2T5AFlushMat.M[b][r];
-            }
-        }
-        v2_flush_pay24_bins(kt, bins, hrhs, H_rows);
-
-        if (nu > 0) {
-            if (!v2_solve_gf256_heavy_system(kt, hmat, hrhs, H_rows, nu)) {
-                arena.rewind(mark);
-                return false;
-            }
-            for (uint32_t j = 0u; j < d; ++j) {
-                uint32_t km = static_cast<uint32_t>(X_work[j].w[3]);
-                X_work[j].w[3] = 0ULL;
-                while (km != 0u) {
-                    const uint32_t m = v2_ctz32(km);
-                    km &= km - 1u;
-                    v2_xor_pay24(X_work[j], hrhs[m]);
-                }
-            }
-        } else {
-            for (int32_t r = 0; r < H_rows; ++r) {
-                if ((hrhs[r].w[0] | hrhs[r].w[1] | hrhs[r].w[2]) != 0ULL) {
-                    arena.rewind(mark);
-                    return false;
-                }
-            }
-            for (uint32_t j = 0u; j < d; ++j) X_work[j].w[3] = 0ULL;
-        }
+    if (!v2_eval_and_solve_gf64_heavy(kt, locs, d, X_work, nullptr, nu, H_in, H_rows, arena)) {
+        arena.rewind(mark);
+        return false;
     }
 
     for (uint32_t j = 0u; j < d; ++j) X_out[j] = X_work[j];
@@ -1764,14 +1971,17 @@ void v2_t3_ingest_batch(
     V2BumpArena& arena) noexcept
 {
     if (count == 0u) return;
-    sk.finalized = false;
 
     const size_t mark = arena.mark();
     static constexpr size_t kChunk = 256u;
-    uint64_t* kbuf = arena.alloc<uint64_t>(kChunk, 64u);
-    uint64_t* cbuf = arena.alloc<uint64_t>(kChunk, 64u);
-    uint64_t* yloc = arena.alloc<uint64_t>(kChunk, 64u);
-    if (!kbuf || !cbuf || !yloc) { arena.rewind(mark); return; }
+    uint64_t* kbuf  = arena.alloc<uint64_t>(kChunk, 64u);
+    uint64_t* cbuf  = arena.alloc<uint64_t>(kChunk, 64u);
+    uint64_t* yloc  = arena.alloc<uint64_t>(kChunk, 64u);
+    uint64_t* l46b  = arena.alloc<uint64_t>(kChunk, 64u);
+    uint64_t* pcur  = arena.alloc<uint64_t>(kChunk, 64u);
+    uint64_t* pnxt  = arena.alloc<uint64_t>(kChunk, 64u);
+    uint8_t*  pre_b = arena.alloc<uint8_t>(kChunk * 8u, 64u);
+    if (!kbuf || !cbuf || !yloc || !l46b || !pcur || !pnxt || !pre_b) { arena.rewind(mark); return; }
 
     kt->v2_feistel_vtc_batch(prp, keys8, count, OCELOT_V2_PRP_FWD8_VTC, nullptr,
                              &sk.full_vtc64.lo, &sk.full_vtc64.hi, &sk.full_vtc64.g32, 1);
@@ -1779,6 +1989,7 @@ void v2_t3_ingest_batch(
 
     for (size_t base = 0u; base < count; base += kChunk) {
         const size_t n = (count - base < kChunk) ? (count - base) : kChunk;
+        uint64_t pay_or = 0ULL;
         for (size_t i = 0u; i < n; ++i) {
             const uint64_t kv = core_load_le64(keys8 + (base + i) * 8u);
             kbuf[i] = kv;
@@ -1786,6 +1997,10 @@ void v2_t3_ingest_batch(
 
             uint32_t pay18 = 0u;
             const uint64_t loc46 = v2_t3_key_to_loc46(kv, kseed, pay18);
+            l46b[i] = loc46;
+            pcur[i] = pay18;
+            pay_or |= pay18;
+
             if (opt_ht && opt_ht->cap > 0u) {
                 const V2HtInsertStatus ist = opt_ht->insert_8b(loc46, kv);
                 if (ist == V2HtInsertStatus::kFull && opt_ht_overflow) {
@@ -1793,7 +2008,7 @@ void v2_t3_ingest_batch(
                 }
             }
 
-            if (sk.R_pay > 0u) {
+            if (sk.R_pay > 0u && pay18 != 0u) {
                 uint32_t st = 0u;
                 uint8_t offs[11], bins4[4];
                 v2_t5_hash_w96(loc46, sk.R_pay, st, offs, bins4);
@@ -1802,21 +2017,34 @@ void v2_t3_ingest_batch(
                     if (r >= sk.R_pay) r -= sk.R_pay;
                     sk.pay_band[r] ^= pay18;
                 }
-                for (unsigned bi = 0u; bi < 4u; ++bi) sk.pay_bins[bins4[bi]] ^= pay18;
             }
 
             const uint64_t raw46 = loc46 >> 1u;
-            yloc[i] = sk.stage_a.mode_10k
+            const uint64_t yv = sk.stage_a.mode_10k
                 ? (((raw46 >> 26u) << 44u) | (raw46 & ((1ULL << 26u) - 1ULL)))
                 : (((raw46 >> 30u) << 48u) | (raw46 & ((1ULL << 30u) - 1ULL)));
-
-            const uint64_t pre_x = v2_t3_loc46_to_stage_a_pre(kt, prp, loc46, sk.stage_a.mode_10k);
-            uint8_t pre_b[8];
-            core_store_le64(pre_b, pre_x);
-            kt->v2_feistel_vtc_batch(prp, pre_b, 1u, OCELOT_V2_PRP_FWD8_VTC, nullptr,
-                                     &sk.stage_a.vtc.lo, &sk.stage_a.vtc.hi, &sk.stage_a.vtc.g32, 1);
-            sk.stage_a.vtc.cnt += 1;
+            yloc[i] = yv;
+            core_store_le64(pre_b + i * 8u, yv);
         }
+
+        if (sk.R_pay > 0u && sk.H_pay > 0 && pay_or != 0ULL) {
+            uint64_t acc0 = 0ULL;
+            for (size_t i = 0u; i < n; ++i) acc0 ^= pcur[i];
+            sk.pay_heavy[0] ^= acc0;
+            for (int32_t h = 1; h < sk.H_pay; ++h) {
+                kt->gf64_mul_batch(pcur, l46b, pnxt, n);
+                uint64_t acc = 0ULL;
+                for (size_t i = 0u; i < n; ++i) acc ^= pnxt[i];
+                sk.pay_heavy[h] ^= acc;
+                uint64_t* sw = pcur; pcur = pnxt; pnxt = sw;
+            }
+        }
+
+        /* Batch Stage-A INV8 + VTC accumulation in LE byte form (R2-P2-06) */
+        kt->v2_feistel_vtc_batch(prp, pre_b, n, OCELOT_V2_PRP_INV8_VTC, nullptr,
+                                 &sk.stage_a.vtc.lo, &sk.stage_a.vtc.hi, &sk.stage_a.vtc.g32, 1);
+        sk.stage_a.vtc.cnt += static_cast<int64_t>(n);
+
         kt->gf64_cube_batch(kbuf, cbuf, &sk.heal_s3, n);
         ocelot_v2_slpb8_ingest_y_batch(kt, kseed, yloc, n, sk.stage_a);
     }
@@ -1827,7 +2055,7 @@ namespace {
 
 static ocelot_status_t v2_t3_serialize_complete_frame(
     ocelot_v2_encoder_t* enc,
-    V2T3Sketch& sk,
+    const V2T3Sketch& sk,
     uint32_t tier_budget,
     uint8_t flight_byte,
     uint8_t* dst,
@@ -1835,13 +2063,13 @@ static ocelot_status_t v2_t3_serialize_complete_frame(
     size_t& written,
     V2BumpArena& arena) noexcept
 {
-    sk.finalize_heavy(enc->kt);
+    const uint8_t jr_bit = enc->use_jr_flag ? OCELOT_V2_WIRE_FLAG_JR_IRS : 0u;
 
     if (tier_budget == 0u) {
         if (dst_bytes < 48u) return OCELOT_BUFFER_TOO_SMALL;
         v2_pack_header48(enc->kt, &enc->prp, sk.full_vtc64,
                          static_cast<uint8_t>(OCELOT_V2_PROFILE_T3_INDEXED46),
-                         static_cast<uint8_t>(flight_byte | OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY),
+                         static_cast<uint8_t>(flight_byte | OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY | jr_bit),
                          sk.R_pay, 0u, dst);
         written = 48u;
         return OCELOT_OK;
@@ -1853,7 +2081,8 @@ static ocelot_status_t v2_t3_serialize_complete_frame(
     uint64_t* u18   = (sk.R_pay > 0u) ? arena.alloc<uint64_t>(sk.R_pay, 64u) : nullptr;
     if (!tmp_sa || !bh30 || (sk.R_pay > 0u && !u18)) { arena.rewind(mark); return OCELOT_CAPACITY; }
 
-    const size_t sa_full = v2_slpb8_encode_frame(enc->kt, &enc->prp, enc->kseed, sk.stage_a, tier_budget, tmp_sa, arena);
+    const size_t sa_full = v2_slpb8_encode_frame(
+        enc->kt, &enc->prp, enc->kseed, sk.stage_a, tier_budget, tmp_sa, arena, 0u, 0u, jr_bit);
     if (sa_full == 0u) { arena.rewind(mark); return OCELOT_CAPACITY; }
 
     const bool compress30 = (tier_budget > 24u && !sk.stage_a.mode_10k);
@@ -1879,7 +2108,7 @@ static ocelot_status_t v2_t3_serialize_complete_frame(
     }
 
     const size_t pay18_bytes = (sk.R_pay > 0u)
-        ? (((static_cast<size_t>(sk.R_pay) * 18u + 7u) >> 3u) + static_cast<size_t>(sk.H_pay) * 3u)
+        ? (((static_cast<size_t>(sk.R_pay) * 18u + 7u) >> 3u) + static_cast<size_t>(sk.H_pay) * 8u)
         : 0u;
     const size_t exact_need = 48u + 16u + 4u + sa_wire_len + 4u + pay18_bytes;
     if (dst_bytes < exact_need) {
@@ -1919,12 +2148,13 @@ static ocelot_status_t v2_t3_serialize_complete_frame(
         for (uint32_t r = 0u; r < sk.R_pay; ++r) u18[r] = sk.pay_band[r];
         pos += v2_pack_bits_u64(dst + pos, u18, sk.R_pay, 18u);
         for (int32_t h = 0; h < sk.H_pay; ++h) {
-            v2_store_le24(dst + pos, sk.pay_heavy[h]);
-            pos += 3u;
+            core_store_le64(dst + pos, sk.pay_heavy[h]);
+            pos += 8u;
         }
     }
 
-    const uint8_t ff = static_cast<uint8_t>(flight_byte | (sk.stage_a.mode_10k ? OCELOT_V2_WIRE_FLAG_MODE_10K : 0u));
+    const uint8_t ff = static_cast<uint8_t>(
+        flight_byte | jr_bit | (sk.stage_a.mode_10k ? OCELOT_V2_WIRE_FLAG_MODE_10K : 0u));
     v2_pack_header48(enc->kt, &enc->prp, sk.full_vtc64,
                      static_cast<uint8_t>(OCELOT_V2_PROFILE_T3_INDEXED46),
                      ff, sk.R_pay, static_cast<uint32_t>(pos - 48u), dst);
@@ -1943,14 +2173,13 @@ ocelot_status_t v2_t3_emit_flight1(
     size_t& written,
     V2BumpArena& arena) noexcept
 {
+    const uint8_t jr_bit = enc->use_jr_flag ? OCELOT_V2_WIRE_FLAG_JR_IRS : 0u;
     const bool two_fl = ((enc->cfg.flags & OCELOT_V2_FLAG_TWO_FLIGHT) != 0u);
     if (two_fl) {
-        enc->t3_small.finalize_heavy(enc->kt);
-        if (enc->has_10k) enc->t3_10k.finalize_heavy(enc->kt);
         const size_t mark = arena.mark();
         uint8_t* tmp_f1 = arena.alloc<uint8_t>(2048u, 64u);
         if (!tmp_f1) return OCELOT_CAPACITY;
-        const size_t sa_len = v2_slpb8_emit_f1(enc->kt, &enc->prp, enc->t3_small.stage_a, tmp_f1, arena);
+        const size_t sa_len = v2_slpb8_emit_f1(enc->kt, &enc->prp, enc->t3_small.stage_a, tmp_f1, arena, jr_bit);
         if (sa_len == 0u) { arena.rewind(mark); return OCELOT_CAPACITY; }
         const size_t exact_need = 48u + 16u + 4u + sa_len;
         if (dst_bytes < exact_need) { arena.rewind(mark); return OCELOT_BUFFER_TOO_SMALL; }
@@ -1961,7 +2190,7 @@ ocelot_status_t v2_t3_emit_flight1(
         memcpy(dst + pos, tmp_f1, sa_len); pos += sa_len;
         v2_pack_header48(enc->kt, &enc->prp, enc->t3_small.full_vtc64,
                          static_cast<uint8_t>(OCELOT_V2_PROFILE_T3_INDEXED46),
-                         static_cast<uint8_t>(OCELOT_V2_FLIGHT_1),
+                         static_cast<uint8_t>(OCELOT_V2_FLIGHT_1 | jr_bit),
                          enc->t3_small.R_pay, static_cast<uint32_t>(pos - 48u), dst);
         written = pos;
         arena.rewind(mark);
@@ -1969,7 +2198,7 @@ ocelot_status_t v2_t3_emit_flight1(
     }
 
     const bool use_10k = (tier_budget > OCELOT_V2_MAX_DIFF_SMALL && enc->has_10k);
-    V2T3Sketch& sk = use_10k ? enc->t3_10k : enc->t3_small;
+    const V2T3Sketch& sk = use_10k ? enc->t3_10k : enc->t3_small;
     return v2_t3_serialize_complete_frame(enc, sk, tier_budget, OCELOT_V2_FLIGHT_1RTT, dst, dst_bytes, written, arena);
 }
 
@@ -1981,36 +2210,37 @@ ocelot_status_t v2_t3_respond(
     size_t& written,
     V2BumpArena& arena) noexcept
 {
-    if ((req.req_flags & OCELOT_V2_REQ_FLAG_JR_IRS) != 0u) return OCELOT_CORRUPT;
-    const uint8_t act_flags = req.req_flags;
+    const uint8_t jr_bit = enc->use_jr_flag ? OCELOT_V2_WIRE_FLAG_JR_IRS : 0u;
+    const uint8_t act_flags = static_cast<uint8_t>(req.req_flags & ~OCELOT_V2_REQ_FLAG_JR_IRS);
 
     if (act_flags == OCELOT_V2_REQ_FLAG_STAGE_B_BAND) {
-        V2T3Sketch& sk = enc->t3_small;
-        sk.finalize_heavy(enc->kt);
+        const V2T3Sketch& sk = enc->t3_small;
         const uint32_t rs = req.req_param_u32;
         const uint32_t hs = req.aux_u16;
         if (rs > sk.R_pay || hs > 24u) return OCELOT_CORRUPT;
         const size_t u18b = (rs > 0u) ? ((static_cast<size_t>(rs) * 18u + 7u) >> 3u) : 0u;
-        const size_t need = 48u + u18b + static_cast<size_t>(hs) * 3u;
-        if (dst_bytes < need) return OCELOT_BUFFER_TOO_SMALL;
+        const size_t need = 48u + u18b + static_cast<size_t>(hs) * 8u;
 
+        /* Preflight scratch before checking/writing dst (R2-P2-07) */
         const size_t mark = arena.mark();
+        uint64_t* folded = (rs > 0u) ? arena.alloc_zero<uint64_t>(rs, 64u) : nullptr;
+        if (rs > 0u && !folded) { arena.rewind(mark); return OCELOT_CAPACITY; }
+        if (dst_bytes < need) { arena.rewind(mark); return OCELOT_BUFFER_TOO_SMALL; }
+
         size_t pos = 48u;
         if (rs > 0u) {
-            uint64_t* folded = arena.alloc_zero<uint64_t>(rs, 64u);
-            if (!folded) { arena.rewind(mark); return OCELOT_CAPACITY; }
             for (uint32_t r = 0u; r < sk.R_pay; ++r) {
                 folded[v2_t5_band_fold_row(r, sk.R_pay, rs)] ^= sk.pay_band[r];
             }
             pos += v2_pack_bits_u64(dst + pos, folded, rs, 18u);
         }
         for (uint32_t h = 0u; h < hs; ++h) {
-            v2_store_le24(dst + pos, sk.pay_heavy[h]);
-            pos += 3u;
+            core_store_le64(dst + pos, sk.pay_heavy[h]);
+            pos += 8u;
         }
         v2_pack_header48(enc->kt, &enc->prp, sk.full_vtc64,
                          static_cast<uint8_t>(OCELOT_V2_PROFILE_T3_INDEXED46),
-                         static_cast<uint8_t>(OCELOT_V2_FLIGHT_STAGE_B),
+                         static_cast<uint8_t>(OCELOT_V2_FLIGHT_STAGE_B | jr_bit),
                          (rs & 0xFFFFu) | ((hs & 0x3Fu) << 16u),
                          static_cast<uint32_t>(pos - 48u), dst);
         written = pos;
@@ -2019,8 +2249,7 @@ ocelot_status_t v2_t3_respond(
     }
 
     if (act_flags == (OCELOT_V2_REQ_FLAG_STAGE_A_BAND | OCELOT_V2_REQ_FLAG_STAGE_B_BAND)) {
-        V2T3Sketch& sk = enc->t3_small;
-        sk.finalize_heavy(enc->kt);
+        const V2T3Sketch& sk = enc->t3_small;
         const uint32_t R_sa  = req.req_param_u32 & 0xFFFu;
         const uint32_t R_sb  = (req.req_param_u32 >> 12u) & 0xFFFFu;
         const uint32_t nc_sa = req.aux_u16 & 0x3Fu;
@@ -2031,40 +2260,41 @@ ocelot_status_t v2_t3_respond(
             return OCELOT_CORRUPT;
         }
 
+        /* Preflight BOTH tmp_sa and folded before touching dst (R2-P2-07) */
         const size_t mark = arena.mark();
-        uint8_t* tmp_sa = arena.alloc<uint8_t>(16384u, 64u);
-        if (!tmp_sa) return OCELOT_CAPACITY;
+        uint8_t*  tmp_sa = arena.alloc<uint8_t>(16384u, 64u);
+        uint64_t* folded = (R_sb > 0u) ? arena.alloc_zero<uint64_t>(R_sb, 64u) : nullptr;
+        if (!tmp_sa || (R_sb > 0u && !folded)) { arena.rewind(mark); return OCELOT_CAPACITY; }
+
         ocelot_v2_wire_req_t sa_req{};
         sa_req.magic         = OCELOT_V2_WIRE_REQ_MAGIC;
         sa_req.profile_id    = static_cast<uint8_t>(OCELOT_V2_PROFILE_SLPB8);
-        sa_req.req_flags     = OCELOT_V2_REQ_FLAG_STAGE_A_BAND;
+        sa_req.req_flags     = static_cast<uint8_t>(OCELOT_V2_REQ_FLAG_STAGE_A_BAND | (req.req_flags & OCELOT_V2_REQ_FLAG_JR_IRS));
         sa_req.aux_u16       = static_cast<uint16_t>(nc_sa);
         sa_req.req_param_u32 = R_sa;
-        const size_t sa_len = v2_slpb8_emit_f2(enc->kt, &enc->prp, sk.stage_a, nullptr, sa_req, tmp_sa, arena);
+        const size_t sa_len = v2_slpb8_emit_f2(enc->kt, &enc->prp, sk.stage_a, nullptr, sa_req, tmp_sa, arena, jr_bit);
         if (sa_len == 0u) { arena.rewind(mark); return OCELOT_CORRUPT; }
 
         const size_t u18b = (R_sb > 0u) ? ((static_cast<size_t>(R_sb) * 18u + 7u) >> 3u) : 0u;
-        const size_t need = 48u + 4u + sa_len + u18b + static_cast<size_t>(H_sb) * 3u;
+        const size_t need = 48u + 4u + sa_len + u18b + static_cast<size_t>(H_sb) * 8u;
         if (dst_bytes < need) { arena.rewind(mark); return OCELOT_BUFFER_TOO_SMALL; }
 
         size_t pos = 48u;
         core_store_le32(dst + pos, static_cast<uint32_t>(sa_len)); pos += 4u;
         memcpy(dst + pos, tmp_sa, sa_len); pos += sa_len;
         if (R_sb > 0u) {
-            uint64_t* folded = arena.alloc_zero<uint64_t>(R_sb, 64u);
-            if (!folded) { arena.rewind(mark); return OCELOT_CAPACITY; }
             for (uint32_t r = 0u; r < sk.R_pay; ++r) {
                 folded[v2_t5_band_fold_row(r, sk.R_pay, R_sb)] ^= sk.pay_band[r];
             }
             pos += v2_pack_bits_u64(dst + pos, folded, R_sb, 18u);
         }
         for (uint32_t h = 0u; h < H_sb; ++h) {
-            v2_store_le24(dst + pos, sk.pay_heavy[h]);
-            pos += 3u;
+            core_store_le64(dst + pos, sk.pay_heavy[h]);
+            pos += 8u;
         }
         v2_pack_header48(enc->kt, &enc->prp, sk.full_vtc64,
                          static_cast<uint8_t>(OCELOT_V2_PROFILE_T3_INDEXED46),
-                         static_cast<uint8_t>(OCELOT_V2_FLIGHT_2),
+                         static_cast<uint8_t>(OCELOT_V2_FLIGHT_2 | jr_bit),
                          (R_sb & 0xFFFFu) | ((H_sb & 0x3Fu) << 16u),
                          static_cast<uint32_t>(pos - 48u), dst);
         written = pos;
@@ -2121,16 +2351,8 @@ static bool v2_t3_check_well_formed_and_vtc(
     }
 
     V2DualVtc chk = dvtc64;
-    if (nr > 0u) {
-        dec->kt->v2_feistel_vtc_batch(&dec->prp, cand_rem, nr, OCELOT_V2_PRP_FWD8_VTC, nullptr,
-                                      &chk.lo, &chk.hi, &chk.g32, -1);
-        chk.cnt -= static_cast<int64_t>(nr);
-    }
-    if (nl > 0u) {
-        dec->kt->v2_feistel_vtc_batch(&dec->prp, cand_loc, nl, OCELOT_V2_PRP_FWD8_VTC, nullptr,
-                                      &chk.lo, &chk.hi, &chk.g32, 1);
-        chk.cnt += static_cast<int64_t>(nl);
-    }
+    if (nr > 0u) v2_accum_vtc8_u64_array(dec->kt, &dec->prp, cand_rem, nr, chk, -1);
+    if (nl > 0u) v2_accum_vtc8_u64_array(dec->kt, &dec->prp, cand_loc, nl, chk,  1);
     return chk.is_zero();
 }
 
@@ -2153,7 +2375,6 @@ static void v2_t3_commit_solution(
 }
 
 static void v2_t3_peel_one_pay18(
-    const OcelotKernelTable* kt,
     uint64_t loc46,
     uint32_t pay18,
     uint32_t R_full,
@@ -2174,18 +2395,88 @@ static void v2_t3_peel_one_pay18(
         }
     }
     if (hp_send > 0 && H_io) {
-        uint8_t src3[3];
-        v2_store_le24(src3, pay18);
-        for (unsigned bi = 0u; bi < 4u; ++bi) {
-            const uint8_t b = bins4[bi];
-            for (int32_t h = 0; h < hp_send; ++h) {
-                uint8_t dst3[3];
-                v2_store_le24(dst3, static_cast<uint32_t>(H_io[h].w[0]));
-                kt->v2_gf256_mul_xor_batch(kV2T5AFlushMat.M[b][h], src3, dst3, 3u);
-                H_io[h].w[0] = v2_load_le24(dst3);
-            }
+        uint64_t pw = static_cast<uint64_t>(pay18);
+        H_io[0].w[0] ^= pw;
+        for (int32_t h = 1; h < hp_send; ++h) {
+            pw = gf64_mul(pw, loc46);
+            H_io[h].w[0] ^= pw;
         }
     }
+}
+
+static bool v2_t3_try_commit_peeled_pair(
+    ocelot_v2_decoder_t* dec,
+    const V2T3Sketch& local_b,
+    const V2DualVtc& dvtc64,
+    uint64_t diff_s1,
+    uint64_t diff_s3,
+    uint64_t l_cand,
+    uint32_t delta_p18,
+    const uint64_t* rem_loc,
+    size_t nr,
+    uint64_t* cand_rem,
+    uint64_t* cand_loc,
+    size_t nl,
+    uint32_t Rp_send,
+    int32_t hp_send,
+    const V2Pay24* Y_work,
+    const V2Pay24* H_work,
+    V2Pay24* Y_try,
+    V2Pay24* X_rem,
+    V2BumpArena& arena) noexcept
+{
+    if ((l_cand & 1ULL) != 1ULL || (l_cand >> 47u) != 0ULL || delta_p18 == 0u || (delta_p18 >> 18u) != 0u) {
+        return false;
+    }
+    uint64_t bucket_keys[8];
+    const uint32_t nf = v2_t3_lookup_loc46(dec, l_cand, bucket_keys);
+    if (nf == 0u) return false;
+
+    if (Rp_send > 0u) memcpy(Y_try, Y_work, static_cast<size_t>(Rp_send) * sizeof(V2Pay24));
+    V2Pay24 H_try[24];
+    memcpy(H_try, H_work, sizeof(H_try));
+    v2_t3_peel_one_pay18(l_cand, delta_p18, local_b.R_pay, Rp_send, hp_send, Y_try, H_try);
+
+    if (nr > 0u) {
+        if (!ocelot_v2_t5_solve_cyclic_band(dec->kt, rem_loc, static_cast<uint32_t>(nr),
+                                            local_b.R_pay, Rp_send, Y_try, H_try, hp_send, X_rem, arena)) {
+            return false;
+        }
+        for (size_t i = 0u; i < nr; ++i) {
+            if ((X_rem[i].w[0] >> 18u) != 0ULL) return false;
+            cand_rem[i] = v2_t3_loc46_pay18_to_key(rem_loc[i], static_cast<uint32_t>(X_rem[i].w[0]), dec->kseed);
+        }
+    }
+
+    for (uint32_t b = 0u; b < nf; ++b) {
+        const uint64_t kb = bucket_keys[b];
+        uint32_t pb = 0u;
+        if (v2_t3_key_to_loc46(kb, dec->kseed, pb) != l_cand) continue;
+        const uint64_t ka = v2_t3_loc46_pay18_to_key(l_cand, pb ^ delta_p18, dec->kseed);
+
+        cand_rem[nr] = ka;
+        cand_loc[nl] = kb;
+
+        uint64_t rs1 = diff_s1, rs3 = diff_s3;
+        for (size_t i = 0u; i <= nr; ++i) {
+            rs1 ^= cand_rem[i];
+            uint64_t c3 = 0ULL;
+            dec->kt->gf64_cube_batch(&cand_rem[i], &c3, nullptr, 1u);
+            rs3 ^= c3;
+        }
+        for (size_t i = 0u; i <= nl; ++i) {
+            rs1 ^= cand_loc[i];
+            uint64_t c3 = 0ULL;
+            dec->kt->gf64_cube_batch(&cand_loc[i], &c3, nullptr, 1u);
+            rs3 ^= c3;
+        }
+        if (rs1 == 0ULL && rs3 == 0ULL &&
+            v2_t3_check_well_formed_and_vtc(dec, dvtc64, cand_rem, nr + 1u, cand_loc, nl + 1u)) {
+            v2_t3_commit_solution(dec, cand_rem, nr + 1u, cand_loc, nl + 1u, arena);
+            return true;
+        }
+    }
+    return false;
 }
 
 static ocelot_status_t v2_t3_finish_stage_b(
@@ -2214,10 +2505,12 @@ static ocelot_status_t v2_t3_finish_stage_b(
     V2Pay24*  Y_work   = (Rp_send > 0u) ? arena.alloc<V2Pay24>(Rp_send, 64u) : nullptr;
     V2Pay24*  Y_try    = (Rp_send > 0u) ? arena.alloc<V2Pay24>(Rp_send, 64u) : nullptr;
     V2Pay24*  X_rem    = (nr > 0u) ? arena.alloc<V2Pay24>(nr, 64u) : nullptr;
-    V2Pay24*  pbins    = arena.alloc_zero<V2Pay24>(256u, 64u);
     uint64_t* dual_m   = (Rp_send > 0u) ? arena.alloc<uint64_t>(Rp_send, 64u) : nullptr;
-    if (!rem_loc || !loc_l46 || !cand_rem || !cand_loc || !pbins ||
-        (Rp_send > 0u && (!Y_work || !Y_try || !dual_m)) || (nr > 0u && !X_rem)) {
+    uint64_t* p_cur    = (nl > 0u) ? arena.alloc<uint64_t>(nl, 64u) : nullptr;
+    uint64_t* p_nxt    = (nl > 0u) ? arena.alloc<uint64_t>(nl, 64u) : nullptr;
+    if (!rem_loc || !loc_l46 || !cand_rem || !cand_loc ||
+        (Rp_send > 0u && (!Y_work || !Y_try || !dual_m)) ||
+        (nr > 0u && !X_rem) || (nl > 0u && (!p_cur || !p_nxt))) {
         arena.rewind(mark);
         return OCELOT_CAPACITY;
     }
@@ -2264,32 +2557,33 @@ static ocelot_status_t v2_t3_finish_stage_b(
         }
 
         if ((Rp_send > 0u || hp_send > 0) && nl > 0u) {
-            memset(pbins, 0, 256u * sizeof(V2Pay24));
+            uint64_t pay_or = 0ULL;
             for (size_t i = 0u; i < nl; ++i) {
                 uint32_t p18 = 0u;
                 (void)v2_t3_key_to_loc46(cand_loc[i], dec->kseed, p18);
-                V2Pay24 pv{{p18, 0ULL, 0ULL, 0ULL}};
-                uint32_t st = 0u;
-                uint8_t offs[11], bins4[4];
-                v2_t5_hash_w96(loc_l46[i], local_b.R_pay, st, offs, bins4);
-                if (Rp_send > 0u) {
+                p_cur[i] = p18;
+                pay_or |= p18;
+                if (Rp_send > 0u && p18 != 0u) {
+                    uint32_t st = 0u;
+                    uint8_t offs[11], bins4[4];
+                    v2_t5_hash_w96(loc_l46[i], local_b.R_pay, st, offs, bins4);
                     for (unsigned t = 0u; t < 11u; ++t) {
                         uint32_t r0 = st + offs[t];
                         if (r0 >= local_b.R_pay) r0 -= local_b.R_pay;
-                        v2_xor_pay24(Y_work[v2_t5_band_fold_row(r0, local_b.R_pay, Rp_send)], pv);
+                        Y_work[v2_t5_band_fold_row(r0, local_b.R_pay, Rp_send)].w[0] ^= p18;
                     }
                 }
-                for (unsigned bi = 0u; bi < 4u; ++bi) v2_xor_pay24(pbins[bins4[bi]], pv);
             }
-            for (uint32_t b = 0u; b < 232u; ++b) {
-                if (pbins[b].w[0] == 0ULL) continue;
-                uint8_t src3[3];
-                v2_store_le24(src3, static_cast<uint32_t>(pbins[b].w[0]));
-                for (int32_t h = 0; h < hp_send; ++h) {
-                    uint8_t dst3[3];
-                    v2_store_le24(dst3, static_cast<uint32_t>(H_work[h].w[0]));
-                    dec->kt->v2_gf256_mul_xor_batch(kV2T5AFlushMat.M[b][h], src3, dst3, 3u);
-                    H_work[h].w[0] = v2_load_le24(dst3);
+            if (hp_send > 0 && pay_or != 0ULL) {
+                uint64_t acc0 = 0ULL;
+                for (size_t i = 0u; i < nl; ++i) acc0 ^= p_cur[i];
+                H_work[0].w[0] ^= acc0;
+                for (int32_t h = 1; h < hp_send; ++h) {
+                    dec->kt->gf64_mul_batch(p_cur, loc_l46, p_nxt, nl);
+                    uint64_t acc = 0ULL;
+                    for (size_t i = 0u; i < nl; ++i) acc ^= p_nxt[i];
+                    H_work[h].w[0] ^= acc;
+                    uint64_t* sw = p_cur; p_cur = p_nxt; p_nxt = sw;
                 }
             }
         }
@@ -2348,70 +2642,54 @@ static ocelot_status_t v2_t3_finish_stage_b(
             }
         }
 
-        if (!direct_ok && nr > 0u && Rp_send > 0u && dec->local_ht.cap > 0u && nr + nl + 2u <= dec->max_out_cap) {
-            V2Pay24 delta_pay{};
-            uint64_t target_mask = 0ULL;
-            if (v2_extract_band_single_residual(rem_loc, static_cast<uint32_t>(nr), local_b.R_pay, Rp_send,
-                                                Y_work, delta_pay, dual_m, target_mask, arena)) {
-                const uint32_t delta_p18 = static_cast<uint32_t>(delta_pay.w[0]);
-                if (delta_p18 != 0u && (delta_pay.w[0] >> 18u) == 0ULL && target_mask != 0ULL) {
-                    for (uint32_t slot = 0u; slot < dec->local_ht.cap; ++slot) {
-                        const uint64_t tag = dec->local_ht.tags[slot];
-                        if (tag == 0ULL) continue;
-                        const uint64_t l_cand = tag;
-                        uint32_t st = 0u;
-                        uint8_t offs[11], bins4[4];
-                        v2_t5_hash_w96(l_cand, local_b.R_pay, st, offs, bins4);
-                        uint64_t sig = 0ULL;
-                        for (unsigned t = 0u; t < 11u; ++t) {
-                            uint32_t r0 = st + offs[t];
-                            if (r0 >= local_b.R_pay) r0 -= local_b.R_pay;
-                            sig ^= dual_m[v2_t5_band_fold_row(r0, local_b.R_pay, Rp_send)];
-                        }
-                        if (sig != target_mask) continue;
+        if (!direct_ok && nr > 0u && dec->local_ht.cap > 0u && nr + nl + 2u <= dec->max_out_cap) {
+            /* 1. Monic GF(2^64) Vandermonde annihilator: zero ribbon-span assumption for nr <= 22 (R2-P0-04) */
+            if (nr <= 22u && hp_send >= static_cast<int32_t>(nr + 2u)) {
+                uint64_t l_cand = 0ULL;
+                V2Pay24 delta_v{};
+                if (v2_vandermonde_annihilate_single_hidden(
+                        rem_loc, static_cast<uint32_t>(nr), H_work, hp_send, l_cand, delta_v) &&
+                    (delta_v.w[0] >> 18u) == 0ULL) {
+                    if (v2_t3_try_commit_peeled_pair(
+                            dec, local_b, dvtc64, diff_s1, diff_s3,
+                            l_cand, static_cast<uint32_t>(delta_v.w[0]),
+                            rem_loc, nr, cand_rem, cand_loc, nl,
+                            Rp_send, hp_send, Y_work, H_work, Y_try, X_rem, arena)) {
+                        arena.rewind(mark);
+                        return OCELOT_OK;
+                    }
+                }
+            }
 
-                        const uint64_t kb = core_load_le64(dec->local_ht.vals + static_cast<size_t>(slot) * 8u);
-                        uint32_t pb = 0u;
-                        if (v2_t3_key_to_loc46(kb, dec->kseed, pb) != l_cand) continue;
-                        const uint64_t ka = v2_t3_loc46_pay18_to_key(l_cand, pb ^ delta_p18, dec->kseed);
-
-                        memcpy(Y_try, Y_work, static_cast<size_t>(Rp_send) * sizeof(V2Pay24));
-                        V2Pay24 H_try[24];
-                        memcpy(H_try, H_work, sizeof(H_try));
-                        v2_t3_peel_one_pay18(dec->kt, l_cand, delta_p18, local_b.R_pay, Rp_send, hp_send, Y_try, H_try);
-
-                        if (!ocelot_v2_t5_solve_cyclic_band(dec->kt, rem_loc, static_cast<uint32_t>(nr),
-                                                            local_b.R_pay, Rp_send, Y_try, H_try, hp_send, X_rem, arena)) {
-                            continue;
-                        }
-                        bool bad18 = false;
-                        for (size_t i = 0u; i < nr; ++i) {
-                            if ((X_rem[i].w[0] >> 18u) != 0ULL) { bad18 = true; break; }
-                            cand_rem[i] = v2_t3_loc46_pay18_to_key(rem_loc[i], static_cast<uint32_t>(X_rem[i].w[0]), dec->kseed);
-                        }
-                        if (bad18) continue;
-
-                        cand_rem[nr] = ka;
-                        cand_loc[nl] = kb;
-
-                        uint64_t rs1 = diff_s1, rs3 = diff_s3;
-                        for (size_t i = 0u; i <= nr; ++i) {
-                            rs1 ^= cand_rem[i];
-                            uint64_t c3 = 0ULL;
-                            dec->kt->gf64_cube_batch(&cand_rem[i], &c3, nullptr, 1u);
-                            rs3 ^= c3;
-                        }
-                        for (size_t i = 0u; i <= nl; ++i) {
-                            rs1 ^= cand_loc[i];
-                            uint64_t c3 = 0ULL;
-                            dec->kt->gf64_cube_batch(&cand_loc[i], &c3, nullptr, 1u);
-                            rs3 ^= c3;
-                        }
-                        if (rs1 == 0ULL && rs3 == 0ULL &&
-                            v2_t3_check_well_formed_and_vtc(dec, dvtc64, cand_rem, nr + 1u, cand_loc, nl + 1u)) {
-                            v2_t3_commit_solution(dec, cand_rem, nr + 1u, cand_loc, nl + 1u, arena);
-                            arena.rewind(mark);
-                            return OCELOT_OK;
+            /* 2. Wide-nr (nr > 22) ribbon nullspace residual fallback */
+            if (Rp_send > 0u) {
+                V2Pay24 delta_pay{};
+                uint64_t target_mask = 0ULL;
+                if (v2_extract_band_single_residual(rem_loc, static_cast<uint32_t>(nr), local_b.R_pay, Rp_send,
+                                                    Y_work, delta_pay, dual_m, target_mask, arena)) {
+                    const uint32_t delta_p18 = static_cast<uint32_t>(delta_pay.w[0]);
+                    if (delta_p18 != 0u && (delta_pay.w[0] >> 18u) == 0ULL && target_mask != 0ULL) {
+                        for (uint32_t slot = 0u; slot < dec->local_ht.cap; ++slot) {
+                            const uint64_t l_cand = dec->local_ht.tags[slot];
+                            if (l_cand == 0ULL) continue;
+                            uint32_t st = 0u;
+                            uint8_t offs[11], bins4[4];
+                            v2_t5_hash_w96(l_cand, local_b.R_pay, st, offs, bins4);
+                            uint64_t sig = 0ULL;
+                            for (unsigned t = 0u; t < 11u; ++t) {
+                                uint32_t r0 = st + offs[t];
+                                if (r0 >= local_b.R_pay) r0 -= local_b.R_pay;
+                                sig ^= dual_m[v2_t5_band_fold_row(r0, local_b.R_pay, Rp_send)];
+                            }
+                            if (sig != target_mask) continue;
+                            if (v2_t3_try_commit_peeled_pair(
+                                    dec, local_b, dvtc64, diff_s1, diff_s3,
+                                    l_cand, delta_p18,
+                                    rem_loc, nr, cand_rem, cand_loc, nl,
+                                    Rp_send, hp_send, Y_work, H_work, Y_try, X_rem, arena)) {
+                                arena.rewind(mark);
+                                return OCELOT_OK;
+                            }
                         }
                     }
                 }
@@ -2433,8 +2711,13 @@ static ocelot_status_t v2_t3_decode_complete_body(
     bool is_flight2_10k,
     V2BumpArena& arena) noexcept
 {
+    if ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_PS24_ONLY) != 0u) return OCELOT_CORRUPT;
+    const bool frame_10k = ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_MODE_10K) != 0u);
+
     if ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY) != 0u) {
-        if (is_flight2_10k || hdr.payload_bytes != 0u || hdr.param_u32 != local_b.R_pay) return OCELOT_CORRUPT;
+        if (is_flight2_10k || frame_10k || hdr.payload_bytes != 0u || hdr.param_u32 != local_b.R_pay) {
+            return OCELOT_CORRUPT;
+        }
         if (dvtc64.is_zero()) {
             v2_t3_commit_solution(dec, nullptr, 0u, nullptr, 0u, arena);
             return OCELOT_OK;
@@ -2468,13 +2751,17 @@ static ocelot_status_t v2_t3_decode_complete_body(
     const bool non_compressed =
         ((sh.flight_flags & (OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY | OCELOT_V2_WIRE_FLAG_PS24_ONLY | OCELOT_V2_WIRE_FLAG_MODE_10K)) != 0u);
     if (non_compressed) {
-        if (static_cast<size_t>(sh.payload_bytes) + 48u != comp_len) {
+        if (!v2_slpb8_validate_embedded_schema(sh, frame_10k, OCELOT_V2_FLIGHT_1RTT, !frame_10k, comp_len)) {
             arena.rewind(mark);
             return OCELOT_CORRUPT;
         }
         sa_ptr = frame + pos;
         sa_len = comp_len;
     } else {
+        if (frame_10k) {
+            arena.rewind(mark);
+            return OCELOT_CORRUPT;
+        }
         const uint32_t R_sa   = v2_slpb8_param_R(sh.param_u32);
         const uint32_t n_cube = v2_slpb8_param_ncube(sh.param_u32);
         const uint32_t n_lay  = v2_slpb8_param_nlay(sh.param_u32);
@@ -2494,35 +2781,37 @@ static ocelot_status_t v2_t3_decode_complete_body(
         const size_t rem_c = static_cast<size_t>(n_cube) * 6u;
         const size_t exp_sa_len = prefix_len + static_cast<size_t>(n_bh) * 6u + rem_c;
         if (comp_len != prefix_len + p30_bytes + rem_c ||
-            static_cast<size_t>(sh.payload_bytes) + 48u != exp_sa_len ||
+            !v2_slpb8_validate_embedded_schema(sh, false, OCELOT_V2_FLIGHT_1RTT, false, exp_sa_len) ||
             exp_sa_len > kMaxEmbeddedSlpb8Bytes) {
             arena.rewind(mark);
             return OCELOT_CORRUPT;
         }
-        uint8_t* sa_buf = arena.alloc<uint8_t>(exp_sa_len, 64u);
-        uint64_t* bh30  = arena.alloc<uint64_t>(n_bh + 1u, 64u);
-        if (!sa_buf || !bh30) { arena.rewind(mark); return OCELOT_CAPACITY; }
-        memcpy(sa_buf, frame + pos, prefix_len);
-        (void)v2_unpack_bits_u64(frame + pos + prefix_len, bh30, n_bh, 30u);
-        size_t wr = prefix_len;
-        for (uint32_t i = 0u; i < n_bh; ++i) {
-            v2_store_le48(sa_buf + wr, bh30[i]);
-            wr += 6u;
+        if (!dvtc64.is_zero()) {
+            uint8_t* sa_buf = arena.alloc<uint8_t>(exp_sa_len, 64u);
+            uint64_t* bh30  = arena.alloc<uint64_t>(n_bh + 1u, 64u);
+            if (!sa_buf || !bh30) { arena.rewind(mark); return OCELOT_CAPACITY; }
+            memcpy(sa_buf, frame + pos, prefix_len);
+            (void)v2_unpack_bits_u64(frame + pos + prefix_len, bh30, n_bh, 30u);
+            size_t wr = prefix_len;
+            for (uint32_t i = 0u; i < n_bh; ++i) {
+                v2_store_le48(sa_buf + wr, bh30[i]);
+                wr += 6u;
+            }
+            if (rem_c > 0u) {
+                memcpy(sa_buf + wr, frame + pos + prefix_len + p30_bytes, rem_c);
+                wr += rem_c;
+            }
+            sa_ptr = sa_buf;
+            sa_len = wr;
         }
-        if (rem_c > 0u) {
-            memcpy(sa_buf + wr, frame + pos + prefix_len + p30_bytes, rem_c);
-            wr += rem_c;
-        }
-        sa_ptr = sa_buf;
-        sa_len = wr;
     }
     pos += comp_len;
 
     const uint32_t Rp = core_load_le32(frame + pos); pos += 4u;
     if (Rp != local_b.R_pay) { arena.rewind(mark); return OCELOT_CORRUPT; }
     const size_t u18_bytes = (Rp > 0u) ? ((static_cast<size_t>(Rp) * 18u + 7u) >> 3u) : 0u;
-    const size_t h3_bytes  = (Rp > 0u) ? (static_cast<size_t>(local_b.H_pay) * 3u) : 0u;
-    if (pos + u18_bytes + h3_bytes != frame_bytes) { arena.rewind(mark); return OCELOT_CORRUPT; }
+    const size_t h8_bytes  = (Rp > 0u) ? (static_cast<size_t>(local_b.H_pay) * 8u) : 0u;
+    if (pos + u18_bytes + h8_bytes != frame_bytes) { arena.rewind(mark); return OCELOT_CORRUPT; }
 
     if (dvtc64.is_zero()) {
         v2_t3_commit_solution(dec, nullptr, 0u, nullptr, 0u, arena);
@@ -2552,8 +2841,8 @@ static ocelot_status_t v2_t3_decode_complete_body(
         pos += v2_unpack_bits_u64(frame + pos, raw18, Rp, 18u);
         for (uint32_t r = 0u; r < Rp; ++r) Y_pay[r].w[0] = raw18[r] ^ local_b.pay_band[r];
         for (int32_t h = 0; h < local_b.H_pay; ++h) {
-            H_pay[h].w[0] = (v2_load_le24(frame + pos) ^ local_b.pay_heavy[h]) & 0xFFFFFFu;
-            pos += 3u;
+            H_pay[h].w[0] = core_load_le64(frame + pos) ^ local_b.pay_heavy[h];
+            pos += 8u;
         }
     }
 
@@ -2579,9 +2868,8 @@ ocelot_status_t v2_t3_process_frame(
     req_written = 0u;
     if (req_cap > 0u && !req_out) return OCELOT_INVALID_INPUT;
     if (dec->local_overflow) return OCELOT_CAPACITY;
-    dec->t3_small.finalize_heavy(dec->kt);
-    if (dec->has_10k) dec->t3_10k.finalize_heavy(dec->kt);
 
+    const uint8_t jr_req_bit = dec->use_jr_flag ? OCELOT_V2_REQ_FLAG_JR_IRS : 0u;
     ocelot_v2_wire_header_t hdr{};
     V2DualVtc dvtc64{};
     const ocelot_status_t hst = v2_unpack_and_auth_header48(
@@ -2589,10 +2877,10 @@ ocelot_status_t v2_t3_process_frame(
         static_cast<uint8_t>(OCELOT_V2_PROFILE_T3_INDEXED46),
         dec->t3_small.full_vtc64, hdr, dvtc64);
     if (hst != OCELOT_OK) return hst;
-    if ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_JR_IRS) != 0u) return OCELOT_CORRUPT;
 
     const uint8_t fl = static_cast<uint8_t>(hdr.flight_flags & OCELOT_V2_FLIGHT_MASK);
     if (fl == OCELOT_V2_FLIGHT_1RTT) {
+        if ((dec->cfg.flags & OCELOT_V2_FLAG_TWO_FLIGHT) != 0u) return OCELOT_CORRUPT;
         if (dec->fstate.phase != 0u) return OCELOT_BAD_STATE;
         const bool frame_10k = ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_MODE_10K) != 0u);
         if (frame_10k && !dec->has_10k) return OCELOT_CAPACITY;
@@ -2613,14 +2901,12 @@ ocelot_status_t v2_t3_process_frame(
         const uint32_t sa_len = core_load_le32(frame + 64u);
         if (68u + static_cast<size_t>(sa_len) != frame_bytes) return OCELOT_CORRUPT;
 
+        ocelot_v2_wire_header_t sh{};
+        if (ocelot_v2_wire_header_decode(frame + 68u, sa_len, &sh) != OCELOT_OK ||
+            !v2_slpb8_validate_embedded_schema(sh, false, OCELOT_V2_FLIGHT_1, false, sa_len)) {
+            return OCELOT_CORRUPT;
+        }
         if (dvtc64.is_zero()) {
-            ocelot_v2_wire_header_t sh{};
-            if (ocelot_v2_wire_header_decode(frame + 68u, sa_len, &sh) != OCELOT_OK ||
-                sh.profile_id != OCELOT_V2_PROFILE_SLPB8 ||
-                (sh.flight_flags & OCELOT_V2_FLIGHT_MASK) != OCELOT_V2_FLIGHT_1 ||
-                static_cast<size_t>(sh.payload_bytes) + 48u != sa_len) {
-                return OCELOT_CORRUPT;
-            }
             v2_t3_commit_solution(dec, nullptr, 0u, nullptr, 0u, arena);
             return OCELOT_OK;
         }
@@ -2642,7 +2928,7 @@ ocelot_status_t v2_t3_process_frame(
             dec->kt, &dec->prp, dec->kseed, dec->t3_small.stage_a,
             dec->has_10k ? &dec->t3_10k.stage_a : nullptr, stg,
             frame + 68u, sa_len, sa_req_buf, sizeof(sa_req_buf), sa_req_len,
-            tmp_rem, nr, tmp_loc, nl, dec->max_out_cap, arena);
+            tmp_rem, nr, tmp_loc, nl, dec->max_out_cap, arena, jr_req_bit);
 
         if (sa_st == OCELOT_OK) {
             if (nr == 0u) {
@@ -2671,7 +2957,8 @@ ocelot_status_t v2_t3_process_frame(
             dec->fstate.used_10k       = false;
             dec->fstate.phase          = 4u;
             v2_pack_req16(dec->kt, &dec->prp, static_cast<uint8_t>(OCELOT_V2_PROFILE_T3_INDEXED46),
-                          OCELOT_V2_REQ_FLAG_STAGE_B_BAND, static_cast<uint16_t>(H_sb), R_sb, req_out);
+                          static_cast<uint8_t>(OCELOT_V2_REQ_FLAG_STAGE_B_BAND | jr_req_bit),
+                          static_cast<uint16_t>(H_sb), R_sb, req_out);
             req_written = 16u;
             arena.rewind(mark);
             return OCELOT_NEED_MORE;
@@ -2688,7 +2975,8 @@ ocelot_status_t v2_t3_process_frame(
                 arena.rewind(mark);
                 return OCELOT_BUFFER_TOO_SMALL;
             }
-            if (rq.req_flags == OCELOT_V2_REQ_FLAG_STAGE_A_BAND) {
+            const uint8_t rq_act = static_cast<uint8_t>(rq.req_flags & ~OCELOT_V2_REQ_FLAG_JR_IRS);
+            if (rq_act == OCELOT_V2_REQ_FLAG_STAGE_A_BAND) {
                 const uint32_t R_sa  = rq.req_param_u32;
                 const uint32_t nc_sa = rq.aux_u16;
                 uint32_t d_ub = stg.n_odd_small + 2u * nc_sa;
@@ -2712,19 +3000,20 @@ ocelot_status_t v2_t3_process_frame(
                 const uint16_t aux = static_cast<uint16_t>((nc_sa & 0x3Fu) | ((H_sb & 0x3Fu) << 6u));
                 const uint32_t prm = (R_sa & 0xFFFu) | ((R_sb & 0xFFFFu) << 12u);
                 v2_pack_req16(dec->kt, &dec->prp, static_cast<uint8_t>(OCELOT_V2_PROFILE_T3_INDEXED46),
-                              static_cast<uint8_t>(OCELOT_V2_REQ_FLAG_STAGE_A_BAND | OCELOT_V2_REQ_FLAG_STAGE_B_BAND),
+                              static_cast<uint8_t>(OCELOT_V2_REQ_FLAG_STAGE_A_BAND | OCELOT_V2_REQ_FLAG_STAGE_B_BAND | jr_req_bit),
                               aux, prm, req_out);
                 req_written = 16u;
                 arena.rewind(mark);
                 return OCELOT_NEED_MORE;
             }
-            if (rq.req_flags == OCELOT_V2_REQ_FLAG_NEED_10K) {
+            if (rq_act == OCELOT_V2_REQ_FLAG_NEED_10K) {
                 stg.odd_L_small = dec->fstate.odd_L_small;
                 dec->fstate = stg;
                 dec->fstate.outer_dvtc     = dvtc64;
                 dec->fstate.has_outer_dvtc = true;
                 v2_pack_req16(dec->kt, &dec->prp, static_cast<uint8_t>(OCELOT_V2_PROFILE_T3_INDEXED46),
-                              OCELOT_V2_REQ_FLAG_NEED_10K, 0u, rq.req_param_u32, req_out);
+                              static_cast<uint8_t>(OCELOT_V2_REQ_FLAG_NEED_10K | jr_req_bit),
+                              0u, rq.req_param_u32, req_out);
                 req_written = 16u;
                 arena.rewind(mark);
                 return OCELOT_NEED_MORE;
@@ -2738,7 +3027,9 @@ ocelot_status_t v2_t3_process_frame(
     }
 
     if (fl == OCELOT_V2_FLIGHT_STAGE_B && dec->fstate.phase == 4u) {
-        if ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_MODE_10K) != 0u) return OCELOT_CORRUPT;
+        if ((hdr.flight_flags & (OCELOT_V2_WIRE_FLAG_MODE_10K | OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY | OCELOT_V2_WIRE_FLAG_PS24_ONLY)) != 0u) {
+            return OCELOT_CORRUPT;
+        }
         if (!dec->fstate.has_outer_dvtc || !v2_dvtc_eq(dvtc64, dec->fstate.outer_dvtc)) {
             return OCELOT_SESSION_MISMATCH;
         }
@@ -2750,7 +3041,7 @@ ocelot_status_t v2_t3_process_frame(
             return OCELOT_CORRUPT;
         }
         const size_t u18b = (rs > 0u) ? ((static_cast<size_t>(rs) * 18u + 7u) >> 3u) : 0u;
-        if (48u + u18b + static_cast<size_t>(hs) * 3u != frame_bytes) return OCELOT_CORRUPT;
+        if (48u + u18b + static_cast<size_t>(hs) * 8u != frame_bytes) return OCELOT_CORRUPT;
 
         const size_t mark = arena.mark();
         V2Pay24* Y_pay = (rs > 0u) ? arena.alloc_zero<V2Pay24>(rs, 64u) : nullptr;
@@ -2766,8 +3057,8 @@ ocelot_status_t v2_t3_process_frame(
         }
         V2Pay24 H_pay[24] = {};
         for (uint32_t h = 0u; h < hs; ++h) {
-            H_pay[h].w[0] = (v2_load_le24(frame + pos) ^ local_b.pay_heavy[h]) & 0xFFFFFFu;
-            pos += 3u;
+            H_pay[h].w[0] = core_load_le64(frame + pos) ^ local_b.pay_heavy[h];
+            pos += 8u;
         }
         ocelot_status_t st = v2_t3_finish_stage_b(
             dec, local_b, dvtc64, dec->fstate.t3_diff_s1, dec->fstate.t3_diff_s3,
@@ -2780,7 +3071,9 @@ ocelot_status_t v2_t3_process_frame(
     }
 
     if (fl == OCELOT_V2_FLIGHT_2 && dec->fstate.phase == 1u) {
-        if ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_MODE_10K) != 0u) return OCELOT_CORRUPT;
+        if ((hdr.flight_flags & (OCELOT_V2_WIRE_FLAG_MODE_10K | OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY | OCELOT_V2_WIRE_FLAG_PS24_ONLY)) != 0u) {
+            return OCELOT_CORRUPT;
+        }
         if (!dec->fstate.has_outer_dvtc || !v2_dvtc_eq(dvtc64, dec->fstate.outer_dvtc)) {
             return OCELOT_SESSION_MISMATCH;
         }
@@ -2793,7 +3086,7 @@ ocelot_status_t v2_t3_process_frame(
         }
         const uint32_t sa_len = core_load_le32(frame + 48u);
         const size_t u18b = (rs > 0u) ? ((static_cast<size_t>(rs) * 18u + 7u) >> 3u) : 0u;
-        const size_t sb_bytes = u18b + static_cast<size_t>(hs) * 3u;
+        const size_t sb_bytes = u18b + static_cast<size_t>(hs) * 8u;
         if (sa_len < 48u || 52u + static_cast<size_t>(sa_len) + sb_bytes != frame_bytes) {
             return OCELOT_CORRUPT;
         }
@@ -2802,7 +3095,7 @@ ocelot_status_t v2_t3_process_frame(
         ocelot_status_t sa_st = v2_slpb8_process_2flight(
             dec->kt, &dec->prp, dec->kseed, local_b.stage_a, nullptr, dec->fstate,
             frame + 52u, sa_len, nullptr, 0u, dummy_wr,
-            dec->fstate.stage_a_rem, nr, dec->fstate.stage_a_loc, nl, dec->max_out_cap, arena);
+            dec->fstate.stage_a_rem, nr, dec->fstate.stage_a_loc, nl, dec->max_out_cap, arena, jr_req_bit);
         if (sa_st != OCELOT_OK) return (sa_st == OCELOT_NEED_MORE) ? OCELOT_STALLED : sa_st;
 
         const size_t mark = arena.mark();
@@ -2819,8 +3112,8 @@ ocelot_status_t v2_t3_process_frame(
         }
         V2Pay24 H_pay[24] = {};
         for (uint32_t h = 0u; h < hs; ++h) {
-            H_pay[h].w[0] = (v2_load_le24(frame + pos) ^ local_b.pay_heavy[h]) & 0xFFFFFFu;
-            pos += 3u;
+            H_pay[h].w[0] = core_load_le64(frame + pos) ^ local_b.pay_heavy[h];
+            pos += 8u;
         }
         ocelot_status_t st = v2_t3_finish_stage_b(
             dec, local_b, dvtc64, dec->fstate.t3_diff_s1, dec->fstate.t3_diff_s3,
@@ -2859,13 +3152,23 @@ void v2_t5_ingest_batch(
     V2BumpArena& arena) noexcept
 {
     if (count == 0u) return;
-    sk.finalized = false;
 
     const size_t mark = arena.mark();
     static constexpr size_t kChunk = 256u;
+    uint8_t*  h0_raw = arena.alloc<uint8_t>(kChunk * 8u, 64u);
+    uint8_t*  y_raw  = arena.alloc<uint8_t>(kChunk * 8u, 64u);
     uint64_t* h0_buf = arena.alloc<uint64_t>(kChunk, 64u);
     uint64_t* y_buf  = arena.alloc<uint64_t>(kChunk, 64u);
-    if (!h0_buf || !y_buf) { arena.rewind(mark); return; }
+    uint64_t* c0     = arena.alloc<uint64_t>(kChunk, 64u);
+    uint64_t* c1     = arena.alloc<uint64_t>(kChunk, 64u);
+    uint64_t* c2     = arena.alloc<uint64_t>(kChunk, 64u);
+    uint64_t* n0     = arena.alloc<uint64_t>(kChunk, 64u);
+    uint64_t* n1     = arena.alloc<uint64_t>(kChunk, 64u);
+    uint64_t* n2     = arena.alloc<uint64_t>(kChunk, 64u);
+    if (!h0_raw || !y_raw || !h0_buf || !y_buf || !c0 || !c1 || !c2 || !n0 || !n1 || !n2) {
+        arena.rewind(mark);
+        return;
+    }
 
     const uint32_t op = sk.is_t5c ? OCELOT_V2_PRP_KEY32_RAW_H0 : OCELOT_V2_PRP_KEY32_WHITEN;
 
@@ -2873,16 +3176,21 @@ void v2_t5_ingest_batch(
         const size_t n = (count - base < kChunk) ? (count - base) : kChunk;
         const uint8_t* chunk_p = keys32 + base * 32u;
 
-        kt->v2_feistel_vtc_batch(prp, chunk_p, n, op, h0_buf,
+        kt->v2_feistel_vtc_batch(prp, chunk_p, n, op, h0_raw,
                                  &sk.full_vtc32.lo, &sk.full_vtc32.hi, &sk.full_vtc32.g32, 1);
         sk.full_vtc32.cnt += static_cast<int64_t>(n);
 
+        uint64_t or0 = 0ULL, or1 = 0ULL, or2 = 0ULL;
         for (size_t i = 0u; i < n; ++i) {
             const uint8_t* kp = chunk_p + i * 32u;
-            const uint64_t h0 = h0_buf[i];
+            const uint64_t h0 = core_load_le64(h0_raw + i * 8u);
+            h0_buf[i] = h0;
             const uint64_t w1 = core_load_le64(kp + 8u);
             const uint64_t w2 = core_load_le64(kp + 16u);
             const uint64_t w3 = core_load_le64(kp + 24u);
+            c0[i] = w1; or0 |= w1;
+            c1[i] = w2; or1 |= w2;
+            c2[i] = w3; or2 |= w3;
 
             if (sk.is_t5c && opt_ht && opt_ht->cap > 0u) {
                 const V2HtInsertStatus ist = opt_ht->insert_32b(h0, kp);
@@ -2898,7 +3206,6 @@ void v2_t5_ingest_batch(
 
             if (sk.R_band > 0u) {
                 const V2Pay24 pv_band{{w1, w2, w3, lh}};
-                const V2Pay24 pv_bin{{w1, w2, w3, 0ULL}};
                 uint32_t st = 0u;
                 uint8_t offs[11], bins4[4];
                 v2_t5_hash_w96(h0, sk.R_band, st, offs, bins4);
@@ -2907,12 +3214,43 @@ void v2_t5_ingest_batch(
                     if (r >= sk.R_band) r -= sk.R_band;
                     v2_xor_pay24(sk.band_y[r], pv_band);
                 }
-                for (unsigned bi = 0u; bi < 4u; ++bi) v2_xor_pay24(sk.bins[bins4[bi]], pv_bin);
             }
         }
 
-        kt->v2_feistel_vtc_batch(prp, h0_buf, n, OCELOT_V2_PRP_FWD8_VTC, y_buf,
+        if (sk.R_band > 0u && sk.H_rows > 0 && (or0 | or1 | or2) != 0ULL) {
+            uint64_t a0 = 0ULL, a1 = 0ULL, a2 = 0ULL;
+            for (size_t i = 0u; i < n; ++i) { a0 ^= c0[i]; a1 ^= c1[i]; a2 ^= c2[i]; }
+            sk.heavy[0].w[0] ^= a0;
+            sk.heavy[0].w[1] ^= a1;
+            sk.heavy[0].w[2] ^= a2;
+            for (int32_t h = 1; h < sk.H_rows; ++h) {
+                if (or0 != 0ULL) {
+                    kt->gf64_mul_batch(c0, h0_buf, n0, n);
+                    uint64_t acc = 0ULL;
+                    for (size_t i = 0u; i < n; ++i) acc ^= n0[i];
+                    sk.heavy[h].w[0] ^= acc;
+                    uint64_t* sw = c0; c0 = n0; n0 = sw;
+                }
+                if (or1 != 0ULL) {
+                    kt->gf64_mul_batch(c1, h0_buf, n1, n);
+                    uint64_t acc = 0ULL;
+                    for (size_t i = 0u; i < n; ++i) acc ^= n1[i];
+                    sk.heavy[h].w[1] ^= acc;
+                    uint64_t* sw = c1; c1 = n1; n1 = sw;
+                }
+                if (or2 != 0ULL) {
+                    kt->gf64_mul_batch(c2, h0_buf, n2, n);
+                    uint64_t acc = 0ULL;
+                    for (size_t i = 0u; i < n; ++i) acc ^= n2[i];
+                    sk.heavy[h].w[2] ^= acc;
+                    uint64_t* sw = c2; c2 = n2; n2 = sw;
+                }
+            }
+        }
+
+        kt->v2_feistel_vtc_batch(prp, h0_raw, n, OCELOT_V2_PRP_FWD8_VTC, y_raw,
                                  &sk.stage_a.vtc.lo, &sk.stage_a.vtc.hi, &sk.stage_a.vtc.g32, 1);
+        for (size_t i = 0u; i < n; ++i) y_buf[i] = core_load_le64(y_raw + i * 8u);
         sk.stage_a.vtc.cnt += static_cast<int64_t>(n);
         ocelot_v2_slpb8_ingest_y_batch(kt, kseed, y_buf, n, sk.stage_a);
     }
@@ -2926,13 +3264,13 @@ static size_t v2_t5_stage_b_wire_bytes(bool is_t5c, uint32_t R_send, uint32_t H_
     return static_cast<size_t>(R_send) * row_b + static_cast<size_t>(H_send) * 24u;
 }
 
-static bool v2_t5_write_stage_b_payload(
+static void v2_t5_write_stage_b_payload_preflighted(
     const V2T5Sketch& sk,
     uint32_t R_send,
     uint32_t H_send,
+    V2Pay24* opt_folded,
     uint8_t* dst,
-    size_t& pos,
-    V2BumpArena& arena) noexcept
+    size_t& pos) noexcept
 {
     const size_t row_b = sk.is_t5c ? 32u : 24u;
     if (R_send > 0u) {
@@ -2945,20 +3283,17 @@ static bool v2_t5_write_stage_b_payload(
                 pos += row_b;
             }
         } else {
-            const size_t mark = arena.mark();
-            V2Pay24* folded = arena.alloc_zero<V2Pay24>(R_send, 64u);
-            if (!folded) return false;
+            memset(opt_folded, 0, static_cast<size_t>(R_send) * sizeof(V2Pay24));
             for (uint32_t r = 0u; r < sk.R_band; ++r) {
-                v2_xor_pay24(folded[v2_t5_band_fold_row(r, sk.R_band, R_send)], sk.band_y[r]);
+                v2_xor_pay24(opt_folded[v2_t5_band_fold_row(r, sk.R_band, R_send)], sk.band_y[r]);
             }
             for (uint32_t r = 0u; r < R_send; ++r) {
-                core_store_le64(dst + pos + 0u,  folded[r].w[0]);
-                core_store_le64(dst + pos + 8u,  folded[r].w[1]);
-                core_store_le64(dst + pos + 16u, folded[r].w[2]);
-                if (sk.is_t5c) core_store_le64(dst + pos + 24u, folded[r].w[3]);
+                core_store_le64(dst + pos + 0u,  opt_folded[r].w[0]);
+                core_store_le64(dst + pos + 8u,  opt_folded[r].w[1]);
+                core_store_le64(dst + pos + 16u, opt_folded[r].w[2]);
+                if (sk.is_t5c) core_store_le64(dst + pos + 24u, opt_folded[r].w[3]);
                 pos += row_b;
             }
-            arena.rewind(mark);
         }
     }
     for (uint32_t h = 0u; h < H_send; ++h) {
@@ -2967,12 +3302,11 @@ static bool v2_t5_write_stage_b_payload(
         core_store_le64(dst + pos + 16u, sk.heavy[h].w[2]);
         pos += 24u;
     }
-    return true;
 }
 
 static ocelot_status_t v2_t5_serialize_complete_frame(
     ocelot_v2_encoder_t* enc,
-    V2T5Sketch& sk,
+    const V2T5Sketch& sk,
     uint32_t tier_budget,
     uint8_t flight_byte,
     uint8_t* dst,
@@ -2982,7 +3316,6 @@ static ocelot_status_t v2_t5_serialize_complete_frame(
 {
     const uint8_t prof_id = static_cast<uint8_t>(enc->cfg.profile);
     const uint8_t jr_bit = enc->use_jr_flag ? OCELOT_V2_WIRE_FLAG_JR_IRS : 0u;
-    sk.finalize_heavy(enc->kt);
 
     if (tier_budget == 0u) {
         if (dst_bytes < 48u) return OCELOT_BUFFER_TOO_SMALL;
@@ -2993,37 +3326,40 @@ static ocelot_status_t v2_t5_serialize_complete_frame(
         return OCELOT_OK;
     }
 
-    const size_t mark = arena.mark();
-    uint8_t* tmp_sa = arena.alloc<uint8_t>(131072u, 64u);
-    if (!tmp_sa) return OCELOT_CAPACITY;
-    const size_t sa_len = v2_slpb8_encode_frame(enc->kt, &enc->prp, enc->kseed, sk.stage_a, tier_budget, tmp_sa, arena);
-    if (sa_len == 0u) { arena.rewind(mark); return OCELOT_CAPACITY; }
-
     uint32_t R_send = sk.R_band;
     uint32_t H_send = static_cast<uint32_t>(sk.H_rows);
     if (tier_budget < sk.R_band) {
         v2_t5_plan_exact_band(tier_budget, sk.R_band, R_send, H_send);
     }
 
-    const size_t anc_bytes = sk.is_t5c ? 56u : 0u;
+    /* Preflight ALL scratch allocations before checking/writing dst (R2-P2-07) */
+    const size_t mark = arena.mark();
+    uint8_t* tmp_sa = arena.alloc<uint8_t>(131072u, 64u);
+    V2Pay24* folded = (R_send > 0u && R_send != sk.R_band) ? arena.alloc<V2Pay24>(R_send, 64u) : nullptr;
+    if (!tmp_sa || (R_send > 0u && R_send != sk.R_band && !folded)) {
+        arena.rewind(mark);
+        return OCELOT_CAPACITY;
+    }
+    const size_t sa_len = v2_slpb8_encode_frame(
+        enc->kt, &enc->prp, enc->kseed, sk.stage_a, tier_budget, tmp_sa, arena, 0u, 0u, jr_bit);
+    if (sa_len == 0u) { arena.rewind(mark); return OCELOT_CAPACITY; }
+
+    const size_t anc_bytes = sk.is_t5c ? kT5CAnchorWireBytes : 0u;
     const size_t sb_bytes  = v2_t5_stage_b_wire_bytes(sk.is_t5c, R_send, H_send);
     const size_t need      = 48u + anc_bytes + 4u + sa_len + 5u + sb_bytes;
     if (dst_bytes < need) { arena.rewind(mark); return OCELOT_BUFFER_TOO_SMALL; }
 
     size_t pos = 48u;
     if (sk.is_t5c) {
-        v2_pack_t5c_anchor56(sk.t5c_anchor, dst + pos);
-        pos += 56u;
+        v2_pack_t5c_anchor96(sk.t5c_anchor, dst + pos);
+        pos += kT5CAnchorWireBytes;
     }
     core_store_le32(dst + pos, static_cast<uint32_t>(sa_len)); pos += 4u;
     memcpy(dst + pos, tmp_sa, sa_len); pos += sa_len;
     core_store_le32(dst + pos, R_send); pos += 4u;
     dst[pos++] = static_cast<uint8_t>(H_send);
 
-    if (!v2_t5_write_stage_b_payload(sk, R_send, H_send, dst, pos, arena)) {
-        arena.rewind(mark);
-        return OCELOT_CAPACITY;
-    }
+    v2_t5_write_stage_b_payload_preflighted(sk, R_send, H_send, folded, dst, pos);
 
     const uint8_t ff = static_cast<uint8_t>(
         flight_byte | jr_bit | (sk.stage_a.mode_10k ? OCELOT_V2_WIRE_FLAG_MODE_10K : 0u));
@@ -3048,20 +3384,18 @@ ocelot_status_t v2_t5_emit_flight1(
     const bool two_fl = ((enc->cfg.flags & OCELOT_V2_FLAG_TWO_FLIGHT) != 0u);
 
     if (two_fl) {
-        enc->t5_small.finalize_heavy(enc->kt);
-        if (enc->has_10k) enc->t5_10k.finalize_heavy(enc->kt);
         const size_t mark = arena.mark();
         uint8_t* tmp_f1 = arena.alloc<uint8_t>(2048u, 64u);
         if (!tmp_f1) return OCELOT_CAPACITY;
-        const size_t sa_len = v2_slpb8_emit_f1(enc->kt, &enc->prp, enc->t5_small.stage_a, tmp_f1, arena);
+        const size_t sa_len = v2_slpb8_emit_f1(enc->kt, &enc->prp, enc->t5_small.stage_a, tmp_f1, arena, jr_bit);
         if (sa_len == 0u) { arena.rewind(mark); return OCELOT_CAPACITY; }
-        const size_t anc_b = enc->t5_small.is_t5c ? 56u : 0u;
+        const size_t anc_b = enc->t5_small.is_t5c ? kT5CAnchorWireBytes : 0u;
         const size_t exact_need = 48u + anc_b + 4u + sa_len;
         if (dst_bytes < exact_need) { arena.rewind(mark); return OCELOT_BUFFER_TOO_SMALL; }
         size_t pos = 48u;
         if (enc->t5_small.is_t5c) {
-            v2_pack_t5c_anchor56(enc->t5_small.t5c_anchor, dst + pos);
-            pos += 56u;
+            v2_pack_t5c_anchor96(enc->t5_small.t5c_anchor, dst + pos);
+            pos += kT5CAnchorWireBytes;
         }
         core_store_le32(dst + pos, static_cast<uint32_t>(sa_len)); pos += 4u;
         memcpy(dst + pos, tmp_f1, sa_len); pos += sa_len;
@@ -3074,7 +3408,7 @@ ocelot_status_t v2_t5_emit_flight1(
     }
 
     const bool use_10k = (tier_budget > OCELOT_V2_MAX_DIFF_SMALL && enc->has_10k);
-    V2T5Sketch& sk = use_10k ? enc->t5_10k : enc->t5_small;
+    const V2T5Sketch& sk = use_10k ? enc->t5_10k : enc->t5_small;
     return v2_t5_serialize_complete_frame(enc, sk, tier_budget, OCELOT_V2_FLIGHT_1RTT, dst, dst_bytes, written, arena);
 }
 
@@ -3091,27 +3425,30 @@ ocelot_status_t v2_t5_respond(
     const uint8_t act_flags = static_cast<uint8_t>(req.req_flags & ~OCELOT_V2_REQ_FLAG_JR_IRS);
 
     if (act_flags == OCELOT_V2_REQ_FLAG_STAGE_B_BAND) {
-        V2T5Sketch& sk = enc->t5_small;
-        sk.finalize_heavy(enc->kt);
+        const V2T5Sketch& sk = enc->t5_small;
         const uint32_t rs = req.req_param_u32;
         const uint32_t hs = req.aux_u16;
         if (rs > sk.R_band || hs > 24u) return OCELOT_CORRUPT;
         const size_t need = 48u + v2_t5_stage_b_wire_bytes(sk.is_t5c, rs, hs);
-        if (dst_bytes < need) return OCELOT_BUFFER_TOO_SMALL;
+
+        const size_t mark = arena.mark();
+        V2Pay24* folded = (rs > 0u && rs != sk.R_band) ? arena.alloc<V2Pay24>(rs, 64u) : nullptr;
+        if (rs > 0u && rs != sk.R_band && !folded) { arena.rewind(mark); return OCELOT_CAPACITY; }
+        if (dst_bytes < need) { arena.rewind(mark); return OCELOT_BUFFER_TOO_SMALL; }
 
         size_t pos = 48u;
-        if (!v2_t5_write_stage_b_payload(sk, rs, hs, dst, pos, arena)) return OCELOT_CAPACITY;
+        v2_t5_write_stage_b_payload_preflighted(sk, rs, hs, folded, dst, pos);
         v2_pack_header48(enc->kt, &enc->prp, sk.full_vtc32, prof_id,
                          static_cast<uint8_t>(OCELOT_V2_FLIGHT_STAGE_B | jr_bit),
                          (rs & 0xFFFFu) | ((hs & 0x3Fu) << 16u),
                          static_cast<uint32_t>(pos - 48u), dst);
         written = pos;
+        arena.rewind(mark);
         return OCELOT_OK;
     }
 
     if (act_flags == (OCELOT_V2_REQ_FLAG_STAGE_A_BAND | OCELOT_V2_REQ_FLAG_STAGE_B_BAND)) {
-        V2T5Sketch& sk = enc->t5_small;
-        sk.finalize_heavy(enc->kt);
+        const V2T5Sketch& sk = enc->t5_small;
         const uint32_t R_sa  = req.req_param_u32 & 0xFFFu;
         const uint32_t R_sb  = (req.req_param_u32 >> 12u) & 0xFFFFu;
         const uint32_t nc_sa = req.aux_u16 & 0x3Fu;
@@ -3124,14 +3461,16 @@ ocelot_status_t v2_t5_respond(
 
         const size_t mark = arena.mark();
         uint8_t* tmp_sa = arena.alloc<uint8_t>(16384u, 64u);
-        if (!tmp_sa) return OCELOT_CAPACITY;
+        V2Pay24* folded = (R_sb > 0u && R_sb != sk.R_band) ? arena.alloc<V2Pay24>(R_sb, 64u) : nullptr;
+        if (!tmp_sa || (R_sb > 0u && R_sb != sk.R_band && !folded)) { arena.rewind(mark); return OCELOT_CAPACITY; }
+
         ocelot_v2_wire_req_t sa_req{};
         sa_req.magic         = OCELOT_V2_WIRE_REQ_MAGIC;
         sa_req.profile_id    = static_cast<uint8_t>(OCELOT_V2_PROFILE_SLPB8);
-        sa_req.req_flags     = OCELOT_V2_REQ_FLAG_STAGE_A_BAND;
+        sa_req.req_flags     = static_cast<uint8_t>(OCELOT_V2_REQ_FLAG_STAGE_A_BAND | (req.req_flags & OCELOT_V2_REQ_FLAG_JR_IRS));
         sa_req.aux_u16       = static_cast<uint16_t>(nc_sa);
         sa_req.req_param_u32 = R_sa;
-        const size_t sa_len = v2_slpb8_emit_f2(enc->kt, &enc->prp, sk.stage_a, nullptr, sa_req, tmp_sa, arena);
+        const size_t sa_len = v2_slpb8_emit_f2(enc->kt, &enc->prp, sk.stage_a, nullptr, sa_req, tmp_sa, arena, jr_bit);
         if (sa_len == 0u) { arena.rewind(mark); return OCELOT_CORRUPT; }
 
         const size_t need = 48u + 4u + sa_len + v2_t5_stage_b_wire_bytes(sk.is_t5c, R_sb, H_sb);
@@ -3140,10 +3479,7 @@ ocelot_status_t v2_t5_respond(
         size_t pos = 48u;
         core_store_le32(dst + pos, static_cast<uint32_t>(sa_len)); pos += 4u;
         memcpy(dst + pos, tmp_sa, sa_len); pos += sa_len;
-        if (!v2_t5_write_stage_b_payload(sk, R_sb, H_sb, dst, pos, arena)) {
-            arena.rewind(mark);
-            return OCELOT_CAPACITY;
-        }
+        v2_t5_write_stage_b_payload_preflighted(sk, R_sb, H_sb, folded, dst, pos);
         v2_pack_header48(enc->kt, &enc->prp, sk.full_vtc32, prof_id,
                          static_cast<uint8_t>(OCELOT_V2_FLIGHT_2 | jr_bit),
                          (R_sb & 0xFFFFu) | ((H_sb & 0x3Fu) << 16u),
@@ -3167,27 +3503,41 @@ ocelot_status_t v2_t5_respond(
 
 namespace {
 
+enum class V2LookupFault : uint8_t {
+    kNone         = 0u,
+    kBadCandidate = 1u,
+    kBackendError = 2u
+};
+
+static inline ocelot_status_t v2_fault_to_status(V2LookupFault f) noexcept {
+    return (f == V2LookupFault::kBackendError) ? OCELOT_BAD_STATE : OCELOT_INVALID_INPUT;
+}
+
 static uint32_t v2_t5c_lookup_h0(
     const ocelot_v2_decoder_t* dec,
     uint64_t h0,
     uint8_t out_cands32[8 * 32],
-    bool& bad_candidate_out) noexcept
+    V2LookupFault& fault_out) noexcept
 {
-    bad_candidate_out = false;
+    fault_out = V2LookupFault::kNone;
     memset(out_cands32, 0, 8u * 32u);
     if (dec->lookup_fn) {
         uint8_t raw[8 * 32] = {};
         uint32_t n = dec->lookup_fn(dec->lookup_ctx, h0, raw, 8u);
+        if (n == OCELOT_V2_LOOKUP_ERROR) {
+            fault_out = V2LookupFault::kBackendError;
+            return 0u;
+        }
         if (n > 8u) n = 8u;
         for (uint32_t i = 0u; i < n; ++i) {
             const uint8_t* rec = raw + i * 32u;
             if (core_load_le64(rec) != h0) {
-                bad_candidate_out = true;
+                fault_out = V2LookupFault::kBadCandidate;
                 return 0u;
             }
             for (uint32_t j = 0u; j < i; ++j) {
                 if (memcmp(raw + j * 32u, rec, 32u) == 0) {
-                    bad_candidate_out = true;
+                    fault_out = V2LookupFault::kBadCandidate;
                     return 0u;
                 }
             }
@@ -3201,14 +3551,14 @@ static uint32_t v2_t5c_lookup_h0(
 static bool v2_t5c_key_in_local(
     const ocelot_v2_decoder_t* dec,
     const uint8_t key32[32],
-    bool& bad_cb_out) noexcept
+    V2LookupFault& fault_out) noexcept
 {
-    bad_cb_out = false;
+    fault_out = V2LookupFault::kNone;
     const uint64_t h0 = core_load_le64(key32);
     if (dec->lookup_fn) {
         uint8_t cands[8 * 32];
-        const uint32_t nf = v2_t5c_lookup_h0(dec, h0, cands, bad_cb_out);
-        if (bad_cb_out) return false;
+        const uint32_t nf = v2_t5c_lookup_h0(dec, h0, cands, fault_out);
+        if (fault_out != V2LookupFault::kNone) return false;
         for (uint32_t i = 0u; i < nf; ++i) {
             if (memcmp(cands + i * 32u, key32, 32u) == 0) return true;
         }
@@ -3220,15 +3570,14 @@ static bool v2_t5c_key_in_local(
 static bool v2_t5_check_well_formed_and_vtc(
     const ocelot_v2_decoder_t* dec,
     bool is_t5c,
-    bool check_remote_against_callback,
     const V2DualVtc& dvtc32,
     const uint8_t* cand_rem,
     size_t nr,
     const uint8_t* cand_loc,
     size_t nl,
-    bool& bad_cb_out) noexcept
+    V2LookupFault& fault_out) noexcept
 {
-    bad_cb_out = false;
+    fault_out = V2LookupFault::kNone;
     if (nr + nl > dec->max_out_cap) return false;
 
     for (size_t i = 0u; i < nr; ++i) {
@@ -3237,11 +3586,12 @@ static bool v2_t5_check_well_formed_and_vtc(
             if (memcmp(cand_rem + j * 32u, ki, 32u) == 0) return false;
         }
         if (is_t5c) {
-            if (dec->local_ht.cap > 0u && !dec->lookup_fn) {
+            /* Unconditional remote-key exclusion across both indexed and callback lookup (R2-P1-09) */
+            if (dec->lookup_fn) {
+                const bool in_loc = v2_t5c_key_in_local(dec, ki, fault_out);
+                if (fault_out != V2LookupFault::kNone || in_loc) return false;
+            } else if (dec->local_ht.cap > 0u) {
                 if (dec->local_ht.contains_32b(core_load_le64(ki), ki)) return false;
-            } else if (check_remote_against_callback && dec->lookup_fn) {
-                const bool in_loc = v2_t5c_key_in_local(dec, ki, bad_cb_out);
-                if (bad_cb_out || in_loc) return false;
             }
         }
     }
@@ -3253,8 +3603,13 @@ static bool v2_t5_check_well_formed_and_vtc(
         for (size_t j = 0u; j < nr; ++j) {
             if (memcmp(cand_rem + j * 32u, ki, 32u) == 0) return false;
         }
-        if (is_t5c && dec->local_ht.cap > 0u && !dec->lookup_fn) {
-            if (!dec->local_ht.contains_32b(core_load_le64(ki), ki)) return false;
+        if (is_t5c) {
+            if (dec->lookup_fn) {
+                const bool in_loc = v2_t5c_key_in_local(dec, ki, fault_out);
+                if (fault_out != V2LookupFault::kNone || !in_loc) return false;
+            } else if (dec->local_ht.cap > 0u) {
+                if (!dec->local_ht.contains_32b(core_load_le64(ki), ki)) return false;
+            }
         }
     }
 
@@ -3291,7 +3646,6 @@ static void v2_t5_commit_solution(
 }
 
 static void v2_t5c_peel_band_item(
-    const OcelotKernelTable* kt,
     uint64_t h0,
     const V2Pay24& pv_band,
     uint32_t R_full,
@@ -3312,17 +3666,82 @@ static void v2_t5c_peel_band_item(
         }
     }
     if (H_send > 0 && H_io && (pv_band.w[0] | pv_band.w[1] | pv_band.w[2]) != 0ULL) {
-        V2Pay24 pv_bin{{pv_band.w[0], pv_band.w[1], pv_band.w[2], 0ULL}};
-        for (unsigned bi = 0u; bi < 4u; ++bi) {
-            const uint8_t b = bins4[bi];
-            for (int32_t h = 0; h < H_send; ++h) {
-                v2_fmadd_pay24_gf256(kt, H_io[h], pv_bin, kV2T5AFlushMat.M[b][h]);
-            }
+        uint64_t p0 = pv_band.w[0], p1 = pv_band.w[1], p2 = pv_band.w[2];
+        H_io[0].w[0] ^= p0; H_io[0].w[1] ^= p1; H_io[0].w[2] ^= p2;
+        for (int32_t h = 1; h < H_send; ++h) {
+            p0 = gf64_mul(p0, h0);
+            p1 = gf64_mul(p1, h0);
+            p2 = gf64_mul(p2, h0);
+            H_io[h].w[0] ^= p0; H_io[h].w[1] ^= p1; H_io[h].w[2] ^= p2;
         }
     }
 }
 
-static ocelot_status_t v2_t5c_try_heal_prefix_bucket(
+struct V2T5CDupResolveCtx {
+    const ocelot_v2_decoder_t* dec;
+    const V2T5Sketch*          local_b;
+    const V2T5CAnchor*         diff_anc;
+    uint32_t                   R_send;
+    int32_t                    H_send;
+    const V2Pay24*             Y_diff;
+    const V2Pay24*             H_diff;
+};
+
+static bool v2_t5c_resolve_stage_a_dup(
+    const void* ctx_ptr,
+    const uint64_t* y_odd,
+    uint32_t n_odd,
+    uint64_t& out_h0_dup,
+    V2BumpArena& arena) noexcept
+{
+    const V2T5CDupResolveCtx* ctx = static_cast<const V2T5CDupResolveCtx*>(ctx_ptr);
+    if (!ctx || !ctx->dec || !ctx->local_b || !ctx->diff_anc) return false;
+
+    if (n_odd == 0u) {
+        return v2_t5c_anchor_recover_h0(*ctx->diff_anc, out_h0_dup);
+    }
+
+    const size_t mark = arena.mark();
+    uint8_t*  y_le  = arena.alloc<uint8_t>(static_cast<size_t>(n_odd) * 8u, 64u);
+    uint8_t*  h0_le = arena.alloc<uint8_t>(static_cast<size_t>(n_odd) * 8u, 64u);
+    uint64_t* m_h0  = arena.alloc<uint64_t>(n_odd, 64u);
+    if (!y_le || !h0_le || !m_h0) { arena.rewind(mark); return false; }
+
+    for (uint32_t i = 0u; i < n_odd; ++i) core_store_le64(y_le + static_cast<size_t>(i) * 8u, y_odd[i]);
+    ctx->dec->kt->v2_feistel_vtc_batch(&ctx->dec->prp, y_le, n_odd, OCELOT_V2_PRP_INV8_VTC,
+                                       h0_le, nullptr, nullptr, nullptr, 1);
+    for (uint32_t i = 0u; i < n_odd; ++i) m_h0[i] = core_load_le64(h0_le + static_cast<size_t>(i) * 8u);
+
+    if (n_odd <= 22u && ctx->H_diff && ctx->H_send >= static_cast<int32_t>(n_odd + 2u)) {
+        V2Pay24 delta_v{};
+        if (v2_vandermonde_annihilate_single_hidden(m_h0, n_odd, ctx->H_diff, ctx->H_send, out_h0_dup, delta_v)) {
+            arena.rewind(mark);
+            return true;
+        }
+    }
+
+    if (ctx->Y_diff && ctx->R_send > 0u) {
+        V2Pay24 delta_b{};
+        uint64_t mask_unused = 0ULL;
+        if (v2_extract_band_single_residual(m_h0, n_odd, ctx->local_b->R_band, ctx->R_send,
+                                            ctx->Y_diff, delta_b, nullptr, mask_unused, arena)) {
+            const uint64_t phi_d = v2_t5c_tail_phi(ctx->dec->kseed, delta_b.w[0], delta_b.w[1], delta_b.w[2]);
+            if (phi_d != 0ULL) {
+                out_h0_dup = gf64_mul(delta_b.w[3], gf64_inv(phi_d));
+                arena.rewind(mark);
+                return true;
+            }
+        }
+    }
+
+    arena.rewind(mark);
+    return false;
+}
+
+} // namespace
+
+/* Canonical T5C prefix-bucket healer (non-static in namespace ocelot for source-gate reachability, R2-P1-03) */
+ocelot_status_t v2_t5c_try_heal_prefix_bucket(
     ocelot_v2_decoder_t* dec,
     const V2DualVtc& dvtc32,
     const V2T5CAnchor& base_anc,
@@ -3334,9 +3753,16 @@ static ocelot_status_t v2_t5c_try_heal_prefix_bucket(
     V2BumpArena& arena) noexcept
 {
     uint8_t bucket[8 * 32];
-    bool bad_cb = false;
-    const uint32_t nf = v2_t5c_lookup_h0(dec, h0_col, bucket, bad_cb);
-    if (bad_cb) return OCELOT_INVALID_INPUT;
+    V2LookupFault fault = V2LookupFault::kNone;
+    const uint32_t nf = v2_t5c_lookup_h0(dec, h0_col, bucket, fault);
+    if (fault != V2LookupFault::kNone) return v2_fault_to_status(fault);
+
+    /* Enforce uniform MISSING_KEY when local bucket lacks minimum required keys (R2-P1-09) */
+    const int64_t delta_cnt = static_cast<int64_t>(base_nr) - static_cast<int64_t>(base_nl) - dvtc32.cnt;
+    int64_t min_loc_i64 = (delta_cnt > 0) ? delta_cnt : 0;
+    if (delta_cnt == 0 && !v2_t5c_anchor_is_zero(base_anc)) min_loc_i64 = 1;
+    if (min_loc_i64 > 8) return OCELOT_STALLED;
+    if (nf < static_cast<uint32_t>(min_loc_i64)) return OCELOT_MISSING_KEY;
 
     const uint32_t n_masks = 1u << nf;
     for (uint32_t mask = 0u; mask < n_masks; ++mask) {
@@ -3364,16 +3790,13 @@ static ocelot_status_t v2_t5c_try_heal_prefix_bucket(
         if (base_nr + static_cast<size_t>(rem_needed) + cur_nl > dec->max_out_cap) continue;
 
         if (rem_needed == 0) {
-            if ((res.xor_tail[0] | res.xor_tail[1] | res.xor_tail[2] |
-                 res.cubic_z[0]  | res.cubic_z[1]  | res.cubic_z[2]  | res.lh_sum) != 0ULL) {
-                continue;
-            }
-            bool bad2 = false;
-            if (v2_t5_check_well_formed_and_vtc(dec, true, true, dvtc32, cand_rem, base_nr, cand_loc, cur_nl, bad2)) {
+            if (!v2_t5c_anchor_is_zero(res)) continue;
+            V2LookupFault fault2 = V2LookupFault::kNone;
+            if (v2_t5_check_well_formed_and_vtc(dec, true, dvtc32, cand_rem, base_nr, cand_loc, cur_nl, fault2)) {
                 v2_t5_commit_solution(dec, cand_rem, base_nr, cand_loc, cur_nl, arena);
                 return OCELOT_OK;
             }
-            if (bad2) return OCELOT_INVALID_INPUT;
+            if (fault2 != V2LookupFault::kNone) return v2_fault_to_status(fault2);
         } else if (rem_needed == 1) {
             uint8_t* kp = cand_rem + base_nr * 32u;
             core_store_le64(kp + 0u,  h0_col);
@@ -3385,12 +3808,12 @@ static ocelot_status_t v2_t5c_try_heal_prefix_bucket(
                 if (memcmp(bucket + b * 32u, kp, 32u) == 0) { in_b = true; break; }
             }
             if (in_b) continue;
-            bool bad2 = false;
-            if (v2_t5_check_well_formed_and_vtc(dec, true, true, dvtc32, cand_rem, base_nr + 1u, cand_loc, cur_nl, bad2)) {
+            V2LookupFault fault2 = V2LookupFault::kNone;
+            if (v2_t5_check_well_formed_and_vtc(dec, true, dvtc32, cand_rem, base_nr + 1u, cand_loc, cur_nl, fault2)) {
                 v2_t5_commit_solution(dec, cand_rem, base_nr + 1u, cand_loc, cur_nl, arena);
                 return OCELOT_OK;
             }
-            if (bad2) return OCELOT_INVALID_INPUT;
+            if (fault2 != V2LookupFault::kNone) return v2_fault_to_status(fault2);
         } else if (rem_needed == 2) {
             const V2Gf192 s1{{res.xor_tail[0], res.xor_tail[1], res.xor_tail[2]}};
             const V2Gf192 s3{{res.cubic_z[0],  res.cubic_z[1],  res.cubic_z[2]}};
@@ -3414,16 +3837,18 @@ static ocelot_status_t v2_t5c_try_heal_prefix_bucket(
                 }
             }
             if (in_b) continue;
-            bool bad2 = false;
-            if (v2_t5_check_well_formed_and_vtc(dec, true, true, dvtc32, cand_rem, base_nr + 2u, cand_loc, cur_nl, bad2)) {
+            V2LookupFault fault2 = V2LookupFault::kNone;
+            if (v2_t5_check_well_formed_and_vtc(dec, true, dvtc32, cand_rem, base_nr + 2u, cand_loc, cur_nl, fault2)) {
                 v2_t5_commit_solution(dec, cand_rem, base_nr + 2u, cand_loc, cur_nl, arena);
                 return OCELOT_OK;
             }
-            if (bad2) return OCELOT_INVALID_INPUT;
+            if (fault2 != V2LookupFault::kNone) return v2_fault_to_status(fault2);
         }
     }
     return OCELOT_STALLED;
 }
+
+namespace {
 
 static ocelot_status_t v2_t5_finish_stage_b(
     ocelot_v2_decoder_t* dec,
@@ -3462,11 +3887,12 @@ static ocelot_status_t v2_t5_finish_stage_b(
 
         for (size_t i = 0u; i < nr; ++i) {
             uint8_t zkey[32] = {};
+            uint8_t mask_le[8] = {};
             core_store_le64(zkey + 8u,  X_pay[i].w[0]);
             core_store_le64(zkey + 16u, X_pay[i].w[1]);
             core_store_le64(zkey + 24u, X_pay[i].w[2]);
-            uint64_t mask0 = 0ULL;
-            dec->kt->v2_feistel_vtc_batch(&dec->prp, zkey, 1u, OCELOT_V2_PRP_KEY32_WHITEN, &mask0, nullptr, nullptr, nullptr, 1);
+            dec->kt->v2_feistel_vtc_batch(&dec->prp, zkey, 1u, OCELOT_V2_PRP_KEY32_WHITEN, mask_le, nullptr, nullptr, nullptr, 1);
+            const uint64_t mask0 = core_load_le64(mask_le);
             uint8_t* kp = cand_rem + i * 32u;
             core_store_le64(kp + 0u,  rem_h0[i] ^ mask0);
             core_store_le64(kp + 8u,  X_pay[i].w[0]);
@@ -3475,11 +3901,12 @@ static ocelot_status_t v2_t5_finish_stage_b(
         }
         for (size_t i = 0u; i < nl; ++i) {
             uint8_t zkey[32] = {};
+            uint8_t mask_le[8] = {};
             core_store_le64(zkey + 8u,  X_pay[nr + i].w[0]);
             core_store_le64(zkey + 16u, X_pay[nr + i].w[1]);
             core_store_le64(zkey + 24u, X_pay[nr + i].w[2]);
-            uint64_t mask0 = 0ULL;
-            dec->kt->v2_feistel_vtc_batch(&dec->prp, zkey, 1u, OCELOT_V2_PRP_KEY32_WHITEN, &mask0, nullptr, nullptr, nullptr, 1);
+            dec->kt->v2_feistel_vtc_batch(&dec->prp, zkey, 1u, OCELOT_V2_PRP_KEY32_WHITEN, mask_le, nullptr, nullptr, nullptr, 1);
+            const uint64_t mask0 = core_load_le64(mask_le);
             uint8_t* kp = cand_loc + i * 32u;
             core_store_le64(kp + 0u,  loc_h0[i] ^ mask0);
             core_store_le64(kp + 8u,  X_pay[nr + i].w[0]);
@@ -3487,8 +3914,8 @@ static ocelot_status_t v2_t5_finish_stage_b(
             core_store_le64(kp + 24u, X_pay[nr + i].w[2]);
         }
 
-        bool bad_cb_unused = false;
-        if (!v2_t5_check_well_formed_and_vtc(dec, false, false, dvtc32, cand_rem, nr, cand_loc, nl, bad_cb_unused)) {
+        V2LookupFault fault_unused = V2LookupFault::kNone;
+        if (!v2_t5_check_well_formed_and_vtc(dec, false, dvtc32, cand_rem, nr, cand_loc, nl, fault_unused)) {
             arena.rewind(mark);
             return OCELOT_STALLED;
         }
@@ -3497,15 +3924,22 @@ static ocelot_status_t v2_t5_finish_stage_b(
         return OCELOT_OK;
     }
 
-    uint8_t* cand_rem = arena.alloc<uint8_t>((nr + 16u) * 32u, 64u);
-    uint8_t* cand_loc = arena.alloc<uint8_t>((nl + 16u) * 32u, 64u);
-    V2Pay24* Y_work   = (R_send > 0u) ? arena.alloc<V2Pay24>(R_send, 64u) : nullptr;
-    V2Pay24* Y_try    = (R_send > 0u) ? arena.alloc<V2Pay24>(R_send, 64u) : nullptr;
-    V2Pay24* X_rem    = (nr > 0u) ? arena.alloc<V2Pay24>(nr, 64u) : nullptr;
-    V2Pay24* pbins    = arena.alloc_zero<V2Pay24>(256u, 64u);
-    uint8_t* amb_pool = arena.alloc<uint8_t>(4u * 8u * 32u, 64u);
-    if (!cand_rem || !cand_loc || !pbins || !amb_pool ||
-        (R_send > 0u && (!Y_work || !Y_try)) || (nr > 0u && !X_rem)) {
+    uint8_t*  cand_rem = arena.alloc<uint8_t>((nr + 16u) * 32u, 64u);
+    uint8_t*  cand_loc = arena.alloc<uint8_t>((nl + 16u) * 32u, 64u);
+    V2Pay24*  Y_work   = (R_send > 0u) ? arena.alloc<V2Pay24>(R_send, 64u) : nullptr;
+    V2Pay24*  Y_try    = (R_send > 0u) ? arena.alloc<V2Pay24>(R_send, 64u) : nullptr;
+    V2Pay24*  X_rem    = (nr > 0u) ? arena.alloc<V2Pay24>(nr, 64u) : nullptr;
+    uint8_t*  amb_pool = arena.alloc<uint8_t>(4u * 8u * 32u, 64u);
+    uint64_t* lh0      = (nl > 0u) ? arena.alloc<uint64_t>(nl, 64u) : nullptr;
+    uint64_t* c0       = (nl > 0u) ? arena.alloc<uint64_t>(nl, 64u) : nullptr;
+    uint64_t* c1       = (nl > 0u) ? arena.alloc<uint64_t>(nl, 64u) : nullptr;
+    uint64_t* c2       = (nl > 0u) ? arena.alloc<uint64_t>(nl, 64u) : nullptr;
+    uint64_t* n0       = (nl > 0u) ? arena.alloc<uint64_t>(nl, 64u) : nullptr;
+    uint64_t* n1       = (nl > 0u) ? arena.alloc<uint64_t>(nl, 64u) : nullptr;
+    uint64_t* n2       = (nl > 0u) ? arena.alloc<uint64_t>(nl, 64u) : nullptr;
+    if (!cand_rem || !cand_loc || !amb_pool ||
+        (R_send > 0u && (!Y_work || !Y_try)) || (nr > 0u && !X_rem) ||
+        (nl > 0u && (!lh0 || !c0 || !c1 || !c2 || !n0 || !n1 || !n2))) {
         arena.rewind(mark);
         return OCELOT_CAPACITY;
     }
@@ -3517,9 +3951,9 @@ static ocelot_status_t v2_t5_finish_stage_b(
 
     for (size_t i = 0u; i < nl; ++i) {
         uint8_t cands32[8 * 32];
-        bool bad_cb = false;
-        const uint32_t nf = v2_t5c_lookup_h0(dec, loc_h0[i], cands32, bad_cb);
-        if (bad_cb) { arena.rewind(mark); return OCELOT_INVALID_INPUT; }
+        V2LookupFault fault = V2LookupFault::kNone;
+        const uint32_t nf = v2_t5c_lookup_h0(dec, loc_h0[i], cands32, fault);
+        if (fault != V2LookupFault::kNone) { arena.rewind(mark); return v2_fault_to_status(fault); }
         if (nf == 0u) { arena.rewind(mark); return OCELOT_MISSING_KEY; }
         memcpy(cand_loc + i * 32u, cands32, 32u);
         if (nf > 1u && n_amb < 4u) {
@@ -3530,6 +3964,8 @@ static ocelot_status_t v2_t5_finish_stage_b(
             ++n_amb;
         }
     }
+
+    bool saw_missing_key = false;
 
     for (uint32_t combo = 0u; combo < total_combos; ++combo) {
         uint32_t tc = combo;
@@ -3544,29 +3980,60 @@ static ocelot_status_t v2_t5_finish_stage_b(
         if (R_send > 0u && Y_diff_in) memcpy(Y_work, Y_diff_in, static_cast<size_t>(R_send) * sizeof(V2Pay24));
 
         if ((R_send > 0u || H_send > 0) && nl > 0u) {
-            memset(pbins, 0, 256u * sizeof(V2Pay24));
+            uint64_t or0 = 0ULL, or1 = 0ULL, or2 = 0ULL;
             for (size_t i = 0u; i < nl; ++i) {
                 const uint8_t* kp = cand_loc + i * 32u;
                 const uint64_t h0_i = core_load_le64(kp + 0u);
                 const uint64_t w1   = core_load_le64(kp + 8u);
                 const uint64_t w2   = core_load_le64(kp + 16u);
                 const uint64_t w3   = core_load_le64(kp + 24u);
-                const uint64_t lh   = gf64_mul(h0_i, v2_t5c_tail_phi(dec->kseed, w1, w2, w3));
-                const V2Pay24 pv_band{{w1, w2, w3, lh}};
-                const V2Pay24 pv_bin{{w1, w2, w3, 0ULL}};
-                uint32_t st = 0u;
-                uint8_t offs[11], bins4[4];
-                v2_t5_hash_w96(h0_i, local_b.R_band, st, offs, bins4);
+                lh0[i] = h0_i;
+                c0[i] = w1; or0 |= w1;
+                c1[i] = w2; or1 |= w2;
+                c2[i] = w3; or2 |= w3;
                 if (R_send > 0u) {
+                    const uint64_t lh = gf64_mul(h0_i, v2_t5c_tail_phi(dec->kseed, w1, w2, w3));
+                    const V2Pay24 pv_band{{w1, w2, w3, lh}};
+                    uint32_t st = 0u;
+                    uint8_t offs[11], bins4[4];
+                    v2_t5_hash_w96(h0_i, local_b.R_band, st, offs, bins4);
                     for (unsigned t = 0u; t < 11u; ++t) {
                         uint32_t r0 = st + offs[t];
                         if (r0 >= local_b.R_band) r0 -= local_b.R_band;
                         v2_xor_pay24(Y_work[v2_t5_band_fold_row(r0, local_b.R_band, R_send)], pv_band);
                     }
                 }
-                for (unsigned bi = 0u; bi < 4u; ++bi) v2_xor_pay24(pbins[bins4[bi]], pv_bin);
             }
-            if (H_send > 0) v2_flush_pay24_bins(dec->kt, pbins, H_work, H_send);
+            if (H_send > 0 && (or0 | or1 | or2) != 0ULL) {
+                uint64_t a0 = 0ULL, a1 = 0ULL, a2 = 0ULL;
+                for (size_t i = 0u; i < nl; ++i) { a0 ^= c0[i]; a1 ^= c1[i]; a2 ^= c2[i]; }
+                H_work[0].w[0] ^= a0;
+                H_work[0].w[1] ^= a1;
+                H_work[0].w[2] ^= a2;
+                for (int32_t h = 1; h < H_send; ++h) {
+                    if (or0 != 0ULL) {
+                        dec->kt->gf64_mul_batch(c0, lh0, n0, nl);
+                        uint64_t acc = 0ULL;
+                        for (size_t i = 0u; i < nl; ++i) acc ^= n0[i];
+                        H_work[h].w[0] ^= acc;
+                        uint64_t* sw = c0; c0 = n0; n0 = sw;
+                    }
+                    if (or1 != 0ULL) {
+                        dec->kt->gf64_mul_batch(c1, lh0, n1, nl);
+                        uint64_t acc = 0ULL;
+                        for (size_t i = 0u; i < nl; ++i) acc ^= n1[i];
+                        H_work[h].w[1] ^= acc;
+                        uint64_t* sw = c1; c1 = n1; n1 = sw;
+                    }
+                    if (or2 != 0ULL) {
+                        dec->kt->gf64_mul_batch(c2, lh0, n2, nl);
+                        uint64_t acc = 0ULL;
+                        for (size_t i = 0u; i < nl; ++i) acc ^= n2[i];
+                        H_work[h].w[2] ^= acc;
+                        uint64_t* sw = c2; c2 = n2; n2 = sw;
+                    }
+                }
+            }
         }
 
         bool direct_ok = (nr == 0u);
@@ -3584,13 +4051,16 @@ static ocelot_status_t v2_t5_finish_stage_b(
             }
         }
 
-        bool bad_cb_chk = false;
-        if (direct_ok && v2_t5_check_well_formed_and_vtc(dec, true, (n_amb > 0u), dvtc32, cand_rem, nr, cand_loc, nl, bad_cb_chk)) {
+        V2LookupFault fault_chk = V2LookupFault::kNone;
+        if (direct_ok && v2_t5_check_well_formed_and_vtc(dec, true, dvtc32, cand_rem, nr, cand_loc, nl, fault_chk)) {
             v2_t5_commit_solution(dec, cand_rem, nr, cand_loc, nl, arena);
             arena.rewind(mark);
             return OCELOT_OK;
         }
-        if (bad_cb_chk) { arena.rewind(mark); return OCELOT_INVALID_INPUT; }
+        if (fault_chk != V2LookupFault::kNone) {
+            arena.rewind(mark);
+            return v2_fault_to_status(fault_chk);
+        }
 
         if (direct_ok) {
             V2T5CAnchor res_anc = diff_anchor;
@@ -3607,15 +4077,16 @@ static ocelot_status_t v2_t5_finish_stage_b(
                                       core_load_le64(kp + 8u), core_load_le64(kp + 16u), core_load_le64(kp + 24u), lh_t);
             }
 
-            const uint64_t phi_res = v2_t5c_tail_phi(dec->kseed, res_anc.xor_tail[0], res_anc.xor_tail[1], res_anc.xor_tail[2]);
-            if (phi_res != 0ULL) {
-                const uint64_t h0_canc = gf64_mul(res_anc.lh_sum, gf64_inv(phi_res));
+            /* Zero-kernel 96 B BCH (d_min = 5) prefix recovery (R2-P0-02) */
+            uint64_t h0_canc = 0ULL;
+            if (v2_t5c_anchor_recover_h0(res_anc, h0_canc)) {
                 const ocelot_status_t hst = v2_t5c_try_heal_prefix_bucket(
                     dec, dvtc32, res_anc, h0_canc, cand_rem, nr, cand_loc, nl, arena);
-                if (hst == OCELOT_OK || hst == OCELOT_INVALID_INPUT) {
+                if (hst == OCELOT_OK || hst == OCELOT_INVALID_INPUT || hst == OCELOT_BAD_STATE) {
                     arena.rewind(mark);
                     return hst;
                 }
+                if (hst == OCELOT_MISSING_KEY) saw_missing_key = true;
             }
 
             for (size_t idx = 0u; idx < nr; ++idx) {
@@ -3629,7 +4100,7 @@ static ocelot_status_t v2_t5_finish_stage_b(
                 if (idx + 1u < nr) memmove(cand_rem + idx * 32u, cand_rem + (idx + 1u) * 32u, (nr - 1u - idx) * 32u);
                 const ocelot_status_t hst = v2_t5c_try_heal_prefix_bucket(
                     dec, dvtc32, anc_without_i, rem_h0[idx], cand_rem, nr - 1u, cand_loc, nl, arena);
-                if (hst == OCELOT_OK || hst == OCELOT_INVALID_INPUT) {
+                if (hst == OCELOT_OK || hst == OCELOT_INVALID_INPUT || hst == OCELOT_BAD_STATE) {
                     arena.rewind(mark);
                     return hst;
                 }
@@ -3648,7 +4119,7 @@ static ocelot_status_t v2_t5_finish_stage_b(
                 if (idx + 1u < nl) memmove(cand_loc + idx * 32u, cand_loc + (idx + 1u) * 32u, (nl - 1u - idx) * 32u);
                 const ocelot_status_t hst = v2_t5c_try_heal_prefix_bucket(
                     dec, dvtc32, anc_without_j, loc_h0[idx], cand_rem, nr, cand_loc, nl - 1u, arena);
-                if (hst == OCELOT_OK || hst == OCELOT_INVALID_INPUT) {
+                if (hst == OCELOT_OK || hst == OCELOT_INVALID_INPUT || hst == OCELOT_BAD_STATE) {
                     arena.rewind(mark);
                     return hst;
                 }
@@ -3657,46 +4128,76 @@ static ocelot_status_t v2_t5_finish_stage_b(
             }
         }
 
-        if (!direct_ok && nr > 0u && R_send > 0u) {
-            V2Pay24 delta_pay{};
-            uint64_t unused_mask = 0ULL;
-            if (v2_extract_band_single_residual(rem_h0, static_cast<uint32_t>(nr), local_b.R_band, R_send,
-                                                Y_work, delta_pay, nullptr, unused_mask, arena)) {
-                const uint64_t phi_d = v2_t5c_tail_phi(dec->kseed, delta_pay.w[0], delta_pay.w[1], delta_pay.w[2]);
-                if (phi_d != 0ULL) {
-                    const uint64_t h0_canc = gf64_mul(delta_pay.w[3], gf64_inv(phi_d));
-                    memcpy(Y_try, Y_work, static_cast<size_t>(R_send) * sizeof(V2Pay24));
-                    V2Pay24 H_try[24];
-                    memcpy(H_try, H_work, sizeof(H_try));
-                    v2_t5c_peel_band_item(dec->kt, h0_canc, delta_pay, local_b.R_band, R_send, H_send, Y_try, H_try);
+        if (!direct_ok && nr > 0u) {
+            auto try_peel_and_heal = [&](uint64_t h0_canc, const V2Pay24& delta_pay_in, ocelot_status_t& out_terminal) noexcept -> bool {
+                V2Pay24 delta_pay = delta_pay_in;
+                delta_pay.w[3] = gf64_mul(h0_canc, v2_t5c_tail_phi(dec->kseed, delta_pay.w[0], delta_pay.w[1], delta_pay.w[2]));
+                if (R_send > 0u) memcpy(Y_try, Y_work, static_cast<size_t>(R_send) * sizeof(V2Pay24));
+                V2Pay24 H_try[24];
+                memcpy(H_try, H_work, sizeof(H_try));
+                v2_t5c_peel_band_item(h0_canc, delta_pay, local_b.R_band, R_send, H_send, Y_try, H_try);
 
-                    if (ocelot_v2_t5_solve_cyclic_band(dec->kt, rem_h0, static_cast<uint32_t>(nr),
-                                                       local_b.R_band, R_send, Y_try, H_try, H_send, X_rem, arena)) {
-                        for (size_t i = 0u; i < nr; ++i) {
-                            uint8_t* kp = cand_rem + i * 32u;
-                            core_store_le64(kp + 0u,  rem_h0[i]);
-                            core_store_le64(kp + 8u,  X_rem[i].w[0]);
-                            core_store_le64(kp + 16u, X_rem[i].w[1]);
-                            core_store_le64(kp + 24u, X_rem[i].w[2]);
-                        }
-                        V2T5CAnchor res_anc = diff_anchor;
-                        for (size_t i = 0u; i < nr; ++i) {
-                            const uint8_t* kp = cand_rem + i * 32u;
-                            uint64_t lh_t = 0ULL;
-                            v2_t5c_anchor_acc_key(res_anc, dec->kseed, core_load_le64(kp),
-                                                  core_load_le64(kp + 8u), core_load_le64(kp + 16u), core_load_le64(kp + 24u), lh_t);
-                        }
-                        for (size_t i = 0u; i < nl; ++i) {
-                            const uint8_t* kp = cand_loc + i * 32u;
-                            uint64_t lh_t = 0ULL;
-                            v2_t5c_anchor_acc_key(res_anc, dec->kseed, core_load_le64(kp),
-                                                  core_load_le64(kp + 8u), core_load_le64(kp + 16u), core_load_le64(kp + 24u), lh_t);
-                        }
-                        const ocelot_status_t hst = v2_t5c_try_heal_prefix_bucket(
-                            dec, dvtc32, res_anc, h0_canc, cand_rem, nr, cand_loc, nl, arena);
-                        if (hst == OCELOT_OK || hst == OCELOT_INVALID_INPUT) {
+                if (!ocelot_v2_t5_solve_cyclic_band(dec->kt, rem_h0, static_cast<uint32_t>(nr),
+                                                    local_b.R_band, R_send, Y_try, H_try, H_send, X_rem, arena)) {
+                    return false;
+                }
+                for (size_t i = 0u; i < nr; ++i) {
+                    uint8_t* kp = cand_rem + i * 32u;
+                    core_store_le64(kp + 0u,  rem_h0[i]);
+                    core_store_le64(kp + 8u,  X_rem[i].w[0]);
+                    core_store_le64(kp + 16u, X_rem[i].w[1]);
+                    core_store_le64(kp + 24u, X_rem[i].w[2]);
+                }
+                V2T5CAnchor res_anc = diff_anchor;
+                for (size_t i = 0u; i < nr; ++i) {
+                    const uint8_t* kp = cand_rem + i * 32u;
+                    uint64_t lh_t = 0ULL;
+                    v2_t5c_anchor_acc_key(res_anc, dec->kseed, core_load_le64(kp),
+                                          core_load_le64(kp + 8u), core_load_le64(kp + 16u), core_load_le64(kp + 24u), lh_t);
+                }
+                for (size_t i = 0u; i < nl; ++i) {
+                    const uint8_t* kp = cand_loc + i * 32u;
+                    uint64_t lh_t = 0ULL;
+                    v2_t5c_anchor_acc_key(res_anc, dec->kseed, core_load_le64(kp),
+                                          core_load_le64(kp + 8u), core_load_le64(kp + 16u), core_load_le64(kp + 24u), lh_t);
+                }
+                const ocelot_status_t hst = v2_t5c_try_heal_prefix_bucket(
+                    dec, dvtc32, res_anc, h0_canc, cand_rem, nr, cand_loc, nl, arena);
+                if (hst == OCELOT_OK || hst == OCELOT_INVALID_INPUT || hst == OCELOT_BAD_STATE) {
+                    out_terminal = hst;
+                    return true;
+                }
+                if (hst == OCELOT_MISSING_KEY) saw_missing_key = true;
+                return false;
+            };
+
+            /* 1. Zero-kernel monic Vandermonde annihilator for nr <= 22 (R2-P0-02) */
+            if (nr <= 22u && H_send >= static_cast<int32_t>(nr + 2u)) {
+                uint64_t h0_canc = 0ULL;
+                V2Pay24 delta_v{};
+                if (v2_vandermonde_annihilate_single_hidden(
+                        rem_h0, static_cast<uint32_t>(nr), H_work, H_send, h0_canc, delta_v)) {
+                    ocelot_status_t term = OCELOT_STALLED;
+                    if (try_peel_and_heal(h0_canc, delta_v, term)) {
+                        arena.rewind(mark);
+                        return term;
+                    }
+                }
+            }
+
+            /* 2. Wide-nr (nr > 22) ribbon nullspace residual fallback */
+            if (R_send > 0u) {
+                V2Pay24 delta_pay{};
+                uint64_t unused_mask = 0ULL;
+                if (v2_extract_band_single_residual(rem_h0, static_cast<uint32_t>(nr), local_b.R_band, R_send,
+                                                    Y_work, delta_pay, nullptr, unused_mask, arena)) {
+                    const uint64_t phi_d = v2_t5c_tail_phi(dec->kseed, delta_pay.w[0], delta_pay.w[1], delta_pay.w[2]);
+                    if (phi_d != 0ULL) {
+                        const uint64_t h0_canc = gf64_mul(delta_pay.w[3], gf64_inv(phi_d));
+                        ocelot_status_t term = OCELOT_STALLED;
+                        if (try_peel_and_heal(h0_canc, delta_pay, term)) {
                             arena.rewind(mark);
-                            return hst;
+                            return term;
                         }
                     }
                 }
@@ -3705,7 +4206,7 @@ static ocelot_status_t v2_t5_finish_stage_b(
     }
 
     arena.rewind(mark);
-    return OCELOT_STALLED;
+    return saw_missing_key ? OCELOT_MISSING_KEY : OCELOT_STALLED;
 }
 
 static void v2_t5_unpack_stage_b_diff(
@@ -3749,8 +4250,13 @@ static ocelot_status_t v2_t5_decode_complete_body(
     bool is_flight2_10k,
     V2BumpArena& arena) noexcept
 {
+    if ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_PS24_ONLY) != 0u) return OCELOT_CORRUPT;
+    const bool frame_10k = ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_MODE_10K) != 0u);
+
     if ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY) != 0u) {
-        if (is_flight2_10k || hdr.payload_bytes != 0u || hdr.param_u32 != local_b.R_band) return OCELOT_CORRUPT;
+        if (is_flight2_10k || frame_10k || hdr.payload_bytes != 0u || hdr.param_u32 != local_b.R_band) {
+            return OCELOT_CORRUPT;
+        }
         if (dvtc32.is_zero()) {
             v2_t5_commit_solution(dec, nullptr, 0u, nullptr, 0u, arena);
             return OCELOT_OK;
@@ -3759,14 +4265,14 @@ static ocelot_status_t v2_t5_decode_complete_body(
     }
 
     if (hdr.param_u32 != local_b.R_band) return OCELOT_CORRUPT;
-    const size_t anc_b = local_b.is_t5c ? 56u : 0u;
+    const size_t anc_b = local_b.is_t5c ? kT5CAnchorWireBytes : 0u;
     if (frame_bytes < 48u + anc_b + 4u + 48u + 5u) return OCELOT_CORRUPT;
 
     size_t pos = 48u;
     V2T5CAnchor diff_anc{};
     if (local_b.is_t5c) {
-        diff_anc = v2_unpack_diff_t5c_anchor56(frame + pos, local_b.t5c_anchor);
-        pos += 56u;
+        diff_anc = v2_unpack_diff_t5c_anchor96(frame + pos, local_b.t5c_anchor);
+        pos += kT5CAnchorWireBytes;
     }
     const uint32_t sa_len = core_load_le32(frame + pos); pos += 4u;
     if (sa_len < 48u || sa_len > kMaxEmbeddedSlpb8Bytes ||
@@ -3776,13 +4282,15 @@ static ocelot_status_t v2_t5_decode_complete_body(
     const uint32_t R_send = core_load_le32(frame + pos + sa_len);
     const int32_t  H_send = static_cast<int32_t>(frame[pos + sa_len + 4u]);
     if (R_send > local_b.R_band || H_send < 0 || H_send > 24) return OCELOT_CORRUPT;
+    if (local_b.R_band == 0u && (R_send != 0u || H_send != 0)) return OCELOT_CORRUPT;
+    if (local_b.R_band > 0u && (R_send == 0u || H_send == 0)) return OCELOT_CORRUPT;
     const size_t sb_bytes = v2_t5_stage_b_wire_bytes(local_b.is_t5c, R_send, static_cast<uint32_t>(H_send));
     if (pos + sa_len + 5u + sb_bytes != frame_bytes) return OCELOT_CORRUPT;
 
+    /* Validate full embedded SLPB-8 schema BEFORE dvtc32.is_zero() shortcut (R2-P1-06) */
     ocelot_v2_wire_header_t sh{};
     if (ocelot_v2_wire_header_decode(frame + pos, sa_len, &sh) != OCELOT_OK ||
-        sh.profile_id != OCELOT_V2_PROFILE_SLPB8 ||
-        static_cast<size_t>(sh.payload_bytes) + 48u != sa_len) {
+        !v2_slpb8_validate_embedded_schema(sh, frame_10k, OCELOT_V2_FLIGHT_1RTT, !frame_10k, sa_len)) {
         return OCELOT_CORRUPT;
     }
     if (dvtc32.is_zero()) {
@@ -3794,22 +4302,25 @@ static ocelot_status_t v2_t5_decode_complete_body(
     const size_t cap = (dec->max_out_cap > 0u) ? dec->max_out_cap : 1u;
     uint64_t* rem_h0 = arena.alloc<uint64_t>(cap, 64u);
     uint64_t* loc_h0 = arena.alloc<uint64_t>(cap, 64u);
-    if (!rem_h0 || !loc_h0) { arena.rewind(mark); return OCELOT_CAPACITY; }
+    V2Pay24*  Y_diff = (R_send > 0u) ? arena.alloc_zero<V2Pay24>(R_send, 64u) : nullptr;
+    if (!rem_h0 || !loc_h0 || (R_send > 0u && !Y_diff)) { arena.rewind(mark); return OCELOT_CAPACITY; }
+
+    /* Unpack Stage-B diff BEFORE Stage-A decode so T5C (+2/-2) doubled-prefix orientation has H_diff & Y_diff (R2-P0-02) */
+    V2Pay24 H_diff[24] = {};
+    v2_t5_unpack_stage_b_diff(local_b, frame + pos + sa_len + 5u, R_send, H_send, Y_diff, H_diff);
+
+    V2T5CDupResolveCtx dup_ctx{dec, &local_b, &diff_anc, R_send, H_send, Y_diff, H_diff};
     size_t nr = 0u, nl = 0u;
     ocelot_status_t sa_st = v2_slpb8_decode_frame_1rtt(
         dec->kt, &dec->prp, dec->kseed, local_b.stage_a, frame + pos, sa_len,
-        rem_h0, nr, loc_h0, nl, dec->max_out_cap, arena);
+        rem_h0, nr, loc_h0, nl, dec->max_out_cap, arena,
+        local_b.is_t5c ? &v2_t5c_resolve_stage_a_dup : nullptr,
+        local_b.is_t5c ? &dup_ctx : nullptr);
     if (sa_st != OCELOT_OK) {
         if (is_flight2_10k && sa_st == OCELOT_NEED_MORE) sa_st = OCELOT_STALLED;
         arena.rewind(mark);
         return sa_st;
     }
-    pos += sa_len + 5u;
-
-    V2Pay24* Y_diff = (R_send > 0u) ? arena.alloc_zero<V2Pay24>(R_send, 64u) : nullptr;
-    if (R_send > 0u && !Y_diff) { arena.rewind(mark); return OCELOT_CAPACITY; }
-    V2Pay24 H_diff[24] = {};
-    v2_t5_unpack_stage_b_diff(local_b, frame + pos, R_send, H_send, Y_diff, H_diff);
 
     ocelot_status_t st = v2_t5_finish_stage_b(
         dec, local_b, dvtc32, diff_anc, rem_h0, nr, loc_h0, nl, R_send, H_send, Y_diff, H_diff, arena);
@@ -3832,8 +4343,6 @@ ocelot_status_t v2_t5_process_frame(
     req_written = 0u;
     if (req_cap > 0u && !req_out) return OCELOT_INVALID_INPUT;
     if (dec->local_overflow) return OCELOT_CAPACITY;
-    dec->t5_small.finalize_heavy(dec->kt);
-    if (dec->has_10k) dec->t5_10k.finalize_heavy(dec->kt);
 
     const uint8_t prof_id = static_cast<uint8_t>(dec->cfg.profile);
     const uint8_t jr_req_bit = dec->use_jr_flag ? OCELOT_V2_REQ_FLAG_JR_IRS : 0u;
@@ -3846,6 +4355,7 @@ ocelot_status_t v2_t5_process_frame(
 
     const uint8_t fl = static_cast<uint8_t>(hdr.flight_flags & OCELOT_V2_FLIGHT_MASK);
     if (fl == OCELOT_V2_FLIGHT_1RTT) {
+        if ((dec->cfg.flags & OCELOT_V2_FLAG_TWO_FLIGHT) != 0u) return OCELOT_CORRUPT;
         if (dec->fstate.phase != 0u) return OCELOT_BAD_STATE;
         const bool frame_10k = ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_MODE_10K) != 0u);
         if (frame_10k && !dec->has_10k) return OCELOT_CAPACITY;
@@ -3861,26 +4371,24 @@ ocelot_status_t v2_t5_process_frame(
             return OCELOT_CORRUPT;
         }
         const bool is_t5c = dec->t5_small.is_t5c;
-        const size_t anc_b = is_t5c ? 56u : 0u;
+        const size_t anc_b = is_t5c ? kT5CAnchorWireBytes : 0u;
         if (hdr.param_u32 != dec->t5_small.R_band || frame_bytes < 48u + anc_b + 4u + 48u) return OCELOT_CORRUPT;
 
         size_t pos = 48u;
         V2T5CAnchor diff_anc{};
         if (is_t5c) {
-            diff_anc = v2_unpack_diff_t5c_anchor56(frame + pos, dec->t5_small.t5c_anchor);
-            pos += 56u;
+            diff_anc = v2_unpack_diff_t5c_anchor96(frame + pos, dec->t5_small.t5c_anchor);
+            pos += kT5CAnchorWireBytes;
         }
         const uint32_t sa_len = core_load_le32(frame + pos); pos += 4u;
         if (pos + sa_len != frame_bytes) return OCELOT_CORRUPT;
 
+        ocelot_v2_wire_header_t sh{};
+        if (ocelot_v2_wire_header_decode(frame + pos, sa_len, &sh) != OCELOT_OK ||
+            !v2_slpb8_validate_embedded_schema(sh, false, OCELOT_V2_FLIGHT_1, false, sa_len)) {
+            return OCELOT_CORRUPT;
+        }
         if (dvtc32.is_zero()) {
-            ocelot_v2_wire_header_t sh{};
-            if (ocelot_v2_wire_header_decode(frame + pos, sa_len, &sh) != OCELOT_OK ||
-                sh.profile_id != OCELOT_V2_PROFILE_SLPB8 ||
-                (sh.flight_flags & OCELOT_V2_FLIGHT_MASK) != OCELOT_V2_FLIGHT_1 ||
-                static_cast<size_t>(sh.payload_bytes) + 48u != sa_len) {
-                return OCELOT_CORRUPT;
-            }
             v2_t5_commit_solution(dec, nullptr, 0u, nullptr, 0u, arena);
             return OCELOT_OK;
         }
@@ -3895,6 +4403,8 @@ ocelot_status_t v2_t5_process_frame(
         V2FlightState stg = dec->fstate;
         stg.odd_L_small = stg_odd;
 
+        /* In Flight 1, pure (2,0) / (0,2) collisions (n_odd == 0) resolve immediately via 96 B diff_anc! */
+        V2T5CDupResolveCtx f1_dup_ctx{dec, &dec->t5_small, &diff_anc, 0u, 0, nullptr, nullptr};
         uint8_t sa_req_buf[32];
         size_t sa_req_len = 0u;
         size_t nr = 0u, nl = 0u;
@@ -3902,7 +4412,9 @@ ocelot_status_t v2_t5_process_frame(
             dec->kt, &dec->prp, dec->kseed, dec->t5_small.stage_a,
             dec->has_10k ? &dec->t5_10k.stage_a : nullptr, stg,
             frame + pos, sa_len, sa_req_buf, sizeof(sa_req_buf), sa_req_len,
-            tmp_rem, nr, tmp_loc, nl, dec->max_out_cap, arena);
+            tmp_rem, nr, tmp_loc, nl, dec->max_out_cap, arena, jr_req_bit,
+            is_t5c ? &v2_t5c_resolve_stage_a_dup : nullptr,
+            is_t5c ? &f1_dup_ctx : nullptr);
 
         if (sa_st == OCELOT_OK) {
             if (is_t5c && nr == 0u) {
@@ -3949,7 +4461,8 @@ ocelot_status_t v2_t5_process_frame(
                 arena.rewind(mark);
                 return OCELOT_BUFFER_TOO_SMALL;
             }
-            if (rq.req_flags == OCELOT_V2_REQ_FLAG_STAGE_A_BAND) {
+            const uint8_t rq_act = static_cast<uint8_t>(rq.req_flags & ~OCELOT_V2_REQ_FLAG_JR_IRS);
+            if (rq_act == OCELOT_V2_REQ_FLAG_STAGE_A_BAND) {
                 const uint32_t R_sa  = rq.req_param_u32;
                 const uint32_t nc_sa = rq.aux_u16;
                 uint32_t d_ub = stg.n_odd_small + 2u * nc_sa;
@@ -3958,6 +4471,7 @@ ocelot_status_t v2_t5_process_frame(
                 if (is_t5c) {
                     const int64_t num2 = static_cast<int64_t>(d_ub) + dvtc32.cnt;
                     n_unk_est = (num2 <= 0) ? 4u : (static_cast<uint32_t>((num2 + 1) / 2) + 4u);
+                    if (n_unk_est < stg.n_odd_small + 2u) n_unk_est = stg.n_odd_small + 2u;
                     if (n_unk_est > 1000u) n_unk_est = 1000u;
                 }
                 uint32_t R_sb = 0u, H_sb = 0u;
@@ -3981,7 +4495,7 @@ ocelot_status_t v2_t5_process_frame(
                 arena.rewind(mark);
                 return OCELOT_NEED_MORE;
             }
-            if (rq.req_flags == OCELOT_V2_REQ_FLAG_NEED_10K) {
+            if (rq_act == OCELOT_V2_REQ_FLAG_NEED_10K) {
                 stg.odd_L_small = dec->fstate.odd_L_small;
                 dec->fstate = stg;
                 dec->fstate.outer_dvtc     = dvtc32;
@@ -4002,7 +4516,9 @@ ocelot_status_t v2_t5_process_frame(
     }
 
     if (fl == OCELOT_V2_FLIGHT_STAGE_B && dec->fstate.phase == 4u) {
-        if ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_MODE_10K) != 0u) return OCELOT_CORRUPT;
+        if ((hdr.flight_flags & (OCELOT_V2_WIRE_FLAG_MODE_10K | OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY | OCELOT_V2_WIRE_FLAG_PS24_ONLY)) != 0u) {
+            return OCELOT_CORRUPT;
+        }
         if (!dec->fstate.has_outer_dvtc || !v2_dvtc_eq(dvtc32, dec->fstate.outer_dvtc)) {
             return OCELOT_SESSION_MISMATCH;
         }
@@ -4033,7 +4549,9 @@ ocelot_status_t v2_t5_process_frame(
     }
 
     if (fl == OCELOT_V2_FLIGHT_2 && dec->fstate.phase == 1u) {
-        if ((hdr.flight_flags & OCELOT_V2_WIRE_FLAG_MODE_10K) != 0u) return OCELOT_CORRUPT;
+        if ((hdr.flight_flags & (OCELOT_V2_WIRE_FLAG_MODE_10K | OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY | OCELOT_V2_WIRE_FLAG_PS24_ONLY)) != 0u) {
+            return OCELOT_CORRUPT;
+        }
         if (!dec->fstate.has_outer_dvtc || !v2_dvtc_eq(dvtc32, dec->fstate.outer_dvtc)) {
             return OCELOT_SESSION_MISMATCH;
         }
@@ -4050,18 +4568,26 @@ ocelot_status_t v2_t5_process_frame(
             return OCELOT_CORRUPT;
         }
 
-        size_t nr = 0u, nl = 0u, dummy_wr = 0u;
-        ocelot_status_t sa_st = v2_slpb8_process_2flight(
-            dec->kt, &dec->prp, dec->kseed, local_b.stage_a, nullptr, dec->fstate,
-            frame + 52u, sa_len, nullptr, 0u, dummy_wr,
-            dec->fstate.stage_a_rem, nr, dec->fstate.stage_a_loc, nl, dec->max_out_cap, arena);
-        if (sa_st != OCELOT_OK) return (sa_st == OCELOT_NEED_MORE) ? OCELOT_STALLED : sa_st;
-
         const size_t mark = arena.mark();
         V2Pay24* Y_diff = (rs > 0u) ? arena.alloc_zero<V2Pay24>(rs, 64u) : nullptr;
         if (rs > 0u && !Y_diff) { arena.rewind(mark); return OCELOT_CAPACITY; }
         V2Pay24 H_diff[24] = {};
         v2_t5_unpack_stage_b_diff(local_b, frame + 52u + sa_len, rs, static_cast<int32_t>(hs), Y_diff, H_diff);
+
+        V2T5CDupResolveCtx f2_dup_ctx{
+            dec, &local_b, &dec->fstate.t5c_diff_anchor, rs, static_cast<int32_t>(hs), Y_diff, H_diff
+        };
+        size_t nr = 0u, nl = 0u, dummy_wr = 0u;
+        ocelot_status_t sa_st = v2_slpb8_process_2flight(
+            dec->kt, &dec->prp, dec->kseed, local_b.stage_a, nullptr, dec->fstate,
+            frame + 52u, sa_len, nullptr, 0u, dummy_wr,
+            dec->fstate.stage_a_rem, nr, dec->fstate.stage_a_loc, nl, dec->max_out_cap, arena, jr_req_bit,
+            local_b.is_t5c ? &v2_t5c_resolve_stage_a_dup : nullptr,
+            local_b.is_t5c ? &f2_dup_ctx : nullptr);
+        if (sa_st != OCELOT_OK) {
+            arena.rewind(mark);
+            return (sa_st == OCELOT_NEED_MORE) ? OCELOT_STALLED : sa_st;
+        }
 
         ocelot_status_t st = v2_t5_finish_stage_b(
             dec, local_b, dvtc32, dec->fstate.t5c_diff_anchor,

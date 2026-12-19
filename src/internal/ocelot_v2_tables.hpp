@@ -334,32 +334,6 @@ static constexpr inline uint64_t v2_slpb8_heavy_mask64(uint32_t L16) noexcept {
     return m1 | (mw << 32u);
 }
 
-struct alignas(64) V2T5AFlushRoMatrix {
-    uint8_t M[256][24];
-};
-
-consteval V2T5AFlushRoMatrix make_v2_t5a_flush_ro_matrix() {
-    /* Exact 232 x 24 Cauchy matrix over GF(2^8) (0x11B):
-     *   bins b in [0..231] (4 disjoint 58-bin pools -> 58^4 = 11,316,496 tuples)
-     *   use x_b = b; rows r in [0..23] use disjoint y_r = 232 + r (232 + 24 = 256).
-     *   Every k x k minor (1 <= k <= 24) is an exact non-vanishing Cauchy determinant. */
-    V2T5AFlushRoMatrix m{};
-    for (unsigned b = 0u; b < 232u; ++b) {
-        for (unsigned r = 0u; r < 24u; ++r) {
-            m.M[b][r] = kV2Gf256.inv[static_cast<uint8_t>(b ^ (232u + r))];
-        }
-    }
-    for (unsigned b = 232u; b < 256u; ++b) {
-        for (unsigned r = 0u; r < 24u; ++r) {
-            const uint8_t d = kV2Gf256.inv[static_cast<uint8_t>((b - 232u) ^ (232u + ((r + 1u) % 24u)))];
-            m.M[b][r] = d ? d : 1u;
-        }
-    }
-    return m;
-}
-
-inline constexpr V2T5AFlushRoMatrix kV2T5AFlushMat = make_v2_t5a_flush_ro_matrix();
-
 /* ==========================================================================
  * 1b. Zero-Header-Bit OC20 Hybrid Threshold & +72 B Factored Frobenius
  *     Linearized-Polynomial Basis-Change Bridge (LCH Novel <-> Monomial)

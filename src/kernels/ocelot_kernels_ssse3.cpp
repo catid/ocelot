@@ -11,6 +11,11 @@
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
 #include "../internal/ocelot_v2_tables.hpp"
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuninitialized"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
 #include <tmmintrin.h>
 #include <wmmintrin.h>
 #include <string.h>
@@ -545,20 +550,25 @@ static inline void tu_gf64_pinsketch_accum_d32(
 
 
 /* OCELOT_2.0 (`OC20`) SSSE3 `pshufb` Kernels (`Slots 10..13`, 0 AES-NI, 0 VEX/EVEX) */
-OCELOT_NOINLINE static void tu_v2_aesenc1_16(const uint8_t s[16], const uint8_t rk[16], uint8_t out[16]) noexcept {
+OCELOT_NOINLINE static void tu_v2_aesenc1_u64x2(
+    uint64_t& io_lo, uint64_t& io_hi, uint64_t rk_lo, uint64_t rk_hi) noexcept {
     const __m128i sh_sr = _mm_setr_epi8(0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11);
     const __m128i sh_r1 = _mm_setr_epi8(1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
     const __m128i sh_r2 = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
     const __m128i sh_r3 = _mm_setr_epi8(3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
     alignas(16) uint8_t buf[16];
-    _mm_store_si128(reinterpret_cast<__m128i*>(buf), _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s)), sh_sr));
+    const __m128i vs  = _mm_set_epi64x(static_cast<long long>(io_hi), static_cast<long long>(io_lo));
+    const __m128i vrk = _mm_set_epi64x(static_cast<long long>(rk_hi), static_cast<long long>(rk_lo));
+    _mm_store_si128(reinterpret_cast<__m128i*>(buf), _mm_shuffle_epi8(vs, sh_sr));
     for (unsigned j = 0u; j < 16u; ++j) buf[j] = kAesSbox[buf[j]];
     const __m128i t  = _mm_load_si128(reinterpret_cast<const __m128i*>(buf));
     const __m128i r1 = _mm_shuffle_epi8(t, sh_r1);
     const __m128i r2 = _mm_shuffle_epi8(t, sh_r2);
     const __m128i r3 = _mm_shuffle_epi8(t, sh_r3);
     const __m128i mc = _mm_xor_si128(aes_xtime_128(_mm_xor_si128(t, r1)), _mm_xor_si128(r1, _mm_xor_si128(r2, r3)));
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_xor_si128(mc, _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk))));
+    const __m128i vo = _mm_xor_si128(mc, vrk);
+    io_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(vo));
+    io_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(vo, 8)));
 }
 
 static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {
@@ -708,3 +718,7 @@ const OcelotKernelTable* ocelot_get_kernels_ssse3() noexcept {
 }
 
 } // namespace ocelot
+
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
+#pragma GCC diagnostic pop
+#endif

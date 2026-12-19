@@ -20,12 +20,12 @@
 
 namespace ocelot {
 
-static inline bool core_profile_is_pair3(ocelot_profile_t p) noexcept {
-    return p == OCELOT_PROFILE_PAIR3_21B ||
-           p == OCELOT_PROFILE_PAIR3_20B ||
-           p == OCELOT_PROFILE_PAIR3_24B ||
-           p == OCELOT_PROFILE_KEY128_PAIR3 ||
-           p == OCELOT_PROFILE_KEY256_PAIR3;
+static inline bool core_profile_is_pair3_raw(uint32_t p) noexcept {
+    return p == static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_21B) ||
+           p == static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_20B) ||
+           p == static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_24B) ||
+           p == static_cast<uint32_t>(OCELOT_PROFILE_KEY128_PAIR3) ||
+           p == static_cast<uint32_t>(OCELOT_PROFILE_KEY256_PAIR3);
 }
 
 static inline uint32_t ocelot_resolve_schedule(ocelot_profile_t profile, uint32_t flags) noexcept {
@@ -33,7 +33,7 @@ static inline uint32_t ocelot_resolve_schedule(ocelot_profile_t profile, uint32_
     if (sel == OCELOT_SCHED_BETA_120) return kSchedBeta120;
     if (sel == OCELOT_SCHED_BETA_162) return kSchedBeta162;
     if (sel == OCELOT_SCHED_HARMONIC) return kSchedHarmonic;
-    return core_profile_is_pair3(profile) ? kSchedBeta150 : kSchedBeta162;
+    return core_profile_is_pair3_raw(static_cast<uint32_t>(profile)) ? kSchedBeta150 : kSchedBeta162;
 }
 
 /* Exact 128-by-64 unsigned division given strict precondition hi < d (quotient fits in uint64_t) */

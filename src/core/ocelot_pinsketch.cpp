@@ -281,23 +281,40 @@ static void sort_u64_asc(uint64_t* arr, uint32_t n) noexcept {
     }
 }
 
-/* O3 cold-on-large-d commit helper: keeps 256B syndrome buffer off d>=3 stack frame */
+/* O3 cold-on-large-d commit helper: keeps 256B syndrome buffer off d>=3 stack frame,
+ * compares exactly cap * sizeof(uint64_t) bytes (preserving PS24 fast path), and reconciles
+ * expected_parity for a zero root (e.g. {0, 1} under even parity). */
 OCELOT_NOINLINE static bool commit_newton_d12(
     const OcelotKernelTable* kt,
-    const uint64_t syndromes_odd[32],
+    const uint64_t* syndromes_odd,
+    uint32_t cap,
+    int32_t expected_parity,
     uint64_t u,
     uint64_t v,
     bool is_d1,
     uint64_t out_roots[32],
     uint32_t& out_root_count) noexcept {
+    const size_t chk_bytes = static_cast<size_t>(cap) * sizeof(uint64_t);
     uint64_t chk[32] = {};
     if (is_d1) {
+        const uint32_t has_zero =
+            (expected_parity >= 0 && ((1u & 1u) != (static_cast<uint32_t>(expected_parity) & 1u))) ? 1u : 0u;
+        if (1u + has_zero > cap) return false;
         kt->gf64_pinsketch_accum_d32(&u, 1u, chk);
-        if (memcmp(chk, syndromes_odd, sizeof(chk)) != 0) return false;
-        out_roots[0] = u;
-        out_root_count = 1u;
+        if (memcmp(chk, syndromes_odd, chk_bytes) != 0) return false;
+        if (has_zero != 0u) {
+            out_roots[0] = 0ULL;
+            out_roots[1] = u;
+            out_root_count = 2u;
+        } else {
+            out_roots[0] = u;
+            out_root_count = 1u;
+        }
         return true;
     }
+    const uint32_t has_zero =
+        (expected_parity >= 0 && ((2u & 1u) != (static_cast<uint32_t>(expected_parity) & 1u))) ? 1u : 0u;
+    if (2u + has_zero > cap) return false;
     const uint64_t u_inv = gf64_inv_hw(kt, u);
     const uint64_t u_inv2 = gf64_sq(u_inv);
     uint64_t u_inv3 = 0ULL;
@@ -315,10 +332,17 @@ OCELOT_NOINLINE static bool commit_newton_d12(
     if (a == 0ULL || b == 0ULL || a == b) return false;
     const uint64_t pair[2] = {(a < b) ? a : b, (a < b) ? b : a};
     kt->gf64_pinsketch_accum_d32(pair, 2u, chk);
-    if (memcmp(chk, syndromes_odd, sizeof(chk)) != 0) return false;
-    out_roots[0] = pair[0];
-    out_roots[1] = pair[1];
-    out_root_count = 2u;
+    if (memcmp(chk, syndromes_odd, chk_bytes) != 0) return false;
+    if (has_zero != 0u) {
+        out_roots[0] = 0ULL;
+        out_roots[1] = pair[0];
+        out_roots[2] = pair[1];
+        out_root_count = 3u;
+    } else {
+        out_roots[0] = pair[0];
+        out_roots[1] = pair[1];
+        out_root_count = 2u;
+    }
     return true;
 }
 
@@ -349,28 +373,31 @@ bool ocelot_v2_pinsketch_solve_cap(
         return true;
     }
 
-    /* O3: Pre-BM64 Newton-identity fast path for d = 1, 2 (0 stack bloat on d >= 3) */
-    if (const uint64_t u = syndromes_odd[0]; u != 0ULL) {
-        const uint64_t v = syndromes_odd[1];
-        const uint64_t s5 = syndromes_odd[2];
-        const uint64_t u2 = gf64_sq(u);
-        uint64_t p0[2];
-        const uint64_t a0[2] = {u2, u};
-        const uint64_t b0[2] = {u, s5};
-        kt->gf64_mul_batch(a0, b0, p0, 2u); /* p0[0] = w = u^3, p0[1] = u * S_5 */
-        const uint64_t w = p0[0];
-        if (v == w) {
-            uint64_t u5 = 0ULL;
-            kt->gf64_mul_batch(&u2, &w, &u5, 1u);
-            if (s5 == u5 && commit_newton_d12(kt, syndromes_odd, u, v, true, out_roots, out_root_count)) {
-                return true;
-            }
-        } else {
-            uint64_t wv = 0ULL;
-            kt->gf64_mul_batch(&w, &v, &wv, 1u);
-            if (p0[1] == (gf64_sq(v ^ w) ^ wv) &&
-                commit_newton_d12(kt, syndromes_odd, u, v, false, out_roots, out_root_count)) {
-                return true;
+    /* O3: Pre-BM64 Newton-identity fast path for d = 1, 2 (requires cap >= 3 for S_1, S_3, S_5) */
+    if (cap >= 3u) {
+        if (const uint64_t u = syndromes_odd[0]; u != 0ULL) {
+            const uint64_t v = syndromes_odd[1];
+            const uint64_t s5 = syndromes_odd[2];
+            const uint64_t u2 = gf64_sq(u);
+            uint64_t p0[2];
+            const uint64_t a0[2] = {u2, u};
+            const uint64_t b0[2] = {u, s5};
+            kt->gf64_mul_batch(a0, b0, p0, 2u); /* p0[0] = w = u^3, p0[1] = u * S_5 */
+            const uint64_t w = p0[0];
+            if (v == w) {
+                uint64_t u5 = 0ULL;
+                kt->gf64_mul_batch(&u2, &w, &u5, 1u);
+                if (s5 == u5 &&
+                    commit_newton_d12(kt, syndromes_odd, cap, expected_parity, u, v, true, out_roots, out_root_count)) {
+                    return true;
+                }
+            } else {
+                uint64_t wv = 0ULL;
+                kt->gf64_mul_batch(&w, &v, &wv, 1u);
+                if (p0[1] == (gf64_sq(v ^ w) ^ wv) &&
+                    commit_newton_d12(kt, syndromes_odd, cap, expected_parity, u, v, false, out_roots, out_root_count)) {
+                    return true;
+                }
             }
         }
     }

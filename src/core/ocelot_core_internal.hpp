@@ -9,6 +9,10 @@
 #ifndef OCELOT_CORE_INTERNAL_HPP
 #define OCELOT_CORE_INTERNAL_HPP
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#  error "Ocelot requires a little-endian target architecture."
+#endif
+
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -95,38 +99,46 @@ struct ProfileSpec {
     bool     is_cnt8;
 };
 
-static inline bool get_profile_spec(ocelot_profile_t profile, ProfileSpec& out) noexcept {
-    switch (profile) {
-        case OCELOT_PROFILE_PAIR3_21B:
+static inline bool get_profile_spec_raw(uint32_t raw_profile, ProfileSpec& out) noexcept {
+    switch (raw_profile) {
+        case static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_21B):
             out = {21u, 32u, 4u, 8u, 0u, 0xFFFFFFFFu, true, true};
             return true;
-        case OCELOT_PROFILE_PAIR3_20B:
+        case static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_20B):
             out = {20u, 32u, 4u, 8u, 0u, 0x00FFFFFFu, true, true};
             return true;
-        case OCELOT_PROFILE_PAIR3_24B:
+        case static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_24B):
             out = {24u, 32u, 4u, 8u, 0u, 0xFFFFFFFFu, true, false};
             return true;
-        case OCELOT_PROFILE_SINGLETON_13B:
+        case static_cast<uint32_t>(OCELOT_PROFILE_SINGLETON_13B):
             out = {13u, 16u, 4u, 8u, 0u, 0xFFFFFFFFu, false, true};
             return true;
-        case OCELOT_PROFILE_SINGLETON_16B:
+        case static_cast<uint32_t>(OCELOT_PROFILE_SINGLETON_16B):
             out = {16u, 16u, 4u, 8u, 0u, 0xFFFFFFFFu, false, false};
             return true;
-        case OCELOT_PROFILE_KEY128_24B:
+        case static_cast<uint32_t>(OCELOT_PROFILE_KEY128_24B):
             out = {24u, 32u, 16u, 16u, 1u, 0xFFFFFFFFu, false, false};
             return true;
-        case OCELOT_PROFILE_KEY128_PAIR3:
+        case static_cast<uint32_t>(OCELOT_PROFILE_KEY128_PAIR3):
             out = {37u, 48u, 16u, 16u, 1u, 0xFFFFFFFFu, true, true};
             return true;
-        case OCELOT_PROFILE_KEY256_40B:
+        case static_cast<uint32_t>(OCELOT_PROFILE_KEY256_40B):
             out = {40u, 48u, 32u, 32u, 3u, 0xFFFFFFFFu, false, false};
             return true;
-        case OCELOT_PROFILE_KEY256_PAIR3:
+        case static_cast<uint32_t>(OCELOT_PROFILE_KEY256_PAIR3):
             out = {69u, 80u, 32u, 32u, 3u, 0xFFFFFFFFu, true, true};
             return true;
         default:
             return false;
     }
+}
+
+static inline bool get_profile_spec(ocelot_profile_t profile, ProfileSpec& out) noexcept {
+    return get_profile_spec_raw(static_cast<uint32_t>(profile), out);
+}
+
+static inline bool is_valid_isa_raw(uint32_t raw_isa) noexcept {
+    return raw_isa <= static_cast<uint32_t>(OCELOT_ISA_WASM_SIMD128);
 }
 
 static inline uint32_t get_s3_trailer_bytes(const ProfileSpec& spec, uint32_t flags) noexcept {
@@ -147,7 +159,7 @@ static inline ocelot_status_t validate_session_config(
     if ((cfg->flags & ~OCELOT_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
 
     ProfileSpec spec{};
-    if (!get_profile_spec(static_cast<ocelot_profile_t>(cfg->profile), spec)) {
+    if (!get_profile_spec_raw(cfg->profile, spec)) {
         return OCELOT_UNSUPPORTED_PROFILE;
     }
     if (cfg->key_bytes != 4u && cfg->key_bytes != 8u &&
@@ -165,6 +177,7 @@ static inline ocelot_status_t validate_session_config(
     if (cfg->max_cells == 0u || cfg->max_cells > kMaxProvisionedCells) return OCELOT_INVALID_SIZE;
     if (cfg->max_keys > 0x3FFFFFFFu || cfg->max_diff > 0x3FFFFFFFu) return OCELOT_INVALID_SIZE;
 
+    if (!is_valid_isa_raw(cfg->isa_override)) return OCELOT_UNSUPPORTED_ISA;
     ocelot_status_t isa_st = OCELOT_OK;
     const OcelotKernelTable* kt = ocelot_resolve_kernels(
         static_cast<ocelot_isa_t>(cfg->isa_override), &isa_st);
@@ -640,6 +653,31 @@ bool ocelot_pinsketch_solve_d32(
     uint64_t out_roots[32],
     uint32_t& out_root_count) noexcept;
 
+struct alignas(64) MtWorkerSlice {
+    uint64_t    vtc_lo;
+    uint64_t    vtc_hi;
+    uint64_t    global_s3[4];
+    uint64_t    pinsketch_odd[32];
+    uint64_t    commit_acc[4];
+    uint8_t*    cells;
+    SlabCursor* cursors;
+    uint32_t    completed;
+};
+
+static inline void mt_partition_slice(
+    size_t n,
+    uint32_t tid,
+    uint32_t tcount,
+    size_t& out_start,
+    size_t& out_cnt) noexcept {
+    const size_t base = n / static_cast<size_t>(tcount);
+    const size_t rem = n % static_cast<size_t>(tcount);
+    const size_t w = static_cast<size_t>(tid);
+    const size_t extra = (w < rem) ? w : rem;
+    out_start = w * base + extra;
+    out_cnt = base + ((w < rem) ? 1u : 0u);
+}
+
 /* Shared sketch accumulation engine (`src/core/ocelot_slab_builder.cpp`) */
 void ocelot_accum_keys_into_sketch(
     const OcelotPrfCtx* prf_ctx,
@@ -738,15 +776,22 @@ struct alignas(64) ocelot_decoder_t {
     bool                              recovery_saw_capacity;
     bool                              needs_requeue_on_rx;
     bool                              last_vtc_commit_mismatch;
-    uint64_t                          local_keys_ingested;
     bool                              first_pair_may_be_phantom;
     bool                              saw_unverified_vanish;
     bool                              saw_tentative_vanish;
-
     bool                              anchor_received;
     bool                              peel_started;
     bool                              reconciled;
     bool                              capacity_exceeded;
+    bool                              gate_awake;
+    uint32_t                          gate_adj_cursor;
+    uint32_t                          gate_threshold_x100;
+    uint64_t                          local_keys_ingested;
+    uint64_t                          gate_adj_energy_lo;
+    uint64_t                          gate_adj_energy_hi;
 };
+#if INTPTR_MAX == INT64_MAX
+static_assert(sizeof(ocelot_decoder_t) == 1536u, "ocelot_decoder_t must preserve exact 1536 B (+0 B overhead)");
+#endif
 
 #endif /* OCELOT_CORE_INTERNAL_HPP */

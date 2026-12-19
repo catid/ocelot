@@ -583,8 +583,15 @@ static inline void tu_gf64_pinsketch_accum_d32(
 #  define OCELOT_SCALAR_NO_AUTOVEC
 #endif
 
-OCELOT_NOINLINE static void tu_v2_aesenc1_16(const uint8_t s[16], const uint8_t rk[16], uint8_t out[16]) noexcept {
-    uint8_t t[16];
+OCELOT_NOINLINE static void tu_v2_aesenc1_u64x2(
+    uint64_t& io_lo, uint64_t& io_hi, uint64_t rk_lo, uint64_t rk_hi) noexcept {
+    uint8_t s[16], rk[16], out[16], t[16];
+    for (unsigned b = 0u; b < 8u; ++b) {
+        s[b]       = static_cast<uint8_t>(io_lo >> (8u * b));
+        s[8u + b]  = static_cast<uint8_t>(io_hi >> (8u * b));
+        rk[b]      = static_cast<uint8_t>(rk_lo >> (8u * b));
+        rk[8u + b] = static_cast<uint8_t>(rk_hi >> (8u * b));
+    }
     t[0]  = kAesSbox[s[0]];  t[1]  = kAesSbox[s[5]];  t[2]  = kAesSbox[s[10]]; t[3]  = kAesSbox[s[15]];
     t[4]  = kAesSbox[s[4]];  t[5]  = kAesSbox[s[9]];  t[6]  = kAesSbox[s[14]]; t[7]  = kAesSbox[s[3]];
     t[8]  = kAesSbox[s[8]];  t[9]  = kAesSbox[s[13]]; t[10] = kAesSbox[s[2]];  t[11] = kAesSbox[s[7]];
@@ -597,6 +604,13 @@ OCELOT_NOINLINE static void tu_v2_aesenc1_16(const uint8_t s[16], const uint8_t 
         out[c + 2u] = static_cast<uint8_t>(a2 ^ xr ^ aes_xtime(static_cast<uint8_t>(a2 ^ a3)) ^ rk[c + 2u]);
         out[c + 3u] = static_cast<uint8_t>(a3 ^ xr ^ aes_xtime(static_cast<uint8_t>(a3 ^ a0)) ^ rk[c + 3u]);
     }
+    uint64_t nlo = 0ULL, nhi = 0ULL;
+    for (unsigned b = 0u; b < 8u; ++b) {
+        nlo |= static_cast<uint64_t>(out[b]) << (8u * b);
+        nhi |= static_cast<uint64_t>(out[8u + b]) << (8u * b);
+    }
+    io_lo = nlo;
+    io_hi = nhi;
 }
 
 static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {

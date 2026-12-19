@@ -81,13 +81,6 @@ static inline void tu_v2_aff_qword_to_nibble_luts(
     }
 }
 
-static inline uint8_t* tu_v2_opaque_buf(uint8_t* p) noexcept {
-#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-    __asm__("" : "+r"(p));
-#endif
-    return p;
-}
-
 static void tu_v2_feistel_vtc_batch(
     const OcelotV2PrpCtx* prp,
     const void* in_buf,
@@ -99,27 +92,21 @@ static void tu_v2_feistel_vtc_batch(
     uint32_t* io_vtc_g32,
     int32_t vtc_sign) noexcept {
     if (!prp) return;
-    alignas(16) uint8_t sb_raw[112];
-    uint8_t* const sb = tu_v2_opaque_buf(sb_raw);
     if (op_mode == OCELOT_V2_PRP_AES2_MAC16) {
         if (!in_buf || !out_buf) return;
         const uint8_t* steps = static_cast<const uint8_t*>(in_buf);
-        uint8_t* state = sb;
-        uint8_t* nxt = sb + 16u;
-        tu_v2_wr_le64(state + 0, 0ULL);
-        tu_v2_wr_le64(state + 8, 0ULL);
+        uint64_t st_lo = 0ULL;
+        uint64_t st_hi = 0ULL;
         for (size_t s = 0u; s < count; ++s) {
             const uint8_t* pre_xor = steps + s * 32u;
             const uint8_t* rk_step = pre_xor + 16u;
-            tu_v2_wr_le64(state + 0, tu_v2_rd_le64(state + 0) ^ tu_v2_rd_le64(pre_xor + 0));
-            tu_v2_wr_le64(state + 8, tu_v2_rd_le64(state + 8) ^ tu_v2_rd_le64(pre_xor + 8));
-            tu_v2_aesenc1_16(state, rk_step, nxt);
-            tu_v2_wr_le64(state + 0, tu_v2_rd_le64(nxt + 0));
-            tu_v2_wr_le64(state + 8, tu_v2_rd_le64(nxt + 8));
+            st_lo ^= tu_v2_rd_le64(pre_xor + 0u);
+            st_hi ^= tu_v2_rd_le64(pre_xor + 8u);
+            tu_v2_aesenc1_u64x2(st_lo, st_hi, tu_v2_rd_le64(rk_step + 0u), tu_v2_rd_le64(rk_step + 8u));
         }
         uint8_t* ob = static_cast<uint8_t*>(out_buf);
-        tu_v2_wr_le64(ob + 0, tu_v2_rd_le64(state + 0));
-        tu_v2_wr_le64(ob + 8, tu_v2_rd_le64(state + 8));
+        tu_v2_wr_le64(ob + 0u, st_lo);
+        tu_v2_wr_le64(ob + 8u, st_hi);
         return;
     }
     if (count == 0u || !in_buf) return;
@@ -131,32 +118,53 @@ static void tu_v2_feistel_vtc_batch(
     const uint8_t* src = static_cast<const uint8_t*>(in_buf);
     uint8_t* dst = static_cast<uint8_t*>(out_buf);
 
+    const uint64_t rk0_lo = tu_v2_rd_le64(prp->rk[0] + 0u), rk0_hi = tu_v2_rd_le64(prp->rk[0] + 8u);
+    const uint64_t rk1_lo = tu_v2_rd_le64(prp->rk[1] + 0u), rk1_hi = tu_v2_rd_le64(prp->rk[1] + 8u);
+    const uint64_t rk2_lo = tu_v2_rd_le64(prp->rk[2] + 0u), rk2_hi = tu_v2_rd_le64(prp->rk[2] + 8u);
+    const uint64_t rk3_lo = tu_v2_rd_le64(prp->rk[3] + 0u), rk3_hi = tu_v2_rd_le64(prp->rk[3] + 8u);
+    const uint64_t rk4_lo = tu_v2_rd_le64(prp->rk[4] + 0u), rk4_hi = tu_v2_rd_le64(prp->rk[4] + 8u);
+    const uint64_t rk5_lo = tu_v2_rd_le64(prp->rk[5] + 0u), rk5_hi = tu_v2_rd_le64(prp->rk[5] + 8u);
+    auto get_rk_lo = [&](unsigned idx) noexcept -> uint64_t {
+        switch (idx) {
+            case 0u: return rk0_lo;
+            case 1u: return rk1_lo;
+            case 2u: return rk2_lo;
+            default: return rk3_lo;
+        }
+    };
+    auto get_rk_hi = [&](unsigned idx) noexcept -> uint64_t {
+        switch (idx) {
+            case 0u: return rk0_hi;
+            case 1u: return rk1_hi;
+            case 2u: return rk2_hi;
+            default: return rk3_hi;
+        }
+    };
+
     if (op_mode == OCELOT_V2_PRP_FWD8_VTC || op_mode == OCELOT_V2_PRP_INV8_VTC) {
         const bool is_fwd = (op_mode == OCELOT_V2_PRP_FWD8_VTC);
-        uint8_t* blk = sb;
-        uint8_t* a1  = sb + 16u;
-        uint8_t* a2  = sb + 32u;
         for (size_t i = 0u; i < count; ++i) {
             const uint64_t in_w = tu_v2_rd_le64(src + i * 8u);
             uint32_t L = static_cast<uint32_t>(in_w);
             uint32_t R = static_cast<uint32_t>(in_w >> 32u);
             if (is_fwd) {
                 for (unsigned r = 0u; r < 4u; ++r) {
-                    tu_v2_wr_le64(blk + 0, static_cast<uint64_t>(R));
-                    tu_v2_wr_le64(blk + 8, 0ULL);
-                    tu_v2_aesenc1_16(blk, prp->rk[r], a1);
-                    tu_v2_aesenc1_16(a1, prp->rk[(r + 1u) & 3u], a2);
-                    const uint32_t nR = L ^ tu_v2_rd_le32(a2);
+                    uint64_t blo = static_cast<uint64_t>(R);
+                    uint64_t bhi = 0ULL;
+                    tu_v2_aesenc1_u64x2(blo, bhi, get_rk_lo(r), get_rk_hi(r));
+                    tu_v2_aesenc1_u64x2(blo, bhi, get_rk_lo((r + 1u) & 3u), get_rk_hi((r + 1u) & 3u));
+                    const uint32_t nR = L ^ static_cast<uint32_t>(blo);
                     L = R;
                     R = nR;
                 }
             } else {
                 for (int r = 3; r >= 0; --r) {
-                    tu_v2_wr_le64(blk + 0, static_cast<uint64_t>(L));
-                    tu_v2_wr_le64(blk + 8, 0ULL);
-                    tu_v2_aesenc1_16(blk, prp->rk[r], a1);
-                    tu_v2_aesenc1_16(a1, prp->rk[(static_cast<unsigned>(r) + 1u) & 3u], a2);
-                    const uint32_t oL = R ^ tu_v2_rd_le32(a2);
+                    const unsigned ru = static_cast<unsigned>(r);
+                    uint64_t blo = static_cast<uint64_t>(L);
+                    uint64_t bhi = 0ULL;
+                    tu_v2_aesenc1_u64x2(blo, bhi, get_rk_lo(ru), get_rk_hi(ru));
+                    tu_v2_aesenc1_u64x2(blo, bhi, get_rk_lo((ru + 1u) & 3u), get_rk_hi((ru + 1u) & 3u));
+                    const uint32_t oL = R ^ static_cast<uint32_t>(blo);
                     R = L;
                     L = oL;
                 }
@@ -166,61 +174,48 @@ static void tu_v2_feistel_vtc_batch(
             if (want_vtc) {
                 const uint64_t x_val = is_fwd ? in_w : out_w;
                 const uint64_t y_val = is_fwd ? out_w : in_w;
-                uint8_t* vin = sb;
-                uint8_t* t1  = sb + 16u;
-                uint8_t* vh  = sb + 32u;
-                tu_v2_wr_le64(vin + 0, y_val);
-                tu_v2_wr_le64(vin + 8, x_val);
-                tu_v2_aesenc1_16(vin, prp->rk[4], t1);
-                tu_v2_aesenc1_16(t1, prp->rk[5], vh);
-                const uint64_t hlo = (tu_v2_rd_le64(vh + 0) ^ y_val) | 1ULL;
-                const uint64_t hhi = tu_v2_rd_le64(vh + 8) ^ x_val;
+                uint64_t vlo = y_val;
+                uint64_t vhi = x_val;
+                tu_v2_aesenc1_u64x2(vlo, vhi, rk4_lo, rk4_hi);
+                tu_v2_aesenc1_u64x2(vlo, vhi, rk5_lo, rk5_hi);
+                const uint64_t hlo = (vlo ^ y_val) | 1ULL;
+                const uint64_t hhi = vhi ^ x_val;
                 const uint32_t h32 = static_cast<uint32_t>((hlo ^ (hhi >> 32u)) | 1ULL);
                 tu_v2_accum_dual_vtc(acc_lo, acc_hi, acc_g32, hlo, hhi, h32, vtc_sign);
             }
         }
     } else if (op_mode == OCELOT_V2_PRP_KEY32_WHITEN || op_mode == OCELOT_V2_PRP_KEY32_RAW_H0) {
         const bool do_whiten = (op_mode == OCELOT_V2_PRP_KEY32_WHITEN);
-        uint8_t* x0 = sb;
-        uint8_t* x1 = sb + 16u;
-        uint8_t* t0 = sb + 32u;
-        uint8_t* h0 = sb + 48u;
-        uint8_t* t1 = sb + 64u;
-        uint8_t* h1 = sb + 80u;
         for (size_t i = 0u; i < count; ++i) {
             const uint8_t* kp = src + i * 32u;
-            const uint64_t kp0 = tu_v2_rd_le64(kp + 0);
-            const uint64_t kp1 = tu_v2_rd_le64(kp + 8);
-            const uint64_t kp2 = tu_v2_rd_le64(kp + 16);
-            const uint64_t kp3 = tu_v2_rd_le64(kp + 24);
+            const uint64_t kp0 = tu_v2_rd_le64(kp + 0u);
+            const uint64_t kp1 = tu_v2_rd_le64(kp + 8u);
+            const uint64_t kp2 = tu_v2_rd_le64(kp + 16u);
+            const uint64_t kp3 = tu_v2_rd_le64(kp + 24u);
             if (want_vtc) {
-                tu_v2_wr_le64(x0 + 0, kp0 ^ tu_v2_rd_le64(prp->rk[4] + 0));
-                tu_v2_wr_le64(x0 + 8, kp1 ^ tu_v2_rd_le64(prp->rk[4] + 8));
-                tu_v2_wr_le64(x1 + 0, kp2 ^ tu_v2_rd_le64(prp->rk[5] + 0));
-                tu_v2_wr_le64(x1 + 8, kp3 ^ tu_v2_rd_le64(prp->rk[5] + 8));
-                tu_v2_aesenc1_16(x0, kp + 16u, t0);
-                tu_v2_aesenc1_16(t0, prp->rk[5], h0);
-                tu_v2_aesenc1_16(x1, kp, t1);
-                tu_v2_aesenc1_16(t1, prp->rk[4], h1);
-                const uint64_t hlo = (tu_v2_rd_le64(h0 + 0) ^ tu_v2_rd_le64(h1 + 0) ^ kp0 ^ kp2) | 1ULL;
-                const uint64_t hhi = tu_v2_rd_le64(h0 + 8) ^ tu_v2_rd_le64(h1 + 8) ^ kp1 ^ kp3;
+                uint64_t h0_lo = kp0 ^ rk4_lo;
+                uint64_t h0_hi = kp1 ^ rk4_hi;
+                tu_v2_aesenc1_u64x2(h0_lo, h0_hi, kp2, kp3);
+                tu_v2_aesenc1_u64x2(h0_lo, h0_hi, rk5_lo, rk5_hi);
+
+                uint64_t h1_lo = kp2 ^ rk5_lo;
+                uint64_t h1_hi = kp3 ^ rk5_hi;
+                tu_v2_aesenc1_u64x2(h1_lo, h1_hi, kp0, kp1);
+                tu_v2_aesenc1_u64x2(h1_lo, h1_hi, rk4_lo, rk4_hi);
+
+                const uint64_t hlo = (h0_lo ^ h1_lo ^ kp0 ^ kp2) | 1ULL;
+                const uint64_t hhi = h0_hi ^ h1_hi ^ kp1 ^ kp3;
                 const uint32_t h32 = static_cast<uint32_t>(((hlo * 0x9E3779B97F4A7C15ULL) >> 32u) ^ hhi) | 1u;
                 tu_v2_accum_dual_vtc(acc_lo, acc_hi, acc_g32, hlo, hhi, h32, vtc_sign);
             }
             if (dst) {
                 uint64_t w0 = kp0;
                 if (do_whiten) {
-                    uint8_t* p01    = sb;
-                    uint8_t* p2_rk3 = sb + 16u;
-                    uint8_t* m1     = sb + 32u;
-                    uint8_t* m2     = sb + 48u;
-                    tu_v2_wr_le64(p01 + 0, kp1);
-                    tu_v2_wr_le64(p01 + 8, kp2);
-                    tu_v2_wr_le64(p2_rk3 + 0, kp3 ^ tu_v2_rd_le64(prp->rk[3] + 0));
-                    tu_v2_wr_le64(p2_rk3 + 8, tu_v2_rd_le64(prp->rk[3] + 8));
-                    tu_v2_aesenc1_16(p01, prp->rk[2], m1);
-                    tu_v2_aesenc1_16(m1, p2_rk3, m2);
-                    w0 ^= tu_v2_rd_le64(m2 + 0) ^ tu_v2_rd_le64(m2 + 8);
+                    uint64_t m_lo = kp1;
+                    uint64_t m_hi = kp2;
+                    tu_v2_aesenc1_u64x2(m_lo, m_hi, rk2_lo, rk2_hi);
+                    tu_v2_aesenc1_u64x2(m_lo, m_hi, kp3 ^ rk3_lo, rk3_hi);
+                    w0 ^= m_lo ^ m_hi;
                 }
                 tu_v2_wr_le64(dst + i * 8u, w0);
             }

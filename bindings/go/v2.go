@@ -20,6 +20,7 @@ extern ocelot_status_t ocelot_go_v2_set_lookup(
     ocelot_v2_decoder_t *dec,
     uintptr_t handle_id
 );
+extern uint64_t ocelot_go_current_os_tid(void);
 */
 import "C"
 
@@ -41,6 +42,7 @@ const (
 	V2MaxDiffSmall    uint32 = C.OCELOT_V2_MAX_DIFF_SMALL
 	V2MaxDiff10K      uint32 = C.OCELOT_V2_MAX_DIFF_10K
 	V2TierAuto        uint32 = C.OCELOT_V2_TIER_AUTO
+	V2LookupError     uint32 = C.OCELOT_V2_LOOKUP_ERROR
 
 	V2FlagJrIRS     uint32 = C.OCELOT_V2_FLAG_JR_IRS
 	V2FlagTwoFlight uint32 = C.OCELOT_V2_FLAG_TWO_FLIGHT
@@ -411,7 +413,7 @@ func (e *V2Encoder) IngestBatchMTWithScratch(keys []byte, numThreads uint32, scr
 	if err := checkStatus(C.ocelot_v2_encoder_mt_scratch_bytes(&raw, C.uint32_t(numThreads), &need)); err != nil {
 		return err
 	}
-	if numThreads > 1 && (sst.arenaBytes < need || sst.maxThreads < numThreads) {
+	if numThreads > 1 && sst.arenaBytes < need {
 		return StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
 	}
 	cnt := len(keys) / kb
@@ -578,30 +580,33 @@ func (e *V2Encoder) Respond(reqFrame []byte) ([]byte, error) {
 }
 
 type v2DecoderState struct {
-	inCallback atomic.Bool
-	mu         sync.Mutex
-	handle     *C.ocelot_v2_decoder_t
-	arena      unsafe.Pointer
-	wsBytes    C.size_t
-	cfg        v2FrozenConfig
-	lookupFn   V2LookupFunc
-	closed     bool
+	inCallback   atomic.Bool
+	cbOsTid      atomic.Uint64
+	pendingClose atomic.Bool
+	mu           sync.Mutex
+	handle       *C.ocelot_v2_decoder_t
+	arena        unsafe.Pointer
+	wsBytes      C.size_t
+	cfg          v2FrozenConfig
+	lookupFn     V2LookupFunc
+	poisoned     bool
+	closed       bool
 }
 
-func (st *v2DecoderState) close() error {
-	if st == nil {
-		return nil
+func (st *v2DecoderState) isDirectCallbackReentry() bool {
+	if st == nil || !st.inCallback.Load() {
+		return false
 	}
-	if st.inCallback.Load() {
-		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	defer runtime.KeepAlive(st)
+	cur := uint64(C.ocelot_go_current_os_tid())
+	return cur != 0 && cur == st.cbOsTid.Load()
+}
+
+func (st *v2DecoderState) closeLocked() {
 	if st.closed {
-		return nil
+		return
 	}
 	st.closed = true
+	st.pendingClose.Store(false)
 	st.lookupFn = nil
 	if st.arena != nil {
 		C.ocelot_go_free_aligned(st.arena)
@@ -609,13 +614,52 @@ func (st *v2DecoderState) close() error {
 	}
 	st.handle = nil
 	runtime.SetFinalizer(st, nil)
+}
+
+func (st *v2DecoderState) tryClose() error {
+	if st == nil {
+		return nil
+	}
+	if st.inCallback.Load() || !st.mu.TryLock() {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	defer st.mu.Unlock()
+	defer runtime.KeepAlive(st)
+	st.closeLocked()
+	return nil
+}
+
+func (st *v2DecoderState) close() error {
+	if st == nil {
+		return nil
+	}
+	if st.isDirectCallbackReentry() {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	st.pendingClose.Store(true)
+	if st.mu.TryLock() {
+		defer st.mu.Unlock()
+		defer runtime.KeepAlive(st)
+		st.closeLocked()
+		return nil
+	}
+	if !st.inCallback.Load() {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		defer runtime.KeepAlive(st)
+		st.closeLocked()
+		return nil
+	}
+	// Another goroutine is inside an active Go lookup callback; pendingClose is latched
+	// and ProcessFrame will deterministically free the arena and retire lookupFn on exit.
+	runtime.KeepAlive(st)
 	return nil
 }
 
 func (st *v2DecoderState) finalize() { _ = st.close() }
 
 func (st *v2DecoderState) ensureOpenLocked() error {
-	if st.closed || st.handle == nil || st.arena == nil {
+	if st.closed || st.pendingClose.Load() || st.poisoned || st.handle == nil || st.arena == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	return nil
@@ -651,11 +695,20 @@ func NewV2Decoder(cfg V2Config) (*V2Decoder, error) {
 	return &V2Decoder{state: st}, nil
 }
 
-// Close releases the native arena (safe and no-op if called during or after closure; ignored if re-entered inside callback).
+// Close releases the native arena (ignored on direct callback reentry; if called concurrently during ProcessFrame,
+// schedules deterministic arena reclamation and callback retirement immediately upon callback exit).
 func (d *V2Decoder) Close() {
 	if d != nil && d.state != nil {
 		_ = d.state.close()
 	}
+}
+
+// TryClose attempts non-blocking immediate closure, returning StatusBadState if ProcessFrame or a lookup callback is active.
+func (d *V2Decoder) TryClose() error {
+	if d == nil || d.state == nil {
+		return nil
+	}
+	return d.state.tryClose()
 }
 
 // SetLookup installs (or clears when fn == nil) a cold-DB 32-byte key lookup callback strictly for T5C_LOOKUP32.
@@ -728,10 +781,13 @@ func (d *V2Decoder) IngestLocalBatch(keys []byte) error {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
 	cnt := len(keys) / kb
-	if cnt == 0 {
-		return nil
+	var ptr unsafe.Pointer
+	if cnt > 0 {
+		ptr = unsafe.Pointer(&keys[0])
 	}
-	return checkStatus(C.ocelot_v2_decoder_ingest_local_batch(st.handle, unsafe.Pointer(&keys[0]), C.size_t(cnt)))
+	err := checkStatus(C.ocelot_v2_decoder_ingest_local_batch(st.handle, ptr, C.size_t(cnt)))
+	runtime.KeepAlive(keys)
+	return err
 }
 
 // ProcessFrame ingests an `OC20` frame. It returns `(nil, nil)` when reconciled (`OCELOT_OK`),
@@ -780,14 +836,25 @@ func (d *V2Decoder) ProcessFrame(remoteFrame []byte) ([]byte, error) {
 		&reqWr,
 	)
 
+	var deregErr error
 	if hasOp {
-		_ = C.ocelot_go_v2_set_lookup(st.handle, 0)
-		h.Delete()
+		if err := checkStatus(C.ocelot_go_v2_set_lookup(st.handle, 0)); err != nil {
+			deregErr = err
+			st.poisoned = true
+		} else {
+			h.Delete()
+		}
+	}
+	if st.pendingClose.Load() && deregErr == nil {
+		st.closeLocked()
 	}
 	st.mu.Unlock()
 
 	if op != nil && op.panicked {
 		panic(op.panicVal)
+	}
+	if deregErr != nil {
+		return nil, deregErr
 	}
 	if op != nil && op.badCandErr != nil {
 		return nil, op.badCandErr

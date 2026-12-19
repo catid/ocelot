@@ -25,7 +25,10 @@
 #endif
 
 #ifdef __cplusplus
+#  define OCELOT_ENUM_U32 : int
 extern "C" {
+#else
+#  define OCELOT_ENUM_U32
 #endif
 
 /* --------------------------------------------------------------------------
@@ -54,7 +57,7 @@ extern "C" {
  * Status Codes (4-byte fixed width)
  * -------------------------------------------------------------------------- */
 
-typedef enum ocelot_status_t {
+typedef enum ocelot_status_t OCELOT_ENUM_U32 {
     OCELOT_OK                  = 0,
     OCELOT_NEED_MORE           = 1,
     OCELOT_INVALID_INPUT       = 2,
@@ -84,7 +87,7 @@ typedef enum ocelot_status_t {
  * Coded Cell Profiles & Wire Feature Flags
  * -------------------------------------------------------------------------- */
 
-typedef enum ocelot_profile_t {
+typedef enum ocelot_profile_t OCELOT_ENUM_U32 {
     /* 4B / 8B keys: 3-core degree-2 algebraic cells (key_xor64 + s3_64 + tag + cnt) */
     OCELOT_PROFILE_PAIR3_21B     = 0x01, /* 21 B packed wire (tag32 + cnt8), 32 B RAM */
     OCELOT_PROFILE_PAIR3_20B     = 0x02, /* 20 B packed wire (tag24 + cnt8), 32 B RAM */
@@ -122,7 +125,7 @@ typedef enum ocelot_profile_t {
  * Runtime ISA Dispatch Selector (Local execution policy; never serialized)
  * -------------------------------------------------------------------------- */
 
-typedef enum ocelot_isa_t {
+typedef enum ocelot_isa_t OCELOT_ENUM_U32 {
     OCELOT_ISA_AUTO             = 0,
     OCELOT_ISA_SCALAR           = 1,
     OCELOT_ISA_SSSE3            = 2,
@@ -438,7 +441,7 @@ OCELOT_API ocelot_status_t ocelot_frame_bytes_bound(
 #define OCELOT_V2_MAX_DIFF_10K              10000u
 #define OCELOT_V2_TIER_AUTO                 UINT32_C(0xffffffff)
 
-typedef enum ocelot_v2_profile_t {
+typedef enum ocelot_v2_profile_t OCELOT_ENUM_U32 {
     /* 8B keys: Short-Label Pooled-Band (GF(2^8) Stage-1 RS + GF(2)/GF(4) band + GF(2^48) cubic + Mod-4 Sign + DualVtc) */
     OCELOT_V2_PROFILE_SLPB8        = 0x03,
     /* 8B keys: 46b locator + 18b directional payload + 16B GF(2^64) (S_1, S_3) cancelled-pair healer */
@@ -475,13 +478,20 @@ typedef enum ocelot_v2_profile_t {
 typedef struct ocelot_v2_encoder_t ocelot_v2_encoder_t;
 typedef struct ocelot_v2_decoder_t ocelot_v2_decoder_t;
 
+/* Sentinel returned by `ocelot_v2_lookup_key_fn_t` on callback failure/exception:
+ * immediately aborts `ocelot_v2_decoder_process_frame` with `OCELOT_BAD_STATE` and
+ * zero caller-output commit. */
+#define OCELOT_V2_LOOKUP_ERROR              0xFFFFFFFFu
+
 /*
  * Cold-DB 32-byte key lookup hook strictly for `OCELOT_V2_PROFILE_T5C_LOOKUP32`
  * (rejected with `OCELOT_UNSUPPORTED_PROFILE` on other profiles, and cleared on
  * successful `ocelot_v2_decoder_reset`):
  * Writes up to `max_matches` distinct local 32-byte keys whose leading 64-bit
  * little-endian word equals `h0_header64` into `out_keys32`, and returns the
- * number of matches written (`<= max_matches`; values `> max_matches` are clamped).
+ * number of matches written (`<= max_matches`). Returning `OCELOT_V2_LOOKUP_ERROR`
+ * aborts reconciliation fail-closed with `OCELOT_BAD_STATE`; other counts
+ * `> max_matches` are clamped to `max_matches`.
  * Invoked synchronously during `ocelot_v2_decoder_process_frame`; re-entering the
  * same decoder handle from inside the callback is rejected with `OCELOT_BAD_STATE`.
  */
@@ -524,7 +534,7 @@ typedef struct ocelot_v2_wire_header_t {
     uint64_t vtc_hi;                  /* 40..47: Z/2^128Z wrapping VTC high 64 bits */
 } ocelot_v2_wire_header_t;
 
-/* Exact 32-byte decoded OR20 feedback request representation (16 B or 32 B on wire) */
+/* Exact 32-byte decoded OR20 feedback request representation (16 B on wire) */
 typedef struct ocelot_v2_wire_req_t {
     uint32_t magic;                   /* 0..3:   OCELOT_V2_WIRE_REQ_MAGIC ("OR20" LE) */
     uint8_t  profile_id;              /* 4:      Serialized profile identifier */
@@ -572,6 +582,19 @@ OCELOT_API ocelot_status_t ocelot_v2_encoder_reset(
     ocelot_v2_encoder_t *encoder,
     const ocelot_v2_config_t *config);
 
+/*
+ * Session-wide set uniqueness contract (`OCELOT_2.0`):
+ *   - Logical inputs represent sets (no duplicate keys across all `ingest_batch`,
+ *     `ingest_batch_mt` worker slices, or `ingest_local_batch` calls within one
+ *     session/reset epoch, and `ocelot_v2_encoder_merge_partial` requires disjoint
+ *     key subsets across merged partial encoders).
+ *   - Arena-indexed decoders (`max_keys > 0` on `T3_INDEXED46` and `T5C_LOOKUP32`)
+ *     transactionally enforce session-wide uniqueness in O(N) with zero scratch
+ *     copy and fail closed with `OCELOT_DUPLICATE_KEY` (0 partial mutation).
+ *   - Stateless accumulators (`max_keys == 0` encoders and stateless `SLPB8` /
+ *     `T5A_CYCLIC32` / callback-only `T5C_LOOKUP32` decoders) treat set uniqueness
+ *     and partial-merge disjointness as caller preconditions.
+ */
 OCELOT_API ocelot_status_t ocelot_v2_encoder_ingest_batch(
     ocelot_v2_encoder_t *encoder,
     const void *keys,
@@ -626,6 +649,14 @@ OCELOT_API ocelot_status_t ocelot_v2_decoder_ingest_local_batch(
     const void *keys,
     size_t key_count);
 
+/*
+ * Process an incoming `OC20` frame:
+ *   - On `OCELOT_OK`, sets `*req_written_out = 0` (when non-NULL).
+ *   - On 2-flight `OCELOT_NEED_MORE` emitting an `OR20` feedback request, sets
+ *     `*req_written_out = 16` (when non-NULL).
+ *   - On non-feedback `OCELOT_NEED_MORE` (e.g. 1-RTT `ANCHOR_ONLY` with `d > 0`)
+ *     or any error return, `*req_written_out` is preserved unmodified.
+ */
 OCELOT_API ocelot_status_t ocelot_v2_decoder_process_frame(
     ocelot_v2_decoder_t *decoder,
     const void *remote_frame,
@@ -650,6 +681,64 @@ OCELOT_API ocelot_status_t ocelot_v2_wire_header_decode(
     const void *src,
     size_t src_bytes,
     ocelot_v2_wire_header_t *header_out);
+
+/* --------------------------------------------------------------------------
+ * OCELOT_2.0 Streaming Transport Helpers, Parallel Stateless Receiver &
+ * Zero-Overhead Contiguous-Prefix Peel Gate (`OCELOT_1.0` `OCL1` Sessions)
+ * -------------------------------------------------------------------------- */
+
+/* 4x8 burst-aware frame bijection on slots 1..32 (`0`, then `1,9,17,25,2,10,...`, then `33,34,...`). */
+OCELOT_API uint32_t ocelot_burst_interleave32_frame(
+    uint32_t slot_idx);
+
+/* Map transmission slot `tx_slot` to logical 16-cell frame index with optional spaced anchor retry. */
+OCELOT_API uint32_t ocelot_schedule_tx_frame(
+    uint32_t tx_slot,
+    uint32_t anchor_dup_slot,
+    uint32_t use_interleave32);
+
+/* Return 1 if Frame-0 session anchor has been ingested into `decoder`, else 0. */
+OCELOT_API uint32_t ocelot_decoder_has_anchor(
+    const ocelot_decoder_t *decoder);
+
+/* Return exact gap-free contiguous received prefix length `[0, n)` in coded cells. */
+OCELOT_API uint32_t ocelot_decoder_contiguous_prefix_cells(
+    const ocelot_decoder_t *decoder);
+
+/* Compute exact 64 B-aligned scratch buffer size in O(1) for stateless (`max_keys == 0`) parallel receiver ingestion. */
+OCELOT_API ocelot_status_t ocelot_decoder_mt_scratch_bytes(
+    const ocelot_config_t *config,
+    uint32_t num_threads,
+    size_t *bytes_out);
+
+/*
+ * Stateless (`max_keys == 0`) lock-free multi-threaded receiver local-key ingestion:
+ *   - Empty (`key_count == 0`) and single-key (`key_count < 2`) batches delegate immediately to 1T;
+ *     for `key_count >= 2`, validates `mt_scratch` fail-closed whenever `num_threads > 1 && thread_fn != NULL`,
+ *     then delegates `2 <= key_count < 131072` to serial 1T ingestion (0 worker-wake jitter).
+ *   - For `key_count >= 131072`, builds positive auxiliary worker sketches and merges in deterministic
+ *     ascending worker order with exact atomic rollback on malformed thread-pool callbacks.
+ */
+OCELOT_API ocelot_status_t ocelot_decoder_ingest_local_batch_mt(
+    ocelot_decoder_t *decoder,
+    const void *keys,
+    size_t key_count,
+    uint32_t num_threads,
+    ocelot_thread_fn_t thread_fn,
+    void *pool_ctx,
+    void *mt_scratch,
+    size_t mt_scratch_bytes);
+
+/* Configure zero-overhead contiguous-prefix adjacent-count peel gate (`0` = stock disabled). */
+OCELOT_API ocelot_status_t ocelot_decoder_set_peel_gate(
+    ocelot_decoder_t *decoder,
+    uint32_t threshold_x100);
+
+/* Gated streaming peel step (bypasses suppression on any gap or `force_final_peel != 0`). */
+OCELOT_API ocelot_status_t ocelot_decoder_step_peel_gated(
+    ocelot_decoder_t *decoder,
+    uint32_t pop_budget,
+    uint32_t force_final_peel);
 
 #ifdef __cplusplus
 }

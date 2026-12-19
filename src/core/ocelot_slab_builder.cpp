@@ -598,17 +598,6 @@ static void zero_encoder_sketch(ocelot_encoder_t* enc) noexcept {
     memset(enc->cells, 0, static_cast<size_t>(enc->cfg.max_cells) * enc->spec.ram_cell_stride);
 }
 
-struct alignas(64) MtWorkerSlice {
-    uint64_t    vtc_lo;
-    uint64_t    vtc_hi;
-    uint64_t    global_s3[4];
-    uint64_t    pinsketch_odd[32];
-    uint64_t    commit_acc[4];
-    uint8_t*    cells;
-    SlabCursor* cursors;
-    uint32_t    completed;
-};
-
 struct MtIngestTaskCtx {
     ocelot_encoder_t* enc;
     const uint8_t*    keys;
@@ -620,21 +609,6 @@ struct MtIngestTaskCtx {
     size_t            worker0_cnt;
     uint32_t          bad_callback;
 };
-
-static inline void mt_partition_slice(
-    size_t n,
-    uint32_t tid,
-    uint32_t tcount,
-    size_t& out_start,
-    size_t& out_cnt) noexcept {
-    /* Overflow-free balanced partition on both 32-bit and 64-bit size_t */
-    const size_t base = n / static_cast<size_t>(tcount);
-    const size_t rem = n % static_cast<size_t>(tcount);
-    const size_t w = static_cast<size_t>(tid);
-    const size_t extra = (w < rem) ? w : rem;
-    out_start = w * base + extra;
-    out_cnt = base + ((w < rem) ? 1u : 0u);
-}
 
 static void mt_ingest_worker_cb(void* raw_ctx, uint32_t tid, uint32_t tcount) noexcept {
     MtIngestTaskCtx* ctx = static_cast<MtIngestTaskCtx*>(raw_ctx);
@@ -648,34 +622,38 @@ static void mt_ingest_worker_cb(void* raw_ctx, uint32_t tid, uint32_t tcount) no
     const uint8_t* slice_keys = ctx->keys + start * enc->cfg.key_bytes;
 
     if (tid == 0u) {
-        if (__atomic_exchange_n(&ctx->worker0_completed, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        uint32_t exp0 = 0u;
+        if (!__atomic_compare_exchange_n(&ctx->worker0_completed, &exp0, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&ctx->bad_callback, 1u, __ATOMIC_RELEASE);
             return;
         }
         ctx->worker0_start = start;
         ctx->worker0_cnt = slice_cnt;
-        if (slice_cnt == 0u) return;
-        ocelot_accum_keys_into_sketch(
-            &enc->prf_ctx,
-            enc->kt,
-            enc->spec,
-            enc->cfg.flags,
-            enc->sched_id,
-            enc->cfg.max_cells,
-            slice_keys,
-            slice_cnt,
-            +1,
-            enc->cells,
-            enc->vtc_lo,
-            enc->vtc_hi,
-            enc->global_s3,
-            enc->pinsketch_odd,
-            enc->commit_acc,
-            enc->cfg.commitment_bytes,
-            enc->cursor_scratch);
+        if (slice_cnt > 0u) {
+            ocelot_accum_keys_into_sketch(
+                &enc->prf_ctx,
+                enc->kt,
+                enc->spec,
+                enc->cfg.flags,
+                enc->sched_id,
+                enc->cfg.max_cells,
+                slice_keys,
+                slice_cnt,
+                +1,
+                enc->cells,
+                enc->vtc_lo,
+                enc->vtc_hi,
+                enc->global_s3,
+                enc->pinsketch_odd,
+                enc->commit_acc,
+                enc->cfg.commitment_bytes,
+                enc->cursor_scratch);
+        }
+        __atomic_store_n(&ctx->worker0_completed, 2u, __ATOMIC_RELEASE);
     } else {
         MtWorkerSlice& w = ctx->workers[tid - 1u];
-        if (__atomic_exchange_n(&w.completed, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        uint32_t exp0 = 0u;
+        if (!__atomic_compare_exchange_n(&w.completed, &exp0, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&ctx->bad_callback, 1u, __ATOMIC_RELEASE);
             return;
         }
@@ -685,25 +663,27 @@ static void mt_ingest_worker_cb(void* raw_ctx, uint32_t tid, uint32_t tcount) no
         memset(w.pinsketch_odd, 0, sizeof(w.pinsketch_odd));
         memset(w.commit_acc, 0, sizeof(w.commit_acc));
         memset(w.cells, 0, static_cast<size_t>(enc->cfg.max_cells) * enc->spec.ram_cell_stride);
-        if (slice_cnt == 0u) return;
-        ocelot_accum_keys_into_sketch(
-            &enc->prf_ctx,
-            enc->kt,
-            enc->spec,
-            enc->cfg.flags,
-            enc->sched_id,
-            enc->cfg.max_cells,
-            slice_keys,
-            slice_cnt,
-            +1,
-            w.cells,
-            w.vtc_lo,
-            w.vtc_hi,
-            w.global_s3,
-            w.pinsketch_odd,
-            w.commit_acc,
-            enc->cfg.commitment_bytes,
-            w.cursors);
+        if (slice_cnt > 0u) {
+            ocelot_accum_keys_into_sketch(
+                &enc->prf_ctx,
+                enc->kt,
+                enc->spec,
+                enc->cfg.flags,
+                enc->sched_id,
+                enc->cfg.max_cells,
+                slice_keys,
+                slice_cnt,
+                +1,
+                w.cells,
+                w.vtc_lo,
+                w.vtc_hi,
+                w.global_s3,
+                w.pinsketch_odd,
+                w.commit_acc,
+                enc->cfg.commitment_bytes,
+                w.cursors);
+        }
+        __atomic_store_n(&w.completed, 2u, __ATOMIC_RELEASE);
     }
 }
 
@@ -735,12 +715,14 @@ ocelot_status_t ocelot_encoder_mt_scratch_bytes(
     uint32_t num_threads,
     size_t *bytes_out) {
     if (!config || !bytes_out) return OCELOT_INVALID_INPUT;
-    *bytes_out = 0u;
     if (num_threads == 0u) return OCELOT_INVALID_SIZE;
     ocelot::ProfileSpec spec{};
     const ocelot_status_t st = ocelot::validate_session_config(config, &spec, nullptr);
     if (st != OCELOT_OK) return st;
-    if (num_threads == 1u) return OCELOT_OK;
+    if (num_threads == 1u) {
+        *bytes_out = 0u;
+        return OCELOT_OK;
+    }
 
     static_assert((sizeof(ocelot::MtWorkerSlice) % OCELOT_WORKSPACE_ALIGNMENT) == 0u,
                   "MtWorkerSlice must be 64B-aligned for O(1) linear worker scaling");
@@ -1056,15 +1038,15 @@ ocelot_status_t ocelot_encoder_ingest_batch_mt(
     thread_fn(pool_ctx, eff_threads, ocelot::mt_ingest_worker_cb, &task);
 
     bool all_ok = (__atomic_load_n(&task.bad_callback, __ATOMIC_ACQUIRE) == 0u) &&
-                  (__atomic_load_n(&task.worker0_completed, __ATOMIC_ACQUIRE) == 1u);
+                  (__atomic_load_n(&task.worker0_completed, __ATOMIC_ACQUIRE) == 2u);
     for (uint32_t w = 0; w < aux_workers && all_ok; ++w) {
-        if (__atomic_load_n(&workers[w].completed, __ATOMIC_ACQUIRE) != 1u) {
+        if (__atomic_load_n(&workers[w].completed, __ATOMIC_ACQUIRE) != 2u) {
             all_ok = false;
         }
     }
     if (!all_ok) {
         /* Atomic algebraic rollback of worker 0 (if it ran) and key_set before returning OCELOT_BAD_STATE */
-        if (__atomic_load_n(&task.worker0_completed, __ATOMIC_ACQUIRE) == 1u && task.worker0_cnt > 0u) {
+        if (__atomic_load_n(&task.worker0_completed, __ATOMIC_ACQUIRE) == 2u && task.worker0_cnt > 0u) {
             ocelot::ocelot_accum_keys_into_sketch(
                 &encoder->prf_ctx,
                 encoder->kt,

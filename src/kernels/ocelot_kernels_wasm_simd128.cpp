@@ -547,9 +547,11 @@ static inline void tu_gf64_pinsketch_accum_d32(
 
 
 /* OCELOT_2.0 (`OC20`) WebAssembly SIMD128 `i8x16.swizzle` Kernels (`Slots 10..13`) */
-OCELOT_NOINLINE static void tu_v2_aesenc1_16(const uint8_t s_in[16], const uint8_t rk[16], uint8_t out[16]) noexcept {
+OCELOT_NOINLINE static void tu_v2_aesenc1_u64x2(
+    uint64_t& io_lo, uint64_t& io_hi, uint64_t rk_lo, uint64_t rk_hi) noexcept {
     uint8_t buf[16];
-    const v128_t s = wasm_v128_load(s_in);
+    const v128_t s   = wasm_u64x2_make(io_lo, io_hi);
+    const v128_t vrk = wasm_u64x2_make(rk_lo, rk_hi);
     wasm_v128_store(buf, wasm_i8x16_shuffle(s, s, 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11));
     for (unsigned j = 0u; j < 16u; ++j) buf[j] = kAesSbox[buf[j]];
     const v128_t t  = wasm_v128_load(buf);
@@ -557,7 +559,9 @@ OCELOT_NOINLINE static void tu_v2_aesenc1_16(const uint8_t s_in[16], const uint8
     const v128_t r2 = wasm_i8x16_shuffle(t, t, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
     const v128_t r3 = wasm_i8x16_shuffle(t, t, 3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
     const v128_t mc = wasm_v128_xor(wasm_aes_xtime(wasm_v128_xor(t, r1)), wasm_v128_xor(r1, wasm_v128_xor(r2, r3)));
-    wasm_v128_store(out, wasm_v128_xor(mc, wasm_v128_load(rk)));
+    const v128_t vo = wasm_v128_xor(mc, vrk);
+    io_lo = wasm_u64x2_extract_lane(vo, 0);
+    io_hi = wasm_u64x2_extract_lane(vo, 1);
 }
 
 static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {

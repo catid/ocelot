@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	ocelot "github.com/catid/ocelot/bindings/go"
 )
@@ -518,7 +521,6 @@ func TestResetReducedMaxCellsAndSmallMT(t *testing.T) {
 	}
 }
 
-
 func TestC8StatefulMtScratchSizing(t *testing.T) {
 	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 1_000_000, 2048, 1024)
 	ws, err := cfg.EncoderWorkspaceBytes()
@@ -545,7 +547,6 @@ func TestC8StatefulMtScratchSizing(t *testing.T) {
 		t.Fatalf("scratch.ByteLen() = %d, want %d", scratch.ByteLen(), mt8)
 	}
 }
-
 
 func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	// 1. All 22 status constants exported including StatusExhausted (19) and StatusCorrupt (16) [Nit-09]
@@ -735,7 +736,6 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	}
 }
 
-
 func TestOcelotV2AllProfilesAndLookup(t *testing.T) {
 	var sid [16]byte
 	var exp [32]byte
@@ -880,15 +880,15 @@ func TestOcelotV2AllProfilesAndLookup(t *testing.T) {
 				t.Fatalf("DiffCounts = (%d, %d, %v), want (17, 11, nil)", nr, nl, err)
 			}
 			sortedRem := append([][]byte(nil), onlyRem...)
-				sortedLoc := append([][]byte(nil), onlyLoc...)
-				sort.Slice(sortedRem, func(i, j int) bool { return bytes.Compare(sortedRem[i], sortedRem[j]) < 0 })
-				sort.Slice(sortedLoc, func(i, j int) bool { return bytes.Compare(sortedLoc[i], sortedLoc[j]) < 0 })
-				wantRem := bytes.Join(sortedRem, nil)
-				wantLoc := bytes.Join(sortedLoc, nil)
-				gotRem, gotLoc, err := dec.ExtractDiff()
-				if err != nil || !bytes.Equal(gotRem, wantRem) || !bytes.Equal(gotLoc, wantLoc) {
-					t.Fatalf("ExtractDiff exact content mismatch: err=%v len=(%d,%d)", err, len(gotRem), len(gotLoc))
-				}
+			sortedLoc := append([][]byte(nil), onlyLoc...)
+			sort.Slice(sortedRem, func(i, j int) bool { return bytes.Compare(sortedRem[i], sortedRem[j]) < 0 })
+			sort.Slice(sortedLoc, func(i, j int) bool { return bytes.Compare(sortedLoc[i], sortedLoc[j]) < 0 })
+			wantRem := bytes.Join(sortedRem, nil)
+			wantLoc := bytes.Join(sortedLoc, nil)
+			gotRem, gotLoc, err := dec.ExtractDiff()
+			if err != nil || !bytes.Equal(gotRem, wantRem) || !bytes.Equal(gotLoc, wantLoc) {
+				t.Fatalf("ExtractDiff exact content mismatch: err=%v len=(%d,%d)", err, len(gotRem), len(gotLoc))
+			}
 
 			enc.Close()
 			enc2.Close()
@@ -896,7 +896,6 @@ func TestOcelotV2AllProfilesAndLookup(t *testing.T) {
 		}
 	}
 }
-
 
 func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 	var sid [16]byte
@@ -1091,22 +1090,18 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 
 	reentryChecks := 0
 	if err := decC.SetLookup(func(h0 uint64) [][]byte {
-		if err := decC.Reset(nil); err == nil {
-			t.Error("reentrant Reset succeeded")
-		} else {
-			reentryChecks++
-		}
-		if err := decC.SetLookup(nil); err == nil {
-			t.Error("reentrant SetLookup succeeded")
-		} else {
-			reentryChecks++
-		}
-		decC.Close() // must not free arena during callback
-		if _, _, err := decC.DiffCounts(); err == nil {
-			t.Error("reentrant DiffCounts succeeded")
-		} else {
-			reentryChecks++
-		}
+		assertStatusCode(t, decC.Reset(nil), ocelot.StatusBadState)
+		assertStatusCode(t, decC.SetLookup(nil), ocelot.StatusBadState)
+		assertStatusCode(t, decC.TryClose(), ocelot.StatusBadState)
+		decC.Close() // direct callback reentry ignored without freeing active arena
+		assertStatusCode(t, decC.IngestLocalBatch(nil), ocelot.StatusBadState)
+		_, errP := decC.ProcessFrame(f1c)
+		assertStatusCode(t, errP, ocelot.StatusBadState)
+		_, _, errD := decC.DiffCounts()
+		assertStatusCode(t, errD, ocelot.StatusBadState)
+		_, _, errE := decC.ExtractDiff()
+		assertStatusCode(t, errE, ocelot.StatusBadState)
+		reentryChecks++
 		return byH0[h0]
 	}); err != nil {
 		t.Fatalf("SetLookup: %v", err)
@@ -1169,4 +1164,283 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 	}
 	_, err = decC.ProcessFrame(f1c)
 	assertStatusCode(t, err, ocelot.StatusInvalidInput)
+}
+
+func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
+	var sid [16]byte
+	var exp [32]byte
+	for i := range sid {
+		sid[i] = byte(0x50 + i)
+	}
+	for i := range exp {
+		exp[i] = byte(0x90 + i)
+	}
+	mk32 := func(w0, w1, w2, w3 uint64) []byte {
+		b := make([]byte, 32)
+		binary.LittleEndian.PutUint64(b[0:8], w0)
+		binary.LittleEndian.PutUint64(b[8:16], w1)
+		binary.LittleEndian.PutUint64(b[16:24], w2)
+		binary.LittleEndian.PutUint64(b[24:32], w3)
+		return b
+	}
+
+	// 1. R2-P2-19: Exporter mutation invariance across scratch sizing & subsequent sessions
+	v2Cfg := ocelot.V2Config{
+		Profile:         ocelot.V2ProfileSLPB8,
+		KeyBytes:        8,
+		MaxKeys:         0,
+		MaxDiff:         64,
+		SessionID:       sid,
+		ChannelExporter: &exp,
+	}
+	wantScratch, err := v2Cfg.EncoderMtScratchBytes(4)
+	if err != nil || wantScratch <= 0 {
+		t.Fatalf("EncoderMtScratchBytes(4) = (%d, %v)", wantScratch, err)
+	}
+	encSnap, err := ocelot.NewV2Encoder(v2Cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decSnap, err := ocelot.NewV2Decoder(v2Cfg)
+	if err != nil {
+		encSnap.Close()
+		t.Fatal(err)
+	}
+	// Mutate caller's exporter array in place AND point v2Cfg.ChannelExporter elsewhere
+	for i := range exp {
+		exp[i] ^= 0xFF
+	}
+	k8 := make([]byte, 16)
+	binary.LittleEndian.PutUint64(k8[0:8], 0x1111)
+	binary.LittleEndian.PutUint64(k8[8:16], 0x2222)
+	if err := encSnap.IngestBatchMT(k8, 4); err != nil {
+		t.Fatalf("IngestBatchMT after exporter mutation: %v", err)
+	}
+	fSnap, err := encSnap.EmitFlight1(ocelot.V2TierAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req, err := decSnap.ProcessFrame(fSnap); err != nil || req != nil {
+		t.Fatalf("ProcessFrame after exporter mutation: req=%v err=%v", req, err)
+	}
+	// R2-P2-17: Post-reconciled empty IngestLocalBatch MUST return StatusBadState (delegated to C)!
+	assertStatusCode(t, decSnap.IngestLocalBatch(nil), ocelot.StatusBadState)
+
+	// R2-P2-17 & R2-P2-19: Valid 1024-thread empty, 1-key, and multi-key boundary + explicit scratch precedence
+	if err := encSnap.Reset(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := encSnap.IngestBatchMT(nil, 1024); err != nil {
+		t.Fatalf("IngestBatchMT(empty, 1024): %v", err)
+	}
+	if err := encSnap.IngestBatchMT(k8[:8], 1024); err != nil {
+		t.Fatalf("IngestBatchMT(1-key, 1024): %v", err)
+	}
+	smallScr, err := ocelot.NewV2MtScratch(v2Cfg, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Explicit scratch undersized for 4 threads MUST return StatusBufferTooSmall even on empty input (R2-P2-17)
+	assertStatusCode(t, encSnap.IngestBatchMTWithScratch(nil, 4, smallScr), ocelot.StatusBufferTooSmall)
+	smallScr.Close()
+	assertStatusCode(t, encSnap.IngestBatchMTWithScratch(nil, 2, smallScr), ocelot.StatusBadState)
+	encSnap.Close()
+	decSnap.Close()
+
+	// 2. R2-P1-09, R2-P2-18 & R2-P2-19: Commit exclusion on panic/bad-candidate, callback retirement, and 100k excess slice
+	t5cCfg := ocelot.V2Config{Profile: ocelot.V2ProfileT5CLookup32, KeyBytes: 32, MaxKeys: 0, MaxDiff: 64, SessionID: sid}
+	encT, err := ocelot.NewV2Encoder(t5cCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encT.Close()
+	rOnly := mk32(0xABCDEF0123456789, 1, 2, 3)
+	if err := encT.IngestBatch(rOnly); err != nil {
+		t.Fatal(err)
+	}
+	fT, err := encT.EmitFlight1(ocelot.V2TierAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decT, err := ocelot.NewV2Decoder(t5cCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decT.Close()
+
+	// During remote-only verification (empty local set), callback panic MUST NOT allow C to commit reconciliation!
+	if err := decT.SetLookup(func(uint64) [][]byte { panic("db_read_failure") }); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = decT.ProcessFrame(fT)
+	}()
+	_, _, errDC := decT.DiffCounts()
+	assertStatusCode(t, errDC, ocelot.StatusBadState)
+	_, _, errED := decT.ExtractDiff()
+	assertStatusCode(t, errED, ocelot.StatusBadState)
+
+	// Bad candidate during remote-only verification MUST NOT allow C to commit reconciliation!
+	if err := decT.Reset(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := decT.SetLookup(func(h0 uint64) [][]byte { return [][]byte{mk32(h0^1, 9, 9, 9)} }); err != nil {
+		t.Fatal(err)
+	}
+	_, errPF := decT.ProcessFrame(fT)
+	assertStatusCode(t, errPF, ocelot.StatusInvalidInput)
+	_, _, errDC = decT.DiffCounts()
+	assertStatusCode(t, errDC, ocelot.StatusBadState)
+
+	// Explicit Reset(nil), Reset(&cfg), and SetLookup replacement callback owner retirement observation (R2-P2-19)
+	var retired atomic.Int32
+	installTracked := func() {
+		token := new([64]byte)
+		token[0] = 1
+		runtime.SetFinalizer(token, func(*[64]byte) { retired.Add(1) })
+		if err := decT.SetLookup(func(uint64) [][]byte {
+			runtime.KeepAlive(token)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := decT.Reset(nil); err != nil {
+		t.Fatal(err)
+	}
+	installTracked()
+	if err := decT.SetLookup(nil); err != nil {
+		t.Fatal(err)
+	}
+	installTracked()
+	if err := decT.Reset(nil); err != nil {
+		t.Fatal(err)
+	}
+	installTracked()
+	if err := decT.Reset(&t5cCfg); err != nil {
+		t.Fatal(err)
+	}
+	for tries := 0; tries < 20 && retired.Load() < 3; tries++ {
+		runtime.GC()
+		time.Sleep(2 * time.Millisecond)
+	}
+	if retired.Load() < 3 {
+		t.Fatalf("expected all 3 replaced/reset callbacks retired by GC, got %d", retired.Load())
+	}
+
+	// Excessive 100,000-record slice bounded to <= 8 inspections in O(1) (R2-P2-18)
+	huge := make([][]byte, 100000)
+	for i := 0; i < 8; i++ {
+		huge[i] = mk32(0xABCDEF0123456789, uint64(100+i), 2, 3)
+	}
+	// Put malformed slice at index 8 (beyond cap=8): bounded prefix inspection MUST NOT touch huge[8:]!
+	huge[8] = []byte("malformed_beyond_cap8")
+	if err := decT.Reset(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := decT.SetLookup(func(h0 uint64) [][]byte {
+		if h0 == 0xABCDEF0123456789 {
+			return huge
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	if req, err := decT.ProcessFrame(fT); err != nil || req != nil {
+		t.Fatalf("ProcessFrame with 100k excess candidates failed: req=%v err=%v", req, err)
+	}
+	if elapsed := time.Since(t0); elapsed > 250*time.Millisecond {
+		t.Fatalf("100k excess candidates took too long (%v)", elapsed)
+	}
+
+	// 3. R2-P1-11: Concurrent Close() from another goroutine while ProcessFrame is inside lookup callback
+	decConc, err := ocelot.NewV2Decoder(t5cCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inCB := make(chan struct{})
+	allowExit := make(chan struct{})
+	if err := decConc.SetLookup(func(uint64) [][]byte {
+		close(inCB)
+		<-allowExit
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	procDone := make(chan error, 1)
+	go func() {
+		_, err := decConc.ProcessFrame(fT)
+		procDone <- err
+	}()
+	<-inCB
+	// Unrelated goroutine calls Close() while callback is active: must not deadlock AND must close deterministically on exit!
+	assertStatusCode(t, decConc.TryClose(), ocelot.StatusBadState)
+	decConc.Close()
+	close(allowExit)
+	if err := <-procDone; err != nil {
+		t.Fatalf("concurrent ProcessFrame returned unexpected error: %v", err)
+	}
+	_, _, errAfterClose := decConc.DiffCounts()
+	assertStatusCode(t, errAfterClose, ocelot.StatusBadState)
+	assertStatusCode(t, decConc.Reset(nil), ocelot.StatusBadState)
+
+	// 4. Verify the 8 additive OCELOT_2.0 streaming / MT-receiver / gated-peel helpers
+	if got := ocelot.BurstInterleave32Frame(2); got != 9 {
+		t.Fatalf("BurstInterleave32Frame(2) = %d, want 9", got)
+	}
+	if got := ocelot.ScheduleTxFrame(4, 4, true); got != 0 {
+		t.Fatalf("ScheduleTxFrame(4, 4, true) = %d, want 0", got)
+	}
+	v1Cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 0, 256, 64)
+	decScr, err := ocelot.NewDecoderMtScratch(v1Cfg, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decScr.Close()
+	v1Enc, err := ocelot.NewEncoder(v1Cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v1Enc.Close()
+	v1Dec, err := ocelot.NewDecoder(v1Cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v1Dec.Close()
+	if err := v1Enc.IngestBatch(k8); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1Dec.IngestLocalBatchMTWithScratch(k8[:8], 2, decScr); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1Dec.SetPeelGate(250); err != nil {
+		t.Fatal(err)
+	}
+	hasAnc, err := v1Dec.HasAnchor()
+	if err != nil || hasAnc {
+		t.Fatalf("HasAnchor before frame = (%v, %v)", hasAnc, err)
+	}
+	fBuf := make([]byte, 4096)
+	fn, err := v1Enc.EmitCells(0, 32, fBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v1Dec.IngestRemoteFrame(fBuf[:fn]); err != nil {
+		t.Fatal(err)
+	}
+	hasAnc, err = v1Dec.HasAnchor()
+	if err != nil || !hasAnc {
+		t.Fatalf("HasAnchor after frame = (%v, %v)", hasAnc, err)
+	}
+	pfx, err := v1Dec.ContiguousPrefixCells()
+	if err != nil || pfx != 32 {
+		t.Fatalf("ContiguousPrefixCells = (%d, %v), want 32", pfx, err)
+	}
+	prog, err := v1Dec.StepPeelGated(math.MaxUint32, true)
+	if err != nil || prog != ocelot.ProgressSolved {
+		t.Fatalf("StepPeelGated(force=true) = (%v, %v)", prog, err)
+	}
 }

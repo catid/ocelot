@@ -1554,11 +1554,13 @@ static inline void tu_gf64_pinsketch_accum_d32(
 
 
 /* OCELOT_2.0 (`OC20`) ARMv8 Crypto (`FEAT_PMULL + FEAT_AES`) Kernels (`Slots 10..13`, 0 Q-spills!) */
-static inline void tu_v2_aesenc1_16(const uint8_t s[16], const uint8_t rk[16], uint8_t out[16]) noexcept {
-    const uint8x16_t vs  = vld1q_u8(s);
-    const uint8x16_t vrk = vld1q_u8(rk);
-    const uint8x16_t mc  = vaesmcq_u8(vaeseq_u8(vs, vdupq_n_u8(0u)));
-    vst1q_u8(out, neon_xor128(mc, vrk));
+static inline void tu_v2_aesenc1_u64x2(
+    uint64_t& io_lo, uint64_t& io_hi, uint64_t rk_lo, uint64_t rk_hi) noexcept {
+    const uint8x16_t vs  = vreinterpretq_u8_u64(make_u64x2(io_lo, io_hi));
+    const uint8x16_t vrk = vreinterpretq_u8_u64(make_u64x2(rk_lo, rk_hi));
+    const uint64x2_t vo  = vreinterpretq_u64_u8(neon_xor128(vaesmcq_u8(vaeseq_u8(vs, vdupq_n_u8(0u))), vrk));
+    io_lo = vgetq_lane_u64(vo, 0);
+    io_hi = vgetq_lane_u64(vo, 1);
 }
 
 static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {

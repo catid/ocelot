@@ -100,18 +100,17 @@ static void encode_r1_pshufb_128(const uint8_t (*planes)[128], uint8_t beta, uin
     _mm512_storeu_si512(out_rem[1] + 64, xr1);
 }
 
-// Register-resident retimed vpshufb for small r in [2..7] (2 x 64B passes, <= 22/32 ZMMs, 0 spills, 0 ring RMWs!)
+// Register-resident retimed vpshufb for production-reachable small r in {2, 3, 5} (2 x 64B passes, <= 20/32 ZMMs, 0 spills, 0 ring RMWs!)
 template <uint32_t R>
 __attribute__((noinline))
 static void encode_small_pshufb_64x2(const uint8_t (*planes)[128], const uint8_t* c, uint8_t beta, uint8_t (*out_rem)[128]) noexcept {
-    static_assert(R == 2u || R == 3u || R == 5u, "Production-reachable R in {2,3,5}");
+    static_assert(R == 2u || R == 3u || R == 5u, "Production-reachable R in {2, 3, 5}");
     constexpr uint32_t H = R >> 1;
     const __m512i m0f = _mm512_set1_epi8(0x0F);
-    __m512i blo, bhi, tlo0, thi0, tlo1 = _mm512_setzero_si512(), thi1 = _mm512_setzero_si512(), tlo2 = _mm512_setzero_si512(), thi2 = _mm512_setzero_si512();
+    __m512i blo, bhi, tlo0, thi0, tlo1 = _mm512_setzero_si512(), thi1 = _mm512_setzero_si512();
     build_pshufb_tables_512(beta, blo, bhi);
     build_pshufb_tables_512(c[0], tlo0, thi0);
     if constexpr (H >= 2u) build_pshufb_tables_512(c[1], tlo1, thi1);
-    if constexpr (H >= 3u) build_pshufb_tables_512(c[2], tlo2, thi2);
 
     #define OC20_PSH_E(EV, DV) \
         EV = _mm512_ternarylogic_epi64((DV), \
@@ -120,8 +119,8 @@ static void encode_small_pshufb_64x2(const uint8_t (*planes)[128], const uint8_t
 
     for (uint32_t off = 0u; off < 128u; off += 64u) {
         __m512i x0 = _mm512_loadu_si512(planes[254] + off);
-        __m512i x1 = _mm512_setzero_si512(), x2 = _mm512_setzero_si512(), x3 = _mm512_setzero_si512();
-        __m512i x4 = _mm512_setzero_si512(), x5 = _mm512_setzero_si512(), x6 = _mm512_setzero_si512();
+        __m512i x1 = _mm512_setzero_si512(), x2 = _mm512_setzero_si512();
+        __m512i x3 = _mm512_setzero_si512(), x4 = _mm512_setzero_si512();
         __m512i e  = x0;
 
         if constexpr (R == 2u) {
@@ -153,29 +152,7 @@ static void encode_small_pshufb_64x2(const uint8_t (*planes)[128], const uint8_t
             _mm512_storeu_si512(out_rem[3] + off, _mm512_ternarylogic_epi64(x0, p0, _mm512_loadu_si512(planes[2] + off), 0x96));
             _mm512_storeu_si512(out_rem[2] + off, _mm512_ternarylogic_epi64(x1, p0, _mm512_loadu_si512(planes[1] + off), 0x96));
             _mm512_storeu_si512(out_rem[1] + off, _mm512_xor_si512(x2, _mm512_loadu_si512(planes[0] + off)));
-        } else if constexpr (R == 4u) {
-            #define STEP_P4(A0, A1, A2, A3, UN) do { \
-                const __m512i dn_ = _mm512_loadu_si512(planes[(UN)] + off); \
-                OC20_PSH_E(e, dn_); \
-                const __m512i lo_ = _mm512_and_si512(A0, m0f), hi_ = _mm512_and_si512(_mm512_srli_epi16(A0, 4), m0f); \
-                const __m512i p0_ = mul_nib_512(lo_, hi_, tlo0, thi0); \
-                A1 = _mm512_ternarylogic_epi64(A1, p0_, dn_, 0x96); A3 = _mm512_xor_si512(A3, p0_); \
-                A2 = _mm512_ternarylogic_epi64(A2, _mm512_shuffle_epi8(tlo1, lo_), _mm512_shuffle_epi8(thi1, hi_), 0x96); \
-            } while (0)
-            for (int u = 253; u >= 6; u -= 4) {
-                STEP_P4(x0, x1, x2, x3, u); STEP_P4(x1, x2, x3, x0, u - 1);
-                STEP_P4(x2, x3, x0, x1, u - 2); STEP_P4(x3, x0, x1, x2, u - 3);
-            }
-            STEP_P4(x0, x1, x2, x3, 5); STEP_P4(x1, x2, x3, x0, 4);
-            #undef STEP_P4
-            for (int u = 3; u >= 0; --u) { const __m512i s = _mm512_loadu_si512(planes[u] + off); OC20_PSH_E(e, s); }
-            const __m512i lo = _mm512_and_si512(x2, m0f), hi = _mm512_and_si512(_mm512_srli_epi16(x2, 4), m0f);
-            const __m512i p0 = mul_nib_512(lo, hi, tlo0, thi0), p1 = mul_nib_512(lo, hi, tlo1, thi1);
-            _mm512_storeu_si512(out_rem[4] + off, _mm512_ternarylogic_epi64(x3, p0, _mm512_loadu_si512(planes[3] + off), 0x96));
-            _mm512_storeu_si512(out_rem[3] + off, _mm512_ternarylogic_epi64(x0, p1, _mm512_loadu_si512(planes[2] + off), 0x96));
-            _mm512_storeu_si512(out_rem[2] + off, _mm512_ternarylogic_epi64(x1, p0, _mm512_loadu_si512(planes[1] + off), 0x96));
-            _mm512_storeu_si512(out_rem[1] + off, _mm512_xor_si512(x2, _mm512_loadu_si512(planes[0] + off)));
-        } else if constexpr (R == 5u) {
+        } else {
             #define STEP_P5(A0, A1, A2, A3, A4, UN) do { \
                 const __m512i dn_ = _mm512_loadu_si512(planes[(UN)] + off); \
                 OC20_PSH_E(e, dn_); \
@@ -200,68 +177,13 @@ static void encode_small_pshufb_64x2(const uint8_t (*planes)[128], const uint8_t
             _mm512_storeu_si512(out_rem[3] + off, _mm512_ternarylogic_epi64(x2, p1, _mm512_loadu_si512(planes[2] + off), 0x96));
             _mm512_storeu_si512(out_rem[2] + off, _mm512_ternarylogic_epi64(x3, p0, _mm512_loadu_si512(planes[1] + off), 0x96));
             _mm512_storeu_si512(out_rem[1] + off, _mm512_xor_si512(x4, _mm512_loadu_si512(planes[0] + off)));
-        } else if constexpr (R == 6u) {
-            #define STEP_P6(A0, A1, A2, A3, A4, A5, UN) do { \
-                const __m512i dn_ = _mm512_loadu_si512(planes[(UN)] + off); \
-                OC20_PSH_E(e, dn_); \
-                const __m512i lo_ = _mm512_and_si512(A0, m0f), hi_ = _mm512_and_si512(_mm512_srli_epi16(A0, 4), m0f); \
-                const __m512i p0_ = mul_nib_512(lo_, hi_, tlo0, thi0), p1_ = mul_nib_512(lo_, hi_, tlo1, thi1); \
-                A1 = _mm512_ternarylogic_epi64(A1, p0_, dn_, 0x96); A5 = _mm512_xor_si512(A5, p0_); \
-                A2 = _mm512_xor_si512(A2, p1_); A4 = _mm512_xor_si512(A4, p1_); \
-                A3 = _mm512_ternarylogic_epi64(A3, _mm512_shuffle_epi8(tlo2, lo_), _mm512_shuffle_epi8(thi2, hi_), 0x96); \
-            } while (0)
-            for (int u = 253; u >= 8; u -= 6) {
-                STEP_P6(x0, x1, x2, x3, x4, x5, u);     STEP_P6(x1, x2, x3, x4, x5, x0, u - 1);
-                STEP_P6(x2, x3, x4, x5, x0, x1, u - 2); STEP_P6(x3, x4, x5, x0, x1, x2, u - 3);
-                STEP_P6(x4, x5, x0, x1, x2, x3, u - 4); STEP_P6(x5, x0, x1, x2, x3, x4, u - 5);
-            }
-            STEP_P6(x0, x1, x2, x3, x4, x5, 7); STEP_P6(x1, x2, x3, x4, x5, x0, 6);
-            #undef STEP_P6
-            for (int u = 5; u >= 0; --u) { const __m512i s = _mm512_loadu_si512(planes[u] + off); OC20_PSH_E(e, s); }
-            const __m512i lo = _mm512_and_si512(x2, m0f), hi = _mm512_and_si512(_mm512_srli_epi16(x2, 4), m0f);
-            const __m512i p0 = mul_nib_512(lo, hi, tlo0, thi0), p1 = mul_nib_512(lo, hi, tlo1, thi1), p2 = mul_nib_512(lo, hi, tlo2, thi2);
-            _mm512_storeu_si512(out_rem[6] + off, _mm512_ternarylogic_epi64(x3, p0, _mm512_loadu_si512(planes[5] + off), 0x96));
-            _mm512_storeu_si512(out_rem[5] + off, _mm512_ternarylogic_epi64(x4, p1, _mm512_loadu_si512(planes[4] + off), 0x96));
-            _mm512_storeu_si512(out_rem[4] + off, _mm512_ternarylogic_epi64(x5, p2, _mm512_loadu_si512(planes[3] + off), 0x96));
-            _mm512_storeu_si512(out_rem[3] + off, _mm512_ternarylogic_epi64(x0, p1, _mm512_loadu_si512(planes[2] + off), 0x96));
-            _mm512_storeu_si512(out_rem[2] + off, _mm512_ternarylogic_epi64(x1, p0, _mm512_loadu_si512(planes[1] + off), 0x96));
-            _mm512_storeu_si512(out_rem[1] + off, _mm512_xor_si512(x2, _mm512_loadu_si512(planes[0] + off)));
-        } else {
-            #define STEP_P7(A0, A1, A2, A3, A4, A5, A6, UN) do { \
-                const __m512i dn_ = _mm512_loadu_si512(planes[(UN)] + off); \
-                OC20_PSH_E(e, dn_); \
-                const __m512i lo_ = _mm512_and_si512(A0, m0f), hi_ = _mm512_and_si512(_mm512_srli_epi16(A0, 4), m0f); \
-                const __m512i p0_ = mul_nib_512(lo_, hi_, tlo0, thi0), p1_ = mul_nib_512(lo_, hi_, tlo1, thi1), p2_ = mul_nib_512(lo_, hi_, tlo2, thi2); \
-                A1 = _mm512_ternarylogic_epi64(A1, p0_, dn_, 0x96); A6 = _mm512_xor_si512(A6, p0_); \
-                A2 = _mm512_xor_si512(A2, p1_); A5 = _mm512_xor_si512(A5, p1_); \
-                A3 = _mm512_xor_si512(A3, p2_); A4 = _mm512_xor_si512(A4, p2_); \
-                __asm__ volatile("" : "+v"(A1), "+v"(A2), "+v"(A3), "+v"(A4), "+v"(A5), "+v"(A6), "+v"(e)); \
-            } while (0)
-            for (int u = 253; u >= 9; u -= 7) {
-                STEP_P7(x0, x1, x2, x3, x4, x5, x6, u);     STEP_P7(x1, x2, x3, x4, x5, x6, x0, u - 1);
-                STEP_P7(x2, x3, x4, x5, x6, x0, x1, u - 2); STEP_P7(x3, x4, x5, x6, x0, x1, x2, u - 3);
-                STEP_P7(x4, x5, x6, x0, x1, x2, x3, u - 4); STEP_P7(x5, x6, x0, x1, x2, x3, x4, u - 5);
-                STEP_P7(x6, x0, x1, x2, x3, x4, x5, u - 6);
-            }
-            STEP_P7(x0, x1, x2, x3, x4, x5, x6, 8); STEP_P7(x1, x2, x3, x4, x5, x6, x0, 7);
-            #undef STEP_P7
-            for (int u = 6; u >= 0; --u) { const __m512i s = _mm512_loadu_si512(planes[u] + off); OC20_PSH_E(e, s); }
-            const __m512i lo = _mm512_and_si512(x2, m0f), hi = _mm512_and_si512(_mm512_srli_epi16(x2, 4), m0f);
-            const __m512i p0 = mul_nib_512(lo, hi, tlo0, thi0), p1 = mul_nib_512(lo, hi, tlo1, thi1), p2 = mul_nib_512(lo, hi, tlo2, thi2);
-            _mm512_storeu_si512(out_rem[7] + off, _mm512_ternarylogic_epi64(x3, p0, _mm512_loadu_si512(planes[6] + off), 0x96));
-            _mm512_storeu_si512(out_rem[6] + off, _mm512_ternarylogic_epi64(x4, p1, _mm512_loadu_si512(planes[5] + off), 0x96));
-            _mm512_storeu_si512(out_rem[5] + off, _mm512_ternarylogic_epi64(x5, p2, _mm512_loadu_si512(planes[4] + off), 0x96));
-            _mm512_storeu_si512(out_rem[4] + off, _mm512_ternarylogic_epi64(x6, p2, _mm512_loadu_si512(planes[3] + off), 0x96));
-            _mm512_storeu_si512(out_rem[3] + off, _mm512_ternarylogic_epi64(x0, p1, _mm512_loadu_si512(planes[2] + off), 0x96));
-            _mm512_storeu_si512(out_rem[2] + off, _mm512_ternarylogic_epi64(x1, p0, _mm512_loadu_si512(planes[1] + off), 0x96));
-            _mm512_storeu_si512(out_rem[1] + off, _mm512_xor_si512(x2, _mm512_loadu_si512(planes[0] + off)));
         }
         _mm512_storeu_si512(out_rem[0] + off, _mm512_xor_si512(e, _mm512_loadu_si512(planes[255] + off)));
     }
     #undef OC20_PSH_E
 }
 
-// 4-step pre-broadcast power-of-2 circular ring LFSR for r in [8..254] (Pure AVX-512BW vpshufb, 0 GFNI, <= 22/32 ZMMs, 0 spills!)
+// 4-step pre-broadcast power-of-2 circular ring LFSR for general r >= 4 outside specialized {1, 2, 3, 5} (incl. production r in {9, 17, 31}) (Pure AVX-512BW vpshufb, 0 GFNI, <= 22/32 ZMMs, 0 spills!)
 __attribute__((noinline))
 static void encode_ring4_pshufb_128(
     const uint8_t (*planes)[128],
@@ -586,10 +508,13 @@ static void encode_lch_afft_pshufb_128(
 
 } // namespace v2_jr_bw_detail
 
-static inline void tu_v2_aesenc1_16(const uint8_t s[16], const uint8_t rk[16], uint8_t out[16]) noexcept {
-    const __m128i vs  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s));
-    const __m128i vrk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk));
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_aesenc_si128(vs, vrk));
+static inline void tu_v2_aesenc1_u64x2(
+    uint64_t& io_lo, uint64_t& io_hi, uint64_t rk_lo, uint64_t rk_hi) noexcept {
+    const __m128i vs  = _mm_set_epi64x(static_cast<long long>(io_hi), static_cast<long long>(io_lo));
+    const __m128i vrk = _mm_set_epi64x(static_cast<long long>(rk_hi), static_cast<long long>(rk_lo));
+    const __m128i vo  = _mm_aesenc_si128(vs, vrk);
+    io_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(vo));
+    io_hi = static_cast<uint64_t>(_mm_extract_epi64(vo, 1));
 }
 
 #define OCELOT_V2_CUSTOM_SR_IRS 1
@@ -738,8 +663,9 @@ static void avx512_bw_v2_sr_irs_encode_planes128(
     (void)b_unused;
     const uint32_t r = m_checks - 1u;
 
-    /* Production-reachable wide SR-IRS degrees are r in {1, 2, 3, 5, 9, 17, 31};
-     * arbitrary r >= 4 (e.g., full m=1..256 KATs) routes through encode_ring4_pshufb_128. */
+    /* Production-reachable wide SR-IRS degrees are r in {1, 2, 3, 5, 9, 17, 31}:
+     * AVX-512BW specializes r in {1, 2, 3, 5} and routes r in {9, 17, 31} (plus arbitrary r >= 4, r != 5 KATs)
+     * through encode_ring4_pshufb_128. */
     switch (r) {
         case 1u: v2_jr_bw_detail::encode_r1_pshufb_128(planes, beta, out_rem); break;
         case 2u: v2_jr_bw_detail::encode_small_pshufb_64x2<2u>(planes, c, beta, out_rem); break;

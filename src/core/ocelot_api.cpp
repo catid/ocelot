@@ -59,8 +59,10 @@ const char *ocelot_status_string(ocelot_status_t status) {
 
 ocelot_status_t ocelot_active_isa(ocelot_isa_t isa_override, ocelot_isa_t *isa_out) {
     if (!isa_out) return OCELOT_INVALID_INPUT;
+    const uint32_t raw_isa = static_cast<uint32_t>(isa_override);
+    if (!ocelot::is_valid_isa_raw(raw_isa)) return OCELOT_UNSUPPORTED_ISA;
     ocelot_status_t st = OCELOT_OK;
-    const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(isa_override, &st);
+    const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(static_cast<ocelot_isa_t>(raw_isa), &st);
     if (!kt) return st;
     *isa_out = kt->isa_id;
     return OCELOT_OK;
@@ -111,13 +113,13 @@ size_t ocelot_workspace_alignment(void) {
 }
 
 static inline ocelot_status_t validate_wire_frame_fields(
-    ocelot_profile_t profile,
+    uint32_t raw_profile,
     uint32_t flags,
     uint32_t cell_start,
     uint32_t cell_count,
     bool is_wire_decode,
     ocelot::ProfileSpec& spec_out) noexcept {
-    if (!ocelot::get_profile_spec(profile, spec_out)) return OCELOT_UNSUPPORTED_PROFILE;
+    if (!ocelot::get_profile_spec_raw(raw_profile, spec_out)) return OCELOT_UNSUPPORTED_PROFILE;
     if ((flags & ~OCELOT_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
     if ((flags & OCELOT_FLAG_PINSKETCH_D32) != 0u && spec_out.key_bytes_max > 8u) {
         return OCELOT_UNSUPPORTED_FLAGS;
@@ -140,7 +142,7 @@ ocelot_status_t ocelot_frame_bytes_bound(
     if (!bytes_out) return OCELOT_INVALID_INPUT;
     ocelot::ProfileSpec spec{};
     const ocelot_status_t vst = validate_wire_frame_fields(
-        profile, flags, cell_start, cell_count, /*is_wire_decode=*/false, spec);
+        static_cast<uint32_t>(profile), flags, cell_start, cell_count, /*is_wire_decode=*/false, spec);
     if (vst != OCELOT_OK) return vst;
 
     uint64_t total = (cell_start == 0u) ? OCELOT_WIRE_HEADER_BYTES : OCELOT_WIRE_CONT_HEADER_BYTES;
@@ -187,7 +189,7 @@ ocelot_status_t ocelot_wire_header_encode(
 
     ocelot::ProfileSpec spec{};
     const ocelot_status_t vst = validate_wire_frame_fields(
-        static_cast<ocelot_profile_t>(header->profile),
+        static_cast<uint32_t>(header->profile),
         header->flags,
         header->cell_start,
         header->cell_count,
@@ -261,7 +263,7 @@ ocelot_status_t ocelot_wire_header_decode(
         }
         if (tmp.cell_start != 0u) return OCELOT_CORRUPT;
         const ocelot_status_t vst = validate_wire_frame_fields(
-            static_cast<ocelot_profile_t>(tmp.profile),
+            static_cast<uint32_t>(tmp.profile),
             tmp.flags,
             tmp.cell_start,
             tmp.cell_count,
@@ -288,7 +290,7 @@ ocelot_status_t ocelot_wire_header_decode(
         tmp.cell_start    = ocelot::core_load_le32(in + 12);
         if (tmp.cell_start == 0u) return OCELOT_CORRUPT;
         const ocelot_status_t vst = validate_wire_frame_fields(
-            static_cast<ocelot_profile_t>(tmp.profile),
+            static_cast<uint32_t>(tmp.profile),
             tmp.flags,
             tmp.cell_start,
             tmp.cell_count,

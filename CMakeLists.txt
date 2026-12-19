@@ -5,7 +5,7 @@ project(ocelot
     LANGUAGES C CXX
 )
 
-option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 51-export OCELOT_1.0 + OCELOT_2.0 version script" ON)
+option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 59-export OCELOT_1.0 + OCELOT_2.0 version script" ON)
 option(OCELOT_BUILD_TESTS "Build C99 ABI & C++20 unit/differential test suite" ON)
 option(OCELOT_BUILD_V2_SHOOTOUT "Build OCELOT_2.0 unified T0..T5 AVX-512 shootout" OFF)
 option(OCELOT_BUILD_BENCH "Build native OCELOT01 JSONL benchmark adapter (requires OpenSSL libcrypto)" OFF)
@@ -180,7 +180,7 @@ elseif(OCELOT_NEEDS_POSIX_THREADS)
     target_link_libraries(ocelot PUBLIC Threads::Threads)
 endif()
 
-# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with 51-export OCELOT_1.0 + OCELOT_2.0 map)
+# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with 59-export OCELOT_1.0 + OCELOT_2.0 map)
 if(OCELOT_BUILD_SHARED)
     add_library(ocelot_shared SHARED ${OCELOT_OBJ_TARGETS})
     add_library(ocelot::ocelot_shared ALIAS ocelot_shared)
@@ -230,6 +230,29 @@ if(OCELOT_BUILD_TESTS)
     endif()
     add_test(NAME test_c99_abi COMMAND test_c99_abi)
 
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_frozen_v1_consumer.c")
+        add_executable(test_frozen_v1_consumer tests/test_frozen_v1_consumer.c)
+        target_include_directories(test_frozen_v1_consumer PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/include_frozen_v1"
+        )
+        if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(test_frozen_v1_consumer PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        if(TARGET ocelot_shared)
+            # Link raw shared library file WITHOUT importing include/ directory so ONLY tests/include_frozen_v1 is visible!
+            target_link_libraries(test_frozen_v1_consumer PRIVATE $<TARGET_FILE:ocelot_shared>)
+            add_dependencies(test_frozen_v1_consumer ocelot_shared)
+            set_target_properties(test_frozen_v1_consumer PROPERTIES
+                BUILD_RPATH "$<TARGET_FILE_DIR:ocelot_shared>"
+            )
+        else()
+            target_compile_definitions(test_frozen_v1_consumer PRIVATE OCELOT_STATIC)
+            target_link_libraries(test_frozen_v1_consumer PRIVATE $<TARGET_FILE:ocelot>)
+            add_dependencies(test_frozen_v1_consumer ocelot)
+        endif()
+        add_test(NAME test_frozen_v1_consumer COMMAND test_frozen_v1_consumer)
+    endif()
+
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/reconcile_demo.c")
         add_executable(reconcile_demo examples/reconcile_demo.c)
         if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
@@ -243,24 +266,40 @@ if(OCELOT_BUILD_TESTS)
         add_test(NAME reconcile_demo COMMAND reconcile_demo)
     endif()
 
-    find_package(Threads REQUIRED)
+    set(OCELOT_TEST_THREAD_LIBS "")
+    if(OCELOT_NEEDS_POSIX_THREADS)
+        find_package(Threads REQUIRED)
+        set(OCELOT_TEST_THREAD_LIBS Threads::Threads)
+    endif()
     foreach(_cxx_test IN ITEMS
         test_scalar_core
         test_simd_kats
+        test_kit_experiments
     )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_cxx_test}.cpp")
             add_executable(${_cxx_test} "tests/${_cxx_test}.cpp")
             target_compile_options(${_cxx_test} PRIVATE ${OCELOT_COMMON_CXX_FLAGS})
             target_include_directories(${_cxx_test} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-            target_link_libraries(${_cxx_test} PRIVATE ocelot::ocelot Threads::Threads)
+            target_link_libraries(${_cxx_test} PRIVATE ocelot::ocelot ${OCELOT_TEST_THREAD_LIBS})
+            if(EMSCRIPTEN)
+                target_link_options(${_cxx_test} PRIVATE -sALLOW_MEMORY_GROWTH=1)
+            endif()
             add_test(NAME ${_cxx_test} COMMAND ${_cxx_test})
         endif()
     endforeach()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_fuzz.cpp")
+    if(EMSCRIPTEN)
+        foreach(_c_test IN ITEMS test_c99_abi test_frozen_v1_consumer reconcile_demo)
+            if(TARGET ${_c_test})
+                target_link_options(${_c_test} PRIVATE -sALLOW_MEMORY_GROWTH=1)
+            endif()
+        endforeach()
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_adversarial_fuzz.cpp" AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "wasm" AND NOT EMSCRIPTEN)
         add_executable(test_adversarial_fuzz tests/test_adversarial_fuzz.cpp)
         target_compile_options(test_adversarial_fuzz PRIVATE ${OCELOT_COMMON_CXX_FLAGS})
-        target_link_libraries(test_adversarial_fuzz PRIVATE ocelot::ocelot Threads::Threads)
+        target_link_libraries(test_adversarial_fuzz PRIVATE ocelot::ocelot ${OCELOT_TEST_THREAD_LIBS})
         add_test(NAME test_adversarial_fuzz COMMAND test_adversarial_fuzz --threads 4 --scale-div 10)
     endif()
 endif()

@@ -1,5 +1,5 @@
 /*
- * Strict C99 Public ABI & 51-Symbol (31 OCELOT_1.0 + 20 OCELOT_2.0) Link Verification Test (`-std=c99 -Wall -Wextra -Wpedantic -Werror`)
+ * Strict C99 Public ABI & 59-Symbol (31 OCELOT_1.0 + 28 OCELOT_2.0) Link Verification Test (`-std=c99 -Wall -Wextra -Wpedantic -Werror`)
  */
 
 #include <ocelot.h>
@@ -46,6 +46,19 @@ static uint32_t c99_t5c_lookup_cb(
     return found;
 }
 
+static uint32_t c99_t5c_error_cb(
+    void *lookup_ctx,
+    uint64_t h0_header64,
+    void *out_keys32,
+    uint32_t max_matches)
+{
+    (void)lookup_ctx;
+    (void)h0_header64;
+    (void)out_keys32;
+    (void)max_matches;
+    return OCELOT_V2_LOOKUP_ERROR;
+}
+
 static void c99_sync_pool(
     void *pool_ctx,
     uint32_t num_threads,
@@ -77,7 +90,15 @@ struct c99_reentry_ctx {
     ocelot_v2_decoder_t *dec;
     const uint8_t *keys;
     size_t count;
-    int bad_state_hits;
+    const uint8_t *frame_ptr;
+    size_t frame_len;
+    int calls;
+    int rej_reset;
+    int rej_set_lookup;
+    int rej_ingest;
+    int rej_process;
+    int rej_diff_counts;
+    int rej_extract;
 };
 
 static uint32_t c99_t5c_reentrant_cb(
@@ -88,14 +109,28 @@ static uint32_t c99_t5c_reentrant_cb(
 {
     struct c99_reentry_ctx *rc = (struct c99_reentry_ctx *)lookup_ctx;
     uint8_t *dst = (uint8_t *)out_keys32;
-    size_t rn = 99u, ln = 99u;
+    size_t rn = 99u, ln = 99u, rq = 77u;
+    uint8_t rcan[32], lcan[32];
     uint32_t found = 0u;
     size_t idx;
-    if (ocelot_v2_decoder_reset(rc->dec, NULL) == OCELOT_BAD_STATE) rc->bad_state_hits++;
-    if (ocelot_v2_decoder_set_lookup(rc->dec, NULL, NULL) == OCELOT_BAD_STATE) rc->bad_state_hits++;
-    if (ocelot_v2_decoder_ingest_local_batch(rc->dec, NULL, 0u) == OCELOT_BAD_STATE) rc->bad_state_hits++;
+    int ok_can = 1;
+    memset(rcan, 0xA5, sizeof(rcan));
+    memset(lcan, 0x5A, sizeof(lcan));
+    rc->calls++;
+    if (ocelot_v2_decoder_reset(rc->dec, NULL) == OCELOT_BAD_STATE) rc->rej_reset++;
+    if (ocelot_v2_decoder_set_lookup(rc->dec, NULL, NULL) == OCELOT_BAD_STATE) rc->rej_set_lookup++;
+    if (ocelot_v2_decoder_ingest_local_batch(rc->dec, NULL, 0u) == OCELOT_BAD_STATE) rc->rej_ingest++;
+    if (ocelot_v2_decoder_process_frame(rc->dec, rc->frame_ptr, rc->frame_len, NULL, 0u, &rq) == OCELOT_BAD_STATE && rq == 77u) {
+        rc->rej_process++;
+    }
     if (ocelot_v2_decoder_diff_counts(rc->dec, &rn, &ln) == OCELOT_BAD_STATE && rn == 99u && ln == 99u) {
-        rc->bad_state_hits++;
+        rc->rej_diff_counts++;
+    }
+    if (ocelot_v2_decoder_extract_diff(rc->dec, rcan, 1u, lcan, 1u) == OCELOT_BAD_STATE) {
+        for (idx = 0u; idx < 32u; ++idx) {
+            if (rcan[idx] != 0xA5u || lcan[idx] != 0x5Au) ok_can = 0;
+        }
+        if (ok_can) rc->rej_extract++;
     }
     for (idx = 0u; idx < rc->count; ++idx) {
         uint64_t h0 = 0u;
@@ -109,8 +144,8 @@ static uint32_t c99_t5c_reentrant_cb(
 }
 
 static int test_ocelot_v2_c99_abi(void) {
-    /* 6. Verify OCELOT_2.0 struct sizes, field offsets, and all 20 versioned exports */
-    const void *v2_ptrs[20];
+    /* 6. Verify OCELOT_2.0 struct sizes, field offsets, and all 28 versioned OCELOT_2.0 exports */
+    const void *v2_ptrs[28];
     ocelot_v2_config_t v2_cfg;
     size_t enc_ws = 0u, dec_ws = 0u, mt_ws = 0u, fb = 0u;
     void *enc_raw = NULL, *enc2_raw = NULL, *dec_raw = NULL, *mt_raw = NULL;
@@ -122,6 +157,7 @@ static int test_ocelot_v2_c99_abi(void) {
     CHECK(OCELOT_VERSION_MAJOR == 2u);
     CHECK(OCELOT_API_VERSION == 1u);
     CHECK(OCELOT_V2_API_VERSION == 2u);
+    CHECK(OCELOT_V2_LOOKUP_ERROR == 0xFFFFFFFFu);
     CHECK(sizeof(ocelot_v2_config_t) == 128u);
     CHECK(sizeof(ocelot_v2_wire_header_t) == 48u);
     CHECK(sizeof(ocelot_v2_wire_req_t) == 32u);
@@ -180,8 +216,67 @@ static int test_ocelot_v2_c99_abi(void) {
     v2_ptrs[17] = (const void *)(uintptr_t)&ocelot_v2_decoder_diff_counts;
     v2_ptrs[18] = (const void *)(uintptr_t)&ocelot_v2_decoder_extract_diff;
     v2_ptrs[19] = (const void *)(uintptr_t)&ocelot_v2_wire_header_decode;
-    for (i = 0u; i < 20u; ++i) {
+    v2_ptrs[20] = (const void *)(uintptr_t)&ocelot_burst_interleave32_frame;
+    v2_ptrs[21] = (const void *)(uintptr_t)&ocelot_schedule_tx_frame;
+    v2_ptrs[22] = (const void *)(uintptr_t)&ocelot_decoder_has_anchor;
+    v2_ptrs[23] = (const void *)(uintptr_t)&ocelot_decoder_contiguous_prefix_cells;
+    v2_ptrs[24] = (const void *)(uintptr_t)&ocelot_decoder_mt_scratch_bytes;
+    v2_ptrs[25] = (const void *)(uintptr_t)&ocelot_decoder_ingest_local_batch_mt;
+    v2_ptrs[26] = (const void *)(uintptr_t)&ocelot_decoder_set_peel_gate;
+    v2_ptrs[27] = (const void *)(uintptr_t)&ocelot_decoder_step_peel_gated;
+    for (i = 0u; i < 28u; ++i) {
         CHECK(v2_ptrs[i] != NULL);
+    }
+
+    /* Live C99 verification of the 8 additive OCELOT_2.0 streaming / MT-receiver / gated-peel functions */
+    CHECK(ocelot_burst_interleave32_frame(0u) == 0u);
+    CHECK(ocelot_burst_interleave32_frame(2u) == 9u);
+    CHECK(ocelot_schedule_tx_frame(4u, 4u, 1u) == 0u);
+    {
+        ocelot_config_t s_cfg;
+        size_t s_ews = 0u, s_dws = 0u, s_mtws = 0u, s_fb = 0u, s_flen = 0u, s_rn = 0u, s_ln = 0u;
+        void *s_eraw = NULL, *s_draw = NULL, *s_mraw = NULL;
+        uint8_t *s_ea = NULL, *s_da = NULL, *s_ma = NULL;
+        uint8_t s_frame[2048];
+        ocelot_encoder_t *s_enc = NULL;
+        ocelot_decoder_t *s_dec = NULL;
+        uint64_t rkeys[4] = {101ULL, 102ULL, 103ULL, 104ULL};
+        uint64_t lkeys[3] = {101ULL, 102ULL, 205ULL};
+        uint64_t orem[4], oloc[4];
+        CHECK(ocelot_config_init(&s_cfg, sizeof(s_cfg)) == OCELOT_OK);
+        s_cfg.profile = OCELOT_PROFILE_PAIR3_21B;
+        s_cfg.key_bytes = 8u;
+        s_cfg.max_keys = 0u;
+        s_cfg.max_cells = 32u;
+        s_cfg.max_diff = 8u;
+        CHECK(ocelot_encoder_workspace_bytes(&s_cfg, &s_ews) == OCELOT_OK);
+        CHECK(ocelot_decoder_workspace_bytes(&s_cfg, &s_dws) == OCELOT_OK);
+        CHECK(ocelot_decoder_mt_scratch_bytes(&s_cfg, 2u, &s_mtws) == OCELOT_OK && s_mtws > 0u);
+        CHECK(ocelot_frame_bytes_bound(s_cfg.profile, s_cfg.flags, 0u, 32u, &s_fb) == OCELOT_OK && s_fb <= sizeof(s_frame));
+        s_eraw = malloc(s_ews + 128u);
+        s_draw = malloc(s_dws + 128u);
+        s_mraw = malloc(s_mtws + 128u);
+        CHECK(s_eraw && s_draw && s_mraw);
+        s_ea = (uint8_t *)(((uintptr_t)s_eraw + 63u) & ~(uintptr_t)63u);
+        s_da = (uint8_t *)(((uintptr_t)s_draw + 63u) & ~(uintptr_t)63u);
+        s_ma = (uint8_t *)(((uintptr_t)s_mraw + 63u) & ~(uintptr_t)63u);
+        CHECK(ocelot_encoder_init(&s_cfg, s_ea, s_ews, &s_enc) == OCELOT_OK);
+        CHECK(ocelot_decoder_init(&s_cfg, s_da, s_dws, &s_dec) == OCELOT_OK);
+        CHECK(ocelot_decoder_has_anchor(s_dec) == 0);
+        CHECK(ocelot_decoder_contiguous_prefix_cells(s_dec) == 0u);
+        CHECK(ocelot_decoder_set_peel_gate(s_dec, 115u) == OCELOT_OK);
+        CHECK(ocelot_encoder_ingest_batch(s_enc, rkeys, 4u) == OCELOT_OK);
+        CHECK(ocelot_decoder_ingest_local_batch_mt(s_dec, lkeys, 3u, 2u, c99_sync_pool, NULL, s_ma, s_mtws) == OCELOT_OK);
+        CHECK(ocelot_encoder_emit_cells(s_enc, 0u, 32u, s_frame, sizeof(s_frame), &s_flen) == OCELOT_OK);
+        CHECK(ocelot_decoder_ingest_remote_frame(s_dec, s_frame, s_flen) == OCELOT_OK);
+        CHECK(ocelot_decoder_has_anchor(s_dec) == 1);
+        CHECK(ocelot_decoder_contiguous_prefix_cells(s_dec) == 32u);
+        CHECK(ocelot_decoder_step_peel_gated(s_dec, 0xFFFFFFFFu, 1u) == OCELOT_OK);
+        CHECK(ocelot_decoder_diff_counts(s_dec, &s_rn, &s_ln) == OCELOT_OK && s_rn == 2u && s_ln == 1u);
+        CHECK(ocelot_decoder_extract_diff(s_dec, orem, 4u, oloc, 4u) == OCELOT_OK);
+        free(s_eraw);
+        free(s_draw);
+        free(s_mraw);
     }
 
     /* Config validation & negative checks */
@@ -202,7 +297,7 @@ static int test_ocelot_v2_c99_abi(void) {
         CHECK(ocelot_v2_encoder_workspace_bytes(&bad_cfg, &enc_ws) == OCELOT_UNSUPPORTED_PROFILE);
     }
 
-    /* 7. End-to-end C99 2-Flight SLPB-8 (with MT ingest, bad-pool rollback, merge_partial, wire header decode) */
+    /* 7. End-to-end C99 2-Flight SLPB-8 (with MT ingest, bad-pool rollback, merge_partial, wire header decode, R2-P2-04/05/R2-P1-07) */
     v2_cfg.profile = (uint32_t)OCELOT_V2_PROFILE_SLPB8;
     v2_cfg.flags = OCELOT_V2_FLAG_JR_IRS | OCELOT_V2_FLAG_TWO_FLIGHT;
     v2_cfg.key_bytes = 8u;
@@ -271,9 +366,14 @@ static int test_ocelot_v2_c99_abi(void) {
         CHECK(ocelot_v2_wire_header_decode(f1, 12u, &v2_wh) == OCELOT_INCOMPLETE);
         CHECK(memcmp(&v2_wh, &v2_wh_sentinel, sizeof(v2_wh_sentinel)) == 0);
 
+        /* R2-P2-04: req_written_out overlapping remote_frame rejected before mutation */
+        CHECK(ocelot_v2_decoder_process_frame(dec, f1, f1_len, req, sizeof(req), (size_t *)(void *)f1) == OCELOT_INVALID_INPUT);
+
         st = ocelot_v2_decoder_process_frame(dec, f1, f1_len, req, sizeof(req), &req_len);
         if (st == OCELOT_NEED_MORE) {
             CHECK(req_len == 16u || req_len == 32u);
+            /* R2-P2-04: written_out overlapping req_frame rejected before mutation */
+            CHECK(ocelot_v2_encoder_respond(enc, req, req_len, f2, fb, (size_t *)(void *)req) == OCELOT_INVALID_INPUT);
             CHECK(ocelot_v2_encoder_respond(enc, req, req_len, f2, fb, &f2_len) == OCELOT_OK);
             CHECK(ocelot_v2_decoder_process_frame(dec, f2, f2_len, NULL, 0u, NULL) == OCELOT_OK);
         } else {
@@ -283,6 +383,47 @@ static int test_ocelot_v2_c99_abi(void) {
         CHECK(ocelot_v2_decoder_diff_counts(dec, &rem_n, &loc_n) == OCELOT_OK);
         CHECK(rem_n == 18u && loc_n == 12u);
         CHECK(ocelot_v2_decoder_extract_diff(dec, out_rem, 32u, out_loc, 32u) == OCELOT_OK);
+
+        /* R2-P2-05: Self-contained 1-RTT tier-insufficient NEED_MORE preserves req_written_out sentinel */
+        {
+            ocelot_v2_config_t sc_cfg = v2_cfg;
+            size_t sc_flen = 0u, sent_req = 0x55AA55AAu;
+            sc_cfg.flags = OCELOT_V2_FLAG_JR_IRS; /* 1-RTT self-contained */
+            CHECK(ocelot_v2_encoder_reset(enc, &sc_cfg) == OCELOT_OK);
+            CHECK(ocelot_v2_decoder_reset(dec, &sc_cfg) == OCELOT_OK);
+            CHECK(ocelot_v2_encoder_ingest_batch(enc, rem_extra, 18u) == OCELOT_OK);
+            CHECK(ocelot_v2_decoder_ingest_local_batch(dec, loc_extra, 12u) == OCELOT_OK);
+            /* Tier 0 (d=0 equality anchor) on 30-key symmetric difference returns NEED_MORE without feedback */
+            CHECK(ocelot_v2_encoder_emit_flight1(enc, 1u, f1, fb, &sc_flen) == OCELOT_OK);
+            CHECK(ocelot_v2_decoder_process_frame(dec, f1, sc_flen, req, sizeof(req), &sent_req) == OCELOT_NEED_MORE);
+            CHECK(sent_req == 0x55AA55AAu);
+        }
+
+        /* R2-P1-07: Session-wide OCELOT_DUPLICATE_KEY precedes OCELOT_CAPACITY with zero partial commit */
+        {
+            ocelot_v2_config_t dup_cfg = v2_cfg;
+            size_t dup_ws = 0u;
+            void *dup_raw = NULL;
+            uint8_t *dup_da = NULL;
+            ocelot_v2_decoder_t *dup_dec = NULL;
+            uint64_t k4[4] = {11ULL, 22ULL, 33ULL, 44ULL};
+            uint64_t k_dup_at_cap[2] = {99ULL, 22ULL};
+            uint64_t k_intra_dup[2] = {77ULL, 77ULL};
+            uint64_t k_fresh[1] = {12345ULL};
+            dup_cfg.profile = (uint32_t)OCELOT_V2_PROFILE_T3_INDEXED46;
+            dup_cfg.max_keys = 4u;
+            dup_cfg.flags = OCELOT_V2_FLAG_JR_IRS;
+            CHECK(ocelot_v2_decoder_workspace_bytes(&dup_cfg, &dup_ws) == OCELOT_OK);
+            dup_raw = malloc(dup_ws + 128u);
+            CHECK(dup_raw != NULL);
+            dup_da = (uint8_t *)(((uintptr_t)dup_raw + 63u) & ~(uintptr_t)63u);
+            CHECK(ocelot_v2_decoder_init(&dup_cfg, dup_da, dup_ws, &dup_dec) == OCELOT_OK);
+            CHECK(ocelot_v2_decoder_ingest_local_batch(dup_dec, k_intra_dup, 2u) == OCELOT_DUPLICATE_KEY);
+            CHECK(ocelot_v2_decoder_ingest_local_batch(dup_dec, k4, 4u) == OCELOT_OK);
+            CHECK(ocelot_v2_decoder_ingest_local_batch(dup_dec, k_dup_at_cap, 2u) == OCELOT_DUPLICATE_KEY);
+            CHECK(ocelot_v2_decoder_ingest_local_batch(dup_dec, k_fresh, 1u) == OCELOT_CAPACITY);
+            free(dup_raw);
+        }
 
         CHECK(ocelot_v2_encoder_reset(enc, NULL) == OCELOT_OK);
         CHECK(ocelot_v2_decoder_reset(dec, NULL) == OCELOT_OK);
@@ -295,7 +436,7 @@ static int test_ocelot_v2_c99_abi(void) {
     free(f1);
     free(f2);
 
-    /* 8. End-to-end C99 T5C_LOOKUP32 cold-DB callback reconciliation (stateless max_keys=0 decoder) */
+    /* 8. End-to-end C99 T5C_LOOKUP32 cold-DB callback reconciliation, per-op reentry & OCELOT_V2_LOOKUP_ERROR */
     {
         ocelot_v2_config_t t5_cfg;
         uint8_t local_db[24 * 32], remote_set[26 * 32];
@@ -357,13 +498,6 @@ static int test_ocelot_v2_c99_abi(void) {
         CHECK(rn == 6u && ln == 4u);
         CHECK(ocelot_v2_decoder_extract_diff(t5_dec, out_rem32, 16u, out_loc32, 16u) == OCELOT_OK);
 
-        /* R1-P0-05/06/07/10/11/12/19 & R1-P2-01:
-         * - OR20 flag constants
-         * - set_lookup rejected on non-T5C profiles
-         * - failed reset preserves callback; successful reset clears callback
-         * - reentrant calls inside callback return OCELOT_BAD_STATE without mutating outputs
-         * - raw out-of-range isa_override, sender_count > 2^60, overlapping spans, req_cap>0 && !req_out
-         * - scalar output sentinels untouched on error paths */
         {
             ocelot_v2_config_t bad_c;
             size_t sent_sz = 0x55AA55AAu;
@@ -377,9 +511,9 @@ static int test_ocelot_v2_c99_abi(void) {
             CHECK(OCELOT_V2_REQ_FLAG_STAGE_A_BAND == 0x04u);
             CHECK(OCELOT_V2_REQ_FLAG_STAGE_B_BAND == 0x08u);
 
-            /* Scalar output atomicity on error paths (R1-P2-01) & raw isa_override (R1-P0-11) */
+            /* Scalar output atomicity on error paths & raw isa_override */
             bad_c = t5_cfg;
-            bad_c.isa_override = 0x7FFFFFFFu;
+            bad_c.isa_override = 0x80000000u;
             CHECK(ocelot_v2_encoder_workspace_bytes(&bad_c, &sent_sz) == OCELOT_UNSUPPORTED_ISA && sent_sz == 0x55AA55AAu);
             CHECK(ocelot_v2_decoder_workspace_bytes(&bad_c, &sent_sz) == OCELOT_UNSUPPORTED_ISA && sent_sz == 0x55AA55AAu);
             CHECK(ocelot_v2_encoder_mt_scratch_bytes(&bad_c, 2u, &sent_sz) == OCELOT_UNSUPPORTED_ISA && sent_sz == 0x55AA55AAu);
@@ -389,14 +523,14 @@ static int test_ocelot_v2_c99_abi(void) {
             CHECK(ocelot_v2_decoder_init(&bad_c, t5_da, t5_dws, &sent_dec) == OCELOT_UNSUPPORTED_ISA &&
                   sent_dec == (ocelot_v2_decoder_t *)(uintptr_t)0x56780u);
 
-            /* Aliasing overlap checks (R1-P0-19) & req_cap > 0 with NULL req_out (R1-P0-10) */
+            /* Aliasing overlap checks & req_cap > 0 with NULL req_out */
             CHECK(ocelot_v2_encoder_ingest_batch(t5_enc, t5_ea + 16u, 1u) == OCELOT_INVALID_INPUT);
             CHECK(ocelot_v2_encoder_emit_flight1(t5_enc, OCELOT_V2_TIER_AUTO, t5_ea, 128u, &sent_sz) == OCELOT_INVALID_INPUT &&
                   sent_sz == 0x55AA55AAu);
             CHECK(ocelot_v2_decoder_process_frame(t5_dec, t5_f, t5_flen, NULL, 16u, &sent_sz) == OCELOT_INVALID_INPUT &&
                   sent_sz == 0x55AA55AAu);
 
-            /* sender_count > 2^60 domain guard (R1-P0-12) */
+            /* sender_count > 2^60 domain guard */
             memcpy(bogus_hdr, t5_f, 48u);
             {
                 uint64_t huge_cnt = (1ULL << 61) + 7ULL;
@@ -406,25 +540,41 @@ static int test_ocelot_v2_c99_abi(void) {
                 CHECK(ocelot_v2_wire_header_decode(bogus_hdr, 48u, &h_out) == OCELOT_CORRUPT);
             }
 
-            /* set_lookup rejected on non-T5C profile (R1-P0-05) */
+            /* set_lookup rejected on non-T5C profile */
             bad_c = t5_cfg;
             bad_c.profile = (uint32_t)OCELOT_V2_PROFILE_T5A_CYCLIC32;
             CHECK(ocelot_v2_decoder_reset(t5_dec, &bad_c) == OCELOT_OK);
             CHECK(ocelot_v2_decoder_set_lookup(t5_dec, c99_t5c_lookup_cb, &db_ctx) == OCELOT_UNSUPPORTED_PROFILE);
 
-            /* Failed reset preserves callback, reentrant callback rejected, successful reset clears callback (R1-P0-06/07) */
+            /* R2-P2-12: Failed reset preserves callback; per-operation reentry rejection assertions */
             CHECK(ocelot_v2_decoder_reset(t5_dec, &t5_cfg) == OCELOT_OK);
+            memset(&rctx, 0, sizeof(rctx));
             rctx.dec = t5_dec;
             rctx.keys = local_db;
             rctx.count = 24u;
-            rctx.bad_state_hits = 0;
+            rctx.frame_ptr = t5_f;
+            rctx.frame_len = t5_flen;
             CHECK(ocelot_v2_decoder_set_lookup(t5_dec, c99_t5c_reentrant_cb, &rctx) == OCELOT_OK);
             bad_c = t5_cfg;
             bad_c.key_bytes = 4u;
             CHECK(ocelot_v2_decoder_reset(t5_dec, &bad_c) == OCELOT_UNSUPPORTED_PROFILE);
             CHECK(ocelot_v2_decoder_ingest_local_batch(t5_dec, local_db, 24u) == OCELOT_OK);
             CHECK(ocelot_v2_decoder_process_frame(t5_dec, t5_f, t5_flen, NULL, 0u, NULL) == OCELOT_OK);
-            CHECK(rctx.bad_state_hits >= 4);
+            CHECK(rctx.calls > 0);
+            CHECK(rctx.rej_reset == rctx.calls);
+            CHECK(rctx.rej_set_lookup == rctx.calls);
+            CHECK(rctx.rej_ingest == rctx.calls);
+            CHECK(rctx.rej_process == rctx.calls);
+            CHECK(rctx.rej_diff_counts == rctx.calls);
+            CHECK(rctx.rej_extract == rctx.calls);
+
+            /* R2-P1-09: OCELOT_V2_LOOKUP_ERROR aborts candidate verification cleanly without commit */
+            CHECK(ocelot_v2_decoder_reset(t5_dec, NULL) == OCELOT_OK);
+            CHECK(ocelot_v2_decoder_set_lookup(t5_dec, c99_t5c_error_cb, NULL) == OCELOT_OK);
+            CHECK(ocelot_v2_decoder_ingest_local_batch(t5_dec, local_db, 24u) == OCELOT_OK);
+            CHECK(ocelot_v2_decoder_process_frame(t5_dec, t5_f, t5_flen, NULL, 0u, NULL) != OCELOT_OK);
+            sent_sz = 0x8888u;
+            CHECK(ocelot_v2_decoder_diff_counts(t5_dec, &sent_sz, &ln) == OCELOT_BAD_STATE && sent_sz == 0x8888u);
 
             /* Successful reset(NULL) clears lookup_fn -> missing local key fails closed */
             CHECK(ocelot_v2_decoder_reset(t5_dec, NULL) == OCELOT_OK);
@@ -515,7 +665,7 @@ int main(void) {
         CHECK(fn_ptrs[i] != NULL);
     }
 
-    /* 3. Basic C99 runtime smoke tests */
+    /* 3. Basic C99 runtime smoke tests & R2-P0-01 raw high-bit / out-of-range v1 enum rejection */
     CHECK(ocelot_api_version() == OCELOT_API_VERSION);
     CHECK(ocelot_workspace_alignment() == 64u);
     CHECK(strcmp(ocelot_status_string(OCELOT_OK), "OCELOT_OK") == 0);
@@ -523,6 +673,79 @@ int main(void) {
     ocelot_isa_t isa = OCELOT_ISA_PADDING;
     CHECK(ocelot_active_isa(OCELOT_ISA_SCALAR, &isa) == OCELOT_OK);
     CHECK(isa == OCELOT_ISA_SCALAR);
+    {
+        uint32_t bad_isas[3] = {0x80000000u, 0xFFFFFFFFu, 77u};
+        uint32_t bad_profs[3] = {0x80000000u, 0xFFFFFFFFu, 99u};
+        size_t idx_b;
+        ocelot_config_t v_cfg, bad_v;
+        size_t out_ws = 0x12345u, out_ws2 = 0x67890u;
+        uint8_t *raw_e = NULL, *raw_d = NULL, *al_e = NULL, *al_d = NULL;
+        size_t ok_ews = 0u, ok_dws = 0u;
+        ocelot_encoder_t *ve = NULL;
+        ocelot_decoder_t *vd = NULL;
+        CHECK(ocelot_config_init(&v_cfg, sizeof(v_cfg)) == OCELOT_OK);
+        v_cfg.profile = OCELOT_PROFILE_PAIR3_21B;
+        v_cfg.key_bytes = 8u;
+        v_cfg.max_keys = 0u;
+        v_cfg.max_cells = 32u;
+        v_cfg.max_diff = 8u;
+        CHECK(ocelot_encoder_workspace_bytes(&v_cfg, &ok_ews) == OCELOT_OK);
+        CHECK(ocelot_decoder_workspace_bytes(&v_cfg, &ok_dws) == OCELOT_OK);
+        raw_e = (uint8_t *)malloc(ok_ews + 128u);
+        raw_d = (uint8_t *)malloc(ok_dws + 128u);
+        CHECK(raw_e && raw_d);
+        al_e = (uint8_t *)(((uintptr_t)raw_e + 63u) & ~(uintptr_t)63u);
+        al_d = (uint8_t *)(((uintptr_t)raw_d + 63u) & ~(uintptr_t)63u);
+        CHECK(ocelot_encoder_init(&v_cfg, al_e, ok_ews, &ve) == OCELOT_OK);
+        CHECK(ocelot_decoder_init(&v_cfg, al_d, ok_dws, &vd) == OCELOT_OK);
+
+        for (idx_b = 0u; idx_b < 3u; ++idx_b) {
+            ocelot_isa_t raw_isa = OCELOT_ISA_SCALAR;
+            ocelot_profile_t raw_prof = OCELOT_PROFILE_PAIR3_21B;
+            ocelot_encoder_t *se = (ocelot_encoder_t *)(uintptr_t)0x1110u;
+            ocelot_decoder_t *sd = (ocelot_decoder_t *)(uintptr_t)0x2220u;
+            memcpy(&raw_isa, &bad_isas[idx_b], sizeof(uint32_t));
+            memcpy(&raw_prof, &bad_profs[idx_b], sizeof(uint32_t));
+
+            isa = OCELOT_ISA_SCALAR;
+            CHECK(ocelot_active_isa(raw_isa, &isa) == OCELOT_UNSUPPORTED_ISA && isa == OCELOT_ISA_SCALAR);
+            CHECK(ocelot_recommended_max_diff(64u, 8u, raw_prof) == 0u);
+            out_ws = 0x12345u;
+            CHECK(ocelot_frame_bytes_bound(raw_prof, 0u, 0u, 16u, &out_ws) == OCELOT_UNSUPPORTED_PROFILE && out_ws == 0x12345u);
+
+            bad_v = v_cfg;
+            memcpy(&bad_v.isa_override, &bad_isas[idx_b], sizeof(uint32_t));
+            CHECK(ocelot_encoder_workspace_bytes(&bad_v, &out_ws) == OCELOT_UNSUPPORTED_ISA && out_ws == 0x12345u);
+            CHECK(ocelot_encoder_mt_scratch_bytes(&bad_v, 2u, &out_ws) == OCELOT_UNSUPPORTED_ISA && out_ws == 0x12345u);
+            CHECK(ocelot_decoder_workspace_bytes(&bad_v, &out_ws) == OCELOT_UNSUPPORTED_ISA && out_ws == 0x12345u);
+            CHECK(ocelot_decoder_mt_scratch_bytes(&bad_v, 2u, &out_ws) == OCELOT_UNSUPPORTED_ISA && out_ws == 0x12345u);
+            CHECK(ocelot_pinsketch_workspace_bytes(&bad_v, &out_ws, &out_ws2) == OCELOT_UNSUPPORTED_ISA &&
+                  out_ws == 0x12345u && out_ws2 == 0x67890u);
+            CHECK(ocelot_encoder_init(&bad_v, al_e, ok_ews, &se) == OCELOT_UNSUPPORTED_ISA &&
+                  se == NULL);
+            CHECK(ocelot_decoder_init(&bad_v, al_d, ok_dws, &sd) == OCELOT_UNSUPPORTED_ISA &&
+                  sd == NULL);
+            CHECK(ocelot_encoder_reset(ve, &bad_v, 0) == OCELOT_UNSUPPORTED_ISA);
+            CHECK(ocelot_decoder_reset(vd, &bad_v, 0) == OCELOT_UNSUPPORTED_ISA);
+
+            bad_v = v_cfg;
+            memcpy(&bad_v.profile, &bad_profs[idx_b], sizeof(uint32_t));
+            CHECK(ocelot_encoder_workspace_bytes(&bad_v, &out_ws) == OCELOT_UNSUPPORTED_PROFILE && out_ws == 0x12345u);
+            CHECK(ocelot_encoder_mt_scratch_bytes(&bad_v, 2u, &out_ws) == OCELOT_UNSUPPORTED_PROFILE && out_ws == 0x12345u);
+            CHECK(ocelot_decoder_workspace_bytes(&bad_v, &out_ws) == OCELOT_UNSUPPORTED_PROFILE && out_ws == 0x12345u);
+            CHECK(ocelot_decoder_mt_scratch_bytes(&bad_v, 2u, &out_ws) == OCELOT_UNSUPPORTED_PROFILE && out_ws == 0x12345u);
+            CHECK(ocelot_pinsketch_workspace_bytes(&bad_v, &out_ws, &out_ws2) == OCELOT_UNSUPPORTED_PROFILE &&
+                  out_ws == 0x12345u && out_ws2 == 0x67890u);
+            CHECK(ocelot_encoder_init(&bad_v, al_e, ok_ews, &se) == OCELOT_UNSUPPORTED_PROFILE &&
+                  se == NULL);
+            CHECK(ocelot_decoder_init(&bad_v, al_d, ok_dws, &sd) == OCELOT_UNSUPPORTED_PROFILE &&
+                  sd == NULL);
+            CHECK(ocelot_encoder_reset(ve, &bad_v, 0) == OCELOT_UNSUPPORTED_PROFILE);
+            CHECK(ocelot_decoder_reset(vd, &bad_v, 0) == OCELOT_UNSUPPORTED_PROFILE);
+        }
+        free(raw_e);
+        free(raw_d);
+    }
 
     ocelot_config_t cfg;
     CHECK(ocelot_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
@@ -597,6 +820,6 @@ int main(void) {
     }
 
     if (test_ocelot_v2_c99_abi() != 0) return 1;
-    printf("test_c99_abi: 51/51 OCELOT_1.0 + OCELOT_2.0 symbols & wire header KATs PASS\n");
+    printf("test_c99_abi: 59/59 OCELOT_1.0 + OCELOT_2.0 symbols & wire header KATs PASS\n");
     return 0;
 }

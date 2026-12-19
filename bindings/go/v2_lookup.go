@@ -3,6 +3,8 @@ package ocelot
 /*
 #include <ocelot.h>
 #include <stdint.h>
+
+extern uint64_t ocelot_go_current_os_tid(void);
 */
 import "C"
 
@@ -24,24 +26,35 @@ type v2LookupOp struct {
 }
 
 //export ocelotGoV2LookupTrampoline
-func ocelotGoV2LookupTrampoline(handleID C.uintptr_t, h0 C.uint64_t, outKeys32 unsafe.Pointer, maxMatches C.uint32_t) C.uint32_t {
-	if handleID == 0 {
-		return 0
-	}
-	op, ok := cgo.Handle(handleID).Value().(*v2LookupOp)
-	if !ok || op == nil || op.fn == nil || op.panicked || op.badCandErr != nil {
-		return 0
-	}
-	if op.st != nil {
-		op.st.inCallback.Store(true)
-		defer op.st.inCallback.Store(false)
-	}
+func ocelotGoV2LookupTrampoline(handleID C.uintptr_t, h0 C.uint64_t, outKeys32 unsafe.Pointer, maxMatches C.uint32_t) (ret C.uint32_t) {
+	var op *v2LookupOp
 	defer func() {
 		if r := recover(); r != nil {
-			op.panicked = true
-			op.panicVal = r
+			if op != nil {
+				op.panicked = true
+				op.panicVal = r
+			}
+			ret = C.OCELOT_V2_LOOKUP_ERROR
 		}
 	}()
+
+	if handleID == 0 {
+		return C.OCELOT_V2_LOOKUP_ERROR
+	}
+	val := cgo.Handle(handleID).Value()
+	var ok bool
+	op, ok = val.(*v2LookupOp)
+	if !ok || op == nil || op.fn == nil || op.panicked || op.badCandErr != nil {
+		return C.OCELOT_V2_LOOKUP_ERROR
+	}
+	if op.st != nil {
+		op.st.cbOsTid.Store(uint64(C.ocelot_go_current_os_tid()))
+		op.st.inCallback.Store(true)
+		defer func() {
+			op.st.inCallback.Store(false)
+			op.st.cbOsTid.Store(0)
+		}()
+	}
 
 	targetH0 := uint64(h0)
 	matches := op.fn(targetH0)
@@ -53,30 +66,44 @@ func ocelotGoV2LookupTrampoline(handleID C.uintptr_t, h0 C.uint64_t, outKeys32 u
 	for i := range dst {
 		dst[i] = 0
 	}
-	seen := make(map[[32]byte]struct{}, len(matches))
-	var written uint32
-	for _, k := range matches {
+	limit := capOut
+	if limit > 8 {
+		limit = 8
+	}
+	scanCount := len(matches)
+	if scanCount > limit {
+		scanCount = limit
+	}
+	var seen [8][32]byte
+	var written int
+	for idx := 0; idx < scanCount; idx++ {
+		k := matches[idx]
 		if len(k) != 32 || binary.LittleEndian.Uint64(k[:8]) != targetH0 {
 			for i := range dst {
 				dst[i] = 0
 			}
 			op.badCandErr = StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
-			return 0
+			return C.OCELOT_V2_LOOKUP_ERROR
 		}
 		var arr [32]byte
 		copy(arr[:], k)
-		if _, dup := seen[arr]; dup {
-			for i := range dst {
-				dst[i] = 0
+		for j := 0; j < written; j++ {
+			if seen[j] == arr {
+				for i := range dst {
+					dst[i] = 0
+				}
+				op.badCandErr = StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
+				return C.OCELOT_V2_LOOKUP_ERROR
 			}
-			op.badCandErr = StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
-			return 0
 		}
-		seen[arr] = struct{}{}
-		if int(written) < capOut {
-			copy(dst[int(written)*32:(int(written)+1)*32], k)
-			written++
-		}
+		seen[written] = arr
+		copy(dst[written*32:(written+1)*32], k)
+		written++
 	}
 	return C.uint32_t(written)
+}
+
+func callV2TrampolineForTest(handleID uintptr, h0 uint64) uint32 {
+	var buf [8 * 32]byte
+	return uint32(ocelotGoV2LookupTrampoline(C.uintptr_t(handleID), C.uint64_t(h0), unsafe.Pointer(&buf[0]), 8))
 }

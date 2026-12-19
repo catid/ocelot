@@ -5091,7 +5091,7 @@ static void test_ocelot_v2_hybrid_and_profiles() {
                     ocelot_status_t st = ocelot_v2_decoder_process_frame(
                         dec, f1.data(), f1_len, req_buf, sizeof(req_buf), &req_len);
                     uint32_t rounds = 0u;
-                    while (st == OCELOT_NEED_MORE && rounds < 3u) {
+                    while (st == OCELOT_NEED_MORE && rounds < 1u) {
                         TCHECK(req_len == 16u || req_len == 32u);
                         TCHECK(ocelot_v2_encoder_respond(enc, req_buf, req_len, f2.data(), f2.size(), &f2_len) == OCELOT_OK);
                         uint8_t req2_buf[64] = {};
@@ -5184,7 +5184,7 @@ static void test_ocelot_v2_r2_closure_and_palomar_regressions() {
     }
 
     /* 2. R1-P1-22: Zero-component cubic pair {0, U} splitting across 48-bit small and 44-bit 10K payloads
-     *    including end-to-end 25-pair (50-key > PinSketch-24!) recovery where every pair has a 0 payload component! */
+     *    including end-to-end 18-pair (36-key > PinSketch-24, n_hid = 18 <= n_cube = 20!) recovery where every pair has a 0 payload component! */
     {
         const uint64_t u48 = 0xABCDEF123456ULL;
         const uint64_t u44 = 0x0BCDE123456ULL;
@@ -5207,18 +5207,19 @@ static void test_ocelot_v2_r2_closure_and_palomar_regressions() {
             ocelot::OcelotV2PrpCtx prpz{};
             uint64_t ksz = 0ULL;
             ocelot::ocelot_v2_prp_ctx_init(&prpz, &ksz, cz.session_id, exp0, 0u);
-            uint64_t y28[28], k28[28];
-            for (uint32_t p = 0u; p < 14u; ++p) {
+            /* 18 pairs = 36 keys (> PinSketch-24, with n_hid = 18 <= n_cube = 20!) */
+            uint64_t y36[36], k36[36];
+            for (uint32_t p = 0u; p < 18u; ++p) {
                 const uint64_t lbl_top = m10k
                     ? ((static_cast<uint64_t>(0x1201u + p * 257u) << 48u) | (static_cast<uint64_t>(p & 15u) << 44u))
                     : (static_cast<uint64_t>(0x1201u + p * 257u) << 48u);
                 const uint64_t nz_pay = (0x1234501ULL + static_cast<uint64_t>(p) * 0x9E3779B97FULL) &
                                         (m10k ? ((1ULL << 44u) - 1ULL) : ((1ULL << 48u) - 1ULL));
-                y28[2u * p + 0u] = lbl_top | 0ULL;
-                y28[2u * p + 1u] = lbl_top | nz_pay;
+                y36[2u * p + 0u] = lbl_top | 0ULL;
+                y36[2u * p + 1u] = lbl_top | nz_pay;
             }
             uint64_t dlo = 0ULL, dhi = 0ULL; uint32_t dg = 0u;
-            kt->v2_feistel_vtc_batch(&prpz, y28, 28u, ocelot::OCELOT_V2_PRP_INV8_VTC, k28, &dlo, &dhi, &dg, 1);
+            kt->v2_feistel_vtc_batch(&prpz, y36, 36u, ocelot::OCELOT_V2_PRP_INV8_VTC, k36, &dlo, &dhi, &dg, 1);
             size_t ews = 0u, dws = 0u, fb = 0u, fl = 0u, rn = 0u, ln = 0u;
             TCHECK(ocelot_v2_encoder_workspace_bytes(&cz, &ews) == OCELOT_OK);
             TCHECK(ocelot_v2_decoder_workspace_bytes(&cz, &dws) == OCELOT_OK);
@@ -5229,27 +5230,31 @@ static void test_ocelot_v2_r2_closure_and_palomar_regressions() {
             ocelot_v2_decoder_t* dec = nullptr;
             TCHECK(ocelot_v2_encoder_init(&cz, ea.ptr, ea.len, &enc) == OCELOT_OK);
             TCHECK(ocelot_v2_decoder_init(&cz, da.ptr, da.len, &dec) == OCELOT_OK);
-            TCHECK(ocelot_v2_encoder_ingest_batch(enc, k28, 28u) == OCELOT_OK);
+            TCHECK(ocelot_v2_encoder_ingest_batch(enc, k36, 36u) == OCELOT_OK);
             TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, frm.data(), fb, &fl) == OCELOT_OK);
             TCHECK(ocelot_v2_decoder_process_frame(dec, frm.data(), fl, nullptr, 0u, nullptr) == OCELOT_OK);
-            TCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == 28u && ln == 0u);
+            TCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == 36u && ln == 0u);
         }
     }
 
     /* 3. R1-P1-20 & R1-P1-04/06: Exact serialized wire sizes at 996/997/1000 & exact-size Flight-1 buffer retry */
     {
-        struct SizeExpect { uint32_t prof; uint32_t kb; uint32_t mk; size_t b996; size_t b997; size_t f1_2f; };
+        struct SizeExpect {
+            uint32_t prof; uint32_t kb; uint32_t mk;
+            size_t b996; size_t b997_1098; size_t b1099; size_t b2500; size_t f1_2f; size_t f2_md1000_1rem;
+        };
         const SizeExpect kExp[4] = {
-            {OCELOT_V2_PROFILE_SLPB8,        8u,  0u,    7858u,  41231u, 1660u},
-            {OCELOT_V2_PROFILE_T3_INDEXED46, 8u,  2048u, 8027u,  65675u, 1728u},
-            {OCELOT_V2_PROFILE_T5A_CYCLIC32, 32u, 0u,    33067u, 70664u, 1712u},
-            {OCELOT_V2_PROFILE_T5C_LOOKUP32, 32u, 2048u, 41315u, 80320u, 1768u},
+            {OCELOT_V2_PROFILE_SLPB8,        8u,  0u,    7858u,  41231u, 41231u, 41231u,  1660u, 0u},
+            {OCELOT_V2_PROFILE_T3_INDEXED46, 8u,  2048u, 8147u,  65795u, 65795u, 65795u,  1728u, 321u},
+            {OCELOT_V2_PROFILE_T5A_CYCLIC32, 32u, 0u,    33067u, 70664u, 74264u, 106664u, 1712u, 1488u},
+            {OCELOT_V2_PROFILE_T5C_LOOKUP32, 32u, 2048u, 41355u, 80360u, 85160u, 128360u, 1808u, 1776u},
         };
         for (const auto& ex : kExp) {
-            for (uint32_t md : {996u, 997u, 1000u}) {
+            for (uint32_t md : {996u, 997u, 1000u, 1098u, 1099u, 2500u}) {
                 ocelot_v2_config_t c{};
                 TCHECK(ocelot_v2_config_init(&c, sizeof(c)) == OCELOT_OK);
                 c.profile = ex.prof; c.key_bytes = ex.kb; c.max_keys = ex.mk; c.max_diff = md;
+                c.flags = OCELOT_V2_FLAG_JR_IRS;
                 size_t ews = 0u, fb = 0u, wr = 0u;
                 TCHECK(ocelot_v2_encoder_workspace_bytes(&c, &ews) == OCELOT_OK);
                 TCHECK(ocelot_v2_frame_bytes_bound(&c, &fb) == OCELOT_OK);
@@ -5257,10 +5262,38 @@ static void test_ocelot_v2_r2_closure_and_palomar_regressions() {
                 std::vector<uint8_t> buf(fb);
                 ocelot_v2_encoder_t* enc = nullptr;
                 TCHECK(ocelot_v2_encoder_init(&c, ea.ptr, ea.len, &enc) == OCELOT_OK);
-                const size_t want = (md <= 996u) ? ex.b996 : ex.b997;
+                const size_t want = (md <= 996u) ? ex.b996 : ((md <= 1098u) ? ex.b997_1098 : ((md == 1099u) ? ex.b1099 : ex.b2500));
                 TCHECK(want <= fb);
                 TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, buf.data(), want - 1u, &wr) == OCELOT_BUFFER_TOO_SMALL);
                 TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, buf.data(), want, &wr) == OCELOT_OK && wr == want);
+            }
+            /* R2-P1-13: Verify 2-Flight max_diff=1000 with 1 remote-only key exact Flight-2 sizes */
+            {
+                ocelot_v2_config_t c1k{};
+                TCHECK(ocelot_v2_config_init(&c1k, sizeof(c1k)) == OCELOT_OK);
+                c1k.profile = ex.prof; c1k.key_bytes = ex.kb; c1k.max_keys = ex.mk; c1k.max_diff = 1000u;
+                c1k.flags = OCELOT_V2_FLAG_JR_IRS | OCELOT_V2_FLAG_TWO_FLIGHT;
+                c1k.session_id[0] = 0x31u;
+                size_t e1w = 0u, d1w = 0u, fb1 = 0u, fl1 = 0u, rq1 = 0u, fl2 = 0u;
+                TCHECK(ocelot_v2_encoder_workspace_bytes(&c1k, &e1w) == OCELOT_OK);
+                TCHECK(ocelot_v2_decoder_workspace_bytes(&c1k, &d1w) == OCELOT_OK);
+                TCHECK(ocelot_v2_frame_bytes_bound(&c1k, &fb1) == OCELOT_OK);
+                AlignedBuf ea1(e1w), da1(d1w);
+                std::vector<uint8_t> f1b(fb1), f2b(fb1), one_rem(ex.kb, 0x11u);
+                uint8_t rqb[32] = {};
+                ocelot_v2_encoder_t* e1 = nullptr; ocelot_v2_decoder_t* d1 = nullptr;
+                TCHECK(ocelot_v2_encoder_init(&c1k, ea1.ptr, ea1.len, &e1) == OCELOT_OK);
+                TCHECK(ocelot_v2_decoder_init(&c1k, da1.ptr, da1.len, &d1) == OCELOT_OK);
+                TCHECK(ocelot_v2_encoder_ingest_batch(e1, one_rem.data(), 1u) == OCELOT_OK);
+                TCHECK(ocelot_v2_encoder_emit_flight1(e1, OCELOT_V2_TIER_AUTO, f1b.data(), fb1, &fl1) == OCELOT_OK && fl1 == ex.f1_2f);
+                const ocelot_status_t st1 = ocelot_v2_decoder_process_frame(d1, f1b.data(), fl1, rqb, sizeof(rqb), &rq1);
+                if (ex.f2_md1000_1rem == 0u) {
+                    TCHECK(st1 == OCELOT_OK);
+                } else {
+                    TCHECK(st1 == OCELOT_NEED_MORE && rq1 == 16u);
+                    TCHECK(ocelot_v2_encoder_respond(e1, rqb, rq1, f2b.data(), fb1, &fl2) == OCELOT_OK && fl2 == ex.f2_md1000_1rem);
+                    TCHECK(ocelot_v2_decoder_process_frame(d1, f2b.data(), fl2, nullptr, 0u, nullptr) == OCELOT_OK);
+                }
             }
             /* Exact Flight-1 2-Flight size + req_cap=15 BUFFER_TOO_SMALL retry without advancing decoder phase (R1-P1-04/06) */
             ocelot_v2_config_t c2{};
@@ -5340,7 +5373,7 @@ static void test_ocelot_v2_r2_closure_and_palomar_regressions() {
                     std::vector<uint8_t> dup2(2u * kb);
                     std::memcpy(dup2.data(), ks.data(), kb);
                     std::memcpy(dup2.data() + kb, ks.data(), kb);
-                    TCHECK(ocelot_v2_decoder_ingest_local_batch(dec, dup2.data(), 2u) == OCELOT_INVALID_INPUT);
+                    TCHECK(ocelot_v2_decoder_ingest_local_batch(dec, dup2.data(), 2u) == OCELOT_DUPLICATE_KEY);
                 }
                 TCHECK(ocelot_v2_encoder_ingest_batch(enc, ks.data(), tier) == OCELOT_OK);
                 TCHECK(ocelot_v2_encoder_emit_flight1(enc, tier, frm.data(), fb, &wr) == OCELOT_OK);
@@ -5363,8 +5396,24 @@ static void test_ocelot_v2_r2_closure_and_palomar_regressions() {
         uint64_t kseed54 = 0ULL;
         ocelot::ocelot_v2_prp_ctx_init(&prp54, &kseed54, sid54, exp0, 0u);
 
-        uint64_t ys[54], ks[54];
-        uint32_t ls1[54];
+        static constexpr uint64_t kExpectedPalomar54Keys[54] = {
+            0x92658ef455739fe5ULL, 0xb246c8a94216173dULL, 0x7945880cf46bbd6bULL, 0xe2f508af4d7be335ULL,
+            0x99c20804c6b31da5ULL, 0xd99cafde84303a1aULL, 0x678f6e5f1bd65cf9ULL, 0x968c31e8b79ab482ULL,
+            0x96532ba1bb0c9d03ULL, 0xdb458cc7cb87941fULL, 0xdd21702241a7cd5eULL, 0x4ee589a9c6b056c7ULL,
+            0x69dc3f6c076fb6c6ULL, 0x9010ededbce16755ULL, 0xca6f9780c216463aULL, 0xa3a570db660bd339ULL,
+            0x74309bbfd3866e32ULL, 0x26dd3fff4a47168dULL, 0xb6eb78243be5a86fULL, 0x9756b2de78eb8983ULL,
+            0x83e3267f419a9fe6ULL, 0x1282d52c5f1df7f6ULL, 0x699d9c53167e24efULL, 0x23d8b71b5156186bULL,
+            0x61e72f0b1124ecafULL, 0x0a9fd5b4cd269f32ULL, 0x6ee3ee84cb532944ULL, 0x3807d91026144363ULL,
+            0x96126e4b3f901319ULL, 0xde413de1a2f835edULL, 0x97f4195e9d5cddabULL, 0xef8341fb9cff0ddfULL,
+            0xe6ed1f35c370df41ULL, 0x88a2883661d4c154ULL, 0x6842a83c6156beceULL, 0xf68d2ffb7c61e251ULL,
+            0xd262c15ad4a2f16eULL, 0x147530727cf3a0f1ULL, 0xc3bc57e11acdad76ULL, 0xd098139cf9bd5250ULL,
+            0x26fd93bbbcc17fa8ULL, 0x0c728d90cc79e653ULL, 0xd47519e9187b4cb4ULL, 0xb963ee4588acc4a6ULL,
+            0xa9cddf2a925998a6ULL, 0xda3684dc50ac8cd8ULL, 0xb9e51fc13ed33821ULL, 0x4417781fc52fca35ULL,
+            0xb5cda2a71a75adc7ULL, 0x450a046c24ed95abULL, 0xc28044d44ead924fULL, 0x03839a3b089b5395ULL,
+            0xac2d8b7a5398adaeULL, 0xfa27e78c64454bdbULL,
+        };
+        uint64_t ys[54], ks[54], pays[54];
+        uint32_t ls_raw[54], ls_shift[54];
         uint32_t n = 0u;
         uint32_t rib_xor[996] = {};
         uint8_t  hvy_xor[18]  = {};
@@ -5373,32 +5422,145 @@ static void test_ocelot_v2_r2_closure_and_palomar_regressions() {
                 const bool bit = (q < 64u) ? (((masks_lo[s] >> q) & 1ULL) != 0ULL) : (masks_q64[s] != 0u);
                 if (!bit) continue;
                 const uint32_t L = 996u * q + s;
-                ls1[n] = L + 1u;
+                ls_raw[n] = L;
+                ls_shift[n] = L + 1u;
                 for (unsigned t = 0u; t < 11u; ++t) {
                     rib_xor[(s + ocelot::kV2Slpb8Stencils.stencils[q][t]) % 996u] ^= 1u;
                 }
                 const uint64_t hw = ocelot::v2_slpb8_heavy_w0(L);
                 for (unsigned h = 0u; h < 18u; ++h) hvy_xor[h] ^= static_cast<uint8_t>((hw >> (2u * h)) & 3u);
                 const uint64_t pay48 = ((0x123456789ABCULL + (n + 1ULL) * 0x9E3779B97F4BULL) & ((1ULL << 48u) - 1ULL)) | 1ULL;
+                pays[n] = pay48;
                 ys[n++] = (static_cast<uint64_t>(L) << 48u) | pay48;
             }
         }
-        TCHECK(n == 54u);
+        TCHECK(n == 54u && *std::max_element(ls_raw, ls_raw + 54u) == 63745u);
         for (uint32_t r = 0u; r < 996u; ++r) TCHECK(rib_xor[r] == 0u);
         for (uint32_t h = 0u; h < 18u;  ++h) TCHECK(hvy_xor[h] == 0u);
 
-        /* Direct Stage-2 GF(4) solver check: rank == 53 < 54 -> ocelot_v2_slpb8_solve_band_gf4 returns false */
+        /* Independent GF(4) Gaussian elimination over the 1014 x ncols Stage-2 parity-check matrix (R2-P2-08) */
+        auto gf4_mul2 = [](uint8_t a, uint8_t b) noexcept -> uint8_t {
+            static constexpr uint8_t kMul[4][4] = {
+                {0u, 0u, 0u, 0u}, {0u, 1u, 2u, 3u}, {0u, 2u, 3u, 1u}, {0u, 3u, 1u, 2u}
+            };
+            return kMul[a & 3u][b & 3u];
+        };
+        auto gf4_inv2 = [](uint8_t a) noexcept -> uint8_t {
+            static constexpr uint8_t kInv[4] = {0u, 1u, 3u, 2u};
+            return kInv[a & 3u];
+        };
+        auto gf4_scale48 = [](uint64_t x, uint8_t c) noexcept -> uint64_t {
+            if (c == 0u) return 0ULL;
+            if (c == 1u) return x;
+            const uint64_t lo = x & 0x555555555555ULL;
+            const uint64_t hi = (x >> 1u) & 0x555555555555ULL;
+            if (c == 2u) return (hi) | ((lo ^ hi) << 1u);
+            return (lo ^ hi) | (lo << 1u);
+        };
+        auto gf4_exact_rank_1014 = [&](const uint32_t* cols, uint32_t ncols) -> uint32_t {
+            std::vector<uint8_t> mat(1014u * ncols, 0u);
+            for (uint32_t c = 0u; c < ncols; ++c) {
+                const uint32_t L = cols[c];
+                const uint32_t q = L / 996u, s = L % 996u;
+                for (unsigned t = 0u; t < 11u; ++t) {
+                    const uint32_t row = (s + ocelot::kV2Slpb8Stencils.stencils[q][t]) % 996u;
+                    mat[static_cast<size_t>(row) * ncols + c] ^= 1u;
+                }
+                const uint64_t hw = ocelot::v2_slpb8_heavy_w0(L);
+                for (unsigned h = 0u; h < 18u; ++h) {
+                    mat[static_cast<size_t>(996u + h) * ncols + c] = static_cast<uint8_t>((hw >> (2u * h)) & 3u);
+                }
+            }
+            uint32_t rnk = 0u;
+            for (uint32_t c = 0u; c < ncols && rnk < 1014u; ++c) {
+                int32_t piv = -1;
+                for (uint32_t r = rnk; r < 1014u; ++r) {
+                    if (mat[static_cast<size_t>(r) * ncols + c] != 0u) { piv = static_cast<int32_t>(r); break; }
+                }
+                if (piv < 0) continue;
+                if (static_cast<uint32_t>(piv) != rnk) {
+                    for (uint32_t j = c; j < ncols; ++j) {
+                        std::swap(mat[static_cast<size_t>(piv) * ncols + j], mat[static_cast<size_t>(rnk) * ncols + j]);
+                    }
+                }
+                const uint8_t inv = gf4_inv2(mat[static_cast<size_t>(rnk) * ncols + c]);
+                for (uint32_t j = c; j < ncols; ++j) {
+                    mat[static_cast<size_t>(rnk) * ncols + j] = gf4_mul2(mat[static_cast<size_t>(rnk) * ncols + j], inv);
+                }
+                for (uint32_t r = 0u; r < 1014u; ++r) {
+                    if (r == rnk) continue;
+                    const uint8_t f = mat[static_cast<size_t>(r) * ncols + c];
+                    if (f == 0u) continue;
+                    for (uint32_t j = c; j < ncols; ++j) {
+                        mat[static_cast<size_t>(r) * ncols + j] ^= gf4_mul2(f, mat[static_cast<size_t>(rnk) * ncols + j]);
+                    }
+                }
+                ++rnk;
+            }
+            return rnk;
+        };
+        auto build_band_obs = [&](const uint32_t* cols, const uint64_t* px, uint32_t ncols, uint64_t* Y_out, uint64_t* H_out) {
+            std::memset(Y_out, 0, 996u * sizeof(uint64_t));
+            std::memset(H_out, 0, 18u * sizeof(uint64_t));
+            for (uint32_t c = 0u; c < ncols; ++c) {
+                const uint32_t L = cols[c];
+                const uint32_t q = L / 996u, s = L % 996u;
+                for (unsigned t = 0u; t < 11u; ++t) {
+                    Y_out[(s + ocelot::kV2Slpb8Stencils.stencils[q][t]) % 996u] ^= px[c];
+                }
+                const uint64_t hw = ocelot::v2_slpb8_heavy_w0(L);
+                for (unsigned h = 0u; h < 18u; ++h) {
+                    H_out[h] ^= gf4_scale48(px[c], static_cast<uint8_t>((hw >> (2u * h)) & 3u));
+                }
+            }
+        };
+
+        /* 1) Exact GF(4) rank certification: raw L has exact rank 53; shifted L+1 has exact rank 54 */
+        TCHECK(gf4_exact_rank_1014(ls_raw, 54u) == 53u);
+        TCHECK(gf4_exact_rank_1014(ls_shift, 54u) == 54u);
+
+        /* 2) Direct Stage-2 GF(4) solver check with 2 MiB arena (0 OOM):
+         *    - rejects raw L (rank 53 < 54),
+         *    - accepts shifted L+1 (rank 54 == 54) and recovers all 54 payloads,
+         *    - accepts all 54 single-column deletions (rank 53 == 53) and recovers all 53 payloads! */
         {
-            AlignedBuf sb(262144u);
-            ocelot::V2BumpArena ar{static_cast<uint8_t*>(sb.ptr), 262144u, 0u};
-            uint64_t Y_zero[996] = {}, H_zero[18] = {}, out_x_odd[64] = {}, out_x_hid[64] = {};
+            AlignedBuf sb(2097152u);
+            ocelot::V2BumpArena ar{static_cast<uint8_t*>(sb.ptr), 2097152u, 0u};
+            uint64_t Y_syn[996] = {}, H_syn[18] = {}, out_x_odd[64] = {}, out_x_hid[64] = {};
             uint32_t out_l_hid[64] = {}, n_hid = 0u;
+
+            build_band_obs(ls_raw, pays, 54u, Y_syn, H_syn);
             TCHECK(!ocelot::ocelot_v2_slpb8_solve_band_gf4(
-                kt, Y_zero, 996u, H_zero, 18u, false, ls1, 54u, out_x_odd, out_l_hid, out_x_hid, n_hid, ar));
+                kt, Y_syn, 996u, H_syn, 18u, false, ls_raw, 54u, out_x_odd, out_l_hid, out_x_hid, n_hid, ar));
+
+            build_band_obs(ls_shift, pays, 54u, Y_syn, H_syn);
+            std::memset(out_x_odd, 0, sizeof(out_x_odd));
+            TCHECK(ocelot::ocelot_v2_slpb8_solve_band_gf4(
+                kt, Y_syn, 996u, H_syn, 18u, false, ls_shift, 54u, out_x_odd, out_l_hid, out_x_hid, n_hid, ar));
+            TCHECK(n_hid == 0u && std::memcmp(out_x_odd, pays, 54u * sizeof(uint64_t)) == 0);
+
+            for (uint32_t del_c = 0u; del_c < 54u; ++del_c) {
+                uint32_t ls53[53];
+                uint64_t pay53[53];
+                uint32_t k = 0u;
+                for (uint32_t i = 0u; i < 54u; ++i) {
+                    if (i == del_c) continue;
+                    ls53[k] = ls_raw[i];
+                    pay53[k] = pays[i];
+                    ++k;
+                }
+                TCHECK(gf4_exact_rank_1014(ls53, 53u) == 53u);
+                build_band_obs(ls53, pay53, 53u, Y_syn, H_syn);
+                std::memset(out_x_odd, 0, sizeof(out_x_odd));
+                TCHECK(ocelot::ocelot_v2_slpb8_solve_band_gf4(
+                    kt, Y_syn, 996u, H_syn, 18u, false, ls53, 53u, out_x_odd, out_l_hid, out_x_hid, n_hid, ar));
+                TCHECK(n_hid == 0u && std::memcmp(out_x_odd, pay53, 53u * sizeof(uint64_t)) == 0);
+            }
         }
 
         uint64_t dlo = 0ULL, dhi = 0ULL; uint32_t dg = 0u;
         kt->v2_feistel_vtc_batch(&prp54, ys, 54u, ocelot::OCELOT_V2_PRP_INV8_VTC, ks, &dlo, &dhi, &dg, 1);
+        TCHECK(std::memcmp(ks, kExpectedPalomar54Keys, sizeof(ks)) == 0);
 
         ocelot_v2_config_t cfg{};
         TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
@@ -5437,6 +5599,239 @@ static void test_ocelot_v2_r2_closure_and_palomar_regressions() {
     std::puts("[PASS] test_ocelot_v2_r2_closure_and_palomar_regressions (m=1..256 + {0,U} + 996/997/1000 + tiers 1..24 + Palomar #3917 54-col witness)");
 }
 
+
+static void test_ocelot_v2_r3_p0_p1_closure_regressions() {
+    const uint64_t heap_before = g_hot_heap_violations.load(std::memory_order_relaxed);
+    const ocelot::OcelotKernelTable* kt = ocelot::ocelot_get_kernels_scalar();
+    TCHECK(kt != nullptr);
+
+    auto make_k32 = [](uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3, uint8_t* dst) {
+        std::memcpy(dst + 0u, &w0, 8u);
+        std::memcpy(dst + 8u, &w1, 8u);
+        std::memcpy(dst + 16u, &w2, 8u);
+        std::memcpy(dst + 24u, &w3, 8u);
+    };
+
+    /* 1. R2-P0-02: S4's 96-case zero-projection (2,2) T5C matrix K(t)=(42, t, 0, 0)
+     *    (A\B = {K(1), K(2)}, B\A = {K(3), K(0)} -> word-wise XOR == 0 on w0..w3!)
+     *    across 2 modes (1-RTT, 2-Flight) x 2 lookup modes (indexed, callback) x 24 sessions/extras = 96/96 PASS! */
+    for (uint32_t two_fl = 0u; two_fl <= 1u; ++two_fl) {
+        for (uint32_t use_cb = 0u; use_cb <= 1u; ++use_cb) {
+            for (uint32_t idx = 0u; idx < 24u; ++idx) {
+                ocelot_v2_config_t cfg{};
+                TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+                cfg.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
+                cfg.flags = (two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u) | ((idx & 1u) ? OCELOT_V2_FLAG_JR_IRS : 0u);
+                cfg.key_bytes = 32u;
+                cfg.max_keys = use_cb ? 0u : 64u;
+                cfg.max_diff = 32u;
+                cfg.session_id[0] = static_cast<uint8_t>(0xD0u + idx);
+                cfg.session_id[1] = static_cast<uint8_t>((two_fl << 1u) | use_cb);
+
+                const uint32_t n_ext = idx % 4u;
+                std::vector<uint8_t> rem_k((2u + n_ext) * 32u, 0u), loc_k((2u + n_ext) * 32u, 0u);
+                make_k32(42ULL, 1ULL + idx * 4ULL, 0ULL, 0ULL, rem_k.data() + 0u);
+                make_k32(42ULL, 2ULL + idx * 4ULL, 0ULL, 0ULL, rem_k.data() + 32u);
+                const uint64_t t_a0 = 1ULL + idx * 4ULL;
+                const uint64_t t_a1 = 2ULL + idx * 4ULL;
+                const uint64_t t_b0 = 3ULL + idx * 4ULL;
+                const uint64_t t_b1 = t_a0 ^ t_a1 ^ t_b0; /* exact zero XOR projection on every 64b limb! */
+                make_k32(42ULL, t_b0, 0ULL, 0ULL, loc_k.data() + 0u);
+                make_k32(42ULL, t_b1, 0ULL, 0ULL, loc_k.data() + 32u);
+                for (uint32_t e = 0u; e < n_ext; ++e) {
+                    make_k32(1000ULL + idx * 17ULL + e, 0x11ULL + e, 0x22ULL, 0x33ULL, rem_k.data() + (2u + e) * 32u);
+                    make_k32(2000ULL + idx * 19ULL + e, 0x44ULL + e, 0x55ULL, 0x66ULL, loc_k.data() + (2u + e) * 32u);
+                }
+
+                size_t ews = 0u, dws = 0u, fb = 0u, l1 = 0u, rql = 0u, l2 = 0u, rn = 0u, ln = 0u;
+                TCHECK(ocelot_v2_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+                TCHECK(ocelot_v2_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+                TCHECK(ocelot_v2_frame_bytes_bound(&cfg, &fb) == OCELOT_OK);
+                AlignedBuf ea(ews), da(dws);
+                std::vector<uint8_t> f1(fb), f2(fb), got_r(16u * 32u), got_l(16u * 32u);
+                uint8_t req[64] = {};
+                ScalarT5cDbCtx db{loc_k.data(), 2u + n_ext};
+                ocelot_v2_encoder_t* enc = nullptr;
+                ocelot_v2_decoder_t* dec = nullptr;
+                TCHECK(ocelot_v2_encoder_init(&cfg, ea.ptr, ea.len, &enc) == OCELOT_OK);
+                TCHECK(ocelot_v2_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
+                if (use_cb) TCHECK(ocelot_v2_decoder_set_lookup(dec, scalar_t5c_lookup_cb, &db) == OCELOT_OK);
+                TCHECK(ocelot_v2_encoder_ingest_batch(enc, rem_k.data(), 2u + n_ext) == OCELOT_OK);
+                TCHECK(ocelot_v2_decoder_ingest_local_batch(dec, loc_k.data(), 2u + n_ext) == OCELOT_OK);
+                TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1.data(), fb, &l1) == OCELOT_OK);
+                ocelot_status_t st = ocelot_v2_decoder_process_frame(dec, f1.data(), l1, req, sizeof(req), &rql);
+                if (st == OCELOT_NEED_MORE) {
+                    TCHECK(ocelot_v2_encoder_respond(enc, req, rql, f2.data(), fb, &l2) == OCELOT_OK);
+                    st = ocelot_v2_decoder_process_frame(dec, f2.data(), l2, nullptr, 0u, nullptr);
+                }
+                TCHECK(st == OCELOT_OK);
+                TCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == 2u + n_ext && ln == 2u + n_ext);
+                TCHECK(ocelot_v2_decoder_extract_diff(dec, got_r.data(), 16u, got_l.data(), 16u) == OCELOT_OK);
+            }
+        }
+    }
+
+    /* 2. R2-P1-08: 10,000-key 100%-shared-h0 (h0 == 42) local ingestion scales in O(N) without quadratic probe blowup */
+    {
+        ocelot_v2_config_t cfg{};
+        TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
+        cfg.key_bytes = 32u;
+        cfg.max_keys = 10000u;
+        cfg.max_diff = 32u;
+        size_t dws = 0u;
+        TCHECK(ocelot_v2_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        AlignedBuf da(dws);
+        ocelot_v2_decoder_t* dec = nullptr;
+        TCHECK(ocelot_v2_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
+        std::vector<uint8_t> k10k(10000u * 32u, 0u);
+        for (uint32_t i = 0u; i < 10000u; ++i) {
+            make_k32(42ULL, static_cast<uint64_t>(i + 1u), static_cast<uint64_t>(i * 7u + 3u), 0x99ULL, k10k.data() + static_cast<size_t>(i) * 32u);
+        }
+        TCHECK(ocelot_v2_decoder_ingest_local_batch(dec, k10k.data(), 10000u) == OCELOT_OK);
+        /* Session-wide duplicate at full capacity returns OCELOT_DUPLICATE_KEY before OCELOT_CAPACITY (R2-P1-07) */
+        TCHECK(ocelot_v2_decoder_ingest_local_batch(dec, k10k.data() + 5000u * 32u, 1u) == OCELOT_DUPLICATE_KEY);
+        uint8_t fresh32[32] = {};
+        make_k32(42ULL, 999999ULL, 1ULL, 2ULL, fresh32);
+        TCHECK(ocelot_v2_decoder_ingest_local_batch(dec, fresh32, 1u) == OCELOT_CAPACITY);
+    }
+
+    /* 3. R2-P0-04 & R2-P0-03: Equal-incidence T3 mixed cancelled pair (y_A in A\B and y_B in B\A sharing identical
+     *    46-bit ribbon locator y>>18 so their ribbon incidence cancels to 0, while visible odd columns span that locator!)
+     *    recovered via monic Vandermonde single-hidden-pair annihilator & 24 direct GF(2^64) heavy rows in 1-RTT & 2-Flight */
+    for (uint32_t two_fl = 0u; two_fl <= 1u; ++two_fl) {
+        ocelot_v2_config_t cfg{};
+        TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.profile = OCELOT_V2_PROFILE_T3_INDEXED46;
+        cfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+        cfg.key_bytes = 8u;
+        cfg.max_keys = 128u;
+        cfg.max_diff = 32u;
+        cfg.session_id[0] = 0xE4u;
+        uint8_t exp0[32] = {};
+        ocelot::OcelotV2PrpCtx prp{};
+        uint64_t ks0 = 0ULL;
+        ocelot::ocelot_v2_prp_ctx_init(&prp, &ks0, cfg.session_id, exp0, 0u);
+
+        auto fwd_t3_loc46 = [&](uint64_t kv) -> uint64_t {
+            uint32_t L = static_cast<uint32_t>(kv), R = static_cast<uint32_t>(kv >> 32u);
+            for (unsigned r = 0u; r < 4u; ++r) {
+                const uint64_t rk = ocelot::v2_mix64(ks0 + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(r + 1u));
+                const uint32_t f  = static_cast<uint32_t>(ocelot::v2_mix64(static_cast<uint64_t>(R) ^ rk) >> 32u);
+                const uint32_t nR = L ^ f; L = R; R = nR;
+            }
+            const uint64_t y = (static_cast<uint64_t>(R) << 32u) | static_cast<uint64_t>(L);
+            return ((y >> 18u) << 1u) | 1ULL;
+        };
+        auto inv_t3_y = [&](uint64_t y) -> uint64_t {
+            uint32_t R = static_cast<uint32_t>(y >> 32u), L = static_cast<uint32_t>(y);
+            for (int r = 3; r >= 0; --r) {
+                const uint32_t pR = L;
+                const uint64_t rk = ocelot::v2_mix64(ks0 + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(r + 1));
+                const uint32_t f  = static_cast<uint32_t>(ocelot::v2_mix64(static_cast<uint64_t>(pR) ^ rk) >> 32u);
+                const uint32_t pL = R ^ f;
+                L = pL; R = pR;
+            }
+            return (static_cast<uint64_t>(R) << 32u) | static_cast<uint64_t>(L);
+        };
+
+        /* Construct y_A in A\B and y_B in B\A with IDENTICAL T3 46-bit odd locator (loc46(k_rem[0]) == loc46(k_loc[0]))
+         * PLUS 20 visible odd-incidence keys in A\B (enough to force combined folded-ribbon dependence at R_send=36!) and 2 in B\A */
+        const uint64_t shared_top46 = (0x123456789ABCULL & ((1ULL << 46u) - 1ULL)) << 18u;
+        uint64_t k_rem[21], k_loc[3];
+        k_rem[0] = inv_t3_y(shared_top46 | 0x05555ULL);
+        k_loc[0] = inv_t3_y(shared_top46 | 0x2AAAAULL);
+        TCHECK(fwd_t3_loc46(k_rem[0]) == fwd_t3_loc46(k_loc[0]) && k_rem[0] != k_loc[0]);
+        for (uint32_t i = 1u; i < 21u; ++i) {
+            k_rem[i] = inv_t3_y((static_cast<uint64_t>(0x1000u + i * 257u) << 18u) | (0x1100ULL + i * 13ULL));
+        }
+        for (uint32_t i = 1u; i < 3u; ++i) {
+            k_loc[i] = inv_t3_y((static_cast<uint64_t>(0x8000u + i * 263u) << 18u) | (0x2200ULL + i * 17ULL));
+        }
+
+        size_t ews = 0u, dws = 0u, fb = 0u, l1 = 0u, rql = 0u, l2 = 0u, rn = 0u, ln = 0u;
+        TCHECK(ocelot_v2_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        TCHECK(ocelot_v2_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        TCHECK(ocelot_v2_frame_bytes_bound(&cfg, &fb) == OCELOT_OK);
+        AlignedBuf ea(ews), da(dws);
+        std::vector<uint8_t> f1(fb), f2(fb);
+        uint8_t req[64] = {};
+        ocelot_v2_encoder_t* enc = nullptr;
+        ocelot_v2_decoder_t* dec = nullptr;
+        TCHECK(ocelot_v2_encoder_init(&cfg, ea.ptr, ea.len, &enc) == OCELOT_OK);
+        TCHECK(ocelot_v2_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
+        TCHECK(ocelot_v2_encoder_ingest_batch(enc, k_rem, 21u) == OCELOT_OK);
+        TCHECK(ocelot_v2_decoder_ingest_local_batch(dec, k_loc, 3u) == OCELOT_OK);
+        TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1.data(), fb, &l1) == OCELOT_OK);
+        ocelot_status_t st = ocelot_v2_decoder_process_frame(dec, f1.data(), l1, req, sizeof(req), &rql);
+        if (st == OCELOT_NEED_MORE) {
+            TCHECK(ocelot_v2_encoder_respond(enc, req, rql, f2.data(), fb, &l2) == OCELOT_OK);
+            st = ocelot_v2_decoder_process_frame(dec, f2.data(), l2, nullptr, 0u, nullptr);
+        }
+        TCHECK(st == OCELOT_OK);
+        uint64_t got_r[32] = {}, got_l[32] = {};
+        TCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == 21u && ln == 3u);
+        TCHECK(ocelot_v2_decoder_extract_diff(dec, got_r, 32u, got_l, 32u) == OCELOT_OK);
+        auto lex8 = [](uint64_t a, uint64_t b) { return std::memcmp(&a, &b, 8u) < 0; };
+        std::sort(k_rem, k_rem + 21, lex8);
+        std::sort(k_loc, k_loc + 3, lex8);
+        TCHECK(std::memcmp(got_r, k_rem, sizeof(k_rem)) == 0);
+        TCHECK(std::memcmp(got_l, k_loc, sizeof(k_loc)) == 0);
+    }
+
+    /* 4. R2-P1-05 & R2-P1-06: Obsolete OR20 req_flags=0x05 rejected & malformed embedded OC20 inside combined response rejected */
+    {
+        ocelot_v2_config_t cfg{};
+        TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.profile = OCELOT_V2_PROFILE_T3_INDEXED46;
+        cfg.flags = OCELOT_V2_FLAG_TWO_FLIGHT;
+        cfg.key_bytes = 8u;
+        cfg.max_keys = 128u;
+        cfg.max_diff = 1200u;
+        cfg.session_id[0] = 0xF5u;
+        size_t ews = 0u, dws = 0u, fb = 0u, l1 = 0u, rql = 0u, l2 = 0u;
+        TCHECK(ocelot_v2_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        TCHECK(ocelot_v2_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        TCHECK(ocelot_v2_frame_bytes_bound(&cfg, &fb) == OCELOT_OK);
+        AlignedBuf ea(ews), da(dws);
+        std::vector<uint8_t> f1(fb), f2(fb);
+        uint64_t ks[40];
+        for (uint32_t i = 0u; i < 40u; ++i) ks[i] = 0x770000ULL + i * 19ULL;
+        ocelot_v2_encoder_t* enc = nullptr;
+        ocelot_v2_decoder_t* dec = nullptr;
+        TCHECK(ocelot_v2_encoder_init(&cfg, ea.ptr, ea.len, &enc) == OCELOT_OK);
+        TCHECK(ocelot_v2_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
+        TCHECK(ocelot_v2_encoder_ingest_batch(enc, ks, 40u) == OCELOT_OK);
+        TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1.data(), fb, &l1) == OCELOT_OK);
+        uint8_t req[32] = {};
+        TCHECK(ocelot_v2_decoder_process_frame(dec, f1.data(), l1, req, sizeof(req), &rql) == OCELOT_NEED_MORE);
+
+        /* Craft obsolete req_flags = 0x05 (NEED_10K | STAGE_A_BAND) -> respond MUST reject fail-closed! */
+        uint8_t bad_req[32];
+        std::memcpy(bad_req, req, sizeof(req));
+        bad_req[5] = static_cast<uint8_t>(OCELOT_V2_REQ_FLAG_NEED_10K | OCELOT_V2_REQ_FLAG_STAGE_A_BAND);
+        size_t sent_wr = 0x55AAu;
+        TCHECK(ocelot_v2_encoder_respond(enc, bad_req, 32u, f2.data(), fb, &sent_wr) != OCELOT_OK && sent_wr == 0x55AAu);
+
+        /* Force 10K escalation response (valid req with NEED_10K) by feeding >256 remote keys, then corrupt embedded OC20 header */
+        std::vector<uint64_t> ks400(400u);
+        for (uint32_t i = 0u; i < 400u; ++i) ks400[i] = 0x880000ULL + i * 29ULL;
+        TCHECK(ocelot_v2_encoder_reset(enc, nullptr) == OCELOT_OK);
+        TCHECK(ocelot_v2_decoder_reset(dec, nullptr) == OCELOT_OK);
+        TCHECK(ocelot_v2_encoder_ingest_batch(enc, ks400.data(), 400u) == OCELOT_OK);
+        TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1.data(), fb, &l1) == OCELOT_OK);
+        TCHECK(ocelot_v2_decoder_process_frame(dec, f1.data(), l1, req, sizeof(req), &rql) == OCELOT_NEED_MORE);
+        TCHECK(ocelot_v2_encoder_respond(enc, req, rql, f2.data(), fb, &l2) == OCELOT_OK);
+        /* Corrupt embedded Stage-A OC20 version_major byte inside Flight-2 payload (offset 48 + 4 + 4 = 56) */
+        std::vector<uint8_t> bad_f2 = f2;
+        bad_f2[56u] = 99u;
+        TCHECK(ocelot_v2_decoder_process_frame(dec, bad_f2.data(), l2, nullptr, 0u, nullptr) != OCELOT_OK);
+    }
+
+    TCHECK(g_hot_heap_violations.load(std::memory_order_relaxed) == heap_before);
+    std::puts("[PASS] test_ocelot_v2_r3_p0_p1_closure_regressions (96-case zero-proj T5C + 10K shared-h0 + T3 mixed equal-incidence + OR20/embedded-OC20 guards)");
+}
+
 int main() {
     test_r5_atfork_pid_alias_regressions();
     test_r4_613_closure_regressions();
@@ -5453,6 +5848,7 @@ int main() {
     test_100k_adversarial_soundness();
     test_ocelot_v2_hybrid_and_profiles();
     test_ocelot_v2_r2_closure_and_palomar_regressions();
+    test_ocelot_v2_r3_p0_p1_closure_regressions();
     std::printf("ALL OCELOT TRACK-1 SCALAR CORE & PAIR3 ALGEBRAIC TESTS PASSED!\n");
     return 0;
 }

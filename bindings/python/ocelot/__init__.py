@@ -1,7 +1,8 @@
-"""Safe Python bindings for catid/ocelot (OCELOT_1.0 + OCELOT_2.0, all 51 C99 exports)."""
+"""Safe Python bindings for catid/ocelot (OCELOT_1.0 + OCELOT_2.0, all 59 C99 exports)."""
 import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
+import itertools
 import sys
 from typing import Callable, Optional, Sequence, Tuple
 
@@ -15,9 +16,11 @@ except ImportError as _exc:
     ) from _exc
 from ._ffi import (
     EXPORTS_20_V2,
+    EXPORTS_28_V2,
     EXPORTS_30,
     EXPORTS_31,
     EXPORTS_51,
+    EXPORTS_59,
     OCELOT_V2_API_VERSION,
     OCELOT_V2_FLAG_JR_IRS,
     OCELOT_V2_FLAG_TWO_FLIGHT,
@@ -28,6 +31,7 @@ from ._ffi import (
     OCELOT_V2_FLIGHT_STAGE_B,
     OCELOT_V2_MAX_DIFF_10K,
     OCELOT_V2_MAX_DIFF_SMALL,
+    OCELOT_V2_LOOKUP_ERROR,
     OCELOT_V2_TIER_AUTO,
     OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY,
     OCELOT_V2_WIRE_FLAG_JR_IRS,
@@ -154,6 +158,7 @@ _FN_ENC_INGEST_MT: int = _fn_addr(_ffi.lib.ocelot_encoder_ingest_batch_mt)
 _FN_ENC_ADD_KEY: int = _fn_addr(_ffi.lib.ocelot_encoder_add_key)
 _FN_ENC_REMOVE_KEY: int = _fn_addr(_ffi.lib.ocelot_encoder_remove_key)
 _FN_DEC_INGEST_LOCAL: int = _fn_addr(_ffi.lib.ocelot_decoder_ingest_local_batch)
+_FN_DEC_INGEST_LOCAL_MT: int = _fn_addr(_ffi.lib.ocelot_decoder_ingest_local_batch_mt)
 _FN_DEC_INGEST_FRAME: int = _fn_addr(_ffi.lib.ocelot_decoder_ingest_remote_frame)
 _FN_WIRE_HDR_DECODE: int = _fn_addr(_ffi.lib.ocelot_wire_header_decode)
 
@@ -184,6 +189,20 @@ def recommended_max_diff(set_cardinality: int, key_bytes: int, profile: Profile)
 
 def workspace_alignment() -> int:
     return int(_ffi.lib.ocelot_workspace_alignment())
+
+
+def burst_interleave32_frame(slot_idx: int) -> int:
+    return int(_ffi.lib.ocelot_burst_interleave32_frame(_u32(slot_idx, 'slot_idx')))
+
+
+def schedule_tx_frame(tx_slot: int, anchor_dup_slot: int, use_interleave32: bool = False) -> int:
+    return int(
+        _ffi.lib.ocelot_schedule_tx_frame(
+            _u32(tx_slot, 'tx_slot'),
+            _u32(anchor_dup_slot, 'anchor_dup_slot'),
+            1 if use_interleave32 else 0,
+        )
+    )
 
 
 def frame_bytes_bound(profile: Profile, flags: int, cell_start: int, cell_count: int) -> int:
@@ -298,6 +317,13 @@ class Config:
         _check(_ffi.lib.ocelot_encoder_mt_scratch_bytes(ctypes.byref(raw), n_thr, ctypes.byref(out)))
         return int(out.value)
 
+    def decoder_mt_scratch_bytes(self, num_threads: int) -> int:
+        n_thr = _u32(num_threads, 'num_threads')
+        raw = self._to_c()
+        out = ctypes.c_size_t(0)
+        _check(_ffi.lib.ocelot_decoder_mt_scratch_bytes(ctypes.byref(raw), n_thr, ctypes.byref(out)))
+        return int(out.value)
+
     def decoder_workspace_bytes(self) -> int:
         raw = self._to_c()
         out = ctypes.c_size_t(0)
@@ -394,6 +420,16 @@ class MtScratch:
             raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
         total = config.encoder_mt_scratch_bytes(n_thr)
         self._native = _py_mt.NativeScratch(total, workspace_alignment(), n_thr, _fail_after)
+
+    @classmethod
+    def for_decoder(cls, config: Config, max_threads: int) -> 'MtScratch':
+        n_thr = _u32(max_threads, 'max_threads')
+        if n_thr < 1:
+            raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
+        total = config.decoder_mt_scratch_bytes(n_thr)
+        obj = cls.__new__(cls)
+        obj._native = _py_mt.NativeScratch(total, workspace_alignment(), n_thr, -1)
+        return obj
 
     @property
     def max_threads(self) -> int:
@@ -764,6 +800,10 @@ class Decoder:
             native.close()
         finally:
             if native.is_closed:
+                dms = getattr(self, '_dec_mt_scratch', None)
+                self._dec_mt_scratch = None
+                if dms is not None:
+                    dms.close()
                 self._arena = None
                 self._handle = None
                 self._handle_addr = 0
@@ -983,8 +1023,137 @@ class Decoder:
                 key_bytes=kb,
             )
 
+    def has_anchor(self) -> bool:
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        with native:
+            self._ensure_open_locked()
+            return bool(_ffi.lib.ocelot_decoder_has_anchor(self._handle) != 0)
+
+    def contiguous_prefix_cells(self) -> int:
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        with native:
+            self._ensure_open_locked()
+            return int(_ffi.lib.ocelot_decoder_contiguous_prefix_cells(self._handle))
+
+    def ingest_local_batch_mt_with_scratch(self, keys, num_threads: int, scratch: MtScratch) -> None:
+        if not isinstance(scratch, MtScratch):
+            raise TypeError("scratch must be an MtScratch instance")
+        n_thr = _u32(num_threads, "num_threads")
+        if n_thr < 1:
+            raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        with native:
+            cfg = self._ensure_open_locked()
+            if cfg.max_keys != 0:
+                raise OcelotError(_ffi.OCELOT_UNSUPPORTED_FLAGS)
+            raw = cfg.to_c()
+            u2 = ctypes.c_size_t(0)
+            _check(_ffi.lib.ocelot_decoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(u2)))
+            unit_bytes = int(u2.value)
+        st = _py_mt.dec_ingest_local_batch_mt_fast(
+            _FN_DEC_INGEST_LOCAL,
+            _FN_DEC_INGEST_LOCAL_MT,
+            native,
+            keys,
+            n_thr,
+            scratch._native,
+            unit_bytes,
+        )
+        if st != 0:
+            raise OcelotError(st)
+
+    def ingest_local_batch_mt(self, keys, num_threads: int = 4) -> None:
+        n_thr = _u32(num_threads, "num_threads")
+        if n_thr < 1:
+            raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        with native:
+            cfg = self._ensure_open_locked()
+            if cfg.max_keys != 0:
+                raise OcelotError(_ffi.OCELOT_UNSUPPORTED_FLAGS)
+            tmp_cfg = Config(
+                profile=cfg.profile,
+                key_bytes=cfg.key_bytes,
+                max_keys=cfg.max_keys,
+                max_cells=cfg.max_cells,
+                max_diff=cfg.max_diff,
+                flags=cfg.flags,
+                isa_override=cfg.isa_override,
+                session_id=cfg.session_id,
+                channel_exporter=cfg.channel_exporter,
+                remote_commitment=cfg.remote_commitment,
+            )
+        mv = memoryview(keys)
+        cnt = mv.nbytes // tmp_cfg.key_bytes if tmp_cfg.key_bytes > 0 and mv.nbytes % tmp_cfg.key_bytes == 0 else -1
+        mv.release()
+        if cnt < 0:
+            raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
+        if n_thr <= 1 or cnt < 131072:
+            self.ingest_local_batch(keys)
+            return
+        ms = getattr(self, "_dec_mt_scratch", None)
+        need = tmp_cfg.decoder_mt_scratch_bytes(n_thr)
+        if ms is None or ms.byte_len < need or ms.max_threads < n_thr:
+            if ms is not None:
+                self._dec_mt_scratch = None
+                ms.close()
+            ms = MtScratch.for_decoder(tmp_cfg, n_thr)
+            self._dec_mt_scratch = ms
+        self.ingest_local_batch_mt_with_scratch(keys, n_thr, ms)
+
+    def set_peel_gate(self, threshold_x100: int) -> None:
+        thr = _u32(threshold_x100, "threshold_x100")
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        with native:
+            self._ensure_open_locked()
+            if not native.begin_mutation():
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            try:
+                _check(_ffi.lib.ocelot_decoder_set_peel_gate(self._handle, thr))
+            finally:
+                native.end_mutation()
+
+    def step_peel_gated(self, pop_budget: int = 0xFFFFFFFF, force_final_peel: bool = False) -> DecodeProgress:
+        budget = _u32(pop_budget, "pop_budget")
+        ff = 1 if force_final_peel else 0
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        with native:
+            self._ensure_open_locked()
+            if not native.begin_mutation():
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            try:
+                st = _ffi.lib.ocelot_decoder_step_peel_gated(self._handle, budget, ff)
+            finally:
+                native.end_mutation()
+            if st == _ffi.OCELOT_OK:
+                return DecodeProgress.SOLVED
+            if st == _ffi.OCELOT_MORE_WORK:
+                return DecodeProgress.MORE_WORK
+            if st == _ffi.OCELOT_STALLED:
+                return DecodeProgress.STALLED
+            if st in (_ffi.OCELOT_NEED_MORE, _ffi.OCELOT_INCOMPLETE):
+                return DecodeProgress.NEED_MORE
+            raise OcelotError(st)
 
 
+
+_FN_V2_ENC_INIT: int = _fn_addr(_ffi.lib.ocelot_v2_encoder_init)
+_FN_V2_ENC_RESET: int = _fn_addr(_ffi.lib.ocelot_v2_encoder_reset)
+_FN_V2_ENC_MT_BYTES: int = _fn_addr(_ffi.lib.ocelot_v2_encoder_mt_scratch_bytes)
+_FN_V2_DEC_INIT: int = _fn_addr(_ffi.lib.ocelot_v2_decoder_init)
+_FN_V2_DEC_RESET: int = _fn_addr(_ffi.lib.ocelot_v2_decoder_reset)
 _FN_V2_ENC_INGEST_ST: int = _fn_addr(_ffi.lib.ocelot_v2_encoder_ingest_batch)
 _FN_V2_ENC_INGEST_MT: int = _fn_addr(_ffi.lib.ocelot_v2_encoder_ingest_batch_mt)
 _FN_V2_DEC_INGEST_LOCAL: int = _fn_addr(_ffi.lib.ocelot_v2_decoder_ingest_local_batch)
@@ -1208,6 +1377,7 @@ class V2Encoder:
             _check(_ffi.lib.ocelot_v2_encoder_init(ctypes.byref(raw), arena_ptr, self._ws_bytes, ctypes.byref(handle)))
             handle_addr = int(handle.value)
             native.set_state(handle_addr, frozen.key_bytes, self._mt_unit_bytes)
+            native.set_v2_config(memoryview(raw).cast("B"))
             self._handle = handle
             self._handle_addr = handle_addr
             self._cfg = frozen
@@ -1315,38 +1485,73 @@ class V2Encoder:
         if native is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
-            self._ensure_open_locked()
-            if not native.begin_mutation():
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            native_mutated = False
+            rst_epoch = 0
             committed = False
             try:
+                rst_epoch = native.begin_reset()
+                if rst_epoch == 0:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                fork_inv = native.is_fork_invalidated
+                poisoned = native.is_poisoned
+                if (fork_inv or poisoned) and config is None:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                if (not fork_inv and not poisoned and (not native.is_open or self._cfg is None)) or self._handle is None or self._handle_addr == 0:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                reinit = bool(fork_inv)
                 if config is None:
-                    _check(_ffi.lib.ocelot_v2_encoder_reset(self._handle, None))
-                    committed = True
+                    raw_arg = None
+                    frozen = self._cfg
+                    new_fb = self._frame_bound
+                    new_mt_u = self._mt_unit_bytes
+                    raw_addr = 0
                 else:
                     frozen = config._freeze()
                     raw = frozen.to_c()
+                    ws = ctypes.c_size_t(0)
                     fb = ctypes.c_size_t(0)
                     mt_u = ctypes.c_size_t(0)
+                    _check(_ffi.lib.ocelot_v2_encoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
                     _check(_ffi.lib.ocelot_v2_frame_bytes_bound(ctypes.byref(raw), ctypes.byref(fb)))
                     _check(_ffi.lib.ocelot_v2_encoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_u)))
-                    _check(_ffi.lib.ocelot_v2_encoder_reset(self._handle, ctypes.byref(raw)))
-                    native_mutated = True
-                    new_mt_u = int(mt_u.value)
+                    if reinit:
+                        raw_addr = native.raw_addr
+                        if raw_addr == 0 or int(ws.value) > self._ws_bytes:
+                            raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
+                    else:
+                        raw_addr = 0
                     new_fb = int(fb.value)
-                    native.set_state(self._handle_addr, frozen.key_bytes, new_mt_u)
-                    self._cfg = frozen
-                    self._frame_bound = new_fb
-                    self._mt_unit_bytes = new_mt_u
-                    committed = True
-            except BaseException:
-                if native_mutated and not committed:
-                    self._cfg = None
-                    native.set_poisoned(True)
-                raise
+                    new_mt_u = int(mt_u.value)
+                    raw_arg = memoryview(raw).cast("B")
+
+                st, new_handle_addr, exec_epoch = native.exec_v2_reset(
+                    False,
+                    reinit,
+                    _FN_V2_ENC_INIT if reinit else _FN_V2_ENC_RESET,
+                    raw_arg,
+                    frozen.key_bytes if frozen is not None else 0,
+                    new_mt_u,
+                )
+                if exec_epoch != 0:
+                    rst_epoch = exec_epoch
+                if st != _ffi.OCELOT_OK:
+                    raise OcelotError(st)
+                if reinit:
+                    self._arena = ctypes.c_void_p(raw_addr)
+                    self._handle = ctypes.c_void_p(new_handle_addr)
+                    self._handle_addr = int(new_handle_addr)
+                self._cfg = frozen
+                self._frame_bound = new_fb
+                self._mt_unit_bytes = new_mt_u
+                if not native.commit_reset(rst_epoch):
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                committed = True
             finally:
-                native.end_mutation()
+                if not committed and rst_epoch != 0:
+                    try:
+                        if native.abort_reset(rst_epoch):
+                            self._cfg = None
+                    finally:
+                        native.release_reset(rst_epoch)
 
     def ingest_batch(self, keys) -> None:
         st = _py_mt.v2_enc_ingest_batch_fast(_FN_V2_ENC_INGEST_ST, self._native, keys)
@@ -1362,18 +1567,15 @@ class V2Encoder:
         native = self._native
         if native is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
-        with native:
-            cfg = self._ensure_open_locked()
-            need_bytes = self._exact_mt_scratch_bytes_locked(cfg, n_thr)
         st = _py_mt.v2_enc_ingest_batch_mt_fast(
             _FN_V2_ENC_INGEST_ST,
             _FN_V2_ENC_INGEST_MT,
+            _FN_V2_ENC_MT_BYTES,
             native,
             keys,
             n_thr,
             scratch._native,
             0,
-            need_bytes,
         )
         if st != 0:
             raise OcelotError(st)
@@ -1385,21 +1587,18 @@ class V2Encoder:
         native = self._native
         if native is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
-        with native:
-            cfg = self._ensure_open_locked()
-            need_bytes = self._exact_mt_scratch_bytes_locked(cfg, n_thr)
         retries = 0
         while True:
             scratch = self._mt_scratch
             st = _py_mt.v2_enc_ingest_batch_mt_fast(
                 _FN_V2_ENC_INGEST_ST,
                 _FN_V2_ENC_INGEST_MT,
+                _FN_V2_ENC_MT_BYTES,
                 native,
                 keys,
                 n_thr,
                 scratch._native if scratch is not None else None,
                 1,
-                need_bytes,
             )
             if st >= 0:
                 if st != 0:
@@ -1490,7 +1689,8 @@ class V2Decoder:
         self._cfg: Optional[_FrozenV2Config] = None
         self._lookup_fn: Optional[Callable[[int], Sequence[bytes]]] = None
         self._lookup_exc: Optional[BaseException] = None
-        self._v2_busy: bool = False
+        self._poisoned_dereg: bool = False
+        self._retained_dereg_cb = None
 
         frozen = config._freeze()
         raw = frozen.to_c()
@@ -1505,7 +1705,8 @@ class V2Decoder:
         try:
             _check(_ffi.lib.ocelot_v2_decoder_init(ctypes.byref(raw), arena_ptr, self._ws_bytes, ctypes.byref(handle)))
             handle_addr = int(handle.value)
-            native.set_state(handle_addr, frozen.key_bytes, 0)
+            native.set_state(handle_addr, frozen.key_bytes, self._ws_bytes)
+            native.set_v2_config(memoryview(raw).cast("B"))
             self._handle = handle
             self._handle_addr = handle_addr
             self._cfg = frozen
@@ -1525,12 +1726,18 @@ class V2Decoder:
     def __reduce_ex__(self, _protocol):
         raise TypeError("V2Decoder cannot be pickled")
 
-    def close(self) -> None:
-        if getattr(self, "_v2_busy", False):
+    def _reject_if_busy_nonblocking(self):
+        native = getattr(self, "_native", None)
+        if native is None or native.v2_busy or getattr(self, "_poisoned_dereg", False):
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        return native
+
+    def close(self) -> None:
         native = getattr(self, "_native", None)
         if native is None:
             return
+        if native.v2_busy:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
         try:
             native.close()
         finally:
@@ -1558,8 +1765,9 @@ class V2Decoder:
 
     def _ensure_open_locked(self) -> _FrozenV2Config:
         if (
-            self._v2_busy
-            or self._native is None
+            self._native is None
+            or self._native.v2_busy
+            or self._poisoned_dereg
             or not self._native.is_open
             or self._handle is None
             or self._handle_addr == 0
@@ -1571,9 +1779,7 @@ class V2Decoder:
     def set_lookup(self, lookup_fn: Optional[Callable[[int], Sequence[bytes]]]) -> None:
         if lookup_fn is not None and not callable(lookup_fn):
             raise TypeError("lookup_fn must be callable or None")
-        native = self._native
-        if native is None:
-            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        native = self._reject_if_busy_nonblocking()
         with native:
             cfg = self._ensure_open_locked()
             if cfg.profile != V2Profile.T5C_LOOKUP32:
@@ -1587,45 +1793,75 @@ class V2Decoder:
                 native.end_mutation()
 
     def reset(self, config: Optional[V2Config] = None) -> None:
-        native = self._native
-        if native is None:
-            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        native = self._reject_if_busy_nonblocking()
         with native:
-            self._ensure_open_locked()
-            if not native.begin_mutation():
+            if native.v2_busy or self._poisoned_dereg:
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            native_mutated = False
+            rst_epoch = 0
             committed = False
             try:
+                rst_epoch = native.begin_reset()
+                if rst_epoch == 0:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                fork_inv = native.is_fork_invalidated
+                poisoned = native.is_poisoned
+                if (fork_inv or poisoned) and config is None:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                if (not fork_inv and not poisoned and (not native.is_open or self._cfg is None)) or self._handle is None or self._handle_addr == 0:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                reinit = bool(fork_inv)
                 if config is None:
-                    _check(_ffi.lib.ocelot_v2_decoder_reset(self._handle, None))
-                    native_mutated = True
-                    self._lookup_fn = None
-                    self._lookup_exc = None
-                    committed = True
+                    raw_arg = None
+                    frozen = self._cfg
+                    raw_addr = 0
                 else:
                     frozen = config._freeze()
                     raw = frozen.to_c()
-                    _check(_ffi.lib.ocelot_v2_decoder_reset(self._handle, ctypes.byref(raw)))
-                    native_mutated = True
-                    native.set_state(self._handle_addr, frozen.key_bytes, 0)
-                    self._cfg = frozen
-                    self._lookup_fn = None
-                    self._lookup_exc = None
-                    committed = True
-            except BaseException:
-                if native_mutated and not committed:
-                    self._cfg = None
-                    self._lookup_fn = None
-                    native.set_poisoned(True)
-                raise
+                    ws = ctypes.c_size_t(0)
+                    _check(_ffi.lib.ocelot_v2_decoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
+                    if reinit:
+                        raw_addr = native.raw_addr
+                        if raw_addr == 0 or int(ws.value) > self._ws_bytes:
+                            raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
+                    else:
+                        raw_addr = 0
+                    raw_arg = memoryview(raw).cast("B")
+
+                st, new_handle_addr, exec_epoch = native.exec_v2_reset(
+                    True,
+                    reinit,
+                    _FN_V2_DEC_INIT if reinit else _FN_V2_DEC_RESET,
+                    raw_arg,
+                    frozen.key_bytes if frozen is not None else 0,
+                    self._ws_bytes,
+                )
+                if exec_epoch != 0:
+                    rst_epoch = exec_epoch
+                if st != _ffi.OCELOT_OK:
+                    raise OcelotError(st)
+                if reinit:
+                    self._arena = ctypes.c_void_p(raw_addr)
+                    self._handle = ctypes.c_void_p(new_handle_addr)
+                    self._handle_addr = int(new_handle_addr)
+                self._cfg = frozen
+                self._lookup_fn = None
+                self._lookup_exc = None
+                if not native.commit_reset(rst_epoch):
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                committed = True
             finally:
-                native.end_mutation()
+                if not committed and rst_epoch != 0:
+                    try:
+                        if native.abort_reset(rst_epoch):
+                            self._cfg = None
+                            self._lookup_fn = None
+                            self._lookup_exc = None
+                    finally:
+                        native.release_reset(rst_epoch)
 
     def ingest_local_batch(self, keys) -> None:
-        if self._v2_busy:
-            raise OcelotError(_ffi.OCELOT_BAD_STATE)
-        st = _py_mt.v2_dec_ingest_local_batch_fast(_FN_V2_DEC_INGEST_LOCAL, self._native, keys)
+        native = self._reject_if_busy_nonblocking()
+        st = _py_mt.v2_dec_ingest_local_batch_fast(_FN_V2_DEC_INGEST_LOCAL, native, keys)
         if st != 0:
             raise OcelotError(st)
 
@@ -1635,10 +1871,8 @@ class V2Decoder:
         Returns `None` when reconciliation succeeds (`OCELOT_OK`), or the `16 B` / `32 B`
         `OR20` feedback request `bytes` when a second flight is required (`OCELOT_NEED_MORE`).
         """
+        native = self._reject_if_busy_nonblocking()
         frm_bytes = bytes(memoryview(remote_frame))
-        native = self._native
-        if native is None:
-            raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
             cfg = self._ensure_open_locked()
             frm_buf = (ctypes.c_uint8 * max(len(frm_bytes), 1)).from_buffer_copy(frm_bytes or b"\x00")
@@ -1647,62 +1881,78 @@ class V2Decoder:
             self._lookup_exc = None
             active_fn = self._lookup_fn
             c_cb = None
+            dereg_st = _ffi.OCELOT_OK
             if not native.begin_mutation():
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            self._v2_busy = True
             try:
-                if active_fn is not None and cfg.profile == V2Profile.T5C_LOOKUP32:
-                    def _trampoline(_ctx, h0_u64, out_keys32, max_matches) -> int:
-                        if self._lookup_exc is not None:
-                            return 0
-                        try:
-                            target_h0 = int(h0_u64)
-                            matches = active_fn(target_h0)
-                            if not matches or not out_keys32 or max_matches <= 0:
-                                return 0
-                            cap = int(max_matches)
-                            validated = []
-                            seen = set()
-                            for item in matches:
-                                b = bytes(item)
-                                if len(b) != 32:
-                                    raise ValueError("T5C lookup callback must yield exact 32-byte keys")
-                                if int.from_bytes(b[:8], "little") != target_h0:
-                                    raise ValueError("T5C lookup candidate 64-bit LE prefix does not match h0")
-                                if b in seen:
-                                    raise ValueError("T5C lookup callback yielded duplicate 32-byte candidate")
-                                seen.add(b)
-                                if len(validated) < cap:
+                native.set_v2_busy(True)
+                try:
+                    if active_fn is not None and cfg.profile == V2Profile.T5C_LOOKUP32:
+                        def _trampoline(_ctx, h0_u64, out_keys32, max_matches) -> int:
+                            if self._lookup_exc is not None:
+                                return _ffi.OCELOT_V2_LOOKUP_ERROR
+                            try:
+                                target_h0 = int(h0_u64)
+                                matches = active_fn(target_h0)
+                                if matches is None or not out_keys32 or max_matches <= 0:
+                                    return 0
+                                cap = int(max_matches)
+                                limit = min(cap, 8)
+                                validated = []
+                                for item in itertools.islice(matches, limit):
+                                    if not isinstance(item, (bytes, bytearray, memoryview)):
+                                        raise TypeError(
+                                            "T5C lookup callback must yield bytes, bytearray, or memoryview records"
+                                        )
+                                    b = bytes(item)
+                                    if len(b) != 32:
+                                        raise ValueError("T5C lookup callback must yield exact 32-byte keys")
+                                    if int.from_bytes(b[:8], "little") != target_h0:
+                                        raise ValueError("T5C lookup candidate 64-bit LE prefix does not match h0")
+                                    if b in validated:
+                                        raise ValueError("T5C lookup callback yielded duplicate 32-byte candidate")
                                     validated.append(b)
-                            base_addr = int(out_keys32)
-                            for idx_b, rec in enumerate(validated):
-                                ctypes.memmove(base_addr + idx_b * 32, rec, 32)
-                            return len(validated)
-                        except BaseException as exc:
-                            self._lookup_exc = exc
-                            return 0
+                                base_addr = int(out_keys32)
+                                ctypes.memset(base_addr, 0, cap * 32)
+                                for idx_b, rec in enumerate(validated):
+                                    ctypes.memmove(base_addr + idx_b * 32, rec, 32)
+                                return len(validated)
+                            except BaseException as exc:
+                                self._lookup_exc = exc
+                                return _ffi.OCELOT_V2_LOOKUP_ERROR
 
-                    c_cb = _ffi.V2_LOOKUP_FN_TYPE(_trampoline)
-                    _check(_ffi.lib.ocelot_v2_decoder_set_lookup(self._handle, c_cb, None))
+                        c_cb = _ffi.V2_LOOKUP_FN_TYPE(_trampoline)
+                        _check(_ffi.lib.ocelot_v2_decoder_set_lookup(self._handle, c_cb, None))
 
-                st = _ffi.lib.ocelot_v2_decoder_process_frame(
-                    self._handle,
-                    frm_buf,
-                    len(frm_bytes),
-                    req_buf,
-                    64,
-                    ctypes.byref(req_written),
-                )
+                    st = _ffi.lib.ocelot_v2_decoder_process_frame(
+                        self._handle,
+                        frm_buf,
+                        len(frm_bytes),
+                        req_buf,
+                        64,
+                        ctypes.byref(req_written),
+                    )
+                finally:
+                    try:
+                        if c_cb is not None:
+                            dereg_st = _ffi.lib.ocelot_v2_decoder_set_lookup(
+                                self._handle, _ffi.NULL_V2_LOOKUP_FN, None
+                            )
+                            if dereg_st != _ffi.OCELOT_OK:
+                                self._poisoned_dereg = True
+                                self._retained_dereg_cb = c_cb
+                                native.set_poisoned(True)
+                    finally:
+                        native.set_v2_busy(False)
             finally:
-                if c_cb is not None:
-                    _ffi.lib.ocelot_v2_decoder_set_lookup(self._handle, _ffi.NULL_V2_LOOKUP_FN, None)
-                self._v2_busy = False
                 native.end_mutation()
 
             if self._lookup_exc is not None:
                 exc = self._lookup_exc
                 self._lookup_exc = None
                 raise exc
+            if dereg_st != _ffi.OCELOT_OK:
+                raise OcelotError(dereg_st)
             if st == _ffi.OCELOT_OK:
                 return None
             if st == _ffi.OCELOT_NEED_MORE:
@@ -1710,9 +1960,7 @@ class V2Decoder:
             raise OcelotError(st)
 
     def diff_counts(self) -> Tuple[int, int]:
-        native = self._native
-        if native is None:
-            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        native = self._reject_if_busy_nonblocking()
         with native:
             self._ensure_open_locked()
             n_rem = ctypes.c_size_t(0)
@@ -1721,9 +1969,7 @@ class V2Decoder:
             return int(n_rem.value), int(n_loc.value)
 
     def extract_diff(self) -> ReconcileDiff:
-        native = self._native
-        if native is None:
-            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        native = self._reject_if_busy_nonblocking()
         with native:
             cfg = self._ensure_open_locked()
             n_rem = ctypes.c_size_t(0)
@@ -1762,6 +2008,7 @@ __all__ = [
     "OCELOT_V2_MAX_DIFF_SMALL",
     "OCELOT_V2_MAX_DIFF_10K",
     "OCELOT_V2_TIER_AUTO",
+    "OCELOT_V2_LOOKUP_ERROR",
     "OCELOT_V2_FLAG_JR_IRS",
     "OCELOT_V2_FLAG_TWO_FLIGHT",
     "OCELOT_V2_FLIGHT_MASK",
@@ -1774,7 +2021,9 @@ __all__ = [
     "OCELOT_V2_WIRE_FLAG_PS24_ONLY",
     "OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY",
     "EXPORTS_20_V2",
+    "EXPORTS_28_V2",
     "EXPORTS_51",
+    "EXPORTS_59",
     "V2Profile",
     "V2Config",
     "V2WireHeader",
@@ -1816,4 +2065,6 @@ __all__ = [
     "recommended_max_diff",
     "workspace_alignment",
     "frame_bytes_bound",
+    "burst_interleave32_frame",
+    "schedule_tx_frame",
 ]

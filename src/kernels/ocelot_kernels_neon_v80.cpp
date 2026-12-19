@@ -137,12 +137,12 @@ static OCELOT_NEON_ALWAYS_INLINE uint64x2_t gf64_sqr_tbl_2x(
     return neon_xor_u64x2(neon_xor_u64x2(L, corr), neon_xor_u64x2(q, vshlq_n_u64(q, 3)));
 }
 
-static OCELOT_NEON_ALWAYS_INLINE void transpose_8u64_to_buf64(
-    const uint64_t* src8, uint8_t* dst64) noexcept {
-    const uint8x16_t v0 = vreinterpretq_u8_u64(vld1q_u64(src8 + 0u));
-    const uint8x16_t v1 = vreinterpretq_u8_u64(vld1q_u64(src8 + 2u));
-    const uint8x16_t v2 = vreinterpretq_u8_u64(vld1q_u64(src8 + 4u));
-    const uint8x16_t v3 = vreinterpretq_u8_u64(vld1q_u64(src8 + 6u));
+static OCELOT_NEON_ALWAYS_INLINE void transpose_4q_to_buf64(
+    uint64x2_t q0, uint64x2_t q1, uint64x2_t q2, uint64x2_t q3, uint8_t* dst64) noexcept {
+    const uint8x16_t v0 = vreinterpretq_u8_u64(q0);
+    const uint8x16_t v1 = vreinterpretq_u8_u64(q1);
+    const uint8x16_t v2 = vreinterpretq_u8_u64(q2);
+    const uint8x16_t v3 = vreinterpretq_u8_u64(q3);
 
     const uint8x16_t a0 = vuzp1q_u8(v0, v1), a1 = vuzp2q_u8(v0, v1);
     const uint8x16_t a2 = vuzp1q_u8(v2, v3), a3 = vuzp2q_u8(v2, v3);
@@ -155,6 +155,13 @@ static OCELOT_NEON_ALWAYS_INLINE void transpose_8u64_to_buf64(
     vst1_u8(dst64 + 16, vget_low_u8(c2)); vst1_u8(dst64 + 24, vget_high_u8(c2));
     vst1_u8(dst64 + 32, vget_low_u8(c1)); vst1_u8(dst64 + 40, vget_high_u8(c1));
     vst1_u8(dst64 + 48, vget_low_u8(c3)); vst1_u8(dst64 + 56, vget_high_u8(c3));
+}
+
+static OCELOT_NEON_ALWAYS_INLINE void transpose_8u64_to_buf64(
+    const uint64_t* src8, uint8_t* dst64) noexcept {
+    transpose_4q_to_buf64(
+        vld1q_u64(src8 + 0u), vld1q_u64(src8 + 2u),
+        vld1q_u64(src8 + 4u), vld1q_u64(src8 + 6u), dst64);
 }
 
 static OCELOT_NEON_ALWAYS_INLINE void transpose_buf64_to_4q(
@@ -179,17 +186,11 @@ static OCELOT_NEON_ALWAYS_INLINE void transpose_buf64_to_4q(
 }
 
 static OCELOT_NEON_ALWAYS_INLINE uint64_t xor_reduce_buf64_planes(const uint8_t* p64) noexcept {
-    const uint8x16_t q0 = vld1q_u8(p64 + 0);
-    const uint8x16_t q1 = vld1q_u8(p64 + 16);
-    const uint8x16_t q2 = vld1q_u8(p64 + 32);
-    const uint8x16_t q3 = vld1q_u8(p64 + 48);
-    const uint8x16_t a0 = neon_xor128(vuzp1q_u8(q0, q1), vuzp2q_u8(q0, q1));
-    const uint8x16_t a1 = neon_xor128(vuzp1q_u8(q2, q3), vuzp2q_u8(q2, q3));
-    const uint8x16_t b0 = neon_xor128(vuzp1q_u8(a0, a1), vuzp2q_u8(a0, a1));
-    const uint8x8_t lo = vget_low_u8(b0);
-    const uint8x8_t hi = vget_high_u8(b0);
-    const uint8x8_t r8 = neon_xor8(vuzp1_u8(lo, hi), vuzp2_u8(lo, hi));
-    return vget_lane_u64(vreinterpret_u64_u8(r8), 0);
+    uint8x16_t o0, o1, o2, o3;
+    transpose_buf64_to_4q(p64, o0, o1, o2, o3);
+    const uint64x2_t xr = vreinterpretq_u64_u8(
+        neon_xor128(neon_xor128(o0, o1), neon_xor128(o2, o3)));
+    return vgetq_lane_u64(xr, 0) ^ vgetq_lane_u64(xr, 1);
 }
 
 static OCELOT_NEON_ALWAYS_INLINE void mul4_bytes_to_buf(
@@ -1152,8 +1153,6 @@ OCELOT_NOINLINE void neon_v80_gf64_cube_batch(
     uint8_t* xt  = opaque_ptr(planes_raw + 0);
     uint8_t* x2t = opaque_ptr(planes_raw + 64);
     uint8_t* rt  = opaque_ptr(planes_raw + 128);
-    alignas(16) uint64_t x2_8_raw[8];
-    uint64_t* x2_8 = opaque_ptr(x2_8_raw);
     for (; i + 8u <= count; i += 8u) {
         const uint8_t* vlut_p = kVlutBytes;
         const uint8_t* sq_p   = kSqSpreadBytes;
@@ -1162,12 +1161,14 @@ OCELOT_NOINLINE void neon_v80_gf64_cube_batch(
 #endif
         const uint8x16_t vlut = vld1q_u8(vlut_p);
         const uint8x16_t sq_tbl = vld1q_u8(sq_p);
-        vst1q_u64(x2_8 + 0, gf64_sqr_tbl_2x(vld1q_u64(x + i + 0), sq_tbl, vlut));
-        vst1q_u64(x2_8 + 2, gf64_sqr_tbl_2x(vld1q_u64(x + i + 2), sq_tbl, vlut));
-        vst1q_u64(x2_8 + 4, gf64_sqr_tbl_2x(vld1q_u64(x + i + 4), sq_tbl, vlut));
-        vst1q_u64(x2_8 + 6, gf64_sqr_tbl_2x(vld1q_u64(x + i + 6), sq_tbl, vlut));
-        transpose_8u64_to_buf64(x + i, xt);
-        transpose_8u64_to_buf64(x2_8, x2t);
+        const uint64x2_t vx0 = vld1q_u64(x + i + 0);
+        const uint64x2_t vx1 = vld1q_u64(x + i + 2);
+        const uint64x2_t vx2 = vld1q_u64(x + i + 4);
+        const uint64x2_t vx3 = vld1q_u64(x + i + 6);
+        transpose_4q_to_buf64(vx0, vx1, vx2, vx3, xt);
+        transpose_4q_to_buf64(
+            gf64_sqr_tbl_2x(vx0, sq_tbl, vlut), gf64_sqr_tbl_2x(vx1, sq_tbl, vlut),
+            gf64_sqr_tbl_2x(vx2, sq_tbl, vlut), gf64_sqr_tbl_2x(vx3, sq_tbl, vlut), x2t);
         gf64_mul_8_buf_planes(xt, x2t, rt);
         if (out_x3) {
             uint8x16_t o0, o1, o2, o3;
@@ -1279,8 +1280,6 @@ OCELOT_NOINLINE void neon_v80_gf64_pinsketch_accum_d32(
     alignas(16) uint8_t planes_raw[128];
     uint8_t* pt  = opaque_ptr(planes_raw + 0);
     uint8_t* x2t = opaque_ptr(planes_raw + 64);
-    alignas(16) uint64_t x2_8_raw[8];
-    uint64_t* x2_8 = opaque_ptr(x2_8_raw);
     for (; i + 8u <= count; i += 8u) {
         const uint8_t* vlut_p = kVlutBytes;
         const uint8_t* sq_p   = kSqSpreadBytes;
@@ -1289,12 +1288,14 @@ OCELOT_NOINLINE void neon_v80_gf64_pinsketch_accum_d32(
 #endif
         const uint8x16_t vlut = vld1q_u8(vlut_p);
         const uint8x16_t sq_tbl = vld1q_u8(sq_p);
-        vst1q_u64(x2_8 + 0, gf64_sqr_tbl_2x(vld1q_u64(x + i + 0), sq_tbl, vlut));
-        vst1q_u64(x2_8 + 2, gf64_sqr_tbl_2x(vld1q_u64(x + i + 2), sq_tbl, vlut));
-        vst1q_u64(x2_8 + 4, gf64_sqr_tbl_2x(vld1q_u64(x + i + 4), sq_tbl, vlut));
-        vst1q_u64(x2_8 + 6, gf64_sqr_tbl_2x(vld1q_u64(x + i + 6), sq_tbl, vlut));
-        transpose_8u64_to_buf64(x + i, pt);
-        transpose_8u64_to_buf64(x2_8, x2t);
+        const uint64x2_t vx0 = vld1q_u64(x + i + 0);
+        const uint64x2_t vx1 = vld1q_u64(x + i + 2);
+        const uint64x2_t vx2 = vld1q_u64(x + i + 4);
+        const uint64x2_t vx3 = vld1q_u64(x + i + 6);
+        transpose_4q_to_buf64(vx0, vx1, vx2, vx3, pt);
+        transpose_4q_to_buf64(
+            gf64_sqr_tbl_2x(vx0, sq_tbl, vlut), gf64_sqr_tbl_2x(vx1, sq_tbl, vlut),
+            gf64_sqr_tbl_2x(vx2, sq_tbl, vlut), gf64_sqr_tbl_2x(vx3, sq_tbl, vlut), x2t);
         syndromes_odd[0] ^= xor_reduce_buf64_planes(pt);
         for (unsigned j = 1; j < 32u; ++j) {
             gf64_mul_8_buf_planes(pt, x2t, pt);
@@ -1432,7 +1433,15 @@ static inline uint8_t v80_gf_xtime(uint8_t x) noexcept {
     return static_cast<uint8_t>((static_cast<uint32_t>(x) << 1u) ^ ((x & 0x80u) ? 0x1Bu : 0u));
 }
 
-OCELOT_NOINLINE static void tu_v2_aesenc1_16(const uint8_t s[16], const uint8_t rk[16], uint8_t out[16]) noexcept {
+OCELOT_NOINLINE static void tu_v2_aesenc1_u64x2(
+    uint64_t& io_lo, uint64_t& io_hi, uint64_t rk_lo, uint64_t rk_hi) noexcept {
+    uint8_t s[16], rk[16], out[16];
+    for (unsigned b = 0u; b < 8u; ++b) {
+        s[b]       = static_cast<uint8_t>(io_lo >> (8u * b));
+        s[8u + b]  = static_cast<uint8_t>(io_hi >> (8u * b));
+        rk[b]      = static_cast<uint8_t>(rk_lo >> (8u * b));
+        rk[8u + b] = static_cast<uint8_t>(rk_hi >> (8u * b));
+    }
     auto mix_col = [&](unsigned c, uint8_t a0, uint8_t a1, uint8_t a2, uint8_t a3) noexcept {
         const uint8_t xr = static_cast<uint8_t>(a0 ^ a1 ^ a2 ^ a3);
         out[c + 0u] = static_cast<uint8_t>(a0 ^ xr ^ v80_gf_xtime(static_cast<uint8_t>(a0 ^ a1)) ^ rk[c + 0u]);
@@ -1440,14 +1449,17 @@ OCELOT_NOINLINE static void tu_v2_aesenc1_16(const uint8_t s[16], const uint8_t 
         out[c + 2u] = static_cast<uint8_t>(a2 ^ xr ^ v80_gf_xtime(static_cast<uint8_t>(a2 ^ a3)) ^ rk[c + 2u]);
         out[c + 3u] = static_cast<uint8_t>(a3 ^ xr ^ v80_gf_xtime(static_cast<uint8_t>(a3 ^ a0)) ^ rk[c + 3u]);
     };
-    const uint8_t s0  = kAesSbox[s[0]],  s5  = kAesSbox[s[5]],  s10 = kAesSbox[s[10]], s15 = kAesSbox[s[15]];
-    const uint8_t s4  = kAesSbox[s[4]],  s9  = kAesSbox[s[9]],  s14 = kAesSbox[s[14]], s3  = kAesSbox[s[3]];
-    const uint8_t s8  = kAesSbox[s[8]],  s13 = kAesSbox[s[13]], s2  = kAesSbox[s[2]],  s7  = kAesSbox[s[7]];
-    const uint8_t s12 = kAesSbox[s[12]], s1  = kAesSbox[s[1]],  s6  = kAesSbox[s[6]],  s11 = kAesSbox[s[11]];
-    mix_col(0u,  s0,  s5,  s10, s15);
-    mix_col(4u,  s4,  s9,  s14, s3);
-    mix_col(8u,  s8,  s13, s2,  s7);
-    mix_col(12u, s12, s1,  s6,  s11);
+    mix_col(0u,  kAesSbox[s[0]],  kAesSbox[s[5]],  kAesSbox[s[10]], kAesSbox[s[15]]);
+    mix_col(4u,  kAesSbox[s[4]],  kAesSbox[s[9]],  kAesSbox[s[14]], kAesSbox[s[3]]);
+    mix_col(8u,  kAesSbox[s[8]],  kAesSbox[s[13]], kAesSbox[s[2]],  kAesSbox[s[7]]);
+    mix_col(12u, kAesSbox[s[12]], kAesSbox[s[1]],  kAesSbox[s[6]],  kAesSbox[s[11]]);
+    uint64_t nlo = 0ULL, nhi = 0ULL;
+    for (unsigned b = 0u; b < 8u; ++b) {
+        nlo |= static_cast<uint64_t>(out[b]) << (8u * b);
+        nhi |= static_cast<uint64_t>(out[8u + b]) << (8u * b);
+    }
+    io_lo = nlo;
+    io_hi = nhi;
 }
 
 static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {

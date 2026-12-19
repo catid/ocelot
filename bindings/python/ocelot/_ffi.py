@@ -1,4 +1,4 @@
-"""Low-level ctypes bindings for all 51 OCELOT_1.0 + OCELOT_2.0 C99 exports."""
+"""Low-level ctypes bindings for all 59 OCELOT_1.0 + OCELOT_2.0 C99 exports."""
 import ctypes
 import ctypes.util
 import os
@@ -114,6 +114,7 @@ OCELOT_V2_WIRE_REQ32_BYTES = 32
 OCELOT_V2_MAX_DIFF_SMALL = 996
 OCELOT_V2_MAX_DIFF_10K = 10000
 OCELOT_V2_TIER_AUTO = 0xFFFFFFFF
+OCELOT_V2_LOOKUP_ERROR = 0xFFFFFFFF
 
 OCELOT_V2_FLAG_JR_IRS = 0x08
 OCELOT_V2_FLAG_TWO_FLIGHT = 0x40
@@ -466,8 +467,28 @@ EXPORTS_20_V2 = [
 if len(EXPORTS_20_V2) != 20 or len(set(EXPORTS_20_V2)) != 20:
     raise AssertionError("EXPORTS_20_V2 count mismatch")
 
+EXPORTS_8_V2_STREAM = [
+    "ocelot_burst_interleave32_frame",
+    "ocelot_schedule_tx_frame",
+    "ocelot_decoder_has_anchor",
+    "ocelot_decoder_contiguous_prefix_cells",
+    "ocelot_decoder_mt_scratch_bytes",
+    "ocelot_decoder_ingest_local_batch_mt",
+    "ocelot_decoder_set_peel_gate",
+    "ocelot_decoder_step_peel_gated",
+]
+if len(EXPORTS_8_V2_STREAM) != 8 or len(set(EXPORTS_8_V2_STREAM)) != 8:
+    raise AssertionError("EXPORTS_8_V2_STREAM count mismatch")
+
+EXPORTS_28_V2 = EXPORTS_20_V2 + EXPORTS_8_V2_STREAM
+if len(EXPORTS_28_V2) != 28 or len(set(EXPORTS_28_V2)) != 28:
+    raise AssertionError("EXPORTS_28_V2 count mismatch")
+
 EXPORTS_51 = EXPORTS_31 + EXPORTS_20_V2
-for _sym2 in EXPORTS_20_V2:
+EXPORTS_59 = EXPORTS_31 + EXPORTS_28_V2
+if len(EXPORTS_59) != 59 or len(set(EXPORTS_59)) != 59:
+    raise AssertionError("EXPORTS_59 count mismatch")
+for _sym2 in EXPORTS_28_V2:
     getattr(_lib, _sym2)
 
 _lib.ocelot_v2_config_init.argtypes = [ctypes.POINTER(OcelotV2ConfigC), ctypes.c_size_t]
@@ -599,5 +620,42 @@ _lib.ocelot_v2_wire_header_decode.argtypes = [
     ctypes.POINTER(OcelotV2WireHeaderC),
 ]
 _lib.ocelot_v2_wire_header_decode.restype = ctypes.c_int32
+
+_lib.ocelot_burst_interleave32_frame.argtypes = [ctypes.c_uint32]
+_lib.ocelot_burst_interleave32_frame.restype = ctypes.c_uint32
+
+_lib.ocelot_schedule_tx_frame.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+_lib.ocelot_schedule_tx_frame.restype = ctypes.c_uint32
+
+_lib.ocelot_decoder_has_anchor.argtypes = [ctypes.c_void_p]
+_lib.ocelot_decoder_has_anchor.restype = ctypes.c_uint32
+
+_lib.ocelot_decoder_contiguous_prefix_cells.argtypes = [ctypes.c_void_p]
+_lib.ocelot_decoder_contiguous_prefix_cells.restype = ctypes.c_uint32
+
+_lib.ocelot_decoder_mt_scratch_bytes.argtypes = [
+    ctypes.POINTER(OcelotConfigC),
+    ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+_lib.ocelot_decoder_mt_scratch_bytes.restype = ctypes.c_int32
+
+_lib.ocelot_decoder_ingest_local_batch_mt.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_uint32,
+    THREAD_FN_TYPE,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+]
+_lib.ocelot_decoder_ingest_local_batch_mt.restype = ctypes.c_int32
+
+_lib.ocelot_decoder_set_peel_gate.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+_lib.ocelot_decoder_set_peel_gate.restype = ctypes.c_int32
+
+_lib.ocelot_decoder_step_peel_gated.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+_lib.ocelot_decoder_step_peel_gated.restype = ctypes.c_int32
 
 lib = _lib

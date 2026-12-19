@@ -12,6 +12,11 @@
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
 #include "../internal/ocelot_v2_tables.hpp"
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuninitialized"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
 #include <immintrin.h>
 #include <string.h>
 
@@ -1108,3 +1113,7 @@ const OcelotKernelTable* ocelot_get_kernels_avx512_gfni_vaes() noexcept {
 }
 
 } // namespace ocelot
+
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
+#pragma GCC diagnostic pop
+#endif

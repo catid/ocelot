@@ -17,6 +17,10 @@
 #ifndef OCELOT_CORE_V2_INTERNAL_HPP
 #define OCELOT_CORE_V2_INTERNAL_HPP
 
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#  error "OCELOT_2.0 requires a little-endian target architecture."
+#endif
+
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -239,6 +243,42 @@ static inline void v2_gf48_mul_batch_hw(
             const uint64_t p1 = pm[i] ^ p0[i] ^ p2[i];
             const uint64_t lo48 = (p0[i] ^ ((p1 & 0xFFFFFFULL) << 24u)) & kV2Gf48Mask;
             const uint64_t hi48 = (p1 >> 24u) ^ p2[i];
+            out[base + i] = v2_gf48_fold96(lo48, hi48);
+        }
+    }
+}
+
+/* Specialized GF(2^48) (0x2D) x 18-bit short-label (b < 2^18, e.g. 1 <= alpha <= 2^17) batch multiply:
+ *   deg(a) <= 47 and deg(b) <= 17 => deg(a * b) <= 64, with sole degree-64 coefficient c64 = a_47 & b_17.
+ *   One kt->gf64_mul_batch call computes (a * b) mod (x^64 + 0x1B); XORing (c64 * 0x1B) recovers the exact
+ *   low 64 bits of a * b and (c64 << 16) supplies bit 64 to v2_gf48_fold96, reducing SLPB-8 cubic ingestion
+ *   from 72 -> 26 GF(2^64) batch calls per 24-row block (-63.89%) across all 7 ISAs with 0 wire change. */
+static inline void v2_gf48_mul_short18_batch_hw(
+    const OcelotKernelTable* kt,
+    const uint64_t* a,
+    const uint64_t* b_short,
+    uint64_t* out,
+    size_t count) noexcept
+{
+    static constexpr size_t kChunk = 32u;
+    uint64_t ac[kChunk], bc[kChunk], prod[kChunk];
+    uint8_t  c64[kChunk];
+
+    for (size_t base = 0u; base < count; base += kChunk) {
+        const size_t n = (count - base < kChunk) ? (count - base) : kChunk;
+        for (size_t i = 0u; i < n; ++i) {
+            const uint64_t ai = a[base + i] & kV2Gf48Mask;
+            const uint64_t bi = b_short[base + i] & 0x3FFFFULL;
+            ac[i]  = ai;
+            bc[i]  = bi;
+            c64[i] = static_cast<uint8_t>((ai >> 47u) & (bi >> 17u) & 1ULL);
+        }
+        kt->gf64_mul_batch(ac, bc, prod, n);
+        for (size_t i = 0u; i < n; ++i) {
+            const uint64_t ci   = static_cast<uint64_t>(c64[i]);
+            const uint64_t tp   = prod[i] ^ (ci * 0x1BULL);
+            const uint64_t lo48 = tp & kV2Gf48Mask;
+            const uint64_t hi48 = (tp >> 48u) ^ (ci << 16u);
             out[base + i] = v2_gf48_fold96(lo48, hi48);
         }
     }
@@ -525,37 +565,45 @@ struct V2T3Sketch {
     uint64_t      heal_s1;
     uint64_t      heal_s3;
     uint32_t*     pay_band;     /* [R_pay] */
-    uint32_t      pay_bins[256];
-    uint32_t      pay_heavy[24];
-    bool          finalized;
+    uint64_t      pay_heavy[24];/* 24 x 8 B direct GF(2^64) (0x1B) Vandermonde rows: sum loc46^r * pay18 */
 
     void clear() noexcept;
-    void finalize_heavy(const OcelotKernelTable* kt) noexcept;
     void merge_from(const V2T3Sketch& o) noexcept;
 };
 
-/* T5A / T5C 32-byte key sketch (embeds Stage-A SLPB-8 on 64b lane-0 + 24B cyclic payload band + 256b DualVtc) */
+/* 96 B zero-kernel T5C extension-field BCH (d_min = 5) anchor over F_{2^192} = F_{2^64}[u]/(u^3 + u + 1):
+ *   - xor_tail[3] = S_1 = sum T_k in F_{2^192}
+ *   - cubic_z[3]  = S_3 = sum T_k^3 in F_{2^192}
+ *   - lh_s1[3]    = sum (h0_k * T_k) in (F_{2^64})^3
+ *   - lh_s3[3]    = sum (h0_k * (T_k^3)) in (F_{2^64})^3
+ * For ANY 2 or 4 distinct 32 B keys sharing cancelled prefix h0 (i.e. all even-multiplicity (1,1),
+ * (2,0), (0,2), and (2,2) collision shapes; and any 1..3 distinct tails except the single all-zero tail),
+ * (S_1, S_3) != (0, 0) in F_{2^192}^2, recovering h0 = lh_s1[c] * S_1[c]^(-1) or lh_s3[c] * S_3[c]^(-1). */
 struct V2T5CAnchor {
-    uint64_t xor_tail[3];   /* 24 B XOR of (w1, w2, w3) across ingested set */
-    uint64_t cubic_z[3];    /* 24 B GF(2^64)^3 cubes of invertible 3x3 linear mix of (w1, w2, w3) */
-    uint64_t lh_sum;        /* 8 B GF(2^64) sum of h0 * phi(w1, w2, w3) for O(1) cancelled-prefix recovery */
+    uint64_t xor_tail[3];
+    uint64_t cubic_z[3];
+    uint64_t lh_s1[3];
+    uint64_t lh_s3[3];
 
     OCELOT_V2_FORCEINLINE void clear() noexcept {
-        xor_tail[0] = xor_tail[1] = xor_tail[2] = 0ULL;
-        cubic_z[0]  = cubic_z[1]  = cubic_z[2]  = 0ULL;
-        lh_sum      = 0ULL;
+        for (unsigned c = 0u; c < 3u; ++c) {
+            xor_tail[c] = 0ULL;
+            cubic_z[c]  = 0ULL;
+            lh_s1[c]    = 0ULL;
+            lh_s3[c]    = 0ULL;
+        }
     }
     OCELOT_V2_FORCEINLINE void xor_from(const V2T5CAnchor& o) noexcept {
-        xor_tail[0] ^= o.xor_tail[0];
-        xor_tail[1] ^= o.xor_tail[1];
-        xor_tail[2] ^= o.xor_tail[2];
-        cubic_z[0]  ^= o.cubic_z[0];
-        cubic_z[1]  ^= o.cubic_z[1];
-        cubic_z[2]  ^= o.cubic_z[2];
-        lh_sum      ^= o.lh_sum;
+        for (unsigned c = 0u; c < 3u; ++c) {
+            xor_tail[c] ^= o.xor_tail[c];
+            cubic_z[c]  ^= o.cubic_z[c];
+            lh_s1[c]    ^= o.lh_s1[c];
+            lh_s3[c]    ^= o.lh_s3[c];
+        }
     }
 };
 
+/* T5A / T5C 32-byte key sketch (embeds Stage-A SLPB-8 on 64b lane-0 + cyclic payload band + 24 GF(2^64) Vandermonde heavy rows + DualVtc) */
 struct V2T5Sketch {
     uint32_t      R_band;
     int32_t       H_rows;
@@ -564,12 +612,9 @@ struct V2T5Sketch {
     V2DualVtc     full_vtc32;
     V2T5CAnchor   t5c_anchor;
     V2Pay24*      band_y;       /* [R_band] (w[3] carries h0 * phi(tail) in T5C) */
-    V2Pay24       bins[256];
-    V2Pay24       heavy[24];
-    bool          finalized;
+    V2Pay24       heavy[24];    /* 24 x 24 B direct GF(2^64) (0x1B) Vandermonde rows: sum loc^r * w[0..2] */
 
     void clear() noexcept;
-    void finalize_heavy(const OcelotKernelTable* kt) noexcept;
     void merge_from(const V2T5Sketch& o) noexcept;
 };
 
@@ -581,9 +626,13 @@ enum class V2HtInsertStatus : uint8_t {
 };
 
 struct V2LocalKeyHt {
-    uint64_t* tags;       /* [cap_pow2], 0 = empty, `tag = loc46 | 1` or `(h0 >> 1) | (1ULL << 63)` */
-    uint8_t*  vals;       /* [cap_pow2 * key_bytes] */
-    uint32_t  cap;        /* power of 2 (0 if disabled / callback-only mode) */
+    static constexpr uint32_t kNilSlot = 0xFFFFFFFFu;
+    uint64_t* tags;        /* [cap_pow2], 0 = empty, `tag = loc46 | 1` or `(h0 >> 1) | (1ULL << 63)` */
+    uint8_t*  vals;        /* [cap_pow2 * key_bytes], open-addressed by full-key hash (O(1) even on shared h0!) */
+    uint32_t* prefix_head; /* [cap_pow2], head slot of doubly-linked prefix bucket chain (kNilSlot = empty) */
+    uint32_t* prefix_prev; /* [cap_pow2], prev slot in prefix bucket chain */
+    uint32_t* prefix_next; /* [cap_pow2], next slot in prefix bucket chain */
+    uint32_t  cap;         /* power of 2 (0 if disabled / callback-only mode) */
     uint32_t  mask;
     uint32_t  count;
     uint32_t  max_keys;
@@ -593,27 +642,32 @@ struct V2LocalKeyHt {
     bool contains_8b(uint64_t loc46, uint64_t key64) const noexcept;
     bool contains_32b(uint64_t h0, const uint8_t key32[32]) const noexcept;
     V2HtInsertStatus insert_8b(uint64_t loc46, uint64_t key64) noexcept;
+    bool remove_8b(uint64_t loc46, uint64_t key64) noexcept;
     uint32_t lookup_8b(uint64_t loc46, uint64_t out_keys[8], uint32_t max_out) const noexcept;
     V2HtInsertStatus insert_32b(uint64_t h0, const uint8_t key32[32]) noexcept;
+    bool remove_32b(uint64_t h0, const uint8_t key32[32]) noexcept;
     uint32_t lookup_32b(uint64_t h0, uint8_t* out_keys32, uint32_t max_out) const noexcept;
 };
 
+/* Optional T5C same-side doubled-prefix (+2/-2) Stage-A orientation callback */
+using V2T5CDupResolveFn = bool (*)(
+    const void* ctx,
+    const uint64_t* y_odd,
+    uint32_t n_odd,
+    uint64_t& out_h0_dup,
+    V2BumpArena& arena) noexcept;
+
 /* Saved decoder 2-flight continuation state across Flight 1 -> OR20 -> Flight 2 */
 struct V2FlightState {
-    uint8_t   phase;         /* 0=idle, 1=awaiting_slpb8_f2, 2=awaiting_slpb8_10k_f1, 3=awaiting_slpb8_10k_f2, 4=awaiting_stage_b */
+    uint8_t   phase;         /* 0=idle, 1=awaiting_slpb8_f2, 2=awaiting_slpb8_10k_f2, 4=awaiting_stage_b */
     bool      used_10k;
     V2DualVtc dvtc;
     uint64_t  diff_ps[24];
     uint8_t   sign_small[168];
-    uint8_t*  sign_10k;      /* [1639] in arena when provisioned for 10K */
     uint32_t* odd_L_small;   /* [2048] in arena */
     uint32_t  n_odd_small;
-    uint32_t* odd_L_10k;     /* [8 * 3072] in arena when provisioned for 10K */
-    uint32_t  n_odd_10k[8];
     uint32_t  req_R_small;
     uint32_t  req_nc_small;
-    uint16_t  req_re_10k[8];
-    uint32_t  req_nc_10k;
 
     /* Outer snapshot continuity & T3/T5C continuation anchors (R1-P1-01, R1-Nit-02) */
     V2DualVtc   outer_dvtc;
@@ -812,15 +866,6 @@ void v2_pack_req16(
     uint32_t req_param_u32,
     uint8_t dst16[16]) noexcept;
 
-void v2_pack_req32(
-    const OcelotKernelTable* kt,
-    const OcelotV2PrpCtx* prp,
-    uint8_t profile_id,
-    uint8_t req_flags,
-    uint16_t aux_u16,
-    const uint16_t r_e[8],
-    uint8_t dst32[32]) noexcept;
-
 ocelot_status_t v2_unpack_and_auth_req(
     const OcelotKernelTable* kt,
     const OcelotV2PrpCtx* prp,
@@ -836,6 +881,13 @@ void v2_sort_bytes_lex(
     uint32_t key_bytes,
     V2BumpArena& arena) noexcept;
 
+bool v2_slpb8_validate_embedded_schema(
+    const ocelot_v2_wire_header_t& sh,
+    bool expected_10k,
+    uint8_t expected_flight,
+    bool allow_anchor_ps24,
+    size_t expected_total_bytes) noexcept;
+
 size_t v2_slpb8_encode_frame(
     const OcelotKernelTable* kt,
     const OcelotV2PrpCtx* prp,
@@ -845,7 +897,8 @@ size_t v2_slpb8_encode_frame(
     uint8_t* wire_out,
     V2BumpArena& arena,
     uint32_t custom_R = 0u,
-    uint32_t custom_ncube = 0u) noexcept;
+    uint32_t custom_ncube = 0u,
+    uint8_t jr_wire_flag = 0u) noexcept;
 
 ocelot_status_t v2_slpb8_decode_frame_1rtt(
     const OcelotKernelTable* kt,
@@ -859,14 +912,17 @@ ocelot_status_t v2_slpb8_decode_frame_1rtt(
     uint64_t* out_local,
     size_t& out_loc_cnt,
     uint32_t max_out,
-    V2BumpArena& arena) noexcept;
+    V2BumpArena& arena,
+    V2T5CDupResolveFn opt_dup_fn = nullptr,
+    const void* opt_dup_ctx = nullptr) noexcept;
 
 size_t v2_slpb8_emit_f1(
     const OcelotKernelTable* kt,
     const OcelotV2PrpCtx* prp,
     const V2Slpb8Sketch& sk,
     uint8_t* wire_out,
-    V2BumpArena& arena) noexcept;
+    V2BumpArena& arena,
+    uint8_t jr_wire_flag = 0u) noexcept;
 
 size_t v2_slpb8_emit_f2(
     const OcelotKernelTable* kt,
@@ -875,7 +931,8 @@ size_t v2_slpb8_emit_f2(
     const V2Slpb8Sketch* sk_10k,
     const ocelot_v2_wire_req_t& req,
     uint8_t* wire_out,
-    V2BumpArena& arena) noexcept;
+    V2BumpArena& arena,
+    uint8_t enc_jr_wire_flag = 0u) noexcept;
 
 ocelot_status_t v2_slpb8_process_2flight(
     const OcelotKernelTable* kt,
@@ -894,7 +951,10 @@ ocelot_status_t v2_slpb8_process_2flight(
     uint64_t* out_local,
     size_t& out_loc_cnt,
     uint32_t max_out,
-    V2BumpArena& arena) noexcept;
+    V2BumpArena& arena,
+    uint8_t jr_req_flag = 0u,
+    V2T5CDupResolveFn opt_dup_fn = nullptr,
+    const void* opt_dup_ctx = nullptr) noexcept;
 
 /* T3 / T5A / T5C profile backends (ocelot_v2_t3_t5.cpp) */
 void v2_t5_hash_w96(
@@ -968,6 +1028,17 @@ ocelot_status_t v2_t5_respond(
     uint8_t* dst,
     size_t dst_bytes,
     size_t& written,
+    V2BumpArena& arena) noexcept;
+
+ocelot_status_t v2_t5c_try_heal_prefix_bucket(
+    ocelot_v2_decoder_t* dec,
+    const V2DualVtc& dvtc32,
+    const V2T5CAnchor& base_anc,
+    uint64_t h0_col,
+    uint8_t* cand_rem,
+    size_t base_nr,
+    uint8_t* cand_loc,
+    size_t base_nl,
     V2BumpArena& arena) noexcept;
 
 ocelot_status_t v2_t5_process_frame(

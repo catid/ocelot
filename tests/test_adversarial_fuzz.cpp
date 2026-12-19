@@ -949,12 +949,14 @@ struct V2SoundStats {
     uint64_t unexpected_valid_reject = 0;
     uint64_t malformed_reject = 0;
     uint64_t workspace_exhausted = 0;
+    uint64_t cell_hits[4][2][8] = {};
+    uint64_t cb_fault_hits[3] = {};
 };
 
 struct V2FuzzLookupDb {
     const uint8_t* keys;
     uint32_t count;
-    uint32_t fault_mode; /* 0 = valid, 1 = bad prefix, 2 = empty miss */
+    uint32_t fault_mode; /* 0 = valid, 1 = bad prefix, 2 = empty miss, 3 = OCELOT_V2_LOOKUP_ERROR */
 };
 
 static uint32_t v2_fuzz_lookup_cb(
@@ -964,6 +966,7 @@ static uint32_t v2_fuzz_lookup_cb(
     uint32_t max_matches) noexcept
 {
     const V2FuzzLookupDb* db = static_cast<const V2FuzzLookupDb*>(ctx);
+    if (db && db->fault_mode == 3u) return OCELOT_V2_LOOKUP_ERROR;
     if (!db || !out_keys32 || max_matches == 0u || db->fault_mode == 2u) return 0u;
     uint8_t* dst = static_cast<uint8_t*>(out_keys32);
     if (db->fault_mode == 1u) {
@@ -1183,7 +1186,7 @@ static void run_v2_deterministic_crafted_and_palomar_gate(const std::vector<ocel
         }
     }
 
-    /* 3. R1-P0-13: 48x (1,1) + 48x (2,2) T5C opposite-side prefix collisions across arena & callback in 1-RTT & 2-Flight (192/192) */
+    /* 3. R1-P0-13: 48x (1,1) + 48x (2,2) T5C opposite-side prefix collisions across arena & callback in 1-RTT & 2-Flight (96/96 exchanges) */
     {
         for (uint32_t multi22 = 0u; multi22 <= 1u; ++multi22) {
             for (uint32_t trial = 0u; trial < 48u; ++trial) {
@@ -1255,9 +1258,9 @@ static void run_v2_deterministic_crafted_and_palomar_gate(const std::vector<ocel
         }
     }
 
-    /* 4. 10K-scale & tier-boundary ladder (d = 995, 996, 997, 1000, 2500, 5000, 9600) in 1-RTT & 2-Flight (<= 2 sender frames) */
+    /* 4. 10K-scale & tier-boundary ladder (including full d = 10,000 across ALL 4 profiles) in 1-RTT & 2-Flight (<= 2 sender frames) */
     {
-        const uint32_t kLadder[] = {0u, 1u, 24u, 25u, 256u, 995u, 996u, 997u, 1000u, 2500u, 5000u, 9600u};
+        const uint32_t kLadder[] = {0u, 1u, 24u, 25u, 256u, 995u, 996u, 997u, 1000u, 2500u, 5000u, 10000u};
         ocelot_v2_config_t max_c{};
         FCHECK(ocelot_v2_config_init(&max_c, sizeof(max_c)) == OCELOT_OK);
         max_c.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
@@ -1282,7 +1285,10 @@ static void run_v2_deterministic_crafted_and_palomar_gate(const std::vector<ocel
                 OCELOT_V2_PROFILE_SLPB8, OCELOT_V2_PROFILE_T3_INDEXED46,
                 OCELOT_V2_PROFILE_T5A_CYCLIC32, OCELOT_V2_PROFILE_T5C_LOOKUP32
             };
-            const uint32_t prof = (d >= 5000u) ? static_cast<uint32_t>(OCELOT_V2_PROFILE_SLPB8) : profs4[idx & 3u];
+            const uint32_t p_start = (d == 10000u) ? 0u : (idx & 3u);
+            const uint32_t p_end   = (d == 10000u) ? 4u : (p_start + 1u);
+            for (uint32_t p_i = p_start; p_i < p_end; ++p_i) {
+            const uint32_t prof = profs4[p_i];
             const uint32_t kb = (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
             for (uint32_t two_fl = 0u; two_fl <= 1u; ++two_fl) {
                 ocelot_v2_config_t cfg{};
@@ -1345,6 +1351,7 @@ static void run_v2_deterministic_crafted_and_palomar_gate(const std::vector<ocel
                 FCHECK(ocelot_v2_decoder_extract_diff(dec, got_r.data(), d_r + 1u, got_l.data(), d_l + 1u) == OCELOT_OK);
                 FCHECK(v2_verify_directional_set_oracle(kb, rem_k.data(), d_r, loc_k.data(), d_l, got_r.data(), rn, got_l.data(), ln));
             }
+            }
         }
         std::free(eraw);
         std::free(draw);
@@ -1395,21 +1402,26 @@ static void run_v2_soundness_worker(
     V2SoundStats st_acc{};
     for (uint32_t t = 0u; t < trials; ++t) {
         ++st_acc.total_trials;
-        const uint32_t prof = profs[t & 3u];
+        /* R2-P1-12: Orthogonal quotient dimensions so every (profile, two_fl, cat, cb_fault) cell is uniformly covered */
+        const uint32_t prof_idx = t % 4u;
+        const uint32_t prof = profs[prof_idx];
         const uint32_t kb = (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
-        const bool two_fl = ((t & 4u) != 0u);
-        const bool use_cb = (prof == OCELOT_V2_PROFILE_T5C_LOOKUP32 && ((t & 16u) != 0u));
+        const uint32_t mode_idx = (t / 4u) % 2u;
+        const bool two_fl = (mode_idx != 0u);
+        const uint32_t cat = (t / 8u) % 8u;
+        const bool use_cb = (prof == OCELOT_V2_PROFILE_T5C_LOOKUP32 && (((t / 64u) % 2u) != 0u));
 
         /* Trial categories:
          *  0..4: valid inputs (d in 0..max_diff, including heavy+ribbon d=1..20, PinSketch-24 d<=24, Stage-2 d=25..64, T5C (1,1) h0 collisions)
          *  5:    workspace exhaustion (arena_bytes - 64)
-         *  6:    overloaded d > max_diff (or callback fault)
+         *  6:    overloaded d > max_diff (or callback fault modes 1, 2, 3)
          *  7:    tampered / truncated wire bytes */
-        const uint32_t cat = t & 7u;
         const bool ws_short = (cat == 5u);
         const bool overload = (cat == 6u);
         const bool tamper   = (cat == 7u);
-        const uint32_t cb_fault = (use_cb && overload && ((t & 32u) != 0u)) ? (1u + ((t >> 6u) & 1u)) : 0u;
+        const uint32_t cb_fault = (use_cb && overload) ? ((t / 128u) % 4u) : 0u;
+        ++st_acc.cell_hits[prof_idx][mode_idx][cat];
+        if (cb_fault >= 1u && cb_fault <= 3u) ++st_acc.cb_fault_hits[cb_fault - 1u];
 
         ocelot_v2_config_t cfg{};
         (void)ocelot_v2_config_init(&cfg, sizeof(cfg));
@@ -1487,8 +1499,9 @@ static void run_v2_soundness_worker(
 
         ocelot_status_t st = OCELOT_OK;
         size_t rn = 0u, ln = 0u;
-        out_r[0] = 0xEEu;
-        out_l[0] = 0xDDu;
+        uint8_t can_r[64], can_l[64];
+        std::memset(can_r, 0xEEu, sizeof(can_r));
+        std::memset(can_l, 0xDDu, sizeof(can_l));
         {
             HotAllocGuard hg;
             ocelot_v2_encoder_t* enc = nullptr;
@@ -1531,7 +1544,10 @@ static void run_v2_soundness_worker(
             } else {
                 size_t cr = 999u, cl = 888u;
                 FCHECK(ocelot_v2_decoder_diff_counts(dec, &cr, &cl) == OCELOT_BAD_STATE && cr == 999u && cl == 888u);
-                FCHECK(out_r[0] == 0xEEu && out_l[0] == 0xDDu);
+                FCHECK(ocelot_v2_decoder_extract_diff(dec, can_r, 2u, can_l, 2u) == OCELOT_BAD_STATE);
+                for (size_t bi = 0u; bi < sizeof(can_r); ++bi) {
+                    FCHECK(can_r[bi] == 0xEEu && can_l[bi] == 0xDDu);
+                }
             }
         }
 
@@ -1586,6 +1602,18 @@ static void run_v2_adversarial_soundness(
         tot.unexpected_valid_reject += s.unexpected_valid_reject;
         tot.malformed_reject        += s.malformed_reject;
         tot.workspace_exhausted     += s.workspace_exhausted;
+        for (uint32_t p = 0u; p < 4u; ++p)
+            for (uint32_t m = 0u; m < 2u; ++m)
+                for (uint32_t c = 0u; c < 8u; ++c)
+                    tot.cell_hits[p][m][c] += s.cell_hits[p][m][c];
+        for (uint32_t f = 0u; f < 3u; ++f) tot.cb_fault_hits[f] += s.cb_fault_hits[f];
+    }
+    if (total_v2_trials >= 512u) {
+        for (uint32_t p = 0u; p < 4u; ++p)
+            for (uint32_t m = 0u; m < 2u; ++m)
+                for (uint32_t c = 0u; c < 8u; ++c)
+                    FCHECK(tot.cell_hits[p][m][c] > 0ULL);
+        for (uint32_t f = 0u; f < 3u; ++f) FCHECK(tot.cb_fault_hits[f] > 0ULL);
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const uint64_t hot_allocs = g_hot_heap_violations.load(std::memory_order_relaxed);

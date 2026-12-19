@@ -27,10 +27,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Run verify_perf_gates.py (--self-test --check-source) & Full 3-Stage GitHub Math Gate
+      - name: Run audit_isa.py & verify_perf_gates.py (--self-test --check-source) & Full 3-Stage GitHub Math Gate
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          python3 -B -W error scripts/audit_isa.py --self-test
+          python3 -B -O -W error scripts/audit_isa.py --self-test
           python3 -B -W error scripts/verify_perf_gates.py --self-test --check-source .
           python3 -B -O -W error scripts/verify_perf_gates.py --self-test --check-source .
           python3 -B bench/scripts/verify_github_math.py README.md BENCHMARKS.md math.md math_details.md code_math.md docs/math bindings/README.md proofs/ocelot_bounds/README.md
@@ -49,6 +51,7 @@ jobs:
             cc: gcc
             cxx: g++
             opt_flags: "-O3 -DNDEBUG"
+            expect_opt: "-O3"
             audit_shared: true
             audit_linked_elf: true
             test_install: true
@@ -57,6 +60,7 @@ jobs:
             cc: gcc
             cxx: g++
             opt_flags: "-O2 -DNDEBUG"
+            expect_opt: "-O2"
             audit_shared: true
             audit_linked_elf: true
             test_install: false
@@ -65,6 +69,7 @@ jobs:
             cc: clang
             cxx: clang++
             opt_flags: "-O3 -DNDEBUG"
+            expect_opt: "-O3"
             audit_shared: true
             audit_linked_elf: true
             test_install: true
@@ -73,6 +78,7 @@ jobs:
             cc: clang
             cxx: clang++
             opt_flags: "-O2 -DNDEBUG"
+            expect_opt: "-O2"
             audit_shared: true
             audit_linked_elf: true
             test_install: false
@@ -81,6 +87,7 @@ jobs:
             cc: gcc
             cxx: g++
             opt_flags: "-O3 -DNDEBUG"
+            expect_opt: "-O3"
             audit_shared: true
             audit_linked_elf: true
             test_install: false
@@ -89,6 +96,25 @@ jobs:
             cc: gcc
             cxx: g++
             opt_flags: "-O2 -DNDEBUG"
+            expect_opt: "-O2"
+            audit_shared: true
+            audit_linked_elf: true
+            test_install: false
+          - name: Linux ARM64 (Clang -O3 Release + NEON + Shared/ELF Audit)
+            os: ubuntu-24.04-arm
+            cc: clang
+            cxx: clang++
+            opt_flags: "-O3 -DNDEBUG"
+            expect_opt: "-O3"
+            audit_shared: true
+            audit_linked_elf: true
+            test_install: false
+          - name: Linux ARM64 (Clang Genuine -O2 + NEON + Shared/ELF Audit)
+            os: ubuntu-24.04-arm
+            cc: clang
+            cxx: clang++
+            opt_flags: "-O2 -DNDEBUG"
+            expect_opt: "-O2"
             audit_shared: true
             audit_linked_elf: true
             test_install: false
@@ -97,6 +123,7 @@ jobs:
             cc: clang
             cxx: clang++
             opt_flags: "-O3 -DNDEBUG"
+            expect_opt: "-O3"
             audit_shared: true
             audit_linked_elf: false
             test_install: false
@@ -119,14 +146,17 @@ jobs:
           cmake --build build -j
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure
-      - name: Audit Per-TU ISA Isolation, Hot-Loop Spills & 51-Symbol OCELOT_1.0 + OCELOT_2.0 ABI
+      - name: Audit Per-TU ISA Isolation, Effective Opt Flag, Hot-Loop Spills & 59-Symbol OCELOT_1.0 + OCELOT_2.0 ABI
         if: ${{ matrix.audit_shared && matrix.audit_linked_elf }}
         run: |
-          python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs
-      - name: Audit Per-TU ISA Isolation & Mach-O 51-Symbol Shared Exports
+          python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs --verify-opt-flag="${{ matrix.expect_opt }}"
+          python3 -B scripts/verify_perf_gates.py --check-source . --build-dir build
+          UNDEF_V1=$(nm -u build/CMakeFiles/test_frozen_v1_consumer.dir/tests/test_frozen_v1_consumer.c.o | grep -c 'ocelot_')
+          test "${UNDEF_V1}" -eq 31
+      - name: Audit Per-TU ISA Isolation, Effective Opt Flag & Mach-O 59-Symbol Shared Exports
         if: ${{ matrix.audit_shared && !matrix.audit_linked_elf }}
         run: |
-          python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared
+          python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --verify-opt-flag="${{ matrix.expect_opt }}"
       - name: Verify Relocated CMake Install, pkg-config & find_package(ocelot)
         if: ${{ matrix.test_install }}
         env:
@@ -149,8 +179,40 @@ jobs:
           "${RUNNER_TEMP}/ocelot-consumer/build/app"
           "${RUNNER_TEMP}/ocelot-consumer/build/app_st"
 
+  wasm-simd128:
+    name: WebAssembly SIMD128 (-O3 & Genuine -O2 + Node.js Runtime Parity)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "3.1.64"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build, Audit (.o + .su) & Execute WASM SIMD128 Suite (-O3 and -O2)
+        run: |
+          for opt in "-O3" "-O2"; do
+            bdir="build-wasm${opt}"
+            emcmake cmake -S . -B "${bdir}" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_FLAGS_RELEASE="${opt} -DNDEBUG" \
+              -DCMAKE_CXX_FLAGS_RELEASE="${opt} -DNDEBUG" \
+              -DOCELOT_BUILD_SHARED=OFF \
+              -DOCELOT_BUILD_TESTS=ON \
+              -DOCELOT_WARNINGS_AS_ERRORS=ON
+            cmake --build "${bdir}" -j
+            python3 -B scripts/audit_isa.py --build-dir "${bdir}" --hooks-off --verify-opt-flag="${opt}"
+            node "${bdir}/test_c99_abi.js"
+            node "${bdir}/test_frozen_v1_consumer.js"
+            node "${bdir}/test_simd_kats.js"
+            node "${bdir}/test_kit_experiments.js"
+            node "${bdir}/test_scalar_core.js"
+          done
+
   sanitizers:
-    name: Linux x86-64 (Clang ASan + UBSan + LSan)
+    name: Linux x86-64 (Clang ASan + UBSan + LSan + Enum)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -158,7 +220,7 @@ jobs:
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
       - uses: actions/checkout@v4
-      - name: Configure, Build & Test (ASan + UBSan)
+      - name: Configure, Build & Test (ASan + UBSan + Enum)
         env:
           CC: clang
           CXX: clang++
@@ -168,10 +230,10 @@ jobs:
             -DOCELOT_BUILD_SHARED=ON \
             -DOCELOT_BUILD_TESTS=ON \
             -DOCELOT_WARNINGS_AS_ERRORS=ON \
-            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined,enum -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined,enum -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined,enum" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined,enum"
           cmake --build build-asan -j
           ctest --test-dir build-asan --output-on-failure
       - name: Build & Smoke-Run libFuzzer Harness (ASan + UBSan)
@@ -181,10 +243,10 @@ jobs:
         run: |
           cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOCELOT_BUILD_SHARED=OFF -DOCELOT_BUILD_TESTS=OFF -DOCELOT_BUILD_FUZZERS=ON -DOCELOT_WARNINGS_AS_ERRORS=ON -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-fuzz -j
-          ./build-fuzz/fuzz_ocelot_wire_and_api -max_total_time=10 -print_final_stats=1
+          ./build-fuzz/fuzz_ocelot_wire_and_api -max_total_time=10 -max_len=4096 -print_final_stats=1
 
   bindings:
-    name: Language Bindings (Rust, Go, Python)
+    name: Language Bindings (Rust, Go, Python + Binding Object ISA/Stack Audit)
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -197,25 +259,48 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Test Rust Bindings
+      - name: Test Rust Bindings & Audit Produced Objects
         working-directory: bindings/rust
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --release
-      - name: Test Go Bindings (-race, cgocheck2)
+          RS_OBJS=$(find target/release/build -name 'ocelot_*.o' -print)
+          test -n "${RS_OBJS}"
+          for o in ${RS_OBJS}; do python3 -B ../../scripts/audit_isa.py --plain-obj "${o}"; done
+      - name: Test Go Bindings (-race, cgocheck2) & Audit Produced Objects
         working-directory: bindings/go
         run: |
           ./build_native.sh
+          for o in native/obj/*.o; do python3 -B ../../scripts/audit_isa.py --plain-obj "${o}"; done
           go vet ./...
           GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
-      - name: Test Python Bindings (Installed & In-Place)
+      - name: Test Python Bindings (Installed & In-Place) & Audit Produced Objects
         run: |
           python3 -m pip install --upgrade pip pytest setuptools wheel
           python3 -m pip install --no-build-isolation ./bindings/python
           python3 -B -m pytest bindings/python/tests
           python3 -B -O -m pytest bindings/python/tests
           (cd bindings/python && python3 setup.py build_ext --inplace && python3 -m pytest -v && python3 -B -m pytest -v && python3 -B -O -m pytest -v)
+          PY_OBJS=$(find bindings/python/build -name 'ocelot_*.o' -print)
+          test -n "${PY_OBJS}"
+          for o in ${PY_OBJS}; do python3 -B scripts/audit_isa.py --plain-obj "${o}"; done
           (cd "${RUNNER_TEMP}" && python3 -B -I "${GITHUB_WORKSPACE}/bindings/python/demo.py")
+
+  go-debian12-gcc12:
+    name: Go Bindings on Stock Debian 12 Bookworm (GCC-12 Strict -Werror + cgocheck2 -race)
+    runs-on: ubuntu-24.04
+    container:
+      image: golang:1.22-bookworm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strict ./build_native.sh + go vet + GOEXPERIMENT=cgocheck2 go test -race
+        working-directory: bindings/go
+        run: |
+          ./build_native.sh
+          go vet ./...
+          GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
+          go run ./cmd/demo
 
   lean-proofs:
     name: Lean 4 Zero-Mathlib Proofs (proofs/ocelot_bounds)

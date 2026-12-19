@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Verifies 100% bit-exact parity across all compiled & CPU-supported ISAs against
- * `ocelot_get_kernels_scalar()` across all 13 `OcelotKernelTable` slots and 51 C99 ABI exports (`OCELOT_1.0 + OCELOT_2.0`), plus
- * official NIST FIPS-197 AES-128 & SipHash-2-4-128 reference KATs and GF(2^64) laws.
+ * `ocelot_get_kernels_scalar()` across all 13 `OcelotKernelTable` slots, frozen golden
+ * `OC20` / `OR20` wire-transcript & literal Cantor Stage-1 KATs, and official NIST
+ * FIPS-197 AES-128 & SipHash-2-4-128 reference KATs (full 59-symbol link audit lives in `test_c99_abi.c`).
  */
 
 #include "internal/ocelot_kernels.hpp"
@@ -1114,6 +1115,95 @@ static void test_dispatch_contract() noexcept {
 
 } // namespace
 
+
+static uint64_t kat_fnv1a64(const void* data, size_t len) noexcept {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0u; i < len; ++i) {
+        h ^= p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+struct GoldenCantorKat {
+    uint32_t m;
+    uint64_t fnv64;
+};
+
+static constexpr GoldenCantorKat kCantorKats[9] = {
+    {16u, 0xcd5c6617bcbe4db1ULL},
+    {32u, 0xcf3290869284c0d9ULL},
+    {33u, 0xe669c0d65d8aac23ULL},
+    {64u, 0x95bda3b7e1da2ca8ULL},
+    {110u, 0xc78ce4930766214eULL},
+    {174u, 0x4e3f091ee806fef4ULL},
+    {241u, 0xd06662333485f5a5ULL},
+    {255u, 0xc0d1f84a97b1ac38ULL},
+    {256u, 0x2f51fc70fce28725ULL},
+};
+
+struct GoldenV2TranscriptKat {
+    uint32_t max_diff;
+    uint32_t prof;
+    uint32_t two_fl;
+    size_t f1_len;
+    uint64_t f1_fnv;
+    size_t req_len;
+    uint64_t req_fnv;
+    size_t f2_len;
+    uint64_t f2_fnv;
+};
+
+static constexpr GoldenV2TranscriptKat kV2GoldenKats[16] = {
+    {96u, 3u, 0u, 2927u, 0xebe4bc148fb1a9abULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 3u, 1u, 1660u, 0x6225bbc75b8207b9ULL, 16u, 0x308ce9747431bfe4ULL, 882u, 0x5e080cdc6c671265ULL},
+    {96u, 4u, 0u, 2721u, 0xacf8dd2fd0b5e1caULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 4u, 1u, 1728u, 0x17254019208b27feULL, 16u, 0x8a6bac581fe6bd00ULL, 1279u, 0x479ae3028e2b1e1bULL},
+    {96u, 5u, 0u, 6536u, 0x6f3a42639d18f7e6ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 5u, 1u, 1712u, 0xaaff156a1a935177ULL, 16u, 0xa00b6f857bd5c065ULL, 3718u, 0x20883929f1a63448ULL},
+    {96u, 7u, 0u, 7624u, 0xbbb126619f6b89a0ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 7u, 1u, 1808u, 0x35b4b1d62a194545ULL, 16u, 0x8f352b29057c8bb8ULL, 4006u, 0x42f2f987eafd4149ULL},
+    {1000u, 3u, 0u, 41231u, 0x65614326d3b996b5ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 3u, 1u, 1660u, 0x39b81728117e675bULL, 16u, 0xe733074a25e31dd6ULL, 882u, 0xf276103f19b54cdcULL},
+    {1000u, 4u, 0u, 65795u, 0xf9dd40ed7ded894eULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 4u, 1u, 1728u, 0x0e9f7c889b86a55cULL, 16u, 0x1ab558cab59877ccULL, 1279u, 0x9b174a7a05f65d31ULL},
+    {1000u, 5u, 0u, 70664u, 0x2afcc0677f5ac0f1ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 5u, 1u, 1712u, 0x1b741e4ec19e175dULL, 16u, 0x58811afb842304b3ULL, 3718u, 0x37f7028c2ca2ee8bULL},
+    {1000u, 7u, 0u, 80360u, 0x0d486b7047569540ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 7u, 1u, 1808u, 0x718d4e2f5c95b361ULL, 16u, 0xc5b9ee6d8915a51fULL, 4006u, 0x4c119c555e04b106ULL},
+};
+
+struct GoldenV2EscalationKat {
+    uint32_t prof;
+    size_t f1_len;
+    uint64_t f1_fnv;
+    size_t req_len;
+    uint64_t req_fnv;
+    size_t f2_len;
+    uint64_t f2_fnv;
+};
+
+static constexpr GoldenV2EscalationKat kV2Escalation10kKats[4] = {
+    {3u, 1660u, 0xa3fc8ac73e69b14dULL, 16u, 0x0f3b58e89e7eb986ULL, 41231u, 0x094ddb18ea99a573ULL},
+    {4u, 1728u, 0xc71f277a0cbdae41ULL, 16u, 0x508c96a90d0ec80cULL, 65795u, 0x7d3b2b2e81f7602eULL},
+    {5u, 1712u, 0x0f8f7d54228664d6ULL, 16u, 0xb49c3a04277afe42ULL, 74264u, 0x3a2be4fa85d398e5ULL},
+    {7u, 1808u, 0x3adf82d88d4e5781ULL, 16u, 0x5b6f035096c8e906ULL, 85160u, 0x876a31a5aed71e02ULL},
+};
+
+static void sort_raw_keys_in_place(uint8_t* arr, uint32_t cnt, uint32_t kb) noexcept {
+    uint8_t tmp[32];
+    for (uint32_t i = 1u; i < cnt; ++i) {
+        memcpy(tmp, arr + i * kb, kb);
+        uint32_t j = i;
+        while (j > 0u && memcmp(arr + (j - 1u) * kb, tmp, kb) > 0) {
+            memcpy(arr + j * kb, arr + (j - 1u) * kb, kb);
+            --j;
+        }
+        memcpy(arr + j * kb, tmp, kb);
+    }
+}
+
 static void test_v2_kernels_and_wire_parity(
     const ocelot::OcelotKernelTable* ref,
     const ocelot::OcelotKernelTable* kt) noexcept
@@ -1359,14 +1449,21 @@ static void test_v2_kernels_and_wire_parity(
                 } else {
                     size_t rnr = 0u, lnr = 0u, rnk = 0u, lnk = 0u;
                     uint8_t out_rr[32 * 32], out_lr[32 * 32], out_rk[32 * 32], out_lk[32 * 32];
+                    uint8_t exp_rem_sorted[28 * 32], exp_loc_sorted[20 * 32];
+                    memcpy(exp_rem_sorted, rem_keys + 16u * kb, 28u * kb);
+                    memcpy(exp_loc_sorted, loc_keys + 16u * kb, 20u * kb);
+                    sort_raw_keys_in_place(exp_rem_sorted, 28u, kb);
+                    sort_raw_keys_in_place(exp_loc_sorted, 20u, kb);
                     if (ocelot_v2_decoder_diff_counts(dr, &rnr, &lnr) != OCELOT_OK ||
                         ocelot_v2_decoder_diff_counts(dk, &rnk, &lnk) != OCELOT_OK ||
                         rnr != 28u || lnr != 20u || rnk != 28u || lnk != 20u ||
                         ocelot_v2_decoder_extract_diff(dr, out_rr, 32u, out_lr, 32u) != OCELOT_OK ||
                         ocelot_v2_decoder_extract_diff(dk, out_rk, 32u, out_lk, 32u) != OCELOT_OK ||
                         memcmp(out_rr, out_rk, 28u * kb) != 0 ||
-                        memcmp(out_lr, out_lk, 20u * kb) != 0) {
-                        fail_msg(kt->isa_name, "v2_wire_parity", "extracted directional keys diverge from scalar");
+                        memcmp(out_lr, out_lk, 20u * kb) != 0 ||
+                        memcmp(out_rk, exp_rem_sorted, 28u * kb) != 0 ||
+                        memcmp(out_lk, exp_loc_sorted, 20u * kb) != 0) {
+                        fail_msg(kt->isa_name, "v2_wire_parity", "extracted directional keys diverge from ground truth");
                     }
                 }
             } else {
@@ -1374,6 +1471,186 @@ static void test_v2_kernels_and_wire_parity(
             }
             free(raw_er); free(raw_ek); free(raw_dr); free(raw_dk);
             free(f_r); free(f_k); free(f2_r); free(f2_k);
+        }
+    }
+
+    /* 6. R2-P2-09: Frozen independent golden Stage-1 Cantor/SR-IRS & OC20/OR20 transcript KATs (including 10K escalation) */
+    {
+        uint8_t col[256];
+        for (uint32_t u = 0u; u < 256u; ++u) col[u] = static_cast<uint8_t>((u * 73u + 19u) & 0xFFu);
+        for (size_t gi = 0u; gi < sizeof(kCantorKats) / sizeof(kCantorKats[0]); ++gi) {
+            uint8_t sig[256] = {};
+            ocelot::ocelot_v2_hybrid_encode_layer256(col, kCantorKats[gi].m, sig, kt);
+            if (kat_fnv1a64(sig, kCantorKats[gi].m) != kCantorKats[gi].fnv64) {
+                fail_msg(kt->isa_name, "v2_golden_cantor_kat", "Stage-1 layer bytes drifted from frozen golden KAT");
+                return;
+            }
+        }
+
+        for (size_t gi = 0u; gi < sizeof(kV2GoldenKats) / sizeof(kV2GoldenKats[0]); ++gi) {
+            const GoldenV2TranscriptKat& g = kV2GoldenKats[gi];
+            const uint32_t kb = (g.prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || g.prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
+            ocelot_v2_config_t c{};
+            (void)ocelot_v2_config_init(&c, sizeof(c));
+            c.profile = g.prof;
+            c.flags = g.two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+            c.isa_override = static_cast<uint32_t>(kt->isa_id);
+            c.key_bytes = kb;
+            c.max_keys = 128u;
+            c.max_diff = g.max_diff;
+            c.exporter_bytes = 32u;
+            c.session_id[0] = static_cast<uint8_t>(0x5Au + g.two_fl + (g.max_diff == 1000u ? 0x20u : 0u));
+            c.channel_exporter[0] = 0x3Cu;
+
+            uint8_t rem_keys[44 * 32], loc_keys[36 * 32], exp_rem[28 * 32], exp_loc[20 * 32];
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                uint64_t w0 = 0x11000000ULL + i * 101ULL;
+                memset(rem_keys + i * kb, static_cast<int>(i + 1u), kb);
+                memcpy(rem_keys + i * kb, &w0, 8u);
+                memcpy(loc_keys + i * kb, rem_keys + i * kb, kb);
+            }
+            for (uint32_t i = 16u; i < 44u; ++i) {
+                uint64_t w0 = 0x22000000ULL + i * 131ULL;
+                memset(rem_keys + i * kb, static_cast<int>(0x40u + i), kb);
+                memcpy(rem_keys + i * kb, &w0, 8u);
+            }
+            for (uint32_t i = 16u; i < 36u; ++i) {
+                uint64_t w0 = 0x33000000ULL + i * 149ULL;
+                memset(loc_keys + i * kb, static_cast<int>(0x80u + i), kb);
+                memcpy(loc_keys + i * kb, &w0, 8u);
+            }
+            memcpy(exp_rem, rem_keys + 16u * kb, 28u * kb);
+            memcpy(exp_loc, loc_keys + 16u * kb, 20u * kb);
+            sort_raw_keys_in_place(exp_rem, 28u, kb);
+            sort_raw_keys_in_place(exp_loc, 20u, kb);
+
+            size_t ews = 0u, dws = 0u, fb = 0u;
+            (void)ocelot_v2_encoder_workspace_bytes(&c, &ews);
+            (void)ocelot_v2_decoder_workspace_bytes(&c, &dws);
+            (void)ocelot_v2_frame_bytes_bound(&c, &fb);
+            void* ea = aligned_alloc(64u, ((ews + 63u) / 64u) * 64u);
+            void* da = aligned_alloc(64u, ((dws + 63u) / 64u) * 64u);
+            uint8_t* f1 = static_cast<uint8_t*>(malloc(fb));
+            uint8_t* f2 = static_cast<uint8_t*>(malloc(fb));
+            if (!ea || !da || !f1 || !f2) {
+                free(ea); free(da); free(f1); free(f2);
+                fail_msg(kt->isa_name, "v2_golden_kat", "alloc failed");
+                return;
+            }
+            ocelot_v2_encoder_t* enc = nullptr;
+            ocelot_v2_decoder_t* dec = nullptr;
+            size_t l1 = 0u, rql = 0u, l2 = 0u, rn = 0u, ln = 0u;
+            uint8_t req[64] = {}, out_r[32 * 32], out_l[32 * 32];
+            if (ocelot_v2_encoder_init(&c, ea, ews, &enc) != OCELOT_OK ||
+                ocelot_v2_decoder_init(&c, da, dws, &dec) != OCELOT_OK ||
+                ocelot_v2_encoder_ingest_batch(enc, rem_keys, 44u) != OCELOT_OK ||
+                ocelot_v2_decoder_ingest_local_batch(dec, loc_keys, 36u) != OCELOT_OK ||
+                ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1, fb, &l1) != OCELOT_OK) {
+                free(ea); free(da); free(f1); free(f2);
+                fail_msg(kt->isa_name, "v2_golden_kat", "init/emit failed");
+                return;
+            }
+            ocelot_status_t st = ocelot_v2_decoder_process_frame(dec, f1, l1, req, sizeof(req), &rql);
+            if (g.two_fl != 0u) {
+                if (st != OCELOT_NEED_MORE ||
+                    ocelot_v2_encoder_respond(enc, req, rql, f2, fb, &l2) != OCELOT_OK ||
+                    ocelot_v2_decoder_process_frame(dec, f2, l2, nullptr, 0u, nullptr) != OCELOT_OK) {
+                    free(ea); free(da); free(f1); free(f2);
+                    fail_msg(kt->isa_name, "v2_golden_kat", "2-flight transition failed");
+                    return;
+                }
+            } else if (st != OCELOT_OK) {
+                free(ea); free(da); free(f1); free(f2);
+                fail_msg(kt->isa_name, "v2_golden_kat", "1-RTT decode failed");
+                return;
+            }
+            if (l1 != g.f1_len || kat_fnv1a64(f1, l1) != g.f1_fnv ||
+                rql != g.req_len || kat_fnv1a64(req, rql) != g.req_fnv ||
+                l2 != g.f2_len || kat_fnv1a64(f2, l2) != g.f2_fnv ||
+                ocelot_v2_decoder_diff_counts(dec, &rn, &ln) != OCELOT_OK ||
+                rn != 28u || ln != 20u ||
+                ocelot_v2_decoder_extract_diff(dec, out_r, 32u, out_l, 32u) != OCELOT_OK ||
+                memcmp(out_r, exp_rem, 28u * kb) != 0 ||
+                memcmp(out_l, exp_loc, 20u * kb) != 0) {
+                free(ea); free(da); free(f1); free(f2);
+                fail_msg(kt->isa_name, "v2_golden_kat", "OC20/OR20 bytes or directional keys drifted from frozen golden KAT");
+                return;
+            }
+            free(ea); free(da); free(f1); free(f2);
+        }
+
+        /* 10K escalation 2-Flight golden KATs (d = 1100 across all 4 profiles) */
+        for (size_t gi = 0u; gi < sizeof(kV2Escalation10kKats) / sizeof(kV2Escalation10kKats[0]); ++gi) {
+            const GoldenV2EscalationKat& g = kV2Escalation10kKats[gi];
+            const uint32_t kb = (g.prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || g.prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
+            ocelot_v2_config_t c{};
+            (void)ocelot_v2_config_init(&c, sizeof(c));
+            c.profile = g.prof;
+            c.flags = OCELOT_V2_FLAG_TWO_FLIGHT;
+            c.isa_override = static_cast<uint32_t>(kt->isa_id);
+            c.key_bytes = kb;
+            c.max_keys = 1500u;
+            c.max_diff = 1200u;
+            c.exporter_bytes = 32u;
+            c.session_id[0] = 0x99u;
+            c.channel_exporter[0] = 0x77u;
+
+            uint8_t* rem_k = static_cast<uint8_t*>(malloc(560u * kb));
+            uint8_t* loc_k = static_cast<uint8_t*>(malloc(540u * kb));
+            uint8_t* exp_r = static_cast<uint8_t*>(malloc(560u * kb));
+            uint8_t* exp_l = static_cast<uint8_t*>(malloc(540u * kb));
+            uint8_t* out_r = static_cast<uint8_t*>(malloc(560u * kb));
+            uint8_t* out_l = static_cast<uint8_t*>(malloc(540u * kb));
+            for (uint32_t i = 0u; i < 560u; ++i) {
+                uint64_t w0 = 0x44000000ULL + i * 199ULL;
+                memset(rem_k + i * kb, static_cast<int>((i + 1u) & 0xFFu), kb);
+                memcpy(rem_k + i * kb, &w0, 8u);
+            }
+            for (uint32_t i = 0u; i < 540u; ++i) {
+                uint64_t w0 = 0x88000000ULL + i * 211ULL;
+                memset(loc_k + i * kb, static_cast<int>((0x80u + i) & 0xFFu), kb);
+                memcpy(loc_k + i * kb, &w0, 8u);
+            }
+            memcpy(exp_r, rem_k, 560u * kb);
+            memcpy(exp_l, loc_k, 540u * kb);
+            sort_raw_keys_in_place(exp_r, 560u, kb);
+            sort_raw_keys_in_place(exp_l, 540u, kb);
+
+            size_t ews = 0u, dws = 0u, fb = 0u, l1 = 0u, rql = 0u, l2 = 0u, rn = 0u, ln = 0u;
+            (void)ocelot_v2_encoder_workspace_bytes(&c, &ews);
+            (void)ocelot_v2_decoder_workspace_bytes(&c, &dws);
+            (void)ocelot_v2_frame_bytes_bound(&c, &fb);
+            void* ea = aligned_alloc(64u, ((ews + 63u) / 64u) * 64u);
+            void* da = aligned_alloc(64u, ((dws + 63u) / 64u) * 64u);
+            uint8_t* f1 = static_cast<uint8_t*>(malloc(fb));
+            uint8_t* f2 = static_cast<uint8_t*>(malloc(fb));
+            uint8_t req[64] = {};
+            ocelot_v2_encoder_t* enc = nullptr;
+            ocelot_v2_decoder_t* dec = nullptr;
+            const bool ok =
+                ea && da && f1 && f2 && rem_k && loc_k && exp_r && exp_l && out_r && out_l &&
+                ocelot_v2_encoder_init(&c, ea, ews, &enc) == OCELOT_OK &&
+                ocelot_v2_decoder_init(&c, da, dws, &dec) == OCELOT_OK &&
+                ocelot_v2_encoder_ingest_batch(enc, rem_k, 560u) == OCELOT_OK &&
+                ocelot_v2_decoder_ingest_local_batch(dec, loc_k, 540u) == OCELOT_OK &&
+                ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1, fb, &l1) == OCELOT_OK &&
+                ocelot_v2_decoder_process_frame(dec, f1, l1, req, sizeof(req), &rql) == OCELOT_NEED_MORE &&
+                ocelot_v2_encoder_respond(enc, req, rql, f2, fb, &l2) == OCELOT_OK &&
+                ocelot_v2_decoder_process_frame(dec, f2, l2, nullptr, 0u, nullptr) == OCELOT_OK &&
+                l1 == g.f1_len && kat_fnv1a64(f1, l1) == g.f1_fnv &&
+                rql == g.req_len && kat_fnv1a64(req, rql) == g.req_fnv &&
+                l2 == g.f2_len && kat_fnv1a64(f2, l2) == g.f2_fnv &&
+                ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK &&
+                rn == 560u && ln == 540u &&
+                ocelot_v2_decoder_extract_diff(dec, out_r, 560u, out_l, 540u) == OCELOT_OK &&
+                memcmp(out_r, exp_r, 560u * kb) == 0 &&
+                memcmp(out_l, exp_l, 540u * kb) == 0;
+            free(ea); free(da); free(f1); free(f2);
+            free(rem_k); free(loc_k); free(exp_r); free(exp_l); free(out_r); free(out_l);
+            if (!ok) {
+                fail_msg(kt->isa_name, "v2_golden_10k_escalation_kat", "10K 2-Flight transcript drifted from frozen golden KAT");
+                return;
+            }
         }
     }
 }

@@ -397,7 +397,7 @@ fn ocelot_v2_all_profiles_and_lookup_callback() {
                 let f2 = enc.respond(&req).unwrap();
                 outcome = dec.process_frame(&f2).unwrap();
                 rounds += 1;
-                assert!(rounds <= 3);
+                assert!(rounds <= 1);
             }
             assert_eq!(outcome, V2ProcessOutcome::Solved);
 
@@ -572,4 +572,192 @@ fn v2_r2_version_callback_reset_empty_and_collision_hardening() {
     .unwrap();
     dec.ingest_local_batch(&loc_blob).unwrap();
     assert_eq!(dec.process_frame(&f1).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_INPUT);
+}
+
+
+// Compile-time static assertions: V2Encoder & V2Decoder are Send and strictly !Sync (R2-P2-19)
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<ocelot::V2Encoder>();
+    assert_send::<ocelot::V2Decoder>();
+};
+
+trait AmbiguousIfSync<A> {
+    fn check() {}
+}
+impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+struct IsSyncTag;
+impl<T: ?Sized + Sync> AmbiguousIfSync<IsSyncTag> for T {}
+const _: () = {
+    let _ = <ocelot::V2Encoder as AmbiguousIfSync<_>>::check;
+    let _ = <ocelot::V2Decoder as AmbiguousIfSync<_>>::check;
+};
+
+#[test]
+fn v2_r3_lifecycle_retirement_excessive_traits_and_additive_apis() {
+    use ocelot::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    struct DropObserver(Arc<AtomicUsize>);
+    impl Drop for DropObserver {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let sid = [0x63u8; 16];
+    let mk32 = |w0: u64, w1: u64, w2: u64, w3: u64| -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[0..8].copy_from_slice(&w0.to_le_bytes());
+        b[8..16].copy_from_slice(&w1.to_le_bytes());
+        b[16..24].copy_from_slice(&w2.to_le_bytes());
+        b[24..32].copy_from_slice(&w3.to_le_bytes());
+        b
+    };
+
+    let t5c_cfg = V2Config::new(V2Profile::T5cLookup32, 32, 0, 64)
+        .unwrap()
+        .with_session_id(sid);
+    let mut enc = V2Encoder::new(t5c_cfg).unwrap();
+    let r_key = mk32(0x1122_3344_5566_7788, 1, 2, 3);
+    enc.ingest_batch(&r_key).unwrap();
+    let f1 = enc.emit_flight1(OCELOT_V2_TIER_AUTO).unwrap();
+
+    // 1. R2-P1-09: Panic or bad candidate during remote-only verification MUST NOT commit reconciliation!
+    let mut dec = V2Decoder::new(t5c_cfg).unwrap();
+    dec.set_lookup(|_h0| panic!("db_failure_during_remote_verify"))
+        .unwrap();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = dec.process_frame(&f1);
+    }));
+    assert!(caught.is_err());
+    assert_eq!(dec.diff_counts().unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
+    assert_eq!(dec.extract_diff().unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
+
+    dec.reset(None).unwrap();
+    dec.set_lookup(|h0| vec![{
+        let mut b = [0u8; 32];
+        b[0..8].copy_from_slice(&(h0 ^ 1).to_le_bytes());
+        b
+    }])
+    .unwrap();
+    assert_eq!(dec.process_frame(&f1).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_INPUT);
+    assert_eq!(dec.diff_counts().unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
+
+    // 2. R2-P2-19: Failed reset MUST preserve installed callback; replacement, clear_lookup, reset(None), reset(Some) retire owners!
+    dec.reset(None).unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    {
+        let obs = DropObserver(drops.clone());
+        let calls_c = calls.clone();
+        dec.set_lookup(move |_h0| {
+            let _keep = &obs;
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        })
+        .unwrap();
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    // Construct an oversized config exceeding current workspace so reset(Some(big_cfg)) fails!
+    let big_cfg = V2Config::new(V2Profile::T5cLookup32, 32, 4096, 996)
+        .unwrap()
+        .with_session_id(sid);
+    assert!(dec.reset(Some(big_cfg)).is_err());
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(dec.process_frame(&f1).unwrap(), V2ProcessOutcome::Solved);
+    assert!(calls.load(Ordering::SeqCst) >= 1);
+    // R2-P2-17: Post-reconciled empty ingest_local_batch MUST return OCELOT_BAD_STATE
+    assert_eq!(dec.ingest_local_batch(&[]).unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
+
+    // Replacement retires previous closure immediately
+    {
+        let obs2 = DropObserver(drops.clone());
+        dec.set_lookup(move |_h0| {
+            let _keep = &obs2;
+            Vec::new()
+        })
+        .unwrap();
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    dec.clear_lookup().unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    {
+        let obs3 = DropObserver(drops.clone());
+        dec.set_lookup(move |_h0| {
+            let _keep = &obs3;
+            Vec::new()
+        })
+        .unwrap();
+    }
+    dec.reset(None).unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
+    {
+        let obs4 = DropObserver(drops.clone());
+        dec.set_lookup(move |_h0| {
+            let _keep = &obs4;
+            Vec::new()
+        })
+        .unwrap();
+    }
+    dec.reset(Some(t5c_cfg)).unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 4);
+
+    // 3. R2-P2-18: 100,000-candidate callback return bounded to <= 8 inspections in O(1)
+    let mut huge = vec![[0u8; 32]; 100_000];
+    for (i, slot) in huge.iter_mut().take(8).enumerate() {
+        *slot = mk32(0x1122_3344_5566_7788, 100 + i as u64, 2, 3);
+    }
+    // Index 8 has mismatched prefix; bounded prefix scan (<= 8) MUST NOT inspect huge[8..]!
+    huge[8] = mk32(0xDEAD_BEEF_DEAD_BEEF, 9, 9, 9);
+    dec.set_lookup(move |h0| {
+        if h0 == 0x1122_3344_5566_7788 {
+            huge.clone()
+        } else {
+            Vec::new()
+        }
+    })
+    .unwrap();
+    let t0 = Instant::now();
+    assert_eq!(dec.process_frame(&f1).unwrap(), V2ProcessOutcome::Solved);
+    assert!(t0.elapsed().as_millis() < 250);
+
+    // 4. R2-P2-17 & R2-P2-19: Valid 1024-thread boundary + explicit-scratch precedence
+    let s_cfg = V2Config::new(V2Profile::Slpb8, 8, 0, 64).unwrap().with_session_id(sid);
+    let mut s_enc = V2Encoder::new(s_cfg).unwrap();
+    s_enc.ingest_batch_mt(&[], 1024).unwrap();
+    s_enc.ingest_batch_mt(&42u64.to_le_bytes(), 1024).unwrap();
+    let mut small_v2_scr = MtScratch::new_v2(s_cfg, 2).unwrap();
+    assert_eq!(
+        s_enc.ingest_batch_mt_with_scratch(&[], 4, &mut small_v2_scr).unwrap_err().code(),
+        ocelot_sys::OCELOT_BUFFER_TOO_SMALL
+    );
+
+    // 5. Verify 8 additive OCELOT_2.0 streaming / MT-receiver / gated-peel functions
+    assert_eq!(burst_interleave32_frame(2), 9);
+    assert_eq!(schedule_tx_frame(4, 4, true), 0);
+    let v1_cfg = Config::new(Profile::Pair3_21B, 8, 0, 256, 64).unwrap();
+    let mut dec_scr = MtScratch::new_for_decoder(v1_cfg, 2).unwrap();
+    let mut v1_enc = Encoder::new(v1_cfg).unwrap();
+    let mut v1_dec = Decoder::new(v1_cfg).unwrap();
+    let mut k16 = Vec::new();
+    k16.extend_from_slice(&0x1001u64.to_le_bytes());
+    k16.extend_from_slice(&0x2002u64.to_le_bytes());
+    v1_enc.ingest_batch(&k16).unwrap();
+    v1_dec
+        .ingest_local_batch_mt_with_scratch(&k16[..8], 2, &mut dec_scr)
+        .unwrap();
+    v1_dec.set_peel_gate(250).unwrap();
+    assert!(!v1_dec.has_anchor());
+    let mut frm_buf = vec![0u8; 4096];
+    let fn_bytes = v1_enc.emit_cells(0, 32, &mut frm_buf).unwrap();
+    v1_dec.ingest_remote_frame(&frm_buf[..fn_bytes]).unwrap();
+    assert!(v1_dec.has_anchor());
+    assert_eq!(v1_dec.contiguous_prefix_cells(), 32);
+    assert_eq!(
+        v1_dec.step_peel_gated(u32::MAX, true).unwrap(),
+        DecodeProgress::Solved
+    );
 }

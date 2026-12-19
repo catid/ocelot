@@ -540,6 +540,17 @@ def gf4ColDotComb : List (BitVec 2) → List (List (BitVec 2)) → List (BitVec 
   | _, _, [] => 0#2
   | w, c :: cs, x :: xs => gf4Mul (gf4Dot w c) x ^^^ gf4ColDotComb w cs xs
 
+def gf4ColComb (n : Nat) : List (List (BitVec 2)) → List (BitVec 2) → List (BitVec 2)
+  | [], _ => List.replicate n 0#2
+  | _, [] => List.replicate n 0#2
+  | c :: cs, x :: xs => gf4VecXor (gf4VecScale x c) (gf4ColComb n cs xs)
+
+def gf4CrumbPayloads (xRows : List (List (BitVec 2))) (p : Nat) : List (BitVec 2) :=
+  xRows.map (fun row => row.getD p 0#2)
+
+def gf4HidCrumb (n : Nat) (cols xRows : List (List (BitVec 2))) (p : Nat) : List (BitVec 2) :=
+  gf4ColComb n cols (gf4CrumbPayloads xRows p)
+
 def gf4MultiCrumbProj (w : List (BitVec 2)) (cols xRows : List (List (BitVec 2))) (u : List (BitVec 2)) : BitVec 2 :=
   gf4ColDotComb w cols (xRows.map (fun row => gf4Dot row u))
 
@@ -680,23 +691,171 @@ def v2Gf4DependentCounterexample : Bool :=
   (gf4Dot w (gf4VecXor a0 a1) == 0#2) &&
   (gf4Dot w a0 != 0#2)
 
+theorem gf4Mul_zero_left (x : BitVec 2) : gf4Mul 0#2 x = 0#2 := by
+  revert x; exact bitvec2_cases rfl rfl rfl rfl
+
+theorem gf4Mul_comm_dist (u v z : BitVec 2) :
+    gf4Mul (u ^^^ v) z = (gf4Mul u z ^^^ gf4Mul v z) := by
+  revert z; refine bitvec2_cases ?_ ?_ ?_ ?_
+  all_goals (revert v; refine bitvec2_cases ?_ ?_ ?_ ?_)
+  all_goals (revert u; refine bitvec2_cases ?_ ?_ ?_ ?_)
+  all_goals rfl
+
+theorem gf4VecXor_length : ∀ (u v : List (BitVec 2)),
+    u.length = v.length → (gf4VecXor u v).length = u.length
+  | [], [], _ => rfl
+  | _ :: us, _ :: vs, h => by
+    simp only [List.length_cons, Nat.add_right_cancel_iff] at h
+    simp only [gf4VecXor, List.length_cons, gf4VecXor_length us vs h]
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+
+theorem gf4ColComb_length (n : Nat) :
+    ∀ (cols : List (List (BitVec 2))) (xs : List (BitVec 2)),
+      (∀ c ∈ cols, c.length = n) →
+      (gf4ColComb n cols xs).length = n
+  | [], _, _ => by simp [gf4ColComb]
+  | _ :: _, [], _ => by simp [gf4ColComb]
+  | c :: cs, x :: xs, hcols => by
+    have hc : c.length = n := hcols c List.mem_cons_self
+    have hcs : ∀ c' ∈ cs, c'.length = n := fun c' hm => hcols c' (List.mem_cons_of_mem c hm)
+    have hsc : (gf4VecScale x c).length = n := by simp [gf4VecScale, hc]
+    have hrec := gf4ColComb_length n cs xs hcs
+    simp only [gf4ColComb]
+    rw [gf4VecXor_length _ _ (by omega), hsc]
+
+theorem gf4Dot_replicate_zero : ∀ (w : List (BitVec 2)) (n : Nat),
+    gf4Dot w (List.replicate n 0#2) = 0#2
+  | [], _ => rfl
+  | _ :: _, 0 => rfl
+  | _ :: ws, n + 1 => by
+    simp only [List.replicate, gf4Dot, gf4Mul_zero_right, gf4Dot_replicate_zero ws n, bitvec2_zero_xor]
+
+theorem gf4Dot_colComb (w : List (BitVec 2)) :
+    ∀ (cols : List (List (BitVec 2))) (xs : List (BitVec 2)),
+      (∀ c ∈ cols, c.length = w.length) →
+      gf4Dot w (gf4ColComb w.length cols xs) = gf4ColDotComb w cols xs
+  | [], _, _ => by simp [gf4ColComb, gf4ColDotComb, gf4Dot_replicate_zero]
+  | _ :: _, [], _ => by simp [gf4ColComb, gf4ColDotComb, gf4Dot_replicate_zero]
+  | c :: cs, x :: xs, hcols => by
+    have hc : c.length = w.length := hcols c List.mem_cons_self
+    have hcs : ∀ c' ∈ cs, c'.length = w.length := fun c' hm => hcols c' (List.mem_cons_of_mem c hm)
+    have hsc : (gf4VecScale x c).length = (gf4ColComb w.length cs xs).length := by
+      rw [gf4ColComb_length w.length cs xs hcs]
+      simp [gf4VecScale, hc]
+    simp only [gf4ColComb, gf4ColDotComb]
+    rw [gf4Dot_xor_right w _ _ hsc, gf4Dot_scale_right, gf4Dot_colComb w cs xs hcs]
+
+theorem gf4ColDotComb_xor (w : List (BitVec 2)) :
+    ∀ (cols : List (List (BitVec 2))) (xs ys : List (BitVec 2)),
+      xs.length = ys.length →
+      gf4ColDotComb w cols (gf4VecXor xs ys) = (gf4ColDotComb w cols xs ^^^ gf4ColDotComb w cols ys)
+  | [], _, _, _ => by simp [gf4ColDotComb]
+  | _ :: _, [], [], _ => by simp [gf4VecXor, gf4ColDotComb]
+  | _ :: _, [], _ :: _, h => by simp at h
+  | _ :: _, _ :: _, [], h => by simp at h
+  | c :: cs, x :: xs, y :: ys, h => by
+    simp only [List.length_cons, Nat.add_right_cancel_iff] at h
+    simp only [gf4VecXor, gf4ColDotComb]
+    rw [(gf4_field_laws (gf4Dot w c) x y).1, gf4ColDotComb_xor w cs xs ys h, bitvec2_xor_4swap]
+
+theorem gf4ColDotComb_scale (w : List (BitVec 2)) (z : BitVec 2) :
+    ∀ (cols : List (List (BitVec 2))) (xs : List (BitVec 2)),
+      gf4ColDotComb w cols (xs.map (fun x => gf4Mul x z)) = gf4Mul (gf4ColDotComb w cols xs) z
+  | [], _ => by simp [gf4ColDotComb, gf4Mul_zero_left]
+  | _ :: _, [] => by simp [gf4ColDotComb, gf4Mul_zero_left]
+  | c :: cs, x :: xs => by
+    simp only [List.map, gf4ColDotComb]
+    rw [gf4ColDotComb_scale w z cs xs, ← (gf4_field_laws (gf4Dot w c) x z).2.1, ← gf4Mul_comm_dist]
+
+theorem gf4ColDotComb_all_zero (w : List (BitVec 2)) :
+    ∀ (cols : List (List (BitVec 2))) (xs : List (BitVec 2)),
+      (∀ x ∈ xs, x = 0#2) →
+      gf4ColDotComb w cols xs = 0#2
+  | [], _, _ => by simp [gf4ColDotComb]
+  | _ :: _, [], _ => by simp [gf4ColDotComb]
+  | _ :: cs, x :: xs, hzero => by
+    have hx : x = 0#2 := hzero x List.mem_cons_self
+    have hxs : ∀ x' ∈ xs, x' = 0#2 := fun x' hm => hzero x' (List.mem_cons_of_mem x hm)
+    simp only [gf4ColDotComb, hx, gf4Mul_zero_right, bitvec2_zero_xor]
+    exact gf4ColDotComb_all_zero w cs xs hxs
+
+theorem gf4Dot_cons_right (row : List (BitVec 2)) (u0 : BitVec 2) (us : List (BitVec 2)) :
+    gf4Dot row (u0 :: us) = (gf4Mul (row.getD 0 0#2) u0 ^^^ gf4Dot (row.drop 1) us) := by
+  cases row with
+  | nil => simp [gf4Dot, gf4Mul_zero_left]
+  | cons _ _ => rfl
+
+theorem list_map_xor_split {α : Type} (f g : α → BitVec 2) :
+    ∀ (rs : List α),
+      rs.map (fun r => f r ^^^ g r) = gf4VecXor (rs.map f) (rs.map g)
+  | [] => rfl
+  | _ :: rs => by simp only [List.map, gf4VecXor, list_map_xor_split f g rs]
+
+theorem list_drop1_getD_zero (row : List (BitVec 2)) (p : Nat) :
+    (row.drop 1).getD p 0#2 = row.getD (p + 1) 0#2 := by
+  cases row with
+  | nil => simp
+  | cons _ _ => simp
+
+theorem gf4MultiCrumbProj_zero_of_crumbs (w : List (BitVec 2)) (cols : List (List (BitVec 2))) :
+    ∀ (u : List (BitVec 2)) (xRows : List (List (BitVec 2))),
+      (∀ p < u.length, gf4ColDotComb w cols (gf4CrumbPayloads xRows p) = 0#2) →
+      gf4MultiCrumbProj w cols xRows u = 0#2
+  | [], xRows, _ => by
+    unfold gf4MultiCrumbProj
+    apply gf4ColDotComb_all_zero
+    intro x hx
+    rcases List.mem_map.mp hx with ⟨row, _, rfl⟩
+    cases row <;> rfl
+  | u0 :: us, xRows, hcrumbs => by
+    unfold gf4MultiCrumbProj
+    have hsplit : xRows.map (fun row => gf4Dot row (u0 :: us)) =
+        gf4VecXor
+          ((gf4CrumbPayloads xRows 0).map (fun x => gf4Mul x u0))
+          ((xRows.map (fun row => row.drop 1)).map (fun row => gf4Dot row us)) := by
+      simp only [gf4Dot_cons_right, list_map_xor_split, gf4CrumbPayloads, List.map_map]
+      rfl
+    rw [hsplit, gf4ColDotComb_xor w cols _ _ (by simp [gf4CrumbPayloads]), gf4ColDotComb_scale]
+    have h0 : gf4ColDotComb w cols (gf4CrumbPayloads xRows 0) = 0#2 :=
+      hcrumbs 0 (by simp)
+    rw [h0, gf4Mul_zero_left, bitvec2_zero_xor]
+    have hrec := gf4MultiCrumbProj_zero_of_crumbs w cols us (xRows.map (fun row => row.drop 1)) (fun p hp => by
+      have hp1 := hcrumbs (p + 1) (by simp; omega)
+      have heq : gf4CrumbPayloads (xRows.map (fun row => row.drop 1)) p = gf4CrumbPayloads xRows (p + 1) := by
+        unfold gf4CrumbPayloads
+        simp only [List.map_map]
+        congr 1
+        funext row
+        exact list_drop1_getD_zero row p
+      rw [heq]
+      exact hp1)
+    exact hrec
+
 /-- Theorem 28 (`v2_gf4_nullspace_orthogonality_soundness`):
     Certifies `GF(4)` Subspace-MUSIC residual cancellation, isolated single-column identification,
-    multi-column identification under full hidden-payload row rank (`GF(4)` right-selector), and
-    an explicit dependent-payload counterexample showing why rank independence is necessary. -/
+    multi-column identification derived by linearity from the explicit hidden-contribution matrix
+    decomposition `gf4HidCrumb` and per-crumb nullspace equations under a `GF(4)` right-selector
+    (full hidden-payload row rank), plus an explicit dependent-payload counterexample demonstrating
+    that unconditional identification fails when hidden payload rows are linearly dependent. -/
 theorem v2_gf4_nullspace_orthogonality_soundness
     (w oddContrib hidContrib a_c : List (BitVec 2)) (x_c : BitVec 2)
+    (oddCrumbs : Nat → List (BitVec 2))
     (cols xRows : List (List (BitVec 2))) (u : List (BitVec 2)) (j : Nat)
     (hlen : oddContrib.length = hidContrib.length)
     (hw_odd : gf4Dot w oddContrib = 0#2)
     (hw_y : gf4Dot w (gf4VecXor oddContrib hidContrib) = 0#2) :
     gf4Dot w hidContrib = 0#2 ∧
     (hidContrib = gf4VecScale x_c a_c → x_c ≠ 0#2 → gf4Dot w a_c = 0#2) ∧
-    (cols.length = xRows.length →
+    ((∀ c ∈ cols, c.length = w.length) →
+      (∀ p < u.length,
+        (oddCrumbs p).length = w.length ∧
+        gf4Dot w (oddCrumbs p) = 0#2 ∧
+        gf4Dot w (gf4VecXor (oddCrumbs p) (gf4HidCrumb w.length cols xRows p)) = 0#2) →
+      cols.length = xRows.length →
       j < cols.length →
       (∀ i < cols.length, gf4Dot (xRows.getD i []) u = (if i == j then 1#2 else 0#2)) →
-      gf4MultiCrumbProj w cols xRows u = 0#2 →
-      gf4Dot w (cols.getD j []) = 0#2) ∧
+      gf4MultiCrumbProj w cols xRows u = 0#2 ∧ gf4Dot w (cols.getD j []) = 0#2) ∧
     v2Gf4DependentCounterexample = true := by
   rw [gf4Dot_xor_right w oddContrib hidContrib hlen, hw_odd, bitvec2_zero_xor] at hw_y
   refine ⟨hw_y, ?_, ?_, by decide⟩
@@ -705,7 +864,19 @@ theorem v2_gf4_nullspace_orthogonality_soundness
     rcases ((gf4_field_laws 0#2 (gf4Dot w a_c) x_c).2.2.2).mp hw_y with hzero | hxc
     · exact hzero
     · exact False.elim (hx_nz hxc)
-  · intro hcl hj hsel hproj
+  · intro hcols hcrumbs hcl hj hsel
+    have hproj : gf4MultiCrumbProj w cols xRows u = 0#2 := by
+      apply gf4MultiCrumbProj_zero_of_crumbs w cols u xRows
+      intro p hp
+      rcases hcrumbs p hp with ⟨hodd_len, hodd_z, hy_z⟩
+      have hhid_len : (gf4HidCrumb w.length cols xRows p).length = w.length :=
+        gf4ColComb_length w.length cols (gf4CrumbPayloads xRows p) hcols
+      rw [gf4Dot_xor_right w (oddCrumbs p) (gf4HidCrumb w.length cols xRows p) (by omega),
+          hodd_z, bitvec2_zero_xor] at hy_z
+      unfold gf4HidCrumb at hy_z
+      rw [← gf4Dot_colComb w cols (gf4CrumbPayloads xRows p) hcols]
+      exact hy_z
+    refine ⟨hproj, ?_⟩
     rw [← gf4MultiCrumbProj_select w cols xRows u j hcl hj hsel]
     exact hproj
 
@@ -746,9 +917,10 @@ def v2Slpb8FrameBytes10K1Rtt (rEighth nCube : Nat) : Nat :=
   48 + 192 + 1639 + 512 + s1 + 8 * eighthBytes
 
 /-- Theorem 30 (`v2_oc20_slpb8_1rtt_wire_bytes_exact`):
-    Certifies Stage-1 `1K` (`1,220 B`), `Flight-1` (`1,660 B`), production default `1-RTT` `1K`
-    (`R = 996, n_cube = 20 -> 7,858 B`), parameterized `(R, n_cube)` formula (including `n_cube = 24 -> 7,882 B`),
-    and production default `10K` tier (`d = 997..2,500`, `R_e = 420, n_cube = 20 -> 41,231 B`). -/
+    Certifies fixed-configuration `SLPB8` wire sizes: Stage-1 `1K` (`1,220 B`), `Flight-1` (`1,660 B`),
+    parameterized `1K`-tier `1-RTT` `(R, n_cube)` formula (`(996, 20) -> 7,858 B`, `(996, 24) -> 7,882 B`),
+    and fixed `10K`-tier configuration `(R_e = 420, n_cube = 20) -> 41,231 B` (piecewise `AUTO` planner
+    thresholds and two-flight escalation sizes are verified directly against the C++ planner). -/
 theorem v2_oc20_slpb8_1rtt_wire_bytes_exact (rBand nCube : Nat) :
     v2Slpb8Stage1TotalBytes v2Slpb8Prof1K = 1220 ∧
     v2Slpb8Flight1Bytes = 48 + 1612 ∧
