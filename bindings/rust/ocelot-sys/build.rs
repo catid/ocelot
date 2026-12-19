@@ -110,6 +110,11 @@ fn compile_tu(
     for d in extra_defs {
         cmd.arg(format!("-D{d}"));
     }
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+    {
+        cmd.args(["-mcpu=generic", "-mtune=apple-m1"]);
+    }
     cmd.args(isa_flags);
     cmd.arg(format!("-I{}", inc_dir.display()));
     cmd.arg("-c").arg(src).arg("-o").arg(obj);
@@ -139,11 +144,16 @@ fn main() {
     if let Ok(lib_dir) = env::var("OCELOT_LIB_DIR") {
         let lib_dir_path = Path::new(&lib_dir);
         println!("cargo:rustc-link-search=native={lib_dir}");
-        if lib_dir_path.join("libocelot_static.a").is_file() {
-            println!("cargo:rustc-link-lib=static=ocelot_static");
+        let name = if lib_dir_path.join("libocelot_static.a").is_file() {
+            "ocelot_static"
         } else {
-            println!("cargo:rustc-link-lib=static=ocelot");
+            "ocelot"
+        };
+        let archive = lib_dir_path.join(format!("lib{name}.a"));
+        if archive.is_file() {
+            println!("cargo:rerun-if-changed={}", archive.display());
         }
+        println!("cargo:rustc-link-lib=static={name}");
         if target_os == "macos" {
             println!("cargo:rustc-link-lib=c++");
         } else if target_os == "windows" {

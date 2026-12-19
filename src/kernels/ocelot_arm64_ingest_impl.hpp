@@ -106,15 +106,16 @@ static OCELOT_ARM_ING_INLINE uint64_t next_cell_q24_raw_arm64(
         (SchedId == kSchedBeta120) ? kSchedM_Beta120 :
         (SchedId == kSchedBeta162) ? kSchedM_Beta162 : kSchedM_Beta150Est;
     constexpr uint32_t TwoC = (SchedId == kSchedBeta162) ? 3u : 2u;
+    constexpr uint64_t kBias = static_cast<uint64_t>(TwoC - 2u) << 24;
 
     if (__builtin_expect((u_rand >> 56) != 0ULL, 1)) {
         const uint32_t e = static_cast<uint32_t>(__builtin_clzll(u_rand));
         const uint32_t m = static_cast<uint32_t>(((u_rand << e) >> 55) & 0xFFULL);
         const uint64_t inv_u_q24 = (E[e] * static_cast<uint64_t>(M[m])) >> 15;
-        const uint64_t fac = inv_u_q24 - (1ULL << 24);
         const uint64_t two_i_c = 2ULL * static_cast<uint64_t>(idx) + static_cast<uint64_t>(TwoC);
-        const uint64_t add = (two_i_c * fac) >> 25;
-        return static_cast<uint64_t>(idx) + 1ULL + add;
+        /* e < 8 => inv_u_q24 <= 0x656DCA93 < 2^31; two_i_c <= 0x1FFFFFFFF < 2^33
+         * => two_i_c * inv_u_q24 < 2^63.8 < 2^64, folding idx + 1 with 0 overflow! */
+        return (two_i_c * inv_u_q24 - kBias) >> 25;
     }
     return static_cast<uint64_t>(next_cell_q24(idx, u_rand, E, M, TwoC));
 }

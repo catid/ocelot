@@ -23,11 +23,11 @@ This reference links every mathematical object, `.rodata` lookup table, wire byt
 | Mathematical Object | Source File & Symbol | Implementation Notes |
 | :--- | :--- | :--- |
 | `Q24*Q15` exponent & mantissa tables (`1.0 KiB` each) | `src/internal/ocelot_q24_tables.hpp`: `kSchedE_Beta150Est[64]`, `kSchedM_Beta150Est[256]`, `kSchedE_Beta120`, `kSchedM_Beta120`, `kSchedE_Beta162`, `kSchedM_Beta162` | Pure POD `.rodata`; `E[e]` capped at `2^63` (`0x8000000000000000`); `kSchedM64_*` widens `M[256]` to `uint64_t` for AVX-512 `VPGATHERQQ` |
-| `Q24*Q15` integer jump (`next_cell_q24`) | `src/internal/ocelot_q24_tables.hpp:214-245` | `clz64_gpr`, fast 64-bit `(E*M) >> 15` for `e < 28` + cold 128-bit `mul64x64_128` for `e >= 28` (`0` monotonicity inversions across all `16,384` `(e,m)` buckets); guards `(p_hi >> 25) != 0` and `OCELOT_MAX_CELL - idx` |
-| `HARMONIC` exact `F(k)=(k+1)(k+2)` bracket | `src/core/ocelot_sampler.hpp:60-210` | `div128_by_64(fi - 1, UINT64_MAX, u)` (pure-GPR ARM64 single-`udiv` fast path) + `192`-entry `consteval` centered-seed `isqrt64(q)` + `ocelot_next_cell_bounded`; exact ceiling `f_max = (2^32 - 1) * 2^32 = 0xFFFFFFFF00000000` (`F(OCELOT_MAX_CELL)`) |
-| Role B `SplitMix64` stepper | `src/internal/ocelot_q24_tables.hpp:247-253` | `splitmix64_step_one` + vectorized `OcelotKernelTable::splitmix64_step_batch` |
-| Path A: L2-resident fused streaming (`<= 512 KiB`) | `src/core/ocelot_slab_builder.cpp:379-401`, `src/kernels/ocelot_avx512_ingest_impl.hpp`, `src/kernels/ocelot_arm64_ingest_impl.hpp` | `kt->ingest_q24_stream`: Cell-0 register hoist; 16-lane AVX-512 `VPEXPANDQ/D` + `_mm512_mullo_epi64` (`x86_64`) and 4-slot register-resident GPR+NEON streaming (`aarch64`) + final drain |
-| Path B: `512`-cell L1D radix slab (`> 512 KiB` or `HARMONIC`) | `src/core/ocelot_slab_builder.cpp:117-483`, `src/core/ocelot_core_internal.hpp:24, 333-339` | `kL1SlabCells = 512` (`8–40 KiB`), Cell-0 chunk hoist, 8-slot `splitmix64_step_batch` / inline ARM64 GPR stepping, `64 × 128 B = 8 KiB` arena `SlabCursor` |
+| `Q24*Q15` integer jump (`next_cell_q24`, `next_cell_q24_small`) | `src/internal/ocelot_q24_tables.hpp:214-262` | `clz64_gpr`, fast 64-bit `(E*M) >> 15` for `e < 28` + `next_cell_q24_small` prefix fastpath (`e < 16, idx < 32768`) + cold 128-bit `mul64x64_128` for `e >= 28` (`0` monotonicity inversions across all `16,384` `(e,m)` buckets); guards `(p_hi >> 25) != 0` and `OCELOT_MAX_CELL - idx` |
+| `HARMONIC` exact `F(k)=(k+1)(k+2)` bracket | `src/core/ocelot_sampler.hpp:39-196` | `div128_by_64(fi - 1, UINT64_MAX, u)` (pure-GPR ARM64 single-`udiv` fast path) + `192`-entry `consteval` centered-seed `isqrt64(q)` + `ocelot_next_cell_bounded`; exact ceiling `f_max = (2^32 - 1) * 2^32 = 0xFFFFFFFF00000000` (`F(OCELOT_MAX_CELL)`) |
+| Role B `SplitMix64` stepper | `src/internal/ocelot_q24_tables.hpp:264-270` | `splitmix64_step_one` + vectorized `OcelotKernelTable::splitmix64_step_batch` |
+| Path A: L2-resident fused streaming (`<= 512 KiB`) | `src/core/ocelot_slab_builder.cpp:450-472`, `src/kernels/ocelot_avx512_ingest_impl.hpp`, `src/kernels/ocelot_arm64_ingest_impl.hpp` | `kt->ingest_q24_stream`: Cell-0 register hoist; 16-lane AVX-512 `VPEXPANDQ/D` + `_mm512_mullo_epi64` (`x86_64`) and 4-slot register-resident GPR+NEON streaming (`aarch64`) + final drain |
+| Path B: `512`-cell L1D radix slab (`> 512 KiB` or `HARMONIC`) | `src/core/ocelot_slab_builder.cpp:90-555`, `src/core/ocelot_core_internal.hpp:24, 607-613` | `kL1SlabCells = 512` (`8–40 KiB`), Cell-0 chunk hoist, 8-slot `splitmix64_step_batch` / inline ARM64 GPR stepping, `64 × 128 B = 8 KiB` arena `SlabCursor` |
 
 ---
 
@@ -36,14 +36,14 @@ This reference links every mathematical object, `.rodata` lookup table, wire byt
 | Mathematical Object | Source File & Symbol | Size / Exact Constant |
 | :--- | :--- | :--- |
 | Reduction pentanomial $`T^{64}+T^4+T^3+T+1`$ | `src/internal/ocelot_kernels.hpp:33` (`kGf64PolyLow`) | `0x1BULL` |
-| Top-nibble modular reduction table | `src/core/ocelot_gf64.hpp:104-106` (`kGf64RedTopNib[16]`) | `32 B` (`16 × uint16_t`) |
-| Byte-spread Frobenius squaring LUT | `src/core/ocelot_gf64.hpp:86-103` (`kGf64SqByte[256]`) | `512 B` (`256 × uint16_t`), `gf64_sq()` |
-| Itoh–Tsujii inversion & Montgomery batch | `src/core/ocelot_gf64.hpp:129-193` (`gf64_inv`, `gf64_batch_inv`) | `10` muls + `63` squarings; `16`-cell batch in `try_peel_pair3_batch` |
+| Top-nibble modular reduction table | `src/core/ocelot_gf64.hpp:107-109` (`kGf64RedTopNib[16]`) | `32 B` (`16 × uint16_t`) |
+| Byte-spread Frobenius squaring LUT | `src/core/ocelot_gf64.hpp:89-106, 119-125` (`kGf64SqByte[256]`) | `512 B` (`256 × uint16_t`), `gf64_sq()` |
+| Itoh–Tsujii inversion & Montgomery batch | `src/core/ocelot_gf64.hpp:132-171, 223-245` (`gf64_inv`, `gf64_batch_inv`) | `10` muls + `63` squarings; `24`-cell / `48`-key batch in `try_peel_pair3_batch` |
 | Trace mask $`\mathrm{Tr}(h) = h_{63} \oplus h_{61}`$ | `src/internal/ocelot_kernels.hpp:34` (`kGf64TraceMask64`) | `0xA000000000000000ULL` |
 | Rank-63 Artin–Schreier right inverse $`H_{\mathrm{AS}}`$ | `src/internal/ocelot_kernels.hpp:45-62` (`kArtinSchreierH[64]`) | `512 B` (`64 × uint64_t`), canonical bit `(u & 1) == 0` |
 | GFNI `8×8` affine bit-matrix tiles | `src/internal/ocelot_kernels.hpp:70-79` (`kArtinSchreierGfni[8][8]`) | `512 B` (`8` insns/8 solves on AVX-512+GFNI; `16` on AVX2+GFNI) |
 | Non-GFNI 4-bit nibble solver LUT | `src/internal/ocelot_kernels.hpp:82-102` (`kArtinSchreierNib`) | `2 KiB` (`consteval`, `0` `.init_array`) |
-| Multi-limb upper-limb separation | `src/core/ocelot_gf64.hpp:265-295` | `2` muls + `2` XORs per upper limb (`a_l = (M_l ^ (b * d_l)) * s1_inv`) |
+| Multi-limb upper-limb separation | `src/core/ocelot_gf64.hpp:327-343` | `2` muls + `2` XORs per upper limb (`a_l = (M_l ^ (b * d_l)) * s1_inv`) |
 
 ---
 
@@ -51,13 +51,13 @@ This reference links every mathematical object, `.rodata` lookup table, wire byt
 
 | Mathematical / Protocol Layer | Source File & Symbol | Exact Structure / Constants |
 | :--- | :--- | :--- |
-| Frame-0 wire order | `src/core/ocelot_slab_builder.cpp:1004-1029`, `src/core/ocelot_peel_decoder.cpp:1145-1197` | `0..47`: `OCL1` header; `48..48+P-1`: `pinsketch_odd[32]` (`P in {0,256}`); `48+P..48+P+S-1`: `global_s3` (`S in {0,8,16,32}`); `48+P+S..end`: `cells[]` (short -> `OCELOT_INCOMPLETE`, excess -> `OCELOT_CORRUPT`) |
-| Cell pack / unpack (9 profiles) | `src/core/ocelot_wire.cpp:34-120` | XOR words LE first, trailing `tag24`/`tag32` + `cnt8`/`cnt32` (`cnt8` wraps mod `256`) |
+| Frame-0 wire order | `src/core/ocelot_slab_builder.cpp:1297-1319`, `src/core/ocelot_peel_decoder.cpp:2914-3010` | `0..47`: `OCL1` header; `48..48+P-1`: `pinsketch_odd[32]` (`P in {0,256}`); `48+P..48+P+S-1`: `global_s3` (`S in {0,8,16,32}`); `48+P+S..end`: `cells[]` (short -> `OCELOT_INCOMPLETE`, excess -> `OCELOT_CORRUPT`) |
+| Cell pack / unpack (9 profiles) | `src/core/ocelot_wire.cpp:34-220` | XOR words LE first, trailing `tag24`/`tag32` + `cnt8`/`cnt32` (`cnt8` wraps mod `256`) |
 | Packet-0 `PinSketch` solver | `src/core/ocelot_pinsketch.cpp:284-422` (`ocelot_pinsketch_solve_d32`) | `S_{2k}=S_k^2`, `64`-step inversion-free BM (`1` terminal `gf64_inv`), fused `64`-step Frobenius chain (`x^(2^64)==x mod Lambda` + `8` batch trace polys `b=0..7`, `8..63` fallback), bounded `.su <= 12,288 B` frames |
-| Priority peel queues & `S_3` escape | `src/core/ocelot_peel_decoder.cpp:664-1511` | `peel_queue` (Priority 0 singletons) -> `pair_queue` (Priority 1, 16-way `try_peel_pair3_batch`) -> `ocelot_decoder_try_s3_escape` |
-| 6-step zero-mutation VTC barrier | `src/core/ocelot_peel_decoder.cpp:255-320` (`try_vtc_and_commit`) | Anchor -> rx cells zero -> `diff_s3 == 0` -> `diff_pinsketch_odd == 0` -> `diff_vtc == (0,0)` -> optional `remote_commitment[32]` |
+| Priority peel queues & `S_3` escape | `src/core/ocelot_peel_decoder.cpp:1837-1841, 3156-3301, 3324-3361` | `peel_queue` (Priority 0 singletons) -> `pair_queue` (Priority 1, 24-cell / 48-key `try_peel_pair3_batch`) -> `ocelot_decoder_try_s3_escape` |
+| 6-step zero-mutation VTC barrier | `src/core/ocelot_peel_decoder.cpp:413-486` (`try_vtc_and_commit`) | Anchor -> rx cells zero -> `diff_s3 == 0` -> `diff_pinsketch_odd == 0` -> `diff_vtc == (0,0)` -> optional `remote_commitment[32]` |
 | Wrapping 128-bit $`\mathbb{Z}/2^{128}\mathbb{Z}`$ VTC accum | `src/core/ocelot_gf64.hpp:48-64` (`core_vtc128_accum`) | Unsigned carry/borrow wrapping add/sub |
-| Session KDF & domain tags | `src/kernels/ocelot_kernels_scalar.cpp:558-605` (`ocelot_prf_ctx_init`) | Master key `session_id ^ ("OCELOT01" \|\| "V1_KDF_0")`; input `session_id[16] \|\| exporter[0 or 32] \|\| le32(key_bytes) \|\| le32(tag)`; tags `"ITM1"`, `"ITM2"`, `"VTC1"`, `"MIX1"`; `kVtcChainXorLo/Hi = 0x6A09E667F3BCC908 / 0xBB67AE8584CAA73B`; `kFeistelPadConst = 0x9E3779B97F4A7C15` |
+| Session KDF & domain tags | `src/kernels/ocelot_kernels_scalar.cpp:559-606` (`ocelot_prf_ctx_init`) | Master key `session_id ^ ("OCELOT01" \|\| "V1_KDF_0")`; input `session_id[16] \|\| exporter[0 or 32] \|\| le32(key_bytes) \|\| le32(tag)`; tags `"ITM1"`, `"ITM2"`, `"VTC1"`, `"MIX1"`; `kVtcChainXorLo/Hi = 0x6A09E667F3BCC908 / 0xBB67AE8584CAA73B`; `kFeistelPadConst = 0x9E3779B97F4A7C15` |
 | 256-bit set commitment | `src/core/ocelot_slab_builder.cpp:63-81` (`ocelot_commitment_accum_batch`) | Two independent wrapping 128-bit `SipHash-2-4-128` sums (`OCELOTC0`/`256BGUAR`, `OCELOTC1`/`WHOLESET`) |
 
 ---

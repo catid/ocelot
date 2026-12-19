@@ -442,7 +442,7 @@ static void test_prf_parity(
 static void test_splitmix64_parity(
     const ocelot::OcelotKernelTable* ref,
     const ocelot::OcelotKernelTable* kt) noexcept {
-    static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 257};
+    static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 64, 65, 257};
     Rng rng(0x5117111122223333ULL);
     for (size_t n : kCounts) {
         Buf<uint64_t> st_r(n), st_t(n), inc(n), out_r(n), out_t(n);
@@ -470,7 +470,7 @@ static void test_splitmix64_parity(
 static void test_gf64_parity(
     const ocelot::OcelotKernelTable* ref,
     const ocelot::OcelotKernelTable* kt) noexcept {
-    static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 257};
+    static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 64, 65, 257};
     static constexpr uint64_t kEdges[] = {
         0ULL, 1ULL, 2ULL, 3ULL, 0x1BULL, 0x8000000000000000ULL,
         0x8000000000000001ULL, 0xA000000000000000ULL, ~0ULL
@@ -703,6 +703,7 @@ static void test_ingest_q24_parity(
     };
     static constexpr LayoutCase kLayouts[] = {
         {4u,  0u, 0u, 16u},
+        {4u,  0u, 1u, 32u},
         {8u,  0u, 0u, 16u},
         {8u,  0u, 1u, 32u},
         {16u, 1u, 0u, 32u},
@@ -851,11 +852,11 @@ static void test_ingest_q24_parity(
 
     /* [Astra P1-12] Unaligned (+1 byte) key & cell buffers under UBSan across all 4 key_bytes & both PRFs */
     {
-        static constexpr uint32_t kStrides[] = { 16u, 16u, 32u, 48u, 80u };
-        static constexpr uint32_t kKb[]      = {  4u,  8u,  8u, 16u, 32u };
-        static constexpr uint32_t kLimbs[]   = {  0u,  0u,  0u,  1u,  3u };
-        static constexpr uint32_t kP3[]      = {  0u,  0u,  1u,  1u,  1u };
-        for (size_t idx = 0; idx < 5u; ++idx) {
+        static constexpr uint32_t kStrides[] = { 16u, 32u, 16u, 32u, 48u, 80u };
+        static constexpr uint32_t kKb[]      = {  4u,  4u,  8u,  8u, 16u, 32u };
+        static constexpr uint32_t kLimbs[]   = {  0u,  0u,  0u,  0u,  1u,  3u };
+        static constexpr uint32_t kP3[]      = {  0u,  1u,  0u,  1u,  1u,  1u };
+        for (size_t idx = 0; idx < 6u; ++idx) {
             const uint32_t mc = 37u;
             const size_t cb = static_cast<size_t>(mc) * kStrides[idx];
             Buf<uint8_t> raw_ref(cb + 16u), raw_got(cb + 16u), raw_src(cb + 16u);
@@ -877,7 +878,7 @@ static void test_ingest_q24_parity(
                 }
             }
 
-            /* Slot #1 (fused full-outputs) & Slot #9 unaligned (+1) across both AES (0) & SipHash (1) */
+            /* Slot #1 (fused full-outputs) & Slot #9 unaligned (+1) across both SipHash (0) & AES (1) */
             const size_t nkeys = 73u;
             Buf<uint8_t> raw_k(nkeys * kKb[idx] + 8u);
             uint8_t* kp = raw_k.data() + 1u;

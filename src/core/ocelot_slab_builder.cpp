@@ -143,12 +143,13 @@ __attribute__((always_inline)) static inline void push_or_drain_far_item(
     SlabCursor* __restrict cursor_scratch64,
     uint32_t& n_far) noexcept {
     if (cursor_scratch64) {
-        SlabCursor& cur = cursor_scratch64[n_far++];
+        SlabCursor cur{};
         cur.prng_state = st;
         cur.prng_inc_odd = inc;
         for (uint32_t w = 0; w < NumXorWords; ++w) cur.words[w] = words[w];
         cur.tag32_odd = stag;
         cur.next_cell = fidx;
+        cursor_scratch64[n_far++] = cur;
     } else {
         while (fidx < max_cells) {
             accum_cell_fast<NumXorWords, Stride>(io_cells, fidx, words, stag, signed_cnt);

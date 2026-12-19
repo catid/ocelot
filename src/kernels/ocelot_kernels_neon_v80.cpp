@@ -138,11 +138,10 @@ static OCELOT_NEON_ALWAYS_INLINE uint64x2_t gf64_sqr_tbl_2x(
 
 static OCELOT_NEON_ALWAYS_INLINE void transpose_8u64_to_buf64(
     const uint64_t* src8, uint8_t* dst64) noexcept {
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(src8);
-    const uint8x16_t v0 = vld1q_u8(p + 0);
-    const uint8x16_t v1 = vld1q_u8(p + 16);
-    const uint8x16_t v2 = vld1q_u8(p + 32);
-    const uint8x16_t v3 = vld1q_u8(p + 48);
+    const uint8x16_t v0 = vreinterpretq_u8_u64(vld1q_u64(src8 + 0u));
+    const uint8x16_t v1 = vreinterpretq_u8_u64(vld1q_u64(src8 + 2u));
+    const uint8x16_t v2 = vreinterpretq_u8_u64(vld1q_u64(src8 + 4u));
+    const uint8x16_t v3 = vreinterpretq_u8_u64(vld1q_u64(src8 + 6u));
 
     const uint8x16_t a0 = vuzp1q_u8(v0, v1), a1 = vuzp2q_u8(v0, v1);
     const uint8x16_t a2 = vuzp1q_u8(v2, v3), a3 = vuzp2q_u8(v2, v3);
@@ -1062,9 +1061,10 @@ OCELOT_NOINLINE void neon_v80_gf64_mul_batch(
         gf64_mul_8_buf_planes(xt, bt, rt);
         uint8x16_t o0, o1, o2, o3;
         transpose_buf64_to_4q(rt, o0, o1, o2, o3);
-        uint8_t* p = reinterpret_cast<uint8_t*>(out + i);
-        vst1q_u8(p + 0, o0);  vst1q_u8(p + 16, o1);
-        vst1q_u8(p + 32, o2); vst1q_u8(p + 48, o3);
+        vst1q_u64(out + i + 0u, vreinterpretq_u64_u8(o0));
+        vst1q_u64(out + i + 2u, vreinterpretq_u64_u8(o1));
+        vst1q_u64(out + i + 4u, vreinterpretq_u64_u8(o2));
+        vst1q_u64(out + i + 6u, vreinterpretq_u64_u8(o3));
     }
     for (; i < count; ++i) out[i] = gf64_mul_1x_scalar(a[i], b[i]);
 }
@@ -1097,9 +1097,10 @@ OCELOT_NOINLINE void neon_v80_gf64_cube_batch(
         if (out_x3) {
             uint8x16_t o0, o1, o2, o3;
             transpose_buf64_to_4q(rt, o0, o1, o2, o3);
-            uint8_t* p = reinterpret_cast<uint8_t*>(out_x3 + i);
-            vst1q_u8(p + 0, o0);  vst1q_u8(p + 16, o1);
-            vst1q_u8(p + 32, o2); vst1q_u8(p + 48, o3);
+            vst1q_u64(out_x3 + i + 0u, vreinterpretq_u64_u8(o0));
+            vst1q_u64(out_x3 + i + 2u, vreinterpretq_u64_u8(o1));
+            vst1q_u64(out_x3 + i + 4u, vreinterpretq_u64_u8(o2));
+            vst1q_u64(out_x3 + i + 6u, vreinterpretq_u64_u8(o3));
             const uint64x2_t xr = vreinterpretq_u64_u8(
                 neon_xor128(neon_xor128(o0, o1), neon_xor128(o2, o3)));
             acc_s3 ^= vgetq_lane_u64(xr, 0) ^ vgetq_lane_u64(xr, 1);
@@ -1255,11 +1256,10 @@ OCELOT_NOINLINE void neon_v80_gf64_mul_scalar_xor_batch(
             gf64_mul_8_buf_planes(xt, bt, rt);
             uint8x16_t o0, o1, o2, o3;
             transpose_buf64_to_4q(rt, o0, o1, o2, o3);
-            uint8_t* p = reinterpret_cast<uint8_t*>(io_dst + i);
-            vst1q_u8(p + 0,  neon_xor128(vld1q_u8(p + 0),  o0));
-            vst1q_u8(p + 16, neon_xor128(vld1q_u8(p + 16), o1));
-            vst1q_u8(p + 32, neon_xor128(vld1q_u8(p + 32), o2));
-            vst1q_u8(p + 48, neon_xor128(vld1q_u8(p + 48), o3));
+            vst1q_u64(io_dst + i + 0u, neon_xor_u64x2(vld1q_u64(io_dst + i + 0u), vreinterpretq_u64_u8(o0)));
+            vst1q_u64(io_dst + i + 2u, neon_xor_u64x2(vld1q_u64(io_dst + i + 2u), vreinterpretq_u64_u8(o1)));
+            vst1q_u64(io_dst + i + 4u, neon_xor_u64x2(vld1q_u64(io_dst + i + 4u), vreinterpretq_u64_u8(o2)));
+            vst1q_u64(io_dst + i + 6u, neon_xor_u64x2(vld1q_u64(io_dst + i + 6u), vreinterpretq_u64_u8(o3)));
         }
     }
     for (; i < count; ++i) io_dst[i] ^= gf64_mul_1x_scalar(scalar_c, src[i]);

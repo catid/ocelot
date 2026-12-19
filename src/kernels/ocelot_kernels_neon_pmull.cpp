@@ -1272,9 +1272,10 @@ OCELOT_NOINLINE void neon_pmull_gf64_artin_schreier_batch(
     uint8_t* hbt = opaque_ptr(hbt_raw);
     for (; i + 8u <= count; i += 8u) {
         {
-            const uint8_t* hp = reinterpret_cast<const uint8_t*>(h + i);
-            const uint8x16_t q0 = vld1q_u8(hp + 0),  q1 = vld1q_u8(hp + 16);
-            const uint8x16_t q2 = vld1q_u8(hp + 32), q3 = vld1q_u8(hp + 48);
+            const uint8x16_t q0 = vreinterpretq_u8_u64(vld1q_u64(h + i + 0u));
+            const uint8x16_t q1 = vreinterpretq_u8_u64(vld1q_u64(h + i + 2u));
+            const uint8x16_t q2 = vreinterpretq_u8_u64(vld1q_u64(h + i + 4u));
+            const uint8x16_t q3 = vreinterpretq_u8_u64(vld1q_u64(h + i + 6u));
             const uint8x16_t a0 = vuzp1q_u8(q0, q1), a1 = vuzp2q_u8(q0, q1);
             const uint8x16_t a2 = vuzp1q_u8(q2, q3), a3 = vuzp2q_u8(q2, q3);
             const uint8x16_t b0 = vuzp1q_u8(a0, a2), b1 = vuzp2q_u8(a0, a2);
@@ -1357,9 +1358,31 @@ OCELOT_NOINLINE void neon_pmull_gf64_artin_schreier_batch(
 
 OCELOT_NOINLINE void neon_pmull_gf64_pinsketch_accum_d32(
     const uint64_t* x, size_t count, uint64_t syndromes_odd[32]) noexcept {
-    const uint8x16_t vlut = vld1q_u8(kVlutBytes);
-    const uint8x16_t sq_tbl = vld1q_u8(kSqSpreadBytes);
     size_t i = 0;
+    /* Interleave four independent 2-lane odd-power chains (8 keys per outer
+     * iteration) across Apple Silicon & Neoverse-V2 multi-pipe carryless
+     * multipliers, reducing their XOR once per syndrome with zero Q-spills. */
+    for (; i + 8u <= count; i += 8u) {
+        const uint8x16_t vlut_8 = vld1q_u8(opaque_ptr(kVlutBytes));
+        const uint8x16_t sq_8   = vld1q_u8(opaque_ptr(kSqSpreadBytes));
+        uint64x2_t a = vld1q_u64(x + i),      b = vld1q_u64(x + i + 2u);
+        uint64x2_t c = vld1q_u64(x + i + 4u), d = vld1q_u64(x + i + 6u);
+        const uint64x2_t aa = gf64_sqr_tbl_2x(a, sq_8, vlut_8);
+        const uint64x2_t bb = gf64_sqr_tbl_2x(b, sq_8, vlut_8);
+        const uint64x2_t cc = gf64_sqr_tbl_2x(c, sq_8, vlut_8);
+        const uint64x2_t dd = gf64_sqr_tbl_2x(d, sq_8, vlut_8);
+        for (unsigned j = 0; ; ++j) {
+            const uint64x2_t sum = neon_xor_u64x2(neon_xor_u64x2(a, b), neon_xor_u64x2(c, d));
+            syndromes_odd[j] ^= vgetq_lane_u64(sum, 0) ^ vgetq_lane_u64(sum, 1);
+            if (j == 31u) break;
+            a = gf64_mul_pmull_2x(a, aa, vlut_8);
+            b = gf64_mul_pmull_2x(b, bb, vlut_8);
+            c = gf64_mul_pmull_2x(c, cc, vlut_8);
+            d = gf64_mul_pmull_2x(d, dd, vlut_8);
+        }
+    }
+    const uint8x16_t vlut = vld1q_u8(opaque_ptr(kVlutBytes));
+    const uint8x16_t sq_tbl = vld1q_u8(opaque_ptr(kSqSpreadBytes));
     for (; i + 4u <= count; i += 4u) {
         uint64x2_t p0 = vld1q_u64(x + i);
         uint64x2_t p1 = vld1q_u64(x + i + 2);
