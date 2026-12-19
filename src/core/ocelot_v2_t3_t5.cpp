@@ -1010,20 +1010,27 @@ static bool v2_extract_band_single_residual(
     uint64_t* opt_dual_mask,
     uint64_t& out_target_mask,
     V2BumpArena& arena,
-    uint16_t good_q_mask = 0xFFFFu) noexcept
+    uint16_t good_q_mask = 0xFFFFu,
+    const uint8_t* opt_active_row = nullptr) noexcept
 {
     out_delta = V2Pay24{};
     out_target_mask = 0ULL;
     if (R_send == 0u || R_full == 0u || R_send > R_full || !Y_in || (d > 0u && !locs)) return false;
 
+    auto row_is_active = [&](uint32_t rf) noexcept -> bool {
+        if (((good_q_mask >> (rf & 15u)) & 1u) == 0u) return false;
+        if (opt_active_row && opt_active_row[rf] == 0u) return false;
+        return true;
+    };
+
     const size_t mark = arena.mark();
 
     if (d == 0u) {
         bool have_nz = false;
-        const uint32_t k_lim = (R_send < 64u) ? R_send : 64u;
+        uint32_t act_bit = 0u;
         if (opt_dual_mask) memset(opt_dual_mask, 0, static_cast<size_t>(R_send) * sizeof(uint64_t));
         for (uint32_t r = 0u; r < R_send; ++r) {
-            if (((good_q_mask >> (r & 15u)) & 1u) == 0u) continue;
+            if (!row_is_active(r)) continue;
             const V2Pay24& v = Y_in[r];
             const bool nz = ((v.w[0] | v.w[1] | v.w[2]) != 0ULL);
             if (nz) {
@@ -1036,9 +1043,13 @@ static bool v2_extract_band_single_residual(
                     return false;
                 }
             }
-            if (r < k_lim) {
-                if (opt_dual_mask) opt_dual_mask[r] = (1ULL << r);
-                if (nz) out_target_mask |= (1ULL << r);
+            if (act_bit < 64u) {
+                if (opt_dual_mask) opt_dual_mask[r] = (1ULL << act_bit);
+                if (nz) out_target_mask |= (1ULL << act_bit);
+                ++act_bit;
+            } else if (nz && out_target_mask == 0ULL) {
+                if (opt_dual_mask) opt_dual_mask[r] |= 1ULL;
+                out_target_mask |= 1ULL;
             }
         }
         arena.rewind(mark);
@@ -1046,19 +1057,24 @@ static bool v2_extract_band_single_residual(
     }
 
     if (R_send <= 512u && d <= 512u) {
+        /* R4-P0-06: Carry 512-bit orig[8] row-combination mask in-place (96 KiB max vs 2.62 MiB ExtOp log!) */
         struct alignas(64) DenseExtRow {
             V2Pay24  y;
             uint64_t m[8];
+            uint64_t orig[8];
+            uint8_t  is_act;
         };
-        struct ExtOp { uint8_t is_swap; uint32_t a; uint32_t b; };
         DenseExtRow* rows = arena.alloc_zero<DenseExtRow>(R_send, 64u);
-        const size_t max_eops = opt_dual_mask ? (static_cast<size_t>(d + 1u) * static_cast<size_t>(R_send + 1u)) : 1u;
-        ExtOp* eops = arena.alloc<ExtOp>(max_eops, 64u);
-        if (!rows || !eops) { arena.rewind(mark); return false; }
-        size_t n_eops = 0u;
+        if (!rows) { arena.rewind(mark); return false; }
 
+        const uint32_t orig_words = (R_send + 63u) >> 6u;
+        const uint32_t col_words  = (d + 63u) >> 6u;
         for (uint32_t r = 0u; r < R_send; ++r) {
-            if (((good_q_mask >> (r & 15u)) & 1u) != 0u) rows[r].y = Y_in[r];
+            if (row_is_active(r)) {
+                rows[r].is_act = 1u;
+                rows[r].y = Y_in[r];
+                if (opt_dual_mask) rows[r].orig[r >> 6u] = (1ULL << (r & 63u));
+            }
         }
         for (uint32_t j = 0u; j < d; ++j) {
             uint32_t s = 0u;
@@ -1068,7 +1084,7 @@ static bool v2_extract_band_single_residual(
                 uint32_t r0 = s + offs[k];
                 if (r0 >= R_full) r0 -= R_full;
                 const uint32_t rf = v2_t5_band_fold_row(r0, R_full, R_send);
-                if (((good_q_mask >> (rf & 15u)) & 1u) != 0u) {
+                if (row_is_active(rf)) {
                     rows[rf].m[j >> 6u] ^= (1ULL << (j & 63u));
                 }
             }
@@ -1086,23 +1102,27 @@ static bool v2_extract_band_single_residual(
                 const DenseExtRow tmp = rows[n_piv];
                 rows[n_piv] = rows[piv];
                 rows[piv] = tmp;
-                if (opt_dual_mask) eops[n_eops++] = ExtOp{1u, n_piv, static_cast<uint32_t>(piv)};
             }
             for (uint32_t r = n_piv + 1u; r < R_send; ++r) {
                 if ((rows[r].m[cw] & cb) != 0ULL) {
                     v2_xor_pay24(rows[r].y, rows[n_piv].y);
-                    for (unsigned w = 0u; w < 8u; ++w) rows[r].m[w] ^= rows[n_piv].m[w];
-                    if (opt_dual_mask) eops[n_eops++] = ExtOp{0u, n_piv, r};
+                    for (uint32_t w = cw; w < col_words; ++w) rows[r].m[w] ^= rows[n_piv].m[w];
+                    if (opt_dual_mask) {
+                        for (uint32_t w = 0u; w < orig_words; ++w) rows[r].orig[w] ^= rows[n_piv].orig[w];
+                    }
                 }
             }
             ++n_piv;
         }
         if (n_piv >= R_send) { arena.rewind(mark); return false; }
+
         bool have_nz = false;
-        const uint32_t n_null = R_send - n_piv;
-        const uint32_t k_lim = (n_null < 64u) ? n_null : 64u;
-        for (uint32_t idx = 0u; idx < n_null; ++idx) {
-            const V2Pay24& v = rows[n_piv + idx].y;
+        uint32_t act_null_idx[512];
+        uint32_t n_act_null = 0u;
+        for (uint32_t r = n_piv; r < R_send; ++r) {
+            if (rows[r].is_act == 0u) continue;
+            act_null_idx[n_act_null++] = r;
+            const V2Pay24& v = rows[r].y;
             const bool nz = ((v.w[0] | v.w[1] | v.w[2]) != 0ULL);
             if (nz) {
                 if (!have_nz) { out_delta = v; have_nz = true; }
@@ -1112,32 +1132,42 @@ static bool v2_extract_band_single_residual(
                     return false;
                 }
             }
-            if (idx < k_lim && nz) out_target_mask |= (1ULL << idx);
         }
-        if (!have_nz) { arena.rewind(mark); return false; }
+        if (!have_nz || n_act_null == 0u) { arena.rewind(mark); return false; }
+
+        const uint32_t k_lim = (n_act_null < 64u) ? n_act_null : 64u;
+        for (uint32_t idx = 0u; idx < k_lim; ++idx) {
+            const V2Pay24& v = rows[act_null_idx[idx]].y;
+            if ((v.w[0] | v.w[1] | v.w[2]) != 0ULL) out_target_mask |= (1ULL << idx);
+        }
         if (opt_dual_mask) {
             memset(opt_dual_mask, 0, static_cast<size_t>(R_send) * sizeof(uint64_t));
+            auto scatter_orig_row = [&](uint32_t r_idx, uint64_t dbit) noexcept {
+                const uint64_t* ob = rows[r_idx].orig;
+                for (uint32_t w = 0u; w < orig_words; ++w) {
+                    uint64_t word = ob[w];
+                    while (word != 0ULL) {
+                        const uint32_t b = v2_ctz64(word);
+                        word &= word - 1ULL;
+                        const uint32_t s = (w << 6u) + b;
+                        if (s < R_send) opt_dual_mask[s] ^= dbit;
+                    }
+                }
+            };
             if (out_target_mask != 0ULL) {
-                for (uint32_t idx = 0u; idx < k_lim; ++idx) opt_dual_mask[n_piv + idx] = (1ULL << idx);
+                for (uint32_t idx = 0u; idx < k_lim; ++idx) {
+                    scatter_orig_row(act_null_idx[idx], (1ULL << idx));
+                }
             } else {
                 uint32_t bit = 0u;
-                for (uint32_t idx = 0u; idx < n_null && bit < 64u; ++idx) {
-                    const V2Pay24& v = rows[n_piv + idx].y;
+                for (uint32_t idx = 0u; idx < n_act_null && bit < 64u; ++idx) {
+                    const uint32_t r_idx = act_null_idx[idx];
+                    const V2Pay24& v = rows[r_idx].y;
                     if ((v.w[0] | v.w[1] | v.w[2]) != 0ULL || bit > 0u) {
-                        opt_dual_mask[n_piv + idx] = (1ULL << bit);
+                        scatter_orig_row(r_idx, (1ULL << bit));
                         if ((v.w[0] | v.w[1] | v.w[2]) != 0ULL) out_target_mask |= (1ULL << bit);
                         ++bit;
                     }
-                }
-            }
-            for (size_t ei = n_eops; ei > 0u; --ei) {
-                const ExtOp op = eops[ei - 1u];
-                if (op.is_swap) {
-                    const uint64_t t = opt_dual_mask[op.a];
-                    opt_dual_mask[op.a] = opt_dual_mask[op.b];
-                    opt_dual_mask[op.b] = t;
-                } else {
-                    opt_dual_mask[op.a] ^= opt_dual_mask[op.b];
                 }
             }
         }
@@ -1165,7 +1195,7 @@ static bool v2_extract_band_single_residual(
         uint8_t offs_full[11], bins4[4];
         v2_t5_hash_w96(locs[i], R_full, s_full, offs_full, bins4);
 
-        if (R == R_full && good_q_mask == 0xFFFFu) {
+        if (R == R_full && good_q_mask == 0xFFFFu && opt_active_row == nullptr) {
             item_st[i] = s_full;
             item_cnt[i] = 11u;
             for (unsigned k = 0u; k < 11u; ++k) item_offs[i][k] = offs_full[k];
@@ -1177,7 +1207,7 @@ static bool v2_extract_band_single_residual(
                 uint32_t r0 = s_full + offs_full[k];
                 if (r0 >= R_full) r0 -= R_full;
                 const uint32_t rf = v2_t5_band_fold_row(r0, R_full, R);
-                if (((good_q_mask >> (rf & 15u)) & 1u) != 0u) {
+                if (row_is_active(rf)) {
                     r11[nr11++] = rf;
                 }
             }
@@ -1331,7 +1361,7 @@ static bool v2_extract_band_single_residual(
     for (uint32_t r = 0u; r < R; ++r) {
         uint32_t orig_r = r + static_cast<uint32_t>(best_cut);
         if (orig_r >= R) orig_r -= R;
-        frow[r].y = (((good_q_mask >> (orig_r & 15u)) & 1u) != 0u) ? Y_in[orig_r] : V2Pay24{};
+        frow[r].y = row_is_active(orig_r) ? Y_in[orig_r] : V2Pay24{};
         frow[r].wm[0] = frow[r].wm[1] = frow[r].wm[2] = frow[r].wm[3] = 0ULL;
     }
     for (int32_t k = 0; k < n_wrap; ++k) {
@@ -1372,19 +1402,25 @@ static bool v2_extract_band_single_residual(
         }
     }
 
+    auto cut_row_is_active = [&](uint32_t r_cut) noexcept -> bool {
+        uint32_t orig_r = r_cut + static_cast<uint32_t>(best_cut);
+        if (orig_r >= R) orig_r -= R;
+        return row_is_active(orig_r);
+    };
+
     uint32_t n_np = 0u;
-    for (uint32_t r = 0u; r < R; ++r) if (!has_piv[r]) ++n_np;
+    for (uint32_t r = 0u; r < R; ++r) if (!has_piv[r] && cut_row_is_active(r)) ++n_np;
     if (n_np == 0u) { arena.rewind(mark); return false; }
 
+    /* R4-P0-06: Bitpacked pivot history (<= 33 KiB at R=1024 vs 3.16 MiB WrapOp array!) */
     V2T5FusedRow* drow = arena.alloc<V2T5FusedRow>(n_np + 1u, 64u);
-    struct WrapOp { uint8_t is_swap; uint32_t a; uint32_t b; };
-    const size_t max_wops = opt_dual_mask ? (static_cast<size_t>(n_wrap + 1) * static_cast<size_t>(n_np + 1)) : 1u;
-    WrapOp* wops = arena.alloc<WrapOp>(max_wops, 64u);
-    if (!drow || !wops) { arena.rewind(mark); return false; }
-    size_t n_wops = 0u;
+    const size_t words_np = (static_cast<size_t>(n_np) + 63u) >> 6u;
+    uint32_t* piv_swap  = opt_dual_mask ? arena.alloc<uint32_t>(static_cast<size_t>(kMaxWrap), 64u) : nullptr;
+    uint64_t* elim_bits = opt_dual_mask ? arena.alloc_zero<uint64_t>(static_cast<size_t>(kMaxWrap) * words_np, 64u) : nullptr;
+    if (!drow || (opt_dual_mask && (!piv_swap || !elim_bits))) { arena.rewind(mark); return false; }
 
     uint32_t np_idx = 0u;
-    for (uint32_t r = 0u; r < R; ++r) if (!has_piv[r]) drow[np_idx++] = frow[r];
+    for (uint32_t r = 0u; r < R; ++r) if (!has_piv[r] && cut_row_is_active(r)) drow[np_idx++] = frow[r];
 
     int32_t n_dpiv = 0;
     for (int32_t col = 0; col < n_wrap; ++col) {
@@ -1395,19 +1431,20 @@ static bool v2_extract_band_single_residual(
             if ((drow[r].wm[cw] & cb) != 0ULL) { piv = static_cast<int32_t>(r); break; }
         }
         if (piv < 0) continue;
+        if (opt_dual_mask) piv_swap[n_dpiv] = static_cast<uint32_t>(piv);
         if (piv != n_dpiv) {
             const V2T5FusedRow tmp = drow[n_dpiv];
             drow[n_dpiv] = drow[piv];
             drow[piv] = tmp;
-            if (opt_dual_mask) wops[n_wops++] = WrapOp{1u, static_cast<uint32_t>(n_dpiv), static_cast<uint32_t>(piv)};
         }
         const V2T5FusedRow& pr = drow[n_dpiv];
+        uint64_t* ebits = opt_dual_mask ? (elim_bits + static_cast<size_t>(n_dpiv) * words_np) : nullptr;
         for (uint32_t r = static_cast<uint32_t>(n_dpiv + 1); r < n_np; ++r) {
             if ((drow[r].wm[cw] & cb) != 0ULL) {
                 v2_xor_pay24(drow[r].y, pr.y);
                 drow[r].wm[0] ^= pr.wm[0]; drow[r].wm[1] ^= pr.wm[1];
                 drow[r].wm[2] ^= pr.wm[2]; drow[r].wm[3] ^= pr.wm[3];
-                if (opt_dual_mask) wops[n_wops++] = WrapOp{0u, static_cast<uint32_t>(n_dpiv), r};
+                if (ebits) ebits[r >> 6u] |= (1ULL << (r & 63u));
             }
         }
         ++n_dpiv;
@@ -1463,20 +1500,31 @@ static bool v2_extract_band_single_residual(
             }
         }
 
-        for (size_t wi = n_wops; wi > 0u; --wi) {
-            const WrapOp op = wops[wi - 1u];
-            if (op.is_swap) {
-                const uint64_t t = d_dual[op.a];
-                d_dual[op.a] = d_dual[op.b];
-                d_dual[op.b] = t;
-            } else {
-                d_dual[op.a] ^= d_dual[op.b];
+        for (int32_t step = n_dpiv - 1; step >= 0; --step) {
+            const uint32_t st_u = static_cast<uint32_t>(step);
+            const uint64_t* ebits = elim_bits + static_cast<size_t>(st_u) * words_np;
+            uint64_t acc = d_dual[st_u];
+            for (size_t w = 0u; w < words_np; ++w) {
+                uint64_t word = ebits[w];
+                while (word != 0ULL) {
+                    const uint32_t b = v2_ctz64(word);
+                    word &= word - 1ULL;
+                    const uint32_t r_idx = static_cast<uint32_t>((w << 6u) + b);
+                    if (r_idx < n_np) acc ^= d_dual[r_idx];
+                }
+            }
+            d_dual[st_u] = acc;
+            const uint32_t sw_r = piv_swap[st_u];
+            if (sw_r != st_u) {
+                const uint64_t t = d_dual[st_u];
+                d_dual[st_u] = d_dual[sw_r];
+                d_dual[sw_r] = t;
             }
         }
 
         uint32_t r_np_i = 0u;
         for (uint32_t r = 0u; r < R; ++r) {
-            if (!has_piv[r]) f_dual[r] = d_dual[r_np_i++];
+            if (!has_piv[r] && cut_row_is_active(r)) f_dual[r] = d_dual[r_np_i++];
         }
 
         for (int32_t r = static_cast<int32_t>(R) - 1; r >= 0; --r) {
@@ -2456,6 +2504,240 @@ static void v2_t3_peel_one_pay18(
     }
 }
 
+
+/* R4-P0-04: T3 18-bit payload solver with F_2 bit-expanded heavy fallback when 24 < ribbon_nullity <= 80 */
+static bool v2_t3_solve_band_pay18(
+    const OcelotKernelTable* kt,
+    const uint64_t* locs,
+    uint32_t d,
+    uint32_t R_full,
+    uint32_t R_send,
+    const V2Pay24* Y_in,
+    const V2Pay24* H_in,
+    int32_t H_rows,
+    V2Pay24* X_out,
+    V2BumpArena& arena) noexcept
+{
+    if (ocelot_v2_t5_solve_cyclic_band(kt, locs, d, R_full, R_send, Y_in, H_in, H_rows, X_out, arena)) {
+        return true;
+    }
+    if (d == 0u || !kt || !locs || !Y_in || !H_in || !X_out ||
+        H_rows <= 0 || H_rows > 24 || R_send == 0u || R_send > 1024u || d > 1024u || R_send > R_full) {
+        return false;
+    }
+
+    static constexpr uint32_t kMaxFree = 80u; /* 18 * 80 = 1440 <= 1536 F_2 heavy equations */
+    const size_t mark = arena.mark();
+    struct alignas(64) T3F2Row {
+        uint64_t y18;
+        uint64_t m[16];
+    };
+    T3F2Row*  rows   = arena.alloc_zero<T3F2Row>(R_send, 64u);
+    uint32_t* x_part = arena.alloc_zero<uint32_t>(d, 64u);
+    uint64_t* dep_lo = arena.alloc_zero<uint64_t>(d, 64u);
+    uint64_t* dep_hi = arena.alloc_zero<uint64_t>(d, 64u);
+    if (!rows || !x_part || !dep_lo || !dep_hi) { arena.rewind(mark); return false; }
+
+    const uint32_t col_words = (d + 63u) >> 6u;
+    for (uint32_t r = 0u; r < R_send; ++r) {
+        if ((Y_in[r].w[0] >> 18u) != 0ULL || (Y_in[r].w[1] | Y_in[r].w[2]) != 0ULL) {
+            arena.rewind(mark);
+            return false;
+        }
+        rows[r].y18 = Y_in[r].w[0] & 0x3FFFFULL;
+    }
+    for (uint32_t j = 0u; j < d; ++j) {
+        uint32_t s = 0u;
+        uint8_t offs[11], bins4[4];
+        v2_t5_hash_w96(locs[j], R_full, s, offs, bins4);
+        for (unsigned k = 0u; k < 11u; ++k) {
+            uint32_t r0 = s + offs[k];
+            if (r0 >= R_full) r0 -= R_full;
+            const uint32_t rf = v2_t5_band_fold_row(r0, R_full, R_send);
+            rows[rf].m[j >> 6u] ^= (1ULL << (j & 63u));
+        }
+    }
+
+    uint32_t piv_col[1024];
+    uint32_t free_col[kMaxFree];
+    uint32_t n_piv = 0u;
+    uint32_t nu = 0u;
+    for (uint32_t col = 0u; col < d; ++col) {
+        const uint32_t cw = col >> 6u;
+        const uint64_t cb = 1ULL << (col & 63u);
+        int32_t piv = -1;
+        for (uint32_t r = n_piv; r < R_send; ++r) {
+            if ((rows[r].m[cw] & cb) != 0ULL) { piv = static_cast<int32_t>(r); break; }
+        }
+        if (piv < 0) {
+            if (nu >= kMaxFree) { arena.rewind(mark); return false; }
+            free_col[nu++] = col;
+            continue;
+        }
+        if (static_cast<uint32_t>(piv) != n_piv) {
+            const T3F2Row tmp = rows[n_piv];
+            rows[n_piv] = rows[piv];
+            rows[piv] = tmp;
+        }
+        piv_col[n_piv] = col;
+        for (uint32_t r = n_piv + 1u; r < R_send; ++r) {
+            if ((rows[r].m[cw] & cb) != 0ULL) {
+                rows[r].y18 ^= rows[n_piv].y18;
+                for (uint32_t w = cw; w < col_words; ++w) rows[r].m[w] ^= rows[n_piv].m[w];
+            }
+        }
+        ++n_piv;
+    }
+    for (uint32_t r = n_piv; r < R_send; ++r) {
+        if (rows[r].y18 != 0ULL) { arena.rewind(mark); return false; }
+    }
+    if (nu == 0u || nu * 18u > static_cast<uint32_t>(H_rows) * 64u) {
+        arena.rewind(mark);
+        return false;
+    }
+
+    for (uint32_t f = 0u; f < nu; ++f) {
+        if (f < 64u) dep_lo[free_col[f]] = (1ULL << f);
+        else         dep_hi[free_col[f]] = (1ULL << (f - 64u));
+    }
+    for (int32_t pr = static_cast<int32_t>(n_piv) - 1; pr >= 0; --pr) {
+        const uint32_t pcol = piv_col[pr];
+        uint32_t acc_y = static_cast<uint32_t>(rows[pr].y18);
+        uint64_t acc_lo = 0ULL, acc_hi = 0ULL;
+        const uint32_t sw = pcol >> 6u;
+        for (uint32_t w = sw; w < col_words; ++w) {
+            uint64_t word = rows[pr].m[w];
+            if (w == sw) word &= ~((1ULL << (pcol & 63u)) | ((1ULL << (pcol & 63u)) - 1ULL));
+            while (word != 0ULL) {
+                const uint32_t b = v2_ctz64(word);
+                word &= word - 1ULL;
+                const uint32_t c2 = (w << 6u) + b;
+                acc_y  ^= x_part[c2];
+                acc_lo ^= dep_lo[c2];
+                acc_hi ^= dep_hi[c2];
+            }
+        }
+        x_part[pcol] = acc_y;
+        dep_lo[pcol] = acc_lo;
+        dep_hi[pcol] = acc_hi;
+    }
+
+    const uint32_t n_bcols = 18u * nu;
+    const uint32_t n_brows = static_cast<uint32_t>(H_rows) * 64u;
+    const uint32_t bwords  = (n_bcols + 63u) >> 6u; /* <= 23 */
+    struct BitEqRow {
+        uint64_t m[23];
+        uint8_t  rhs;
+    };
+    BitEqRow* brows = arena.alloc_zero<BitEqRow>(n_brows, 64u);
+    uint64_t* p_cur = arena.alloc<uint64_t>(d, 64u);
+    uint64_t* p_nxt = arena.alloc<uint64_t>(d, 64u);
+    uint64_t* x64   = arena.alloc<uint64_t>(d, 64u);
+    uint64_t* tmp   = arena.alloc<uint64_t>(d, 64u);
+    if (!brows || !p_cur || !p_nxt || !x64 || !tmp) { arena.rewind(mark); return false; }
+
+    for (uint32_t j = 0u; j < d; ++j) {
+        p_cur[j] = locs[j];
+        x64[j] = x_part[j];
+    }
+
+    for (int32_t h = 0; h < H_rows; ++h) {
+        kt->gf64_mul_batch(p_cur, x64, tmp, d);
+        uint64_t res_h = H_in[h].w[0];
+        for (uint32_t j = 0u; j < d; ++j) res_h ^= tmp[j];
+
+        uint64_t v_f[kMaxFree] = {};
+        for (uint32_t j = 0u; j < d; ++j) {
+            uint64_t lo = dep_lo[j], hi = dep_hi[j];
+            while (lo != 0ULL) {
+                const uint32_t b = v2_ctz64(lo);
+                lo &= lo - 1ULL;
+                v_f[b] ^= p_cur[j];
+            }
+            while (hi != 0ULL) {
+                const uint32_t b = v2_ctz64(hi);
+                hi &= hi - 1ULL;
+                v_f[64u + b] ^= p_cur[j];
+            }
+        }
+
+        const uint32_t r_base = static_cast<uint32_t>(h) * 64u;
+        for (uint32_t bit = 0u; bit < 64u; ++bit) {
+            brows[r_base + bit].rhs = static_cast<uint8_t>((res_h >> bit) & 1ULL);
+        }
+        for (uint32_t f = 0u; f < nu; ++f) {
+            uint64_t cur_v = v_f[f];
+            for (uint32_t b = 0u; b < 18u; ++b) {
+                const uint32_t bc = f * 18u + b;
+                const uint32_t bw = bc >> 6u;
+                const uint64_t bb = 1ULL << (bc & 63u);
+                uint64_t wbits = cur_v;
+                while (wbits != 0ULL) {
+                    const uint32_t rb = v2_ctz64(wbits);
+                    wbits &= wbits - 1ULL;
+                    brows[r_base + rb].m[bw] |= bb;
+                }
+                if (b + 1u < 18u) cur_v = gf64_mul(cur_v, 2ULL);
+            }
+        }
+
+        if (h + 1 < H_rows) {
+            kt->gf64_mul_batch(p_cur, locs, p_nxt, d);
+            uint64_t* sw = p_cur; p_cur = p_nxt; p_nxt = sw;
+        }
+    }
+
+    for (uint32_t bc = 0u; bc < n_bcols; ++bc) {
+        const uint32_t bw = bc >> 6u;
+        const uint64_t bb = 1ULL << (bc & 63u);
+        int32_t piv = -1;
+        for (uint32_t r = bc; r < n_brows; ++r) {
+            if ((brows[r].m[bw] & bb) != 0ULL) { piv = static_cast<int32_t>(r); break; }
+        }
+        if (piv < 0) { arena.rewind(mark); return false; } /* Must have full F_2 column rank! */
+        if (static_cast<uint32_t>(piv) != bc) {
+            const BitEqRow tr = brows[bc];
+            brows[bc] = brows[piv];
+            brows[piv] = tr;
+        }
+        for (uint32_t r = 0u; r < n_brows; ++r) {
+            if (r != bc && (brows[r].m[bw] & bb) != 0ULL) {
+                brows[r].rhs ^= brows[bc].rhs;
+                for (uint32_t w = bw; w < bwords; ++w) brows[r].m[w] ^= brows[bc].m[w];
+            }
+        }
+    }
+    for (uint32_t r = n_bcols; r < n_brows; ++r) {
+        if (brows[r].rhs != 0u) { arena.rewind(mark); return false; }
+    }
+
+    uint32_t z_free[kMaxFree] = {};
+    for (uint32_t f = 0u; f < nu; ++f) {
+        uint32_t z = 0u;
+        for (uint32_t b = 0u; b < 18u; ++b) {
+            if (brows[f * 18u + b].rhs != 0u) z |= (1u << b);
+        }
+        z_free[f] = z;
+    }
+    for (uint32_t j = 0u; j < d; ++j) {
+        uint32_t val = x_part[j];
+        uint64_t lo = dep_lo[j], hi = dep_hi[j];
+        while (lo != 0ULL) {
+            const uint32_t b = v2_ctz64(lo);
+            lo &= lo - 1ULL;
+            val ^= z_free[b];
+        }
+        while (hi != 0ULL) {
+            const uint32_t b = v2_ctz64(hi);
+            hi &= hi - 1ULL;
+            val ^= z_free[64u + b];
+        }
+        X_out[j] = V2Pay24{{static_cast<uint64_t>(val), 0ULL, 0ULL, 0ULL}};
+    }
+    arena.rewind(mark);
+    return true;
+}
+
 static bool v2_t3_try_commit_peeled_pair(
     ocelot_v2_decoder_t* dec,
     const V2T3Sketch& local_b,
@@ -2490,8 +2772,8 @@ static bool v2_t3_try_commit_peeled_pair(
     v2_t3_peel_one_pay18(l_cand, delta_p18, local_b.R_pay, Rp_send, hp_send, Y_try, H_try);
 
     if (nr > 0u) {
-        if (!ocelot_v2_t5_solve_cyclic_band(dec->kt, rem_loc, static_cast<uint32_t>(nr),
-                                            local_b.R_pay, Rp_send, Y_try, H_try, hp_send, X_rem, arena)) {
+        if (!v2_t3_solve_band_pay18(dec->kt, rem_loc, static_cast<uint32_t>(nr),
+                                    local_b.R_pay, Rp_send, Y_try, H_try, hp_send, X_rem, arena)) {
             return false;
         }
         for (size_t i = 0u; i < nr; ++i) {
@@ -2639,8 +2921,8 @@ static ocelot_status_t v2_t3_finish_stage_b(
 
         bool direct_ok = (nr == 0u);
         if (nr > 0u) {
-            if (ocelot_v2_t5_solve_cyclic_band(dec->kt, rem_loc, static_cast<uint32_t>(nr),
-                                               local_b.R_pay, Rp_send, Y_work, H_work, hp_send, X_rem, arena)) {
+            if (v2_t3_solve_band_pay18(dec->kt, rem_loc, static_cast<uint32_t>(nr),
+                                       local_b.R_pay, Rp_send, Y_work, H_work, hp_send, X_rem, arena)) {
                 bool bad18 = false;
                 for (size_t i = 0u; i < nr; ++i) {
                     if ((X_rem[i].w[0] >> 18u) != 0ULL) { bad18 = true; break; }
@@ -2746,72 +3028,304 @@ static ocelot_status_t v2_t3_finish_stage_b(
                     }
                 }
 
-                /* 3. Wide-nr span-dependent recovery when b(l_hid) = B_vis * e (vanished ribbon residual, R3-P0-04) */
-                if (hp_send == 24 &&
-                    ocelot_v2_t5_solve_cyclic_band(dec->kt, rem_loc, static_cast<uint32_t>(nr),
-                                                   local_b.R_pay, Rp_send, Y_work, nullptr, 0, X_rem, arena)) {
-                    uint64_t R_mom[25] = {};
-                    uint64_t xsum = 0ULL;
-                    for (size_t j = 0u; j < nr; ++j) xsum ^= X_rem[j].w[0];
-                    R_mom[0] = m0_sum.w[0] ^ xsum;
-
+                /* 3. Wide-nr span-dependent recovery when b(l_hid) in col(B_vis), including dependent/equal-incidence
+                 *    visible columns (0 <= nullity(B_vis) <= 11 via 12x(k+1) Frobenius + Artin-Schreier, R4-P0-05)
+                 *    and Known-Visible Complementation + 1-visible-flip PinSketch-12 (R4-P0-07)! */
+                if (hp_send == 24 && Rp_send <= 1024u && nr <= 1024u) {
                     const size_t rmark = arena.mark();
-                    uint64_t* p_vec = arena.alloc<uint64_t>(nr, 64u);
-                    uint64_t* n_vec = arena.alloc<uint64_t>(nr, 64u);
-                    if (p_vec && n_vec) {
-                        for (size_t j = 0u; j < nr; ++j) p_vec[j] = X_rem[j].w[0];
-                        for (int32_t h = 0; h < 24; ++h) {
-                            dec->kt->gf64_mul_batch(p_vec, rem_loc, n_vec, nr);
-                            uint64_t acc = 0ULL;
-                            for (size_t j = 0u; j < nr; ++j) acc ^= n_vec[j];
-                            R_mom[h + 1] = H_work[h].w[0] ^ acc;
-                            uint64_t* sw = p_vec; p_vec = n_vec; n_vec = sw;
-                        }
-                        uint64_t dp64 = 0ULL;
-                        for (uint32_t k = 1u; k <= 11u; k += 2u) {
-                            if (R_mom[k] != 0ULL && R_mom[2u * k] != 0ULL) {
-                                dp64 = gf64_mul(gf64_sq(R_mom[k]), gf64_inv(R_mom[2u * k]));
-                                break;
+                    struct alignas(64) SpanVisRow {
+                        uint64_t y18;
+                        uint64_t m[16];
+                    };
+                    const uint32_t d_vis = static_cast<uint32_t>(nr);
+                    const uint32_t c_words = (d_vis + 63u) >> 6u;
+                    SpanVisRow* srows = arena.alloc_zero<SpanVisRow>(Rp_send, 64u);
+                    uint32_t* x_tilde = arena.alloc_zero<uint32_t>(d_vis, 64u);
+                    uint32_t* e_mask  = arena.alloc_zero<uint32_t>(d_vis, 64u);
+                    uint64_t* pw_cur  = arena.alloc<uint64_t>(d_vis, 64u);
+                    uint64_t* pw_nxt  = arena.alloc<uint64_t>(d_vis, 64u);
+                    uint64_t* prod_v  = arena.alloc<uint64_t>(d_vis, 64u);
+                    uint64_t* xt_64   = arena.alloc<uint64_t>(d_vis, 64u);
+                    bool band_consistent = (srows && x_tilde && e_mask && pw_cur && pw_nxt && prod_v && xt_64);
+                    for (uint32_t r = 0u; r < Rp_send && band_consistent; ++r) {
+                        if ((Y_work[r].w[0] >> 18u) != 0ULL) band_consistent = false;
+                        else srows[r].y18 = Y_work[r].w[0] & 0x3FFFFULL;
+                    }
+                    uint32_t piv_c[1024];
+                    uint32_t free_c[12];
+                    uint32_t n_piv = 0u;
+                    uint32_t k_null = 0u;
+                    if (band_consistent) {
+                        for (uint32_t j = 0u; j < d_vis; ++j) {
+                            uint32_t s = 0u;
+                            uint8_t offs[11], bins4[4];
+                            v2_t5_hash_w96(rem_loc[j], local_b.R_pay, s, offs, bins4);
+                            for (unsigned t = 0u; t < 11u; ++t) {
+                                uint32_t r0 = s + offs[t];
+                                if (r0 >= local_b.R_pay) r0 -= local_b.R_pay;
+                                srows[v2_t5_band_fold_row(r0, local_b.R_pay, Rp_send)].m[j >> 6u] ^= (1ULL << (j & 63u));
                             }
                         }
-                        if (dp64 != 0ULL && (dp64 >> 18u) == 0ULL) {
-                            const uint64_t inv_dp = gf64_inv(dp64);
-                            const uint64_t p0 = gf64_mul(R_mom[0], inv_dp);
-                            bool frob_ok = (p0 <= 1ULL);
-                            uint64_t p_all[25] = {};
-                            p_all[0] = p0;
-                            for (uint32_t h = 1u; h <= 24u && frob_ok; ++h) {
-                                p_all[h] = gf64_mul(R_mom[h], inv_dp);
+                        for (uint32_t col = 0u; col < d_vis; ++col) {
+                            const uint32_t cw = col >> 6u;
+                            const uint64_t cb = 1ULL << (col & 63u);
+                            int32_t piv = -1;
+                            for (uint32_t r = n_piv; r < Rp_send; ++r) {
+                                if ((srows[r].m[cw] & cb) != 0ULL) { piv = static_cast<int32_t>(r); break; }
                             }
-                            for (uint32_t m = 1u; m <= 12u && frob_ok; ++m) {
-                                if (p_all[2u * m] != gf64_sq(p_all[m])) frob_ok = false;
+                            if (piv < 0) {
+                                if (k_null >= 11u) { band_consistent = false; break; }
+                                free_c[k_null++] = col;
+                                continue;
                             }
-                            if (frob_ok) {
-                                uint64_t odd_p[12];
-                                for (uint32_t k = 0u; k < 12u; ++k) odd_p[k] = p_all[2u * k + 1u];
-                                uint64_t roots[32] = {};
-                                uint32_t n_roots = 0u;
-                                if (ocelot_v2_pinsketch_solve_cap(
-                                        dec->kt, odd_p, 12u, static_cast<int32_t>(p0), roots, n_roots) &&
-                                    n_roots >= 2u && n_roots <= 12u) {
-                                    uint64_t l_cand = 0ULL;
-                                    uint32_t n_unmatched = 0u;
-                                    for (uint32_t ri = 0u; ri < n_roots; ++ri) {
-                                        bool in_vis = false;
-                                        for (size_t j = 0u; j < nr; ++j) {
-                                            if (rem_loc[j] == roots[ri]) { in_vis = true; break; }
+                            if (static_cast<uint32_t>(piv) != n_piv) {
+                                const SpanVisRow tr = srows[n_piv];
+                                srows[n_piv] = srows[piv];
+                                srows[piv] = tr;
+                            }
+                            piv_c[n_piv] = col;
+                            for (uint32_t r = n_piv + 1u; r < Rp_send; ++r) {
+                                if ((srows[r].m[cw] & cb) != 0ULL) {
+                                    srows[r].y18 ^= srows[n_piv].y18;
+                                    for (uint32_t w = cw; w < c_words; ++w) srows[r].m[w] ^= srows[n_piv].m[w];
+                                }
+                            }
+                            ++n_piv;
+                        }
+                        for (uint32_t r = n_piv; r < Rp_send && band_consistent; ++r) {
+                            if (srows[r].y18 != 0ULL) band_consistent = false;
+                        }
+                    }
+
+                    if (band_consistent) {
+                        for (uint32_t f = 0u; f < k_null; ++f) e_mask[free_c[f]] = (1u << f);
+                        for (int32_t pr = static_cast<int32_t>(n_piv) - 1; pr >= 0; --pr) {
+                            const uint32_t pcol = piv_c[pr];
+                            uint32_t ay = static_cast<uint32_t>(srows[pr].y18);
+                            uint32_t am = 0u;
+                            const uint32_t sw = pcol >> 6u;
+                            for (uint32_t w = sw; w < c_words; ++w) {
+                                uint64_t word = srows[pr].m[w];
+                                if (w == sw) word &= ~((1ULL << (pcol & 63u)) | ((1ULL << (pcol & 63u)) - 1ULL));
+                                while (word != 0ULL) {
+                                    const uint32_t b = v2_ctz64(word);
+                                    word &= word - 1ULL;
+                                    const uint32_t c2 = (w << 6u) + b;
+                                    ay ^= x_tilde[c2];
+                                    am ^= e_mask[c2];
+                                }
+                            }
+                            x_tilde[pcol] = ay;
+                            e_mask[pcol]  = am;
+                        }
+
+                        uint64_t R_mom[25] = {};
+                        uint64_t V_mom[25][11] = {};
+                        uint64_t S_vis_odd[12] = {};
+                        uint64_t xsum = 0ULL;
+                        for (uint32_t j = 0u; j < d_vis; ++j) {
+                            xt_64[j]  = x_tilde[j];
+                            pw_cur[j] = rem_loc[j];
+                            xsum ^= xt_64[j];
+                            uint32_t em = e_mask[j];
+                            while (em != 0u) {
+                                const uint32_t f = v2_ctz32(em);
+                                em &= em - 1u;
+                                V_mom[0][f] ^= 1ULL;
+                            }
+                        }
+                        R_mom[0] = m0_sum.w[0] ^ xsum;
+
+                        for (uint32_t m = 1u; m <= 24u; ++m) {
+                            dec->kt->gf64_mul_batch(pw_cur, xt_64, prod_v, d_vis);
+                            uint64_t acc_r = 0ULL;
+                            uint64_t acc_s = 0ULL;
+                            for (uint32_t j = 0u; j < d_vis; ++j) {
+                                acc_r ^= prod_v[j];
+                                acc_s ^= pw_cur[j];
+                                uint32_t em = e_mask[j];
+                                while (em != 0u) {
+                                    const uint32_t f = v2_ctz32(em);
+                                    em &= em - 1u;
+                                    V_mom[m][f] ^= pw_cur[j];
+                                }
+                            }
+                            R_mom[m] = H_work[m - 1u].w[0] ^ acc_r;
+                            if ((m & 1u) != 0u) S_vis_odd[m >> 1u] = acc_s;
+                            if (m < 24u) {
+                                dec->kt->gf64_mul_batch(pw_cur, rem_loc, pw_nxt, d_vis);
+                                uint64_t* sw = pw_cur; pw_cur = pw_nxt; pw_nxt = sw;
+                            }
+                        }
+
+                        /* Solve 12 x (k_null + 1) Frobenius linear system:
+                         *   beta_0 * R_{2m} + sum_{i=0}^{k_null-1} beta_{i+1} * V_{2m, i} = R_m^2  (m = 1..12) */
+                        const uint32_t n_unk_f = k_null + 1u;
+                        uint64_t fmat[12][13] = {};
+                        for (uint32_t m = 1u; m <= 12u; ++m) {
+                            fmat[m - 1u][0] = R_mom[2u * m];
+                            for (uint32_t i = 0u; i < k_null; ++i) fmat[m - 1u][1u + i] = V_mom[2u * m][i];
+                            fmat[m - 1u][n_unk_f] = gf64_sq(R_mom[m]);
+                        }
+                        bool frob_lin_ok = true;
+                        for (uint32_t col = 0u; col < n_unk_f; ++col) {
+                            int32_t piv = -1;
+                            for (uint32_t r = col; r < 12u; ++r) {
+                                if (fmat[r][col] != 0ULL) { piv = static_cast<int32_t>(r); break; }
+                            }
+                            if (piv < 0) { frob_lin_ok = false; break; }
+                            if (static_cast<uint32_t>(piv) != col) {
+                                for (uint32_t c2 = col; c2 <= n_unk_f; ++c2) {
+                                    const uint64_t t = fmat[col][c2];
+                                    fmat[col][c2] = fmat[piv][c2];
+                                    fmat[piv][c2] = t;
+                                }
+                            }
+                            const uint64_t inv_p = gf64_inv(fmat[col][col]);
+                            fmat[col][col] = 1ULL;
+                            for (uint32_t c2 = col + 1u; c2 <= n_unk_f; ++c2) {
+                                fmat[col][c2] = gf64_mul(fmat[col][c2], inv_p);
+                            }
+                            for (uint32_t r = 0u; r < 12u; ++r) {
+                                if (r != col && fmat[r][col] != 0ULL) {
+                                    const uint64_t fac = fmat[r][col];
+                                    fmat[r][col] = 0ULL;
+                                    for (uint32_t c2 = col + 1u; c2 <= n_unk_f; ++c2) {
+                                        fmat[r][c2] ^= gf64_mul(fac, fmat[col][c2]);
+                                    }
+                                }
+                            }
+                        }
+                        for (uint32_t r = n_unk_f; r < 12u && frob_lin_ok; ++r) {
+                            if (fmat[r][n_unk_f] != 0ULL) frob_lin_ok = false;
+                        }
+
+                        const uint64_t dp64 = frob_lin_ok ? fmat[0][n_unk_f] : 0ULL;
+                        if (frob_lin_ok && dp64 != 0ULL && (dp64 >> 18u) == 0ULL) {
+                            const uint64_t inv_dp  = gf64_inv(dp64);
+                            const uint64_t inv_dp2 = gf64_sq(inv_dp);
+                            uint64_t alpha0[11] = {};
+                            bool as_ok = true;
+                            for (uint32_t i = 0u; i < k_null; ++i) {
+                                const uint64_t rhs_as = gf64_mul(fmat[1u + i][n_unk_f], inv_dp2);
+                                uint64_t z_root = 0ULL;
+                                uint8_t valid = 0u;
+                                dec->kt->gf64_artin_schreier_batch(&rhs_as, &z_root, &valid, 1u);
+                                if (!valid) { as_ok = false; break; }
+                                alpha0[i] = gf64_mul(dp64, z_root);
+                                if ((alpha0[i] >> 18u) != 0ULL) { as_ok = false; break; }
+                            }
+
+                            if (as_ok) {
+                                uint64_t p_all[25] = {};
+                                for (uint32_t m = 0u; m <= 24u; ++m) {
+                                    uint64_t num = R_mom[m];
+                                    for (uint32_t i = 0u; i < k_null; ++i) {
+                                        num ^= gf64_mul(alpha0[i], V_mom[m][i]);
+                                    }
+                                    p_all[m] = gf64_mul(num, inv_dp);
+                                }
+                                bool frob_ok = (p_all[0] <= 1ULL);
+                                for (uint32_t m = 1u; m <= 12u && frob_ok; ++m) {
+                                    if (p_all[2u * m] != gf64_sq(p_all[m])) frob_ok = false;
+                                }
+
+                                if (frob_ok) {
+                                    uint64_t base_odd[12];
+                                    for (uint32_t q = 0u; q < 12u; ++q) base_odd[q] = p_all[2u * q + 1u];
+                                    const uint32_t base_p0 = static_cast<uint32_t>(p_all[0]);
+
+                                    uint64_t tried_cands[16] = {};
+                                    uint32_t n_tried = 0u;
+                                    auto try_odd_pinsketch = [&](const uint64_t syn12[12], uint32_t par0,
+                                                                 uint64_t banned_vis, bool& solved_out) noexcept {
+                                        uint64_t roots[32] = {};
+                                        uint32_t n_roots = 0u;
+                                        if (!ocelot_v2_pinsketch_solve_cap(
+                                                dec->kt, syn12, 12u, static_cast<int32_t>(par0 & 1u), roots, n_roots) ||
+                                            n_roots < 1u || n_roots > 12u) {
+                                            return;
                                         }
-                                        if (!in_vis) {
-                                            l_cand = roots[ri];
-                                            ++n_unmatched;
+                                        uint64_t l_cand = 0ULL;
+                                        uint32_t n_unmatched = 0u;
+                                        for (uint32_t ri = 0u; ri < n_roots; ++ri) {
+                                            if (roots[ri] == banned_vis) return;
+                                            bool in_vis = false;
+                                            for (uint32_t j = 0u; j < d_vis; ++j) {
+                                                if (rem_loc[j] == roots[ri]) { in_vis = true; break; }
+                                            }
+                                            if (!in_vis) {
+                                                l_cand = roots[ri];
+                                                ++n_unmatched;
+                                            }
+                                        }
+                                        if (n_unmatched != 1u) return;
+                                        for (uint32_t ti = 0u; ti < n_tried; ++ti) {
+                                            if (tried_cands[ti] == l_cand) return;
+                                        }
+                                        if (n_tried < 16u) tried_cands[n_tried++] = l_cand;
+                                        if (v2_t3_try_commit_peeled_pair(
+                                                dec, local_b, dvtc64, diff_s1, diff_s3,
+                                                l_cand, static_cast<uint32_t>(dp64),
+                                                rem_loc, nr, cand_rem, cand_loc, nl,
+                                                Rp_send, hp_send, Y_work, H_work, Y_try, X_rem, arena)) {
+                                            solved_out = true;
+                                        }
+                                    };
+
+                                    uint32_t coset_masks[16] = {0u};
+                                    uint32_t n_cosets = 1u;
+                                    if (k_null > 0u && k_null <= 3u) {
+                                        n_cosets = (1u << k_null);
+                                        for (uint32_t cm = 0u; cm < n_cosets; ++cm) coset_masks[cm] = cm;
+                                    } else if (k_null > 3u) {
+                                        for (uint32_t i = 0u; i < k_null && n_cosets < 16u; ++i) {
+                                            coset_masks[n_cosets++] = (1u << i);
                                         }
                                     }
-                                    if (n_unmatched == 1u &&
-                                        v2_t3_try_commit_peeled_pair(
-                                            dec, local_b, dvtc64, diff_s1, diff_s3,
-                                            l_cand, static_cast<uint32_t>(dp64),
-                                            rem_loc, nr, cand_rem, cand_loc, nl,
-                                            Rp_send, hp_send, Y_work, H_work, Y_try, X_rem, arena)) {
+
+                                    const uint32_t flip_lim = (d_vis < 64u) ? d_vis : 64u;
+                                    bool solved_span = false;
+                                    for (uint32_t ci = 0u; ci < n_cosets && !solved_span; ++ci) {
+                                        const uint32_t cm = coset_masks[ci];
+                                        uint64_t q_odd[12];
+                                        for (uint32_t q = 0u; q < 12u; ++q) q_odd[q] = base_odd[q];
+                                        uint32_t q_p0 = base_p0;
+                                        for (uint32_t i = 0u; i < k_null; ++i) {
+                                            if (((cm >> i) & 1u) != 0u) {
+                                                q_p0 ^= static_cast<uint32_t>(V_mom[0][i] & 1ULL);
+                                                for (uint32_t q = 0u; q < 12u; ++q) q_odd[q] ^= V_mom[2u * q + 1u][i];
+                                            }
+                                        }
+                                        /* (a) Direct PinSketch-12: wt(u) <= 11 */
+                                        try_odd_pinsketch(q_odd, q_p0, 0ULL, solved_span);
+                                        if (solved_span) break;
+
+                                        /* (b) Known-Visible Complementary PinSketch-12: nr - wt(u) <= 11 (R4-P0-07 L(47)!) */
+                                        uint64_t comp_odd[12];
+                                        for (uint32_t q = 0u; q < 12u; ++q) comp_odd[q] = q_odd[q] ^ S_vis_odd[q];
+                                        const uint32_t comp_p0 = q_p0 ^ (d_vis & 1u);
+                                        try_odd_pinsketch(comp_odd, comp_p0, 0ULL, solved_span);
+                                        if (solved_span) break;
+
+                                        /* (c) 1-visible-flip probing: wt(u) == 12 or nr - wt(u) == 12 (100% of nr <= 25!) */
+                                        for (uint32_t a = 0u; a < flip_lim && !solved_span; ++a) {
+                                            const uint64_t la = rem_loc[a];
+                                            const uint64_t la2 = gf64_sq(la);
+                                            uint64_t fl_dir[12], fl_cmp[12];
+                                            uint64_t lp = la;
+                                            for (uint32_t q = 0u; q < 12u; ++q) {
+                                                fl_dir[q] = q_odd[q] ^ lp;
+                                                fl_cmp[q] = comp_odd[q] ^ lp;
+                                                if (q + 1u < 12u) lp = gf64_mul(lp, la2);
+                                            }
+                                            try_odd_pinsketch(fl_dir, q_p0 ^ 1u, la, solved_span);
+                                            if (!solved_span) {
+                                                try_odd_pinsketch(fl_cmp, comp_p0 ^ 1u, la, solved_span);
+                                            }
+                                        }
+                                    }
+                                    if (solved_span) {
                                         arena.rewind(mark);
                                         return OCELOT_OK;
                                     }
@@ -3229,9 +3743,11 @@ ocelot_status_t v2_t3_process_frame(
             return OCELOT_CORRUPT;
         }
 
+        /* Preserve dec->fstate.phase == 1 until v2_t3_finish_stage_b commits so Stage-B corruption is 100% retry-safe */
+        V2FlightState stg_f2 = dec->fstate;
         size_t nr = 0u, nl = 0u, dummy_wr = 0u;
         ocelot_status_t sa_st = v2_slpb8_process_2flight(
-            dec->kt, &dec->prp, dec->kseed, local_b.stage_a, nullptr, dec->fstate,
+            dec->kt, &dec->prp, dec->kseed, local_b.stage_a, nullptr, stg_f2,
             frame + 52u, sa_len, nullptr, 0u, dummy_wr,
             dec->fstate.stage_a_rem, nr, dec->fstate.stage_a_loc, nl, dec->max_out_cap, arena, jr_req_bit);
         if (sa_st != OCELOT_OK) return (sa_st == OCELOT_NEED_MORE) ? OCELOT_STALLED : sa_st;
@@ -3830,7 +4346,6 @@ static bool v2_t5c_extract_band_hidden_h0(
     out_h0 = 0ULL;
     out_delta = V2Pay24{};
     if (!kt || !Y_in || R_send == 0u || R_full == 0u || R_send > R_full) return false;
-    if (R_send != R_full && (((R_full & 15u) != 0u) || ((R_send & 15u) != 0u))) return false;
 
     uint64_t unused_mask = 0ULL;
     if (!v2_extract_band_single_residual(vis_h0, m_vis, R_full, R_send, Y_in, out_delta, nullptr, unused_mask, arena, 0xFFFFu)) {
@@ -3861,10 +4376,22 @@ static bool v2_t5c_extract_band_hidden_h0(
     if (good_q_mask == 0u) return false;
 
     const size_t mark = arena.mark();
-    V2Pay24* Y_proj  = arena.alloc_zero<V2Pay24>(R_send, 64u);
-    V2Pay24* X_tilde = (m_vis > 0u) ? arena.alloc_zero<V2Pay24>(m_vis, 64u) : nullptr;
-    V2Pay24* Y_good  = arena.alloc_zero<V2Pay24>(R_send, 64u);
-    if (!Y_proj || (m_vis > 0u && !X_tilde) || !Y_good) {
+    V2Pay24* Y_proj     = arena.alloc_zero<V2Pay24>(R_send, 64u);
+    V2Pay24* X_tilde    = (m_vis > 0u) ? arena.alloc_zero<V2Pay24>(m_vis, 64u) : nullptr;
+    V2Pay24* Y_good     = arena.alloc_zero<V2Pay24>(R_send, 64u);
+    uint8_t* active_row = arena.alloc<uint8_t>(R_send, 64u);
+    if (!Y_proj || (m_vis > 0u && !X_tilde) || !Y_good || !active_row) {
+        arena.rewind(mark);
+        return false;
+    }
+    uint32_t n_pure_good = 0u;
+    for (uint32_t r = 0u; r < R_send; ++r) {
+        const bool is_pure = ((R_send & 15u) == 0u) || (r + R_send >= R_full);
+        const bool is_good = (((good_q_mask >> (r & 15u)) & 1u) != 0u);
+        active_row[r] = (is_pure && is_good) ? 1u : 0u;
+        if (active_row[r] != 0u) ++n_pure_good;
+    }
+    if (n_pure_good == 0u) {
         arena.rewind(mark);
         return false;
     }
@@ -3899,8 +4426,8 @@ static bool v2_t5c_extract_band_hidden_h0(
     }
 
     for (uint32_t r = 0u; r < R_send; ++r) {
-        const uint32_t q = r & 15u;
-        if (((good_q_mask >> q) & 1u) != 0u) {
+        if (active_row[r] != 0u) {
+            const uint32_t q = r & 15u;
             const uint64_t b_r = (Y_in[r].w[piv_w] >> piv_b) & 1ULL;
             const uint64_t z_r = gf64_mul(Y_good[r].w[3], inv_phi[q]);
             Y_good[r] = V2Pay24{{b_r, z_r, 0ULL, 0ULL}};
@@ -3912,7 +4439,7 @@ static bool v2_t5c_extract_band_hidden_h0(
     V2Pay24 res_z{};
     uint64_t unused_m2 = 0ULL;
     const bool ok = v2_extract_band_single_residual(
-        vis_h0, m_vis, R_full, R_send, Y_good, res_z, nullptr, unused_m2, arena, good_q_mask);
+        vis_h0, m_vis, R_full, R_send, Y_good, res_z, nullptr, unused_m2, arena, good_q_mask, active_row);
     arena.rewind(mark);
     if (!ok || res_z.w[0] != 1ULL) return false;
     out_h0 = res_z.w[1];
@@ -3934,8 +4461,10 @@ static uint32_t v2_t5c_resolve_stage_a_dup(
     const uint64_t* y_odd,
     uint32_t n_odd,
     uint64_t out_h0_cands[8],
+    ocelot_status_t& out_fault_st,
     V2BumpArena& arena) noexcept
 {
+    out_fault_st = OCELOT_OK;
     const V2T5CDupResolveCtx* ctx = static_cast<const V2T5CDupResolveCtx*>(ctx_ptr);
     if (!ctx || !ctx->dec || !ctx->local_b || !ctx->diff_anc) return 0u;
 
@@ -3969,6 +4498,7 @@ static uint32_t v2_t5c_resolve_stage_a_dup(
         V2LookupFault flt = V2LookupFault::kNone;
         const uint32_t nf = v2_t5c_lookup_h0(ctx->dec, m_h0[i], bkt, flt);
         if (flt != V2LookupFault::kNone) {
+            out_fault_st = v2_fault_to_status(flt);
             arena.rewind(mark);
             return 0u;
         }
@@ -4872,9 +5402,11 @@ ocelot_status_t v2_t5_process_frame(
         V2T5CDupResolveCtx f2_dup_ctx{
             dec, &local_b, &dec->fstate.t5c_diff_anchor, rs, static_cast<int32_t>(hs), Y_diff, H_diff
         };
+        /* Preserve dec->fstate.phase == 1 until v2_t5_finish_stage_b commits so Stage-B corruption is 100% retry-safe */
+        V2FlightState stg_f2 = dec->fstate;
         size_t nr = 0u, nl = 0u, dummy_wr = 0u;
         ocelot_status_t sa_st = v2_slpb8_process_2flight(
-            dec->kt, &dec->prp, dec->kseed, local_b.stage_a, nullptr, dec->fstate,
+            dec->kt, &dec->prp, dec->kseed, local_b.stage_a, nullptr, stg_f2,
             frame + 52u, sa_len, nullptr, 0u, dummy_wr,
             dec->fstate.stage_a_rem, nr, dec->fstate.stage_a_loc, nl, dec->max_out_cap, arena, jr_req_bit,
             local_b.is_t5c ? &v2_t5c_resolve_stage_a_dup : nullptr,

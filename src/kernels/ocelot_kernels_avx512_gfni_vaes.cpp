@@ -14,12 +14,16 @@
 #include "../internal/ocelot_v2_tables.hpp"
 /* Stock GCC <= 12 <avx512fintrin.h>/<emmintrin.h> defines _mm512_undefined_epi32()
  * via self-init `__m512i __Y = __Y;` inside _mm512_rol_epi64 / _mm512_castsi512_si128.
- * Keep GCC 13+ and Clang 100% uninitialised-warning-enforced across the entire TU (R3-P2-01). */
+ * Push/pop strictly around <immintrin.h> so 100% of application code remains warning-enforced on GCC <= 12 too (R4-P2-01). */
 #if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ < 13)
+#pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wuninitialized"
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #endif
 #include <immintrin.h>
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ < 13)
+#pragma GCC diagnostic pop
+#endif
 #include <string.h>
 
 #if defined(__GNUC__) || defined(__clang__)

@@ -603,12 +603,11 @@ def _compute_x86_stack_alias_at_insns(
             succs[i].append(i + 1)
             preds[i + 1].append(i)
 
+    # R4-P1-02: Seed strictly from function entry (idx 0) so unreachable alignment padding
+    # following an unconditional jmp never participates in loop-header alias merges!
     in_maps: List[Optional[Dict[str, Tuple[str, int]]]] = [None] * n_ins
-    worklist: List[int] = []
-    for i in range(n_ins):
-        if i == 0 or not preds[i]:
-            in_maps[i] = {}
-            worklist.append(i)
+    in_maps[0] = {}
+    worklist: List[int] = [0]
 
     while worklist:
         u = worklist.pop()
@@ -1181,7 +1180,7 @@ ARM_MOV_ALIAS_RE = re.compile(r"^mov\s+(x[0-9]+),\s*(sp|x29|fp|x[0-9]+)$")
 ARM_BRANCH_REL_RE = re.compile(
     r"^(?:b(?:\.[a-z]+)?|bc(?:\.[a-z]+)?|cbn?z|tbn?z)\s+(?:[wx][0-9]+,\s*(?:#[0-9xa-f]+,\s*)?)?(?:0x)?([0-9a-f]+)(?:\s+<|$)"
 )
-ARM_BL_TARGET_RE = re.compile(r"^bl\s+(?:0x)?[0-9a-f]+\s+<([^+>]+)(?:\+0x[0-9a-f]+)?>$")
+ARM_BL_TARGET_RE = re.compile(r"^[Bb][Ll]\s+(?:0x)?[0-9a-fA-F]+\s+<([^+>]+)(?:\+0x[0-9a-fA-F]+)?>$")
 ARM_Q_SINGLE_ALIAS_RE = re.compile(
     r"^(str|stur|ldr|ldur)\s+q[0-9]+,\s*\[([a-z0-9]+)(?:,\s*#(-?0x[0-9a-f]+|-?\d+))?\]$"
 )
@@ -1215,12 +1214,11 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
             raw_body = mi.group(2).strip()
             clean = re.split(r"\s*(?://|;|@)\s*", raw_body, maxsplit=1)[0].strip()
             norm = " ".join(clean.lower().split())
-            cur_ins.append((addr, norm, raw_body.lower(), sline))
+            cur_ins.append((addr, norm, raw_body, sline))
     if cur_fn is not None:
         funcs.append((cur_fn, cur_ins))
 
     fn_map = {fn: ins for fn, ins in funcs}
-    fn_map_lower = {fn.lower(): fn for fn, _ in funcs}
     addr_counts: Dict[int, int] = {}
     for _fn, ins in funcs:
         if ins:
@@ -1238,7 +1236,7 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
         for i, (_a, norm, raw_b, _orig) in enumerate(ins_list):
             mn = norm.split()[0] if norm else ""
             uncond = False
-            mb = ARM_BRANCH_REL_RE.match(raw_b)
+            mb = ARM_BRANCH_REL_RE.match(raw_b.lower())
             if mb:
                 ti = a2i.get(int(mb.group(1), 16))
                 if ti is not None:
@@ -1282,10 +1280,11 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
             resolved_tgt: Optional[str] = None
             mbl = ARM_BL_TARGET_RE.match(raw_b)
             if mbl:
-                raw_sym = re.sub(r"\+0x[0-9a-f]+$", "", mbl.group(1).strip())
-                resolved_tgt = raw_sym if raw_sym in fn_map else fn_map_lower.get(raw_sym.lower())
+                raw_sym = re.sub(r"\+0x[0-9a-fA-F]+$", "", mbl.group(1).strip())
+                if raw_sym in fn_map:
+                    resolved_tgt = raw_sym
             if resolved_tgt is None:
-                m_addr = re.match(r"^bl\s+(?:0x)?([0-9a-f]+)\b", raw_b)
+                m_addr = re.match(r"^[Bb][Ll]\s+(?:0x)?([0-9a-fA-F]+)\b", raw_b)
                 if m_addr:
                     resolved_tgt = addr_to_fn.get(int(m_addr.group(1), 16))
             if resolved_tgt is not None and resolved_tgt != fn:
@@ -1311,7 +1310,8 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
         store_by_slot: Dict[Tuple[str, int], List[Tuple[int, int, str]]] = {}
         load_by_slot: Dict[Tuple[str, int], List[Tuple[int, int, str]]] = {}
         slots_by_anchor: Dict[Tuple[str, int], Set[int]] = {}
-        scalar_or_postidx_anchors: Set[Tuple[str, int]] = set()
+        dynamic_idx_anchors: Set[Tuple[str, int]] = set()
+        gpr_or_struct_ranges: List[Tuple[str, int, int]] = []
 
         for idx, (_a, norm, _raw_b, orig) in enumerate(ins):
             ma = ARM_ADD_SUB_IMM_ALIAS_RE.match(norm)
@@ -1341,7 +1341,7 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
                 m_b = re.search(r"\[(x[0-9]+)\],", norm)
                 if m_b and m_b.group(1) in reg_off:
                     rt, _, anc = reg_off[m_b.group(1)]
-                    scalar_or_postidx_anchors.add((rt, anc))
+                    dynamic_idx_anchors.add((rt, anc))
                     explicit_scratch_ops += 1
                     reg_off.pop(m_b.group(1), None)
                 continue
@@ -1369,12 +1369,35 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
                     tgt_d.setdefault((rt, off + 16), []).append((idx, anc, orig))
                 continue
 
-            # GPR load/store or dynamic index `add xN, xAlias, xIdx` marks anchor as explicit C++ buffer
-            m_gpr_mem = re.search(r"\[(x[0-9]+)(?:,\s*[^\]]+)?\]", norm)
-            if m_gpr_mem and m_gpr_mem.group(1) in reg_off and m_gpr_mem.group(1) not in ("sp", "x29", "fp"):
-                rt, _, anc = reg_off[m_gpr_mem.group(1)]
-                scalar_or_postidx_anchors.add((rt, anc))
-                explicit_scratch_ops += 1
+            # R4-P1-03: Distinguish dynamic register-indexed addressing `[xBase, xIdx/wIdx...]` from
+            # constant-offset GPR/NEON-struct loads/stores `[xBase, #imm]` (which ONLY bridge their own byte span!).
+            m_mem_op = re.search(r"\[(x[0-9]+)(?:,\s*([^\]]+))?\]", norm)
+            if m_mem_op and m_mem_op.group(1) in reg_off and m_mem_op.group(1) not in ("sp", "x29", "fp"):
+                rt, boff, anc = reg_off[m_mem_op.group(1)]
+                disp_part = (m_mem_op.group(2) or "").strip()
+                if disp_part and not disp_part.startswith("#"):
+                    dynamic_idx_anchors.add((rt, anc))
+                    explicit_scratch_ops += 1
+                else:
+                    m_imm = re.match(r"^#(-?0x[0-9a-f]+|-?\d+)$", disp_part) if disp_part else None
+                    if disp_part == "" or m_imm is not None:
+                        acc_off = boff + (int(m_imm.group(1), 0) if m_imm else 0)
+                        mn0 = norm.split()[0] if norm else ""
+                        if mn0 in ("ldp", "stp", "ldnp", "stnp"):
+                            width = 16 if re.search(r"\bx[0-9]+\s*,", norm) else 8
+                        elif mn0.startswith(("ld1", "st1", "ld2", "st2", "ld3", "st3", "ld4", "st4")):
+                            n_vecs = max(1, len(re.findall(r"\bv[0-9]+\.", norm)))
+                            width = 16 * n_vecs
+                        elif mn0.endswith("b"):
+                            width = 1
+                        elif mn0.endswith("h"):
+                            width = 2
+                        elif re.search(r"\bw[0-9]+\s*,", norm):
+                            width = 4
+                        else:
+                            width = 8
+                        gpr_or_struct_ranges.append((rt, acc_off, acc_off + width))
+                        explicit_scratch_ops += 1
 
             toks = norm.split(None, 1)
             if len(toks) == 2 and toks[0] in ("bl", "blr"):
@@ -1384,7 +1407,7 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
                 ops = [p.strip() for p in toks[1].split(",")]
                 if len(ops) >= 3 and toks[0] in ("add", "sub") and ops[1] in reg_off and ops[1] not in ("sp", "x29", "fp"):
                     rt, _, anc = reg_off[ops[1]]
-                    scalar_or_postidx_anchors.add((rt, anc))
+                    dynamic_idx_anchors.add((rt, anc))
                 op0 = ops[0]
                 if op0.startswith("w") and op0[1:].isdigit():
                     reg_off.pop("x" + op0[1:], None)
@@ -1405,8 +1428,11 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
             ld_entries = load_by_slot[sk]
             anc = st_entries[0][1]
             s_offs = slots_by_anchor.get((rt, anc), set())
-            # Multi-element (>= 2 x 16B = >= 32B) CONTIGUOUS 16B-adjacent C++ local array or GPR/post-indexed scratch buffer (R3-P1-01)
-            if (rt, anc) in scalar_or_postidx_anchors or ((off - 16) in s_offs or (off + 16) in s_offs):
+            # Multi-element (>= 2 x 16B = >= 32B) CONTIGUOUS 16B-adjacent C++ local array, dynamic index, or overlapping GPR/struct slot (R4-P1-03)
+            overlaps_gpr_or_struct = any(
+                (r2 == rt and lo < off + 16 and off < hi) for (r2, lo, hi) in gpr_or_struct_ranges
+            )
+            if (rt, anc) in dynamic_idx_anchors or ((off - 16) in s_offs or (off + 16) in s_offs) or overlaps_gpr_or_struct:
                 explicit_scratch_ops += len(st_entries) + len(ld_entries)
                 continue
             for lp in regions:
@@ -2850,16 +2876,16 @@ def run_selftest() -> None:
     expect(bool(parse_su_text("dyn_unb.su", "src/a.cpp:10:1:void f()\t128\tdynamic,unbounded\n", 12288)), "dynamic,unbounded .su not caught")
     expect(bool(parse_su_text("empty.su", "   \n\n", 12288)), "empty .su not caught")
 
-    # 6. Frozen 51-export (31 @@OCELOT_1.0 + 20 @@OCELOT_2.0) ELF readelf + Mach-O + ocelot.map fixtures
+    # 6. Frozen 59-export (31 @@OCELOT_1.0 + 28 @@OCELOT_2.0) ELF readelf + Mach-O + ocelot.map fixtures
     sorted_31 = sorted(FROZEN_OCELOT_1_0_EXPORTS)
-    sorted_20 = sorted(FROZEN_OCELOT_2_0_EXPORTS)
-    sorted_51 = sorted(FROZEN_ALL_OCELOT_EXPORTS)
+    sorted_28 = sorted(FROZEN_OCELOT_2_0_EXPORTS)
+    sorted_59 = sorted(FROZEN_ALL_OCELOT_EXPORTS)
     dynsym_lines = ["   0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND "]
     versym_entries = ["0 (*local*)"]
     for idx, s in enumerate(sorted_31, start=1):
         dynsym_lines.append(f"   {idx}: 0000000000001000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_1.0")
         versym_entries.append("2 (OCELOT_1.0)")
-    for idx, s in enumerate(sorted_20, start=len(sorted_31) + 1):
+    for idx, s in enumerate(sorted_28, start=len(sorted_31) + 1):
         dynsym_lines.append(f"   {idx}: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_2.0")
         versym_entries.append("3 (OCELOT_2.0)")
     ver_lines = [
@@ -2877,11 +2903,11 @@ def run_selftest() -> None:
     ])
     got, non_oc, bad_u, ok_vd, v_errs = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(ver_lines))
     expect(got == FROZEN_ALL_OCELOT_EXPORTS and not non_oc and not bad_u and ok_vd and not v_errs,
-           f"valid 51-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
+           f"valid 59-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
 
     # Cross-version symbol tag drift (ocelot_v2_* tagged @@OCELOT_1.0) must fail
     wrong_ver_dynsym = list(dynsym_lines)
-    wrong_ver_dynsym[-1] = f"   59: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {sorted_20[-1]}@@OCELOT_1.0"
+    wrong_ver_dynsym[-1] = f"   59: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {sorted_28[-1]}@@OCELOT_1.0"
     _, non_oc_wv, _, _, _ = parse_shared_readelf("\n".join(wrong_ver_dynsym), "\n".join(ver_lines))
     expect(bool(non_oc_wv), "cross-version @@OCELOT_1.0 tag on OCELOT_2.0 symbol was not rejected")
 
@@ -2930,7 +2956,7 @@ def run_selftest() -> None:
     expect(bool(non_oc_b) and "__cxa_throw" in bad_u_b, "hidden export / __cxa_throw not rejected")
 
     # Mach-O nm -gU + HOOK_SYMBOL_RE leading '_' check
-    macho_txt = "\n".join(f"0000000000001000 T _{s}" for s in sorted_51)
+    macho_txt = "\n".join(f"0000000000001000 T _{s}" for s in sorted_59)
     mo_syms, mo_errs = parse_macho_nm_exports(macho_txt)
     expect(not mo_errs and mo_syms == FROZEN_ALL_OCELOT_EXPORTS, f"Mach-O export parser failed: {mo_errs}")
     _, mo_bad_errs = parse_macho_nm_exports(macho_txt + "\n0000000000002000 S _ocelot_data\n0000000000002010 T ocelot_nopfx")
@@ -3243,6 +3269,101 @@ def run_selftest() -> None:
     )
     expect(not scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(x86_nonfallthrough_ok)),
            "R3-P2-02: dead fall-through across retq/jmp falsely flagged caller pointer (%rbx) as stack spill")
+
+    # 10i. R4-P1-02: Aligned-loop YMM & ZMM stack-alias spills following unconditional jmp + unreachable NOP padding
+    #      MUST produce 2 detections each in both unpadded and padded forms (GNU + LLVM objdump syntax)!
+    for pad_tag, pad_ins_gnu, pad_ins_llvm, loop_off in (
+        ("unpadded", "", "", "7"),
+        ("padded", "       7:\t66 90\txchg %ax,%ax\n", "       7: 66 90\tnop\n", "9"),
+    ):
+        ymm_gnu = (
+            f"0000000000000000 <avx2_loop_{pad_tag}>:\n"
+            f"       0:\t48 8d 44 24 20\tleaq 0x20(%rsp),%rax\n"
+            f"       5:\teb {'00' if pad_tag == 'unpadded' else '02'}\tjmp {loop_off} <avx2_loop_{pad_tag}+0x{loop_off}>\n"
+            f"{pad_ins_gnu}"
+            f"       {loop_off}:\tc5 fd 7f 00\tvmovdqa %ymm0,(%rax)\n"
+            f"       d:\tc5 f5 ef c1\tvpxor %ymm1,%ymm0,%ymm0\n"
+            f"      11:\tc5 fd 6f 10\tvmovdqa (%rax),%ymm2\n"
+            f"      15:\t75 f2\tjne {loop_off} <avx2_loop_{pad_tag}+0x{loop_off}>\n"
+            f"      17:\tc3\tretq\n"
+        )
+        ymm_llvm = (
+            f"0000000000000000 <avx2_loop_llvm_{pad_tag}>:\n"
+            f"       0: 48 8d 44 24 20\tleaq\t0x20(%rsp), %rax\n"
+            f"       5: eb {'00' if pad_tag == 'unpadded' else '02'}\tjmp\t0x{loop_off} <avx2_loop_llvm_{pad_tag}+0x{loop_off}>\n"
+            f"{pad_ins_llvm}"
+            f"       {loop_off}: c5 fd 7f 00\tvmovdqa\t%ymm0, (%rax)\n"
+            f"       d: c5 f5 ef c1\tvpxor\t%ymm1, %ymm0, %ymm0\n"
+            f"      11: c5 fd 6f 10\tvmovdqa\t(%rax), %ymm2\n"
+            f"      15: 75 f2\tjne\t0x{loop_off} <avx2_loop_llvm_{pad_tag}+0x{loop_off}>\n"
+            f"      17: c3\tretq\n"
+        )
+        expect(len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(ymm_gnu))) == 2,
+               f"R4-P1-02: GNU YMM {pad_tag} aligned-loop spill detection count != 2")
+        expect(len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(ymm_llvm))) == 2,
+               f"R4-P1-02: LLVM YMM {pad_tag} aligned-loop spill detection count != 2")
+
+        zmm_gnu = (
+            f"0000000000000000 <avx512_loop_{pad_tag}>:\n"
+            f"       0:\t48 8d 44 24 40\tleaq 0x40(%rsp),%rax\n"
+            f"       5:\teb {'00' if pad_tag == 'unpadded' else '02'}\tjmp {loop_off} <avx512_loop_{pad_tag}+0x{loop_off}>\n"
+            f"{pad_ins_gnu}"
+            f"       {loop_off}:\t62 f1 7d 48 7f 00\tvmovdqa64 %zmm0,(%rax)\n"
+            f"       f:\t62 f1 7d 48 ef c1\tvpxord %zmm1,%zmm0,%zmm0\n"
+            f"      15:\t62 f1 7d 48 6f 10\tvmovdqa64 (%rax),%zmm2\n"
+            f"      1b:\t75 ec\tjne {loop_off} <avx512_loop_{pad_tag}+0x{loop_off}>\n"
+            f"      1d:\tc3\tretq\n"
+        )
+        zmm_llvm = (
+            f"0000000000000000 <avx512_loop_llvm_{pad_tag}>:\n"
+            f"       0: 48 8d 44 24 40\tleaq\t0x40(%rsp), %rax\n"
+            f"       5: eb {'00' if pad_tag == 'unpadded' else '02'}\tjmp\t0x{loop_off} <avx512_loop_llvm_{pad_tag}+0x{loop_off}>\n"
+            f"{pad_ins_llvm}"
+            f"       {loop_off}: 62 f1 7d 48 7f 00\tvmovdqa64\t%zmm0, (%rax)\n"
+            f"       f: 62 f1 7d 48 ef c1\tvpxord\t%zmm1, %zmm0, %zmm0\n"
+            f"      15: 62 f1 7d 48 6f 10\tvmovdqa64\t(%rax), %zmm2\n"
+            f"      1b: 75 ec\tjne\t0x{loop_off} <avx512_loop_llvm_{pad_tag}+0x{loop_off}>\n"
+            f"      1d: c3\tretq\n"
+        )
+        expect(len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(zmm_gnu))) == 2,
+               f"R4-P1-02: GNU ZMM {pad_tag} aligned-loop spill detection count != 2")
+        expect(len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(zmm_llvm))) == 2,
+               f"R4-P1-02: LLVM ZMM {pad_tag} aligned-loop spill detection count != 2")
+
+    # 10j. R4-P1-03: Distinct lowercase `mixedhelper` alongside called `MixedHelper` AND unrelated `str x2, [x8, #0x80]`
+    #      between separated Q-slots `{0, 0x100}` MUST each report all 4 Q-spill instructions!
+    arm_case_collide_4 = (
+        "0000000000000000 <MixedHelper>:\n"
+        "       0:\t910103e8\tadd\tx8, sp, #0x40\n"
+        "       4:\t3d800100\tstr\tq0, [x8]\n"
+        "       8:\t3d804101\tstr\tq1, [x8, #0x100]\n"
+        "       c:\t3dc00102\tldr\tq2, [x8]\n"
+        "      10:\t3dc04103\tldr\tq3, [x8, #0x100]\n"
+        "      14:\td65f03c0\tret\n"
+        "0000000000000020 <mixedhelper>:\n"
+        "      20:\td65f03c0\tret\n"
+        "0000000000000030 <caller_mixed_case>:\n"
+        "      30:\t94000000\tbl\t0 <MixedHelper>\n"
+        "      34:\t54ffffe1\tb.ne\t30 <caller_mixed_case>\n"
+        "      38:\td65f03c0\tret\n"
+    )
+    sp_cc4, _ = scan_arm64_stack_alias_q_spills(arm_case_collide_4)
+    expect(len(sp_cc4) == 4, f"R4-P1-03: MixedHelper vs mixedhelper failed to report 4 Q-spills: {sp_cc4}")
+
+    arm_unrelated_gpr_4 = (
+        "0000000000000000 <neon_unrelated_gpr_mid>:\n"
+        "       0:\t910103e8\tadd\tx8, sp, #0x40\n"
+        "       4:\t3d800100\tstr\tq0, [x8]\n"
+        "       8:\t3d804101\tstr\tq1, [x8, #0x100]\n"
+        "       c:\tf9004102\tstr\tx2, [x8, #0x80]\n"
+        "      10:\t4e218400\teor\tv0.16b, v0.16b, v1.16b\n"
+        "      14:\t3dc00102\tldr\tq2, [x8]\n"
+        "      18:\t3dc04103\tldr\tq3, [x8, #0x100]\n"
+        "      1c:\t54ffffa1\tb.ne\t4 <neon_unrelated_gpr_mid+0x4>\n"
+        "      20:\td65f03c0\tret\n"
+    )
+    sp_ug4, _ = scan_arm64_stack_alias_q_spills(arm_unrelated_gpr_4)
+    expect(len(sp_ug4) == 4, f"R4-P1-03: unrelated str x2,[x8,#0x80] suppressed {4 - len(sp_ug4)} of 4 Q-spills: {sp_ug4}")
 
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))

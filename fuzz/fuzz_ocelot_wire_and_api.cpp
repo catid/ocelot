@@ -72,6 +72,16 @@ alignas(64) static uint8_t g_v2_mt_scratch[16777216];
 alignas(64) static uint8_t g_v2_dec_arena[33554432];
 alignas(64) static uint8_t g_v2_frame1[524288];
 alignas(64) static uint8_t g_v2_frame2[524288];
+static constexpr uint32_t kFuzzMaxSynthKeys = 1280u;
+static constexpr size_t kFuzzMaxExtractDiffs = 10000u;
+alignas(64) static uint8_t g_fuzz_rem_keys[kFuzzMaxSynthKeys * 32u];
+alignas(64) static uint8_t g_fuzz_loc_keys[kFuzzMaxSynthKeys * 32u];
+alignas(64) static uint8_t g_fuzz_exp_rem[kFuzzMaxSynthKeys * 32u];
+alignas(64) static uint8_t g_fuzz_exp_loc[kFuzzMaxSynthKeys * 32u];
+alignas(64) static uint8_t g_fuzz_out_rem[kFuzzMaxExtractDiffs * 32u];
+alignas(64) static uint8_t g_fuzz_out_loc[kFuzzMaxExtractDiffs * 32u];
+alignas(64) static uint8_t g_fuzz_small_r[kFuzzMaxExtractDiffs * 32u];
+alignas(64) static uint8_t g_fuzz_small_l[kFuzzMaxExtractDiffs * 32u];
 
 struct Key32 {
     uint8_t b[32];
@@ -98,7 +108,7 @@ static void compute_directional_oracle(
     uint8_t* exp_loc_out,
     size_t& exp_ln_out) noexcept
 {
-    Key32 r_arr[160], l_arr[160];
+    static Key32 r_arr[kFuzzMaxSynthKeys], l_arr[kFuzzMaxSynthKeys];
     for (uint32_t i = 0u; i < n_rem; ++i) {
         std::memset(r_arr[i].b, 0, 32u);
         std::memcpy(r_arr[i].b, rem_raw + static_cast<size_t>(i) * kb, kb);
@@ -168,15 +178,17 @@ static void synthesize_key_set(
             z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
             z ^= (z >> 31u);
             if (br.rem > 0u) z ^= static_cast<uint64_t>(br.u8()) << ((i & 7u) * 8u);
-            /* Tag high bits with index when force_distinct so 0 accidental duplicates */
-            const uint64_t w0 = force_distinct ? ((z & 0x00FFFFFFFFFFFFFFULL) | (static_cast<uint64_t>(i + 1u) << 56u)) : z;
+            /* Tag low 16 bits with 4-bit pool domain + 12-bit index (up to 4,095 distinct keys/pool, preserving uniform high bits) */
+            const uint64_t dom4 = (seed_base >> 48u) & 0xFULL;
+            const uint64_t tag16 = (dom4 << 12u) | (static_cast<uint64_t>(i + 1u) & 0x0FFFULL);
+            const uint64_t w0 = force_distinct ? ((z & ~0xFFFFULL) | tag16) : z;
             std::memcpy(raw, &w0, (kb < 8u) ? kb : 8u);
             for (uint32_t w = 1u; w * 8u < kb; ++w) {
                 uint64_t wn = w0 * (0xD6E8FEB86659FD93ULL + w * 2ULL) + (static_cast<uint64_t>(i) << 9u) + w;
                 std::memcpy(raw + w * 8u, &wn, 8u);
             }
             if (kb == 4u && force_distinct) {
-                const uint32_t w32 = static_cast<uint32_t>((z & 0x00FFFFFFULL) | (static_cast<uint32_t>(i + 1u) << 24u));
+                const uint32_t w32 = static_cast<uint32_t>((z & ~0xFFFFULL) | tag16);
                 std::memcpy(raw, &w32, 4u);
             }
         }
@@ -261,7 +273,11 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
     } else {
         cfg.max_diff = static_cast<uint32_t>(8u + (br.u8() % 96u));
     }
-    cfg.max_keys = (fl_byte & 8u) ? 0u : 256u;
+    const bool full_10k_scale = (large_tier && deep_count);
+    cfg.max_keys = (fl_byte & 8u) ? 0u : (full_10k_scale ? 2048u : 256u);
+    if (full_10k_scale && cfg.max_diff < 1200u) {
+        cfg.max_diff = 1200u; /* > 996 so 1-RTT uses 10K tier and 2-Flight exercises genuine 10K escalation! */
+    }
     cfg.exporter_bytes = (fl_byte & 0x10u) ? 32u : 0u;
     br.bytes(cfg.session_id, 16u);
     if (cfg.exporter_bytes == 32u) {
@@ -287,13 +303,17 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
     const uint8_t plan = br.u8();
     const bool clean_valid_exchange = ((plan & 0x1Fu) == 0u);
 
-    alignas(8) uint8_t rem_keys[160 * 32];
-    alignas(8) uint8_t loc_keys[160 * 32];
+    uint8_t* const rem_keys = g_fuzz_rem_keys;
+    uint8_t* const loc_keys = g_fuzz_loc_keys;
     const uint32_t kb = cfg.key_bytes;
     uint32_t n_shared = 0u, n_rem_only = 0u, n_loc_only = 0u;
-    if (deep_count || large_tier) {
+    if (full_10k_scale) {
+        n_shared = static_cast<uint32_t>(16u + (br.u8() % 16u));
+        n_rem_only = static_cast<uint32_t>(520u + (br.u8() % 60u)); /* 1,040..1,158 total diffs (> 996 & > 320!) */
+        n_loc_only = static_cast<uint32_t>(520u + (br.u8() % 60u));
+    } else if (deep_count || large_tier) {
         n_shared = static_cast<uint32_t>(8u + (br.u8() % 24u));
-        n_rem_only = static_cast<uint32_t>(20u + (br.u8() % 36u)); /* 20..55 -> total diffs regularly 40..110 > 32! */
+        n_rem_only = static_cast<uint32_t>(20u + (br.u8() % 36u));
         n_loc_only = static_cast<uint32_t>(20u + (br.u8() % 36u));
     } else {
         n_shared = static_cast<uint32_t>(br.u8() % 12u);
@@ -304,22 +324,15 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
     uint32_t n_loc = n_shared + n_loc_only;
 
     uint8_t shared_pool[32 * 32];
-    synthesize_key_set(br, 0x1111000000000000ULL, n_shared, kb, shared_pool, clean_valid_exchange);
+    synthesize_key_set(br, 0x0001000000000000ULL, n_shared, kb, shared_pool, clean_valid_exchange);
     std::memcpy(rem_keys, shared_pool, static_cast<size_t>(n_shared) * kb);
     std::memcpy(loc_keys, shared_pool, static_cast<size_t>(n_shared) * kb);
     synthesize_key_set(
-        br, 0x2222000000000000ULL, n_rem_only, kb,
+        br, 0x0002000000000000ULL, n_rem_only, kb,
         rem_keys + static_cast<size_t>(n_shared) * kb, clean_valid_exchange);
     synthesize_key_set(
-        br, 0x3333000000000000ULL, n_loc_only, kb,
+        br, 0x0003000000000000ULL, n_loc_only, kb,
         loc_keys + static_cast<size_t>(n_shared) * kb, clean_valid_exchange);
-
-    /* Ensure distinct prefix tags between shared/rem_only/loc_only when clean_valid_exchange */
-    if (clean_valid_exchange) {
-        for (uint32_t i = 0u; i < n_shared; ++i) rem_keys[i * kb + (kb - 1u)] = loc_keys[i * kb + (kb - 1u)] = 0x10u;
-        for (uint32_t i = n_shared; i < n_rem; ++i) rem_keys[i * kb + (kb - 1u)] = 0x20u;
-        for (uint32_t i = n_shared; i < n_loc; ++i) loc_keys[i * kb + (kb - 1u)] = 0x30u;
-    }
 
     const bool cb_err_mode = (!clean_valid_exchange && (fl_byte & 0x40u) != 0u && (plan & 0x80u) != 0u);
     const bool cb_registered = (cfg.profile == OCELOT_V2_PROFILE_T5C_LOOKUP32 &&
@@ -337,12 +350,11 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
         ing_r_st = ocelot_v2_encoder_ingest_batch(enc, rem_keys, n_rem);
     }
 
-    if ((fl_byte & 0x80u) != 0u && n_rem < 159u) {
+    if ((fl_byte & 0x80u) != 0u && n_rem + 1u < kFuzzMaxSynthKeys) {
         ocelot_v2_encoder_t* enc2 = nullptr;
         if (ocelot_v2_encoder_init(&cfg, g_v2_enc2_arena, ews, &enc2) == OCELOT_OK) {
             uint8_t extra_k[32];
-            synthesize_key_set(br, 0x4444000000000000ULL, 1u, kb, extra_k, clean_valid_exchange);
-            if (clean_valid_exchange) extra_k[kb - 1u] = 0x40u;
+            synthesize_key_set(br, 0x0004000000000000ULL, 1u, kb, extra_k, clean_valid_exchange);
             if (ocelot_v2_encoder_ingest_batch(enc2, extra_k, 1u) == OCELOT_OK &&
                 ocelot_v2_encoder_merge_partial(enc, enc2) == OCELOT_OK) {
                 std::memcpy(rem_keys + static_cast<size_t>(n_rem) * kb, extra_k, kb);
@@ -354,7 +366,8 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
     const ocelot_status_t ing_l_st = ocelot_v2_decoder_ingest_local_batch(dec, loc_keys, n_loc);
 
     bool all_unique = false;
-    uint8_t exp_rem[160 * 32], exp_loc[160 * 32];
+    uint8_t* const exp_rem = g_fuzz_exp_rem;
+    uint8_t* const exp_loc = g_fuzz_exp_loc;
     size_t exp_rn = 0u, exp_ln = 0u;
     compute_directional_oracle(rem_keys, n_rem, loc_keys, n_loc, kb, all_unique, exp_rem, exp_rn, exp_loc, exp_ln);
 
@@ -420,61 +433,63 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
         if (final_proc_st != OCELOT_OK || dc_st != OCELOT_OK) __builtin_trap();
     }
     if (dc_st == OCELOT_OK) {
-        /* Capacity-aware extraction across all counts up to 320 (well above 32!) */
-        uint8_t out_r[320 * 32], out_l[320 * 32];
-        if (out_rn <= 320u && out_ln <= 320u) {
-            uint8_t small_r[320 * 32], small_l[320 * 32];
-            const size_t check_r_bytes = ((out_rn > 0u) ? out_rn : 1u) * kb;
-            const size_t check_l_bytes = ((out_ln > 0u) ? out_ln : 1u) * kb;
-            if (out_rn > 0u) {
-                std::memset(small_r, 0xC3, check_r_bytes);
-                std::memset(small_l, 0x3C, check_l_bytes);
-                if (ocelot_v2_decoder_extract_diff(dec, small_r, out_rn - 1u, small_l, out_ln) != OCELOT_BUFFER_TOO_SMALL) {
-                    __builtin_trap();
-                }
-                for (size_t bi = 0u; bi < check_r_bytes; ++bi) {
-                    if (small_r[bi] != 0xC3u) __builtin_trap();
-                }
-                for (size_t bi = 0u; bi < check_l_bytes; ++bi) {
-                    if (small_l[bi] != 0x3Cu) __builtin_trap();
-                }
-            }
-            if (out_ln > 0u) {
-                std::memset(small_r, 0xC3, check_r_bytes);
-                std::memset(small_l, 0x3C, check_l_bytes);
-                if (ocelot_v2_decoder_extract_diff(dec, small_r, out_rn, small_l, out_ln - 1u) != OCELOT_BUFFER_TOO_SMALL) {
-                    __builtin_trap();
-                }
-                for (size_t bi = 0u; bi < check_r_bytes; ++bi) {
-                    if (small_r[bi] != 0xC3u) __builtin_trap();
-                }
-                for (size_t bi = 0u; bi < check_l_bytes; ++bi) {
-                    if (small_l[bi] != 0x3Cu) __builtin_trap();
-                }
-            }
+        /* R4-P2-06: Uncapped extraction & full directional verification across ALL 0..10,000 outputs! */
+        if (out_rn > kFuzzMaxExtractDiffs || out_ln > kFuzzMaxExtractDiffs ||
+            out_rn + out_ln > cfg.max_diff) {
+            __builtin_trap();
         }
-        if (out_rn <= 320u && out_ln <= 320u) {
-            if (ocelot_v2_decoder_extract_diff(dec, out_r, out_rn, out_l, out_ln) != OCELOT_OK) {
+        uint8_t* const out_r = g_fuzz_out_rem;
+        uint8_t* const out_l = g_fuzz_out_loc;
+        uint8_t* const small_r = g_fuzz_small_r;
+        uint8_t* const small_l = g_fuzz_small_l;
+        const size_t check_r_bytes = ((out_rn > 0u) ? out_rn : 1u) * kb;
+        const size_t check_l_bytes = ((out_ln > 0u) ? out_ln : 1u) * kb;
+        if (out_rn > 0u) {
+            std::memset(small_r, 0xC3, check_r_bytes);
+            std::memset(small_l, 0x3C, check_l_bytes);
+            if (ocelot_v2_decoder_extract_diff(dec, small_r, out_rn - 1u, small_l, out_ln) != OCELOT_BUFFER_TOO_SMALL) {
                 __builtin_trap();
             }
-            /* Every committed output MUST be strictly sorted (duplicate-free) and mutually disjoint! */
-            for (size_t i = 1u; i < out_rn; ++i) {
-                if (std::memcmp(out_r + (i - 1u) * kb, out_r + i * kb, kb) >= 0) __builtin_trap();
+            for (size_t bi = 0u; bi < check_r_bytes; ++bi) {
+                if (small_r[bi] != 0xC3u) __builtin_trap();
             }
-            for (size_t i = 1u; i < out_ln; ++i) {
-                if (std::memcmp(out_l + (i - 1u) * kb, out_l + i * kb, kb) >= 0) __builtin_trap();
+            for (size_t bi = 0u; bi < check_l_bytes; ++bi) {
+                if (small_l[bi] != 0x3Cu) __builtin_trap();
             }
-            for (size_t i = 0u; i < out_rn; ++i) {
-                for (size_t j = 0u; j < out_ln; ++j) {
-                    if (std::memcmp(out_r + i * kb, out_l + j * kb, kb) == 0) __builtin_trap();
-                }
+        }
+        if (out_ln > 0u) {
+            std::memset(small_r, 0xC3, check_r_bytes);
+            std::memset(small_l, 0x3C, check_l_bytes);
+            if (ocelot_v2_decoder_extract_diff(dec, small_r, out_rn, small_l, out_ln - 1u) != OCELOT_BUFFER_TOO_SMALL) {
+                __builtin_trap();
             }
-            /* R2-P2-10: Exact independent directional set-difference oracle on valid untampered exchanges! */
-            if (untampered_ran) {
-                if (out_rn != exp_rn || out_ln != exp_ln) __builtin_trap();
-                if (out_rn > 0u && std::memcmp(out_r, exp_rem, out_rn * kb) != 0) __builtin_trap();
-                if (out_ln > 0u && std::memcmp(out_l, exp_loc, out_ln * kb) != 0) __builtin_trap();
+            for (size_t bi = 0u; bi < check_r_bytes; ++bi) {
+                if (small_r[bi] != 0xC3u) __builtin_trap();
             }
+            for (size_t bi = 0u; bi < check_l_bytes; ++bi) {
+                if (small_l[bi] != 0x3Cu) __builtin_trap();
+            }
+        }
+        if (ocelot_v2_decoder_extract_diff(dec, out_r, out_rn, out_l, out_ln) != OCELOT_OK) {
+            __builtin_trap();
+        }
+        /* Every committed output MUST be strictly sorted (duplicate-free) and mutually disjoint! */
+        for (size_t i = 1u; i < out_rn; ++i) {
+            if (std::memcmp(out_r + (i - 1u) * kb, out_r + i * kb, kb) >= 0) __builtin_trap();
+        }
+        for (size_t i = 1u; i < out_ln; ++i) {
+            if (std::memcmp(out_l + (i - 1u) * kb, out_l + i * kb, kb) >= 0) __builtin_trap();
+        }
+        size_t ri = 0u, li = 0u;
+        while (ri < out_rn && li < out_ln) {
+            const int c = std::memcmp(out_r + ri * kb, out_l + li * kb, kb);
+            if (c == 0) __builtin_trap();
+            if (c < 0) ++ri; else ++li;
+        }
+        if (untampered_ran) {
+            if (out_rn != exp_rn || out_ln != exp_ln) __builtin_trap();
+            if (out_rn > 0u && std::memcmp(out_r, exp_rem, out_rn * kb) != 0) __builtin_trap();
+            if (out_ln > 0u && std::memcmp(out_l, exp_loc, out_ln * kb) != 0) __builtin_trap();
         }
     } else {
         /* Failure output canaries MUST remain untouched! */
@@ -759,22 +774,24 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     size_t out_rem_n = 0u, out_loc_n = 0u;
     if (ocelot_decoder_diff_counts(dec, &out_rem_n, &out_loc_n) == OCELOT_OK) {
-        uint8_t out_rem[320 * 32];
-        uint8_t out_loc[320 * 32];
-        if (out_rem_n <= 320u && out_loc_n <= 320u) {
-            if (ocelot_decoder_extract_diff(dec, out_rem, out_rem_n, out_loc, out_loc_n) != OCELOT_OK) {
-                __builtin_trap();
-            }
-            if (clean_v1 && v1_er == OCELOT_OK && v1_dr == OCELOT_OK) {
-                bool uniq1 = false;
-                uint8_t exp_r1[160 * 32], exp_l1[160 * 32];
-                size_t exp_rn1 = 0u, exp_ln1 = 0u;
-                compute_directional_oracle(rem_keys, n_rem, loc_keys, n_loc, kb, uniq1, exp_r1, exp_rn1, exp_l1, exp_ln1);
-                if (uniq1 && kb >= 4u) {
-                    if (out_rem_n != exp_rn1 || out_loc_n != exp_ln1) __builtin_trap();
-                    if (out_rem_n > 0u && std::memcmp(out_rem, exp_r1, out_rem_n * kb) != 0) __builtin_trap();
-                    if (out_loc_n > 0u && std::memcmp(out_loc, exp_l1, out_loc_n * kb) != 0) __builtin_trap();
-                }
+        if (out_rem_n > kFuzzMaxExtractDiffs || out_loc_n > kFuzzMaxExtractDiffs ||
+            out_rem_n + out_loc_n > cfg.max_diff) {
+            __builtin_trap();
+        }
+        uint8_t* const out_rem = g_fuzz_out_rem;
+        uint8_t* const out_loc = g_fuzz_out_loc;
+        if (ocelot_decoder_extract_diff(dec, out_rem, out_rem_n, out_loc, out_loc_n) != OCELOT_OK) {
+            __builtin_trap();
+        }
+        if (clean_v1 && v1_er == OCELOT_OK && v1_dr == OCELOT_OK) {
+            bool uniq1 = false;
+            uint8_t exp_r1[160 * 32], exp_l1[160 * 32];
+            size_t exp_rn1 = 0u, exp_ln1 = 0u;
+            compute_directional_oracle(rem_keys, n_rem, loc_keys, n_loc, kb, uniq1, exp_r1, exp_rn1, exp_l1, exp_ln1);
+            if (uniq1 && kb >= 4u) {
+                if (out_rem_n != exp_rn1 || out_loc_n != exp_ln1) __builtin_trap();
+                if (out_rem_n > 0u && std::memcmp(out_rem, exp_r1, out_rem_n * kb) != 0) __builtin_trap();
+                if (out_loc_n > 0u && std::memcmp(out_loc, exp_l1, out_loc_n * kb) != 0) __builtin_trap();
             }
         }
     }

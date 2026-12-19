@@ -963,7 +963,7 @@ struct V2SoundStats {
     uint64_t malformed_reject = 0;
     uint64_t workspace_exhausted = 0;
     uint64_t cell_hits[4][2][8] = {};
-    uint64_t cb_fault_hits[3] = {};
+    uint64_t cb_fault_hits[2][3] = {};
 };
 
 struct V2FuzzLookupDb {
@@ -1436,7 +1436,7 @@ static void run_v2_soundness_worker(
         const bool ws_short = (cat == 5u);
         const bool overload = (cat == 6u);
         const bool tamper   = (cat == 7u);
-        const uint32_t cb_fault = (use_cb && overload) ? ((gt / 128u) % 4u) : 0u;
+        const uint32_t cb_fault = (use_cb && overload) ? (((gt / 128u) % 3u) + 1u) : 0u;
         ++st_acc.cell_hits[prof_idx][mode_idx][cat];
 
         ocelot_v2_config_t cfg{};
@@ -1541,21 +1541,33 @@ static void run_v2_soundness_worker(
                     f1[static_cast<size_t>(nxt()) % f1_len] ^= static_cast<uint8_t>((nxt() & 0xFFu) | 1u);
                 }
             }
-            st = ocelot_v2_decoder_process_frame(dec, f1.data(), f1_len, req_buf, sizeof(req_buf), &req_len);
-            if (st == OCELOT_NEED_MORE) {
-                const ocelot_status_t rst = ocelot_v2_encoder_respond(
-                    enc, req_buf, req_len, f2.data(), f2.size(), &f2_len);
-                if (rst != OCELOT_OK) {
-                    st = rst;
-                } else {
-                    if (tamper && f2_len > 0u) {
-                        f2[static_cast<size_t>(nxt()) % f2_len] ^= static_cast<uint8_t>((nxt() & 0xFFu) | 1u);
+            if (two_fl) {
+                st = ocelot_v2_decoder_process_frame(dec, f1.data(), f1_len, req_buf, sizeof(req_buf), &req_len);
+                if (st == OCELOT_NEED_MORE && req_len > 0u) {
+                    const ocelot_status_t rst = ocelot_v2_encoder_respond(
+                        enc, req_buf, req_len, f2.data(), f2.size(), &f2_len);
+                    if (rst != OCELOT_OK) {
+                        st = rst;
+                    } else {
+                        if (tamper && f2_len > 0u) {
+                            f2[static_cast<size_t>(nxt()) % f2_len] ^= static_cast<uint8_t>((nxt() & 0xFFu) | 1u);
+                        }
+                        st = ocelot_v2_decoder_process_frame(dec, f2.data(), f2_len, nullptr, 0u, nullptr);
                     }
-                    st = ocelot_v2_decoder_process_frame(dec, f2.data(), f2_len, nullptr, 0u, nullptr);
                 }
+            } else {
+                st = ocelot_v2_decoder_process_frame(dec, f1.data(), f1_len, nullptr, 0u, nullptr);
             }
-            if (cb_fault >= 1u && cb_fault <= 3u && db.invoked_count > 0ULL) {
-                ++st_acc.cb_fault_hits[cb_fault - 1u];
+            if (cb_fault >= 1u && cb_fault <= 3u) {
+                FCHECK(db.invoked_count > 0ULL);
+                if (cb_fault == 1u) {
+                    FCHECK(st == OCELOT_INVALID_INPUT);
+                } else if (cb_fault == 2u) {
+                    FCHECK(st == OCELOT_MISSING_KEY);
+                } else {
+                    FCHECK(st == OCELOT_BAD_STATE && db.invoked_count == 1ULL);
+                }
+                ++st_acc.cb_fault_hits[mode_idx][cb_fault - 1u];
             }
             if (st == OCELOT_OK) {
                 FCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK);
@@ -1627,14 +1639,18 @@ static void run_v2_adversarial_soundness(
             for (uint32_t m = 0u; m < 2u; ++m)
                 for (uint32_t c = 0u; c < 8u; ++c)
                     tot.cell_hits[p][m][c] += s.cell_hits[p][m][c];
-        for (uint32_t f = 0u; f < 3u; ++f) tot.cb_fault_hits[f] += s.cb_fault_hits[f];
+        for (uint32_t m = 0u; m < 2u; ++m)
+            for (uint32_t f = 0u; f < 3u; ++f)
+                tot.cb_fault_hits[m][f] += s.cb_fault_hits[m][f];
     }
     if (total_v2_trials >= 512u) {
         for (uint32_t p = 0u; p < 4u; ++p)
             for (uint32_t m = 0u; m < 2u; ++m)
                 for (uint32_t c = 0u; c < 8u; ++c)
                     FCHECK(tot.cell_hits[p][m][c] > 0ULL);
-        for (uint32_t f = 0u; f < 3u; ++f) FCHECK(tot.cb_fault_hits[f] > 0ULL);
+        for (uint32_t m = 0u; m < 2u; ++m)
+            for (uint32_t f = 0u; f < 3u; ++f)
+                FCHECK(tot.cb_fault_hits[m][f] > 0ULL);
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const uint64_t hot_allocs = g_hot_heap_violations.load(std::memory_order_relaxed);

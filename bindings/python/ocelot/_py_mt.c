@@ -263,6 +263,7 @@ _Static_assert(
 static _Atomic uint64_t g_live_workers = 0;
 static _Atomic uint64_t g_live_arena_bytes = 0;
 static _Atomic uint64_t g_total_arena_allocs = 0;
+static _Atomic uint64_t g_total_mt_dispatches = 0;
 
 /* =========================================================================
  * Optional Test-Only Pause & Barrier Hooks (compiled ONLY when OCELOT_PY_ENABLE_TEST_HOOKS == 1) [P2-20, R5-Nit-04]
@@ -2964,6 +2965,7 @@ static void native_scratch_inner_release(NativeScratchInner *p, size_t drop) {
     if (atomic_fetch_sub_explicit(&p->refcnt, drop, memory_order_acq_rel) == drop) {
         atomic_store_explicit(&p->closed, 1, memory_order_release);
         uint64_t cur_gen = current_fork_gen();
+        (void)cur_gen;
         PyMtOsSync *s = scratch_ensure_gen(p);
         DetachedScratchResources d;
         memset(&d, 0, sizeof(d));
@@ -3087,6 +3089,7 @@ static void ocelot_py_mt_dispatch(
     p->active_threads = num_threads;
     p->pending = p->worker_count;
     p->generation += 1u;
+    atomic_fetch_add_explicit(&g_total_mt_dispatches, 1u, memory_order_relaxed);
     pthread_cond_broadcast(&p->pool_cv);
     pthread_mutex_unlock(&p->pool_mu);
 
@@ -4042,8 +4045,9 @@ static PyObject *py_dec_ingest_local_batch_fast(PyObject *self, PyObject *const 
             ret_code = (int64_t)OCELOT_INVALID_SIZE;
         } else {
             size_t key_count = nbytes / dec->key_bytes;
+            /* Always delegate key_count == 0 to C so peel_started / reconciled returns BAD_STATE (R4-P2-10) */
+            ret_code = (int64_t)fn((ocelot_decoder_t *)dec->handle, key_count > 0u ? ptr : NULL, key_count);
             if (key_count > 0u) {
-                ret_code = (int64_t)fn((ocelot_decoder_t *)dec->handle, ptr, key_count);
                 py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
             }
         }
@@ -4181,8 +4185,11 @@ static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const 
         } else {
             size_t key_count = nbytes / enc->key_bytes;
             if (allow_need_scratch == 0u && num_threads > 1u) {
+                uint32_t req_thr = (key_count >= 2u && key_count < (size_t)num_threads)
+                                       ? (uint32_t)key_count
+                                       : num_threads;
                 size_t need_bytes = 0u;
-                ocelot_status_t bst = bytes_fn(&enc->v2_cfg, num_threads, &need_bytes);
+                ocelot_status_t bst = bytes_fn(&enc->v2_cfg, req_thr, &need_bytes);
                 if (bst != OCELOT_OK) {
                     ret_code = (int64_t)bst;
                 } else if (!scratch || scratch_monitor_acquire(scratch, 1) != 0) {
@@ -4358,9 +4365,6 @@ static PyObject *py_dec_ingest_local_batch_mt_fast(PyObject *self, PyObject *con
     if (allow_need_scratch == 0u && (!scratch || atomic_load_explicit(&scratch->closed, memory_order_acquire))) {
         return PyLong_FromLongLong((long long)OCELOT_BAD_STATE);
     }
-    if (num_threads == 0u) {
-        return PyLong_FromLongLong((long long)OCELOT_INVALID_SIZE);
-    }
 
     Py_buffer view;
     const void *ptr = NULL;
@@ -4385,10 +4389,16 @@ static PyObject *py_dec_ingest_local_batch_mt_fast(PyObject *self, PyObject *con
             ret_code = (int64_t)OCELOT_BAD_STATE;
         } else if (dec->key_bytes == 0u || (nbytes % dec->key_bytes) != 0u) {
             ret_code = (int64_t)OCELOT_INVALID_SIZE;
-        } else if (dec->ws_bytes == 0u) {
-            /* Non-stateless decoder (max_keys != 0) rejected atomically under monitor (R3-P1-09, R3-P2-14) */
-            ret_code = (int64_t)OCELOT_INVALID_INPUT;
         } else {
+            /* Check native peel_started / reconciled state FIRST, then stateless max_keys == 0, then num_threads (R4-P2-10) */
+            ocelot_status_t pre_st = st_fn((ocelot_decoder_t *)dec->handle, NULL, 0u);
+            if (pre_st != OCELOT_OK) {
+                ret_code = (int64_t)pre_st;
+            } else if (dec->ws_bytes == 0u) {
+                ret_code = (int64_t)OCELOT_INVALID_INPUT;
+            } else if (num_threads == 0u) {
+                ret_code = (int64_t)OCELOT_INVALID_SIZE;
+            } else {
             size_t unit_bytes = dec->ws_bytes;
             size_t key_count = nbytes / dec->key_bytes;
             if (allow_need_scratch == 0u) {
@@ -4404,7 +4414,8 @@ static PyObject *py_dec_ingest_local_batch_mt_fast(PyObject *self, PyObject *con
                         ret_code = (int64_t)OCELOT_BAD_STATE;
                     } else if (unit_bytes > 0u && aux > SIZE_MAX / unit_bytes) {
                         ret_code = (int64_t)OCELOT_INVALID_SIZE;
-                    } else if (num_threads > 1u && (scratch->arena_bytes < unit_bytes * aux || scratch->max_threads < req_thr)) {
+                    } else if (num_threads > 1u && scratch->arena_bytes < unit_bytes * aux) {
+                        /* R4-P2-10: Explicit WithScratch validates bytes sufficiency (overflow threads execute on caller) */
                         ret_code = (int64_t)OCELOT_BUFFER_TOO_SMALL;
                     } else if (key_count <= 1u || num_threads <= 1u) {
                         ret_code = (int64_t)st_fn((ocelot_decoder_t *)dec->handle, key_count > 0u ? ptr : NULL, key_count);
@@ -4457,6 +4468,7 @@ static PyObject *py_dec_ingest_local_batch_mt_fast(PyObject *self, PyObject *con
                         scratch_monitor_release(scratch, 1);
                     }
                 }
+            }
             }
         }
         arena_monitor_release(dec, 1, 1);
@@ -4765,6 +4777,13 @@ static PyObject *py_total_arena_allocs(PyObject *self, PyObject *Py_UNUSED(ignor
     );
 }
 
+static PyObject *py_total_mt_dispatches(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    (void)self;
+    return PyLong_FromUnsignedLongLong(
+        (unsigned long long)atomic_load_explicit(&g_total_mt_dispatches, memory_order_relaxed)
+    );
+}
+
 static PyMethodDef g_py_mt_methods[] = {
     {"current_exec_id", py_current_exec_id, METH_NOARGS,
      "Return current thread/fiber monotonic execution context identifier."},
@@ -4774,6 +4793,8 @@ static PyMethodDef g_py_mt_methods[] = {
      "Return total live aligned native arena bytes across all open handles."},
     {"total_arena_allocs", py_total_arena_allocs, METH_NOARGS,
      "Return cumulative aligned native arena allocation count."},
+    {"total_mt_dispatches", py_total_mt_dispatches, METH_NOARGS,
+     "Return cumulative multi-worker parallel dispatches across NativeScratch pools."},
     {"enc_ingest_batch_mt_fast", (PyCFunction)(void (*)(void))py_enc_ingest_batch_mt_fast, METH_FASTCALL,
      "Zero-copy, zero-alloc MT encoder batch ingest via native pthread epoch barrier."},
     {"enc_ingest_batch_fast", (PyCFunction)(void (*)(void))py_enc_ingest_batch_fast, METH_FASTCALL,

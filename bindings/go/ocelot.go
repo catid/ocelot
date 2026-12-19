@@ -1776,11 +1776,17 @@ func (d *Decoder) IngestLocalBatchMTWithScratch(keys []byte, numThreads uint32, 
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	kb := int(st.cfg.KeyBytes)
-	if kb <= 0 || len(keys)%kb != 0 || numThreads == 0 {
+	if kb <= 0 || len(keys)%kb != 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	if err := checkStatus(C.ocelot_decoder_ingest_local_batch(st.handle, nil, 0)); err != nil {
+		return err
 	}
 	if st.cfg.MaxKeys != 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
+	}
+	if numThreads == 0 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
 	cnt := len(keys) / kb
 	reqThreads := numThreads
@@ -1825,11 +1831,17 @@ func (d *Decoder) IngestLocalBatchMT(keys []byte, numThreads uint32) error {
 		return err
 	}
 	kb := int(st.cfg.KeyBytes)
-	if kb <= 0 || len(keys)%kb != 0 || numThreads == 0 {
+	if kb <= 0 || len(keys)%kb != 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	if err := checkStatus(C.ocelot_decoder_ingest_local_batch(st.handle, nil, 0)); err != nil {
+		return err
 	}
 	if st.cfg.MaxKeys != 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
+	}
+	if numThreads == 0 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
 	cnt := len(keys) / kb
 	var ptr unsafe.Pointer

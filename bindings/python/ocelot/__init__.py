@@ -573,26 +573,41 @@ class Encoder:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
             cfg = self._ensure_open_locked()
-            need = 0 if n_thr <= 1 else _size_mul(self._mt_unit_bytes, n_thr - 1, "mt_scratch_bytes")
-            ms = self._mt_scratch
-            if ms is not None and ms.byte_len >= need and ms.max_threads >= n_thr:
-                return
-            if ms is not None:
-                self._mt_scratch = None
-                ms.close()
-            tmp_cfg = Config(
-                profile=cfg.profile,
-                key_bytes=cfg.key_bytes,
-                max_keys=cfg.max_keys,
-                max_cells=cfg.max_cells,
-                max_diff=cfg.max_diff,
-                flags=cfg.flags,
-                isa_override=cfg.isa_override,
-                session_id=cfg.session_id,
-                channel_exporter=cfg.channel_exporter,
-                remote_commitment=cfg.remote_commitment,
-            )
-            self._mt_scratch = MtScratch(tmp_cfg, n_thr)
+            if not native.begin_mutation():
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            new_ms = None
+            published = False
+            try:
+                need = 0 if n_thr <= 1 else _size_mul(self._mt_unit_bytes, n_thr - 1, "mt_scratch_bytes")
+                ms = self._mt_scratch
+                if ms is not None and ms.byte_len >= need and ms.max_threads >= n_thr:
+                    return
+                tmp_cfg = Config(
+                    profile=cfg.profile,
+                    key_bytes=cfg.key_bytes,
+                    max_keys=cfg.max_keys,
+                    max_cells=cfg.max_cells,
+                    max_diff=cfg.max_diff,
+                    flags=cfg.flags,
+                    isa_override=cfg.isa_override,
+                    session_id=cfg.session_id,
+                    channel_exporter=cfg.channel_exporter,
+                    remote_commitment=cfg.remote_commitment,
+                )
+                new_ms = MtScratch(tmp_cfg, n_thr)
+                if self._ensure_open_locked() is not cfg:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                cur_ms = self._mt_scratch
+                if cur_ms is not None and cur_ms.byte_len >= need and cur_ms.max_threads >= n_thr:
+                    return
+                self._mt_scratch = new_ms
+                published = True
+                if cur_ms is not None:
+                    cur_ms.close()
+            finally:
+                if not published and new_ms is not None:
+                    new_ms.close()
+                native.end_mutation()
 
     def reset(self, config: Config, keep_keys: bool = False) -> None:
         native = self._native
@@ -1067,33 +1082,46 @@ class Decoder:
             cfg = self._ensure_open_locked()
             if cfg.max_keys != 0 or self._mt_unit_bytes == 0:
                 raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
-            need = 0 if n_thr <= 1 else _size_mul(self._mt_unit_bytes, n_thr - 1, "decoder_mt_scratch_bytes")
-            ms = self._dec_mt_scratch
-            if ms is not None and ms.byte_len >= need and ms.max_threads >= n_thr:
-                return
-            if ms is not None:
-                self._dec_mt_scratch = None
-                ms.close()
-            tmp_cfg = Config(
-                profile=cfg.profile,
-                key_bytes=cfg.key_bytes,
-                max_keys=cfg.max_keys,
-                max_cells=cfg.max_cells,
-                max_diff=cfg.max_diff,
-                flags=cfg.flags,
-                isa_override=cfg.isa_override,
-                session_id=cfg.session_id,
-                channel_exporter=cfg.channel_exporter,
-                remote_commitment=cfg.remote_commitment,
-            )
-            self._dec_mt_scratch = MtScratch.for_decoder(tmp_cfg, n_thr)
+            if not native.begin_mutation():
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            new_ms = None
+            published = False
+            try:
+                need = 0 if n_thr <= 1 else _size_mul(self._mt_unit_bytes, n_thr - 1, "decoder_mt_scratch_bytes")
+                ms = self._dec_mt_scratch
+                if ms is not None and ms.byte_len >= need and ms.max_threads >= n_thr:
+                    return
+                tmp_cfg = Config(
+                    profile=cfg.profile,
+                    key_bytes=cfg.key_bytes,
+                    max_keys=cfg.max_keys,
+                    max_cells=cfg.max_cells,
+                    max_diff=cfg.max_diff,
+                    flags=cfg.flags,
+                    isa_override=cfg.isa_override,
+                    session_id=cfg.session_id,
+                    channel_exporter=cfg.channel_exporter,
+                    remote_commitment=cfg.remote_commitment,
+                )
+                new_ms = MtScratch.for_decoder(tmp_cfg, n_thr)
+                if self._ensure_open_locked() is not cfg:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                cur_ms = self._dec_mt_scratch
+                if cur_ms is not None and cur_ms.byte_len >= need and cur_ms.max_threads >= n_thr:
+                    return
+                self._dec_mt_scratch = new_ms
+                published = True
+                if cur_ms is not None:
+                    cur_ms.close()
+            finally:
+                if not published and new_ms is not None:
+                    new_ms.close()
+                native.end_mutation()
 
     def ingest_local_batch_mt_with_scratch(self, keys, num_threads: int, scratch: MtScratch) -> None:
         if not isinstance(scratch, MtScratch):
             raise TypeError("scratch must be an MtScratch instance")
         n_thr = _u32(num_threads, "num_threads")
-        if n_thr < 1:
-            raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
         st = _py_mt.dec_ingest_local_batch_mt_fast(
             _FN_DEC_INGEST_LOCAL,
             _FN_DEC_INGEST_LOCAL_MT,
@@ -1108,8 +1136,6 @@ class Decoder:
 
     def ingest_local_batch_mt(self, keys, num_threads: int = 4) -> None:
         n_thr = _u32(num_threads, "num_threads")
-        if n_thr < 1:
-            raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
         retries = 0
         while True:
             scratch = self._dec_mt_scratch
@@ -1483,24 +1509,39 @@ class V2Encoder:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
             cfg = self._ensure_open_locked()
-            need = self._exact_mt_scratch_bytes_locked(cfg, n_thr)
-            ms = self._mt_scratch
-            if ms is not None and ms.byte_len >= need and ms.max_threads >= n_thr:
-                return
-            if ms is not None:
-                self._mt_scratch = None
-                ms.close()
-            tmp_cfg = V2Config(
-                profile=cfg.profile,
-                key_bytes=cfg.key_bytes,
-                max_keys=cfg.max_keys,
-                max_diff=cfg.max_diff,
-                flags=cfg.flags,
-                isa_override=cfg.isa_override,
-                session_id=cfg.session_id,
-                channel_exporter=cfg.channel_exporter,
-            )
-            self._mt_scratch = V2MtScratch(tmp_cfg, n_thr)
+            if not native.begin_mutation():
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            new_ms = None
+            published = False
+            try:
+                need = self._exact_mt_scratch_bytes_locked(cfg, n_thr)
+                ms = self._mt_scratch
+                if ms is not None and ms.byte_len >= need and ms.max_threads >= n_thr:
+                    return
+                tmp_cfg = V2Config(
+                    profile=cfg.profile,
+                    key_bytes=cfg.key_bytes,
+                    max_keys=cfg.max_keys,
+                    max_diff=cfg.max_diff,
+                    flags=cfg.flags,
+                    isa_override=cfg.isa_override,
+                    session_id=cfg.session_id,
+                    channel_exporter=cfg.channel_exporter,
+                )
+                new_ms = V2MtScratch(tmp_cfg, n_thr)
+                if self._ensure_open_locked() is not cfg:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                cur_ms = self._mt_scratch
+                if cur_ms is not None and cur_ms.byte_len >= need and cur_ms.max_threads >= n_thr:
+                    return
+                self._mt_scratch = new_ms
+                published = True
+                if cur_ms is not None:
+                    cur_ms.close()
+            finally:
+                if not published and new_ms is not None:
+                    new_ms.close()
+                native.end_mutation()
 
     def reset(self, config: Optional[V2Config] = None) -> None:
         native = self._native
@@ -1906,6 +1947,7 @@ class V2Decoder:
             self._lookup_exc = None
             active_fn = self._lookup_fn
             c_cb = None
+            reg_attempted = False
             dereg_st = _ffi.OCELOT_OK
             if not native.begin_mutation():
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
@@ -1950,8 +1992,6 @@ class V2Decoder:
                         self._retained_dereg_cb = c_cb
                         reg_attempted = True
                         _check(_ffi.lib.ocelot_v2_decoder_set_lookup(self._handle, c_cb, None))
-                    else:
-                        reg_attempted = False
 
                     st = _ffi.lib.ocelot_v2_decoder_process_frame(
                         self._handle,
@@ -1964,19 +2004,20 @@ class V2Decoder:
                 finally:
                     try:
                         if reg_attempted:
-                            dereg_ok = False
+                            dereg_st = _ffi.OCELOT_BAD_STATE
                             try:
                                 dereg_st = _ffi.lib.ocelot_v2_decoder_set_lookup(
                                     self._handle, _ffi.NULL_V2_LOOKUP_FN, None
                                 )
-                                dereg_ok = (dereg_st == _ffi.OCELOT_OK)
                             finally:
-                                if dereg_ok:
+                                if dereg_st == _ffi.OCELOT_OK:
                                     self._retained_dereg_cb = None
                                 else:
                                     self._poisoned_dereg = True
                                     self._retained_dereg_cb = c_cb
                                     native.set_poisoned(True)
+                        else:
+                            self._retained_dereg_cb = None
                     finally:
                         native.set_v2_busy(False)
             finally:

@@ -1926,7 +1926,12 @@ static ocelot_status_t v2_slpb8_finalize_y(
     bool oriented = try_orient(wire_sign, dvtc);
     if (!oriented && opt_dup_fn != nullptr) {
         uint64_t h0_cands[8] = {};
-        const uint32_t n_cands = opt_dup_fn(opt_dup_ctx, y_list, y_cnt, h0_cands, arena);
+        ocelot_status_t dup_fault_st = OCELOT_OK;
+        const uint32_t n_cands = opt_dup_fn(opt_dup_ctx, y_list, y_cnt, h0_cands, dup_fault_st, arena);
+        if (dup_fault_st != OCELOT_OK) {
+            arena.rewind(mark);
+            return dup_fault_st;
+        }
         if (n_cands > 0u) {
             const size_t ws_len = use_fine10k ? 1639u : 168u;
             uint8_t* ws_adj = arena.alloc<uint8_t>(ws_len, 64u);
@@ -2413,7 +2418,7 @@ static ocelot_status_t v2_slpb8_decode_body_checked(
             const ocelot_status_t pst = v2_slpb8_finalize_y(
                 kt, prp, kseed, dvtc, diff_ps, local_b.sign_sk, wire_sign, false,
                 y_fast, 0u, 64u, out_remote, out_rem_cnt, out_local, out_loc_cnt, max_out, arena, opt_dup_fn, opt_dup_ctx);
-            if (pst == OCELOT_OK || pst == OCELOT_CAPACITY) {
+            if (pst == OCELOT_OK || pst == OCELOT_CAPACITY || pst == OCELOT_BAD_STATE || pst == OCELOT_INVALID_INPUT) {
                 arena.rewind(mark);
                 return pst;
             }
@@ -2554,7 +2559,7 @@ static ocelot_status_t v2_slpb8_decode_body_checked(
         const ocelot_status_t pst = v2_slpb8_finalize_y(
             kt, prp, kseed, dvtc, diff_ps, local_b.sign_sk, wire_sign, true,
             y_fast, 0u, 64u, out_remote, out_rem_cnt, out_local, out_loc_cnt, max_out, arena, opt_dup_fn, opt_dup_ctx);
-        if (pst == OCELOT_OK || pst == OCELOT_CAPACITY) {
+        if (pst == OCELOT_OK || pst == OCELOT_CAPACITY || pst == OCELOT_BAD_STATE || pst == OCELOT_INVALID_INPUT) {
             arena.rewind(mark);
             return pst;
         }
@@ -2851,7 +2856,7 @@ ocelot_status_t v2_slpb8_process_2flight(
             const ocelot_status_t pst = v2_slpb8_finalize_y(
                 kt, prp, kseed, dvtc, tmp_diff_ps, local_small.sign_sk, tmp_sign_small, false,
                 y_fast, 0u, 64u, out_remote, out_rem_cnt, out_local, out_loc_cnt, max_out, arena, opt_dup_fn, opt_dup_ctx);
-            if (pst == OCELOT_OK || pst == OCELOT_CAPACITY) {
+            if (pst == OCELOT_OK || pst == OCELOT_CAPACITY || pst == OCELOT_BAD_STATE || pst == OCELOT_INVALID_INPUT) {
                 if (pst == OCELOT_OK) fst.phase = 0u;
                 arena.rewind(mark);
                 return pst;
@@ -4083,11 +4088,15 @@ ocelot_status_t ocelot_v2_decoder_ingest_local_batch(
                 return ((y >> 18u) << 1u) | 1ULL;
             };
             auto batch_has_internal_dup_8b_o_n = [&]() noexcept -> bool {
-                static constexpr uint32_t kWinSlots = 32768u;
-                static constexpr uint32_t kWinMask  = kWinSlots - 1u;
-                static constexpr uint32_t kWinMaxLoad = 20480u;
+                if (key_count < 2u) return false;
                 const size_t hmark = arena.mark();
-                uint32_t* slots = arena.alloc<uint32_t>(kWinSlots, 64u);
+                const size_t avail = (arena.cap > hmark + 128u) ? (arena.cap - hmark - 128u) : 0u;
+                size_t max_slots = avail / sizeof(size_t);
+                size_t win_slots = 1024u;
+                while (win_slots <= max_slots / 2u && (win_slots / 2u) < key_count) {
+                    win_slots <<= 1u;
+                }
+                size_t* slots = (win_slots <= max_slots) ? arena.alloc<size_t>(win_slots, 64u) : nullptr;
                 if (!slots) {
                     arena.rewind(hmark);
                     for (size_t a = 0u; a < key_count; ++a) {
@@ -4097,48 +4106,94 @@ ocelot_status_t ocelot_v2_decoder_ingest_local_batch(
                     }
                     return false;
                 }
-                auto hash_rec8 = [&](size_t idx) noexcept -> uint64_t {
-                    uint64_t z = ocelot::core_load_le64(kp + idx * 8u) ^ decoder->kseed;
-                    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-                    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
-                    return z ^ (z >> 31u);
+                const size_t win_mask = win_slots - 1u;
+                const size_t win_max_load = (win_slots / 16u) * 11u; /* ~68.75% max load */
+                const size_t win_part_tgt = win_slots / 2u;
+                auto hash128_rec8 = [&](size_t idx, uint64_t& out_hi, uint64_t& out_lo) noexcept {
+                    const uint64_t v = ocelot::core_load_le64(kp + idx * 8u);
+                    uint64_t z0 = v ^ decoder->kseed;
+                    z0 = (z0 ^ (z0 >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+                    z0 = (z0 ^ (z0 >> 27u)) * 0x94D049BB133111EBULL;
+                    out_hi = z0 ^ (z0 >> 31u);
+                    uint64_t z1 = v ^ (decoder->kseed + 0x9E3779B97F4A7C15ULL);
+                    z1 = (z1 ^ (z1 >> 29u)) * 0xFF51AFD7ED558CCDULL;
+                    z1 = (z1 ^ (z1 >> 31u)) * 0xC4CEB9FE1A85EC53ULL;
+                    out_lo = z1 ^ (z1 >> 32u);
                 };
                 uint32_t init_bits = 0u;
-                while ((static_cast<size_t>(16384u) << init_bits) < key_count && init_bits < 12u) ++init_bits;
-                struct PartTask { uint64_t prefix; uint8_t bits; };
-                PartTask stack_tasks[128];
-                uint32_t sp = 0u;
-                const uint32_t n_init = 1u << init_bits;
-                for (uint32_t pt = n_init; pt-- > 0u;) {
-                    if (sp < 128u) stack_tasks[sp++] = PartTask{static_cast<uint64_t>(pt), static_cast<uint8_t>(init_bits)};
+                while (init_bits < 62u && (win_part_tgt << init_bits) < key_count &&
+                       (win_part_tgt << init_bits) >= win_part_tgt) {
+                    ++init_bits;
                 }
-                while (sp > 0u) {
-                    const PartTask cur = stack_tasks[--sp];
-                    memset(slots, 0xFF, kWinSlots * sizeof(uint32_t));
-                    uint32_t used = 0u;
-                    const uint32_t shift = (cur.bits == 0u) ? 0u : (64u - cur.bits);
-                    for (size_t idx = 0u; idx < key_count; ++idx) {
-                        const uint64_t h = hash_rec8(idx);
-                        if (cur.bits > 0u && (h >> shift) != cur.prefix) continue;
-                        if (used >= kWinMaxLoad && cur.bits < 56u && sp + 2u <= 128u) {
-                            stack_tasks[sp++] = PartTask{(cur.prefix << 1u) | 1ULL, static_cast<uint8_t>(cur.bits + 1u)};
-                            stack_tasks[sp++] = PartTask{(cur.prefix << 1u) | 0ULL, static_cast<uint8_t>(cur.bits + 1u)};
-                            break;
-                        }
-                        uint32_t pos = static_cast<uint32_t>((h ^ (h >> 17u)) & kWinMask);
-                        for (;;) {
-                            const uint32_t cur_slot = slots[pos];
-                            if (cur_slot == 0xFFFFFFFFu) {
-                                slots[pos] = static_cast<uint32_t>(idx);
-                                ++used;
+                struct PartTask { uint64_t p_hi; uint64_t p_lo; uint8_t bits; };
+                auto match_part = [](uint64_t h_hi, uint64_t h_lo, const PartTask& t) noexcept -> bool {
+                    if (t.bits == 0u) return true;
+                    if (t.bits <= 64u) return (h_hi >> (64u - t.bits)) == t.p_hi;
+                    if (h_hi != t.p_hi) return false;
+                    const uint32_t rem = static_cast<uint32_t>(t.bits - 64u);
+                    return (rem == 64u) ? (h_lo == t.p_lo) : ((h_lo >> (64u - rem)) == t.p_lo);
+                };
+                PartTask stack_tasks[160];
+                const uint64_t n_init = 1ULL << init_bits;
+                for (uint64_t root_pt = 0ULL; root_pt < n_init; ++root_pt) {
+                    uint32_t sp = 0u;
+                    stack_tasks[sp++] = PartTask{root_pt, 0ULL, static_cast<uint8_t>(init_bits)};
+                    while (sp > 0u) {
+                        const PartTask cur = stack_tasks[--sp];
+                        memset(slots, 0xFF, win_slots * sizeof(size_t));
+                        size_t used = 0u;
+                        bool need_leaf_scan = false;
+                        for (size_t idx = 0u; idx < key_count; ++idx) {
+                            uint64_t h_hi = 0ULL, h_lo = 0ULL;
+                            hash128_rec8(idx, h_hi, h_lo);
+                            if (!match_part(h_hi, h_lo, cur)) continue;
+                            if (used >= win_max_load) {
+                                if (cur.bits < 128u && sp + 2u <= 160u) {
+                                    const uint8_t nb = static_cast<uint8_t>(cur.bits + 1u);
+                                    if (nb <= 64u) {
+                                        stack_tasks[sp++] = PartTask{(cur.p_hi << 1u) | 1ULL, 0ULL, nb};
+                                        stack_tasks[sp++] = PartTask{(cur.p_hi << 1u) | 0ULL, 0ULL, nb};
+                                    } else {
+                                        stack_tasks[sp++] = PartTask{cur.p_hi, (cur.p_lo << 1u) | 1ULL, nb};
+                                        stack_tasks[sp++] = PartTask{cur.p_hi, (cur.p_lo << 1u) | 0ULL, nb};
+                                    }
+                                } else {
+                                    need_leaf_scan = true;
+                                }
                                 break;
                             }
-                            if (ocelot::core_load_le64(kp + static_cast<size_t>(cur_slot) * 8u) ==
-                                ocelot::core_load_le64(kp + idx * 8u)) {
-                                arena.rewind(hmark);
-                                return true;
+                            size_t pos = static_cast<size_t>((h_lo ^ (h_hi >> 17u) ^ h_hi) & win_mask);
+                            bool placed = false;
+                            for (size_t step = 0u; step < win_slots; ++step) {
+                                const size_t cur_slot = slots[pos];
+                                if (cur_slot == static_cast<size_t>(SIZE_MAX)) {
+                                    slots[pos] = idx;
+                                    ++used;
+                                    placed = true;
+                                    break;
+                                }
+                                if (ocelot::core_load_le64(kp + cur_slot * 8u) ==
+                                    ocelot::core_load_le64(kp + idx * 8u)) {
+                                    arena.rewind(hmark);
+                                    return true;
+                                }
+                                pos = (pos + 1u) & win_mask;
                             }
-                            pos = (pos + 1u) & kWinMask;
+                            if (!placed) { need_leaf_scan = true; break; }
+                        }
+                        if (need_leaf_scan) {
+                            for (size_t a = 0u; a < key_count; ++a) {
+                                uint64_t a_hi = 0ULL, a_lo = 0ULL;
+                                hash128_rec8(a, a_hi, a_lo);
+                                if (!match_part(a_hi, a_lo, cur)) continue;
+                                const uint64_t va = ocelot::core_load_le64(kp + a * 8u);
+                                for (size_t b = a + 1u; b < key_count; ++b) {
+                                    if (ocelot::core_load_le64(kp + b * 8u) == va) {
+                                        arena.rewind(hmark);
+                                        return true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -4165,11 +4220,15 @@ ocelot_status_t ocelot_v2_decoder_ingest_local_batch(
             }
         } else {
             auto batch_has_internal_dup_32b_o_n = [&]() noexcept -> bool {
-                static constexpr uint32_t kWinSlots = 32768u;
-                static constexpr uint32_t kWinMask  = kWinSlots - 1u;
-                static constexpr uint32_t kWinMaxLoad = 20480u;
+                if (key_count < 2u) return false;
                 const size_t hmark = arena.mark();
-                uint32_t* slots = arena.alloc<uint32_t>(kWinSlots, 64u);
+                const size_t avail = (arena.cap > hmark + 128u) ? (arena.cap - hmark - 128u) : 0u;
+                size_t max_slots = avail / sizeof(size_t);
+                size_t win_slots = 1024u;
+                while (win_slots <= max_slots / 2u && (win_slots / 2u) < key_count) {
+                    win_slots <<= 1u;
+                }
+                size_t* slots = (win_slots <= max_slots) ? arena.alloc<size_t>(win_slots, 64u) : nullptr;
                 if (!slots) {
                     arena.rewind(hmark);
                     for (size_t a = 0u; a < key_count; ++a) {
@@ -4179,55 +4238,99 @@ ocelot_status_t ocelot_v2_decoder_ingest_local_batch(
                     }
                     return false;
                 }
-                auto hash_rec32 = [&](size_t idx) noexcept -> uint64_t {
+                const size_t win_mask = win_slots - 1u;
+                const size_t win_max_load = (win_slots / 16u) * 11u; /* ~68.75% max load */
+                const size_t win_part_tgt = win_slots / 2u;
+                auto hash128_rec32 = [&](size_t idx, uint64_t& out_hi, uint64_t& out_lo) noexcept {
                     const uint8_t* p = kp + idx * 32u;
-                    uint64_t a = ocelot::core_load_le64(p + 0u)  ^ decoder->kseed;
-                    uint64_t b = ocelot::core_load_le64(p + 8u)  ^ 0x9E3779B97F4A7C15ULL;
-                    uint64_t c = ocelot::core_load_le64(p + 16u) ^ 0xBF58476D1CE4E5B9ULL;
-                    uint64_t d = ocelot::core_load_le64(p + 24u) ^ 0x94D049BB133111EBULL;
-                    a = (a ^ (a >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-                    b = (b ^ (b >> 27u)) * 0x94D049BB133111EBULL;
-                    c = (c ^ (c >> 30u)) * 0xFF51AFD7ED558CCDULL;
-                    d = (d ^ (d >> 29u)) * 0xC4CEB9FE1A85EC53ULL;
-                    uint64_t z = a ^ (b + 0x517CC1B727220A95ULL) ^ (c << 1u) ^ (c >> 63u) ^ d;
-                    z = (z ^ (z >> 33u)) * 0xFF51AFD7ED558CCDULL;
-                    return z ^ (z >> 33u);
+                    const uint64_t w0 = ocelot::core_load_le64(p + 0u);
+                    const uint64_t w1 = ocelot::core_load_le64(p + 8u);
+                    const uint64_t w2 = ocelot::core_load_le64(p + 16u);
+                    const uint64_t w3 = ocelot::core_load_le64(p + 24u);
+                    uint64_t a = (w0 ^ decoder->kseed) * 0xBF58476D1CE4E5B9ULL;
+                    uint64_t b = (w1 ^ 0x9E3779B97F4A7C15ULL) * 0x94D049BB133111EBULL;
+                    uint64_t c = (w2 ^ 0xBF58476D1CE4E5B9ULL) * 0xFF51AFD7ED558CCDULL;
+                    uint64_t d = (w3 ^ 0x94D049BB133111EBULL) * 0xC4CEB9FE1A85EC53ULL;
+                    uint64_t z0 = a ^ ((b << 13u) | (b >> 51u)) ^ ((c << 29u) | (c >> 35u)) ^ ((d << 47u) | (d >> 17u));
+                    z0 = (z0 ^ (z0 >> 33u)) * 0xFF51AFD7ED558CCDULL;
+                    out_hi = z0 ^ (z0 >> 33u);
+                    uint64_t z1 = (w0 + 0x517CC1B727220A95ULL) ^ (w1 * 0xC4CEB9FE1A85EC53ULL) ^
+                                  (w2 * 0x9E3779B97F4A7C15ULL) ^ (w3 * 0xBF58476D1CE4E5B9ULL);
+                    z1 = (z1 ^ (z1 >> 30u)) * 0x94D049BB133111EBULL;
+                    out_lo = z1 ^ (z1 >> 31u);
                 };
                 uint32_t init_bits = 0u;
-                while ((static_cast<size_t>(16384u) << init_bits) < key_count && init_bits < 12u) ++init_bits;
-                struct PartTask { uint64_t prefix; uint8_t bits; };
-                PartTask stack_tasks[128];
-                uint32_t sp = 0u;
-                const uint32_t n_init = 1u << init_bits;
-                for (uint32_t pt = n_init; pt-- > 0u;) {
-                    if (sp < 128u) stack_tasks[sp++] = PartTask{static_cast<uint64_t>(pt), static_cast<uint8_t>(init_bits)};
+                while (init_bits < 62u && (win_part_tgt << init_bits) < key_count &&
+                       (win_part_tgt << init_bits) >= win_part_tgt) {
+                    ++init_bits;
                 }
-                while (sp > 0u) {
-                    const PartTask cur = stack_tasks[--sp];
-                    memset(slots, 0xFF, kWinSlots * sizeof(uint32_t));
-                    uint32_t used = 0u;
-                    const uint32_t shift = (cur.bits == 0u) ? 0u : (64u - cur.bits);
-                    for (size_t idx = 0u; idx < key_count; ++idx) {
-                        const uint64_t h = hash_rec32(idx);
-                        if (cur.bits > 0u && (h >> shift) != cur.prefix) continue;
-                        if (used >= kWinMaxLoad && cur.bits < 56u && sp + 2u <= 128u) {
-                            stack_tasks[sp++] = PartTask{(cur.prefix << 1u) | 1ULL, static_cast<uint8_t>(cur.bits + 1u)};
-                            stack_tasks[sp++] = PartTask{(cur.prefix << 1u) | 0ULL, static_cast<uint8_t>(cur.bits + 1u)};
-                            break;
-                        }
-                        uint32_t pos = static_cast<uint32_t>((h ^ (h >> 17u)) & kWinMask);
-                        for (;;) {
-                            const uint32_t cur_slot = slots[pos];
-                            if (cur_slot == 0xFFFFFFFFu) {
-                                slots[pos] = static_cast<uint32_t>(idx);
-                                ++used;
+                struct PartTask { uint64_t p_hi; uint64_t p_lo; uint8_t bits; };
+                auto match_part = [](uint64_t h_hi, uint64_t h_lo, const PartTask& t) noexcept -> bool {
+                    if (t.bits == 0u) return true;
+                    if (t.bits <= 64u) return (h_hi >> (64u - t.bits)) == t.p_hi;
+                    if (h_hi != t.p_hi) return false;
+                    const uint32_t rem = static_cast<uint32_t>(t.bits - 64u);
+                    return (rem == 64u) ? (h_lo == t.p_lo) : ((h_lo >> (64u - rem)) == t.p_lo);
+                };
+                PartTask stack_tasks[160];
+                const uint64_t n_init = 1ULL << init_bits;
+                for (uint64_t root_pt = 0ULL; root_pt < n_init; ++root_pt) {
+                    uint32_t sp = 0u;
+                    stack_tasks[sp++] = PartTask{root_pt, 0ULL, static_cast<uint8_t>(init_bits)};
+                    while (sp > 0u) {
+                        const PartTask cur = stack_tasks[--sp];
+                        memset(slots, 0xFF, win_slots * sizeof(size_t));
+                        size_t used = 0u;
+                        bool need_leaf_scan = false;
+                        for (size_t idx = 0u; idx < key_count; ++idx) {
+                            uint64_t h_hi = 0ULL, h_lo = 0ULL;
+                            hash128_rec32(idx, h_hi, h_lo);
+                            if (!match_part(h_hi, h_lo, cur)) continue;
+                            if (used >= win_max_load) {
+                                if (cur.bits < 128u && sp + 2u <= 160u) {
+                                    const uint8_t nb = static_cast<uint8_t>(cur.bits + 1u);
+                                    if (nb <= 64u) {
+                                        stack_tasks[sp++] = PartTask{(cur.p_hi << 1u) | 1ULL, 0ULL, nb};
+                                        stack_tasks[sp++] = PartTask{(cur.p_hi << 1u) | 0ULL, 0ULL, nb};
+                                    } else {
+                                        stack_tasks[sp++] = PartTask{cur.p_hi, (cur.p_lo << 1u) | 1ULL, nb};
+                                        stack_tasks[sp++] = PartTask{cur.p_hi, (cur.p_lo << 1u) | 0ULL, nb};
+                                    }
+                                } else {
+                                    need_leaf_scan = true;
+                                }
                                 break;
                             }
-                            if (memcmp(kp + static_cast<size_t>(cur_slot) * 32u, kp + idx * 32u, 32u) == 0) {
-                                arena.rewind(hmark);
-                                return true;
+                            size_t pos = static_cast<size_t>((h_lo ^ (h_hi >> 17u) ^ h_hi) & win_mask);
+                            bool placed = false;
+                            for (size_t step = 0u; step < win_slots; ++step) {
+                                const size_t cur_slot = slots[pos];
+                                if (cur_slot == static_cast<size_t>(SIZE_MAX)) {
+                                    slots[pos] = idx;
+                                    ++used;
+                                    placed = true;
+                                    break;
+                                }
+                                if (memcmp(kp + cur_slot * 32u, kp + idx * 32u, 32u) == 0) {
+                                    arena.rewind(hmark);
+                                    return true;
+                                }
+                                pos = (pos + 1u) & win_mask;
                             }
-                            pos = (pos + 1u) & kWinMask;
+                            if (!placed) { need_leaf_scan = true; break; }
+                        }
+                        if (need_leaf_scan) {
+                            for (size_t a = 0u; a < key_count; ++a) {
+                                uint64_t a_hi = 0ULL, a_lo = 0ULL;
+                                hash128_rec32(a, a_hi, a_lo);
+                                if (!match_part(a_hi, a_lo, cur)) continue;
+                                for (size_t b = a + 1u; b < key_count; ++b) {
+                                    if (memcmp(kp + a * 32u, kp + b * 32u, 32u) == 0) {
+                                        arena.rewind(hmark);
+                                        return true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }

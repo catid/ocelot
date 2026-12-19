@@ -123,16 +123,67 @@ fn r3_p2_14_and_p2_17_decoder_and_v2_parallel_zero_alloc_and_boundaries() {
 
     // Warm genuine >= 131,072-key parallel dispatch & cached scratch
     dec.ingest_local_batch_mt(&big_keys, 4).unwrap();
+    dec.reset(st_cfg, false).unwrap();
+    dec.ingest_local_batch_mt_with_scratch(&big_keys, 4, &mut dec_scr4).unwrap();
 
+    // 1a. Cached 131k parallel path: 0 allocs AND verified worker dispatches
+    let disp0 = ocelot::total_mt_dispatches();
     reset_counters();
     for _ in 0..4 {
         dec.reset(st_cfg, false).unwrap();
         dec.ingest_local_batch_mt(&big_keys, 4).unwrap();
-        dec.ingest_local_batch_mt_with_scratch(small_keys, 4, &mut dec_scr4)
-            .unwrap();
     }
+    let disp1 = ocelot::total_mt_dispatches();
     assert_eq!(ALLOC_COUNT.load(Ordering::SeqCst), 0);
     assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), 0);
+    assert_eq!(disp1 - disp0, 4);
+
+    // 1b. Explicit 131k parallel path: 0 allocs AND verified worker dispatches (+ separate 64-key shortcut)
+    reset_counters();
+    for _ in 0..4 {
+        dec.reset(st_cfg, false).unwrap();
+        dec.ingest_local_batch_mt_with_scratch(&big_keys, 4, &mut dec_scr4).unwrap();
+        dec.ingest_local_batch_mt_with_scratch(small_keys, 4, &mut dec_scr4).unwrap();
+    }
+    let disp2 = ocelot::total_mt_dispatches();
+    assert_eq!(ALLOC_COUNT.load(Ordering::SeqCst), 0);
+    assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), 0);
+    assert_eq!(disp2 - disp1, 4);
+
+    // 1c. Exact serial == parallel directional reconciliation parity on 131,072 keys (R4-P2-09)
+    let rem_extra = 0xDEAD_0001u64.to_le_bytes();
+    let loc_extra = 0xBEEF_0002u64.to_le_bytes();
+    let mut enc131 = Encoder::new(st_cfg).unwrap();
+    enc131.ingest_batch_mt(&big_keys, 4).unwrap();
+    enc131.ingest_batch(&rem_extra).unwrap();
+    let cap131 = ocelot::frame_bytes_bound(Profile::Pair3_21B, st_cfg.flags(), 0, 256).unwrap();
+    let mut frm131_buf = vec![0u8; cap131];
+    let n131 = enc131.emit_cells(0, 256, &mut frm131_buf).unwrap();
+    let frm131 = &frm131_buf[..n131];
+
+    let mut dec_1t = Decoder::new(st_cfg).unwrap();
+    dec_1t.ingest_local_batch(&big_keys).unwrap();
+    dec_1t.ingest_local_batch(&loc_extra).unwrap();
+    dec_1t.ingest_remote_frame(frm131).unwrap();
+    assert_eq!(dec_1t.peel_all().unwrap(), DecodeProgress::Solved);
+    let diff_1t = dec_1t.extract_diff().unwrap();
+
+    for explicit in [false, true] {
+        dec.reset(st_cfg, false).unwrap();
+        if explicit {
+            dec.ingest_local_batch_mt_with_scratch(&big_keys, 4, &mut dec_scr4).unwrap();
+        } else {
+            dec.ingest_local_batch_mt(&big_keys, 4).unwrap();
+        }
+        dec.ingest_local_batch(&loc_extra).unwrap();
+        dec.ingest_remote_frame(frm131).unwrap();
+        assert_eq!(dec.peel_all().unwrap(), DecodeProgress::Solved);
+        let diff_mt = dec.extract_diff().unwrap();
+        assert_eq!(diff_mt.only_remote, diff_1t.only_remote);
+        assert_eq!(diff_mt.only_local, diff_1t.only_local);
+        assert_eq!(dec.ingest_local_batch_mt(&[], 4).unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
+        assert_eq!(dec.ingest_local_batch_mt_with_scratch(&small_keys[..32], 4, &mut dec_scr2).unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
+    }
 
     // Non-stateless max_keys != 0 rejected across 1T & 4T on both MT methods
     let idx_cfg = Config::new(Profile::Pair3_21B, 8, 64, 128, 32).unwrap();
@@ -162,21 +213,52 @@ fn r3_p2_14_and_p2_17_decoder_and_v2_parallel_zero_alloc_and_boundaries() {
         ocelot_sys::OCELOT_BUFFER_TOO_SMALL
     );
 
-    // V2Encoder MT zero-alloc + {0, 1, 1024, 1025} x {0, 1, 2} boundary matrix
+    // V2Encoder MT zero-alloc (genuine >= 8,192-key parallel dispatch + 64-key shortcut + 1T==MT oracle)
     let v2_cfg = V2Config::new(V2Profile::T3Indexed46, 8, 0, 64).unwrap();
     let mut v2_enc = V2Encoder::new(v2_cfg).unwrap();
     let mut v2_scr4 = MtScratch::new_v2(v2_cfg, 4).unwrap();
     let mut v2_scr2 = MtScratch::new_v2(v2_cfg, 2).unwrap();
+    let v2_par_keys = &big_keys[..8192 * 8];
 
-    v2_enc.ingest_batch_mt(small_keys, 4).unwrap();
+    v2_enc.ingest_batch_mt(v2_par_keys, 4).unwrap();
+    let v2_d0 = ocelot::total_mt_dispatches();
     reset_counters();
-    for _ in 0..8 {
+    for _ in 0..6 {
         v2_enc.reset(None).unwrap();
-        v2_enc.ingest_batch_mt(small_keys, 4).unwrap();
+        v2_enc.ingest_batch_mt(v2_par_keys, 4).unwrap();
+        v2_enc.reset(None).unwrap();
+        v2_enc.ingest_batch_mt_with_scratch(v2_par_keys, 4, &mut v2_scr4).unwrap();
         v2_enc.ingest_batch_mt_with_scratch(small_keys, 4, &mut v2_scr4).unwrap();
     }
+    let v2_d1 = ocelot::total_mt_dispatches();
     assert_eq!(ALLOC_COUNT.load(Ordering::SeqCst), 0);
     assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), 0);
+    assert_eq!(v2_d1 - v2_d0, 18);
+
+    // Exact V2 1T == MT directional reconciliation parity on 8,192 keys
+    let mut v2_1t = V2Encoder::new(v2_cfg).unwrap();
+    v2_1t.ingest_batch(v2_par_keys).unwrap();
+    v2_1t.ingest_batch(&rem_extra).unwrap();
+    let v2_frm_1t = v2_1t.emit_flight1(ocelot_sys::OCELOT_V2_TIER_AUTO).unwrap();
+    for explicit in [false, true] {
+        v2_enc.reset(None).unwrap();
+        if explicit {
+            v2_enc.ingest_batch_mt_with_scratch(v2_par_keys, 4, &mut v2_scr4).unwrap();
+        } else {
+            v2_enc.ingest_batch_mt(v2_par_keys, 4).unwrap();
+        }
+        v2_enc.ingest_batch(&rem_extra).unwrap();
+        let v2_frm_mt = v2_enc.emit_flight1(ocelot_sys::OCELOT_V2_TIER_AUTO).unwrap();
+        assert_eq!(v2_frm_mt, v2_frm_1t);
+        let v2_dec_cfg = V2Config::new(V2Profile::T3Indexed46, 8, 16384, 64).unwrap();
+        let mut v2_dec = ocelot::V2Decoder::new(v2_dec_cfg).unwrap();
+        v2_dec.ingest_local_batch(v2_par_keys).unwrap();
+        v2_dec.ingest_local_batch(&loc_extra).unwrap();
+        assert!(matches!(v2_dec.process_frame(&v2_frm_mt).unwrap(), ocelot::V2ProcessOutcome::Solved));
+        let vd = v2_dec.extract_diff().unwrap();
+        assert_eq!(vd.only_remote.as_slice(), &rem_extra);
+        assert_eq!(vd.only_local.as_slice(), &loc_extra);
+    }
 
     for kc in [0usize, 1, 2] {
         let sl = &small_keys[..kc * 8];

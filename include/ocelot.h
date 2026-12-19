@@ -444,11 +444,18 @@ OCELOT_API ocelot_status_t ocelot_frame_bytes_bound(
 typedef enum ocelot_v2_profile_t OCELOT_ENUM_U32 {
     /* 8B keys: Short-Label Pooled-Band (GF(2^8) Stage-1 RS + GF(2)/GF(4) band + GF(2^48) cubic + Mod-4 Sign + DualVtc) */
     OCELOT_V2_PROFILE_SLPB8        = 0x03,
-    /* 8B keys: 46b locator + 18b directional payload + 16B GF(2^64) (S_1, S_3) cancelled-pair healer */
+    /* 8B keys: 46b locator + 18b directional payload + 16B GF(2^64) (S_1, S_3) cancelled-pair healer
+     * (conditional on full combined [Ribbon ; 24-row Vandermonde] rank: scalar nullity <= 24 or 18-bit F_2
+     * nullity <= 80; wide n_r > 23 span-dependent cancelled pairs require visible nullity <= 11 and
+     * dependency weight <= 12 or >= n_r - 12, covering 100% of n_r <= 25; fails closed with 0 mutation outside). */
     OCELOT_V2_PROFILE_T3_INDEXED46 = 0x04,
-    /* 32B keys: Feistel-whitened Stage-A SLPB-8 + cyclic W<=127 folded 24B payload band + 128b+32b+count full-key DualVtc */
+    /* 32B keys: Feistel-whitened Stage-A SLPB-8 + cyclic W<=127 folded 24B payload band + 128b+32b+count full-key DualVtc
+     * (conditional on full combined scalar [Ribbon ; 24-row Vandermonde] rank nullity <= 24; fails closed outside). */
     OCELOT_V2_PROFILE_T5A_CYCLIC32 = 0x05,
-    /* 32B keys: Stage-A SLPB-8 + cold-DB full-key lookup peel + directional A\\B 32B band + 96B F_{2^192} (S_1, S_3, H_1, H_3) Subcase A/B/C prefix-collision anchor */
+    /* 32B keys: Stage-A SLPB-8 + cold-DB full-key lookup peel + directional A\\B 32B band + 96B F_{2^192} (S_1, S_3, H_1, H_3)
+     * Subcase A/B/C prefix-collision anchor (conditional on Stage-B rank nullity <= 24, non-vanishing aggregate anchor
+     * (S_1, S_3) != (0, 0) on even-multiplicity (0..2, 0..8) single-bucket collisions, and active residue-pure non-vanishing
+     * MDS row rank rank(B_act) < rank([B_act | b_act(h_0)]) for m_vis > 23; fails closed with 0 mutation outside). */
     OCELOT_V2_PROFILE_T5C_LOOKUP32 = 0x07,
 
     OCELOT_V2_PROFILE_PADDING      = 0x7fffffff
@@ -539,10 +546,10 @@ typedef struct ocelot_v2_wire_req_t {
     uint32_t magic;                   /* 0..3:   OCELOT_V2_WIRE_REQ_MAGIC ("OR20" LE) */
     uint8_t  profile_id;              /* 4:      Serialized profile identifier */
     uint8_t  req_flags;               /* 5:      OCELOT_V2_REQ_FLAG_* (bit0=need_10k, bit1=jr_irs, bit2=stage_a_band, bit3=stage_b_band) */
-    uint16_t aux_u16;                 /* 6..7:   Requested n_cube or H_rows */
-    uint32_t req_param_u32;           /* 8..11:  Requested R_band (or 0 for 10K per-eighth array) */
+    uint16_t aux_u16;                 /* 6..7:   Requested n_cube, H_rows, or packed (nc_sa & 0x3F) | (H_sb << 6) */
+    uint32_t req_param_u32;           /* 8..11:  Requested R_band, packed (R_sa & 0xFFF) | (R_sb << 12), or 0 for 10K escalation */
     uint32_t req_mac32;               /* 12..15: Exporter-keyed AES request authentication tag */
-    uint16_t r_e[8];                  /* 16..31: Per-eighth band rows in 10K 2-flight mode */
+    uint16_t r_e[8];                  /* 16..31: Reserved / zero-initialized in-memory padding for 32 B C99 ABI layout (never on 16 B OR20 wire) */
 } ocelot_v2_wire_req_t;
 
 typedef char ocelot_v2_abi_static_checks[

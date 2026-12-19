@@ -5899,9 +5899,10 @@ static void test_ocelot_v2_r4_closure_regressions() {
         }
     };
 
-    /* 1. R3-P0-04 + R3-P1-08: Un-folded R_pay = 92 (max_diff = 64) exact 11-tap T3 locator collision
-     *    loc_hid = 0x468ee9f84afULL, loc_vis0 = 0x130bf981ff87ULL where b_Rsend(loc_hid) == b_Rsend(loc_vis0)
-     *    holds identically in BOTH 1-RTT (R_send = 92) AND 2-Flight (R_send = R_sb) across nr <= 23 AND wide nr > 23! */
+    /* 1. R3-P0-04 + R3-P1-08 + R4-P1-08: Mode-accurate serialized geometry (1-RTT R_full=92 vs
+     *    2-Flight R_full=1024 with decoded OR20 STAGE_B_BAND / STAGE_A_BAND|STAGE_B_BAND R_sb),
+     *    certified visible & augmented F_2 ranks before decode on actual visible count (nr - 1 = 1,21,22,23,27),
+     *    frozen dependent fixtures (rk_aug == rk_vis) + matched independent controls (rk_aug == rk_vis + 1)! */
     {
         const uint64_t seed_lo = 0x123456789ABCDEF0ULL;
         const uint64_t seed_hi = 0x0FEDCBA987654321ULL;
@@ -5932,75 +5933,186 @@ static void test_ocelot_v2_r4_closure_regressions() {
             return (static_cast<uint64_t>(R) << 32u) | static_cast<uint64_t>(L);
         };
 
-        const uint64_t loc_hid  = 0x468ee9f84afULL;
-        const uint64_t loc_vis0 = 0x130bf981ff87ULL;
-        /* Explicitly prove rank(B_vis) == rank([B_vis | b(loc_hid)]) at BOTH R_send = 92 (1-RTT) and every folded R_sb <= 92 (2-Flight)! */
-        auto ribbon_vec92 = [&](uint64_t loc, uint32_t R_send) {
+        auto ribbon_vec_geom = [&](uint64_t loc, uint32_t R_full, uint32_t R_send) {
             std::vector<uint8_t> v(R_send, 0u);
             uint32_t s_row = 0u;
             uint8_t offs[11] = {}, bins4[4] = {};
-            ocelot::v2_t5_hash_w96(loc, 92u, s_row, offs, bins4);
+            ocelot::v2_t5_hash_w96(loc, R_full, s_row, offs, bins4);
             for (unsigned j = 0u; j < 11u; ++j) {
                 uint32_t r0 = s_row + offs[j];
-                if (r0 >= 92u) r0 -= 92u;
-                const uint32_t rf = ocelot::v2_t5_band_fold_row(r0, 92u, R_send);
+                if (r0 >= R_full) r0 -= R_full;
+                const uint32_t rf = ocelot::v2_t5_band_fold_row(r0, R_full, R_send);
                 v[rf] ^= 1u;
             }
             return v;
         };
-        TCHECK(ribbon_vec92(loc_hid, 92u) == ribbon_vec92(loc_vis0, 92u));
 
-        const uint32_t kNrs[5] = {2u, 22u, 23u, 24u, 28u};
+        auto f2_rank_u8_cols = [](const std::vector<std::vector<uint8_t>>& cols, uint32_t n_rows) -> uint32_t {
+            const uint32_t d = static_cast<uint32_t>(cols.size());
+            if (d == 0u || n_rows == 0u) return 0u;
+            std::vector<uint64_t> rows(n_rows, 0ULL);
+            for (uint32_t j = 0u; j < d; ++j) {
+                for (uint32_t r = 0u; r < n_rows; ++r) {
+                    if (cols[j][r]) rows[r] |= (1ULL << j);
+                }
+            }
+            uint32_t rk = 0u;
+            for (uint32_t col = 0u; col < d && rk < n_rows; ++col) {
+                uint32_t piv = UINT32_MAX;
+                for (uint32_t r = rk; r < n_rows; ++r) {
+                    if (((rows[r] >> col) & 1ULL) != 0ULL) { piv = r; break; }
+                }
+                if (piv == UINT32_MAX) continue;
+                std::swap(rows[rk], rows[piv]);
+                for (uint32_t r = 0u; r < n_rows; ++r) {
+                    if (r != rk && ((rows[r] >> col) & 1ULL) != 0ULL) rows[r] ^= rows[rk];
+                }
+                ++rk;
+            }
+            return rk;
+        };
+
+        struct T3DepFixtureRow {
+            uint32_t nr;          /* total remote keys (1 cancelled at loc_hid + (nr-1) actual visible) */
+            uint32_t exp_rsb_2fl; /* actual 2-Flight Stage-B sent rows on R_full=1024 */
+            uint64_t hid_2fl;     /* frozen 2-Flight hidden locator colliding on (1024, exp_rsb_2fl) */
+            uint64_t vis0_2fl;    /* frozen 2-Flight visible locator colliding on (1024, exp_rsb_2fl) */
+        };
+        const T3DepFixtureRow kRows[5] = {
+            {2u,  36u, 0x3a8cfc37711dULL, 0x295223d7b177ULL}, /* actual visible = 1  -> 1024/36 STAGE_B_BAND */
+            {22u, 51u, 0x23ec0fe12a61ULL, 0x1353b5b46cd7ULL}, /* actual visible = 21 -> 1024/51 STAGE_B_BAND */
+            {23u, 52u, 0x352e1340f0bfULL, 0x3eb1ef82def3ULL}, /* actual visible = 22 -> 1024/52 STAGE_B_BAND */
+            {24u, 53u, 0x257f9dec00d7ULL, 0x3880955879fdULL}, /* actual visible = 23 -> 1024/53 STAGE_B_BAND */
+            {28u, 67u, 0x1cf16226bc67ULL, 0x197451846d03ULL}, /* actual visible = 27 -> 1024/67 STAGE_A_BAND|STAGE_B_BAND */
+        };
+
         for (uint32_t two_fl = 0u; two_fl <= 1u; ++two_fl) {
-            for (uint32_t nr : kNrs) {
-                ocelot_v2_config_t cfg = base_cfg;
-                cfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
-                size_t ews = 0u, dws = 0u, fb = 0u, l1 = 0u, rql = 0u, l2 = 0u, rn = 0u, ln = 0u;
-                TCHECK(ocelot_v2_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
-                TCHECK(ocelot_v2_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
-                TCHECK(ocelot_v2_frame_bytes_bound(&cfg, &fb) == OCELOT_OK);
-                AlignedBuf ea(ews), da(dws);
-                std::vector<uint8_t> f1(fb), f2(fb);
-                uint8_t req[64] = {};
+            for (const auto& fx : kRows) {
+                for (uint32_t indep_ctrl = 0u; indep_ctrl <= 1u; ++indep_ctrl) {
+                    const uint32_t nr = fx.nr;
+                    const uint32_t actual_vis = nr - 1u;
+                    const uint32_t exp_R_full = two_fl ? 1024u : 92u;
+                    const uint32_t exp_R_send = two_fl ? fx.exp_rsb_2fl : 92u;
 
-                std::vector<uint64_t> k_rem(nr), k_loc(2u);
-                k_rem[0] = inv_t3_loc_tag(loc_hid, 0x05555u);
-                k_loc[0] = inv_t3_loc_tag(loc_hid, 0x2AAAAu);
-                k_rem[1] = inv_t3_loc_tag(loc_vis0, 0x12345u);
-                for (uint32_t i = 2u; i < nr; ++i) {
-                    const uint64_t raw45 = ocelot::v2_mix64(0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(i + 17u)) & ((1ULL << 45u) - 1ULL);
-                    const uint64_t lv = (raw45 << 1u) | 1ULL;
-                    k_rem[i] = inv_t3_loc_tag(lv, 0x1000u + i * 17u);
-                }
-                const uint64_t loc_raw1 = ocelot::v2_mix64(0xD1B54A32D192ED03ULL) & ((1ULL << 45u) - 1ULL);
-                k_loc[1] = inv_t3_loc_tag((loc_raw1 << 1u) | 1ULL, 0x2222u);
+                    const uint64_t loc_vis0 = two_fl ? fx.vis0_2fl : 0x130bf981ff87ULL;
+                    uint64_t loc_hid = two_fl ? fx.hid_2fl : 0x468ee9f84afULL;
 
-                ocelot_v2_encoder_t* enc = nullptr;
-                ocelot_v2_decoder_t* dec = nullptr;
-                TCHECK(ocelot_v2_encoder_init(&cfg, ea.ptr, ea.len, &enc) == OCELOT_OK);
-                TCHECK(ocelot_v2_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
-                TCHECK(ocelot_v2_encoder_ingest_batch(enc, k_rem.data(), nr) == OCELOT_OK);
-                TCHECK(ocelot_v2_decoder_ingest_local_batch(dec, k_loc.data(), 2u) == OCELOT_OK);
-                TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1.data(), fb, &l1) == OCELOT_OK);
-                ocelot_status_t st = ocelot_v2_decoder_process_frame(dec, f1.data(), l1, req, sizeof(req), &rql);
-                if (two_fl) {
-                    TCHECK(st == OCELOT_NEED_MORE);
-                    const uint32_t req_param = static_cast<uint32_t>(req[8]) | (static_cast<uint32_t>(req[9]) << 8u);
-                    const uint32_t r_sb = (req_param & 0xFFFFu);
-                    if (r_sb > 0u) {
-                        TCHECK(ribbon_vec92(loc_hid, r_sb) == ribbon_vec92(loc_vis0, r_sb));
+                    std::vector<uint64_t> vis_locs;
+                    vis_locs.reserve(actual_vis);
+                    vis_locs.push_back(loc_vis0);
+                    for (uint32_t i = 2u; i < nr; ++i) {
+                        const uint64_t raw45 = ocelot::v2_mix64(0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(i + 17u)) & ((1ULL << 45u) - 1ULL);
+                        vis_locs.push_back((raw45 << 1u) | 1ULL);
                     }
-                    TCHECK(ocelot_v2_encoder_respond(enc, req, rql, f2.data(), fb, &l2) == OCELOT_OK);
-                    st = ocelot_v2_decoder_process_frame(dec, f2.data(), l2, nullptr, 0u, nullptr);
+                    TCHECK(vis_locs.size() == actual_vis);
+
+                    std::vector<std::vector<uint8_t>> vis_cols;
+                    vis_cols.reserve(actual_vis + 1u);
+                    for (uint64_t vl : vis_locs) {
+                        vis_cols.push_back(ribbon_vec_geom(vl, exp_R_full, exp_R_send));
+                    }
+                    const uint32_t rk_vis_pre = f2_rank_u8_cols(vis_cols, exp_R_send);
+
+                    if (indep_ctrl) {
+                        /* Deterministically pick an independent hidden locator with rk_aug == rk_vis + 1 */
+                        for (uint64_t c = 1ULL; ; ++c) {
+                            const uint64_t raw45 = ocelot::v2_mix64(0xBF58476D1CE4E5B9ULL * c) & ((1ULL << 45u) - 1ULL);
+                            const uint64_t cand = (raw45 << 1u) | 1ULL;
+                            auto aug = vis_cols;
+                            aug.push_back(ribbon_vec_geom(cand, exp_R_full, exp_R_send));
+                            if (f2_rank_u8_cols(aug, exp_R_send) == rk_vis_pre + 1u) {
+                                loc_hid = cand;
+                                break;
+                            }
+                        }
+                    } else {
+                        TCHECK(ribbon_vec_geom(loc_hid, exp_R_full, exp_R_send) ==
+                               ribbon_vec_geom(loc_vis0, exp_R_full, exp_R_send));
+                    }
+
+                    /* Independently certify visible & augmented F_2 ranks BEFORE decode! */
+                    auto aug_pre = vis_cols;
+                    aug_pre.push_back(ribbon_vec_geom(loc_hid, exp_R_full, exp_R_send));
+                    const uint32_t rk_aug_pre = f2_rank_u8_cols(aug_pre, exp_R_send);
+                    if (indep_ctrl) {
+                        TCHECK(rk_aug_pre == rk_vis_pre + 1u);
+                    } else {
+                        TCHECK(rk_aug_pre == rk_vis_pre);
+                    }
+
+                    ocelot_v2_config_t cfg = base_cfg;
+                    cfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+                    size_t ews = 0u, dws = 0u, fb = 0u, l1 = 0u, rql = 0u, l2 = 0u, rn = 0u, ln = 0u;
+                    TCHECK(ocelot_v2_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+                    TCHECK(ocelot_v2_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+                    TCHECK(ocelot_v2_frame_bytes_bound(&cfg, &fb) == OCELOT_OK);
+                    AlignedBuf ea(ews), da(dws);
+                    std::vector<uint8_t> f1(fb), f2(fb);
+                    uint8_t req[64] = {};
+
+                    std::vector<uint64_t> k_rem(nr), k_loc(2u);
+                    k_rem[0] = inv_t3_loc_tag(loc_hid, 0x05555u);
+                    k_loc[0] = inv_t3_loc_tag(loc_hid, 0x2AAAAu);
+                    for (uint32_t i = 1u; i < nr; ++i) {
+                        k_rem[i] = inv_t3_loc_tag(vis_locs[i - 1u], (i == 1u) ? 0x12345u : (0x1000u + i * 17u));
+                    }
+                    const uint64_t loc_raw1 = ocelot::v2_mix64(0xD1B54A32D192ED03ULL) & ((1ULL << 45u) - 1ULL);
+                    k_loc[1] = inv_t3_loc_tag((loc_raw1 << 1u) | 1ULL, 0x2222u);
+
+                    ocelot_v2_encoder_t* enc = nullptr;
+                    ocelot_v2_decoder_t* dec = nullptr;
+                    TCHECK(ocelot_v2_encoder_init(&cfg, ea.ptr, ea.len, &enc) == OCELOT_OK);
+                    TCHECK(ocelot_v2_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
+                    TCHECK(ocelot_v2_encoder_ingest_batch(enc, k_rem.data(), nr) == OCELOT_OK);
+                    TCHECK(ocelot_v2_decoder_ingest_local_batch(dec, k_loc.data(), 2u) == OCELOT_OK);
+                    TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1.data(), fb, &l1) == OCELOT_OK);
+
+                    /* Read actual serialized R_full from the OC20 Flight-1 header (offset 8..11)! */
+                    TCHECK(l1 >= 48u);
+                    uint32_t R_full_wire = 0u;
+                    std::memcpy(&R_full_wire, f1.data() + 8u, 4u);
+                    TCHECK(R_full_wire == exp_R_full);
+
+                    ocelot_status_t st = ocelot_v2_decoder_process_frame(dec, f1.data(), l1, req, sizeof(req), &rql);
+                    if (two_fl) {
+                        TCHECK(st == OCELOT_NEED_MORE && rql == 16u);
+                        /* Read actual decoded OR20 feedback action & Stage-B sent rows! */
+                        uint32_t req_magic = 0u, req_param_u32 = 0u;
+                        std::memcpy(&req_magic, req + 0u, 4u);
+                        std::memcpy(&req_param_u32, req + 8u, 4u);
+                        TCHECK(req_magic == OCELOT_V2_WIRE_REQ_MAGIC);
+                        const uint8_t act_fl = static_cast<uint8_t>(
+                            req[5u] & (OCELOT_V2_REQ_FLAG_STAGE_A_BAND | OCELOT_V2_REQ_FLAG_STAGE_B_BAND));
+                        uint32_t r_sb_wire = 0u;
+                        if (actual_vis <= 23u) {
+                            /* 24 total Stage-A items (actual_vis remote + 1 local) <= 24 -> direct STAGE_B_BAND */
+                            TCHECK(act_fl == OCELOT_V2_REQ_FLAG_STAGE_B_BAND);
+                            r_sb_wire = req_param_u32;
+                        } else {
+                            /* > 24 total Stage-A items -> combined STAGE_A_BAND | STAGE_B_BAND (R_sb in bits 12..27) */
+                            TCHECK(act_fl == (OCELOT_V2_REQ_FLAG_STAGE_A_BAND | OCELOT_V2_REQ_FLAG_STAGE_B_BAND));
+                            r_sb_wire = (req_param_u32 >> 12u) & 0xFFFFu;
+                        }
+                        TCHECK(r_sb_wire == exp_R_send);
+
+                        TCHECK(ocelot_v2_encoder_respond(enc, req, rql, f2.data(), fb, &l2) == OCELOT_OK);
+                        /* Also confirm Flight-2 serialized header carries (r_sb_wire | (24 << 16))! */
+                        TCHECK(l2 >= 48u);
+                        uint32_t f2_param = 0u;
+                        std::memcpy(&f2_param, f2.data() + 8u, 4u);
+                        TCHECK((f2_param & 0xFFFFu) == r_sb_wire && ((f2_param >> 16u) & 0x3Fu) == 24u);
+
+                        st = ocelot_v2_decoder_process_frame(dec, f2.data(), l2, nullptr, 0u, nullptr);
+                    }
+                    TCHECK(st == OCELOT_OK);
+                    std::vector<uint64_t> got_r(nr), got_l(2u), exp_r = k_rem, exp_l = k_loc;
+                    sort_raw_lex(reinterpret_cast<uint8_t*>(exp_r.data()), nr, 8u);
+                    sort_raw_lex(reinterpret_cast<uint8_t*>(exp_l.data()), 2u, 8u);
+                    TCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == nr && ln == 2u);
+                    TCHECK(ocelot_v2_decoder_extract_diff(dec, got_r.data(), nr, got_l.data(), 2u) == OCELOT_OK);
+                    TCHECK(std::memcmp(got_r.data(), exp_r.data(), nr * 8u) == 0);
+                    TCHECK(std::memcmp(got_l.data(), exp_l.data(), 2u * 8u) == 0);
                 }
-                TCHECK(st == OCELOT_OK);
-                std::vector<uint64_t> got_r(nr), got_l(2u), exp_r = k_rem, exp_l = k_loc;
-                sort_raw_lex(reinterpret_cast<uint8_t*>(exp_r.data()), nr, 8u);
-                sort_raw_lex(reinterpret_cast<uint8_t*>(exp_l.data()), 2u, 8u);
-                TCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == nr && ln == 2u);
-                TCHECK(ocelot_v2_decoder_extract_diff(dec, got_r.data(), nr, got_l.data(), 2u) == OCELOT_OK);
-                TCHECK(std::memcmp(got_r.data(), exp_r.data(), nr * 8u) == 0);
-                TCHECK(std::memcmp(got_l.data(), exp_l.data(), 2u * 8u) == 0);
             }
         }
     }
@@ -6213,14 +6325,17 @@ static void test_ocelot_v2_r4_closure_regressions() {
         }
     }
 
-    /* 4. R3-P0-03: 111 & 128 keys all sharing single start == 0 at max_diff = 128 (R = 156 in [136, 4000)) across T3, T5A, T5C */
+    /* 4. R3-P0-03 + R4-P0-04 + R4-P1-08: Mode-accurate start == 0 keys (R_mode = 156 in 1-RTT vs
+     *    R_mode = 1024 in 2-Flight, verified against serialized header) across 109/110/111/128 ordinary
+     *    (max_off <= 126) and 109/110/111 restricted (max_off <= 84) systems across T3, T5A, T5C! */
     {
         const uint32_t kProfs[3] = {
             OCELOT_V2_PROFILE_T3_INDEXED46,
             OCELOT_V2_PROFILE_T5A_CYCLIC32,
             OCELOT_V2_PROFILE_T5C_LOOKUP32,
         };
-        const uint32_t kCounts[2] = {111u, 128u};
+        const uint32_t kOrdCounts[4] = {109u, 110u, 111u, 128u};
+        const uint32_t kRstCounts[3] = {109u, 110u, 111u};
         for (uint32_t prof : kProfs) {
             const uint32_t kb = (prof == OCELOT_V2_PROFILE_T3_INDEXED46) ? 8u : 32u;
             ocelot_v2_config_t base{};
@@ -6235,59 +6350,65 @@ static void test_ocelot_v2_r4_closure_regressions() {
             uint8_t exp0[32] = {};
             ocelot::OcelotV2PrpCtx prp{};
             ocelot::ocelot_v2_prp_ctx_init(&prp, &ks0, base.session_id, exp0, 0u);
-            const uint32_t R_full_128 = 156u; /* max_diff = 128 -> R_full = 128 + 28 = 156 in [136, 4000) */
-
-            std::vector<uint8_t> start0_keys(128u * kb, 0u);
-            uint32_t found = 0u;
-            for (uint64_t cand = 1ULL; found < 128u; ++cand) {
-                const uint64_t mix_c = ocelot::v2_mix64(cand * 0x9E3779B97F4A7C15ULL);
-                uint32_t s_row = 1u;
-                uint8_t offs[11] = {}, bins4[4] = {};
-                if (prof == OCELOT_V2_PROFILE_T3_INDEXED46) {
-                    const uint64_t raw45 = mix_c & ((1ULL << 45u) - 1ULL);
-                    const uint64_t loc46 = (raw45 << 1u) | 1ULL;
-                    ocelot::v2_t5_hash_w96(loc46, R_full_128, s_row, offs, bins4);
-                    if (s_row != 0u) continue;
-                    const uint64_t y = (raw45 << 18u) | (found & 0x3FFFFu);
-                    uint32_t R = static_cast<uint32_t>(y >> 32u), L = static_cast<uint32_t>(y);
-                    for (int r = 3; r >= 0; --r) {
-                        const uint32_t pR = L;
-                        const uint64_t rk = ocelot::v2_mix64(ks0 + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(r + 1));
-                        const uint32_t f  = static_cast<uint32_t>(ocelot::v2_mix64(static_cast<uint64_t>(pR) ^ rk) >> 32u);
-                        const uint32_t pL = R ^ f;
-                        L = pL; R = pR;
-                    }
-                    const uint64_t kv = (static_cast<uint64_t>(R) << 32u) | static_cast<uint64_t>(L);
-                    std::memcpy(start0_keys.data() + found * 8u, &kv, 8u);
-                    ++found;
-                } else if (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32) {
-                    uint8_t k32[32] = {};
-                    const uint64_t w0 = mix_c;
-                    const uint64_t w1 = ocelot::v2_mix64(mix_c ^ 0xD1B54A32D192ED03ULL);
-                    std::memcpy(k32, &w0, 8u);
-                    std::memcpy(k32 + 8u, &w1, 8u);
-                    uint8_t h0_le[8] = {};
-                    uint64_t dlo = 0ULL, dhi = 0ULL; uint32_t dg = 0u;
-                    ocelot::ocelot_get_kernels_scalar()->v2_feistel_vtc_batch(&prp, k32, 1u, ocelot::OCELOT_V2_PRP_KEY32_WHITEN, h0_le, &dlo, &dhi, &dg, 1);
-                    uint64_t h0_w = 0ULL;
-                    std::memcpy(&h0_w, h0_le, 8u);
-                    ocelot::v2_t5_hash_w96(h0_w, R_full_128, s_row, offs, bins4);
-                    if (s_row != 0u) continue;
-                    std::memcpy(start0_keys.data() + found * 32u, k32, 32u);
-                    ++found;
-                } else {
-                    const uint64_t h0 = mix_c | 1ULL;
-                    ocelot::v2_t5_hash_w96(h0, R_full_128, s_row, offs, bins4);
-                    if (s_row != 0u) continue;
-                    const uint64_t v0 = 0x1000ULL + found * 3ULL;
-                    std::memcpy(start0_keys.data() + found * 32u, &h0, 8u);
-                    std::memcpy(start0_keys.data() + found * 32u + 8u, &v0, 8u);
-                    ++found;
-                }
-            }
 
             for (uint32_t two_fl = 0u; two_fl <= 1u; ++two_fl) {
-                for (uint32_t cnt : kCounts) {
+                const uint32_t R_mode = two_fl ? 1024u : 156u;
+                auto build_start0 = [&](uint32_t want_n, uint8_t max_off_cap) {
+                    std::vector<uint8_t> out(want_n * kb, 0u);
+                    uint32_t found = 0u;
+                    for (uint64_t cand = 1ULL; found < want_n; ++cand) {
+                        const uint64_t mix_c = ocelot::v2_mix64(cand * 0x9E3779B97F4A7C15ULL);
+                        uint32_t s_row = 1u;
+                        uint8_t offs[11] = {}, bins4[4] = {};
+                        if (prof == OCELOT_V2_PROFILE_T3_INDEXED46) {
+                            const uint64_t raw45 = (mix_c & ((1ULL << 37u) - 1ULL)) | (static_cast<uint64_t>(found + 1u) << 37u);
+                            const uint64_t loc46 = (raw45 << 1u) | 1ULL;
+                            ocelot::v2_t5_hash_w96(loc46, R_mode, s_row, offs, bins4);
+                            if (s_row != 0u || offs[10] > max_off_cap) continue;
+                            const uint64_t y = (raw45 << 18u) | (1u + ((found * 37u) & 0x3FFFEu));
+                            uint32_t R = static_cast<uint32_t>(y >> 32u), L = static_cast<uint32_t>(y);
+                            for (int r = 3; r >= 0; --r) {
+                                const uint32_t pR = L;
+                                const uint64_t rk = ocelot::v2_mix64(ks0 + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(r + 1));
+                                const uint32_t f  = static_cast<uint32_t>(ocelot::v2_mix64(static_cast<uint64_t>(pR) ^ rk) >> 32u);
+                                const uint32_t pL = R ^ f;
+                                L = pL; R = pR;
+                            }
+                            const uint64_t kv = (static_cast<uint64_t>(R) << 32u) | static_cast<uint64_t>(L);
+                            std::memcpy(out.data() + found * 8u, &kv, 8u);
+                            ++found;
+                        } else if (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32) {
+                            uint8_t k32[32] = {};
+                            const uint64_t w0 = mix_c;
+                            const uint64_t w1 = ocelot::v2_mix64(mix_c ^ 0xD1B54A32D192ED03ULL);
+                            std::memcpy(k32, &w0, 8u);
+                            std::memcpy(k32 + 8u, &w1, 8u);
+                            uint8_t h0_le[8] = {};
+                            uint64_t dlo = 0ULL, dhi = 0ULL; uint32_t dg = 0u;
+                            ocelot::ocelot_get_kernels_scalar()->v2_feistel_vtc_batch(&prp, k32, 1u, ocelot::OCELOT_V2_PRP_KEY32_WHITEN, h0_le, &dlo, &dhi, &dg, 1);
+                            uint64_t h0_w = 0ULL;
+                            std::memcpy(&h0_w, h0_le, 8u);
+                            ocelot::v2_t5_hash_w96(h0_w, R_mode, s_row, offs, bins4);
+                            if (s_row != 0u || offs[10] > max_off_cap) continue;
+                            std::memcpy(out.data() + found * 32u, k32, 32u);
+                            ++found;
+                        } else {
+                            const uint64_t h0 = (mix_c & ~0xFFULL) | (static_cast<uint64_t>(found + 1u) << 56u) | 1ULL;
+                            ocelot::v2_t5_hash_w96(h0, R_mode, s_row, offs, bins4);
+                            if (s_row != 0u || offs[10] > max_off_cap) continue;
+                            const uint64_t v0 = 0x1000ULL + found * 3ULL;
+                            std::memcpy(out.data() + found * 32u, &h0, 8u);
+                            std::memcpy(out.data() + found * 32u + 8u, &v0, 8u);
+                            ++found;
+                        }
+                    }
+                    return out;
+                };
+
+                const std::vector<uint8_t> ord_keys = build_start0(128u, 126u);
+                const std::vector<uint8_t> rst_keys = build_start0(111u, 84u);
+
+                auto run_case = [&](const std::vector<uint8_t>& keys_src, uint32_t cnt, ocelot_status_t exp_st) {
                     ocelot_v2_config_t cfg = base;
                     cfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
                     size_t ews = 0u, dws = 0u, fb = 0u, l1 = 0u, rql = 0u, l2 = 0u, rn = 0u, ln = 0u;
@@ -6301,20 +6422,35 @@ static void test_ocelot_v2_r4_closure_regressions() {
                     ocelot_v2_decoder_t* dec = nullptr;
                     TCHECK(ocelot_v2_encoder_init(&cfg, ea.ptr, ea.len, &enc) == OCELOT_OK);
                     TCHECK(ocelot_v2_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
-                    TCHECK(ocelot_v2_encoder_ingest_batch(enc, start0_keys.data(), cnt) == OCELOT_OK);
+                    TCHECK(ocelot_v2_encoder_ingest_batch(enc, keys_src.data(), cnt) == OCELOT_OK);
                     TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1.data(), fb, &l1) == OCELOT_OK);
+                    TCHECK(l1 >= 48u);
+                    uint32_t R_wire = 0u;
+                    std::memcpy(&R_wire, f1.data() + 8u, 4u);
+                    TCHECK(R_wire == R_mode);
                     ocelot_status_t st = ocelot_v2_decoder_process_frame(dec, f1.data(), l1, req, sizeof(req), &rql);
                     if (two_fl) {
                         TCHECK(st == OCELOT_NEED_MORE);
                         TCHECK(ocelot_v2_encoder_respond(enc, req, rql, f2.data(), fb, &l2) == OCELOT_OK);
                         st = ocelot_v2_decoder_process_frame(dec, f2.data(), l2, nullptr, 0u, nullptr);
                     }
-                    TCHECK(st == OCELOT_OK);
-                    std::vector<uint8_t> got_r(cnt * kb), exp_r(start0_keys.begin(), start0_keys.begin() + cnt * kb);
-                    sort_raw_lex(exp_r.data(), cnt, kb);
-                    TCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == cnt && ln == 0u);
-                    TCHECK(ocelot_v2_decoder_extract_diff(dec, got_r.data(), cnt, nullptr, 0u) == OCELOT_OK);
-                    TCHECK(std::memcmp(got_r.data(), exp_r.data(), cnt * kb) == 0);
+                    TCHECK(st == exp_st);
+                    if (exp_st == OCELOT_OK) {
+                        std::vector<uint8_t> got_r(cnt * kb), exp_r(keys_src.begin(), keys_src.begin() + cnt * kb);
+                        sort_raw_lex(exp_r.data(), cnt, kb);
+                        TCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == cnt && ln == 0u);
+                        TCHECK(ocelot_v2_decoder_extract_diff(dec, got_r.data(), cnt, nullptr, 0u) == OCELOT_OK);
+                        TCHECK(std::memcmp(got_r.data(), exp_r.data(), cnt * kb) == 0);
+                    } else {
+                        size_t sr = 777u, sl = 888u;
+                        TCHECK(ocelot_v2_decoder_diff_counts(dec, &sr, &sl) == OCELOT_BAD_STATE);
+                        TCHECK(sr == 777u && sl == 888u);
+                    }
+                };
+
+                for (uint32_t cnt : kOrdCounts) run_case(ord_keys, cnt, OCELOT_OK);
+                for (uint32_t cnt : kRstCounts) {
+                    run_case(rst_keys, cnt, (prof == OCELOT_V2_PROFILE_T3_INDEXED46) ? OCELOT_OK : OCELOT_STALLED);
                 }
             }
         }
@@ -6480,6 +6616,1402 @@ static void test_ocelot_v2_r4_closure_regressions() {
     std::puts("[PASS] test_ocelot_v2_r4_closure_regressions (unfolded R=92 T3 nr<=23 & nr>23 + T5C dup-h0 grid + zero-trace + start==0 128 + wire/HT/H3 KATs)");
 }
 
+
+/* ==========================================================================
+ * Permanent R5 Closure Regressions (R4-P0-01..07, R4-P1-04/07/08, R4-P2-07/08)
+ * ========================================================================== */
+
+struct R5LookupCtx {
+    const uint8_t* keys = nullptr;
+    size_t count = 0u;
+    uint32_t fault_mode = 0u; /* 0 = normal, 1 = bad prefix, 2 = empty miss, 3 = OCELOT_V2_LOOKUP_ERROR */
+    uint64_t calls = 0ULL;
+};
+
+static uint32_t r5_t5c_lookup_cb(void* ctx, uint64_t h0_le, void* out_keys32, uint32_t max_matches) noexcept {
+    R5LookupCtx* db = static_cast<R5LookupCtx*>(ctx);
+    if (db) ++db->calls;
+    if (!db) return 0u;
+    if (db->fault_mode == 3u) return OCELOT_V2_LOOKUP_ERROR;
+    if (!out_keys32 || max_matches == 0u || db->fault_mode == 2u) return 0u;
+    uint8_t* dst = static_cast<uint8_t*>(out_keys32);
+    if (db->fault_mode == 1u) {
+        std::memset(dst, 0xCC, 32u);
+        const uint64_t bad_h0 = h0_le ^ 1ULL;
+        std::memcpy(dst, &bad_h0, 8u);
+        return 1u;
+    }
+    uint32_t found = 0u;
+    for (size_t i = 0u; i < db->count; ++i) {
+        uint64_t h0 = 0ULL;
+        std::memcpy(&h0, db->keys + i * 32u, 8u);
+        if (h0 == h0_le) {
+            if (found < max_matches) {
+                std::memcpy(dst + static_cast<size_t>(found) * 32u, db->keys + i * 32u, 32u);
+            }
+            ++found;
+        }
+    }
+    return found;
+}
+
+static uint64_t r5_inv_t3_key(uint64_t ks0, uint64_t loc46_odd, uint32_t pay18) {
+    TCHECK((loc46_odd & 1ULL) == 1ULL && (loc46_odd >> 47u) == 0ULL);
+    const uint64_t y = ((loc46_odd >> 1u) << 18u) | (static_cast<uint64_t>(pay18) & 0x3FFFFULL);
+    uint32_t L = static_cast<uint32_t>(y);
+    uint32_t R = static_cast<uint32_t>(y >> 32u);
+    for (int r = 3; r >= 0; --r) {
+        const uint64_t rk = ocelot::v2_mix64(ks0 + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(r + 1));
+        const uint32_t f  = static_cast<uint32_t>(ocelot::v2_mix64(static_cast<uint64_t>(L) ^ rk) >> 32u);
+        const uint32_t oL = R ^ f;
+        R = L;
+        L = oL;
+    }
+    const uint64_t kv = (static_cast<uint64_t>(R) << 32u) | static_cast<uint64_t>(L);
+    /* Verify exact production v2_t3_key_to_loc46 forward roundtrip! */
+    uint32_t fL = static_cast<uint32_t>(kv);
+    uint32_t fR = static_cast<uint32_t>(kv >> 32u);
+    for (unsigned r = 0u; r < 4u; ++r) {
+        const uint64_t rk = ocelot::v2_mix64(ks0 + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(r + 1u));
+        const uint32_t f  = static_cast<uint32_t>(ocelot::v2_mix64(static_cast<uint64_t>(fR) ^ rk) >> 32u);
+        const uint32_t nR = fL ^ f;
+        fL = fR;
+        fR = nR;
+    }
+    const uint64_t fy = (static_cast<uint64_t>(fR) << 32u) | static_cast<uint64_t>(fL);
+    TCHECK((((fy >> 18u) << 1u) | 1ULL) == loc46_odd && (fy & 0x3FFFFULL) == (pay18 & 0x3FFFFu));
+    return kv;
+}
+
+static uint32_t r5_f2_col_rank(const std::vector<std::vector<uint64_t>>& cols, uint32_t n_rows) {
+    const uint32_t n_cols = static_cast<uint32_t>(cols.size());
+    const uint32_t words = (n_cols + 63u) / 64u;
+    std::vector<std::vector<uint64_t>> rows(n_rows, std::vector<uint64_t>(words, 0ULL));
+    for (uint32_t c = 0u; c < n_cols; ++c) {
+        for (uint32_t r = 0u; r < n_rows; ++r) {
+            if ((cols[c][r >> 6u] >> (r & 63u)) & 1ULL) {
+                rows[r][c >> 6u] |= (1ULL << (c & 63u));
+            }
+        }
+    }
+    uint32_t rank = 0u;
+    for (uint32_t c = 0u; c < n_cols && rank < n_rows; ++c) {
+        const uint32_t cw = c >> 6u, cb = c & 63u;
+        uint32_t piv = n_rows;
+        for (uint32_t r = rank; r < n_rows; ++r) {
+            if ((rows[r][cw] >> cb) & 1ULL) { piv = r; break; }
+        }
+        if (piv == n_rows) continue;
+        if (piv != rank) std::swap(rows[piv], rows[rank]);
+        for (uint32_t r = 0u; r < n_rows; ++r) {
+            if (r != rank && ((rows[r][cw] >> cb) & 1ULL)) {
+                for (uint32_t w = cw; w < words; ++w) rows[r][w] ^= rows[rank][w];
+            }
+        }
+        ++rank;
+    }
+    return rank;
+}
+
+static std::vector<uint64_t> r5_folded_t5_col(uint64_t loc, uint32_t R_full, uint32_t R_send, const std::vector<uint8_t>* opt_row_mask = nullptr) {
+    const uint32_t words = (R_send + 63u) / 64u;
+    std::vector<uint64_t> v(words, 0ULL);
+    uint32_t s_row = 0u;
+    uint8_t offs[11] = {}, bins4[4] = {};
+    ocelot::v2_t5_hash_w96(loc, R_full, s_row, offs, bins4);
+    for (uint32_t t = 0u; t < 11u; ++t) {
+        const uint32_t rf = (s_row + offs[t]) % R_full;
+        const uint32_t rs = ocelot::v2_t5_band_fold_row(rf, R_full, R_send);
+        if (!opt_row_mask || (*opt_row_mask)[rs] != 0u) {
+            v[rs >> 6u] ^= (1ULL << (rs & 63u));
+        }
+    }
+    return v;
+}
+
+static void r5_sort_lex(uint8_t* buf, size_t n, uint32_t kb) {
+    if (n <= 1u) return;
+    std::vector<uint8_t> tmp(n * kb);
+    std::vector<size_t> idx(n);
+    for (size_t i = 0u; i < n; ++i) idx[i] = i;
+    std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
+        return std::memcmp(buf + a * kb, buf + b * kb, kb) < 0;
+    });
+    for (size_t i = 0u; i < n; ++i) std::memcpy(tmp.data() + i * kb, buf + idx[i] * kb, kb);
+    std::memcpy(buf, tmp.data(), n * kb);
+}
+
+static void r5_assert_rejected_zero_mutation(ocelot_v2_decoder_t* dec, uint32_t kb) {
+    size_t sr = static_cast<size_t>(-17), sl = static_cast<size_t>(-29);
+    TCHECK(ocelot_v2_decoder_diff_counts(dec, &sr, &sl) == OCELOT_BAD_STATE);
+    TCHECK(sr == static_cast<size_t>(-17) && sl == static_cast<size_t>(-29));
+    std::vector<uint8_t> cr(2u * kb, 0xC3u), cl(2u * kb, 0x3Cu);
+    TCHECK(ocelot_v2_decoder_extract_diff(dec, cr.data(), 2u, cl.data(), 2u) == OCELOT_BAD_STATE);
+    for (size_t i = 0u; i < 2u * kb; ++i) {
+        TCHECK(cr[i] == 0xC3u && cl[i] == 0x3Cu);
+    }
+}
+
+static ocelot_status_t r5_run_v2_exchange(
+    const ocelot_v2_config_t& cfg,
+    const uint8_t* rem_keys, size_t n_rem,
+    const uint8_t* loc_keys, size_t n_loc,
+    R5LookupCtx* opt_cb,
+    std::vector<uint8_t>& out_rem_bytes, size_t& out_rn,
+    std::vector<uint8_t>& out_loc_bytes, size_t& out_ln,
+    uint8_t* opt_out_f1_hdr = nullptr,
+    ocelot_v2_wire_req_t* opt_out_req = nullptr,
+    std::vector<uint8_t>* opt_out_f1_raw = nullptr)
+{
+    size_t ews = 0u, dws = 0u, fb = 0u, f1_len = 0u, req_len = 0u, f2_len = 0u;
+    TCHECK(ocelot_v2_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+    TCHECK(ocelot_v2_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+    TCHECK(ocelot_v2_frame_bytes_bound(&cfg, &fb) == OCELOT_OK);
+    AlignedBuf ea(ews), da(dws);
+    std::vector<uint8_t> f1(fb), f2(fb);
+    uint8_t req_buf[64] = {};
+    ocelot_v2_encoder_t* enc = nullptr;
+    ocelot_v2_decoder_t* dec = nullptr;
+    TCHECK(ocelot_v2_encoder_init(&cfg, ea.ptr, ea.len, &enc) == OCELOT_OK);
+    TCHECK(ocelot_v2_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
+    if (opt_cb) {
+        TCHECK(ocelot_v2_decoder_set_lookup(dec, r5_t5c_lookup_cb, opt_cb) == OCELOT_OK);
+    }
+    if (n_rem > 0u) TCHECK(ocelot_v2_encoder_ingest_batch(enc, rem_keys, n_rem) == OCELOT_OK);
+    if (n_loc > 0u) TCHECK(ocelot_v2_decoder_ingest_local_batch(dec, loc_keys, n_loc) == OCELOT_OK);
+    TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1.data(), fb, &f1_len) == OCELOT_OK);
+    if (opt_out_f1_hdr && f1_len >= 48u) std::memcpy(opt_out_f1_hdr, f1.data(), 48u);
+    if (opt_out_f1_raw) opt_out_f1_raw->assign(f1.data(), f1.data() + f1_len);
+
+    const bool two_fl = ((cfg.flags & OCELOT_V2_FLAG_TWO_FLIGHT) != 0u);
+    ocelot_status_t st = two_fl
+        ? ocelot_v2_decoder_process_frame(dec, f1.data(), f1_len, req_buf, sizeof(req_buf), &req_len)
+        : ocelot_v2_decoder_process_frame(dec, f1.data(), f1_len, nullptr, 0u, nullptr);
+    if (two_fl && st == OCELOT_NEED_MORE && req_len > 0u) {
+        TCHECK(req_len == 16u);
+        if (opt_out_req) {
+            std::memset(opt_out_req, 0, sizeof(*opt_out_req));
+            std::memcpy(&opt_out_req->magic, req_buf + 0u, 4u);
+            opt_out_req->profile_id = req_buf[4u];
+            opt_out_req->req_flags  = req_buf[5u];
+            std::memcpy(&opt_out_req->aux_u16, req_buf + 6u, 2u);
+            std::memcpy(&opt_out_req->req_param_u32, req_buf + 8u, 4u);
+            std::memcpy(&opt_out_req->req_mac32, req_buf + 12u, 4u);
+        }
+        TCHECK(ocelot_v2_encoder_respond(enc, req_buf, req_len, f2.data(), fb, &f2_len) == OCELOT_OK);
+        st = ocelot_v2_decoder_process_frame(dec, f2.data(), f2_len, nullptr, 0u, nullptr);
+    }
+    if (st == OCELOT_OK) {
+        TCHECK(ocelot_v2_decoder_diff_counts(dec, &out_rn, &out_ln) == OCELOT_OK);
+        out_rem_bytes.resize((out_rn > 0u ? out_rn : 1u) * cfg.key_bytes);
+        out_loc_bytes.resize((out_ln > 0u ? out_ln : 1u) * cfg.key_bytes);
+        TCHECK(ocelot_v2_decoder_extract_diff(
+            dec, out_rem_bytes.data(), out_rn, out_loc_bytes.data(), out_ln) == OCELOT_OK);
+    } else {
+        r5_assert_rejected_zero_mutation(dec, cfg.key_bytes);
+    }
+    return st;
+}
+
+static void test_ocelot_v2_r5_closure_regressions() {
+    const uint64_t heap_before = g_hot_heap_violations.load(std::memory_order_relaxed);
+    std::vector<ocelot_isa_t> live_isas;
+    {
+        const ocelot_isa_t cands[] = {
+            OCELOT_ISA_SCALAR, OCELOT_ISA_SSSE3, OCELOT_ISA_AVX2,
+            OCELOT_ISA_AVX2_GFNI, OCELOT_ISA_AVX512, OCELOT_ISA_AVX512_GFNI_VAES,
+            OCELOT_ISA_NEON_V80, OCELOT_ISA_NEON_PMULL, OCELOT_ISA_WASM_SIMD128
+        };
+        for (ocelot_isa_t cand : cands) {
+            ocelot_isa_t act = OCELOT_ISA_AUTO;
+            if (ocelot_active_isa(cand, &act) == OCELOT_OK && act == cand) {
+                live_isas.push_back(cand);
+            }
+        }
+        TCHECK(!live_isas.empty());
+    }
+
+    /* ----------------------------------------------------------------------
+     * 1. R4-P0-01: All 4 T5C zero-anchor families (C6, C8a, C10, C8b) fail closed
+     *    with 0 mutation across both modes & backends (with & without extras),
+     *    while non-zero-anchor {0, 1, 2, 3} solves cleanly across all splits!
+     * ---------------------------------------------------------------------- */
+    {
+        const std::vector<uint64_t> C6  = {0, 1, 16, 23, 27, 29};
+        const std::vector<uint64_t> C8a = {0, 1, 2, 3, 4, 5, 6, 7};
+        const std::vector<uint64_t> C10 = {2, 3, 4, 5, 6, 7, 16, 23, 27, 29};
+        const std::vector<uint64_t> C8b = {8, 9, 10, 11, 12, 13, 14, 15};
+
+        struct ZeroCase { const std::vector<uint64_t>* fam; uint32_t nr; uint32_t nl; };
+        const ZeroCase zcases[] = {
+            {&C6,  0u, 6u}, {&C6,  1u, 5u}, {&C6,  2u, 4u},
+            {&C8a, 0u, 8u}, {&C8a, 1u, 7u}, {&C8a, 2u, 6u},
+            {&C10, 2u, 8u},
+            {&C8b, 2u, 6u},
+        };
+        const uint64_t h0_col = 0x7777000011112222ULL;
+
+        /* Verify serialized 96 B anchor actually has S_1 == (0,0,0) and S_3 == (0,0,0) on all 4 families! */
+        for (const std::vector<uint64_t>* fam : {&C6, &C8a, &C10, &C8b}) {
+            ocelot_v2_config_t acfg{};
+            TCHECK(ocelot_v2_config_init(&acfg, sizeof(acfg)) == OCELOT_OK);
+            acfg.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
+            acfg.key_bytes = 32u;
+            acfg.max_keys = 32u;
+            acfg.max_diff = 16u;
+            size_t ews = 0u, fb = 0u, fl = 0u;
+            TCHECK(ocelot_v2_encoder_workspace_bytes(&acfg, &ews) == OCELOT_OK);
+            TCHECK(ocelot_v2_frame_bytes_bound(&acfg, &fb) == OCELOT_OK);
+            AlignedBuf ea(ews);
+            std::vector<uint8_t> frm(fb, 0u), ks(fam->size() * 32u, 0u);
+            for (size_t i = 0u; i < fam->size(); ++i) {
+                const uint64_t v0 = (*fam)[i];
+                std::memcpy(ks.data() + i * 32u, &h0_col, 8u);
+                std::memcpy(ks.data() + i * 32u + 8u, &v0, 8u);
+            }
+            ocelot_v2_encoder_t* enc = nullptr;
+            TCHECK(ocelot_v2_encoder_init(&acfg, ea.ptr, ea.len, &enc) == OCELOT_OK);
+            TCHECK(ocelot_v2_encoder_ingest_batch(enc, ks.data(), fam->size()) == OCELOT_OK);
+            TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, frm.data(), fb, &fl) == OCELOT_OK);
+            TCHECK(fl >= 144u);
+            for (size_t bi = 48u; bi < 144u; ++bi) {
+                TCHECK(frm[bi] == 0u); /* S_1, S_3, H_1, H_3 all vanish identically! */
+            }
+        }
+
+        for (const auto& zc : zcases) {
+            for (uint32_t n_ext : {0u, 3u}) {
+                std::vector<uint8_t> rem_k((zc.nr + n_ext) * 32u, 0u);
+                std::vector<uint8_t> loc_k((zc.nl + n_ext) * 32u, 0u);
+                for (uint32_t i = 0u; i < zc.nr; ++i) {
+                    const uint64_t v0 = (*zc.fam)[i];
+                    std::memcpy(rem_k.data() + i * 32u, &h0_col, 8u);
+                    std::memcpy(rem_k.data() + i * 32u + 8u, &v0, 8u);
+                }
+                for (uint32_t i = 0u; i < zc.nl; ++i) {
+                    const uint64_t v0 = (*zc.fam)[zc.nr + i];
+                    std::memcpy(loc_k.data() + i * 32u, &h0_col, 8u);
+                    std::memcpy(loc_k.data() + i * 32u + 8u, &v0, 8u);
+                }
+                for (uint32_t e = 0u; e < n_ext; ++e) {
+                    const uint64_t hr = 0xAA0000ULL + e, vr = 0x1100ULL + e;
+                    const uint64_t hl = 0xBB0000ULL + e, vl = 0x2200ULL + e;
+                    std::memcpy(rem_k.data() + (zc.nr + e) * 32u, &hr, 8u);
+                    std::memcpy(rem_k.data() + (zc.nr + e) * 32u + 8u, &vr, 8u);
+                    std::memcpy(loc_k.data() + (zc.nl + e) * 32u, &hl, 8u);
+                    std::memcpy(loc_k.data() + (zc.nl + e) * 32u + 8u, &vl, 8u);
+                }
+                for (uint32_t two_fl : {0u, 1u}) {
+                    for (uint32_t use_cb : {0u, 1u}) {
+                        ocelot_v2_config_t cfg{};
+                        TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+                        cfg.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
+                        cfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+                        cfg.key_bytes = 32u;
+                        cfg.max_keys = use_cb ? 0u : 128u;
+                        cfg.max_diff = 32u;
+                        cfg.session_id[0] = 0xA1u;
+                        R5LookupCtx db{loc_k.data(), zc.nl + n_ext, 0u, 0ULL};
+                        std::vector<uint8_t> gr, gl;
+                        size_t rn = 0u, ln = 0u;
+                        const ocelot_status_t st = r5_run_v2_exchange(
+                            cfg, rem_k.data(), zc.nr + n_ext, loc_k.data(), zc.nl + n_ext,
+                            use_cb ? &db : nullptr, gr, rn, gl, ln);
+                        TCHECK(st == (two_fl ? OCELOT_STALLED : OCELOT_NEED_MORE));
+                    }
+                }
+            }
+        }
+
+        /* Positive control: {0, 1, 2, 3} has S_1 == 0, S_3 != 0 -> MUST solve across (0,4), (1,3), (2,2)! */
+        const uint64_t pos4[4] = {0ULL, 1ULL, 2ULL, 3ULL};
+        for (uint32_t nr : {0u, 1u, 2u}) {
+            const uint32_t nl = 4u - nr;
+            std::vector<uint8_t> rem_k(nr * 32u, 0u), loc_k(nl * 32u, 0u);
+            for (uint32_t i = 0u; i < nr; ++i) {
+                std::memcpy(rem_k.data() + i * 32u, &h0_col, 8u);
+                std::memcpy(rem_k.data() + i * 32u + 8u, &pos4[i], 8u);
+            }
+            for (uint32_t i = 0u; i < nl; ++i) {
+                std::memcpy(loc_k.data() + i * 32u, &h0_col, 8u);
+                std::memcpy(loc_k.data() + i * 32u + 8u, &pos4[nr + i], 8u);
+            }
+            std::vector<uint8_t> exp_r = rem_k, exp_l = loc_k;
+            r5_sort_lex(exp_r.data(), nr, 32u);
+            r5_sort_lex(exp_l.data(), nl, 32u);
+            for (uint32_t two_fl : {0u, 1u}) {
+                for (uint32_t use_cb : {0u, 1u}) {
+                    ocelot_v2_config_t cfg{};
+                    TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+                    cfg.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
+                    cfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+                    cfg.key_bytes = 32u;
+                    cfg.max_keys = use_cb ? 0u : 128u;
+                    cfg.max_diff = 32u;
+                    cfg.session_id[0] = 0xA2u;
+                    R5LookupCtx db{loc_k.data(), nl, 0u, 0ULL};
+                    std::vector<uint8_t> gr, gl;
+                    size_t rn = 0u, ln = 0u;
+                    TCHECK(r5_run_v2_exchange(
+                        cfg, rem_k.data(), nr, loc_k.data(), nl,
+                        use_cb ? &db : nullptr, gr, rn, gl, ln) == OCELOT_OK);
+                    TCHECK(rn == nr && ln == nl);
+                    if (nr > 0u) TCHECK(std::memcmp(gr.data(), exp_r.data(), nr * 32u) == 0);
+                    if (nl > 0u) TCHECK(std::memcmp(gl.data(), exp_l.data(), nl * 32u) == 0);
+                }
+            }
+        }
+    }
+
+    /* ----------------------------------------------------------------------
+     * 2. R4-P0-02: Non-multiple-of-16 1-RTT folding (max_diff = 28 -> 64->56, plus 27, 29, 36)
+     *    with 24 unrelated remote extras across all 4 collision shapes (1,1), (2,0), (0,2), (2,2)!
+     * ---------------------------------------------------------------------- */
+    {
+        const struct { uint32_t nr; uint32_t nl; uint64_t sufs[4]; } shapes[4] = {
+            {1u, 1u, {0x11ULL, 0x22ULL, 0ULL, 0ULL}},
+            {2u, 0u, {0x11ULL, 0x22ULL, 0ULL, 0ULL}},
+            {0u, 2u, {0x11ULL, 0x22ULL, 0ULL, 0ULL}},
+            {2u, 2u, {0ULL, 1ULL, 2ULL, 3ULL}}, /* zero-projection S_1 == 0, S_3 != 0! */
+        };
+        for (uint32_t md : {27u, 28u, 29u, 36u}) {
+            for (const auto& sh : shapes) {
+                if (24u + sh.nr + sh.nl > md) continue;
+                std::vector<uint8_t> rem_k((24u + sh.nr) * 32u, 0u);
+                std::vector<uint8_t> loc_k(sh.nl * 32u, 0u);
+                for (uint32_t i = 0u; i < 24u; ++i) {
+                    const uint64_t h0 = 5000ULL + i, v0 = 101ULL + i;
+                    std::memcpy(rem_k.data() + i * 32u, &h0, 8u);
+                    std::memcpy(rem_k.data() + i * 32u + 8u, &v0, 8u);
+                }
+                const uint64_t h0_hid = 0x42420099ULL;
+                for (uint32_t i = 0u; i < sh.nr; ++i) {
+                    std::memcpy(rem_k.data() + (24u + i) * 32u, &h0_hid, 8u);
+                    std::memcpy(rem_k.data() + (24u + i) * 32u + 8u, &sh.sufs[i], 8u);
+                }
+                for (uint32_t i = 0u; i < sh.nl; ++i) {
+                    std::memcpy(loc_k.data() + i * 32u, &h0_hid, 8u);
+                    std::memcpy(loc_k.data() + i * 32u + 8u, &sh.sufs[sh.nr + i], 8u);
+                }
+                std::vector<uint8_t> exp_r = rem_k, exp_l = loc_k;
+                r5_sort_lex(exp_r.data(), 24u + sh.nr, 32u);
+                r5_sort_lex(exp_l.data(), sh.nl, 32u);
+
+                for (ocelot_isa_t isa : live_isas) {
+                    for (uint32_t use_cb : {0u, 1u}) {
+                        ocelot_v2_config_t cfg{};
+                        TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+                        cfg.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
+                        cfg.isa_override = static_cast<uint32_t>(isa);
+                        cfg.key_bytes = 32u;
+                        cfg.max_keys = use_cb ? 0u : 128u;
+                        cfg.max_diff = md;
+                        cfg.session_id[0] = 0xA8u;
+                        R5LookupCtx db{loc_k.data(), sh.nl, 0u, 0ULL};
+                        std::vector<uint8_t> gr, gl;
+                        size_t rn = 0u, ln = 0u;
+                        uint8_t f1_hdr[48] = {};
+                        TCHECK(r5_run_v2_exchange(
+                            cfg, rem_k.data(), 24u + sh.nr, loc_k.data(), sh.nl,
+                            use_cb ? &db : nullptr, gr, rn, gl, ln, f1_hdr) == OCELOT_OK);
+                        if (md == 28u) {
+                            uint32_t R_full_wire = 0u, R_send_plan = 0u, H_send_plan = 0u;
+                            std::memcpy(&R_full_wire, f1_hdr + 8u, 4u);
+                            ocelot::v2_t5_plan_exact_band(28u, R_full_wire, R_send_plan, H_send_plan);
+                            TCHECK(R_full_wire == 64u && R_send_plan == 56u && (R_send_plan & 15u) == 8u);
+                        }
+                        TCHECK(rn == 24u + sh.nr && ln == sh.nl);
+                        TCHECK(std::memcmp(gr.data(), exp_r.data(), (24u + sh.nr) * 32u) == 0);
+                        if (sh.nl > 0u) TCHECK(std::memcmp(gl.data(), exp_l.data(), sh.nl * 32u) == 0);
+                    }
+                }
+            }
+        }
+    }
+
+    /* ----------------------------------------------------------------------
+     * 3. R4-P0-03: Exact session 0x90 suffix (0x57687f10501fdd75, 0xc336b71089a471a3, 0)
+     *    vanishing at residue q = 0: certify pre/post-mask ranks at 24 (24->25), 30 (30->31),
+     *    and 980 (980->981 original vs 960->960 good-row -> fail closed + fresh session 0x91 OK)!
+     * ---------------------------------------------------------------------- */
+    {
+        uint8_t sid90[16] = {};
+        sid90[0] = 0x90u;
+        uint64_t ks90 = 0ULL;
+        uint8_t exp0[32] = {};
+        ocelot::OcelotV2PrpCtx prp90{};
+        ocelot::ocelot_v2_prp_ctx_init(&prp90, &ks90, sid90, exp0, 0u);
+
+        const ocelot::V2Pay24 target_suf{{0x57687f10501fdd75ULL, 0xc336b71089a471a3ULL, 0ULL, 0ULL}};
+        uint32_t good_q_mask = 0u;
+        const uint64_t a1 = ocelot::v2_mix64(ks90 ^ 0x243F6A8885A308D3ULL) | 1ULL;
+        const uint64_t a2 = ocelot::v2_mix64(ks90 ^ 0x13198A2E03707344ULL) | 1ULL;
+        const uint64_t a3 = ocelot::v2_mix64(ks90 ^ 0xA4093822299F31D0ULL) | 1ULL;
+        for (uint32_t q = 0u; q < 16u; ++q) {
+            const uint64_t g  = static_cast<uint64_t>(q + 1u);
+            const uint64_t g2 = ocelot::gf64_sq(g);
+            const uint64_t ph = ocelot::gf64_mul(a1, target_suf.w[0]) ^
+                                ocelot::gf64_mul(g, ocelot::gf64_mul(a2, target_suf.w[1])) ^
+                                ocelot::gf64_mul(g2, ocelot::gf64_mul(a3, target_suf.w[2]));
+            if (ph != 0ULL) good_q_mask |= (1u << q);
+        }
+        /* Confirm residue q == 0 vanishes identically under session 0x90 while q = 1..15 are non-zero! */
+        TCHECK(good_q_mask == 0xFFFEu);
+
+        const uint64_t h0_hid = 42ULL;
+        for (uint32_t n_ext : {24u, 30u, 980u}) {
+            const uint32_t md = (n_ext == 980u) ? 1000u : 48u;
+            const uint32_t R_full = (n_ext == 980u) ? 1024u : 76u;
+            const uint32_t R_send = R_full;
+
+            /* Certify original vs masked binary ranks BEFORE decoding */
+            std::vector<uint8_t> act_mask(R_send, 0u);
+            for (uint32_t r = 0u; r < R_send; ++r) {
+                const bool pure = ((R_send & 15u) == 0u) || (r + R_send >= R_full);
+                if (pure && ((good_q_mask >> (r & 15u)) & 1u) != 0u) act_mask[r] = 1u;
+            }
+            std::vector<std::vector<uint64_t>> cols_orig, cols_act;
+            cols_orig.reserve(n_ext + 1u);
+            cols_act.reserve(n_ext + 1u);
+            for (uint32_t i = 0u; i < n_ext; ++i) {
+                cols_orig.push_back(r5_folded_t5_col(1000ULL + i, R_full, R_send, nullptr));
+                cols_act.push_back(r5_folded_t5_col(1000ULL + i, R_full, R_send, &act_mask));
+            }
+            const uint32_t rk_orig_vis = r5_f2_col_rank(cols_orig, R_send);
+            const uint32_t rk_act_vis  = r5_f2_col_rank(cols_act, R_send);
+            cols_orig.push_back(r5_folded_t5_col(h0_hid, R_full, R_send, nullptr));
+            cols_act.push_back(r5_folded_t5_col(h0_hid, R_full, R_send, &act_mask));
+            const uint32_t rk_orig_aug = r5_f2_col_rank(cols_orig, R_send);
+            const uint32_t rk_act_aug  = r5_f2_col_rank(cols_act, R_send);
+
+            if (n_ext == 24u || n_ext == 30u) {
+                TCHECK(rk_orig_vis == n_ext && rk_orig_aug == n_ext + 1u);
+                TCHECK(rk_act_vis == n_ext && rk_act_aug == n_ext + 1u);
+            } else {
+                TCHECK(rk_orig_vis == 980u && rk_orig_aug == 981u);
+                TCHECK(rk_act_vis == 960u && rk_act_aug == 960u);
+            }
+
+            /* All 4 shapes preserving aggregate suffix == target_suf! */
+            const struct { uint32_t nr; uint32_t nl; uint64_t w0[4]; uint64_t w1[4]; } shapes4[4] = {
+                {1u, 1u, {target_suf.w[0], 0ULL, 0ULL, 0ULL}, {target_suf.w[1], 0ULL, 0ULL, 0ULL}},
+                {2u, 0u, {0ULL, target_suf.w[0], 0ULL, 0ULL}, {0ULL, target_suf.w[1], 0ULL, 0ULL}},
+                {0u, 2u, {0ULL, target_suf.w[0], 0ULL, 0ULL}, {0ULL, target_suf.w[1], 0ULL, 0ULL}},
+                {2u, 2u, {1ULL, 2ULL, 3ULL, target_suf.w[0]}, {0ULL, 0ULL, 0ULL, target_suf.w[1]}}, /* 1^2^3 == 0 -> XOR == target_suf! */
+            };
+            for (const auto& sh : shapes4) {
+                if (n_ext == 980u && !(sh.nr == 1u && sh.nl == 1u)) continue; /* keep 980-col test fast while covering both modes/backends */
+                std::vector<uint8_t> rem_k((n_ext + sh.nr) * 32u, 0u);
+                std::vector<uint8_t> loc_k(sh.nl * 32u, 0u);
+                for (uint32_t i = 0u; i < n_ext; ++i) {
+                    const uint64_t w0 = 1000ULL + i, w1 = 17ULL + i, w2 = 34ULL, w3 = 51ULL;
+                    std::memcpy(rem_k.data() + i * 32u + 0u,  &w0, 8u);
+                    std::memcpy(rem_k.data() + i * 32u + 8u,  &w1, 8u);
+                    std::memcpy(rem_k.data() + i * 32u + 16u, &w2, 8u);
+                    std::memcpy(rem_k.data() + i * 32u + 24u, &w3, 8u);
+                }
+                for (uint32_t i = 0u; i < sh.nr; ++i) {
+                    std::memcpy(rem_k.data() + (n_ext + i) * 32u + 0u,  &h0_hid, 8u);
+                    std::memcpy(rem_k.data() + (n_ext + i) * 32u + 8u,  &sh.w0[i], 8u);
+                    std::memcpy(rem_k.data() + (n_ext + i) * 32u + 16u, &sh.w1[i], 8u);
+                }
+                for (uint32_t i = 0u; i < sh.nl; ++i) {
+                    std::memcpy(loc_k.data() + i * 32u + 0u,  &h0_hid, 8u);
+                    std::memcpy(loc_k.data() + i * 32u + 8u,  &sh.w0[sh.nr + i], 8u);
+                    std::memcpy(loc_k.data() + i * 32u + 16u, &sh.w1[sh.nr + i], 8u);
+                }
+                std::vector<uint8_t> exp_r = rem_k, exp_l = loc_k;
+                r5_sort_lex(exp_r.data(), n_ext + sh.nr, 32u);
+                r5_sort_lex(exp_l.data(), sh.nl, 32u);
+
+                for (uint32_t two_fl : {0u, 1u}) {
+                    for (uint32_t use_cb : {0u, 1u}) {
+                        ocelot_v2_config_t cfg{};
+                        TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+                        cfg.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
+                        cfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+                        cfg.key_bytes = 32u;
+                        cfg.max_keys = use_cb ? 0u : 1024u;
+                        /* In small 1024-row regime (max_diff = 996 in BOTH 1-RTT & 2-Flight), 980 extras leaves 960 usable rows! */
+                        cfg.max_diff = (n_ext == 980u) ? 996u : md;
+                        cfg.session_id[0] = 0x90u;
+                        R5LookupCtx db{loc_k.data(), sh.nl, 0u, 0ULL};
+                        std::vector<uint8_t> gr, gl;
+                        size_t rn = 0u, ln = 0u;
+                        const ocelot_status_t st = r5_run_v2_exchange(
+                            cfg, rem_k.data(), n_ext + sh.nr, loc_k.data(), sh.nl,
+                            use_cb ? &db : nullptr, gr, rn, gl, ln);
+                        if (n_ext < 960u) {
+                            TCHECK(st == OCELOT_OK && rn == n_ext + sh.nr && ln == sh.nl);
+                            TCHECK(std::memcmp(gr.data(), exp_r.data(), (n_ext + sh.nr) * 32u) == 0);
+                            if (sh.nl > 0u) TCHECK(std::memcmp(gl.data(), exp_l.data(), sh.nl * 32u) == 0);
+                        } else {
+                            TCHECK(st == OCELOT_STALLED || (!two_fl && st == OCELOT_NEED_MORE));
+                            if (!two_fl) {
+                                /* Residue-aligned 10K 1-RTT tier (max_diff = 1100 -> R_send = 1200, 1200 % 16 == 0 -> 1125 usable rows > 980) solves 0x90! */
+                                ocelot_v2_config_t cfg10k = cfg;
+                                cfg10k.max_diff = 1950u; /* R_send = 2160 = 16 * 135 | 10800 */
+                                TCHECK(r5_run_v2_exchange(
+                                    cfg10k, rem_k.data(), n_ext + sh.nr, loc_k.data(), sh.nl,
+                                    use_cb ? &db : nullptr, gr, rn, gl, ln) == OCELOT_OK);
+                                TCHECK(rn == n_ext + sh.nr && ln == sh.nl);
+                            }
+                            /* Fresh session_id (0x91 -> good_q_mask == 0xFFFF, 1024 usable rows > 980) ALSO recovers OCELOT_OK at max_diff = 996! */
+                            cfg.session_id[0] = 0x91u;
+                            TCHECK(r5_run_v2_exchange(
+                                cfg, rem_k.data(), n_ext + sh.nr, loc_k.data(), sh.nl,
+                                use_cb ? &db : nullptr, gr, rn, gl, ln) == OCELOT_OK);
+                            TCHECK(rn == n_ext + sh.nr && ln == sh.nl);
+                            TCHECK(std::memcmp(gr.data(), exp_r.data(), (n_ext + sh.nr) * 32u) == 0);
+                            TCHECK(std::memcmp(gl.data(), exp_l.data(), sh.nl * 32u) == 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* ----------------------------------------------------------------------
+     * 4. R4-P0-04 & R4-P1-08: Mode-accurate start==0 ordinary (max_off <= 126) &
+     *    restricted (max_off <= 84) 109/110/111 systems + 151 (R=192) + 64 (R=92):
+     *    T3 recovers ALL restricted 109/110/111 systems via 18-bit F_2 heavy expansion,
+     *    while T5A/T5C recover ordinary 109/110/111 and fail closed on restricted 109/110/111!
+     * ---------------------------------------------------------------------- */
+    {
+        const uint32_t kProfs[3] = {
+            OCELOT_V2_PROFILE_T3_INDEXED46,
+            OCELOT_V2_PROFILE_T5A_CYCLIC32,
+            OCELOT_V2_PROFILE_T5C_LOOKUP32,
+        };
+        for (uint32_t prof : kProfs) {
+            const uint32_t kb = (prof == OCELOT_V2_PROFILE_T3_INDEXED46) ? 8u : 32u;
+            for (uint32_t two_fl : {0u, 1u}) {
+                ocelot_v2_config_t cfg{};
+                TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+                cfg.profile = prof;
+                cfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+                cfg.key_bytes = kb;
+                cfg.max_keys = (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32) ? 0u : 256u;
+                cfg.max_diff = 128u;
+                cfg.session_id[0] = 0xC4u;
+
+                uint64_t ks0 = 0ULL;
+                uint8_t exp0[32] = {};
+                ocelot::OcelotV2PrpCtx prp{};
+                ocelot::ocelot_v2_prp_ctx_init(&prp, &ks0, cfg.session_id, exp0, 0u);
+                const uint32_t R_mode = two_fl ? 1024u : 156u;
+
+                auto collect_start0 = [&](uint32_t want_n, uint8_t max_off_cap, uint32_t R_geom) {
+                    std::vector<uint8_t> out(want_n * kb, 0u);
+                    uint32_t got = 0u;
+                    for (uint64_t cand = 1ULL; got < want_n; ++cand) {
+                        const uint64_t mix_c = ocelot::v2_mix64(cand * 0x9E3779B97F4A7C15ULL);
+                        uint32_t s_row = 1u;
+                        uint8_t offs[11] = {}, bins4[4] = {};
+                        if (prof == OCELOT_V2_PROFILE_T3_INDEXED46) {
+                            const uint64_t raw46 = (mix_c & ((1ULL << 45u) - 1ULL)) | (static_cast<uint64_t>(got + 1u) << 33u);
+                            const uint64_t loc46 = (raw46 << 1u) | 1ULL;
+                            ocelot::v2_t5_hash_w96(loc46, R_geom, s_row, offs, bins4);
+                            if (s_row != 0u || offs[10] > max_off_cap) continue;
+                            const uint32_t pay18 = 1u + ((got * 73u + 19u) & 0x3FFFEu);
+                            const uint64_t kv = r5_inv_t3_key(ks0, loc46, pay18);
+                            std::memcpy(out.data() + got * 8u, &kv, 8u);
+                            ++got;
+                        } else if (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32) {
+                            uint8_t k32[32] = {};
+                            const uint64_t w0 = mix_c;
+                            const uint64_t w1 = 0x10001ULL + got * 29ULL;
+                            const uint64_t w2 = 0x20003ULL + got * 31ULL;
+                            std::memcpy(k32 + 0u, &w0, 8u);
+                            std::memcpy(k32 + 8u, &w1, 8u);
+                            std::memcpy(k32 + 16u, &w2, 8u);
+                            uint8_t h0_le[8] = {};
+                            uint64_t dlo = 0ULL, dhi = 0ULL; uint32_t dg = 0u;
+                            ocelot::ocelot_get_kernels_scalar()->v2_feistel_vtc_batch(
+                                &prp, k32, 1u, ocelot::OCELOT_V2_PRP_KEY32_WHITEN, h0_le, &dlo, &dhi, &dg, 1);
+                            uint64_t h0_w = 0ULL;
+                            std::memcpy(&h0_w, h0_le, 8u);
+                            ocelot::v2_t5_hash_w96(h0_w, R_geom, s_row, offs, bins4);
+                            if (s_row != 0u || offs[10] > max_off_cap) continue;
+                            std::memcpy(out.data() + got * 32u, k32, 32u);
+                            ++got;
+                        } else {
+                            const uint64_t h0 = (mix_c & ~0xFFFULL) | (got + 1u);
+                            ocelot::v2_t5_hash_w96(h0, R_geom, s_row, offs, bins4);
+                            if (s_row != 0u || offs[10] > max_off_cap) continue;
+                            const uint64_t v0 = 0x5001ULL + got * 17ULL;
+                            const uint64_t v1 = 0x9003ULL + got * 23ULL;
+                            std::memcpy(out.data() + got * 32u + 0u, &h0, 8u);
+                            std::memcpy(out.data() + got * 32u + 8u, &v0, 8u);
+                            std::memcpy(out.data() + got * 32u + 16u, &v1, 8u);
+                            ++got;
+                        }
+                    }
+                    return out;
+                };
+
+                const std::vector<uint8_t> ord111 = collect_start0(111u, 126u, R_mode);
+                const std::vector<uint8_t> rst111 = collect_start0(111u, 84u,  R_mode);
+
+                for (uint32_t n_unk : {109u, 110u, 111u}) {
+                    /* Ordinary start==0 (max_off <= 126) MUST succeed across T3, T5A, T5C in both modes! */
+                    std::vector<uint8_t> exp_ord(ord111.begin(), ord111.begin() + n_unk * kb);
+                    r5_sort_lex(exp_ord.data(), n_unk, kb);
+                    std::vector<uint8_t> gr, gl;
+                    size_t rn = 0u, ln = 0u;
+                    TCHECK(r5_run_v2_exchange(cfg, ord111.data(), n_unk, nullptr, 0u, nullptr, gr, rn, gl, ln) == OCELOT_OK);
+                    TCHECK(rn == n_unk && ln == 0u && std::memcmp(gr.data(), exp_ord.data(), n_unk * kb) == 0);
+
+                    /* Restricted start==0 (max_off <= 84 -> ribbon rank <= 84, nu >= 25):
+                     *   T3 MUST solve to OCELOT_OK via 18-bit F_2 expanded solver (nu <= 80)!
+                     *   T5A/T5C fail closed with 0 mutation (combined scalar rank <= 108 < 109)! */
+                    std::vector<uint8_t> exp_rst(rst111.begin(), rst111.begin() + n_unk * kb);
+                    r5_sort_lex(exp_rst.data(), n_unk, kb);
+                    const ocelot_status_t rst_st = r5_run_v2_exchange(
+                        cfg, rst111.data(), n_unk, nullptr, 0u, nullptr, gr, rn, gl, ln);
+                    if (prof == OCELOT_V2_PROFILE_T3_INDEXED46) {
+                        TCHECK(rst_st == OCELOT_OK && rn == n_unk && ln == 0u);
+                        TCHECK(std::memcmp(gr.data(), exp_rst.data(), n_unk * kb) == 0);
+                    } else {
+                        TCHECK(rst_st == OCELOT_STALLED);
+                        if (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32) {
+                            /* Fresh session_id remaps whitened h0 across all rows -> OCELOT_OK! */
+                            ocelot_v2_config_t fresh = cfg;
+                            fresh.session_id[0] = 0xC5u;
+                            TCHECK(r5_run_v2_exchange(fresh, rst111.data(), n_unk, nullptr, 0u, nullptr, gr, rn, gl, ln) == OCELOT_OK);
+                            TCHECK(rn == n_unk && ln == 0u && std::memcmp(gr.data(), exp_rst.data(), n_unk * kb) == 0);
+                        }
+                    }
+                }
+
+                /* Also test 151 common-start (max_diff = 160 1-RTT -> combined scalar rank 150 < 151)
+                 * and 64 common-start at R_full = 92 (max_diff = 64 1-RTT -> combined scalar rank 62 < 64)
+                 * using the exact initialized encoder R_full! */
+                if (!two_fl) {
+                    auto query_small_R = [&](const ocelot_v2_config_t& qc) -> uint32_t {
+                        size_t qews = 0u;
+                        TCHECK(ocelot_v2_encoder_workspace_bytes(&qc, &qews) == OCELOT_OK);
+                        AlignedBuf qea(qews);
+                        ocelot_v2_encoder_t* qenc = nullptr;
+                        TCHECK(ocelot_v2_encoder_init(&qc, qea.ptr, qea.len, &qenc) == OCELOT_OK);
+                        return (prof == OCELOT_V2_PROFILE_T3_INDEXED46) ? qenc->t3_small.R_pay : qenc->t5_small.R_band;
+                    };
+
+                    ocelot_v2_config_t cfg160 = cfg;
+                    cfg160.max_diff = 160u;
+                    const uint32_t R160 = query_small_R(cfg160);
+                    const std::vector<uint8_t> ord151 = collect_start0(151u, 126u, R160);
+                    std::vector<uint8_t> gr, gl;
+                    size_t rn = 0u, ln = 0u;
+                    const ocelot_status_t st151 = r5_run_v2_exchange(cfg160, ord151.data(), 151u, nullptr, 0u, nullptr, gr, rn, gl, ln);
+                    if (prof == OCELOT_V2_PROFILE_T3_INDEXED46) {
+                        std::vector<uint8_t> exp151 = ord151;
+                        r5_sort_lex(exp151.data(), 151u, 8u);
+                        TCHECK(st151 == OCELOT_OK && rn == 151u && std::memcmp(gr.data(), exp151.data(), 151u * 8u) == 0);
+                    } else {
+                        TCHECK(st151 == OCELOT_STALLED);
+                    }
+
+                    ocelot_v2_config_t cfg64 = cfg;
+                    cfg64.max_diff = 64u;
+                    const uint32_t R64 = query_small_R(cfg64);
+                    TCHECK(R64 == 92u);
+                    const std::vector<uint8_t> ord64 = collect_start0(64u, static_cast<uint8_t>(R64 - 1u), R64);
+                    const ocelot_status_t st64 = r5_run_v2_exchange(cfg64, ord64.data(), 64u, nullptr, 0u, nullptr, gr, rn, gl, ln);
+                    if (prof == OCELOT_V2_PROFILE_T3_INDEXED46) {
+                        std::vector<uint8_t> exp64 = ord64;
+                        r5_sort_lex(exp64.data(), 64u, 8u);
+                        TCHECK(st64 == OCELOT_OK && rn == 64u && std::memcmp(gr.data(), exp64.data(), 64u * 8u) == 0);
+                    } else {
+                        TCHECK(st64 == OCELOT_STALLED);
+                    }
+                }
+            }
+        }
+    }
+
+    /* ----------------------------------------------------------------------
+     * 5. R4-P0-05 & R4-P1-08: Exact equal-incidence visible T3 dependent systems
+     *    in BOTH 1-RTT (max_diff = 26, R = 64: 23 & 24 visible) AND genuine
+     *    2-Flight ((1024, 54) equal-incidence pairs) with independent rank checks!
+     * ---------------------------------------------------------------------- */
+    {
+        /* (a) Exact 1-RTT witness (max_diff = 26, R_full = R_send = 64) */
+        for (ocelot_isa_t isa : live_isas) {
+            for (uint32_t n_vis : {23u, 24u}) {
+                ocelot_v2_config_t cfg{};
+                TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+                cfg.profile = OCELOT_V2_PROFILE_T3_INDEXED46;
+                cfg.isa_override = static_cast<uint32_t>(isa);
+                cfg.key_bytes = 8u;
+                cfg.max_keys = 128u;
+                cfg.max_diff = 26u;
+                cfg.session_id[0] = 0xD1u;
+
+                uint64_t ks0 = 0ULL; uint8_t exp0[32] = {};
+                ocelot::OcelotV2PrpCtx prp{};
+                ocelot::ocelot_v2_prp_ctx_init(&prp, &ks0, cfg.session_id, exp0, 0u);
+
+                const uint64_t loc_hid  = 23462556614005ULL;
+                const uint64_t loc_eq1  = 138480525729353ULL;
+                const uint64_t loc_eq2  = 80205876788351ULL;
+
+                std::vector<uint64_t> vis_locs;
+                vis_locs.push_back(loc_eq1);
+                vis_locs.push_back(loc_eq2);
+                for (uint64_t j = 1ULL; j <= static_cast<uint64_t>(n_vis - 2u); ++j) vis_locs.push_back((j << 31u) | 1ULL);
+                TCHECK(vis_locs.size() == n_vis);
+
+                /* Certify exact equal incidence & visible == augmented rank (22->22 at 23, 23->23 at 24) */
+                const auto col_hid = r5_folded_t5_col(loc_hid, 64u, 64u);
+                const auto col_eq1 = r5_folded_t5_col(loc_eq1, 64u, 64u);
+                const auto col_eq2 = r5_folded_t5_col(loc_eq2, 64u, 64u);
+                TCHECK(col_hid == col_eq1 && col_hid == col_eq2);
+
+                std::vector<std::vector<uint64_t>> cols;
+                for (uint64_t vl : vis_locs) cols.push_back(r5_folded_t5_col(vl, 64u, 64u));
+                const uint32_t rk_vis = r5_f2_col_rank(cols, 64u);
+                cols.push_back(col_hid);
+                const uint32_t rk_aug = r5_f2_col_rank(cols, 64u);
+                TCHECK(rk_vis == n_vis - 1u && rk_aug == rk_vis);
+
+                std::vector<uint64_t> rem_k, loc_k;
+                for (size_t i = 0u; i < vis_locs.size(); ++i) {
+                    rem_k.push_back(r5_inv_t3_key(ks0, vis_locs[i], static_cast<uint32_t>(3u + i * 5u)));
+                }
+                const uint64_t k_hid_r = r5_inv_t3_key(ks0, loc_hid, 1u);
+                const uint64_t k_hid_l = r5_inv_t3_key(ks0, loc_hid, 2u);
+                rem_k.push_back(k_hid_r);
+                loc_k.push_back(k_hid_l);
+
+                std::vector<uint64_t> exp_r = rem_k, exp_l = loc_k;
+                r5_sort_lex(reinterpret_cast<uint8_t*>(exp_r.data()), exp_r.size(), 8u);
+                std::vector<uint8_t> gr, gl;
+                size_t rn = 0u, ln = 0u;
+                TCHECK(r5_run_v2_exchange(
+                    cfg, reinterpret_cast<const uint8_t*>(rem_k.data()), rem_k.size(),
+                    reinterpret_cast<const uint8_t*>(loc_k.data()), loc_k.size(),
+                    nullptr, gr, rn, gl, ln) == OCELOT_OK);
+                TCHECK(rn == rem_k.size() && ln == 1u);
+                TCHECK(std::memcmp(gr.data(), exp_r.data(), rn * 8u) == 0);
+                TCHECK(std::memcmp(gl.data(), exp_l.data(), 8u) == 0);
+            }
+        }
+
+        /* (b) Exact 2-Flight (1024, 54) equal-incidence witness with decoded OR20 geometry verification (R4-P1-08) */
+        for (ocelot_isa_t isa : live_isas) {
+            ocelot_v2_config_t cfg{};
+            TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+            cfg.profile = OCELOT_V2_PROFILE_T3_INDEXED46;
+            cfg.flags = OCELOT_V2_FLAG_TWO_FLIGHT;
+            cfg.isa_override = static_cast<uint32_t>(isa);
+            cfg.key_bytes = 8u;
+            cfg.max_keys = 128u;
+            cfg.max_diff = 500u;
+            cfg.session_id[0] = 0xD2u;
+
+            uint64_t ks0 = 0ULL; uint8_t exp0[32] = {};
+            ocelot::OcelotV2PrpCtx prp{};
+            ocelot::ocelot_v2_prp_ctx_init(&prp, &ks0, cfg.session_id, exp0, 0u);
+
+            /* Test BOTH n_fill = 21 (24 visible <= 24 -> direct STAGE_B_BAND with exact (1024, 54) geometry!)
+             * AND n_fill = 22 (25 visible > 24 -> combined STAGE_A_BAND | STAGE_B_BAND with exact (1024, 65) geometry)! */
+            for (uint32_t n_fill : {21u, 22u}) {
+                const uint32_t exp_rsb = (n_fill == 21u) ? 54u : 65u;
+                const uint64_t p1_hid = (n_fill == 21u) ? 17502055713531ULL  : 0x29e338532315ULL;
+                const uint64_t p1_vis = (n_fill == 21u) ? 112180492827339ULL : 0xf18713d731dULL;
+                const uint64_t p2_v1  = (n_fill == 21u) ? 82680041636865ULL  : 0x30cd3726da85ULL;
+                const uint64_t p2_v2  = (n_fill == 21u) ? 118061374757555ULL : 0x1e50d4335e29ULL;
+
+                std::vector<uint64_t> vis_locs = {p1_vis, p2_v1, p2_v2};
+                for (uint64_t j = 1ULL; j <= n_fill; ++j) {
+                    /* Spread filler items across distinct Stage-1 u8 fibers (1 per fiber) */
+                    vis_locs.push_back((j << 39u) | ((j * 0x10003ULL) << 1u) | 1ULL);
+                }
+
+                TCHECK(r5_folded_t5_col(p1_hid, 1024u, exp_rsb) == r5_folded_t5_col(p1_vis, 1024u, exp_rsb));
+                TCHECK(r5_folded_t5_col(p2_v1,  1024u, exp_rsb) == r5_folded_t5_col(p2_v2,  1024u, exp_rsb));
+
+                /* Certify rank(B_vis) < actual_vis AND rank([B_vis | b(hid)]) == rank(B_vis) BEFORE decode! */
+                std::vector<std::vector<uint64_t>> cols_pre;
+                for (uint64_t vl : vis_locs) cols_pre.push_back(r5_folded_t5_col(vl, 1024u, exp_rsb));
+                const uint32_t rk_vis = r5_f2_col_rank(cols_pre, exp_rsb);
+                cols_pre.push_back(r5_folded_t5_col(p1_hid, 1024u, exp_rsb));
+                const uint32_t rk_aug = r5_f2_col_rank(cols_pre, exp_rsb);
+                TCHECK(rk_vis < vis_locs.size() && rk_aug == rk_vis);
+
+                std::vector<uint64_t> rem_k, loc_k;
+                for (size_t i = 0u; i < vis_locs.size(); ++i) {
+                    rem_k.push_back(r5_inv_t3_key(ks0, vis_locs[i], static_cast<uint32_t>(7u + i * 3u)));
+                }
+                rem_k.push_back(r5_inv_t3_key(ks0, p1_hid, 1u));
+                loc_k.push_back(r5_inv_t3_key(ks0, p1_hid, 2u));
+
+                std::vector<uint64_t> exp_r = rem_k;
+                r5_sort_lex(reinterpret_cast<uint8_t*>(exp_r.data()), exp_r.size(), 8u);
+                std::vector<uint8_t> gr, gl;
+                size_t rn = 0u, ln = 0u;
+                uint8_t f1_hdr[48] = {};
+                ocelot_v2_wire_req_t dec_req{};
+                TCHECK(r5_run_v2_exchange(
+                    cfg, reinterpret_cast<const uint8_t*>(rem_k.data()), rem_k.size(),
+                    reinterpret_cast<const uint8_t*>(loc_k.data()), loc_k.size(),
+                    nullptr, gr, rn, gl, ln, f1_hdr, &dec_req) == OCELOT_OK);
+
+                uint32_t R_full_wire = 0u;
+                std::memcpy(&R_full_wire, f1_hdr + 8u, 4u);
+                TCHECK(R_full_wire == 1024u);
+
+                const uint8_t act_fl = static_cast<uint8_t>(
+                    dec_req.req_flags & (OCELOT_V2_REQ_FLAG_STAGE_A_BAND | OCELOT_V2_REQ_FLAG_STAGE_B_BAND));
+                uint32_t R_sb_actual = 0u;
+                if (n_fill == 21u) {
+                    TCHECK(act_fl == OCELOT_V2_REQ_FLAG_STAGE_B_BAND);
+                    R_sb_actual = dec_req.req_param_u32;
+                } else {
+                    TCHECK(act_fl == (OCELOT_V2_REQ_FLAG_STAGE_A_BAND | OCELOT_V2_REQ_FLAG_STAGE_B_BAND));
+                    R_sb_actual = (dec_req.req_param_u32 >> 12u) & 0xFFFFu;
+                }
+                TCHECK(R_sb_actual == exp_rsb);
+                TCHECK(rn == rem_k.size() && ln == 1u);
+                TCHECK(std::memcmp(gr.data(), exp_r.data(), rn * 8u) == 0);
+                TCHECK(std::memcmp(gl.data(), loc_k.data(), 8u) == 0);
+            }
+        }
+    }
+
+    /* ----------------------------------------------------------------------
+     * 6. R4-P0-06: Exact max_diff = 450 (plus 449, 451) dense residual witness
+     *    (448 visible + 1 cancelled pair, R_send = 486, rank 448->449) inside 2 MiB arena!
+     * ---------------------------------------------------------------------- */
+    {
+        for (uint32_t md : {449u, 450u, 451u}) {
+            const uint32_t n_vis = (md == 449u) ? 447u : 448u;
+            for (uint32_t two_fl : {0u, 1u}) {
+                ocelot_v2_config_t cfg{};
+                TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+                cfg.profile = OCELOT_V2_PROFILE_T3_INDEXED46;
+                cfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+                cfg.key_bytes = 8u;
+                cfg.max_keys = 512u;
+                cfg.max_diff = md;
+                cfg.session_id[0] = 0xD6u;
+
+                uint64_t ks0 = 0ULL; uint8_t exp0[32] = {};
+                ocelot::OcelotV2PrpCtx prp{};
+                ocelot::ocelot_v2_prp_ctx_init(&prp, &ks0, cfg.session_id, exp0, 0u);
+
+                std::vector<uint64_t> locs(n_vis + 1u);
+                for (uint32_t j = 1u; j <= n_vis + 1u; ++j) {
+                    locs[j - 1u] = (((257ULL * j) & 0xFFFFULL) << 31u) | (2ULL * j + 1ULL);
+                }
+                if (md == 450u && !two_fl) {
+                    std::vector<std::vector<uint64_t>> cols;
+                    cols.reserve(449u);
+                    for (uint32_t i = 0u; i < 448u; ++i) cols.push_back(r5_folded_t5_col(locs[i], 488u, 486u));
+                    TCHECK(r5_f2_col_rank(cols, 486u) == 448u);
+                    cols.push_back(r5_folded_t5_col(locs[448u], 488u, 486u));
+                    TCHECK(r5_f2_col_rank(cols, 486u) == 449u);
+                }
+
+                std::vector<uint64_t> rem_k, loc_k;
+                for (uint32_t i = 0u; i < n_vis; ++i) {
+                    rem_k.push_back(r5_inv_t3_key(ks0, locs[i], 5u + (i % 65500u)));
+                }
+                rem_k.push_back(r5_inv_t3_key(ks0, locs[n_vis], 1u));
+                loc_k.push_back(r5_inv_t3_key(ks0, locs[n_vis], 2u));
+
+                std::vector<uint64_t> exp_r = rem_k;
+                r5_sort_lex(reinterpret_cast<uint8_t*>(exp_r.data()), exp_r.size(), 8u);
+                std::vector<uint8_t> gr, gl;
+                size_t rn = 0u, ln = 0u;
+                TCHECK(r5_run_v2_exchange(
+                    cfg, reinterpret_cast<const uint8_t*>(rem_k.data()), rem_k.size(),
+                    reinterpret_cast<const uint8_t*>(loc_k.data()), loc_k.size(),
+                    nullptr, gr, rn, gl, ln) == OCELOT_OK);
+                TCHECK(rn == n_vis + 1u && ln == 1u);
+                TCHECK(std::memcmp(gr.data(), exp_r.data(), (n_vis + 1u) * 8u) == 0);
+                TCHECK(std::memcmp(gl.data(), loc_k.data(), 8u) == 0);
+            }
+        }
+    }
+
+    /* ----------------------------------------------------------------------
+     * 7. R4-P0-07: Exact L(47) = 0x179780000077 14-root T3 span-dependent witness
+     *    (nr = 24, visible rank 24, augmented rank 24, 14 direct roots / 12 complement roots)
+     *    solved to OCELOT_OK across all live ISAs, plus outside-envelope (nr=40, wt=18) fail-closed!
+     * ---------------------------------------------------------------------- */
+    {
+        auto find_L_j = [](uint64_t j) -> uint64_t {
+            uint64_t base = (257ULL * j) << 31u;
+            if ((base & 1ULL) == 0ULL) base |= 1ULL;
+            for (uint64_t loc = base; ; loc += 2ULL) {
+                uint32_t s_row = 1u;
+                uint8_t offs[11] = {}, bins4[4] = {};
+                ocelot::v2_t5_hash_w96(loc, 64u, s_row, offs, bins4);
+                if (s_row == 0u) return loc;
+            }
+        };
+        const uint64_t L47 = find_L_j(47ULL);
+        TCHECK(L47 == 0x179780000077ULL);
+
+        const uint32_t vis_idx[24] = {
+            1, 2, 4, 6, 7, 12, 13, 19, 21, 25, 34, 37, 39,
+            48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58
+        };
+        std::vector<uint64_t> vis_locs(24u);
+        for (uint32_t i = 0u; i < 24u; ++i) vis_locs[i] = find_L_j(vis_idx[i]);
+
+        /* Certify visible rank == 24, augmented rank == 24, and L(47) == XOR of first 13 visible columns (14 roots)! */
+        std::vector<std::vector<uint64_t>> cols;
+        std::vector<uint64_t> xor13(1u, 0ULL);
+        for (uint32_t i = 0u; i < 24u; ++i) {
+            auto c = r5_folded_t5_col(vis_locs[i], 64u, 64u);
+            if (i < 13u) xor13[0] ^= c[0];
+            cols.push_back(c);
+        }
+        const auto c_hid = r5_folded_t5_col(L47, 64u, 64u);
+        TCHECK(c_hid[0] == xor13[0]);
+        TCHECK(r5_f2_col_rank(cols, 64u) == 24u);
+        cols.push_back(c_hid);
+        TCHECK(r5_f2_col_rank(cols, 64u) == 24u);
+
+        for (ocelot_isa_t isa : live_isas) {
+            ocelot_v2_config_t cfg{};
+            TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+            cfg.profile = OCELOT_V2_PROFILE_T3_INDEXED46;
+            cfg.isa_override = static_cast<uint32_t>(isa);
+            cfg.key_bytes = 8u;
+            cfg.max_keys = 128u;
+            cfg.max_diff = 26u;
+            cfg.session_id[0] = 0xD7u;
+
+            uint64_t ks0 = 0ULL; uint8_t exp0[32] = {};
+            ocelot::OcelotV2PrpCtx prp{};
+            ocelot::ocelot_v2_prp_ctx_init(&prp, &ks0, cfg.session_id, exp0, 0u);
+
+            std::vector<uint64_t> rem_k, loc_k;
+            for (uint32_t i = 0u; i < 24u; ++i) rem_k.push_back(r5_inv_t3_key(ks0, vis_locs[i], 4u));
+            rem_k.push_back(r5_inv_t3_key(ks0, L47, 1u));
+            loc_k.push_back(r5_inv_t3_key(ks0, L47, 2u));
+
+            std::vector<uint64_t> exp_r = rem_k;
+            r5_sort_lex(reinterpret_cast<uint8_t*>(exp_r.data()), exp_r.size(), 8u);
+            std::vector<uint8_t> gr, gl;
+            size_t rn = 0u, ln = 0u;
+            TCHECK(r5_run_v2_exchange(
+                cfg, reinterpret_cast<const uint8_t*>(rem_k.data()), rem_k.size(),
+                reinterpret_cast<const uint8_t*>(loc_k.data()), loc_k.size(),
+                nullptr, gr, rn, gl, ln) == OCELOT_OK);
+            TCHECK(rn == 25u && ln == 1u);
+            TCHECK(std::memcmp(gr.data(), exp_r.data(), 25u * 8u) == 0);
+            TCHECK(std::memcmp(gl.data(), loc_k.data(), 8u) == 0);
+        }
+
+        /* Outside-envelope witness at R = 92 (max_diff = 64): nr == 47 with 13 <= wt(u) <= 34 fails closed with 0 mutation
+         * and recovers OCELOT_OK on a fresh session_id! */
+        {
+            std::vector<std::vector<uint64_t>> basis_cols;
+            std::vector<uint64_t> basis_locs;
+            uint64_t out_hid = 0ULL;
+            uint64_t dep_mask = 0ULL;
+
+            /* At R = 92, every s_row == 0 column lies in rows 0..47 (dim <= 47), so ~4,500 candidates build a full 47-column
+             * basis and immediately yield a dependent column with 13 <= wt(u) <= 34 (both wt > 12 and nr - wt > 12)! */
+            for (uint64_t cand = 1ULL; ; ++cand) {
+                const uint64_t loc = ((ocelot::v2_mix64(cand * 0xBF58476D1CE4E5B9ULL) & ((1ULL << 45u) - 1ULL)) << 1u) | 1ULL;
+                uint32_t s_row = 1u; uint8_t offs[11] = {}, bins4[4] = {};
+                ocelot::v2_t5_hash_w96(loc, 92u, s_row, offs, bins4);
+                if (s_row != 0u) continue;
+                auto col = r5_folded_t5_col(loc, 92u, 92u);
+                auto tc = basis_cols;
+                tc.push_back(col);
+                if (r5_f2_col_rank(tc, 92u) > basis_cols.size()) {
+                    basis_cols.push_back(col);
+                    basis_locs.push_back(loc);
+                } else if (basis_locs.size() >= 36u) {
+                    const uint32_t nb = static_cast<uint32_t>(basis_locs.size());
+                    uint64_t aug[92] = {};
+                    for (uint32_t i = 0u; i < nb; ++i) {
+                        for (uint32_t r = 0u; r < 92u; ++r) {
+                            if ((basis_cols[i][r >> 6u] >> (r & 63u)) & 1ULL) aug[r] |= (1ULL << i);
+                        }
+                    }
+                    for (uint32_t r = 0u; r < 92u; ++r) {
+                        if ((col[r >> 6u] >> (r & 63u)) & 1ULL) aug[r] |= (1ULL << nb);
+                    }
+                    uint32_t pr = 0u;
+                    int piv_row_of[64];
+                    std::fill_n(piv_row_of, 64, -1);
+                    for (uint32_t c = 0u; c < nb && pr < 92u; ++c) {
+                        uint32_t pv = 92u;
+                        for (uint32_t r = pr; r < 92u; ++r) if ((aug[r] >> c) & 1ULL) { pv = r; break; }
+                        if (pv == 92u) continue;
+                        std::swap(aug[pv], aug[pr]);
+                        for (uint32_t r = 0u; r < 92u; ++r) if (r != pr && ((aug[r] >> c) & 1ULL)) aug[r] ^= aug[pr];
+                        piv_row_of[c] = static_cast<int>(pr++);
+                    }
+                    uint64_t u_bits = 0ULL;
+                    for (uint32_t c = 0u; c < nb; ++c) {
+                        if (piv_row_of[c] >= 0 && ((aug[piv_row_of[c]] >> nb) & 1ULL)) u_bits |= (1ULL << c);
+                    }
+                    const uint32_t wt = static_cast<uint32_t>(__builtin_popcountll(u_bits));
+                    if (wt >= 13u && nb - wt >= 13u) {
+                        out_hid = loc;
+                        dep_mask = u_bits;
+                        break;
+                    }
+                }
+            }
+            const uint32_t wt_out = static_cast<uint32_t>(__builtin_popcountll(dep_mask));
+            TCHECK(out_hid != 0ULL && wt_out >= 13u && basis_locs.size() - wt_out >= 13u);
+
+            ocelot_v2_config_t ocfg{};
+            TCHECK(ocelot_v2_config_init(&ocfg, sizeof(ocfg)) == OCELOT_OK);
+            ocfg.profile = OCELOT_V2_PROFILE_T3_INDEXED46;
+            ocfg.key_bytes = 8u;
+            ocfg.max_keys = 128u;
+            ocfg.max_diff = 64u;
+            ocfg.session_id[0] = 0xD8u;
+
+            uint64_t ks0 = 0ULL; uint8_t exp0[32] = {};
+            ocelot::OcelotV2PrpCtx prp{};
+            ocelot::ocelot_v2_prp_ctx_init(&prp, &ks0, ocfg.session_id, exp0, 0u);
+
+            std::vector<uint64_t> rem_k, loc_k;
+            for (size_t i = 0u; i < basis_locs.size(); ++i) rem_k.push_back(r5_inv_t3_key(ks0, basis_locs[i], 4u));
+            rem_k.push_back(r5_inv_t3_key(ks0, out_hid, 1u));
+            loc_k.push_back(r5_inv_t3_key(ks0, out_hid, 2u));
+
+            std::vector<uint8_t> gr, gl;
+            size_t rn = 0u, ln = 0u;
+            TCHECK(r5_run_v2_exchange(
+                ocfg, reinterpret_cast<const uint8_t*>(rem_k.data()), rem_k.size(),
+                reinterpret_cast<const uint8_t*>(loc_k.data()), loc_k.size(),
+                nullptr, gr, rn, gl, ln) == OCELOT_STALLED);
+
+            /* Fresh session_id separates the cancelled loc46 pair -> OCELOT_OK! */
+            ocfg.session_id[0] = 0xD9u;
+            std::vector<uint64_t> exp_r = rem_k;
+            r5_sort_lex(reinterpret_cast<uint8_t*>(exp_r.data()), exp_r.size(), 8u);
+            TCHECK(r5_run_v2_exchange(
+                ocfg, reinterpret_cast<const uint8_t*>(rem_k.data()), rem_k.size(),
+                reinterpret_cast<const uint8_t*>(loc_k.data()), loc_k.size(),
+                nullptr, gr, rn, gl, ln) == OCELOT_OK);
+            TCHECK(rn == rem_k.size() && ln == 1u);
+            TCHECK(std::memcmp(gr.data(), exp_r.data(), rn * 8u) == 0);
+            TCHECK(std::memcmp(gl.data(), loc_k.data(), 8u) == 0);
+        }
+    }
+
+    /* ----------------------------------------------------------------------
+     * 8. R4-P1-04: 2,097,153-record (> 2^21) overflow batch duplicate precedence
+     *    on small max_keys = 64 decoder workspace (8B T3 & 32B T5C) + rollback!
+     * ---------------------------------------------------------------------- */
+    {
+        /* (a) 8B T3: N = 2,097,153 (first boundary beyond old 64 * 32,768 = 2,097,152 partition drop!) */
+        ocelot_v2_config_t cfg8{};
+        TCHECK(ocelot_v2_config_init(&cfg8, sizeof(cfg8)) == OCELOT_OK);
+        cfg8.profile = OCELOT_V2_PROFILE_T3_INDEXED46;
+        cfg8.key_bytes = 8u;
+        cfg8.max_keys = 64u;
+        cfg8.max_diff = 16u;
+        size_t dws8 = 0u;
+        TCHECK(ocelot_v2_decoder_workspace_bytes(&cfg8, &dws8) == OCELOT_OK);
+        AlignedBuf da8(dws8);
+        ocelot_v2_decoder_t* dec8 = nullptr;
+        TCHECK(ocelot_v2_decoder_init(&cfg8, da8.ptr, da8.len, &dec8) == OCELOT_OK);
+
+        const size_t n_2m = (1u << 21u) + 1u; /* 2,097,153 */
+        std::vector<uint64_t> big8(n_2m);
+        uint64_t max_h_key = 0ULL, max_h_val = 0ULL;
+        for (size_t i = 0u; i < n_2m; ++i) {
+            const uint64_t k = 0x1000000000000000ULL + i;
+            big8[i] = k;
+            const uint64_t hv = ocelot::v2_mix64(k ^ 0xA5A5F0F012345678ULL);
+            if (hv >= max_h_val && i + 2u < n_2m) {
+                max_h_val = hv;
+                max_h_key = k;
+            }
+        }
+        TCHECK(ocelot_v2_decoder_ingest_local_batch(dec8, big8.data(), n_2m) == OCELOT_CAPACITY);
+        TCHECK(dec8->local_ht.count == 0u && dec8->t3_small.full_vtc64.cnt == 0);
+
+        /* Duplicate placed in highest hash partition (which old 64-entry root stack silently dropped!) MUST return DUPLICATE_KEY! */
+        const uint64_t saved_tail = big8[n_2m - 1u];
+        big8[n_2m - 1u] = max_h_key;
+        TCHECK(ocelot_v2_decoder_ingest_local_batch(dec8, big8.data(), n_2m) == OCELOT_DUPLICATE_KEY);
+        TCHECK(dec8->local_ht.count == 0u && dec8->t3_small.full_vtc64.cnt == 0);
+        big8[n_2m - 1u] = saved_tail;
+        std::vector<uint64_t>().swap(big8);
+
+        /* (b) 32B T5C: 300,000 concentrated-h0 records (> old capacity) distinct -> CAPACITY vs highest-partition dup -> DUPLICATE_KEY */
+        ocelot_v2_config_t cfg32{};
+        TCHECK(ocelot_v2_config_init(&cfg32, sizeof(cfg32)) == OCELOT_OK);
+        cfg32.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
+        cfg32.key_bytes = 32u;
+        cfg32.max_keys = 64u;
+        cfg32.max_diff = 16u;
+        size_t dws32 = 0u;
+        TCHECK(ocelot_v2_decoder_workspace_bytes(&cfg32, &dws32) == OCELOT_OK);
+        AlignedBuf da32(dws32);
+        ocelot_v2_decoder_t* dec32 = nullptr;
+        TCHECK(ocelot_v2_decoder_init(&cfg32, da32.ptr, da32.len, &dec32) == OCELOT_OK);
+
+        const size_t n_300k = 300000u;
+        std::vector<uint8_t> big32(n_300k * 32u, 0u);
+        const uint64_t shared_h0 = 0xCAFEBABE11223344ULL;
+        size_t max_idx32 = 0u;
+        uint64_t max_h32 = 0ULL;
+        for (size_t i = 0u; i < n_300k; ++i) {
+            const uint64_t w1 = 0x1000000ULL + i;
+            std::memcpy(big32.data() + i * 32u + 0u, &shared_h0, 8u);
+            std::memcpy(big32.data() + i * 32u + 8u, &w1, 8u);
+            const uint64_t h1 = ocelot::v2_mix64(shared_h0 ^ ocelot::v2_mix64(w1 + 0x9E3779B97F4A7C15ULL));
+            if (h1 >= max_h32 && i + 2u < n_300k) { max_h32 = h1; max_idx32 = i; }
+        }
+        TCHECK(ocelot_v2_decoder_ingest_local_batch(dec32, big32.data(), n_300k) == OCELOT_CAPACITY);
+        TCHECK(dec32->local_ht.count == 0u && dec32->t5_small.full_vtc32.cnt == 0);
+        std::memcpy(big32.data() + (n_300k - 1u) * 32u, big32.data() + max_idx32 * 32u, 32u);
+        TCHECK(ocelot_v2_decoder_ingest_local_batch(dec32, big32.data(), n_300k) == OCELOT_DUPLICATE_KEY);
+        TCHECK(dec32->local_ht.count == 0u && dec32->t5_small.full_vtc32.cnt == 0);
+    }
+
+    /* ----------------------------------------------------------------------
+     * 9. R4-P1-07: PS24-only (0, 3) collision & Stage-A+B frame propagate callback
+     *    OCELOT_V2_LOOKUP_ERROR & malformed candidate immediately (calls == 1, 0 retries)!
+     * ---------------------------------------------------------------------- */
+    {
+        uint8_t loc3[3 * 32] = {};
+        const uint64_t same_h0 = 0x3333444455556666ULL;
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            const uint64_t v0 = 10ULL + i * 7ULL;
+            std::memcpy(loc3 + i * 32u + 0u, &same_h0, 8u);
+            std::memcpy(loc3 + i * 32u + 8u, &v0, 8u);
+        }
+        for (uint32_t fmode : {1u, 3u}) { /* 1 = malformed bad-prefix candidate, 3 = OCELOT_V2_LOOKUP_ERROR */
+            const ocelot_status_t want_st = (fmode == 1u) ? OCELOT_INVALID_INPUT : OCELOT_BAD_STATE;
+
+            /* (a) PS24-only 1-RTT frame (max_diff = 16, 0 remote, 3 colliding local -> (0,3) y_fast path!) */
+            ocelot_v2_config_t pscfg{};
+            TCHECK(ocelot_v2_config_init(&pscfg, sizeof(pscfg)) == OCELOT_OK);
+            pscfg.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
+            pscfg.key_bytes = 32u;
+            pscfg.max_keys = 0u;
+            pscfg.max_diff = 16u;
+            pscfg.session_id[0] = 0xE1u;
+            R5LookupCtx db_ps{loc3, 3u, fmode, 0ULL};
+            std::vector<uint8_t> gr, gl;
+            size_t rn = 0u, ln = 0u;
+            uint8_t hdr[48] = {};
+            std::vector<uint8_t> f1_raw;
+            TCHECK(r5_run_v2_exchange(pscfg, nullptr, 0u, loc3, 3u, &db_ps, gr, rn, gl, ln, hdr, nullptr, &f1_raw) == want_st);
+            /* T5C 1-RTT embeds the Stage-A SLPB8 header at offset 48 (outer) + 96 (anchor) + 4 (sa_len) = 148 */
+            ocelot_v2_wire_header_t emb_sh{};
+            TCHECK(f1_raw.size() >= 196u && ocelot_v2_wire_header_decode(f1_raw.data() + 148u, f1_raw.size() - 148u, &emb_sh) == OCELOT_OK);
+            TCHECK(emb_sh.profile_id == OCELOT_V2_PROFILE_SLPB8);
+            TCHECK((emb_sh.flight_flags & OCELOT_V2_WIRE_FLAG_PS24_ONLY) != 0u);
+            TCHECK(db_ps.calls == 1ULL); /* 0 retries across y_fast fallback paths! */
+
+            /* (b) Full Stage-A+B (>24 diffs) in both 1-RTT and 2-Flight */
+            std::vector<uint8_t> rem26(26u * 32u, 0u);
+            for (uint32_t i = 0u; i < 26u; ++i) {
+                const uint64_t hr = 0x99000ULL + i, vr = 0x1100ULL + i;
+                std::memcpy(rem26.data() + i * 32u, &hr, 8u);
+                std::memcpy(rem26.data() + i * 32u + 8u, &vr, 8u);
+            }
+            for (uint32_t two_fl : {0u, 1u}) {
+                ocelot_v2_config_t bcfg = pscfg;
+                bcfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+                bcfg.max_diff = 64u;
+                R5LookupCtx db_b{loc3, 3u, fmode, 0ULL};
+                TCHECK(r5_run_v2_exchange(bcfg, rem26.data(), 26u, loc3, 3u, &db_b, gr, rn, gl, ln) == want_st);
+                TCHECK(db_b.calls == 1ULL);
+            }
+        }
+    }
+
+    /* ----------------------------------------------------------------------
+     * 10. R4-P2-07: Complete S4 96-case single-bucket collision matrix
+     *     (2 modes x 2 backends x r in {0,1,2} x l in {1..8}), with 0 & +6/+4 extras!
+     * ---------------------------------------------------------------------- */
+    {
+        uint8_t pool10[10 * 32] = {};
+        const uint64_t h0_s4 = 0x5454545412345678ULL;
+        for (uint32_t i = 0u; i < 10u; ++i) {
+            const uint64_t w1 = ocelot::v2_mix64(0xA50000ULL + (i + 1ULL) * 0x9E3779B97F4A7C15ULL);
+            const uint64_t w2 = ocelot::v2_mix64(w1 ^ 0xD1B54A32D192ED03ULL);
+            const uint64_t w3 = ocelot::v2_mix64(w2 ^ 0x94D049BB133111EBULL);
+            std::memcpy(pool10 + i * 32u + 0u,  &h0_s4, 8u);
+            std::memcpy(pool10 + i * 32u + 8u,  &w1, 8u);
+            std::memcpy(pool10 + i * 32u + 16u, &w2, 8u);
+            std::memcpy(pool10 + i * 32u + 24u, &w3, 8u);
+        }
+        for (uint32_t with_ext : {0u, 1u}) {
+            const uint32_t er = with_ext ? 6u : 0u;
+            const uint32_t el = with_ext ? 4u : 0u;
+            for (uint32_t r = 0u; r <= 2u; ++r) {
+                for (uint32_t l = 1u; l <= 8u; ++l) {
+                    std::vector<uint8_t> rem_k((r + er) * 32u, 0u);
+                    std::vector<uint8_t> loc_k((l + el) * 32u, 0u);
+                    if (r > 0u) std::memcpy(rem_k.data(), pool10, r * 32u);
+                    std::memcpy(loc_k.data(), pool10 + r * 32u, l * 32u);
+                    for (uint32_t i = 0u; i < er; ++i) {
+                        const uint64_t hr = 0x710000ULL + i, vr = 0x31ULL + i;
+                        std::memcpy(rem_k.data() + (r + i) * 32u, &hr, 8u);
+                        std::memcpy(rem_k.data() + (r + i) * 32u + 8u, &vr, 8u);
+                    }
+                    for (uint32_t i = 0u; i < el; ++i) {
+                        const uint64_t hl = 0x820000ULL + i, vl = 0x41ULL + i;
+                        std::memcpy(loc_k.data() + (l + i) * 32u, &hl, 8u);
+                        std::memcpy(loc_k.data() + (l + i) * 32u + 8u, &vl, 8u);
+                    }
+                    std::vector<uint8_t> exp_r = rem_k, exp_l = loc_k;
+                    r5_sort_lex(exp_r.data(), r + er, 32u);
+                    r5_sort_lex(exp_l.data(), l + el, 32u);
+
+                    for (uint32_t two_fl : {0u, 1u}) {
+                        for (uint32_t use_cb : {0u, 1u}) {
+                            ocelot_v2_config_t cfg{};
+                            TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+                            cfg.profile = OCELOT_V2_PROFILE_T5C_LOOKUP32;
+                            cfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+                            cfg.key_bytes = 32u;
+                            cfg.max_keys = use_cb ? 0u : 128u;
+                            cfg.max_diff = 32u;
+                            cfg.session_id[0] = 0xE5u;
+                            R5LookupCtx db{loc_k.data(), l + el, 0u, 0ULL};
+                            std::vector<uint8_t> gr, gl;
+                            size_t rn = 0u, ln = 0u;
+                            TCHECK(r5_run_v2_exchange(
+                                cfg, rem_k.data(), r + er, loc_k.data(), l + el,
+                                use_cb ? &db : nullptr, gr, rn, gl, ln) == OCELOT_OK);
+                            TCHECK(rn == r + er && ln == l + el);
+                            if (rn > 0u) TCHECK(std::memcmp(gr.data(), exp_r.data(), rn * 32u) == 0);
+                            TCHECK(std::memcmp(gl.data(), exp_l.data(), ln * 32u) == 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* ----------------------------------------------------------------------
+     * 11. R4-P2-08: Exact embedded sa_len byte-offset mutations (48..51 on T3/T5A,
+     *     144..147 on T5C after 96 B anchor) + 16 B / 32 B OR20 mutations with
+     *     BOTH count sentinels, byte canaries, and clean unmodified-frame retry!
+     * ---------------------------------------------------------------------- */
+    {
+        const uint32_t kProfs[3] = {
+            OCELOT_V2_PROFILE_T3_INDEXED46,
+            OCELOT_V2_PROFILE_T5A_CYCLIC32,
+            OCELOT_V2_PROFILE_T5C_LOOKUP32,
+        };
+        for (uint32_t prof : kProfs) {
+            const uint32_t kb = (prof == OCELOT_V2_PROFILE_T3_INDEXED46) ? 8u : 32u;
+            const size_t sa_len_off = (prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 144u : ((prof == OCELOT_V2_PROFILE_T3_INDEXED46) ? 64u : 48u);
+            for (uint32_t two_fl : {0u, 1u}) {
+                ocelot_v2_config_t cfg{};
+                TCHECK(ocelot_v2_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+                cfg.profile = prof;
+                cfg.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+                cfg.key_bytes = kb;
+                cfg.max_keys = (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32) ? 0u : 128u;
+                cfg.max_diff = 64u;
+                cfg.exporter_bytes = 32u;
+                cfg.session_id[0] = 0xF1u;
+                cfg.channel_exporter[0] = 0x5Au;
+
+                size_t ews = 0u, dws = 0u, fb = 0u, f1_len = 0u, req_len = 0u, f2_len = 0u;
+                TCHECK(ocelot_v2_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+                TCHECK(ocelot_v2_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+                TCHECK(ocelot_v2_frame_bytes_bound(&cfg, &fb) == OCELOT_OK);
+                AlignedBuf ea(ews), da(dws);
+                ocelot_v2_encoder_t* enc = nullptr;
+                ocelot_v2_decoder_t* dec = nullptr;
+                TCHECK(ocelot_v2_encoder_init(&cfg, ea.ptr, ea.len, &enc) == OCELOT_OK);
+                TCHECK(ocelot_v2_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
+
+                std::vector<uint8_t> rem_k(28u * kb, 0u), loc_k(4u * kb, 0u);
+                for (uint32_t i = 0u; i < 28u; ++i) {
+                    const uint64_t w0 = 0x330000ULL + i * 19ULL, w1 = 0x7700ULL + i;
+                    std::memcpy(rem_k.data() + i * kb, &w0, 8u);
+                    if (kb == 32u) std::memcpy(rem_k.data() + i * kb + 8u, &w1, 8u);
+                }
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint64_t w0 = 0x440000ULL + i * 23ULL, w1 = 0x8800ULL + i;
+                    std::memcpy(loc_k.data() + i * kb, &w0, 8u);
+                    if (kb == 32u) std::memcpy(loc_k.data() + i * kb + 8u, &w1, 8u);
+                }
+                TCHECK(ocelot_v2_encoder_ingest_batch(enc, rem_k.data(), 28u) == OCELOT_OK);
+                TCHECK(ocelot_v2_decoder_ingest_local_batch(dec, loc_k.data(), 4u) == OCELOT_OK);
+
+                std::vector<uint8_t> f1(fb), f2(fb);
+                TCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1.data(), fb, &f1_len) == OCELOT_OK);
+
+                if (!two_fl) {
+                    /* Verify embedded sa_len sits at exact sa_len_off (48 vs 144) and precedes embedded "OC20" magic! */
+                    TCHECK(f1_len >= sa_len_off + 52u);
+                    uint32_t emb_magic = 0u;
+                    std::memcpy(&emb_magic, f1.data() + sa_len_off + 4u, 4u);
+                    TCHECK(emb_magic == OCELOT_V2_WIRE_MAGIC);
+
+                    std::vector<uint8_t> bad_f1 = f1;
+                    bad_f1[sa_len_off + 2u] ^= 0x3Fu;
+                    TCHECK(ocelot_v2_decoder_process_frame(dec, bad_f1.data(), f1_len, nullptr, 0u, nullptr) == OCELOT_CORRUPT);
+                    r5_assert_rejected_zero_mutation(dec, kb);
+
+                    /* Clean unmodified retry on the SAME decoder handle MUST succeed! */
+                    TCHECK(ocelot_v2_decoder_process_frame(dec, f1.data(), f1_len, nullptr, 0u, nullptr) == OCELOT_OK);
+                } else {
+                    uint8_t req_buf[64] = {};
+                    size_t bad_req_len = 0x55AAu;
+                    /* Flight-1 carries 4 B sa_len at sa_len_off (64/48/144) followed immediately by embedded OC20 at sa_len_off + 4! */
+                    const size_t f1_emb_off = sa_len_off + 4u;
+                    uint32_t f1_emb_magic = 0u;
+                    std::memcpy(&f1_emb_magic, f1.data() + f1_emb_off, 4u);
+                    TCHECK(f1_emb_magic == OCELOT_V2_WIRE_MAGIC);
+
+                    std::vector<uint8_t> bad_f1 = f1;
+                    bad_f1[f1_emb_off + 12u] ^= 0x7Fu; /* corrupt embedded Stage-A payload_bytes */
+                    TCHECK(ocelot_v2_decoder_process_frame(dec, bad_f1.data(), f1_len, req_buf, sizeof(req_buf), &bad_req_len) == OCELOT_CORRUPT);
+                    TCHECK(bad_req_len == 0x55AAu);
+                    r5_assert_rejected_zero_mutation(dec, kb);
+
+                    /* Clean Flight-1 retry emits valid 16 B OR20 request */
+                    TCHECK(ocelot_v2_decoder_process_frame(dec, f1.data(), f1_len, req_buf, sizeof(req_buf), &req_len) == OCELOT_NEED_MORE);
+                    TCHECK(req_len == 16u);
+
+                    /* 32 B OR20 request & tampered req_mac32 / reserved req_flags MUST fail closed without mutating sent_out! */
+                    size_t sent_f2 = 0x7788u;
+                    TCHECK(ocelot_v2_encoder_respond(enc, req_buf, 32u, f2.data(), fb, &sent_f2) == OCELOT_CORRUPT && sent_f2 == 0x7788u);
+                    uint8_t bad_req[16];
+                    std::memcpy(bad_req, req_buf, 16u);
+                    bad_req[5u] |= 0x80u; /* reserved req_flags bit */
+                    TCHECK(ocelot_v2_encoder_respond(enc, bad_req, 16u, f2.data(), fb, &sent_f2) == OCELOT_CORRUPT && sent_f2 == 0x7788u);
+                    std::memcpy(bad_req, req_buf, 16u);
+                    bad_req[12u] ^= 0x01u; /* req_mac32 */
+                    TCHECK(ocelot_v2_encoder_respond(enc, bad_req, 16u, f2.data(), fb, &sent_f2) == OCELOT_SESSION_MISMATCH && sent_f2 == 0x7788u);
+
+                    /* Valid 16 B OR20 respond -> corrupt Flight-2 -> retry clean Flight-2 -> OCELOT_OK! */
+                    TCHECK(ocelot_v2_encoder_respond(enc, req_buf, 16u, f2.data(), fb, &f2_len) == OCELOT_OK);
+                    std::vector<uint8_t> bad_f2 = f2;
+                    bad_f2[f2_len - 1u] ^= 0x80u;
+                    TCHECK(ocelot_v2_decoder_process_frame(dec, bad_f2.data(), f2_len, nullptr, 0u, nullptr) != OCELOT_OK);
+                    r5_assert_rejected_zero_mutation(dec, kb);
+                    TCHECK(ocelot_v2_decoder_process_frame(dec, f2.data(), f2_len, nullptr, 0u, nullptr) == OCELOT_OK);
+                }
+
+                size_t rn = 0u, ln = 0u;
+                TCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == 28u && ln == 4u);
+            }
+        }
+    }
+
+    TCHECK(g_hot_heap_violations.load(std::memory_order_relaxed) == heap_before);
+    std::puts("[PASS] test_ocelot_v2_r5_closure_regressions (R4-P0-01..07 exact witnesses + 2,097,153 dup-precedence + S4 96-cell matrix + exact wire offsets & retry)");
+}
+
 int main() {
     test_r5_atfork_pid_alias_regressions();
     test_r4_613_closure_regressions();
@@ -6498,6 +8030,7 @@ int main() {
     test_ocelot_v2_r2_closure_and_palomar_regressions();
     test_ocelot_v2_r3_p0_p1_closure_regressions();
     test_ocelot_v2_r4_closure_regressions();
+    test_ocelot_v2_r5_closure_regressions();
     std::printf("ALL OCELOT TRACK-1 SCALAR CORE & PAIR3 ALGEBRAIC TESTS PASSED!\n");
     return 0;
 }

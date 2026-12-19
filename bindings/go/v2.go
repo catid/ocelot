@@ -341,6 +341,10 @@ func (st *v2EncoderState) ensureMtScratchLocked(numThreads uint32) error {
 }
 
 // V2Encoder owns a 64-byte-aligned OCELOT_2.0 encoder workspace.
+var v2DeregLookupHook = func(st *v2DecoderState) int32 {
+	return int32(C.ocelot_go_v2_set_lookup(st.handle, 0))
+}
+
 type V2Encoder struct {
 	state *v2EncoderState
 }
@@ -965,7 +969,7 @@ func (d *V2Decoder) ProcessFrame(remoteFrame []byte) ([]byte, error) {
 
 	var deregErr error
 	if hasOp {
-		if err := checkStatus(C.ocelot_go_v2_set_lookup(st.handle, 0)); err != nil {
+		if err := checkStatus(C.ocelot_status_t(v2DeregLookupHook(st))); err != nil {
 			deregErr = err
 			op.fn = nil
 			op.st = nil

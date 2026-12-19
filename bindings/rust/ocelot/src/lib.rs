@@ -410,6 +410,14 @@ impl Drop for AlignedArena {
     }
 }
 
+static TOTAL_MT_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total multi-worker parallel dispatches executed across persistent worker pools (diagnostic counter).
+#[doc(hidden)]
+pub fn total_mt_dispatches() -> u64 {
+    TOTAL_MT_DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 struct PoolState {
     generation: u64,
     stop: bool,
@@ -553,6 +561,7 @@ impl PersistentWorkerPool {
             st.active_threads = n_threads;
             st.pending = worker_count;
             st.generation = st.generation.wrapping_add(1);
+            TOTAL_MT_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.shared.cv.notify_all();
         }
 
@@ -1163,14 +1172,20 @@ impl Decoder {
         scratch: &mut MtScratch,
     ) -> Result<()> {
         let kb = self.config.key_bytes();
-        if keys.len().checked_rem(kb) != Some(0) || num_threads == 0 {
+        if keys.len().checked_rem(kb) != Some(0) {
             return Err(Error {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
+        check(unsafe { sys::ocelot_decoder_ingest_local_batch(self.handle.as_ptr(), core::ptr::null(), 0) })?;
         if self.config.as_raw().max_keys != 0 {
             return Err(Error {
                 code: sys::OCELOT_INVALID_INPUT,
+            });
+        }
+        if num_threads == 0 {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
             });
         }
         let count = keys.len() / kb;
@@ -1209,14 +1224,20 @@ impl Decoder {
     /// Lock-free stateless (`max_keys == 0`) multi-threaded local-key ingestion using cached internal scratch.
     pub fn ingest_local_batch_mt(&mut self, keys: &[u8], num_threads: u32) -> Result<()> {
         let kb = self.config.key_bytes();
-        if keys.len().checked_rem(kb) != Some(0) || num_threads == 0 {
+        if keys.len().checked_rem(kb) != Some(0) {
             return Err(Error {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
+        check(unsafe { sys::ocelot_decoder_ingest_local_batch(self.handle.as_ptr(), core::ptr::null(), 0) })?;
         if self.config.as_raw().max_keys != 0 {
             return Err(Error {
                 code: sys::OCELOT_INVALID_INPUT,
+            });
+        }
+        if num_threads == 0 {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
             });
         }
         let count = keys.len() / kb;
@@ -1727,7 +1748,7 @@ unsafe extern "C" fn v2_rust_lookup_trampoline(
 pub enum V2ProcessOutcome {
     /// Reconciliation completed and verified (`OCELOT_OK`).
     Solved,
-    /// Second flight required (`OCELOT_NEED_MORE`); send this `16 B` / `32 B` `OR20` request frame to [`V2Encoder::respond`].
+    /// Second flight required (`OCELOT_NEED_MORE`); send this `16 B` `OR20` request frame to [`V2Encoder::respond`].
     NeedMore(Vec<u8>),
 }
 

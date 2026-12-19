@@ -718,12 +718,339 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
     }
 }
 
+struct NewtonSpyState {
+    const ocelot::OcelotKernelTable* base = nullptr;
+    uint32_t mul_calls = 0u;
+    uint32_t as_calls = 0u;
+    uint32_t bm_scalar_xor_calls = 0u;
+};
+
+static NewtonSpyState g_newton_spy{};
+
+static void spy_gf64_mul_batch(const uint64_t* a, const uint64_t* b, uint64_t* dst, size_t count) noexcept {
+    ++g_newton_spy.mul_calls;
+    g_newton_spy.base->gf64_mul_batch(a, b, dst, count);
+}
+
+static void spy_gf64_as_batch(const uint64_t* h, uint64_t* dst, uint8_t* ok, size_t count) noexcept {
+    ++g_newton_spy.as_calls;
+    g_newton_spy.base->gf64_artin_schreier_batch(h, dst, ok, count);
+}
+
+static void spy_gf64_mul_scalar_xor_batch(uint64_t c, const uint64_t* src, uint64_t* dst, size_t count) noexcept {
+    ++g_newton_spy.bm_scalar_xor_calls;
+    g_newton_spy.base->gf64_mul_scalar_xor_batch(c, src, dst, count);
+}
+
+static void test_r5_peel_gate_newton_and_mt_boundaries() {
+    const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(OCELOT_ISA_AUTO);
+
+    /* 1. R4-Nit-02: Behavioral execution proof for Newton d=1 & d=2 fastpaths vs BM64 fallback (d >= 3) */
+    {
+        ocelot::OcelotKernelTable spy_kt = *kt;
+        g_newton_spy.base = kt;
+        spy_kt.gf64_mul_batch = &spy_gf64_mul_batch;
+        spy_kt.gf64_artin_schreier_batch = &spy_gf64_as_batch;
+        spy_kt.gf64_mul_scalar_xor_batch = &spy_gf64_mul_scalar_xor_batch;
+
+        uint64_t syn32[32] = {};
+        uint64_t out_roots[32] = {};
+        uint32_t out_cnt = 0u;
+
+        /* d = 1 ({r1}, parity = 1): executes commit_newton_d12 d=1 without entering BM64! */
+        const uint64_t r1 = 0x13579BDF2468ACE1ULL;
+        std::memset(syn32, 0, sizeof(syn32));
+        kt->gf64_pinsketch_accum_d32(&r1, 1u, syn32);
+        g_newton_spy.mul_calls = g_newton_spy.as_calls = g_newton_spy.bm_scalar_xor_calls = 0u;
+        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(&spy_kt, syn32, 24u, 1, out_roots, out_cnt));
+        CHECK(out_cnt == 1u && out_roots[0] == r1);
+        CHECK(g_newton_spy.bm_scalar_xor_calls == 0u && g_newton_spy.as_calls == 0u && g_newton_spy.mul_calls == 2u);
+
+        /* d = 1 + root 0 ({0, r1}, parity = 0): executes commit_newton_d12 d=1 without entering BM64! */
+        g_newton_spy.mul_calls = g_newton_spy.as_calls = g_newton_spy.bm_scalar_xor_calls = 0u;
+        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(&spy_kt, syn32, 24u, 0, out_roots, out_cnt));
+        CHECK(out_cnt == 2u && out_roots[0] == 0ULL && out_roots[1] == r1);
+        CHECK(g_newton_spy.bm_scalar_xor_calls == 0u && g_newton_spy.as_calls == 0u && g_newton_spy.mul_calls == 2u);
+
+        /* d = 2 ({r1, r2}, parity = 0): executes commit_newton_d12 d=2 Artin-Schreier path without entering BM64! */
+        const uint64_t r12[2] = {0x13579BDF2468ACE1ULL, 0xFEDCBA9876543213ULL};
+        std::memset(syn32, 0, sizeof(syn32));
+        kt->gf64_pinsketch_accum_d32(r12, 2u, syn32);
+        g_newton_spy.mul_calls = g_newton_spy.as_calls = g_newton_spy.bm_scalar_xor_calls = 0u;
+        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(&spy_kt, syn32, 24u, 0, out_roots, out_cnt));
+        CHECK(out_cnt == 2u);
+        std::sort(out_roots, out_roots + 2u);
+        CHECK(out_roots[0] == r12[0] && out_roots[1] == r12[1]);
+        CHECK(g_newton_spy.bm_scalar_xor_calls == 0u && g_newton_spy.as_calls == 1u && g_newton_spy.mul_calls >= 13u);
+
+        /* d = 3 ({r1, r2, r3}, parity = 1): falls through to BM64 (bm_scalar_xor_calls > 0)! */
+        const uint64_t r123[3] = {0x13579BDF2468ACE1ULL, 0xFEDCBA9876543213ULL, 0x0102030405060709ULL};
+        std::memset(syn32, 0, sizeof(syn32));
+        kt->gf64_pinsketch_accum_d32(r123, 3u, syn32);
+        g_newton_spy.mul_calls = g_newton_spy.as_calls = g_newton_spy.bm_scalar_xor_calls = 0u;
+        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(&spy_kt, syn32, 24u, 1, out_roots, out_cnt));
+        CHECK(out_cnt == 3u && g_newton_spy.bm_scalar_xor_calls >= 64u);
+    }
+
+    /* 2. R4-P1-05: Stateful (max_keys > 0) gated Packet-0 PinSketch failure MUST latch peel_started & reject set_peel_gate! */
+    {
+        ocelot_config_t cfg{};
+        CHECK(ocelot_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.profile = OCELOT_PROFILE_PAIR3_21B;
+        cfg.flags = OCELOT_FLAG_PRF_AES128_MMO | OCELOT_FLAG_PINSKETCH_D32;
+        cfg.key_bytes = 8u;
+        cfg.max_keys = 64u; /* stateful! */
+        cfg.max_cells = 64u;
+        cfg.max_diff = 16u;
+        cfg.commitment_bytes = 32u;
+
+        size_t ews = 0u, dws = 0u, fb = 0u, flen = 0u;
+        CHECK(ocelot_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        CHECK(ocelot_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        CHECK(ocelot_frame_bytes_bound(OCELOT_PROFILE_PAIR3_21B, cfg.flags, 0u, 16u, &fb) == OCELOT_OK);
+        AlignedBuf ea(ews), da(dws);
+        ocelot_encoder_t* enc = nullptr;
+        ocelot_decoder_t* dec = nullptr;
+        CHECK(ocelot_encoder_init(&cfg, ea.ptr, ea.cap, &enc) == OCELOT_OK);
+        const uint64_t rkeys[2] = {0x9101ULL, 0x9102ULL};
+        const uint64_t lkeys[1] = {0x9201ULL};
+        CHECK(ocelot_encoder_ingest_batch(enc, rkeys, 2u) == OCELOT_OK);
+        for (uint32_t cw = 0u; cw < 4u; ++cw) {
+            ocelot::core_store_le64(cfg.remote_commitment + cw * 8u, enc->commit_acc[cw]);
+        }
+        cfg.remote_commitment[0] ^= 0x5Au; /* tamper commitment so stateful PinSketch solve aborts after peeling! */
+        std::vector<uint8_t> frm(fb);
+        CHECK(ocelot_encoder_emit_cells(enc, 0u, 16u, frm.data(), frm.size(), &flen) == OCELOT_OK);
+
+        CHECK(ocelot_decoder_init(&cfg, da.ptr, da.cap, &dec) == OCELOT_OK);
+        CHECK(ocelot_decoder_ingest_local_batch(dec, lkeys, 1u) == OCELOT_OK);
+        CHECK(ocelot_decoder_set_peel_gate(dec, 300u) == OCELOT_OK);
+        CHECK(ocelot_decoder_ingest_remote_frame(dec, frm.data(), flen) == OCELOT_OK);
+        CHECK(ocelot_decoder_step_peel_gated(dec, 8u, 0u) == OCELOT_CORRUPT);
+        CHECK(dec->peel_started && dec->gate_awake);
+        CHECK(ocelot_decoder_set_peel_gate(dec, 100u) == OCELOT_BAD_STATE);
+    }
+
+    /* 3. R4-P1-06: Vanished Packet-0 cells + nonzero diff_vtc WITHOUT PinSketch MUST return OCELOT_CORRUPT everywhere! */
+    {
+        ocelot_config_t cfg{};
+        CHECK(ocelot_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.profile = OCELOT_PROFILE_PAIR3_21B;
+        cfg.flags = OCELOT_FLAG_PRF_AES128_MMO; /* PinSketch DISABLED! */
+        cfg.key_bytes = 8u;
+        cfg.max_keys = 0u;
+        cfg.max_cells = 64u;
+        cfg.max_diff = 16u;
+
+        size_t ews = 0u, dws = 0u, fb = 0u, flen = 0u;
+        CHECK(ocelot_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        CHECK(ocelot_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        CHECK(ocelot_frame_bytes_bound(OCELOT_PROFILE_PAIR3_21B, cfg.flags, 0u, 16u, &fb) == OCELOT_OK);
+        AlignedBuf ea(ews), da(dws);
+        ocelot_encoder_t* enc = nullptr;
+        ocelot_decoder_t* dec = nullptr;
+        CHECK(ocelot_encoder_init(&cfg, ea.ptr, ea.cap, &enc) == OCELOT_OK);
+        std::vector<uint8_t> frm(fb);
+        CHECK(ocelot_encoder_emit_cells(enc, 0u, 16u, frm.data(), frm.size(), &flen) == OCELOT_OK);
+        /* Tamper vtc_sum128 in 48 B OCL1 header (bytes 32..47) while all 16 coded cells remain zero! */
+        frm[32u] ^= 0x01u;
+
+        CHECK(ocelot_decoder_init(&cfg, da.ptr, da.cap, &dec) == OCELOT_OK);
+        const struct { uint32_t thr; uint32_t bud; uint32_t force; } cases[4] = {
+            {300u, 0u, 0u}, /* sleeping, budget = 0 */
+            {300u, 8u, 0u}, /* sleeping, budget > 0 */
+            {0u,   0u, 0u}, /* awake, budget = 0 */
+            {300u, 0u, 1u}, /* forced wake, budget = 0 */
+        };
+        for (const auto& tc : cases) {
+            CHECK(ocelot_decoder_reset(dec, &cfg, 0) == OCELOT_OK);
+            CHECK(ocelot_decoder_set_peel_gate(dec, tc.thr) == OCELOT_OK);
+            CHECK(ocelot_decoder_ingest_remote_frame(dec, frm.data(), flen) == OCELOT_OK);
+            CHECK(ocelot_decoder_step_peel_gated(dec, tc.bud, tc.force) == OCELOT_CORRUPT);
+        }
+    }
+
+    /* 4. R4-P2-03: Nested Packet-0 PinSketch + residual singleton cells strictly obeys pop_budget = 0, 1, and force=1! */
+    {
+        for (uint32_t max_k : {0u, 64u}) {
+            ocelot_config_t cfg{};
+            CHECK(ocelot_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+            cfg.profile = OCELOT_PROFILE_PAIR3_21B;
+            cfg.flags = OCELOT_FLAG_PRF_AES128_MMO | OCELOT_FLAG_PINSKETCH_D32;
+            cfg.key_bytes = 8u;
+            cfg.max_keys = max_k;
+            cfg.max_cells = 16u; /* all keys land in cells 0..15! */
+            cfg.max_diff = 16u;
+
+            size_t ews = 0u, dws = 0u, fb = 0u, len_ps = 0u, len_5 = 0u;
+            CHECK(ocelot_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+            CHECK(ocelot_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+            CHECK(ocelot_frame_bytes_bound(OCELOT_PROFILE_PAIR3_21B, cfg.flags, 0u, 16u, &fb) == OCELOT_OK);
+            AlignedBuf ea1(ews), ea2(ews), da(dws);
+            ocelot_encoder_t* enc1 = nullptr;
+            ocelot_encoder_t* enc5 = nullptr;
+            ocelot_decoder_t* dec = nullptr;
+            CHECK(ocelot_encoder_init(&cfg, ea1.ptr, ea1.cap, &enc1) == OCELOT_OK);
+            CHECK(ocelot_encoder_init(&cfg, ea2.ptr, ea2.cap, &enc5) == OCELOT_OK);
+
+            const uint64_t k5[4] = {0x11001ULL, 0x22003ULL, 0x33007ULL, 0x4400FULL};
+            CHECK(ocelot_encoder_ingest_batch(enc1, k5, 1u) == OCELOT_OK);
+            CHECK(ocelot_encoder_ingest_batch(enc5, k5, 4u) == OCELOT_OK);
+            std::vector<uint8_t> frm_ps(fb), frm_spliced(fb);
+            CHECK(ocelot_encoder_emit_cells(enc1, 0u, 16u, frm_ps.data(), frm_ps.size(), &len_ps) == OCELOT_OK);
+            CHECK(ocelot_encoder_emit_cells(enc5, 0u, 16u, frm_spliced.data(), frm_spliced.size(), &len_5) == OCELOT_OK);
+            CHECK(len_ps == len_5 && len_5 >= 48u + 256u);
+            /* Splice valid 1-key PinSketch block (offsets 48..303) onto 4-key Frame-0 so PinSketch peels 1 key and leaves 3 singletons! */
+            std::memcpy(frm_spliced.data() + 48u, frm_ps.data() + 48u, 256u);
+
+            CHECK(ocelot_decoder_init(&cfg, da.ptr, da.cap, &dec) == OCELOT_OK);
+            CHECK(ocelot_decoder_ingest_remote_frame(dec, frm_spliced.data(), len_5) == OCELOT_OK);
+            /* Awake gate (threshold = 0) with pop_budget = 0 MUST NOT mutate PinSketch or peel! */
+            const uint64_t ps0_before = dec->diff_pinsketch_odd[0];
+            CHECK(ps0_before != 0ULL);
+            const ocelot_status_t st_b0 = ocelot_decoder_step_peel_gated(dec, 0u, 0u);
+            CHECK((st_b0 == OCELOT_MORE_WORK || st_b0 == OCELOT_NEED_MORE) &&
+                  !dec->peel_started && dec->diff_pinsketch_odd[0] == ps0_before);
+
+            /* Sleeping gate with force_final_peel = 1 and pop_budget = 0 wakes gate with 0 pops! */
+            CHECK(ocelot_decoder_reset(dec, &cfg, 0) == OCELOT_OK);
+            CHECK(ocelot_decoder_set_peel_gate(dec, 300u) == OCELOT_OK);
+            CHECK(ocelot_decoder_ingest_remote_frame(dec, frm_spliced.data(), len_5) == OCELOT_OK);
+            const ocelot_status_t st_f0 = ocelot_decoder_step_peel_gated(dec, 0u, 1u);
+            CHECK((st_f0 == OCELOT_MORE_WORK || st_f0 == OCELOT_NEED_MORE) &&
+                  dec->gate_awake && dec->diff_pinsketch_odd[0] == ps0_before && dec->peeled_set.num_keys == 0u);
+
+            /* pop_budget = 1 lets PinSketch peel its 1 key (rem_budget becomes 0), so 0 extra queued singletons drain in that call! */
+            const ocelot_status_t st_b1 = ocelot_decoder_step_peel_gated(dec, 1u, 0u);
+            CHECK(st_b1 == OCELOT_MORE_WORK && dec->peeled_set.num_keys == 1u && !dec->reconciled);
+        }
+    }
+
+    /* 5. R4-Nit-03: Exact 131,071 / 131,072 / 131,073 MT worker dispatch boundary + MT sleeping-gate cursor reset + n=65,569 T=UINT32_MAX */
+    {
+        uint64_t rng = 0x778899AABBCCDDEEULL;
+        std::vector<uint64_t> keys(131073u);
+        for (size_t i = 0u; i < keys.size(); ++i) {
+            keys[i] = next_u64(rng) ^ (static_cast<uint64_t>(i + 1u) << 17u);
+        }
+
+        ocelot_config_t cfg{};
+        CHECK(ocelot_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.profile = OCELOT_PROFILE_PAIR3_24B;
+        cfg.flags = OCELOT_FLAG_PRF_AES128_MMO;
+        cfg.key_bytes = 8u;
+        cfg.max_keys = 0u;
+        cfg.max_cells = 256u;
+        cfg.max_diff = 32u;
+
+        size_t ews = 0u, dws = 0u, mtws = 0u, fb = 0u;
+        CHECK(ocelot_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        CHECK(ocelot_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        CHECK(ocelot_decoder_mt_scratch_bytes(&cfg, 4u, &mtws) == OCELOT_OK);
+        CHECK(ocelot_frame_bytes_bound(OCELOT_PROFILE_PAIR3_24B, cfg.flags, 0u, 16u, &fb) == OCELOT_OK);
+        AlignedBuf ea(ews), da(dws), scr(mtws);
+        ocelot_encoder_t* enc = nullptr;
+        ocelot_decoder_t* dec = nullptr;
+        CHECK(ocelot_encoder_init(&cfg, ea.ptr, ea.cap, &enc) == OCELOT_OK);
+        CHECK(ocelot_decoder_init(&cfg, da.ptr, da.cap, &dec) == OCELOT_OK);
+
+        const struct { size_t n; uint32_t exp_pool; uint32_t exp_workers; } bnd[3] = {
+            {131071u, 0u, 0u},
+            {131072u, 1u, 4u},
+            {131073u, 1u, 4u},
+        };
+        for (const auto& b : bnd) {
+            CHECK(ocelot_decoder_reset(dec, &cfg, 0) == OCELOT_OK);
+            PoolTrace tr{};
+            CHECK(ocelot_decoder_ingest_local_batch_mt(
+                      dec, keys.data(), b.n, 4u, real_thread_pool_cb, &tr, scr.ptr, mtws) == OCELOT_OK);
+            CHECK(tr.pool_invocations.load() == b.exp_pool && tr.worker_invocations.load() == b.exp_workers);
+        }
+
+        /* Sleeping-gate energy cursor reset via actual parallel ocelot_decoder_ingest_local_batch_mt (>= 131,072 keys) after reset! */
+        CHECK(ocelot_encoder_ingest_batch(enc, keys.data(), 131073u) == OCELOT_OK);
+        CHECK(ocelot_decoder_reset(dec, &cfg, 0) == OCELOT_OK);
+        CHECK(ocelot_decoder_set_peel_gate(dec, 300u) == OCELOT_OK);
+        std::vector<uint8_t> f16(fb);
+        for (uint32_t c = 0u; c < 144u; c += 16u) {
+            size_t fl = 0u;
+            CHECK(ocelot_encoder_emit_cells(enc, c, 16u, f16.data(), f16.size(), &fl) == OCELOT_OK);
+            CHECK(ocelot_decoder_ingest_remote_frame(dec, f16.data(), fl) == OCELOT_OK);
+        }
+        CHECK(ocelot_decoder_step_peel_gated(dec, 0u, 0u) == OCELOT_NEED_MORE);
+        CHECK(!dec->gate_awake && dec->gate_adj_cursor == 144u);
+        PoolTrace tr_gate{};
+        CHECK(ocelot_decoder_ingest_local_batch_mt(
+                  dec, keys.data(), 131072u, 4u, real_thread_pool_cb, &tr_gate, scr.ptr, mtws) == OCELOT_OK);
+        CHECK(tr_gate.pool_invocations.load() == 1u);
+        CHECK(dec->gate_adj_cursor == 65u && dec->gate_adj_energy_lo == 0ULL && dec->gate_adj_energy_hi == 0ULL);
+        for (uint32_t c = 144u; c < 256u; c += 16u) {
+            size_t fl = 0u;
+            CHECK(ocelot_encoder_emit_cells(enc, c, 16u, f16.data(), f16.size(), &fl) == OCELOT_OK);
+            CHECK(ocelot_decoder_ingest_remote_frame(dec, f16.data(), fl) == OCELOT_OK);
+        }
+        CHECK(ocelot_decoder_step_peel_gated(dec, UINT32_MAX, 1u) == OCELOT_OK);
+        size_t nr = 0u, nl = 0u;
+        uint64_t got_k = 0ULL;
+        CHECK(ocelot_decoder_diff_counts(dec, &nr, &nl) == OCELOT_OK && nr == 1u && nl == 0u);
+        CHECK(ocelot_decoder_extract_diff(dec, &got_k, 1u, nullptr, 0u) == OCELOT_OK && got_k == keys[131072u]);
+
+        /* Historical n = 65,569, T = UINT32_MAX 128-bit RHS boundary:
+         * rhs = 2 * UINT32_MAX * (65,569 - 65) * 65,569 = 0x1_FFF9_FF80_0100_0080 (rhs_hi == 1 > 0)!
+         *   Case A: 3 alternating INT32_MIN/INT32_MAX steps at u=65..67 give 100*E with lhs_hi >= 2 > rhs_hi == 1 -> stays asleep!
+         *   Case B: 1 step at u=65 gives 100*E = 6500 * (2^32-1)^2 with lhs_hi == 0 < rhs_hi == 1 (which 64-bit truncated rhs would fail!) -> wakes! */
+        ocelot_config_t cfg65k = cfg;
+        cfg65k.max_cells = 65600u;
+        size_t d65_ws = 0u;
+        CHECK(ocelot_decoder_workspace_bytes(&cfg65k, &d65_ws) == OCELOT_OK);
+        AlignedBuf da65(d65_ws);
+        ocelot_decoder_t* dec65 = nullptr;
+        const int32_t c_min = INT32_MIN, c_max = INT32_MAX;
+
+        /* Case A: lhs_hi > rhs_hi (rhs_hi == 1) -> stays asleep */
+        CHECK(ocelot_decoder_init(&cfg65k, da65.ptr, da65.cap, &dec65) == OCELOT_OK);
+        const uint32_t st32 = dec65->spec.ram_cell_stride;
+        CHECK(ocelot_decoder_set_peel_gate(dec65, UINT32_MAX) == OCELOT_OK);
+        dec65->anchor_received = true;
+        std::memset(dec65->rx_bitmap, 0xFF, 65569u / 8u + 2u);
+        dec65->rx_cell_count = 65569u;
+        dec65->max_rx_cell_plus1 = 65569u;
+        dec65->diff_vtc_lo = 1ULL;
+        for (uint32_t u = 64u; u < 260u; ++u) {
+            const int32_t cv = (u & 1u) ? c_max : c_min;
+            std::memcpy(dec65->diff_cells + static_cast<size_t>(u) * st32 + (st32 - 4u), &cv, 4u);
+        }
+        CHECK(ocelot_decoder_step_peel_gated(dec65, 0u, 0u) == OCELOT_NEED_MORE);
+        CHECK(!dec65->gate_awake && dec65->gate_adj_cursor == 65569u && dec65->gate_adj_energy_hi > 0ULL);
+
+        /* Case B: lhs > 2^64 (100 * 65 * (2^32-1)^2 has lhs_hi == 6500 >> 64? wait: (2^32-1)^2 ~ 2^64, so 100 * 65 * 2^64 has lhs_hi ~ 6500, whereas
+         * u=65 with dc = 2^28 gives dc^2 = 2^56, E = 65 * 2^56, 100*E = 6500 * 2^56 -> lhs_hi == 25 > 1; with dc = 2^25 gives 100*65*2^50 ~ 1.8 * 2^62 ->
+         * use dc = 2^26 so 100 * 65 * 2^52 = 6500 * 2^52 = 0x1.964 * 2^64 -> lhs_hi == 1, lhs_lo < rhs_lo -> 1 < 1 || (1 == 1 && lhs_lo <= rhs_lo) WAKES,
+         * whereas 64-bit truncated rhs_lo would have seen lhs > rhs_lo!) */
+        CHECK(ocelot_decoder_reset(dec65, &cfg65k, 0) == OCELOT_OK);
+        CHECK(ocelot_decoder_set_peel_gate(dec65, UINT32_MAX) == OCELOT_OK);
+        dec65->anchor_received = true;
+        std::memset(dec65->rx_bitmap, 0xFF, 65569u / 8u + 2u);
+        dec65->rx_cell_count = 65569u;
+        dec65->max_rx_cell_plus1 = 65569u;
+        dec65->diff_vtc_lo = 1ULL;
+        const int32_t c_26 = (1 << 26);
+        std::memcpy(dec65->diff_cells + 65u * st32 + (st32 - 4u), &c_26, 4u); /* contributes at u=65 AND u=66: (65+66)*2^52 * 100 = 13100 * 2^52 -> lhs_hi == 3; at u=65..65568 constant c_26 gives ONLY 1 step at u=65 -> 6500 * 2^52 -> lhs_hi == 1, lhs_lo == 0x9640000000000000 < rhs_lo == 0xFF8001000080... */
+        for (uint32_t u = 65u; u < 65569u; ++u) {
+            std::memcpy(dec65->diff_cells + static_cast<size_t>(u) * st32 + (st32 - 4u), &c_26, 4u);
+        }
+        (void)ocelot_decoder_step_peel_gated(dec65, 0u, 0u);
+        CHECK(dec65->gate_awake);
+    }
+}
+
 } // namespace
 
 int main() {
     test_decoder_layout_and_interleave_anchor();
     test_mt_receiver_guard_and_large_parallel_directional();
     test_peel_gate_128bit_and_newton_pinsketch_parity();
+    test_r5_peel_gate_newton_and_mt_boundaries();
     std::printf("PASS: test_kit_experiments (1536B layout, interleave32/anchor, <131072 1T-guard + >=131072 MT directional oracle, 128b peel gate, PS24/{0,1} Newton & GF48x18b mul)\n");
     return 0;
 }

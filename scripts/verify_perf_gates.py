@@ -108,7 +108,7 @@ EXPECTED_31_SYMBOLS: Tuple[str, ...] = (
     "ocelot_workspace_alignment",
 )
 
-EXPECTED_20_V2_SYMBOLS: Tuple[str, ...] = (
+EXPECTED_28_V2_SYMBOLS: Tuple[str, ...] = (
     "ocelot_burst_interleave32_frame",
     "ocelot_decoder_contiguous_prefix_cells",
     "ocelot_decoder_has_anchor",
@@ -139,7 +139,7 @@ EXPECTED_20_V2_SYMBOLS: Tuple[str, ...] = (
     "ocelot_v2_wire_header_decode",
 )
 
-EXPECTED_51_SYMBOLS: Tuple[str, ...] = tuple(sorted(EXPECTED_31_SYMBOLS + EXPECTED_20_V2_SYMBOLS))
+EXPECTED_59_SYMBOLS: Tuple[str, ...] = tuple(sorted(EXPECTED_31_SYMBOLS + EXPECTED_28_V2_SYMBOLS))
 
 EXPECTED_13_KERNEL_SLOTS: Tuple[str, ...] = (
     "prf_eval_batch",
@@ -927,10 +927,10 @@ def parse_version_map_symbols(map_text: str) -> Tuple[List[str], List[str]]:
     syms2 = [tok.strip() for tok in global_sec2.split(";") if tok.strip()]
     if len(syms2) != len(set(syms2)):
         errors.append("cmake/ocelot.map: duplicate symbol in OCELOT_2.0 global list")
-    if sorted(syms2) != list(EXPECTED_20_V2_SYMBOLS):
+    if sorted(syms2) != list(EXPECTED_28_V2_SYMBOLS):
         errors.append(
-            f"cmake/ocelot.map: OCELOT_2.0 symbols ({len(syms2)}) != expected {len(EXPECTED_20_V2_SYMBOLS)} "
-            f"(diff={sorted(set(syms2) ^ set(EXPECTED_20_V2_SYMBOLS))})"
+            f"cmake/ocelot.map: OCELOT_2.0 symbols ({len(syms2)}) != expected {len(EXPECTED_28_V2_SYMBOLS)} "
+            f"(diff={sorted(set(syms2) ^ set(EXPECTED_28_V2_SYMBOLS))})"
         )
     all_syms = syms1 + syms2
     if len(all_syms) != len(set(all_syms)):
@@ -3075,7 +3075,7 @@ def verify_lowered_asm_reachability(
     if errs:
         return errs
 
-    abi_sym_set = set(EXPECTED_51_SYMBOLS)
+    abi_sym_set = set(EXPECTED_59_SYMBOLS)
     global_defs: Dict[str, Tuple[str, str]] = {}
     for gf, defs in sorted(global_defs_all.items()):
         if len(defs) > 1:
@@ -3101,7 +3101,7 @@ def verify_lowered_asm_reachability(
                 edges[(tu, fn)].add(ext_node)
 
     roots: List[Node] = []
-    for abi_sym in EXPECTED_51_SYMBOLS:
+    for abi_sym in EXPECTED_59_SYMBOLS:
         if abi_sym in global_defs_all and len(global_defs_all[abi_sym]) > 1:
             continue
         if abi_sym in global_defs and global_defs[abi_sym] in tu_per_fn:
@@ -3128,7 +3128,7 @@ def verify_lowered_asm_reachability(
         if not any(_symbol_matches_ocelot_core_algorithm(sym, fn_name) for sym in reachable_defined_callees):
             errs.append(
                 f"S7-ASM: documented algorithm 'ocelot::{fn_name}' (with canonical parameter signature) "
-                f"is unreachable from the {len(EXPECTED_51_SYMBOLS)} exported OCELOT ABI entry points"
+                f"is unreachable from the {len(EXPECTED_59_SYMBOLS)} exported OCELOT ABI entry points"
             )
         # Also reject dead real definitions masked by an overload/duplicate stub in another TU!
         for (def_tu, def_sym) in sorted(tu_per_fn.keys()):
@@ -3167,7 +3167,7 @@ def verify_lowered_asm_reachability(
     def _walk_from_abi_subset(pred) -> Set[str]:
         sub_roots = [
             global_defs[s]
-            for s in EXPECTED_51_SYMBOLS
+            for s in EXPECTED_59_SYMBOLS
             if pred(s) and s in global_defs and global_defs[s] in tu_per_fn
         ]
         vis: Set[Node] = set(sub_roots)
@@ -3482,7 +3482,7 @@ OC20_CHK_FIELD(ocelot_v2_wire_req_t, req_param_u32, 8u,  4u);
 OC20_CHK_FIELD(ocelot_v2_wire_req_t, req_mac32,     12u, 4u);
 OC20_CHK_FIELD(ocelot_v2_wire_req_t, r_e,           16u, 16u);
 
-/* 7. Exact C99 prototype compatibility check across all 51 exports (31 OCELOT_1.0 + 20 OCELOT_2.0) */
+/* 7. Exact C99 prototype compatibility check across all 59 exports (31 OCELOT_1.0 + 28 OCELOT_2.0) */
 static void ocelot_c99_prototype_freeze_check(void) {
     uint32_t (*p01)(void) = &ocelot_api_version;
     const char *(*p02)(ocelot_status_t) = &ocelot_status_string;
@@ -3729,6 +3729,58 @@ def audit_v2_hybrid_and_specialization_reachability(fs: FSView) -> List[str]:
                         "S7-HYBRID: no active SLPB-8 layer in [65, 255] exercises >= 64 B Slot-12 v2_gf256_mul_xor_batch"
                     )
 
+        # R4-P1-01: Enforce unmodified m_checks operand forwarding in ocelot_v2_hybrid_encode_wide_planes -> kt->v2_sr_irs_encode_planes128
+        m_wp_hdr = re.search(
+            r"\bvoid\s+ocelot_v2_hybrid_encode_wide_planes\s*\(([^)]*)\)",
+            sr_clean,
+            re.S,
+        )
+        wp_body = _extract_named_cpp_fn_body(sr_clean, "ocelot_v2_hybrid_encode_wide_planes")
+        if not m_wp_hdr or wp_body is None:
+            errs.append("S7-HYBRID: src/core/ocelot_v2_sr_irs.cpp missing ocelot_v2_hybrid_encode_wide_planes definition")
+        else:
+            wp_params = [p.strip() for p in m_wp_hdr.group(1).split(",") if p.strip()]
+            m_param_match = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", wp_params[2]) if len(wp_params) >= 3 else None
+            if not m_param_match:
+                errs.append("S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes missing 3rd uint32_t m_checks parameter")
+            else:
+                wp_m_name = m_param_match.group(1)
+                if re.search(
+                    rf"\b{re.escape(wp_m_name)}\s*(?:=(?!=)|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=|--|\+\+)",
+                    wp_body,
+                ):
+                    errs.append(
+                        f"S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes mutates {wp_m_name} before v2_sr_irs_encode_planes128 dispatch"
+                    )
+                wp_calls = list(re.finditer(r"->\s*v2_sr_irs_encode_planes128\s*\(([^;{}]*)\)\s*;", wp_body, re.S))
+                if not wp_calls:
+                    errs.append(
+                        "S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes must invoke kt->v2_sr_irs_encode_planes128(...)"
+                    )
+                else:
+                    for mc in wp_calls:
+                        raw_args = mc.group(1)
+                        # Split top-level comma arguments respecting parentheses
+                        args_top = []
+                        depth_p = 0
+                        cur_a = []
+                        for ch in raw_args:
+                            if ch == "(":
+                                depth_p += 1
+                            elif ch == ")":
+                                depth_p -= 1
+                            if ch == "," and depth_p == 0:
+                                args_top.append("".join(cur_a).strip())
+                                cur_a = []
+                            else:
+                                cur_a.append(ch)
+                        args_top.append("".join(cur_a).strip())
+                        if len(args_top) != 4 or args_top[1] != wp_m_name:
+                            errs.append(
+                                f"S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes must forward unmodified 3rd parameter "
+                                f"{wp_m_name!r} as 2nd argument to v2_sr_irs_encode_planes128 (got {args_top[1] if len(args_top) > 1 else raw_args!r})"
+                            )
+
     for rel in (
         "src/kernels/ocelot_v2_generic_impl.hpp",
         "src/kernels/ocelot_v2_avx512_bw_impl.hpp",
@@ -3837,7 +3889,7 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
                     "S1: AGENTS.md '### Repo Spec Anchor' block diverges from protected canonical specification"
                 )
 
-    # S2: 59-symbol OCELOT_1.0 + OCELOT_2.0 ABI parity, frozen C99 struct field offsets & 51 typed prototypes
+    # S2: 59-symbol OCELOT_1.0 + OCELOT_2.0 ABI parity, frozen C99 struct field offsets & 59 typed prototypes
     if not fs.exists("cmake/ocelot.map"):
         errors.append("S2: missing cmake/ocelot.map")
         map_syms: List[str] = []
@@ -3868,15 +3920,15 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
             )
         )
 
-    if sorted(map_syms) != list(EXPECTED_51_SYMBOLS):
+    if sorted(map_syms) != list(EXPECTED_59_SYMBOLS):
         errors.append(
-            f"S2: cmake/ocelot.map symbols ({len(map_syms)}) != expected {len(EXPECTED_51_SYMBOLS)} OCELOT_1.0+OCELOT_2.0 exports "
-            f"(diff={sorted(set(map_syms) ^ set(EXPECTED_51_SYMBOLS))})"
+            f"S2: cmake/ocelot.map symbols ({len(map_syms)}) != expected {len(EXPECTED_59_SYMBOLS)} OCELOT_1.0+OCELOT_2.0 exports "
+            f"(diff={sorted(set(map_syms) ^ set(EXPECTED_59_SYMBOLS))})"
         )
-    if sorted(hdr_syms) != list(EXPECTED_51_SYMBOLS):
+    if sorted(hdr_syms) != list(EXPECTED_59_SYMBOLS):
         errors.append(
-            f"S2: include/ocelot.h OCELOT_API symbols ({len(hdr_syms)}) != expected {len(EXPECTED_51_SYMBOLS)} OCELOT_1.0+OCELOT_2.0 exports "
-            f"(diff={sorted(set(hdr_syms) ^ set(EXPECTED_51_SYMBOLS))})"
+            f"S2: include/ocelot.h OCELOT_API symbols ({len(hdr_syms)}) != expected {len(EXPECTED_59_SYMBOLS)} OCELOT_1.0+OCELOT_2.0 exports "
+            f"(diff={sorted(set(hdr_syms) ^ set(EXPECTED_59_SYMBOLS))})"
         )
 
     errors.extend(audit_v2_hybrid_and_specialization_reachability(fs))
@@ -3963,7 +4015,7 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         expanded_raw = expand_local_kernel_includes(fs, ktu, fs.read_text(ktu))
         expanded_nocomment = strip_comments_and_strings(expanded_raw)
         all_ktu_defs = scan_defined_function_names(expanded_nocomment)
-        for abi_collide in sorted(all_ktu_defs & set(EXPECTED_51_SYMBOLS)):
+        for abi_collide in sorted(all_ktu_defs & set(EXPECTED_59_SYMBOLS)):
             errors.append(f"S5: {ktu}: kernel TU defines reserved OCELOT ABI symbol {abi_collide!r}")
         exp_pp, _ = strip_disabled_pp_blocks(expanded_nocomment)
         exp_active, _ = strip_dead_runtime_if_blocks(exp_pp)
@@ -4603,7 +4655,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         + "".join(f"        {s};\n" for s in EXPECTED_31_SYMBOLS)
         + "    local:\n        *;\n};\n\n"
         + "OCELOT_2.0 {\n    global:\n"
-        + "".join(f"        {s};\n" for s in EXPECTED_20_V2_SYMBOLS)
+        + "".join(f"        {s};\n" for s in EXPECTED_28_V2_SYMBOLS)
         + "} OCELOT_1.0;\n"
     )
     files["include/ocelot.h"] = (
@@ -4623,7 +4675,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "sizeof(ocelot_wire_header_t) == 48 && sizeof(ocelot_wire_cont_header_t) == 16 && "
         "sizeof(ocelot_v2_config_t) == 128 && sizeof(ocelot_v2_wire_header_t) == 48 && "
         "sizeof(ocelot_v2_wire_req_t) == 32) ? 1 : -1];\n"
-        + "".join(f"OCELOT_API int {s}(int x);\n" for s in EXPECTED_51_SYMBOLS)
+        + "".join(f"OCELOT_API int {s}(int x);\n" for s in EXPECTED_59_SYMBOLS)
         + "#ifdef __cplusplus\n}\n#endif\n#endif\n"
     )
 
@@ -4707,7 +4759,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "struct OcelotKernelTable {\n"
         "    int isa_id;\n"
         "    const char* isa_name;\n"
-        + "".join(f"    void (*{sl})(int);\n" for sl in EXPECTED_13_KERNEL_SLOTS)
+        + "".join("    void (*v2_sr_irs_encode_planes128)(const uint8_t*, uint32_t, uint8_t*, uint8_t*);\n" if sl == "v2_sr_irs_encode_planes128" else f"    void (*{sl})(int);\n" for sl in EXPECTED_13_KERNEL_SLOTS)
         + "};\n"
         "void ocelot_prf_ctx_init(OcelotPrfCtx* c, const uint8_t* s, const uint8_t* e, uint32_t eb, uint32_t pm, uint32_t kb) noexcept;\n"
         "uint32_t ocelot_pack_cells_to_wire(const ProfileSpec& sp, const uint8_t* cells, uint32_t n, uint8_t* out) noexcept;\n"
@@ -4716,7 +4768,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "}\n#endif\n"
     )
     for ktu, getter in EXPECTED_9_KERNEL_TUS:
-        stub_fns = "\n".join(f"static void impl_{sl}(int x) {{ (void)x; }}" for sl in EXPECTED_13_KERNEL_SLOTS)
+        stub_fns = "\n".join("static void impl_v2_sr_irs_encode_planes128(const uint8_t* p, uint32_t m, uint8_t* o, uint8_t* sc) { (void)p; (void)m; (void)o; (void)sc; }" if sl == "v2_sr_irs_encode_planes128" else f"static void impl_{sl}(int x) {{ (void)x; }}" for sl in EXPECTED_13_KERNEL_SLOTS)
         init_list = ", ".join(["1", '"isa"', *(f"&impl_{sl}" for sl in EXPECTED_13_KERNEL_SLOTS)])
         extra_prf = (
             "void ocelot_prf_ctx_init(OcelotPrfCtx* c, const uint8_t* s, const uint8_t* e, uint32_t eb, uint32_t pm, uint32_t kb) noexcept "
@@ -4764,7 +4816,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "}\n"
     )
 
-    slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_13_KERNEL_SLOTS)
+    slot_calls = "\n".join("    kt->v2_sr_irs_encode_planes128(nullptr, 0u, nullptr, nullptr);" if sl == "v2_sr_irs_encode_planes128" else f"    kt->{sl}(0);" for sl in EXPECTED_13_KERNEL_SLOTS)
     abi_defs = [
         'extern "C" int ocelot_active_isa(int x) { '
         "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); "
@@ -4777,7 +4829,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "return ocelot::run_dec_only(kt); }",
         *(
             f'extern "C" int {sym}(int x) {{ return x + 1; }}'
-            for sym in EXPECTED_51_SYMBOLS
+            for sym in EXPECTED_59_SYMBOLS
             if sym not in ("ocelot_active_isa", "ocelot_v2_encoder_emit_flight1", "ocelot_v2_decoder_process_frame")
         ),
     ]
@@ -4813,7 +4865,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "    if (m_checks >= kV2HybridLchMinM) { v2_lch_encode_1b_wide(c, m_checks, o, kt); return; }\n"
         "    o[0] = c[0];\n"
         "}\n"
-        "void ocelot_v2_hybrid_encode_wide_planes(const OcelotKernelTable* kt, const uint8_t* pl, uint32_t m, uint8_t* o, uint8_t* sc) noexcept { (void)kt; (void)sc; if (m) o[0] = pl[0]; }\n"
+        "void ocelot_v2_hybrid_encode_wide_planes(const OcelotKernelTable* kt, const uint8_t* pl, uint32_t m, uint8_t* o, uint8_t* sc) noexcept { if (!kt || m == 0u || m > 256u) return; kt->v2_sr_irs_encode_planes128(pl, m, o, sc); }\n"
         "bool ocelot_v2_hybrid_decode_layer256(const uint8_t* ws, uint32_t m_checks, const uint32_t* ke, uint32_t ne, const uint32_t* cb, uint32_t nc, uint8_t* od, V2BumpArena& ar) noexcept {\n"
         "    (void)ke; (void)ne; (void)cb; (void)nc; (void)ar;\n"
         "    if (m_checks == 1u) { od[0] = ws[0]; return true; }\n"
@@ -5201,12 +5253,22 @@ def run_self_tests() -> int:
     )
     expect(any("S7-HYBRID:" in e and "half" in e for e in audit_source_tree(mfs)), "R3-P1-02(3): v2_gf256_mul_xor_batch(16) not rejected")
 
-    # (4) Remapping `r` away from `m_checks - 1u` before `switch (r)` (making `case 9u:` syntactically present yet dead)
+    # (4a) Remapping `r` away from `m_checks - 1u` before `switch (r)` (making `case 9u:` syntactically present yet dead)
     mfs = clean.clone()
     mfs.files["src/kernels/ocelot_v2_avx512_gfni_impl.hpp"] = mfs.files["src/kernels/ocelot_v2_avx512_gfni_impl.hpp"].replace(
         "unsigned r = m_checks - 1u;", "unsigned r = (m_checks == 10u ? 5u : m_checks - 1u);", 1
     )
-    expect(any("S7-HYBRID:" in e and "m_checks - 1" in e for e in audit_source_tree(mfs)), "R3-P1-02(4): remapped r before switch(r) not rejected")
+    expect(any("S7-HYBRID:" in e and "m_checks - 1" in e for e in audit_source_tree(mfs)), "R3-P1-02(4a): remapped r before switch(r) not rejected")
+
+    # (4b) R4-P1-01: Remapping wide-plane 2nd argument `(m == 10u ? 11u : m)` in ocelot_v2_hybrid_encode_wide_planes -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_v2_sr_irs.cpp"] = mfs.files["src/core/ocelot_v2_sr_irs.cpp"].replace(
+        "kt->v2_sr_irs_encode_planes128(pl, m, o, sc);",
+        "kt->v2_sr_irs_encode_planes128(pl, (m == 10u ? 11u : m), o, sc);",
+        1,
+    )
+    expect(any("S7-HYBRID:" in e and "v2_sr_irs_encode_planes128" in e for e in audit_source_tree(mfs)),
+           "R4-P1-01(4b): wide-plane m=10 -> 11 argument remapping in ocelot_v2_hybrid_encode_wide_planes not rejected")
 
     # (5) Disabling O3 PinSketch Newton fastpath (`cap >= 3u` -> `cap >= 99u`)
     mfs = clean.clone()
@@ -6405,7 +6467,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             b_msg = f" + build-dir {args.build_dir} 0 FP insns" if args.build_dir else ""
             print(
                 f"PASS: --check-source {src_root} (verbatim {len(EXPECTED_SPEC_ANCHOR_BLOCK_NORM)}-char Spec Anchor OK, "
-                f"{len(EXPECTED_51_SYMBOLS)}/{len(EXPECTED_51_SYMBOLS)} ABI-root reachable "
+                f"{len(EXPECTED_59_SYMBOLS)}/{len(EXPECTED_59_SYMBOLS)} ABI-root reachable "
                 f"call-graph across {len(DOCUMENTED_CORE_ALGORITHMS)}/{len(DOCUMENTED_CORE_ALGORITHMS)} core algorithms + "
                 f"{len(EXPECTED_13_KERNEL_SLOTS)}/{len(EXPECTED_13_KERNEL_SLOTS)} SSA indirect kernel slots + "
                 f"{len(EXPECTED_9_KERNEL_TUS)}/{len(EXPECTED_9_KERNEL_TUS)} kernel getters OK, "

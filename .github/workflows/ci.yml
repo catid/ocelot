@@ -153,6 +153,10 @@ jobs:
           python3 -B scripts/verify_perf_gates.py --check-source . --build-dir build
           UNDEF_V1=$(nm -u build/CMakeFiles/test_frozen_v1_consumer.dir/tests/test_frozen_v1_consumer.c.o | grep -c 'ocelot_')
           test "${UNDEF_V1}" -eq 31
+          UNDEF_59=$(nm -u build/CMakeFiles/test_c99_abi.dir/tests/test_c99_abi.c.o | grep -c 'ocelot_')
+          test "${UNDEF_59}" -eq 59
+          UNDEF_59_EXE=$(nm -u build/test_c99_abi | grep -c 'ocelot_')
+          test "${UNDEF_59_EXE}" -eq 59
       - name: Audit Per-TU ISA Isolation, Effective Opt Flag & Mach-O 59-Symbol Shared Exports
         if: ${{ matrix.audit_shared && !matrix.audit_linked_elf }}
         run: |
@@ -243,7 +247,9 @@ jobs:
         run: |
           cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOCELOT_BUILD_SHARED=OFF -DOCELOT_BUILD_TESTS=OFF -DOCELOT_BUILD_FUZZERS=ON -DOCELOT_WARNINGS_AS_ERRORS=ON -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-fuzz -j
-          ./build-fuzz/fuzz_ocelot_wire_and_api -max_total_time=10 -max_len=4096 -print_final_stats=1
+          mkdir -p "${RUNNER_TEMP}/fuzz-work"
+          cp -f fuzz/corpus/* "${RUNNER_TEMP}/fuzz-work/"
+          ./build-fuzz/fuzz_ocelot_wire_and_api "${RUNNER_TEMP}/fuzz-work" -max_total_time=10 -max_len=131072 -print_final_stats=1
 
   bindings:
     name: Language Bindings (Rust, Go, Python + Binding Object ISA/Stack Audit)

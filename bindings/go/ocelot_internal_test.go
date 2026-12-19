@@ -260,29 +260,118 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 		t.Fatalf("expected >= 1 parallel dispatch on 131072 keys, got %d", decDisp0)
 	}
 
-	allocDecWithScratch := testing.AllocsPerRun(10, func() {
+	// Preserve 512-key shortcut 0-alloc measurement AND measure genuine 131,072-key parallel dispatch!
+	allocDecShortcut := testing.AllocsPerRun(10, func() {
 		if err := dec.IngestLocalBatchMTWithScratch(smallKeys, 4, decScr); err != nil {
 			panic(err)
 		}
 	})
-	if allocDecWithScratch != 0 {
-		t.Fatalf("expected 0 Go allocs/run for Decoder.IngestLocalBatchMTWithScratch, got %v", allocDecWithScratch)
+	if allocDecShortcut != 0 {
+		t.Fatalf("expected 0 Go allocs/run for shortcut Decoder.IngestLocalBatchMTWithScratch, got %v", allocDecShortcut)
 	}
 
-	allocDecCached := testing.AllocsPerRun(5, func() {
+	_, decScrCreated0, decScrDisp0 := decScr.state.poolStats()
+	allocDecWithScratch := testing.AllocsPerRun(4, func() {
+		if err := dec.IngestLocalBatchMTWithScratch(bigKeys, 4, decScr); err != nil {
+			panic(err)
+		}
+	})
+	_, decScrCreated1, decScrDisp1 := decScr.state.poolStats()
+	if allocDecWithScratch != 0 || decScrCreated1 != decScrCreated0 || decScrDisp1 < decScrDisp0+4 {
+		t.Fatalf("explicit 131k Decoder MT: allocs=%v created %d->%d disp %d->%d",
+			allocDecWithScratch, decScrCreated0, decScrCreated1, decScrDisp0, decScrDisp1)
+	}
+
+	allocDecCached := testing.AllocsPerRun(4, func() {
 		if err := dec.IngestLocalBatchMT(bigKeys, 4); err != nil {
 			panic(err)
 		}
 	})
-	if allocDecCached != 0 {
-		t.Fatalf("expected 0 Go allocs/run for parallel 131k Decoder.IngestLocalBatchMT, got %v", allocDecCached)
-	}
 	_, decCreated1, decDisp1 := dec.state.mtScratch.state.poolStats()
-	if decCreated1 != decCreated0 || decDisp1 <= decDisp0 {
-		t.Fatalf("unexpected Decoder MT pool stats: created %d->%d disp %d->%d", decCreated0, decCreated1, decDisp0, decDisp1)
+	if allocDecCached != 0 || decCreated1 != decCreated0 || decDisp1 < decDisp0+4 {
+		t.Fatalf("cached 131k Decoder MT: allocs=%v created %d->%d disp %d->%d",
+			allocDecCached, decCreated0, decCreated1, decDisp0, decDisp1)
 	}
 
-	// 2. V2Encoder MT: explicit scratch + cached parallel dispatch
+	// Verify exact serial vs parallel directional reconciliation parity on 131,072 keys (R4-P2-09)
+	{
+		enc131, err := NewEncoder(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer enc131.Close()
+		remOnly := makeTestKeys(3, 0x77770001)
+		locOnly := makeTestKeys(2, 0x88880001)
+		if err := enc131.IngestBatchMT(bigKeys, 4); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc131.IngestBatch(remOnly); err != nil {
+			t.Fatal(err)
+		}
+		bound, err := FrameBytesBound(cfg.Profile, cfg.Flags, 0, cfg.MaxCells)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frmBuf := make([]byte, bound)
+		nFrm, err := enc131.EmitCells(0, cfg.MaxCells, frmBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frm := frmBuf[:nFrm]
+		dec1T, err := NewDecoder(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dec1T.Close()
+		if err := dec1T.IngestLocalBatch(bigKeys); err != nil {
+			t.Fatal(err)
+		}
+		if err := dec1T.IngestLocalBatch(locOnly); err != nil {
+			t.Fatal(err)
+		}
+		if err := dec1T.IngestRemoteFrame(frm); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := dec1T.PeelAll(); err != nil || p != ProgressSolved {
+			t.Fatalf("1T PeelAll=(%v,%v)", p, err)
+		}
+		rem1T, loc1T, err := dec1T.ExtractDiff()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, useExplicit := range []bool{false, true} {
+			if err := dec.Reset(cfg, false); err != nil {
+				t.Fatal(err)
+			}
+			if useExplicit {
+				if err := dec.IngestLocalBatchMTWithScratch(bigKeys, 4, decScr); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := dec.IngestLocalBatchMT(bigKeys, 4); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := dec.IngestLocalBatch(locOnly); err != nil {
+				t.Fatal(err)
+			}
+			if err := dec.IngestRemoteFrame(frm); err != nil {
+				t.Fatal(err)
+			}
+			if p, err := dec.PeelAll(); err != nil || p != ProgressSolved {
+				t.Fatalf("MT(explicit=%v) PeelAll=(%v,%v)", useExplicit, p, err)
+			}
+			remMT, locMT, err := dec.ExtractDiff()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(remMT) != string(rem1T) || string(locMT) != string(loc1T) {
+				t.Fatalf("131k Decoder 1T vs MT(explicit=%v) directional diff mismatch", useExplicit)
+			}
+		}
+	}
+
+	// 2. V2Encoder MT: explicit scratch + cached genuine parallel dispatch (>= 8,192 keys) + 512-key shortcut
 	v2Cfg := V2Config{
 		Profile:   V2ProfileT3Indexed46,
 		KeyBytes:  8,
@@ -301,31 +390,141 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 	}
 	defer v2Scr.Close()
 
-	// Warm V2 cached scratch & mtNeedLocked cache
-	if err := v2Enc.IngestBatchMT(smallKeys, 4); err != nil {
+	v2ParKeys := makeTestKeys(8192, 0x50000001)
+
+	// Warm V2 cached scratch & mtNeedLocked cache on genuine 8,192-key parallel batch
+	if err := v2Enc.IngestBatchMT(v2ParKeys, 4); err != nil {
 		t.Fatal(err)
 	}
-	if err := v2Enc.IngestBatchMTWithScratch(smallKeys, 4, v2Scr); err != nil {
+	if err := v2Enc.IngestBatchMTWithScratch(v2ParKeys, 4, v2Scr); err != nil {
 		t.Fatal(err)
 	}
 
-	allocV2WithScratch := testing.AllocsPerRun(10, func() {
+	allocV2Shortcut := testing.AllocsPerRun(10, func() {
 		if err := v2Enc.IngestBatchMTWithScratch(smallKeys, 4, v2Scr); err != nil {
 			panic(err)
 		}
 	})
-	if allocV2WithScratch != 0 {
-		t.Fatalf("expected 0 Go allocs/run for V2Encoder.IngestBatchMTWithScratch, got %v", allocV2WithScratch)
+	if allocV2Shortcut != 0 {
+		t.Fatalf("expected 0 Go allocs/run for shortcut V2Encoder.IngestBatchMTWithScratch, got %v", allocV2Shortcut)
 	}
 
-	allocV2Cached := testing.AllocsPerRun(10, func() {
-		if err := v2Enc.IngestBatchMT(smallKeys, 4); err != nil {
+	_, v2ScrCreated0, v2ScrDisp0 := v2Scr.state.poolStats()
+	allocV2WithScratch := testing.AllocsPerRun(6, func() {
+		if err := v2Enc.IngestBatchMTWithScratch(v2ParKeys, 4, v2Scr); err != nil {
 			panic(err)
 		}
 	})
-	if allocV2Cached != 0 {
-		t.Fatalf("expected 0 Go allocs/run for V2Encoder.IngestBatchMT, got %v", allocV2Cached)
+	_, v2ScrCreated1, v2ScrDisp1 := v2Scr.state.poolStats()
+	if allocV2WithScratch != 0 || v2ScrCreated1 != v2ScrCreated0 || v2ScrDisp1 < v2ScrDisp0+6 {
+		t.Fatalf("explicit 8k V2Encoder MT: allocs=%v created %d->%d disp %d->%d",
+			allocV2WithScratch, v2ScrCreated0, v2ScrCreated1, v2ScrDisp0, v2ScrDisp1)
 	}
+
+	_, v2CachedCreated0, v2CachedDisp0 := v2Enc.state.mtScratch.state.poolStats()
+	allocV2Cached := testing.AllocsPerRun(6, func() {
+		if err := v2Enc.IngestBatchMT(v2ParKeys, 4); err != nil {
+			panic(err)
+		}
+	})
+	_, v2CachedCreated1, v2CachedDisp1 := v2Enc.state.mtScratch.state.poolStats()
+	if allocV2Cached != 0 || v2CachedCreated1 != v2CachedCreated0 || v2CachedDisp1 < v2CachedDisp0+6 {
+		t.Fatalf("cached 8k V2Encoder MT: allocs=%v created %d->%d disp %d->%d",
+			allocV2Cached, v2CachedCreated0, v2CachedCreated1, v2CachedDisp0, v2CachedDisp1)
+	}
+
+	// Verify exact serial vs parallel V2 directional reconciliation parity on 8,192 keys (R4-P2-09)
+	{
+		v2RemExtra := makeTestKeys(4, 0x99990001)
+		v2LocExtra := makeTestKeys(3, 0xAAAA0001)
+		v2Enc1T, err := NewV2Encoder(v2Cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v2Enc1T.Close()
+		if err := v2Enc1T.IngestBatch(v2ParKeys); err != nil {
+			t.Fatal(err)
+		}
+		if err := v2Enc1T.IngestBatch(v2RemExtra); err != nil {
+			t.Fatal(err)
+		}
+		f1T, err := v2Enc1T.EmitFlight1(V2TierAuto)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v2DecCfg := v2Cfg
+		v2DecCfg.MaxKeys = 16384
+		v2Dec1T, err := NewV2Decoder(v2DecCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v2Dec1T.Close()
+		if err := v2Dec1T.IngestLocalBatch(v2ParKeys); err != nil {
+			t.Fatal(err)
+		}
+		if err := v2Dec1T.IngestLocalBatch(v2LocExtra); err != nil {
+			t.Fatal(err)
+		}
+		if req, err := v2Dec1T.ProcessFrame(f1T); err != nil || req != nil {
+			t.Fatalf("v2 1T ProcessFrame: req=%v err=%v", req, err)
+		}
+		v2Rem1T, v2Loc1T, err := v2Dec1T.ExtractDiff()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, useExplicit := range []bool{false, true} {
+			if err := v2Enc.Reset(nil); err != nil {
+				t.Fatal(err)
+			}
+			if useExplicit {
+				if err := v2Enc.IngestBatchMTWithScratch(v2ParKeys, 4, v2Scr); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := v2Enc.IngestBatchMT(v2ParKeys, 4); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := v2Enc.IngestBatch(v2RemExtra); err != nil {
+				t.Fatal(err)
+			}
+			fMT, err := v2Enc.EmitFlight1(V2TierAuto)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(fMT) != string(f1T) {
+				t.Fatalf("8k V2Encoder 1T vs MT(explicit=%v) frame mismatch", useExplicit)
+			}
+			v2DecMT, err := NewV2Decoder(v2DecCfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := v2DecMT.IngestLocalBatch(v2ParKeys); err != nil {
+				v2DecMT.Close()
+				t.Fatal(err)
+			}
+			if err := v2DecMT.IngestLocalBatch(v2LocExtra); err != nil {
+				v2DecMT.Close()
+				t.Fatal(err)
+			}
+			if req, err := v2DecMT.ProcessFrame(fMT); err != nil || req != nil {
+				v2DecMT.Close()
+				t.Fatalf("v2 MT ProcessFrame: req=%v err=%v", req, err)
+			}
+			v2RemMT, v2LocMT, err := v2DecMT.ExtractDiff()
+			v2DecMT.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(v2RemMT) != string(v2Rem1T) || string(v2LocMT) != string(v2Loc1T) {
+				t.Fatalf("8k V2 1T vs MT(explicit=%v) directional diff mismatch", useExplicit)
+			}
+		}
+	}
+	t.Logf("ZERO_ALLOC_MT_RECEIPT: dec_explicit=%.1f(disp+%d) dec_cached=%.1f(disp+%d) v2_explicit=%.1f(disp+%d) v2_cached=%.1f(disp+%d) shortcuts=(%.1f,%.1f)",
+		allocDecWithScratch, decScrDisp1-decScrDisp0, allocDecCached, decDisp1-decDisp0,
+		allocV2WithScratch, v2ScrDisp1-v2ScrDisp0, allocV2Cached, v2CachedDisp1-v2CachedDisp0,
+		allocDecShortcut, allocV2Shortcut)
 }
 
 func TestR3P110PanicNilUnderGodebugPanicNil1(t *testing.T) {
@@ -530,5 +729,80 @@ func TestR3P220RetainedHandlesCleanedOnClose(t *testing.T) {
 	if !deleted {
 		h.Delete()
 		t.Fatalf("retained cgo.Handle was not deleted during V2Decoder.Close()")
+	}
+
+	// R4-P2-12: Exercise ACTUAL ProcessFrame deregistration failure via v2DeregLookupHook!
+	encF, err := NewV2Encoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encF.Close()
+	var k32 [32]byte
+	k32[0] = 0x5A
+	if err := encF.IngestBatch(k32[:]); err != nil {
+		t.Fatal(err)
+	}
+	f1, err := encF.EmitFlight1(V2TierAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decF, err := NewV2Decoder(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decF.SetLookup(func(uint64) [][]byte { return nil }); err != nil {
+		decF.Close()
+		t.Fatal(err)
+	}
+
+	origHook := v2DeregLookupHook
+	v2DeregLookupHook = func(_ *v2DecoderState) int32 {
+		return StatusBadState
+	}
+	_, procErr := decF.ProcessFrame(f1)
+	v2DeregLookupHook = origHook
+
+	se, ok := procErr.(StatusError)
+	if !ok || se.Code != StatusBadState {
+		decF.Close()
+		t.Fatalf("expected StatusBadState on deregistration failure, got %v", procErr)
+	}
+	decF.state.mu.Lock()
+	if !decF.state.poisoned || len(decF.state.retainedHandles) != 1 {
+		nRet := len(decF.state.retainedHandles)
+		decF.state.mu.Unlock()
+		decF.Close()
+		t.Fatalf("expected poisoned=true and 1 retained cgo.Handle, got poisoned=%v retained=%d", decF.state.poisoned, nRet)
+	}
+	retH := decF.state.retainedHandles[0]
+	retOp, _ := retH.Value().(*v2LookupOp)
+	decF.state.mu.Unlock()
+	if retOp == nil || retOp.fn != nil || retOp.st != nil {
+		decF.Close()
+		t.Fatalf("retained v2LookupOp failed to sever fn/st references: %+v", retOp)
+	}
+	if _, _, errDC := decF.DiffCounts(); errDC == nil {
+		decF.Close()
+		t.Fatalf("expected DiffCounts rejection after deregistration failure")
+	}
+	if _, _, errED := decF.ExtractDiff(); errED == nil {
+		decF.Close()
+		t.Fatalf("expected ExtractDiff rejection after deregistration failure")
+	}
+	_ = origHook(decF.state)
+	decF.Close()
+	retDeleted := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				retDeleted = true
+			}
+		}()
+		_ = retH.Value()
+	}()
+	if !retDeleted {
+		retH.Delete()
+		t.Fatalf("actual deregistration-failed cgo.Handle was not deleted by Close()")
 	}
 }

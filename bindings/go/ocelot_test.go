@@ -1206,9 +1206,27 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 		encSnap.Close()
 		t.Fatal(err)
 	}
-	// Mutate caller's exporter array in place AND point v2Cfg.ChannelExporter elsewhere
+	// Mutate caller's exporter array in place AND point v2Cfg.ChannelExporter elsewhere (R4-P2-12)
 	for i := range exp {
 		exp[i] ^= 0xFF
+	}
+	otherExp := [32]byte{0xDE, 0xAD, 0xBE, 0xEF}
+	v2Cfg.ChannelExporter = &otherExp
+	afterScratch, err := v2Cfg.EncoderMtScratchBytes(4)
+	if err != nil || afterScratch != wantScratch {
+		t.Fatalf("EncoderMtScratchBytes(4) after exporter mutation = (%d, %v), want %d", afterScratch, err, wantScratch)
+	}
+	mutEnc, err := ocelot.NewV2Encoder(v2Cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutFrm, err := mutEnc.EmitFlight1(ocelot.V2TierAuto)
+	mutEnc.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, mutErr := decSnap.ProcessFrame(mutFrm); mutErr == nil {
+		t.Fatalf("expected session auth failure against mutated exporter frame")
 	}
 	k8 := make([]byte, 16)
 	binary.LittleEndian.PutUint64(k8[0:8], 0x1111)
@@ -1322,12 +1340,25 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 	if err := decT.Reset(&t5cCfg); err != nil {
 		t.Fatal(err)
 	}
-	for tries := 0; tries < 20 && retired.Load() < 3; tries++ {
+	// R4-P2-12: Direct non-null -> non-null SetLookup replacement MUST retire replaced owner immediately
+	installTracked()
+	installTracked()
+	for tries := 0; tries < 20 && retired.Load() < 4; tries++ {
 		runtime.GC()
 		time.Sleep(2 * time.Millisecond)
 	}
-	if retired.Load() < 3 {
-		t.Fatalf("expected all 3 replaced/reset callbacks retired by GC, got %d", retired.Load())
+	if retired.Load() < 4 {
+		t.Fatalf("expected direct non-null replaced callback retired while replacement stays active, got %d", retired.Load())
+	}
+	if err := decT.SetLookup(nil); err != nil {
+		t.Fatal(err)
+	}
+	for tries := 0; tries < 20 && retired.Load() < 5; tries++ {
+		runtime.GC()
+		time.Sleep(2 * time.Millisecond)
+	}
+	if retired.Load() < 5 {
+		t.Fatalf("expected all 5 replaced/reset callbacks retired by GC, got %d", retired.Load())
 	}
 
 	// Excessive 100,000-record slice bounded to <= 8 inspections in O(1) (R2-P2-18)

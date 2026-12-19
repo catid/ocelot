@@ -656,6 +656,7 @@ using V2T5CDupResolveFn = uint32_t (*)(
     const uint64_t* y_odd,
     uint32_t n_odd,
     uint64_t out_h0_cands[8],
+    ocelot_status_t& out_fault_st,
     V2BumpArena& arena) noexcept;
 
 /* Saved decoder 2-flight continuation state across Flight 1 -> OR20 -> Flight 2 */
