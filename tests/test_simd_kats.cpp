@@ -1126,56 +1126,26 @@ static uint64_t kat_fnv1a64(const void* data, size_t len) noexcept {
     return h;
 }
 
-struct GoldenCantorKat {
-    uint32_t m;
-    uint64_t fnv64;
-};
-
-static constexpr GoldenCantorKat kCantorKats[9] = {
-    {16u, 0xcd5c6617bcbe4db1ULL},
-    {32u, 0xcf3290869284c0d9ULL},
-    {33u, 0xe669c0d65d8aac23ULL},
-    {64u, 0x95bda3b7e1da2ca8ULL},
-    {110u, 0xc78ce4930766214eULL},
-    {174u, 0x4e3f091ee806fef4ULL},
-    {241u, 0xd06662333485f5a5ULL},
-    {255u, 0xc0d1f84a97b1ac38ULL},
-    {256u, 0x2f51fc70fce28725ULL},
-};
-
 struct GoldenV2TranscriptKat {
     uint32_t max_diff;
     uint32_t prof;
     uint32_t two_fl;
+    uint32_t jr;
+    uint32_t d_rem;
+    uint32_t d_loc;
+    uint32_t exp_req_flags;
     size_t f1_len;
     uint64_t f1_fnv;
     size_t req_len;
     uint64_t req_fnv;
     size_t f2_len;
     uint64_t f2_fnv;
-};
-
-static constexpr GoldenV2TranscriptKat kV2GoldenKats[16] = {
-    {96u, 3u, 0u, 2927u, 0xebe4bc148fb1a9abULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 3u, 1u, 1660u, 0x6225bbc75b8207b9ULL, 16u, 0x308ce9747431bfe4ULL, 882u, 0x5e080cdc6c671265ULL},
-    {96u, 4u, 0u, 2721u, 0xacf8dd2fd0b5e1caULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 4u, 1u, 1728u, 0x17254019208b27feULL, 16u, 0x8a6bac581fe6bd00ULL, 1279u, 0x479ae3028e2b1e1bULL},
-    {96u, 5u, 0u, 6536u, 0x6f3a42639d18f7e6ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 5u, 1u, 1712u, 0xaaff156a1a935177ULL, 16u, 0xa00b6f857bd5c065ULL, 3718u, 0x20883929f1a63448ULL},
-    {96u, 7u, 0u, 7624u, 0xbbb126619f6b89a0ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 7u, 1u, 1808u, 0x35b4b1d62a194545ULL, 16u, 0x8f352b29057c8bb8ULL, 4006u, 0x42f2f987eafd4149ULL},
-    {1000u, 3u, 0u, 41231u, 0x65614326d3b996b5ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {1000u, 3u, 1u, 1660u, 0x39b81728117e675bULL, 16u, 0xe733074a25e31dd6ULL, 882u, 0xf276103f19b54cdcULL},
-    {1000u, 4u, 0u, 65795u, 0xf9dd40ed7ded894eULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {1000u, 4u, 1u, 1728u, 0x0e9f7c889b86a55cULL, 16u, 0x1ab558cab59877ccULL, 1279u, 0x9b174a7a05f65d31ULL},
-    {1000u, 5u, 0u, 70664u, 0x2afcc0677f5ac0f1ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {1000u, 5u, 1u, 1712u, 0x1b741e4ec19e175dULL, 16u, 0x58811afb842304b3ULL, 3718u, 0x37f7028c2ca2ee8bULL},
-    {1000u, 7u, 0u, 80360u, 0x0d486b7047569540ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {1000u, 7u, 1u, 1808u, 0x718d4e2f5c95b361ULL, 16u, 0xc5b9ee6d8915a51fULL, 4006u, 0x4c119c555e04b106ULL},
 };
 
 struct GoldenV2EscalationKat {
     uint32_t prof;
+    uint32_t jr;
+    uint32_t exp_req_flags;
     size_t f1_len;
     uint64_t f1_fnv;
     size_t req_len;
@@ -1184,11 +1154,182 @@ struct GoldenV2EscalationKat {
     uint64_t f2_fnv;
 };
 
-static constexpr GoldenV2EscalationKat kV2Escalation10kKats[4] = {
-    {3u, 1660u, 0xa3fc8ac73e69b14dULL, 16u, 0x0f3b58e89e7eb986ULL, 41231u, 0x094ddb18ea99a573ULL},
-    {4u, 1728u, 0xc71f277a0cbdae41ULL, 16u, 0x508c96a90d0ec80cULL, 65795u, 0x7d3b2b2e81f7602eULL},
-    {5u, 1712u, 0x0f8f7d54228664d6ULL, 16u, 0xb49c3a04277afe42ULL, 74264u, 0x3a2be4fa85d398e5ULL},
-    {7u, 1808u, 0x3adf82d88d4e5781ULL, 16u, 0x5b6f035096c8e906ULL, 85160u, 0x876a31a5aed71e02ULL},
+static constexpr uint64_t kAll256LayerKats[256] = {
+    0xaf63bd4c8601b7dfULL, 0x087ffc07b52ca35aULL, 0x6bf2c119e137538bULL, 0x7032119c43b71f30ULL,
+    0x00825f8f5f18b243ULL, 0xd87e8f0db879c98dULL, 0xc1f7cf00a18bfa1cULL, 0xfe7245e2b774da6dULL,
+    0x5472bd2bf1c53a41ULL, 0xcf0f1624d38b9761ULL, 0x44514a702f18533fULL, 0xd7f2937dc979a289ULL,
+    0x6cd5f7f8ad088c25ULL, 0xb2525976b0a03e5bULL, 0xbba7f7db1d50511dULL, 0xcd5c6617bcbe4db1ULL,
+    0x060830d1613be444ULL, 0xa962e0af6e3160daULL, 0xcaa43f85f27355a5ULL, 0x4cb6a9a0ee2e7346ULL,
+    0x5830d420c29bb86fULL, 0x573211b8b7ddcaecULL, 0xec96ee5621d12928ULL, 0x84459729277115f9ULL,
+    0x99e7053a331cd293ULL, 0x075d7cf4168c6753ULL, 0xd1b4f5a0f002d701ULL, 0x65603494d4f295adULL,
+    0x777cbe3950dfcdc1ULL, 0xbe150d112e3126c1ULL, 0x5a6357dadb940351ULL, 0xcf3290869284c0d9ULL,
+    0xe669c0d65d8aac23ULL, 0x105ef640f2a2c1beULL, 0x741dcd5c4a8e9107ULL, 0xdd350bd2b0408bc8ULL,
+    0x21ae7a017dacd939ULL, 0xe852cf888cb592cdULL, 0x7a4969071888630cULL, 0x5320ff0eafc12018ULL,
+    0x023180f4a5298de1ULL, 0xe3abeeb4a59bf6bdULL, 0x791d24f56803e918ULL, 0xd06f51ffbea5ccffULL,
+    0xd2f50e90f3bade5bULL, 0x3146644e268850acULL, 0x42ecb0cb79a05cc0ULL, 0x588cd3bfab7d081eULL,
+    0xf454cbb0657645e7ULL, 0xa25b9bbc67f816cdULL, 0xd9bfc624aa8da0dfULL, 0x8e7e3e4dcea7d14aULL,
+    0xc85560362728ffe6ULL, 0x921205048aaa35cbULL, 0xded3a2b79f383e94ULL, 0xd9dbc8038c91d7beULL,
+    0xc24bf807dbd0812eULL, 0xf797855a834b4e30ULL, 0x01c67dcd18f70f1fULL, 0xfb5787816bcfca0cULL,
+    0xe5856aea3214855eULL, 0x1639aef318de0419ULL, 0xa208891341413c26ULL, 0x95bda3b7e1da2ca8ULL,
+    0x4b694c74c5b8f1e1ULL, 0xdcde1d6bf941d9a9ULL, 0x8f45ac788ae4e2aaULL, 0x584702d402eda136ULL,
+    0xee4ad640f9c8a098ULL, 0xb1ca32686fe819c6ULL, 0x02ad327627636731ULL, 0xefb480c4ede94ea6ULL,
+    0x390512a0436ffd8cULL, 0x539c9b52974c874fULL, 0x5fa316571709aaabULL, 0x8bc9defc256d69ebULL,
+    0xf56eed7398e976e5ULL, 0xf4f40b6cd4b476b0ULL, 0xef2599ed6ea4d390ULL, 0x01b85c730213e70aULL,
+    0x002c8f6c87d250e8ULL, 0x1e08106aca5e8aa1ULL, 0x663ea475dea5c28dULL, 0x6234694953aa464fULL,
+    0x89556e992a55d765ULL, 0xb2026642efdd20e8ULL, 0x573414bd94bde9a3ULL, 0xeb689e23beb38e20ULL,
+    0xb653a8bd0b1be536ULL, 0xec0da839e067b51dULL, 0x82ea11585038ec75ULL, 0xaca7ef1050b9cc82ULL,
+    0x1b2766b92bb5f22aULL, 0xd9e5bea5462a8af6ULL, 0x6bed50d63a491dbaULL, 0xad5e30050a3daf3cULL,
+    0xd4baef9066d0f0d5ULL, 0x4a95e65eb509383cULL, 0xc5ef3ded9eab80f1ULL, 0x01068dc49d6b0d09ULL,
+    0x29309e177ce8515bULL, 0xe5ede9e93ec21d58ULL, 0x75627455a3d8f4e7ULL, 0x4f40888569a81021ULL,
+    0x52b81cb2889369c6ULL, 0x2242805e127cac27ULL, 0xb3ac23d969d84accULL, 0x25cb506eda866b52ULL,
+    0xbee5045d52686688ULL, 0xc78ce4930766214eULL, 0x7a896ed5928a224bULL, 0xc1a9f8e800b8dcacULL,
+    0xccae04393a1df296ULL, 0xe9a3d33dc0e35012ULL, 0xe4b040eec241763dULL, 0xd8f4cbb4153c4a82ULL,
+    0xe4403e001571ebe1ULL, 0x4b14ad247092de09ULL, 0x270082eb498fbe8aULL, 0xd59d60cdff416951ULL,
+    0x3bd57008bc270636ULL, 0xd2b385d7b64f7445ULL, 0x5680ca8ac902ba07ULL, 0xff927cd38fa29b09ULL,
+    0xe8851e7d114d6619ULL, 0x679911846684c3d9ULL, 0x8ddcc2fa33990a4dULL, 0xa729c325ad0cc31cULL,
+    0x18ba35050cb06214ULL, 0xb4cad8948fb7cdf3ULL, 0xec7b61703551f507ULL, 0x279bf8aa9a43fe05ULL,
+    0x920625e42189a314ULL, 0xaa15eaa4fce0e018ULL, 0xe41db759b21ca1b3ULL, 0xbb1ff969a6a64a84ULL,
+    0x9d9ed1862c8fc319ULL, 0x64a1fcfdb849fb02ULL, 0x493cc22025b6fbedULL, 0x2938fea015ecbac6ULL,
+    0xf8931a054140cc50ULL, 0xa2c1b2ede11b76b4ULL, 0xaa99fc3581ab1d36ULL, 0x8ec518eb55c3317eULL,
+    0x5c1a58e2baac44b3ULL, 0x2d09b34332b8acdeULL, 0x4028572f2fcd8374ULL, 0xd20fb22e3a368897ULL,
+    0x27344b8ceaa9fd65ULL, 0x47d9e372bed9c599ULL, 0xf10299fa4c09f1faULL, 0x915d224f34e5591aULL,
+    0xe69b1d96e1b79e23ULL, 0x91319a618b020709ULL, 0xb950b8bf3472909fULL, 0x56bae8e61eac5c34ULL,
+    0x0bf666061ee16fc5ULL, 0x351e7366790fc415ULL, 0x52827b1fb5cab5ecULL, 0xfe6c55e1e771c3adULL,
+    0xc3d8f3dc464e617fULL, 0x1808304b77303623ULL, 0x06208f3b86ec99cdULL, 0x55ec802644082dfaULL,
+    0x090b040599e4e8d9ULL, 0x42a054847ff70fcdULL, 0x2d7ee32570cef3f2ULL, 0x1d8ff69eafa8989aULL,
+    0xe43815a47b7a5232ULL, 0x459f637dd0da60c7ULL, 0x2836c7c9e3125a5bULL, 0x676fa60cd82f355eULL,
+    0xf1ed02d358388321ULL, 0x4e3f091ee806fef4ULL, 0xfc1b1a8443e2a161ULL, 0x44afffbf5a192c83ULL,
+    0xd03c122618c69d80ULL, 0x9cb021bc197d4671ULL, 0xbc8fda9f4fded918ULL, 0x4749b8b4b7ab20f4ULL,
+    0xcd651e1417c7d1d9ULL, 0xcaa33f2468885e79ULL, 0xdbc28ddd9fb82bd9ULL, 0x23c21a9665f123b1ULL,
+    0xb3f6498f38bea894ULL, 0x8a275a5d6bf81454ULL, 0xb8f31ebe768af416ULL, 0xd011cda36e1d90b0ULL,
+    0xabd166b41c3d58ceULL, 0x3229d20bfc3d0c8aULL, 0x7a1ca75d9bbca527ULL, 0x3b56310fa18dbb57ULL,
+    0x6130818f83d4fe2cULL, 0xfa6ab4dd02ec8b4aULL, 0x6fdd388bf7f1b61fULL, 0x069db0d64fb94961ULL,
+    0xf73c892977d72117ULL, 0xf2fe9776a28df6b2ULL, 0x74922396373a50bfULL, 0x4ea3683fd81787d0ULL,
+    0xb731307c2ffa7964ULL, 0x430eaa05869c13a5ULL, 0x8dfded63bb345332ULL, 0x7acdc77719e9b805ULL,
+    0x95625c6108246137ULL, 0xfa8457e0d5d1746dULL, 0x80556d0b52e8482eULL, 0xf970533de0b2674bULL,
+    0x8c44b724cf257a3fULL, 0x7e3e038bfcafaf70ULL, 0x330f34de5e86ab2aULL, 0x49824ada9ed557cfULL,
+    0xbdbc807be4835b3dULL, 0xeaa99e854b342224ULL, 0xf25af77ec996cd61ULL, 0x67607b708b3fed1dULL,
+    0xe8df433c9da09599ULL, 0x53f500ffd7de76f3ULL, 0x87c6d0bbcf02b4faULL, 0xb988b420c197e47fULL,
+    0xdb2edda8f519c33eULL, 0x8a6607187ac6fdd3ULL, 0xf25b6598a0207ad5ULL, 0xf1c7d658172fa65cULL,
+    0x063827af65f8a9d0ULL, 0x8a15350a45887b72ULL, 0x2a84d37426ea3129ULL, 0x29e4bb5e1ff1fc37ULL,
+    0x21a6f8f048303648ULL, 0x5eef484aa9ec3c58ULL, 0x3cd420debc6a71beULL, 0xc6e5a17a28df5525ULL,
+    0xd7869393737dc243ULL, 0xb76f578d3eb1a17cULL, 0x63d3880187d5de59ULL, 0x764e4499d068815eULL,
+    0x6f807f5d2194c76aULL, 0x0c1fea400fcefccdULL, 0x6937d5dadcb78cf1ULL, 0x816d12e50be40f10ULL,
+    0xd06662333485f5a5ULL, 0xa3eeb4023fa0bc55ULL, 0x2f5832d21e200109ULL, 0x92e0220930630525ULL,
+    0xf5df559d38425880ULL, 0x0cd67b2698bb89b3ULL, 0x8bfc7b9586aa2bdbULL, 0x88318813d327f9cbULL,
+    0x942376afccec82a7ULL, 0xa4c4f5b935e1620bULL, 0xdc1071b68dfb1038ULL, 0xeb01fa33419d77f3ULL,
+    0xf1d361187e919af4ULL, 0x7bc8f69f116a56ceULL, 0xc0d1f84a97b1ac38ULL, 0x2f51fc70fce28725ULL
+};
+
+static constexpr uint64_t kAll256WidePlaneKats[256] = {
+    0x8421ae126c7ced25ULL, 0x66db9fb577bf6b25ULL, 0xcb5b165f84339725ULL, 0x56bf22be7bf0cf25ULL,
+    0x75041d2b52712d25ULL, 0xbeadf7c697360575ULL, 0x437ee8f05d0d7925ULL, 0xdea05f793215b151ULL,
+    0xeb4157f40e244fa5ULL, 0xd0e2d4c0d25305c5ULL, 0xd0d0ca3e21cf5e25ULL, 0x69045b34d7b45831ULL,
+    0xcc32bc2bea0c5925ULL, 0xbfd15caf429d7a71ULL, 0x7941eebfe1b73525ULL, 0xf1d3cddce48701a9ULL,
+    0x28013cdf19df2da5ULL, 0x77e6176a4bbfdf81ULL, 0xdb60797f68026a25ULL, 0xf4a52013b404bc45ULL,
+    0xaec4fb9e757c1b25ULL, 0x0d2d899e48e49f59ULL, 0x3b541007b1b8e325ULL, 0xdae327777c72ce09ULL,
+    0x845db848f92881a5ULL, 0x7acca0eab7c85031ULL, 0x1c6800cae13fc725ULL, 0x8b228fd50884f555ULL,
+    0x63834c9a7bcf52a5ULL, 0xcd11b2bc63d6438dULL, 0x883a28df5ea1c625ULL, 0xc39ceedaa093b7bdULL,
+    0x3937141309162d25ULL, 0x2bfe4f9f6284f725ULL, 0x691ee6b80287c125ULL, 0xb54ec33c111e8b25ULL,
+    0x3937315ab6495525ULL, 0x21817f931a081f25ULL, 0xe8239eb4645ae925ULL, 0xc6ecc1ddbd41b325ULL,
+    0xd351fe7e4cbc7d25ULL, 0x437aec553acb4725ULL, 0x5c8e4571af6e1125ULL, 0x8a3e8632d2a4db25ULL,
+    0x1f968d47cc6fa525ULL, 0x41063bafc4ce6f25ULL, 0x77af14b9e3c13925ULL, 0x6df0de0551480325ULL,
+    0x55363f813562cd25ULL, 0x7501636cb8119725ULL, 0x6338965701546125ULL, 0x65b2e71f392b2b25ULL,
+    0x7d04c6f48795f525ULL, 0x988ca9561494bf25ULL, 0x73bfa41308278925ULL, 0x9cb60f4a8a4e5325ULL,
+    0x23f8256bc3091d25ULL, 0x758aa335da57e725ULL, 0xdb3b67b7f83ab125ULL, 0x282e145144b17b25ULL,
+    0x0da8acb0e7bc4525ULL, 0x992036d6095b0f25ULL, 0x5b855b0fd18dd925ULL, 0xb9d103fd6854a325ULL,
+    0xe6d0fe8df5af6d25ULL, 0x06349a00a19e3725ULL, 0xf8d947e494210125ULL, 0x52573c18f537cb25ULL,
+    0xf7ce0cccece29525ULL, 0xe7f1527fa3215f25ULL, 0xac5548003ff42925ULL, 0xf3fb6a6deb5af325ULL,
+    0xd71f1937cd55bd25ULL, 0x4442361d0de48725ULL, 0x1679c52cd5075125ULL, 0x54fa8cc64abe1b25ULL,
+    0x1be5b5989708e525ULL, 0xae556aa2e1e7af25ULL, 0x31a97934535a7925ULL, 0x9213f0ec13614325ULL,
+    0x1065c3b949fc0d25ULL, 0xf91b65db1f2ad725ULL, 0x04a96de0baeda125ULL, 0xe10934a945446b25ULL,
+    0x64857563e62f3525ULL, 0xe9c6ed8fc5adff25ULL, 0x5520fcfc0bc0c925ULL, 0x431e45c7e0679325ULL,
+    0xe04d4c626ba25d25ULL, 0xea4d178ad5712725ULL, 0x5a19d05045d3f125ULL, 0x37996211e4cabb25ULL,
+    0x16681a7eda558525ULL, 0xbbe549964e744f25ULL, 0x6e7fe1a769271925ULL, 0x6e431751526de325ULL,
+    0x16a301833248ad25ULL, 0x2989397c30b77725ULL, 0xc3a17acb75ba4125ULL, 0x79e6435029510b25ULL,
+    0x206d7339737bd525ULL, 0xba74ed067c3a9f25ULL, 0x13af35866b8d6925ULL, 0x82d013d869743325ULL,
+    0x5559316b9deefd25ULL, 0x64a6b9ff30fdc725ULL, 0x543bfba24aa09125ULL, 0xf95006b412d75b25ULL,
+    0x6b9a4de3b1a22525ULL, 0x3f5f46304f00ef25ULL, 0x68bd06e912f3b925ULL, 0x4837e9ad257a8325ULL,
+    0x60872a6bae954d25ULL, 0x35a18763d6441725ULL, 0xd509e124c486e125ULL, 0x875bda8da15dab25ULL,
+    0x2b1878cd94c87525ULL, 0xb8b2c363c6c73f25ULL, 0x6fdc641f5f5a0925ULL, 0x2e12471f8680d325ULL,
+    0x6e693ad3643b9d25ULL, 0x729a8ffa208a6725ULL, 0x1550b9a2e36d3125ULL, 0xc5b3ed2cd4e3fb25ULL,
+    0x2c36c2471ceec525ULL, 0xf8a2d2f0e38d8f25ULL, 0x59655b7950c05925ULL, 0x971d2ffd82ff9925ULL,
+    0xb01cb9a45d466325ULL, 0x8835a4352e212d25ULL, 0x5e4f4cef1d8ff725ULL, 0x919b33615392c125ULL,
+    0xcf21996af8298b25ULL, 0xe88e233b33545525ULL, 0xd43c77512d131f25ULL, 0x5684de7c0d65e925ULL,
+    0xd448e3dafc4cb325ULL, 0xcebff4dd21c77d25ULL, 0x88840141a5d64725ULL, 0x53de1b17b0791125ULL,
+    0x0a5316be69afdb25ULL, 0x2d702ae4f97aa525ULL, 0x30d7908a87d96f25ULL, 0x6d8d22fe3ccc3925ULL,
+    0x3e82ffdf40530325ULL, 0xc666271cba6dcd25ULL, 0xdeab1af5d31c9725ULL, 0xafda7ff9b25f6125ULL,
+    0x731dbd0780362b25ULL, 0xdd0b9b4e64a0f525ULL, 0xb1b4e64d879fbf25ULL, 0x01f10bd411328925ULL,
+    0x91eabc0129595325ULL, 0xe8ec8943f8141d25ULL, 0x8a6d885ba562e725ULL, 0xd85df0575945b125ULL,
+    0x1eb3ba963bbc7b25ULL, 0x483742c774c74525ULL, 0xbc8fe6ea2c660f25ULL, 0xe790a74d8a98d925ULL,
+    0xe9c4c690b75fa325ULL, 0xf23c69a2daba6d25ULL, 0xc19937c31ca93725ULL, 0xd65afa80a52c0125ULL,
+    0xc26c3dba9c42cb25ULL, 0x29eeefa029ed9525ULL, 0xeb4900b0762c5f25ULL, 0xf07103baa8ff2925ULL,
+    0x297acdddea65f325ULL, 0x306416896260bd25ULL, 0x1621177c38ef8725ULL, 0xd8e92cc596125125ULL,
+    0x03c374c4a1c91b25ULL, 0xf75370288413e525ULL, 0x5be5a1f064f2af25ULL, 0x3cbc2f6b6c657925ULL,
+    0x4c9b8038c26c4325ULL, 0xd396de478f070d25ULL, 0xc61d15d6fa35d725ULL, 0x854515762bf8a125ULL,
+    0xc85a8e044c4f6b25ULL, 0x2faa92b0833a3525ULL, 0x009038f9f8b8ff25ULL, 0x8ac138afd4cbc925ULL,
+    0xb6da8bf13f729325ULL, 0x3e2d0f2d60ad5d25ULL, 0x0bca2123607c2725ULL, 0x46d042e266def125ULL,
+    0x85f7b7c99bd5bb25ULL, 0xac5f258827608525ULL, 0xef98341d317f4f25ULL, 0xb087ceb4faea6ea5ULL,
+    0xf6caf850649c38a5ULL, 0x0fabbfc81ae202a5ULL, 0x6ab7ce0745bbcca5ULL, 0x26ac46490d2996a5ULL,
+    0xa5b26618992b60a5ULL, 0x2adc255111c12aa5ULL, 0x00e0d61d9eeaf4a5ULL, 0xaa19c4f968a8bea5ULL,
+    0x99bed8af96fa88a5ULL, 0xf663325b51e052a5ULL, 0xe5b1cd67c15a1ca5ULL, 0xe16a1f900d67e6a5ULL,
+    0x959cb8df5e09b0a5ULL, 0xc827e3b0db3f7aa5ULL, 0xc97444afad0944a5ULL, 0xee717ad6fb670ea5ULL,
+    0x93d2bf71ee58d8a5ULL, 0x2a8b861baddea2a5ULL, 0xcd8c1cbf61f86ca5ULL, 0xe0be4b9832a636a5ULL,
+    0x3941f53147e800a5ULL, 0x4ee9b665c9bdcaa5ULL, 0xf6f78660e02794a5ULL, 0x2819569db3255ea5ULL,
+    0x47a5b2e76ab728a5ULL, 0x801861592edcf2a5ULL, 0xa0cf025e2796bca5ULL, 0x0705b0b17ce486a5ULL,
+    0x1013a15e56c650a5ULL, 0x94e7c3bfdd3c1aa5ULL, 0xeec561813845e4a5ULL, 0xf2b72dbb5c8bf0a5ULL,
+    0xbf04acf57e41baa5ULL, 0xed711ae5f48b84a5ULL, 0x984ba887e7694ea5ULL, 0xbdcb21267edb18a5ULL,
+    0x948a8a5ce2e0e2a5ULL, 0x6945c4163b7aaca5ULL, 0x85d6288db0a876a5ULL, 0xa16f2c4e6a6a40a5ULL,
+    0x5a1afe3390c00aa5ULL, 0x377727684ba9d4a5ULL, 0xb6b12b67c3279ea5ULL, 0xdfc327fd1f3968a5ULL,
+    0xe3f0754387df32a5ULL, 0x458245a62518fca5ULL, 0x08c445e01ee6c6a5ULL, 0x9c8ffdfea1616c25ULL,
+    0xb3e6aeb3d6ce3625ULL, 0x0ca9cef84ecf0025ULL, 0x833f64a33163ca25ULL, 0x8f64c7dba68c9425ULL,
+    0x041b4318d6495e25ULL, 0x38d4b321e89a2825ULL, 0x1be0270e057ef225ULL, 0xa3e77a72201b4e25ULL,
+    0x778958ae2e4c1825ULL, 0xc4a97b750710e225ULL, 0x5b8f73add269ac25ULL, 0x810d6c40ed788c25ULL,
+    0x2e9e5a6b21255625ULL, 0x07c9a8f126eaf9a5ULL, 0xdf5c63057c42c3a5ULL, 0xc7580cae672a2325ULL
+};
+
+static constexpr GoldenV2TranscriptKat kV2GoldenKats[30] = {
+    {96u, 3u, 0u, 0u, 28u, 20u, 0x00u, 2927u, 0xebe4bc148fb1a9abULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 3u, 1u, 0u, 28u, 20u, 0x04u, 1660u, 0x6225bbc75b8207b9ULL, 16u, 0x308ce9747431bfe4ULL, 882u, 0x5e080cdc6c671265ULL},
+    {96u, 4u, 0u, 0u, 28u, 20u, 0x00u, 2721u, 0xf9dc7365dcf0a15fULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 4u, 1u, 0u, 28u, 20u, 0x0cu, 1728u, 0x17254019208b27feULL, 16u, 0x8a6bac581fe6bd00ULL, 1279u, 0xb590f490b4819832ULL},
+    {96u, 5u, 0u, 0u, 28u, 20u, 0x00u, 6536u, 0xb0eb7a613383bc50ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 5u, 1u, 0u, 28u, 20u, 0x0cu, 1712u, 0xaaff156a1a935177ULL, 16u, 0xa00b6f857bd5c065ULL, 3718u, 0x1c4573ddd19ea9fcULL},
+    {96u, 7u, 0u, 0u, 28u, 20u, 0x00u, 7624u, 0x29dfb4d333ed132cULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 7u, 1u, 0u, 28u, 20u, 0x0cu, 1808u, 0x35b4b1d62a194545ULL, 16u, 0xaeab0f9ab0f881e6ULL, 4070u, 0xa98a1ae95087e15dULL},
+    {1000u, 3u, 0u, 0u, 28u, 20u, 0x00u, 41231u, 0x65614326d3b996b5ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 3u, 1u, 0u, 28u, 20u, 0x04u, 1660u, 0x39b81728117e675bULL, 16u, 0xe733074a25e31dd6ULL, 882u, 0xf276103f19b54cdcULL},
+    {1000u, 4u, 0u, 0u, 28u, 20u, 0x00u, 65795u, 0x15e017cf8dd3020eULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 4u, 1u, 0u, 28u, 20u, 0x0cu, 1728u, 0x0e9f7c889b86a55cULL, 16u, 0x1ab558cab59877ccULL, 1279u, 0x25280228cff891c9ULL},
+    {1000u, 5u, 0u, 0u, 28u, 20u, 0x00u, 70664u, 0x7756865cb6f790daULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 5u, 1u, 0u, 28u, 20u, 0x0cu, 1712u, 0x1b741e4ec19e175dULL, 16u, 0x58811afb842304b3ULL, 3718u, 0xab154cb97e388925ULL},
+    {1000u, 7u, 0u, 0u, 28u, 20u, 0x00u, 80360u, 0xb6114697c870572dULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 7u, 1u, 0u, 28u, 20u, 0x0cu, 1808u, 0x718d4e2f5c95b361ULL, 16u, 0x9b8f422cb7fed154ULL, 4070u, 0x344bcad4ee778f1dULL},
+    {96u, 3u, 0u, 1u, 28u, 20u, 0x00u, 2927u, 0x1e556c35afee0d85ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 3u, 1u, 1u, 28u, 20u, 0x06u, 1660u, 0x715d3cd8a5824215ULL, 16u, 0xac6c293316a003edULL, 882u, 0x0575b129e1922bcfULL},
+    {96u, 4u, 0u, 1u, 28u, 20u, 0x00u, 2721u, 0xc777c1dc28d02c82ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 4u, 1u, 1u, 28u, 20u, 0x0eu, 1728u, 0xf03cc32f5c86ea09ULL, 16u, 0x9e0e8ab4d8b2a999ULL, 1279u, 0xab590da84bd8a933ULL},
+    {96u, 5u, 0u, 1u, 28u, 20u, 0x00u, 6536u, 0x51fd397b6c8ce83eULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 5u, 1u, 1u, 28u, 20u, 0x0eu, 1712u, 0x22aee5c15f967d28ULL, 16u, 0xba15a04ceebc4bf8ULL, 3718u, 0xa433c855ebd348d6ULL},
+    {96u, 7u, 0u, 1u, 28u, 20u, 0x00u, 7624u, 0x412b0d524dd1b5f7ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 7u, 1u, 1u, 28u, 20u, 0x0eu, 1808u, 0xd5d8c289e6b973bfULL, 16u, 0x816c90b9a134e614ULL, 4070u, 0x26adc77718acd3a4ULL},
+    {96u, 4u, 1u, 0u, 10u, 6u, 0x08u, 1728u, 0x50deef3b417e559bULL, 16u, 0xb050f128302a6ef2ULL, 330u, 0xc9238bdcf04365eaULL},
+    {96u, 4u, 1u, 1u, 10u, 6u, 0x0au, 1728u, 0xb8bb2c1c3d3a7622ULL, 16u, 0xf47662d2ea310b52ULL, 330u, 0x1062aff9c4e84a0bULL},
+    {96u, 5u, 1u, 0u, 10u, 6u, 0x08u, 1712u, 0x08cc918d89d63596ULL, 16u, 0x08d1e7049ccd0408ULL, 1680u, 0x4f4327de88785b06ULL},
+    {96u, 5u, 1u, 1u, 10u, 6u, 0x0au, 1712u, 0x4a5f66fdf9dab061ULL, 16u, 0x110122b93959af8dULL, 1680u, 0xdc736c442b864f6aULL},
+    {96u, 7u, 1u, 0u, 10u, 6u, 0x08u, 1808u, 0xb673370cb3a567bfULL, 16u, 0x9ec49599429020fcULL, 1904u, 0xec62ad040423e46bULL},
+    {96u, 7u, 1u, 1u, 10u, 6u, 0x0au, 1808u, 0x5be7ce85c63e3deaULL, 16u, 0x5be31516447f22b0ULL, 1904u, 0xde1d445bba2dfbd0ULL},
+};
+
+static constexpr GoldenV2EscalationKat kV2Escalation10kKats[8] = {
+    {3u, 0u, 0x01u, 1660u, 0xa3fc8ac73e69b14dULL, 16u, 0x0f3b58e89e7eb986ULL, 41231u, 0x094ddb18ea99a573ULL},
+    {4u, 0u, 0x01u, 1728u, 0xc71f277a0cbdae41ULL, 16u, 0x508c96a90d0ec80cULL, 65795u, 0x28f80e93e7f90d7dULL},
+    {5u, 0u, 0x01u, 1712u, 0x0f8f7d54228664d6ULL, 16u, 0xb49c3a04277afe42ULL, 74264u, 0xd27aee77bf9ca96cULL},
+    {7u, 0u, 0x01u, 1808u, 0x3adf82d88d4e5781ULL, 16u, 0x5b6f035096c8e906ULL, 85160u, 0x0062a788057c1afeULL},
+    {3u, 1u, 0x03u, 1660u, 0x32cc88624643deb8ULL, 16u, 0xd486622652827d58ULL, 41231u, 0xfa30d3d9829e3ef8ULL},
+    {4u, 1u, 0x03u, 1728u, 0x559357508a495325ULL, 16u, 0xeeb1963a87ec1031ULL, 65795u, 0xe6e6c3c6ea723183ULL},
+    {5u, 1u, 0x03u, 1712u, 0x84d6e8132eb85159ULL, 16u, 0x04fbff6b15677755ULL, 74264u, 0x22b1f6c4fea4130eULL},
+    {7u, 1u, 0x03u, 1808u, 0x37b60914f3c2395fULL, 16u, 0xed7f3422665e95afULL, 85160u, 0x742af0527234da6bULL},
 };
 
 static void sort_raw_keys_in_place(uint8_t* arr, uint32_t cnt, uint32_t kb) noexcept {
@@ -1474,55 +1615,81 @@ static void test_v2_kernels_and_wire_parity(
         }
     }
 
-    /* 6. R2-P2-09: Frozen independent golden Stage-1 Cantor/SR-IRS & OC20/OR20 transcript KATs (including 10K escalation) */
+    /* 6. R2-P2-09 + R3-P2-10: Frozen independent golden expectations across ALL 256 Stage-1 widths (m = 1..256
+     *    SR-IRS 1..32, Cantor-LCH 33..255, Identity 256 on both layer256 and 128B wide_planes) AND all 8 OR20
+     *    feedback transitions (0x01, 0x03, 0x04, 0x06, 0x08 Stage-B-only, 0x0A Stage-B-only+JR_IRS, 0x0C, 0x0E)
+     *    plus 1-RTT & 10K escalation across standard and OCELOT_V2_FLAG_JR_IRS with exact directional key verification. */
     {
         uint8_t col[256];
         for (uint32_t u = 0u; u < 256u; ++u) col[u] = static_cast<uint8_t>((u * 73u + 19u) & 0xFFu);
-        for (size_t gi = 0u; gi < sizeof(kCantorKats) / sizeof(kCantorKats[0]); ++gi) {
+        for (uint32_t m = 1u; m <= 256u; ++m) {
             uint8_t sig[256] = {};
-            ocelot::ocelot_v2_hybrid_encode_layer256(col, kCantorKats[gi].m, sig, kt);
-            if (kat_fnv1a64(sig, kCantorKats[gi].m) != kCantorKats[gi].fnv64) {
-                fail_msg(kt->isa_name, "v2_golden_cantor_kat", "Stage-1 layer bytes drifted from frozen golden KAT");
+            ocelot::ocelot_v2_hybrid_encode_layer256(col, m, sig, kt);
+            if (kat_fnv1a64(sig, m) != kAll256LayerKats[m - 1u]) {
+                fail_msg(kt->isa_name, "v2_golden_all256_layer_kat", "Stage-1 layer256 bytes drifted from frozen m=1..256 KAT");
                 return;
             }
         }
 
+        uint8_t* pl_kat  = static_cast<uint8_t*>(aligned_alloc(64u, 256u * 128u));
+        uint8_t* rem_kat = static_cast<uint8_t*>(aligned_alloc(64u, 256u * 128u));
+        uint8_t* scr_kat = static_cast<uint8_t*>(aligned_alloc(64u, 65536u));
+        if (!pl_kat || !rem_kat || !scr_kat) {
+            free(pl_kat); free(rem_kat); free(scr_kat);
+            fail_msg(kt->isa_name, "v2_golden_all256_wide_kat", "alloc failed");
+            return;
+        }
+        for (size_t b = 0u; b < 256u * 128u; ++b) pl_kat[b] = static_cast<uint8_t>((b * 131u + 29u) & 0xFFu);
+        for (uint32_t m = 1u; m <= 256u; ++m) {
+            memset(rem_kat, 0, 256u * 128u);
+            ocelot::ocelot_v2_hybrid_encode_wide_planes(kt, pl_kat, m, rem_kat, scr_kat);
+            if (kat_fnv1a64(rem_kat, static_cast<size_t>(m) * 128u) != kAll256WidePlaneKats[m - 1u]) {
+                free(pl_kat); free(rem_kat); free(scr_kat);
+                fail_msg(kt->isa_name, "v2_golden_all256_wide_kat", "Stage-1 128B wide_planes bytes drifted from frozen m=1..256 KAT");
+                return;
+            }
+        }
+        free(pl_kat); free(rem_kat); free(scr_kat);
+
         for (size_t gi = 0u; gi < sizeof(kV2GoldenKats) / sizeof(kV2GoldenKats[0]); ++gi) {
             const GoldenV2TranscriptKat& g = kV2GoldenKats[gi];
             const uint32_t kb = (g.prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || g.prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
+            const uint32_t n_sh = 16u;
             ocelot_v2_config_t c{};
             (void)ocelot_v2_config_init(&c, sizeof(c));
             c.profile = g.prof;
-            c.flags = g.two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+            c.flags = (g.two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u) | (g.jr ? OCELOT_V2_FLAG_JR_IRS : 0u);
             c.isa_override = static_cast<uint32_t>(kt->isa_id);
             c.key_bytes = kb;
             c.max_keys = 128u;
             c.max_diff = g.max_diff;
             c.exporter_bytes = 32u;
-            c.session_id[0] = static_cast<uint8_t>(0x5Au + g.two_fl + (g.max_diff == 1000u ? 0x20u : 0u));
+            c.session_id[0] = static_cast<uint8_t>(0x5Au + g.two_fl + (g.max_diff == 1000u ? 0x20u : 0u) + (g.jr ? 0x40u : 0u));
             c.channel_exporter[0] = 0x3Cu;
 
-            uint8_t rem_keys[44 * 32], loc_keys[36 * 32], exp_rem[28 * 32], exp_loc[20 * 32];
-            for (uint32_t i = 0u; i < 16u; ++i) {
+            uint8_t rem_keys[64 * 32], loc_keys[64 * 32], exp_rem[32 * 32], exp_loc[32 * 32];
+            for (uint32_t i = 0u; i < n_sh; ++i) {
                 uint64_t w0 = 0x11000000ULL + i * 101ULL;
                 memset(rem_keys + i * kb, static_cast<int>(i + 1u), kb);
                 memcpy(rem_keys + i * kb, &w0, 8u);
                 memcpy(loc_keys + i * kb, rem_keys + i * kb, kb);
             }
-            for (uint32_t i = 16u; i < 44u; ++i) {
-                uint64_t w0 = 0x22000000ULL + i * 131ULL;
-                memset(rem_keys + i * kb, static_cast<int>(0x40u + i), kb);
-                memcpy(rem_keys + i * kb, &w0, 8u);
+            for (uint32_t i = 0u; i < g.d_rem; ++i) {
+                const uint32_t idx = n_sh + i;
+                uint64_t w0 = 0x22000000ULL + idx * 131ULL;
+                memset(rem_keys + idx * kb, static_cast<int>(0x40u + idx), kb);
+                memcpy(rem_keys + idx * kb, &w0, 8u);
             }
-            for (uint32_t i = 16u; i < 36u; ++i) {
-                uint64_t w0 = 0x33000000ULL + i * 149ULL;
-                memset(loc_keys + i * kb, static_cast<int>(0x80u + i), kb);
-                memcpy(loc_keys + i * kb, &w0, 8u);
+            for (uint32_t i = 0u; i < g.d_loc; ++i) {
+                const uint32_t idx = n_sh + i;
+                uint64_t w0 = 0x33000000ULL + idx * 149ULL;
+                memset(loc_keys + idx * kb, static_cast<int>(0x80u + idx), kb);
+                memcpy(loc_keys + idx * kb, &w0, 8u);
             }
-            memcpy(exp_rem, rem_keys + 16u * kb, 28u * kb);
-            memcpy(exp_loc, loc_keys + 16u * kb, 20u * kb);
-            sort_raw_keys_in_place(exp_rem, 28u, kb);
-            sort_raw_keys_in_place(exp_loc, 20u, kb);
+            memcpy(exp_rem, rem_keys + n_sh * kb, g.d_rem * kb);
+            memcpy(exp_loc, loc_keys + n_sh * kb, g.d_loc * kb);
+            sort_raw_keys_in_place(exp_rem, g.d_rem, kb);
+            sort_raw_keys_in_place(exp_loc, g.d_loc, kb);
 
             size_t ews = 0u, dws = 0u, fb = 0u;
             (void)ocelot_v2_encoder_workspace_bytes(&c, &ews);
@@ -1543,8 +1710,8 @@ static void test_v2_kernels_and_wire_parity(
             uint8_t req[64] = {}, out_r[32 * 32], out_l[32 * 32];
             if (ocelot_v2_encoder_init(&c, ea, ews, &enc) != OCELOT_OK ||
                 ocelot_v2_decoder_init(&c, da, dws, &dec) != OCELOT_OK ||
-                ocelot_v2_encoder_ingest_batch(enc, rem_keys, 44u) != OCELOT_OK ||
-                ocelot_v2_decoder_ingest_local_batch(dec, loc_keys, 36u) != OCELOT_OK ||
+                ocelot_v2_encoder_ingest_batch(enc, rem_keys, n_sh + g.d_rem) != OCELOT_OK ||
+                ocelot_v2_decoder_ingest_local_batch(dec, loc_keys, n_sh + g.d_loc) != OCELOT_OK ||
                 ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1, fb, &l1) != OCELOT_OK) {
                 free(ea); free(da); free(f1); free(f2);
                 fail_msg(kt->isa_name, "v2_golden_kat", "init/emit failed");
@@ -1553,10 +1720,11 @@ static void test_v2_kernels_and_wire_parity(
             ocelot_status_t st = ocelot_v2_decoder_process_frame(dec, f1, l1, req, sizeof(req), &rql);
             if (g.two_fl != 0u) {
                 if (st != OCELOT_NEED_MORE ||
+                    rql < 6u || req[5] != static_cast<uint8_t>(g.exp_req_flags) ||
                     ocelot_v2_encoder_respond(enc, req, rql, f2, fb, &l2) != OCELOT_OK ||
                     ocelot_v2_decoder_process_frame(dec, f2, l2, nullptr, 0u, nullptr) != OCELOT_OK) {
                     free(ea); free(da); free(f1); free(f2);
-                    fail_msg(kt->isa_name, "v2_golden_kat", "2-flight transition failed");
+                    fail_msg(kt->isa_name, "v2_golden_kat", "2-flight transition or OR20 req_flags drifted");
                     return;
                 }
             } else if (st != OCELOT_OK) {
@@ -1568,10 +1736,10 @@ static void test_v2_kernels_and_wire_parity(
                 rql != g.req_len || kat_fnv1a64(req, rql) != g.req_fnv ||
                 l2 != g.f2_len || kat_fnv1a64(f2, l2) != g.f2_fnv ||
                 ocelot_v2_decoder_diff_counts(dec, &rn, &ln) != OCELOT_OK ||
-                rn != 28u || ln != 20u ||
+                rn != g.d_rem || ln != g.d_loc ||
                 ocelot_v2_decoder_extract_diff(dec, out_r, 32u, out_l, 32u) != OCELOT_OK ||
-                memcmp(out_r, exp_rem, 28u * kb) != 0 ||
-                memcmp(out_l, exp_loc, 20u * kb) != 0) {
+                memcmp(out_r, exp_rem, g.d_rem * kb) != 0 ||
+                memcmp(out_l, exp_loc, g.d_loc * kb) != 0) {
                 free(ea); free(da); free(f1); free(f2);
                 fail_msg(kt->isa_name, "v2_golden_kat", "OC20/OR20 bytes or directional keys drifted from frozen golden KAT");
                 return;
@@ -1579,20 +1747,20 @@ static void test_v2_kernels_and_wire_parity(
             free(ea); free(da); free(f1); free(f2);
         }
 
-        /* 10K escalation 2-Flight golden KATs (d = 1100 across all 4 profiles) */
+        /* 10K escalation 2-Flight golden KATs (d = 1100 across all 4 profiles x {standard, JR_IRS}) */
         for (size_t gi = 0u; gi < sizeof(kV2Escalation10kKats) / sizeof(kV2Escalation10kKats[0]); ++gi) {
             const GoldenV2EscalationKat& g = kV2Escalation10kKats[gi];
             const uint32_t kb = (g.prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || g.prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
             ocelot_v2_config_t c{};
             (void)ocelot_v2_config_init(&c, sizeof(c));
             c.profile = g.prof;
-            c.flags = OCELOT_V2_FLAG_TWO_FLIGHT;
+            c.flags = OCELOT_V2_FLAG_TWO_FLIGHT | (g.jr ? OCELOT_V2_FLAG_JR_IRS : 0u);
             c.isa_override = static_cast<uint32_t>(kt->isa_id);
             c.key_bytes = kb;
             c.max_keys = 1500u;
             c.max_diff = 1200u;
             c.exporter_bytes = 32u;
-            c.session_id[0] = 0x99u;
+            c.session_id[0] = static_cast<uint8_t>(0x99u + (g.jr ? 0x11u : 0u));
             c.channel_exporter[0] = 0x77u;
 
             uint8_t* rem_k = static_cast<uint8_t*>(malloc(560u * kb));
@@ -1635,6 +1803,7 @@ static void test_v2_kernels_and_wire_parity(
                 ocelot_v2_decoder_ingest_local_batch(dec, loc_k, 540u) == OCELOT_OK &&
                 ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1, fb, &l1) == OCELOT_OK &&
                 ocelot_v2_decoder_process_frame(dec, f1, l1, req, sizeof(req), &rql) == OCELOT_NEED_MORE &&
+                rql >= 6u && req[5] == static_cast<uint8_t>(g.exp_req_flags) &&
                 ocelot_v2_encoder_respond(enc, req, rql, f2, fb, &l2) == OCELOT_OK &&
                 ocelot_v2_decoder_process_frame(dec, f2, l2, nullptr, 0u, nullptr) == OCELOT_OK &&
                 l1 == g.f1_len && kat_fnv1a64(f1, l1) == g.f1_fnv &&

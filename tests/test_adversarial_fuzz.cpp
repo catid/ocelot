@@ -811,6 +811,8 @@ static void run_worker(
         dcfg = ecfg;
 
         const uint32_t mode = t % 6u;
+        bool tamper_solved_valid = false;
+        const uint64_t false_before = st.silent_false_recon;
         if (mode == 5u) {
             dcfg.commitment_bytes = 32u;
             dcfg.remote_commitment[0] = 0xEEu; /* Mismatched external remote set commitment */
@@ -845,8 +847,11 @@ static void run_worker(
                 const ocelot_status_t pst = ocelot_decoder_step_peel(dec, UINT32_MAX);
                 if (pst == OCELOT_OK) {
                     /* Even if a flipped non-hit cell left residual zero, VTC + ground-truth check MUST hold! */
-                    if (!verify_exact_diff(dec, kb, keysA.data() + kb, 2u, keysB.data() + kb, 1u,
-                                           outRem.data(), outLoc.data(), sortRem.data(), sortLoc.data())) {
+                    if (verify_exact_diff(dec, kb, keysA.data() + kb, 2u, keysB.data() + kb, 1u,
+                                          outRem.data(), outLoc.data(), sortRem.data(), sortLoc.data())) {
+                        tamper_solved_valid = true;
+                        ++st.solved_exact;
+                    } else {
                         ++st.silent_false_recon;
                     }
                 }
@@ -866,8 +871,11 @@ static void run_worker(
                     FCHECK(ocelot_decoder_ingest_remote_frame(dec, frameA.data(), w) == OCELOT_OUT_OF_ORDER);
                     const ocelot_status_t pst = ocelot_decoder_step_peel(dec, UINT32_MAX);
                     if (pst == OCELOT_OK) {
-                        if (!verify_exact_diff(dec, kb, keysA.data() + kb, 2u, keysB.data() + kb, 1u,
-                                               outRem.data(), outLoc.data(), sortRem.data(), sortLoc.data())) {
+                        if (verify_exact_diff(dec, kb, keysA.data() + kb, 2u, keysB.data() + kb, 1u,
+                                              outRem.data(), outLoc.data(), sortRem.data(), sortLoc.data())) {
+                            tamper_solved_valid = true;
+                            ++st.solved_exact;
+                        } else {
                             ++st.silent_false_recon;
                         }
                     }
@@ -881,8 +889,11 @@ static void run_worker(
                     FCHECK(ocelot_decoder_ingest_remote_frame(dec, frameB.data(), wc) == OCELOT_OK);
                     const ocelot_status_t pst = ocelot_decoder_step_peel(dec, UINT32_MAX);
                     if (pst == OCELOT_OK) {
-                        if (!verify_exact_diff(dec, kb, keysA.data() + kb, 2u, keysB.data() + kb, 1u,
-                                               outRem.data(), outLoc.data(), sortRem.data(), sortLoc.data())) {
+                        if (verify_exact_diff(dec, kb, keysA.data() + kb, 2u, keysB.data() + kb, 1u,
+                                              outRem.data(), outLoc.data(), sortRem.data(), sortLoc.data())) {
+                            tamper_solved_valid = true;
+                            ++st.solved_exact;
+                        } else {
                             ++st.silent_false_recon;
                         }
                     }
@@ -932,7 +943,9 @@ static void run_worker(
             }
         }
         ++st.total_trials;
-        ++st.rejected_safe;
+        if (!tamper_solved_valid && st.silent_false_recon == false_before) {
+            ++st.rejected_safe;
+        }
     }
 
     *out_stats = st;
@@ -957,6 +970,7 @@ struct V2FuzzLookupDb {
     const uint8_t* keys;
     uint32_t count;
     uint32_t fault_mode; /* 0 = valid, 1 = bad prefix, 2 = empty miss, 3 = OCELOT_V2_LOOKUP_ERROR */
+    uint64_t invoked_count = 0ULL;
 };
 
 static uint32_t v2_fuzz_lookup_cb(
@@ -965,7 +979,8 @@ static uint32_t v2_fuzz_lookup_cb(
     void* out_keys32,
     uint32_t max_matches) noexcept
 {
-    const V2FuzzLookupDb* db = static_cast<const V2FuzzLookupDb*>(ctx);
+    V2FuzzLookupDb* db = static_cast<V2FuzzLookupDb*>(ctx);
+    if (db) ++db->invoked_count;
     if (db && db->fault_mode == 3u) return OCELOT_V2_LOOKUP_ERROR;
     if (!db || !out_keys32 || max_matches == 0u || db->fault_mode == 2u) return 0u;
     uint8_t* dst = static_cast<uint8_t*>(out_keys32);
@@ -1360,6 +1375,7 @@ static void run_v2_deterministic_crafted_and_palomar_gate(const std::vector<ocel
 
 static void run_v2_soundness_worker(
     uint32_t tid,
+    uint32_t start_trial,
     uint32_t trials,
     const std::vector<ocelot_isa_t>& live_isas,
     V2SoundStats* out)
@@ -1402,14 +1418,15 @@ static void run_v2_soundness_worker(
     V2SoundStats st_acc{};
     for (uint32_t t = 0u; t < trials; ++t) {
         ++st_acc.total_trials;
-        /* R2-P1-12: Orthogonal quotient dimensions so every (profile, two_fl, cat, cb_fault) cell is uniformly covered */
-        const uint32_t prof_idx = t % 4u;
+        /* R2-P1-12 + R3-P2-06: Global trial index gt across workers so multi-thread scaled runs cover all 512 cells! */
+        const uint32_t gt = start_trial + t;
+        const uint32_t prof_idx = gt % 4u;
         const uint32_t prof = profs[prof_idx];
         const uint32_t kb = (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
-        const uint32_t mode_idx = (t / 4u) % 2u;
+        const uint32_t mode_idx = (gt / 4u) % 2u;
         const bool two_fl = (mode_idx != 0u);
-        const uint32_t cat = (t / 8u) % 8u;
-        const bool use_cb = (prof == OCELOT_V2_PROFILE_T5C_LOOKUP32 && (((t / 64u) % 2u) != 0u));
+        const uint32_t cat = (gt / 8u) % 8u;
+        const bool use_cb = (prof == OCELOT_V2_PROFILE_T5C_LOOKUP32 && (((gt / 64u) % 2u) != 0u));
 
         /* Trial categories:
          *  0..4: valid inputs (d in 0..max_diff, including heavy+ribbon d=1..20, PinSketch-24 d<=24, Stage-2 d=25..64, T5C (1,1) h0 collisions)
@@ -1419,19 +1436,18 @@ static void run_v2_soundness_worker(
         const bool ws_short = (cat == 5u);
         const bool overload = (cat == 6u);
         const bool tamper   = (cat == 7u);
-        const uint32_t cb_fault = (use_cb && overload) ? ((t / 128u) % 4u) : 0u;
+        const uint32_t cb_fault = (use_cb && overload) ? ((gt / 128u) % 4u) : 0u;
         ++st_acc.cell_hits[prof_idx][mode_idx][cat];
-        if (cb_fault >= 1u && cb_fault <= 3u) ++st_acc.cb_fault_hits[cb_fault - 1u];
 
         ocelot_v2_config_t cfg{};
         (void)ocelot_v2_config_init(&cfg, sizeof(cfg));
         cfg.profile = prof;
-        cfg.flags = (two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u) | ((t & 8u) ? OCELOT_V2_FLAG_JR_IRS : 0u);
-        cfg.isa_override = static_cast<uint32_t>(live_isas[(t + tid) % live_isas.size()]);
+        cfg.flags = (two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u) | ((gt & 8u) ? OCELOT_V2_FLAG_JR_IRS : 0u);
+        cfg.isa_override = static_cast<uint32_t>(live_isas[(gt + tid) % live_isas.size()]);
         cfg.key_bytes = kb;
         cfg.max_diff = (cat <= 1u) ? 24u : 64u;
         cfg.max_keys = (prof == OCELOT_V2_PROFILE_SLPB8 || prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || use_cb) ? 0u : 256u;
-        cfg.exporter_bytes = ((t & 64u) != 0u) ? 32u : 0u;
+        cfg.exporter_bytes = ((gt & 64u) != 0u) ? 32u : 0u;
         const uint64_t s0 = nxt(), s1 = nxt();
         std::memcpy(cfg.session_id + 0u, &s0, 8u);
         std::memcpy(cfg.session_id + 8u, &s1, 8u);
@@ -1491,7 +1507,7 @@ static void run_v2_soundness_worker(
             gen_key(loc_k.data() + static_cast<size_t>(n_sh + i) * kb, 300u + i, 0x300000ULL);
         }
         /* Inject periodic opposite-side (1,1) h0 prefix cancellation in valid T5C trials! */
-        if (!overload && !tamper && prof == OCELOT_V2_PROFILE_T5C_LOOKUP32 && d_r >= 1u && d_l >= 1u && ((t & 128u) != 0u)) {
+        if (!overload && !tamper && prof == OCELOT_V2_PROFILE_T5C_LOOKUP32 && d_r >= 1u && d_l >= 1u && ((gt & 128u) != 0u)) {
             std::memcpy(loc_k.data() + static_cast<size_t>(n_sh) * 32u, rem_k.data() + static_cast<size_t>(n_sh) * 32u, 8u);
             /* Ensure suffix differs */
             loc_k[static_cast<size_t>(n_sh) * 32u + 8u] ^= 0x55u;
@@ -1508,7 +1524,7 @@ static void run_v2_soundness_worker(
             ocelot_v2_decoder_t* dec = nullptr;
             FCHECK(ocelot_v2_encoder_init(&cfg, ea, ews, &enc) == OCELOT_OK);
             FCHECK(ocelot_v2_decoder_init(&cfg, da, dws, &dec) == OCELOT_OK);
-            V2FuzzLookupDb db{loc_k.data(), n_sh + d_l, cb_fault};
+            V2FuzzLookupDb db{loc_k.data(), n_sh + d_l, cb_fault, 0ULL};
             if (use_cb) {
                 FCHECK(ocelot_v2_decoder_set_lookup(dec, v2_fuzz_lookup_cb, &db) == OCELOT_OK);
             }
@@ -1519,7 +1535,7 @@ static void run_v2_soundness_worker(
             uint8_t req_buf[64] = {};
             FCHECK(ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1.data(), f1.size(), &f1_len) == OCELOT_OK);
             if (tamper && f1_len > 0u) {
-                if ((t & 256u) != 0u && f1_len > 8u) {
+                if ((gt & 256u) != 0u && f1_len > 8u) {
                     f1_len = static_cast<size_t>(nxt()) % f1_len; /* truncation */
                 } else {
                     f1[static_cast<size_t>(nxt()) % f1_len] ^= static_cast<uint8_t>((nxt() & 0xFFu) | 1u);
@@ -1537,6 +1553,9 @@ static void run_v2_soundness_worker(
                     }
                     st = ocelot_v2_decoder_process_frame(dec, f2.data(), f2_len, nullptr, 0u, nullptr);
                 }
+            }
+            if (cb_fault >= 1u && cb_fault <= 3u && db.invoked_count > 0ULL) {
+                ++st_acc.cb_fault_hits[cb_fault - 1u];
             }
             if (st == OCELOT_OK) {
                 FCHECK(ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK);
@@ -1585,11 +1604,13 @@ static void run_v2_adversarial_soundness(
 
     std::vector<std::thread> threads;
     std::vector<V2SoundStats> stats(num_threads);
+    uint32_t start_trial = 0u;
     for (uint32_t tid = 0u; tid < num_threads; ++tid) {
         const uint32_t base = total_v2_trials / num_threads;
         const uint32_t rem  = total_v2_trials % num_threads;
         const uint32_t slice = base + ((tid < rem) ? 1u : 0u);
-        threads.emplace_back(run_v2_soundness_worker, tid, slice, std::cref(live_isas), &stats[tid]);
+        threads.emplace_back(run_v2_soundness_worker, tid, start_trial, slice, std::cref(live_isas), &stats[tid]);
+        start_trial += slice;
     }
     for (auto& th : threads) th.join();
 
@@ -1735,6 +1756,7 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(hot_allocs));
 
     FCHECK(grand_false == 0ULL);
+    FCHECK(grand_solved + grand_rejected + grand_false == grand_total);
     run_v2_adversarial_soundness(live_isas, num_threads, 1000000u / scale_div);
     FCHECK(g_hot_heap_violations.load(std::memory_order_relaxed) == 0ULL);
     return 0;

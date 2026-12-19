@@ -448,7 +448,7 @@ typedef enum ocelot_v2_profile_t OCELOT_ENUM_U32 {
     OCELOT_V2_PROFILE_T3_INDEXED46 = 0x04,
     /* 32B keys: Feistel-whitened Stage-A SLPB-8 + cyclic W<=127 folded 24B payload band + 128b+32b+count full-key DualVtc */
     OCELOT_V2_PROFILE_T5A_CYCLIC32 = 0x05,
-    /* 32B keys: Stage-A SLPB-8 + cold-DB full-key lookup peel + directional A\\B 32B band + 56B F_{2^192}xF_{2^64} Subcase A/B/C prefix-collision anchor */
+    /* 32B keys: Stage-A SLPB-8 + cold-DB full-key lookup peel + directional A\\B 32B band + 96B F_{2^192} (S_1, S_3, H_1, H_3) Subcase A/B/C prefix-collision anchor */
     OCELOT_V2_PROFILE_T5C_LOOKUP32 = 0x07,
 
     OCELOT_V2_PROFILE_PADDING      = 0x7fffffff

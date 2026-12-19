@@ -8,21 +8,21 @@ Enforces AGENTS.md Section 3 Mandatory Anti-Regression Rules:
   1. --check-source <dir> [--build-dir <bdir>]:
      - Single flush-left column-0 `### Repo Spec Anchor` heading (0 duplicate, sub-level, or indented headings)
        matching the exact verbatim whitespace-normalized 2,648-character specification (`AGENTS.md:31-35`)
-     - Exact 59-symbol C99 ABI parity (31 OCELOT_1.0 + 20 OCELOT_2.0 in cmake/ocelot.map <-> include/ocelot.h, 0 wildcards)
+     - Exact 59-symbol C99 ABI parity (31 OCELOT_1.0 + 28 OCELOT_2.0 in cmake/ocelot.map <-> include/ocelot.h, 0 wildcards)
      - Zero root Rust/Go/Python manifests outside bindings/{rust,go,python}/ (and bench/adapters/)
      - CMakeLists.txt bracket-comment-safe (`#[[...]]`/`#[=[...]=]`) AST & `if/elseif/else/endif` reachability:
        `-fno-exceptions -fno-rtti -fno-lto`, PGO OFF, baseline & ARMv8.0-A `+nocrypto` flags, active per-ISA
        `ocelot_try_add_simd_tu` -> `OCELOT_DISPATCH_DEFS` -> `ocelot_core_obj` wiring, and 0 stray `.cpp` TUs
      - 13/13 OcelotKernelTable slots across all 9 non-empty kernel TUs: every slot must resolve to a local
        function definition, every getter must return `&<table_var>`, and every slot & getter must be
-       reachable along live compiled execution paths from the 51 exported OCELOT_1.0 / OCELOT_2.0 C99 ABI entry points
+       reachable along live compiled execution paths from the 59 exported OCELOT_1.0 / OCELOT_2.0 C99 ABI entry points
      - Zero heap allocations, STL dynamic containers, binary heaps, floating-point types/literals/macros/builtins,
        constant-false `#if` or `if / if constexpr` dead blocks, or exceptions/RTTI in src/
      - Zero-disk lowered C++20 `-O0 -fno-inline -g -dA -fverbose-asm -S` control-transfer-only (`call`/`jmp`,
-       ignoring `leaq`/`movq` address loads) inter-TU call-graph BFS starting strictly at the 51 unique exact
+       ignoring `leaq`/`movq` address loads) inter-TU call-graph BFS starting strictly at the 59 unique exact
        exported `OCELOT_1.0` + `OCELOT_2.0` ABI entry points across CMake-registered `OCELOT_CORE_SOURCES`:
          * Zero duplicate `.globl` function definitions across TUs (`S7-ASM`)
-         * All 23/23 documented core algorithms defined & reachable via control transfer (`S7-ASM`)
+         * All 24/24 documented core algorithms defined & reachable via control transfer (`S7-ASM`)
          * All 13/13 `ocelot::OcelotKernelTable` slots invoked via DWARF-typed + dynamic byte-offset SSA indirect
            `call *` inside reachable core functions (`S5-ASM`)
          * All 9/9 ISA kernel getters reachable via `ocelot_dispatch.cpp` using ONLY the `OCELOT_HAS_KERNEL_*`
@@ -3681,29 +3681,48 @@ def audit_v2_hybrid_and_specialization_reachability(fs: FSView) -> List[str]:
             if fbody is None:
                 errs.append(f"S7-HYBRID: src/core/ocelot_v2_sr_irs.cpp missing {fn_name} definition")
                 continue
-            if not re.search(r"\bm_checks\s*==\s*1u?\b", fbody):
-                errs.append(f"S7-HYBRID: {fn_name} missing m_checks == 1 global-XOR branch")
-            if not re.search(r"\bm_checks\s*==\s*256u?\b", fbody):
-                errs.append(f"S7-HYBRID: {fn_name} missing m_checks == 256 identity branch")
-            if not re.search(r"\bm_checks\s*>=\s*(?:ocelot::)?kV2HybridLchMinM\b", fbody):
-                errs.append(f"S7-HYBRID: {fn_name} missing m_checks >= kV2HybridLchMinM Cantor-LCH AFFT dispatch branch")
+            if re.search(r"\bm_checks\s*(?:=(?!=)|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=)", fbody):
+                errs.append(f"S7-HYBRID: {fn_name} mutates m_checks before hybrid dispatch")
+            if not re.search(r"\bif\s*\(\s*m_checks\s*==\s*1u?\s*\)", fbody):
+                errs.append(f"S7-HYBRID: {fn_name} missing exact if (m_checks == 1) global-XOR branch")
+            if not re.search(r"\bif\s*\(\s*m_checks\s*==\s*256u?\s*\)", fbody):
+                errs.append(f"S7-HYBRID: {fn_name} missing exact if (m_checks == 256) identity branch")
+            if not re.search(r"\bif\s*\(\s*m_checks\s*>=\s*(?:ocelot::)?kV2HybridLchMinM\s*\)", fbody):
+                errs.append(f"S7-HYBRID: {fn_name} missing exact unmodified if (m_checks >= kV2HybridLchMinM) Cantor-LCH AFFT dispatch branch")
 
         enc_lch_body = _extract_named_cpp_fn_body(sr_clean, "v2_lch_encode_1b_wide")
-        if enc_lch_body is not None:
+        if enc_lch_body is None:
+            errs.append("S7-HYBRID: src/core/ocelot_v2_sr_irs.cpp missing v2_lch_encode_1b_wide definition")
+        else:
             m_slot12 = re.search(
-                r"\bhalf\s*>=\s*(0x[0-9a-fA-F]+|\d+)[uUlL]*\b[^{]*\{[^}]*->\s*v2_gf256_mul_xor_batch\s*\(",
+                r"\bif\s*\(\s*opt_kt\s*&&\s*half\s*>=\s*(0x[0-9a-fA-F]+|\d+)[uUlL]*\s*\)\s*\{([^}]*)\}",
                 enc_lch_body,
                 re.S,
             )
             if not m_slot12:
-                errs.append("S7-HYBRID: v2_lch_encode_1b_wide missing half >= THRESH -> v2_gf256_mul_xor_batch vector path")
+                errs.append(
+                    "S7-HYBRID: v2_lch_encode_1b_wide missing exact unbounded if (opt_kt && half >= THRESH) { ... } Slot-12 vector path"
+                )
             else:
                 thresh = int(m_slot12.group(1), 0)
+                blk_slot12 = m_slot12.group(2)
                 if thresh < 1 or thresh > 64:
                     errs.append(
                         f"S7-HYBRID: v2_lch_encode_1b_wide Slot-12 vector threshold {thresh} B exceeds 64 B "
                         f"(disables >= 64 B ZMM/YMM AFFT butterfly width)"
                     )
+                calls_s12 = re.findall(r"->\s*v2_gf256_mul_xor_batch\s*\(([^)]*)\)", blk_slot12)
+                if len(calls_s12) < 2:
+                    errs.append(
+                        f"S7-HYBRID: v2_lch_encode_1b_wide Slot-12 butterfly block must invoke v2_gf256_mul_xor_batch twice (got {len(calls_s12)})"
+                    )
+                else:
+                    for c_args in calls_s12:
+                        last_arg = c_args.rsplit(",", 1)[-1].strip()
+                        if last_arg != "half":
+                            errs.append(
+                                f"S7-HYBRID: v2_lch_encode_1b_wide v2_gf256_mul_xor_batch length argument must be 'half' (got {last_arg!r})"
+                            )
                 has_wide64_witness = any(65 <= m <= 255 for m in all_scheduled_m) and thresh <= 64
                 if not has_wide64_witness:
                     errs.append(
@@ -3718,12 +3737,12 @@ def audit_v2_hybrid_and_specialization_reachability(fs: FSView) -> List[str]:
         if not fs.exists(rel):
             continue
         c_txt = strip_comments_and_strings(fs.read_text(rel))
-        if not re.search(r"\bm(?:_checks|_rows)?\s*==\s*1u?\b", c_txt):
-            errs.append(f"S7-HYBRID: {rel} missing m == 1 global-XOR hybrid boundary branch")
-        if not re.search(r"\bm(?:_checks|_rows)?\s*==\s*256u?\b", c_txt):
-            errs.append(f"S7-HYBRID: {rel} missing m == 256 identity hybrid boundary branch")
-        if not re.search(r"\bm(?:_checks|_rows)?\s*>=\s*(?:ocelot::)?kV2HybridLchMinM\b", c_txt):
-            errs.append(f"S7-HYBRID: {rel} missing m >= kV2HybridLchMinM Cantor-LCH AFFT dispatch branch")
+        if not re.search(r"\bif\s*\(\s*m(?:_checks|_rows)?\s*==\s*1u?\s*\)", c_txt):
+            errs.append(f"S7-HYBRID: {rel} missing exact if (m == 1) global-XOR hybrid boundary branch")
+        if not re.search(r"\bif\s*\(\s*m(?:_checks|_rows)?\s*==\s*256u?\s*\)", c_txt):
+            errs.append(f"S7-HYBRID: {rel} missing exact if (m == 256) identity hybrid boundary branch")
+        if not re.search(r"\bif\s*\(\s*m(?:_checks|_rows)?\s*>=\s*(?:ocelot::)?kV2HybridLchMinM\s*\)", c_txt):
+            errs.append(f"S7-HYBRID: {rel} missing exact unmodified if (m >= kV2HybridLchMinM) Cantor-LCH AFFT dispatch branch")
 
     for simd_rel in (
         "src/kernels/ocelot_v2_avx512_gfni_impl.hpp",
@@ -3733,6 +3752,17 @@ def audit_v2_hybrid_and_specialization_reachability(fs: FSView) -> List[str]:
             continue
         s_txt = strip_comments_and_strings(fs.read_text(simd_rel))
         for m_sw in re.finditer(r"\bswitch\s*\(\s*r\s*\)\s*\{([^}]*)\}", s_txt, re.S):
+            # Verify r is derived directly as `r = m_checks - 1` without mutating m_checks or r prior to switch(r) (R3-P1-02)
+            prefix = s_txt[max(0, m_sw.start() - 1200) : m_sw.start()]
+            if re.search(r"\bm(?:_checks|_rows)\s*(?:=(?!=)|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=)", prefix):
+                errs.append(f"S7-HYBRID: {simd_rel} mutates m_checks before switch(r)")
+            r_defs = list(re.finditer(r"\b(?:const\s+)?(?:uint32_t|unsigned)\s+r\s*=\s*([^;]+);", prefix))
+            if not r_defs or not re.fullmatch(r"m(?:_checks|_rows)\s*-\s*1u?", r_defs[-1].group(1).strip()):
+                errs.append(f"S7-HYBRID: {simd_rel} must define r = m_checks - 1 immediately prior to switch(r)")
+            else:
+                after_r = prefix[r_defs[-1].end() :]
+                if re.search(r"\br\s*(?:=(?!=)|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=|--|\+\+)", after_r):
+                    errs.append(f"S7-HYBRID: {simd_rel} mutates r between r = m_checks - 1 and switch(r)")
             body = m_sw.group(1)
             cases = [int(x, 0) for x in re.findall(r"\bcase\s+(0x[0-9a-fA-F]+|\d+)[uUlL]*\s*:", body)]
             unreachable = sorted(set(cases) - active_wide_sr_degrees)
@@ -3743,6 +3773,35 @@ def audit_v2_hybrid_and_specialization_reachability(fs: FSView) -> List[str]:
                 )
             if "default:" not in body:
                 errs.append(f"S7-HYBRID: {simd_rel} switch(r) missing default: ring fallback")
+
+    # 5. Enforce O3 PinSketch pre-BM64 Newton fastpath guard `if (cap >= 3u)` in ocelot_v2_pinsketch_solve_cap (R3-P1-02)
+    pin_rel = "src/core/ocelot_pinsketch.cpp" if fs.exists("src/core/ocelot_pinsketch.cpp") else (
+        "src/core/ocelot_engine.cpp" if fs.exists("src/core/ocelot_engine.cpp") else None
+    )
+    if pin_rel is not None:
+        pin_clean = strip_comments_and_strings(fs.read_text(pin_rel))
+        pin_body = _extract_named_cpp_fn_body(pin_clean, "ocelot_v2_pinsketch_solve_cap")
+        if pin_body is None or not re.search(r"\bif\s*\(\s*cap\s*>=\s*3u?\s*\)", pin_body):
+            errs.append(
+                f"S7-FASTPATH: {pin_rel}:ocelot_v2_pinsketch_solve_cap missing exact `if (cap >= 3u)` O3 Newton fastpath guard"
+            )
+
+    # 6. Enforce O2 `count == 1u` scalar fallback in `gf64_batch_inv_simd64` (R3-P1-02)
+    peel_rel = "src/core/ocelot_peel_decoder.cpp" if fs.exists("src/core/ocelot_peel_decoder.cpp") else (
+        "src/core/ocelot_engine.cpp" if fs.exists("src/core/ocelot_engine.cpp") else None
+    )
+    if peel_rel is not None:
+        peel_clean = strip_comments_and_strings(fs.read_text(peel_rel))
+        binv_body = _extract_named_cpp_fn_body(peel_clean, "gf64_batch_inv_simd64")
+        if binv_body is None or not re.search(
+            r"\bif\s*\(\s*count\s*==\s*1u?\s*\|\|\s*kt->isa_id\s*==\s*OCELOT_ISA_SCALAR\s*\)\s*\{[^}]*\bgf64_batch_inv\s*\(",
+            binv_body,
+            re.S,
+        ):
+            errs.append(
+                f"S7-FASTPATH: {peel_rel}:gf64_batch_inv_simd64 missing exact `if (count == 1u || kt->isa_id == OCELOT_ISA_SCALAR)` scalar fallback"
+            )
+
     return errs
 
 
@@ -4644,6 +4703,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "struct V2Pay24 { uint32_t _x; };\n"
         "struct ProfileSpec { uint32_t _x; };\n"
         "struct SlabCursor { uint32_t _x; };\n"
+        "enum { OCELOT_ISA_SCALAR = 1 };\n"
         "struct OcelotKernelTable {\n"
         "    int isa_id;\n"
         "    const char* isa_name;\n"
@@ -4743,7 +4803,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "namespace ocelot {\n"
         "static void v2_lch_encode_1b_wide(const uint8_t* c, uint32_t m, uint8_t* o, const OcelotKernelTable* opt_kt) noexcept {\n"
         "    uint32_t half = 64u;\n"
-        "    if (opt_kt && half >= 32u) { opt_kt->v2_gf256_mul_xor_batch(0); }\n"
+        "    if (opt_kt && half >= 32u) { opt_kt->v2_gf256_mul_xor_batch(half); opt_kt->v2_gf256_mul_xor_batch(half); }\n"
         "    if (m) o[0] = c[0];\n"
         "}\n"
         "static bool v2_lch_decode_1b_wide(const uint8_t* ws, uint32_t m, uint8_t* od) noexcept { if (m) od[0] = ws[0]; return true; }\n"
@@ -4779,7 +4839,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "static void gf64_recover_upper_limbs(uint64_t a, uint64_t b, uint64_t inv, const uint64_t* x1, const uint64_t* x2, uint32_t l, uint64_t* oa, uint64_t* ob) { (void)a; (void)b; (void)inv; (void)x1; (void)x2; (void)l; oa[0] = 0; ob[0] = 0; }\n"
         "static void core_vtc128_accum(uint64_t& lo, uint64_t& hi, uint64_t x, uint64_t y, int32_t sgn) { (void)sgn; lo ^= x; hi ^= y; }\n"
         "bool ocelot_pinsketch_solve_d32(const OcelotKernelTable* kt, const uint64_t* syn, uint64_t* roots, uint32_t& cnt) { (void)kt; roots[0] = syn[0]; cnt = 1; return true; }\n"
-        "bool ocelot_v2_pinsketch_solve_cap(const OcelotKernelTable* kt, const uint64_t* syn, uint32_t cap, int32_t par, uint64_t* roots, uint32_t& cnt) { (void)kt; (void)cap; (void)par; roots[0] = syn[0]; cnt = 1; return true; }\n"
+        "bool ocelot_v2_pinsketch_solve_cap(const OcelotKernelTable* kt, const uint64_t* syn, uint32_t cap, int32_t par, uint64_t* roots, uint32_t& cnt) { (void)kt; (void)par; if (cap >= 3u) { roots[0] = syn[0]; cnt = 1; return true; } cnt = 0; return true; }\n"
         "void ocelot_v2_prp_ctx_init(OcelotV2PrpCtx* p, uint64_t* ks, const uint8_t* sid, const uint8_t* exp, uint32_t eb) { (void)p; (void)sid; (void)exp; *ks = eb; }\n"
         "bool ocelot_v2_slpb8_recover_short_group(const OcelotKernelTable* kt, const uint64_t* dp, const uint8_t* wc, const uint32_t* pr, uint32_t nl, uint16_t* ol, uint32_t mo, uint32_t& oc, V2BumpArena& ar) { (void)kt; (void)dp; (void)wc; (void)pr; (void)nl; (void)mo; (void)ar; ol[0] = 0; oc = 0; return true; }\n"
         "void ocelot_v2_slpb8_ingest_y_batch(const OcelotKernelTable* kt, uint64_t ks, const uint64_t* yv, size_t cnt, V2Slpb8Sketch& sk) { (void)kt; (void)ks; (void)yv; (void)cnt; (void)sk; }\n"
@@ -4792,10 +4852,20 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "namespace {\n"
         "static int try_vtc_and_commit(ocelot_decoder_t* d) { return d ? 1 : 0; }\n"
         "}\n"
+        "static void gf64_batch_inv_simd64(const OcelotKernelTable* kt, const uint64_t* in, uint64_t* out, uint32_t count) noexcept;\n"
         "static int try_peel_pair3_batch(int x) {\n"
-        "    uint64_t a = (uint64_t)x, b = 0, s = 0;\n"
+        "    OcelotKernelTable dkt{}; dkt.isa_id = OCELOT_ISA_SCALAR;\n"
+        "    uint64_t xi = (uint64_t)x, xo = 0;\n"
+        "    gf64_batch_inv_simd64(&dkt, &xi, &xo, 1u);\n"
+        "    return (int)xo + x;\n"
+        "}\n"
+        "static void gf64_batch_inv_simd64(const OcelotKernelTable* kt, const uint64_t* in, uint64_t* out, uint32_t count) noexcept {\n"
+        "    if (count == 1u || kt->isa_id == OCELOT_ISA_SCALAR) {\n"
+        "        uint64_t a = in[0], b = 0, s = 0;\n"
         "    gf64_batch_inv(&a, &b, &s, 1); ocelot::gf64_batch_inv(&a, &b, &s, 1);\n"
-        "    return (int)b + x;\n"
+        "        out[0] = b; return;\n"
+        "    }\n"
+        "    out[0] = in[0];\n"
         "}\n"
         "int run_enc_only(const OcelotKernelTable* kt) {\n"
         "    uint8_t buf[16]{};\n"
@@ -5108,6 +5178,51 @@ def run_self_tests() -> int:
         any("S7-HYBRID:" in e and "256" in e for e in audit_source_tree(mfs)),
         "raising Slot-12 vector eligibility threshold 32 -> 256 was NOT rejected!",
     )
+
+    # R3-P1-02 Negative Fixtures (6 fastpath predicate/argument bypass mutations -> ALL 6 MUST reject!):
+    # (1) Trailing `+ 200u` on `m_checks >= kV2HybridLchMinM`
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_v2_sr_irs.cpp"] = mfs.files["src/core/ocelot_v2_sr_irs.cpp"].replace(
+        "m_checks >= kV2HybridLchMinM", "m_checks >= kV2HybridLchMinM + 200u", 1
+    )
+    expect(any("S7-HYBRID:" in e for e in audit_source_tree(mfs)), "R3-P1-02(1): m_checks >= kV2HybridLchMinM + 200u not rejected")
+
+    # (2) Upper-bounded `half >= 32u && half <= 32u` disabling 64B/128B Slot-12 width
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_v2_sr_irs.cpp"] = mfs.files["src/core/ocelot_v2_sr_irs.cpp"].replace(
+        "half >= 32u", "half >= 32u && half <= 32u", 1
+    )
+    expect(any("S7-HYBRID:" in e for e in audit_source_tree(mfs)), "R3-P1-02(2): upper-bounded half <= 32u not rejected")
+
+    # (3) Hardcoded `< 64 B` length argument (`16u` instead of `half`) forwarded to `v2_gf256_mul_xor_batch`
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_v2_sr_irs.cpp"] = mfs.files["src/core/ocelot_v2_sr_irs.cpp"].replace(
+        "v2_gf256_mul_xor_batch(half)", "v2_gf256_mul_xor_batch(16)", 1
+    )
+    expect(any("S7-HYBRID:" in e and "half" in e for e in audit_source_tree(mfs)), "R3-P1-02(3): v2_gf256_mul_xor_batch(16) not rejected")
+
+    # (4) Remapping `r` away from `m_checks - 1u` before `switch (r)` (making `case 9u:` syntactically present yet dead)
+    mfs = clean.clone()
+    mfs.files["src/kernels/ocelot_v2_avx512_gfni_impl.hpp"] = mfs.files["src/kernels/ocelot_v2_avx512_gfni_impl.hpp"].replace(
+        "unsigned r = m_checks - 1u;", "unsigned r = (m_checks == 10u ? 5u : m_checks - 1u);", 1
+    )
+    expect(any("S7-HYBRID:" in e and "m_checks - 1" in e for e in audit_source_tree(mfs)), "R3-P1-02(4): remapped r before switch(r) not rejected")
+
+    # (5) Disabling O3 PinSketch Newton fastpath (`cap >= 3u` -> `cap >= 99u`)
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "if (cap >= 3u)", "if (cap >= 99u)", 1
+    )
+    expect(any("S7-FASTPATH:" in e and "ocelot_v2_pinsketch_solve_cap" in e for e in audit_source_tree(mfs)),
+           "R3-P1-02(5): O3 PinSketch cap >= 99u not rejected")
+
+    # (6) Disabling O2 `count == 1u` scalar fallback in `gf64_batch_inv_simd64`
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "count == 1u", "count == 99u", 1
+    )
+    expect(any("S7-FASTPATH:" in e and "gf64_batch_inv_simd64" in e for e in audit_source_tree(mfs)),
+           "R3-P1-02(6): O2 gf64_batch_inv_simd64 count == 99u not rejected")
 
     # R2-P1-03 S1 Negative Fixture #5: Disconnect ocelot_v2_hybrid_decode_layer256 from Decoder ABI roots (only called from run_core/active_isa) -> MUST reject!
     mfs = clean.clone()

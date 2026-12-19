@@ -401,6 +401,9 @@ install(TARGETS ${OCELOT_INSTALL_TARGETS}
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/ocelot.h"
     DESTINATION "${OCELOT_INSTALL_INCLUDEDIR}"
 )
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/ocelot/ocelot.h"
+    DESTINATION "${OCELOT_INSTALL_INCLUDEDIR}/ocelot"
+)
 
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ocelot.pc.in"

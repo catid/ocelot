@@ -260,8 +260,8 @@ void ocelot_prf_ctx_init(
 enum OcelotV2PrpOp : uint32_t {
     OCELOT_V2_PRP_FWD8_VTC      = 0u, /* 8B key -> 64b y + signed DualVtc */
     OCELOT_V2_PRP_INV8_VTC      = 1u, /* 64b y -> 8B key + signed DualVtc */
-    OCELOT_V2_PRP_KEY32_WHITEN  = 2u, /* 32B key -> whitened h0 + full-256b DualVtc */
-    OCELOT_V2_PRP_KEY32_RAW_H0  = 3u, /* 32B key -> raw LE h0 + full-256b DualVtc */
+    OCELOT_V2_PRP_KEY32_WHITEN  = 2u, /* 32B key -> whitened h0 + 128b primary + 32b dependent guard DualVtc */
+    OCELOT_V2_PRP_KEY32_RAW_H0  = 3u, /* 32B key -> raw LE h0 + 128b primary + 32b dependent guard DualVtc */
     OCELOT_V2_PRP_AES2_MAC16    = 4u  /* Single 16B block 2-round AES chain (in_buf=16B, count=rk_pair_code, out_buf=16B) */
 };
 

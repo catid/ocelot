@@ -515,59 +515,119 @@ def _extract_stack_slot_key(
     return None
 
 
+def _step_x86_stack_alias_insn(
+    cur_in: Dict[str, Tuple[str, int]],
+    ins: Tuple[int, str, str, str, str, str],
+    has_rbp_frame: bool,
+) -> Dict[str, Tuple[str, int]]:
+    cur = dict(cur_in)
+    mnem, code = ins[1].lower(), ins[2]
+    ml = X86_LEA_STACK_ALIAS_RE.match(code)
+    if ml:
+        disp_raw, base_ch, dst = ml.groups()
+        if base_ch == "b" and not has_rbp_frame:
+            cur.pop(dst, None)
+        else:
+            disp = int(disp_raw, 0) if disp_raw not in ("", "-", None) else 0
+            cur[dst] = (f"r{base_ch}p", disp)
+        return cur
+    mm = X86_MOV_STACK_ALIAS_RE.match(code)
+    if mm:
+        src, dst = mm.groups()
+        if dst == "%rbp" and src == "%rsp" and has_rbp_frame:
+            return cur
+        if src == "%rsp":
+            cur[dst] = ("rsp", 0)
+        elif src == "%rbp" and has_rbp_frame:
+            cur[dst] = ("rbp", 0)
+        elif src in cur:
+            cur[dst] = cur[src]
+        else:
+            cur.pop(dst, None)
+        return cur
+    mad = X86_ADD_IMM_GPR_RE.match(code)
+    if mad:
+        op, imm_s, dst = mad.groups()
+        if dst in cur:
+            rtag, boff = cur[dst]
+            imm = int(imm_s, 0)
+            cur[dst] = (rtag, boff + (imm if op == "add" else -imm))
+        return cur
+    if mnem in ("call", "callq"):
+        for caller_saved in ("%rax", "%rcx", "%rdx", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"):
+            cur.pop(caller_saved, None)
+        return cur
+    if mnem in ("pop", "popq"):
+        dst_op = code.strip()
+        for g64, g32 in X86_GPR64_TO_32.items():
+            if dst_op in (g64, g32):
+                cur.pop(g64, None)
+                break
+        return cur
+    if "," in code and not mnem.startswith(("cmp", "test")):
+        dst_op = code.rsplit(",", 1)[-1].strip()
+        for g64, g32 in X86_GPR64_TO_32.items():
+            if dst_op in (g64, g32):
+                cur.pop(g64, None)
+                break
+    return cur
+
+
 def _compute_x86_stack_alias_at_insns(
     insns: Sequence[Tuple[int, str, str, str, str, str]],
     has_rbp_frame: bool,
 ) -> List[Dict[str, Tuple[str, int]]]:
-    """Linear provenance tracker for fixed-offset stack-derived GPR aliases (%rsp/%rbp -> %rN)."""
-    cur: Dict[str, Tuple[str, int]] = {}
-    out: List[Dict[str, Tuple[str, int]]] = []
-    for ins in insns:
-        mnem, code = ins[1], ins[2]
-        out.append(dict(cur))
-        ml = X86_LEA_STACK_ALIAS_RE.match(code)
-        if ml:
-            disp_raw, base_ch, dst = ml.groups()
-            if base_ch == "b" and not has_rbp_frame:
-                cur.pop(dst, None)
+    """CFG-aware monotone dataflow tracker for fixed-offset stack-derived GPR aliases (%rsp/%rbp -> %rN).
+    Never leaks dead aliases across unconditional jmp/ret/ud2 non-fallthrough boundaries (R3-P2-02)."""
+    n_ins = len(insns)
+    if n_ins == 0:
+        return []
+    addr_to_idx = {ins[0]: idx for idx, ins in enumerate(insns)}
+    succs: List[List[int]] = [[] for _ in range(n_ins)]
+    preds: List[List[int]] = [[] for _ in range(n_ins)]
+    for i, ins in enumerate(insns):
+        mnem, raw_code = ins[1].lower(), ins[3]
+        uncond_jmp = False
+        if mnem.startswith("j"):
+            mb = X86_BRANCH_TARGET_RE.match(raw_code)
+            if mb:
+                tgt_idx = addr_to_idx.get(int(mb.group(1), 16))
+                if tgt_idx is not None:
+                    succs[i].append(tgt_idx)
+                    preds[tgt_idx].append(i)
+                if mnem in ("jmp", "jmpq"):
+                    uncond_jmp = True
+            elif mnem in ("jmp", "jmpq"):
+                uncond_jmp = True
+        if mnem not in ("ret", "retq", "ud2", "hlt") and not uncond_jmp and (i + 1) < n_ins:
+            succs[i].append(i + 1)
+            preds[i + 1].append(i)
+
+    in_maps: List[Optional[Dict[str, Tuple[str, int]]]] = [None] * n_ins
+    worklist: List[int] = []
+    for i in range(n_ins):
+        if i == 0 or not preds[i]:
+            in_maps[i] = {}
+            worklist.append(i)
+
+    while worklist:
+        u = worklist.pop()
+        cur_in = in_maps[u]
+        if cur_in is None:
+            continue
+        cur_out = _step_x86_stack_alias_insn(cur_in, insns[u], has_rbp_frame)
+        for v in succs[u]:
+            prev_v = in_maps[v]
+            if prev_v is None:
+                in_maps[v] = dict(cur_out)
+                worklist.append(v)
             else:
-                disp = int(disp_raw, 0) if disp_raw not in ("", "-", None) else 0
-                cur[dst] = (f"r{base_ch}p", disp)
-            continue
-        mm = X86_MOV_STACK_ALIAS_RE.match(code)
-        if mm:
-            src, dst = mm.groups()
-            if dst == "%rbp" and src == "%rsp" and has_rbp_frame:
-                continue
-            if src == "%rsp":
-                cur[dst] = ("rsp", 0)
-            elif src == "%rbp" and has_rbp_frame:
-                cur[dst] = ("rbp", 0)
-            elif src in cur:
-                cur[dst] = cur[src]
-            else:
-                cur.pop(dst, None)
-            continue
-        mad = X86_ADD_IMM_GPR_RE.match(code)
-        if mad:
-            op, imm_s, dst = mad.groups()
-            if dst in cur:
-                rtag, boff = cur[dst]
-                imm = int(imm_s, 0)
-                cur[dst] = (rtag, boff + (imm if op == "add" else -imm))
-            continue
-        if mnem in ("call", "callq"):
-            for caller_saved in ("%rax", "%rcx", "%rdx", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"):
-                cur.pop(caller_saved, None)
-            continue
-        # Invalidate destination GPR if modified by any other instruction (AT&T syntax: dst is last operand)
-        if "," in code and not mnem.startswith(("cmp", "test")):
-            dst_op = code.rsplit(",", 1)[-1].strip()
-            for g64, g32 in X86_GPR64_TO_32.items():
-                if dst_op in (g64, g32):
-                    cur.pop(g64, None)
-                    break
-    return out
+                merged = {k: val for k, val in prev_v.items() if cur_out.get(k) == val}
+                if merged != prev_v:
+                    in_maps[v] = merged
+                    worklist.append(v)
+
+    return [dict(m) if m is not None else {} for m in in_maps]
 
 
 def _find_natural_loops(
@@ -1160,6 +1220,12 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
         funcs.append((cur_fn, cur_ins))
 
     fn_map = {fn: ins for fn, ins in funcs}
+    fn_map_lower = {fn.lower(): fn for fn, _ in funcs}
+    addr_counts: Dict[int, int] = {}
+    for _fn, ins in funcs:
+        if ins:
+            addr_counts[ins[0][0]] = addr_counts.get(ins[0][0], 0) + 1
+    addr_to_fn = {ins[0][0]: fn for fn, ins in funcs if ins and addr_counts.get(ins[0][0], 0) == 1}
 
     def find_arm_loops(ins_list: Sequence[Tuple[int, str, str, str]]) -> List[FrozenSet[int]]:
         n = len(ins_list)
@@ -1213,13 +1279,19 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
     for fn, ins in funcs:
         in_lp: Set[int] = set().union(*loops_by_fn[fn]) if loops_by_fn[fn] else set()
         for idx, (_a, _norm, raw_b, _orig) in enumerate(ins):
+            resolved_tgt: Optional[str] = None
             mbl = ARM_BL_TARGET_RE.match(raw_b)
             if mbl:
-                tgt = mbl.group(1).strip()
-                if tgt in fn_map and tgt != fn:
-                    all_calls[fn].add(tgt)
-                    if idx in in_lp:
-                        seed_callees.add(tgt)
+                raw_sym = re.sub(r"\+0x[0-9a-f]+$", "", mbl.group(1).strip())
+                resolved_tgt = raw_sym if raw_sym in fn_map else fn_map_lower.get(raw_sym.lower())
+            if resolved_tgt is None:
+                m_addr = re.match(r"^bl\s+(?:0x)?([0-9a-f]+)\b", raw_b)
+                if m_addr:
+                    resolved_tgt = addr_to_fn.get(int(m_addr.group(1), 16))
+            if resolved_tgt is not None and resolved_tgt != fn:
+                all_calls[fn].add(resolved_tgt)
+                if idx in in_lp:
+                    seed_callees.add(resolved_tgt)
     loop_callees: Set[str] = set(seed_callees)
     st_c = list(seed_callees)
     while st_c:
@@ -1328,12 +1400,13 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
 
         seen_idx: Set[int] = set()
         for sk in sorted(set(store_by_slot) & set(load_by_slot)):
-            rt = sk[0]
+            rt, off = sk
             st_entries = store_by_slot[sk]
             ld_entries = load_by_slot[sk]
             anc = st_entries[0][1]
-            # Multi-element (>= 2 x 16B = >= 32B) contiguous C++ local array or GPR/post-indexed scratch buffer
-            if (rt, anc) in scalar_or_postidx_anchors or len(slots_by_anchor.get((rt, anc), ())) >= 2:
+            s_offs = slots_by_anchor.get((rt, anc), set())
+            # Multi-element (>= 2 x 16B = >= 32B) CONTIGUOUS 16B-adjacent C++ local array or GPR/post-indexed scratch buffer (R3-P1-01)
+            if (rt, anc) in scalar_or_postidx_anchors or ((off - 16) in s_offs or (off + 16) in s_offs):
                 explicit_scratch_ops += len(st_entries) + len(ld_entries)
                 continue
             for lp in regions:
@@ -3100,6 +3173,76 @@ def run_selftest() -> None:
         _, _, opt_errs_ok = audit_compile_commands(td_op, expected_opt_flag="-O3")
         expect(any("effective optimization flag" in e for e in opt_errs_bad) and not opt_errs_ok,
                f"--verify-opt-flag failed to detect trailing -O3 override: bad={opt_errs_bad}, ok={opt_errs_ok}")
+
+    # 10g. R3-P1-01: Mixed-case demangled ARM64 loop-called helper (`prf_aes_hw_item_chunk(OcelotPrfCtx const*)`)
+    #      AND non-contiguous `{0, 0x100}` two-slot alias Q-spills MUST both be caught!
+    arm_mixed_case_callee_spill = (
+        "0000000000000000 <prf_aes_hw_item_chunk(OcelotPrfCtx const*)>:\n"
+        "       0:\t910103e8\tadd\tx8, sp, #0x40\n"
+        "       4:\t3d800100\tstr\tq0, [x8]\n"
+        "       8:\t4e218400\teor\tv0.16b, v0.16b, v1.16b\n"
+        "       c:\t3dc00102\tldr\tq2, [x8]\n"
+        "      10:\td65f03c0\tret\n"
+        "0000000000000020 <outer_neon_loop>:\n"
+        "      20:\t97fffff8\tbl\t0 <prf_aes_hw_item_chunk(OcelotPrfCtx const*)>\n"
+        "      24:\t54ffffe1\tb.ne\t20 <outer_neon_loop>\n"
+        "      28:\td65f03c0\tret\n"
+    )
+    sp_mc, _ = scan_arm64_stack_alias_q_spills(arm_mixed_case_callee_spill)
+    expect(len(sp_mc) >= 2, f"R3-P1-01: mixed-case ARM64 loop-called helper Q-spill missed: {sp_mc}")
+
+    # Unlinked multi-section .o (`bl 0 <lowercase_helper>` when another function also starts at 0) + numeric Mach-O `bl 0x40`
+    arm_reloc_and_numeric_spill = (
+        "0000000000000000 <innocent_first_section>:\n"
+        "       0:\td65f03c0\tret\n"
+        "0000000000000000 <lowercase_reloc_helper>:\n"
+        "       0:\t910103e8\tadd\tx8, sp, #0x40\n"
+        "       4:\t3d800100\tstr\tq0, [x8]\n"
+        "       8:\t3dc00102\tldr\tq2, [x8]\n"
+        "       c:\td65f03c0\tret\n"
+        "0000000000000040 <macho_numeric_helper>:\n"
+        "      40:\t910103e9\tadd\tx9, sp, #0x40\n"
+        "      44:\t3d800120\tstr\tq0, [x9]\n"
+        "      48:\t3dc00122\tldr\tq2, [x9]\n"
+        "      4c:\td65f03c0\tret\n"
+        "0000000000000080 <caller_loop>:\n"
+        "      80:\t94000000\tbl\t0 <lowercase_reloc_helper>\n"
+        "      84:\t97ffffef\tbl\t0x40\n"
+        "      88:\t54ffffc1\tb.ne\t80 <caller_loop>\n"
+        "      8c:\td65f03c0\tret\n"
+    )
+    sp_rn, _ = scan_arm64_stack_alias_q_spills(arm_reloc_and_numeric_spill)
+    expect(len(sp_rn) >= 4, f"R3-P1-01: unlinked bl 0 <lowercase_helper> or numeric bl 0x40 missed: {sp_rn}")
+
+    arm_noncontig_two_spills = (
+        "0000000000000000 <neon_noncontig_spills>:\n"
+        "       0:\t910103e8\tadd\tx8, sp, #0x40\n"
+        "       4:\t3d800100\tstr\tq0, [x8]\n"
+        "       8:\t3d804101\tstr\tq1, [x8, #0x100]\n"
+        "       c:\t4e218400\teor\tv0.16b, v0.16b, v1.16b\n"
+        "      10:\t3dc00102\tldr\tq2, [x8]\n"
+        "      14:\t3dc04103\tldr\tq3, [x8, #0x100]\n"
+        "      18:\t54ffffa1\tb.ne\tc <neon_noncontig_spills+0xc>\n"
+        "      1c:\td65f03c0\tret\n"
+    )
+    sp_nc, _ = scan_arm64_stack_alias_q_spills(arm_noncontig_two_spills)
+    expect(len(sp_nc) >= 2, f"R3-P1-01: non-contiguous {{0, 0x100}} ARM64 Q-spills falsely exempted as array: {sp_nc}")
+
+    # 10h. R3-P2-02: x86 stack alias in a block ending with unconditional `jmp` MUST NOT leak into following non-fallthrough block!
+    x86_nonfallthrough_ok = (
+        "0000000000000000 <avx2_bookworm_cfg_ok>:\n"
+        "       0:\t48 89 fb\tmov %rdi,%rbx\n"
+        "       3:\t78 0a\tjs f <avx2_bookworm_cfg_ok+0xf>\n"
+        "       5:\t48 8d 5c 24 40\tleaq 0x40(%rsp),%rbx\n"
+        "       a:\tc3\tretq\n"
+        "       f:\tc5 fd 6f 03\tvmovdqa (%rbx),%ymm0\n"
+        "      13:\tc5 f5 ef c1\tvpxor %ymm1,%ymm0,%ymm0\n"
+        "      17:\tc5 fd 7f 03\tvmovdqa %ymm0,(%rbx)\n"
+        "      1b:\t75 f2\tjne f <avx2_bookworm_cfg_ok+0xf>\n"
+        "      1d:\tc3\tretq\n"
+    )
+    expect(not scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(x86_nonfallthrough_ok)),
+           "R3-P2-02: dead fall-through across retq/jmp falsely flagged caller pointer (%rbx) as stack spill")
 
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))

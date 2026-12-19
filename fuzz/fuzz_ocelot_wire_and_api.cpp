@@ -60,17 +60,18 @@ static void sync_pool_dispatch(
     }
 }
 
-/* Pre-sized 64-byte-aligned static fuzz workspaces (0 heap allocations in hot loop) */
-alignas(64) static uint8_t g_enc_arena[524288];
-alignas(64) static uint8_t g_enc2_arena[524288];
-alignas(64) static uint8_t g_mt_scratch[524288];
-alignas(64) static uint8_t g_dec_arena[524288];
-alignas(64) static uint8_t g_v2_enc_arena[2621440];
-alignas(64) static uint8_t g_v2_enc2_arena[2621440];
-alignas(64) static uint8_t g_v2_mt_scratch[4194304];
-alignas(64) static uint8_t g_v2_dec_arena[5242880];
-alignas(64) static uint8_t g_v2_frame1[196608];
-alignas(64) static uint8_t g_v2_frame2[196608];
+/* Pre-sized 64-byte-aligned static fuzz workspaces (0 heap allocations in hot loop; R3-P2-08 sized for full 10K max_diff=2500 T5A/T5C!) */
+alignas(64) static uint8_t g_enc_arena[2097152];
+alignas(64) static uint8_t g_enc2_arena[2097152];
+alignas(64) static uint8_t g_mt_scratch[2097152];
+alignas(64) static uint8_t g_dec_arena[2097152];
+alignas(64) static uint8_t g_v1_frame[65536];
+alignas(64) static uint8_t g_v2_enc_arena[8388608];
+alignas(64) static uint8_t g_v2_enc2_arena[8388608];
+alignas(64) static uint8_t g_v2_mt_scratch[16777216];
+alignas(64) static uint8_t g_v2_dec_arena[33554432];
+alignas(64) static uint8_t g_v2_frame1[524288];
+alignas(64) static uint8_t g_v2_frame2[524288];
 
 struct Key32 {
     uint8_t b[32];
@@ -421,14 +422,36 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
     if (dc_st == OCELOT_OK) {
         /* Capacity-aware extraction across all counts up to 320 (well above 32!) */
         uint8_t out_r[320 * 32], out_l[320 * 32];
-        if (out_rn > 0u) {
-            uint8_t small_r[32], small_l[32];
-            std::memset(small_r, 0xC3, sizeof(small_r));
-            std::memset(small_l, 0x3C, sizeof(small_l));
-            if (ocelot_v2_decoder_extract_diff(dec, small_r, out_rn - 1u, out_l, out_ln) != OCELOT_BUFFER_TOO_SMALL) {
-                __builtin_trap();
+        if (out_rn <= 320u && out_ln <= 320u) {
+            uint8_t small_r[320 * 32], small_l[320 * 32];
+            const size_t check_r_bytes = ((out_rn > 0u) ? out_rn : 1u) * kb;
+            const size_t check_l_bytes = ((out_ln > 0u) ? out_ln : 1u) * kb;
+            if (out_rn > 0u) {
+                std::memset(small_r, 0xC3, check_r_bytes);
+                std::memset(small_l, 0x3C, check_l_bytes);
+                if (ocelot_v2_decoder_extract_diff(dec, small_r, out_rn - 1u, small_l, out_ln) != OCELOT_BUFFER_TOO_SMALL) {
+                    __builtin_trap();
+                }
+                for (size_t bi = 0u; bi < check_r_bytes; ++bi) {
+                    if (small_r[bi] != 0xC3u) __builtin_trap();
+                }
+                for (size_t bi = 0u; bi < check_l_bytes; ++bi) {
+                    if (small_l[bi] != 0x3Cu) __builtin_trap();
+                }
             }
-            if (out_rn == 1u && (small_r[0] != 0xC3u || small_l[0] != 0x3Cu)) __builtin_trap();
+            if (out_ln > 0u) {
+                std::memset(small_r, 0xC3, check_r_bytes);
+                std::memset(small_l, 0x3C, check_l_bytes);
+                if (ocelot_v2_decoder_extract_diff(dec, small_r, out_rn, small_l, out_ln - 1u) != OCELOT_BUFFER_TOO_SMALL) {
+                    __builtin_trap();
+                }
+                for (size_t bi = 0u; bi < check_r_bytes; ++bi) {
+                    if (small_r[bi] != 0xC3u) __builtin_trap();
+                }
+                for (size_t bi = 0u; bi < check_l_bytes; ++bi) {
+                    if (small_l[bi] != 0x3Cu) __builtin_trap();
+                }
+            }
         }
         if (out_rn <= 320u && out_ln <= 320u) {
             if (ocelot_v2_decoder_extract_diff(dec, out_r, out_rn, out_l, out_ln) != OCELOT_OK) {
@@ -680,24 +703,23 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         (void)ocelot_decoder_set_peel_gate(dec, 115u);
     }
 
-    uint8_t frame_buf[16384];
     size_t frame_len = 0u;
     if ((decode_plan & 1u) != 0u) {
         (void)ocelot_decoder_ingest_remote_frame(dec, br.p, br.rem);
     } else {
         const uint32_t c0 = (cfg.max_cells > 2u && (decode_plan & 2u) != 0u) ? 1u : cfg.max_cells;
         if ((decode_plan & 4u) != 0u) {
-            (void)ocelot_encoder_emit_packet0(enc, frame_buf, sizeof(frame_buf), &frame_len);
+            (void)ocelot_encoder_emit_packet0(enc, g_v1_frame, sizeof(g_v1_frame), &frame_len);
         } else {
-            (void)ocelot_encoder_emit_cells(enc, 0u, c0, frame_buf, sizeof(frame_buf), &frame_len);
+            (void)ocelot_encoder_emit_cells(enc, 0u, c0, g_v1_frame, sizeof(g_v1_frame), &frame_len);
         }
         if (frame_len > 0u && (decode_plan & 8u) != 0u && br.rem >= 2u) {
             const size_t mut_idx = (br.rem >= 3u)
                                        ? (static_cast<size_t>(br.u16()) % frame_len)
                                        : (static_cast<size_t>(br.u8()) % frame_len);
-            frame_buf[mut_idx] ^= static_cast<uint8_t>(br.u8() | 1u);
+            g_v1_frame[mut_idx] ^= static_cast<uint8_t>(br.u8() | 1u);
         }
-        (void)ocelot_decoder_ingest_remote_frame(dec, frame_buf, frame_len);
+        (void)ocelot_decoder_ingest_remote_frame(dec, g_v1_frame, frame_len);
     }
 
     (void)ocelot_decoder_has_anchor(dec);
@@ -720,8 +742,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if ((decode_plan & 0x20u) != 0u && cfg.max_cells > 1u) {
         size_t cont_len = 0u;
         if (ocelot_encoder_emit_cells(
-                enc, 1u, cfg.max_cells - 1u, frame_buf, sizeof(frame_buf), &cont_len) == OCELOT_OK) {
-            (void)ocelot_decoder_ingest_remote_frame(dec, frame_buf, cont_len);
+                enc, 1u, cfg.max_cells - 1u, g_v1_frame, sizeof(g_v1_frame), &cont_len) == OCELOT_OK) {
+            (void)ocelot_decoder_ingest_remote_frame(dec, g_v1_frame, cont_len);
             for (uint32_t step = 0u; step < 64u; ++step) {
                 const ocelot_status_t st = use_gated
                                                ? ocelot_decoder_step_peel_gated(dec, budget, 1u)
@@ -748,7 +770,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 uint8_t exp_r1[160 * 32], exp_l1[160 * 32];
                 size_t exp_rn1 = 0u, exp_ln1 = 0u;
                 compute_directional_oracle(rem_keys, n_rem, loc_keys, n_loc, kb, uniq1, exp_r1, exp_rn1, exp_l1, exp_ln1);
-                if (uniq1 && kb >= 8u) {
+                if (uniq1 && kb >= 4u) {
                     if (out_rem_n != exp_rn1 || out_loc_n != exp_ln1) __builtin_trap();
                     if (out_rem_n > 0u && std::memcmp(out_rem, exp_r1, out_rem_n * kb) != 0) __builtin_trap();
                     if (out_loc_n > 0u && std::memcmp(out_loc, exp_l1, out_loc_n * kb) != 0) __builtin_trap();

@@ -11,8 +11,10 @@
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
 #include "../internal/ocelot_v2_tables.hpp"
-#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
-#pragma GCC diagnostic push
+/* Stock GCC <= 12 <avx512fintrin.h>/<emmintrin.h> defines _mm512_undefined_epi32()
+ * via self-init `__m512i __Y = __Y;` inside _mm512_rol_epi64 / _mm512_castsi512_si128.
+ * Keep GCC 13+ and Clang 100% uninitialised-warning-enforced across the entire TU (R3-P2-01). */
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ < 13)
 #pragma GCC diagnostic ignored "-Wuninitialized"
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #endif
@@ -866,7 +868,3 @@ const OcelotKernelTable* ocelot_get_kernels_avx512() noexcept {
 }
 
 } // namespace ocelot
-
-#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
-#pragma GCC diagnostic pop
-#endif

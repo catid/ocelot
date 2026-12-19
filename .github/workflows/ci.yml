@@ -294,10 +294,11 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Strict ./build_native.sh + go vet + GOEXPERIMENT=cgocheck2 go test -race
+      - name: Strict ./build_native.sh + audit_isa.py --plain-obj + go vet + GOEXPERIMENT=cgocheck2 go test -race
         working-directory: bindings/go
         run: |
           ./build_native.sh
+          for o in native/obj/*.o; do python3 -B ../../scripts/audit_isa.py --plain-obj "${o}"; done
           go vet ./...
           GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
           go run ./cmd/demo

@@ -3785,3 +3785,169 @@ def test_v2_r3_reset_transaction_crossthread_reentry_zero_alloc_excessive_and_ad
         assert d1.has_anchor()
         assert d1.contiguous_prefix_cells() == 32
         assert d1.step_peel_gated(force_final_peel=True) == ocelot.DecodeProgress.SOLVED
+
+
+
+def test_r4_decoder_mt_atomic_sizing_zero_alloc_and_validation() -> None:
+    """R3-P1-09, R3-P2-13, R3-P2-14, R3-P2-17: Atomic Decoder MT, 0B tracemalloc, & validation precedence."""
+    from ocelot import _py_mt
+
+    gc.collect()
+    base_bytes = _py_mt.live_arena_bytes()
+    base_workers = _py_mt.live_worker_count()
+
+    st_cfg_big = ocelot.Config(profile=ocelot.Profile.PAIR3_21B, key_bytes=8, max_keys=0, max_cells=512, max_diff=128)
+    st_cfg_sm = ocelot.Config(profile=ocelot.Profile.PAIR3_21B, key_bytes=8, max_keys=0, max_cells=128, max_diff=32)
+    idx_cfg = ocelot.Config(profile=ocelot.Profile.PAIR3_21B, key_bytes=8, max_keys=64, max_cells=128, max_diff=32)
+
+    big_keys = memoryview(_pack_u64s([i + 1 for i in range(131072)]))
+    sm_keys = big_keys[:64 * 8]
+
+    # 1. Non-stateless max_keys != 0 rejected with OCELOT_INVALID_INPUT across 1T/4T & both MT methods
+    with ocelot.Decoder(idx_cfg) as idx_dec, ocelot.MtScratch.for_decoder(st_cfg_sm, 2) as scr2:
+        for nt in (1, 2, 4):
+            with pytest.raises(ocelot.OcelotError) as ei1:
+                idx_dec.ingest_local_batch_mt(sm_keys[:16], nt)
+            assert ei1.value.code == ocelot._ffi.OCELOT_INVALID_INPUT
+            with pytest.raises(ocelot.OcelotError) as ei2:
+                idx_dec.ingest_local_batch_mt_with_scratch(sm_keys[:16], nt, scr2)
+            assert ei2.value.code == ocelot._ffi.OCELOT_INVALID_INPUT
+
+    # 2. Genuine >= 131,072-key parallel Decoder.ingest_local_batch_mt 0B tracemalloc + effective-thread check
+    with ocelot.Decoder(st_cfg_sm) as dec, ocelot.MtScratch.for_decoder(st_cfg_sm, 4) as scr4, ocelot.MtScratch.for_decoder(st_cfg_sm, 2) as scr2:
+        dec.ingest_local_batch_mt_with_scratch(sm_keys[:16], 8, scr2)
+        with pytest.raises(ocelot.OcelotError) as ei_bts:
+            dec.ingest_local_batch_mt_with_scratch(sm_keys[:32], 4, scr2)
+        assert ei_bts.value.code == ocelot._ffi.OCELOT_BUFFER_TOO_SMALL
+
+        for _ in range(4):
+            dec.reset(st_cfg_sm)
+            dec.ingest_local_batch_mt(big_keys, 4)
+            dec.ingest_local_batch_mt_with_scratch(sm_keys, 4, scr4)
+
+        dec.reset(st_cfg_sm)
+        gc.collect()
+        tracemalloc.start()
+        dec.ingest_local_batch_mt(big_keys, 4)
+        cur1, peak1 = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert cur1 == 0 and peak1 == 0, f"Decoder 131k MT alloc: cur={cur1} peak={peak1}"
+
+        dec.reset(st_cfg_sm)
+        gc.collect()
+        tracemalloc.start()
+        dec.ingest_local_batch_mt_with_scratch(sm_keys, 4, scr4)
+        cur2, peak2 = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert cur2 == 0 and peak2 == 0, f"Decoder explicit MT alloc: cur={cur2} peak={peak2}"
+
+    # 3. Concurrent reset(small <-> big) + close() vs ingest_local_batch_mt: zero crashes or leaked arenas/workers!
+    for round_i in range(6):
+        dec_r = ocelot.Decoder(st_cfg_big)
+        errs = []
+
+        def _ingester() -> None:
+            for j in range(12):
+                try:
+                    dec_r.ingest_local_batch_mt(big_keys if (j & 1) == 0 else sm_keys, 4)
+                except ocelot.OcelotError as e:
+                    if e.code != ocelot._ffi.OCELOT_BAD_STATE:
+                        errs.append(e)
+
+        def _mutator() -> None:
+            for j in range(12):
+                try:
+                    if j == 11 and (round_i & 1) == 1:
+                        dec_r.close()
+                    else:
+                        dec_r.reset(st_cfg_big if (j & 1) == 0 else st_cfg_sm)
+                except ocelot.OcelotError as e:
+                    if e.code != ocelot._ffi.OCELOT_BAD_STATE:
+                        errs.append(e)
+
+        t_a = threading.Thread(target=_ingester)
+        t_b = threading.Thread(target=_mutator)
+        t_a.start()
+        t_b.start()
+        t_a.join()
+        t_b.join()
+        dec_r.close()
+        assert not errs, f"unexpected concurrent Decoder MT errors: {errs}"
+
+    gc.collect()
+    assert _py_mt.live_arena_bytes() == base_bytes
+    assert _py_mt.live_worker_count() == base_workers
+
+
+def test_r4_v2_retained_dereg_cb_and_fork_mid_v2_callback(monkeypatch) -> None:
+    """R3-P2-15, R3-P2-16, R3-P2-18: _retained_dereg_cb lifecycle, fork() mid-callback repair, & setup.py clang-cl ARM64."""
+    # 1. R3-P2-18: verify setup.py passes -clang:-mno-outline-atomics on Windows ARM64 clang-cl
+    setup_src = (pathlib.Path(__file__).resolve().parents[1] / "setup.py").read_text(encoding="utf-8")
+    assert setup_src.count("-clang:-mno-outline-atomics") >= 2
+
+    # 2. R3-P2-15: deregistration exception retains c_cb until close(), then close() clears _retained_dereg_cb
+    t5c_cfg = ocelot.V2Config(profile=ocelot.V2Profile.T5C_LOOKUP32, key_bytes=32, max_keys=0, max_diff=16)
+    with ocelot.V2Encoder(t5c_cfg) as enc:
+        enc.ingest_batch(b"\x01" * 32)
+        f1 = enc.emit_flight1()
+
+    dec = ocelot.V2Decoder(t5c_cfg)
+    dec.set_lookup(lambda _h0: [])
+    real_set_lookup = ocelot._ffi.lib.ocelot_v2_decoder_set_lookup
+    calls = {"n": 0}
+
+    def _boom_on_dereg(handle, fn_ptr, ctx):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("simulated deregistration exception")
+        return real_set_lookup(handle, fn_ptr, ctx)
+
+    monkeypatch.setattr(ocelot._ffi.lib, "ocelot_v2_decoder_set_lookup", _boom_on_dereg)
+    with pytest.raises(RuntimeError, match="simulated deregistration exception"):
+        dec.process_frame(f1)
+    monkeypatch.setattr(ocelot._ffi.lib, "ocelot_v2_decoder_set_lookup", real_set_lookup)
+
+    assert dec._poisoned_dereg is True
+    assert dec._retained_dereg_cb is not None
+    with pytest.raises(ocelot.OcelotError) as ei_bad:
+        dec.diff_counts()
+    assert ei_bad.value.code == ocelot._ffi.OCELOT_BAD_STATE
+    dec.close()
+    assert dec._retained_dereg_cb is None
+
+    # 3. R3-P2-16: os.fork() on another thread while V2Decoder is inside lookup callback
+    if hasattr(os, "fork"):
+        dec_fk = ocelot.V2Decoder(t5c_cfg)
+        in_cb = threading.Event()
+        release_cb = threading.Event()
+
+        def _slow_lookup(_h0: int):
+            in_cb.set()
+            release_cb.wait(timeout=5.0)
+            return []
+
+        dec_fk.set_lookup(_slow_lookup)
+        t_proc = threading.Thread(target=lambda: dec_fk.process_frame(f1))
+        t_proc.start()
+        assert in_cb.wait(timeout=5.0)
+        try:
+            pid = os.fork()
+            if pid == 0:
+                code = 0
+                try:
+                    # Child process: parent callback thread is dead; v2_busy MUST repair to False,
+                    # allowing reset(t5c_cfg) AND close() cleanly!
+                    if dec_fk._native.v2_busy:
+                        code = 10
+                    else:
+                        dec_fk.reset(t5c_cfg)
+                        dec_fk.close()
+                except BaseException:
+                    code = 20
+                os._exit(code)
+            _, status = os.waitpid(pid, 0)
+            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child failed: status={status}"
+        finally:
+            release_cb.set()
+            t_proc.join(timeout=5.0)
+            dec_fk.close()

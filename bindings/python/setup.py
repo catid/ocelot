@@ -293,7 +293,7 @@ class BuildOcelotShared(build_ext):
             elif arch in ("x86_64", "amd64"):
                 c_args.extend([f"-clang:{f}" for f in X86_BASELINE_FLAGS])
             elif arch in ("aarch64", "arm64"):
-                c_args.extend(["-clang:-march=armv8-a+nosimd+nocrypto", "-clang:-mgeneral-regs-only"])
+                c_args.extend(["-clang:-march=armv8-a+nosimd+nocrypto", "-clang:-mgeneral-regs-only", "-clang:-mno-outline-atomics"])
             for inc in inc_dirs:
                 c_args.append(f"/I{inc}")
             subprocess.run([*cl_cmd, *c_args, "/c", str(src), f"/Fo{obj_file}"], check=True)
@@ -343,6 +343,8 @@ class BuildOcelotShared(build_ext):
             "/DOCELOT_BUILDING=1", "/DOCELOT_DLL=1", "/DOCELOT_ENABLE_TEST_HOOKS=0",
             f"/I{native_root / 'include'}",
         ]
+        if is_clang_cl and is_arm64:
+            common.append("-clang:-mno-outline-atomics")
         simd_table = X86_SIMD_TUS if is_x86 else (ARM64_SIMD_TUS if is_arm64 else [])
         objs = []
         dispatch_defs = []

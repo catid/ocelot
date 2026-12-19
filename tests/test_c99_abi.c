@@ -16,6 +16,9 @@
     } \
 } while (0)
 
+/* R3-P2-03: Externally visible volatile ABI symbol table preventing -O3 DCE of all 59 exports */
+volatile const void *g_ocelot_c99_abi_59[59];
+
 
 struct c99_t5c_db {
     const uint8_t *keys;
@@ -225,7 +228,8 @@ static int test_ocelot_v2_c99_abi(void) {
     v2_ptrs[26] = (const void *)(uintptr_t)&ocelot_decoder_set_peel_gate;
     v2_ptrs[27] = (const void *)(uintptr_t)&ocelot_decoder_step_peel_gated;
     for (i = 0u; i < 28u; ++i) {
-        CHECK(v2_ptrs[i] != NULL);
+        g_ocelot_c99_abi_59[31u + i] = v2_ptrs[i];
+        CHECK(g_ocelot_c99_abi_59[31u + i] != NULL);
     }
 
     /* Live C99 verification of the 8 additive OCELOT_2.0 streaming / MT-receiver / gated-peel functions */
@@ -568,18 +572,18 @@ static int test_ocelot_v2_c99_abi(void) {
             CHECK(rctx.rej_diff_counts == rctx.calls);
             CHECK(rctx.rej_extract == rctx.calls);
 
-            /* R2-P1-09: OCELOT_V2_LOOKUP_ERROR aborts candidate verification cleanly without commit */
+            /* R2-P1-09 / R3-P2-12: OCELOT_V2_LOOKUP_ERROR aborts candidate verification with exact OCELOT_BAD_STATE */
             CHECK(ocelot_v2_decoder_reset(t5_dec, NULL) == OCELOT_OK);
             CHECK(ocelot_v2_decoder_set_lookup(t5_dec, c99_t5c_error_cb, NULL) == OCELOT_OK);
             CHECK(ocelot_v2_decoder_ingest_local_batch(t5_dec, local_db, 24u) == OCELOT_OK);
-            CHECK(ocelot_v2_decoder_process_frame(t5_dec, t5_f, t5_flen, NULL, 0u, NULL) != OCELOT_OK);
+            CHECK(ocelot_v2_decoder_process_frame(t5_dec, t5_f, t5_flen, NULL, 0u, NULL) == OCELOT_BAD_STATE);
             sent_sz = 0x8888u;
             CHECK(ocelot_v2_decoder_diff_counts(t5_dec, &sent_sz, &ln) == OCELOT_BAD_STATE && sent_sz == 0x8888u);
 
-            /* Successful reset(NULL) clears lookup_fn -> missing local key fails closed */
+            /* Successful reset(NULL) clears lookup_fn -> missing local key fails closed with exact OCELOT_STALLED */
             CHECK(ocelot_v2_decoder_reset(t5_dec, NULL) == OCELOT_OK);
             CHECK(ocelot_v2_decoder_ingest_local_batch(t5_dec, local_db, 24u) == OCELOT_OK);
-            CHECK(ocelot_v2_decoder_process_frame(t5_dec, t5_f, t5_flen, NULL, 0u, NULL) != OCELOT_OK);
+            CHECK(ocelot_v2_decoder_process_frame(t5_dec, t5_f, t5_flen, NULL, 0u, NULL) == OCELOT_MISSING_KEY);
             sent_sz = 0x7777u;
             CHECK(ocelot_v2_decoder_diff_counts(t5_dec, &sent_sz, &ln) == OCELOT_BAD_STATE && sent_sz == 0x7777u);
         }
@@ -662,7 +666,8 @@ int main(void) {
     fn_ptrs[29] = (const void *)(uintptr_t)&ocelot_wire_header_decode;
     fn_ptrs[30] = (const void *)(uintptr_t)&ocelot_frame_bytes_bound;
     for (size_t i = 0; i < 31u; ++i) {
-        CHECK(fn_ptrs[i] != NULL);
+        g_ocelot_c99_abi_59[i] = fn_ptrs[i];
+        CHECK(g_ocelot_c99_abi_59[i] != NULL);
     }
 
     /* 3. Basic C99 runtime smoke tests & R2-P0-01 raw high-bit / out-of-range v1 enum rejection */
@@ -820,6 +825,9 @@ int main(void) {
     }
 
     if (test_ocelot_v2_c99_abi() != 0) return 1;
+    for (size_t i = 0; i < 59u; ++i) {
+        CHECK(g_ocelot_c99_abi_59[i] != NULL);
+    }
     printf("test_c99_abi: 59/59 OCELOT_1.0 + OCELOT_2.0 symbols & wire header KATs PASS\n");
     return 0;
 }

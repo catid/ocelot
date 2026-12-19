@@ -12,8 +12,10 @@
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
 #include "../internal/ocelot_v2_tables.hpp"
-#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
-#pragma GCC diagnostic push
+/* Stock GCC <= 12 <avx512fintrin.h>/<emmintrin.h> defines _mm512_undefined_epi32()
+ * via self-init `__m512i __Y = __Y;` inside _mm512_rol_epi64 / _mm512_castsi512_si128.
+ * Keep GCC 13+ and Clang 100% uninitialised-warning-enforced across the entire TU (R3-P2-01). */
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ < 13)
 #pragma GCC diagnostic ignored "-Wuninitialized"
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #endif
@@ -371,10 +373,10 @@ static OCELOT_ALWAYS_INLINE __m512i load_4_m0_blocks(const uint8_t* ptr, uint32_
     const __m512i idx = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
     if (kb == 8u) {
         const __m256i k4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
-        return _mm512_permutex2var_epi64(_mm512_castsi256_si512(k4), idx, z);
+        return _mm512_permutex2var_epi64(_mm512_zextsi256_si512(k4), idx, z);
     }
     const __m256i k4_64 = _mm256_cvtepu32_epi64(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
-    return _mm512_permutex2var_epi64(_mm512_castsi256_si512(k4_64), idx, z);
+    return _mm512_permutex2var_epi64(_mm512_zextsi256_si512(k4_64), idx, z);
 }
 
 OCELOT_NOINLINE void prf_siphash_kb4(
@@ -1113,7 +1115,3 @@ const OcelotKernelTable* ocelot_get_kernels_avx512_gfni_vaes() noexcept {
 }
 
 } // namespace ocelot
-
-#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
-#pragma GCC diagnostic pop
-#endif

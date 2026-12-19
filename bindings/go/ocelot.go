@@ -1301,12 +1301,13 @@ func (e *Encoder) EmitPacket0(dst []byte) (int, error) {
 // workspace and mutex. Finalizers attach exclusively to decoderState so accidental
 // value copies of Decoder share one synchronized owner.
 type decoderState struct {
-	mu        sync.Mutex
-	handle    *C.ocelot_decoder_t
-	arena     unsafe.Pointer
-	cfg       Config
-	mtScratch *MtScratch
-	closed    bool
+	mu          sync.Mutex
+	handle      *C.ocelot_decoder_t
+	arena       unsafe.Pointer
+	mtUnitBytes C.size_t
+	cfg         Config
+	mtScratch   *MtScratch
+	closed      bool
 }
 
 func (st *decoderState) closeImpl(asyncJoin bool) {
@@ -1333,6 +1334,7 @@ func (st *decoderState) closeImpl(asyncJoin bool) {
 		st.arena = nil
 	}
 	st.handle = nil
+	st.mtUnitBytes = 0
 	runtime.SetFinalizer(st, nil)
 }
 
@@ -1371,12 +1373,19 @@ func NewDecoder(cfg Config) (*Decoder, error) {
 	if arena == nil {
 		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
 	}
+	var mtUnit C.size_t
+	if cfg.MaxKeys == 0 {
+		if err := checkStatus(C.ocelot_decoder_mt_scratch_bytes(&raw, 2, &mtUnit)); err != nil {
+			C.ocelot_go_free_aligned(arena)
+			return nil, err
+		}
+	}
 	var dec *C.ocelot_decoder_t
 	if err := checkStatus(C.ocelot_decoder_init(&raw, arena, ws, &dec)); err != nil {
 		C.ocelot_go_free_aligned(arena)
 		return nil, err
 	}
-	st := &decoderState{handle: dec, arena: arena, cfg: cfg}
+	st := &decoderState{handle: dec, arena: arena, mtUnitBytes: mtUnit, cfg: cfg}
 	runtime.SetFinalizer(st, (*decoderState).finalizeAsync)
 	return &Decoder{state: st}, nil
 }
@@ -1406,6 +1415,12 @@ func (d *Decoder) Reset(cfg Config, keepKeys bool) error {
 	if err != nil {
 		return err
 	}
+	var newMtUnit C.size_t
+	if cfg.MaxKeys == 0 {
+		if err := checkStatus(C.ocelot_decoder_mt_scratch_bytes(&raw, 2, &newMtUnit)); err != nil {
+			return err
+		}
+	}
 	kk := C.uint32_t(0)
 	if keepKeys {
 		kk = 1
@@ -1414,6 +1429,7 @@ func (d *Decoder) Reset(cfg Config, keepKeys bool) error {
 		return err
 	}
 	st.cfg = cfg
+	st.mtUnitBytes = newMtUnit
 	return nil
 }
 
@@ -1707,13 +1723,43 @@ func (d *Decoder) ContiguousPrefixCells() (uint32, error) {
 	return uint32(C.ocelot_decoder_contiguous_prefix_cells(st.handle)), nil
 }
 
+func (st *decoderState) ensureMtScratchLocked(numThreads uint32) error {
+	if numThreads == 0 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	var need C.size_t
+	if numThreads > 1 {
+		var err error
+		need, err = checkedMulSize(st.mtUnitBytes, numThreads-1)
+		if err != nil {
+			return err
+		}
+	}
+	if st.mtScratch != nil && st.mtScratch.state != nil {
+		sst := st.mtScratch.state
+		sst.mu.Lock()
+		reusable := !sst.closed && sst.arena != nil && sst.pool != nil &&
+			sst.arenaBytes >= need && sst.maxThreads >= numThreads
+		sst.mu.Unlock()
+		runtime.KeepAlive(sst)
+		if reusable {
+			return nil
+		}
+		st.mtScratch.Close()
+		st.mtScratch = nil
+	}
+	ms, err := newMtScratchFromBytes(need, numThreads)
+	if err != nil {
+		return err
+	}
+	st.mtScratch = ms
+	return nil
+}
+
 // IngestLocalBatchMTWithScratch ingests local keys across numThreads using caller-provided reusable MtScratch (stateless max_keys == 0).
 func (d *Decoder) IngestLocalBatchMTWithScratch(keys []byte, numThreads uint32, scratch *MtScratch) error {
 	if d == nil || d.state == nil || scratch == nil || scratch.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
-	}
-	if numThreads == 0 {
-		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
 	st := d.state
 	st.mu.Lock()
@@ -1722,44 +1768,45 @@ func (d *Decoder) IngestLocalBatchMTWithScratch(keys []byte, numThreads uint32, 
 	if err := st.ensureOpenLocked(); err != nil {
 		return err
 	}
-	kb := int(st.cfg.KeyBytes)
-	if kb <= 0 || len(keys)%kb != 0 {
-		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
-	}
 	sst := scratch.state
 	sst.mu.Lock()
 	defer sst.mu.Unlock()
 	defer runtime.KeepAlive(sst)
-	if sst.closed || (sst.arenaBytes > 0 && sst.arena == nil) {
+	if sst.closed || sst.arena == nil || sst.pool == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
-	raw, err := st.cfg.toC()
-	if err != nil {
-		return err
+	kb := int(st.cfg.KeyBytes)
+	if kb <= 0 || len(keys)%kb != 0 || numThreads == 0 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	var need C.size_t
-	if err := checkStatus(C.ocelot_decoder_mt_scratch_bytes(&raw, C.uint32_t(numThreads), &need)); err != nil {
-		return err
+	if st.cfg.MaxKeys != 0 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
 	}
 	cnt := len(keys) / kb
-	effThreads := numThreads
-	if cnt > 0 && uint64(cnt) < uint64(effThreads) {
-		effThreads = uint32(cnt)
+	reqThreads := numThreads
+	if cnt >= 2 && uint64(reqThreads) > uint64(cnt) {
+		reqThreads = uint32(cnt)
 	}
-	if numThreads > 1 && sst.arenaBytes < need {
-		return StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
+	if numThreads > 1 {
+		need, err := checkedMulSize(st.mtUnitBytes, reqThreads-1)
+		if err != nil {
+			return err
+		}
+		if sst.arenaBytes < need {
+			return StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
+		}
 	}
 	var ptr unsafe.Pointer
 	if cnt > 0 {
 		ptr = unsafe.Pointer(&keys[0])
 	}
 	if numThreads == 1 || cnt <= 1 {
-		err = checkStatus(C.ocelot_decoder_ingest_local_batch(st.handle, ptr, C.size_t(cnt)))
+		err := checkStatus(C.ocelot_decoder_ingest_local_batch(st.handle, ptr, C.size_t(cnt)))
 		runtime.KeepAlive(keys)
 		return err
 	}
-	err = checkStatus(C.ocelot_go_dec_ingest_local_batch_mt(
-		st.handle, ptr, C.size_t(cnt), C.uint32_t(effThreads), sst.pool, sst.arena, sst.arenaBytes,
+	err := checkStatus(C.ocelot_go_dec_ingest_local_batch_mt(
+		st.handle, ptr, C.size_t(cnt), C.uint32_t(reqThreads), sst.pool, sst.arena, sst.arenaBytes,
 	))
 	runtime.KeepAlive(keys)
 	return err
@@ -1770,9 +1817,6 @@ func (d *Decoder) IngestLocalBatchMT(keys []byte, numThreads uint32) error {
 	if d == nil || d.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
-	if numThreads == 0 {
-		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
-	}
 	st := d.state
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -1781,11 +1825,11 @@ func (d *Decoder) IngestLocalBatchMT(keys []byte, numThreads uint32) error {
 		return err
 	}
 	kb := int(st.cfg.KeyBytes)
-	if kb <= 0 || len(keys)%kb != 0 {
+	if kb <= 0 || len(keys)%kb != 0 || numThreads == 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
 	if st.cfg.MaxKeys != 0 {
-		return StatusError{Code: int32(C.OCELOT_UNSUPPORTED_FLAGS)}
+		return StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
 	}
 	cnt := len(keys) / kb
 	var ptr unsafe.Pointer
@@ -1801,30 +1845,14 @@ func (d *Decoder) IngestLocalBatchMT(keys []byte, numThreads uint32) error {
 	if uint64(cnt) < uint64(effThreads) {
 		effThreads = uint32(cnt)
 	}
-	raw, err := st.cfg.toC()
-	if err != nil {
+	if err := st.ensureMtScratchLocked(effThreads); err != nil {
 		return err
-	}
-	var need C.size_t
-	if err := checkStatus(C.ocelot_decoder_mt_scratch_bytes(&raw, C.uint32_t(effThreads), &need)); err != nil {
-		return err
-	}
-	if st.mtScratch == nil || st.mtScratch.state == nil || st.mtScratch.state.arenaBytes < need || st.mtScratch.state.maxThreads < effThreads {
-		if st.mtScratch != nil {
-			st.mtScratch.Close()
-			st.mtScratch = nil
-		}
-		ms, err := newMtScratchFromBytes(need, effThreads)
-		if err != nil {
-			return err
-		}
-		st.mtScratch = ms
 	}
 	sst := st.mtScratch.state
 	sst.mu.Lock()
 	defer sst.mu.Unlock()
 	defer runtime.KeepAlive(sst)
-	err = checkStatus(C.ocelot_go_dec_ingest_local_batch_mt(
+	err := checkStatus(C.ocelot_go_dec_ingest_local_batch_mt(
 		st.handle, ptr, C.size_t(cnt), C.uint32_t(effThreads), sst.pool, sst.arena, sst.arenaBytes,
 	))
 	runtime.KeepAlive(keys)

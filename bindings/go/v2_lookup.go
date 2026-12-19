@@ -28,8 +28,10 @@ type v2LookupOp struct {
 //export ocelotGoV2LookupTrampoline
 func ocelotGoV2LookupTrampoline(handleID C.uintptr_t, h0 C.uint64_t, outKeys32 unsafe.Pointer, maxMatches C.uint32_t) (ret C.uint32_t) {
 	var op *v2LookupOp
+	completed := false
 	defer func() {
-		if r := recover(); r != nil {
+		r := recover()
+		if !completed || r != nil {
 			if op != nil {
 				op.panicked = true
 				op.panicVal = r
@@ -39,12 +41,14 @@ func ocelotGoV2LookupTrampoline(handleID C.uintptr_t, h0 C.uint64_t, outKeys32 u
 	}()
 
 	if handleID == 0 {
+		completed = true
 		return C.OCELOT_V2_LOOKUP_ERROR
 	}
 	val := cgo.Handle(handleID).Value()
 	var ok bool
 	op, ok = val.(*v2LookupOp)
 	if !ok || op == nil || op.fn == nil || op.panicked || op.badCandErr != nil {
+		completed = true
 		return C.OCELOT_V2_LOOKUP_ERROR
 	}
 	if op.st != nil {
@@ -59,6 +63,7 @@ func ocelotGoV2LookupTrampoline(handleID C.uintptr_t, h0 C.uint64_t, outKeys32 u
 	targetH0 := uint64(h0)
 	matches := op.fn(targetH0)
 	if len(matches) == 0 || outKeys32 == nil || maxMatches == 0 {
+		completed = true
 		return 0
 	}
 	capOut := int(maxMatches)
@@ -83,6 +88,7 @@ func ocelotGoV2LookupTrampoline(handleID C.uintptr_t, h0 C.uint64_t, outKeys32 u
 				dst[i] = 0
 			}
 			op.badCandErr = StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
+			completed = true
 			return C.OCELOT_V2_LOOKUP_ERROR
 		}
 		var arr [32]byte
@@ -93,6 +99,7 @@ func ocelotGoV2LookupTrampoline(handleID C.uintptr_t, h0 C.uint64_t, outKeys32 u
 					dst[i] = 0
 				}
 				op.badCandErr = StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
+				completed = true
 				return C.OCELOT_V2_LOOKUP_ERROR
 			}
 		}
@@ -100,6 +107,7 @@ func ocelotGoV2LookupTrampoline(handleID C.uintptr_t, h0 C.uint64_t, outKeys32 u
 		copy(dst[written*32:(written+1)*32], k)
 		written++
 	}
+	completed = true
 	return C.uint32_t(written)
 }
 

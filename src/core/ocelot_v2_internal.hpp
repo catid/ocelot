@@ -521,6 +521,7 @@ static inline uint32_t v2_slpb8_param_R(uint32_t p)     noexcept { return p & 0x
 static inline uint32_t v2_slpb8_param_ncube(uint32_t p) noexcept { return (p >> 12u) & 0x3Fu; }
 static inline uint32_t v2_slpb8_param_nlay(uint32_t p)  noexcept { return (p >> 18u) & 0x1Fu; }
 static inline uint32_t v2_slpb8_param_tier(uint32_t p)  noexcept { return (p >> 23u) & 0x7u; }
+static inline uint32_t v2_slpb8_param_resv(uint32_t p)  noexcept { return p >> 26u; }
 
 static inline uint32_t v2_rowmap_small(uint32_t r996, uint32_t R) noexcept {
     if (r996 >= 996u) r996 -= 996u;
@@ -649,18 +650,17 @@ struct V2LocalKeyHt {
     uint32_t lookup_32b(uint64_t h0, uint8_t* out_keys32, uint32_t max_out) const noexcept;
 };
 
-/* Optional T5C same-side doubled-prefix (+2/-2) Stage-A orientation callback */
-using V2T5CDupResolveFn = bool (*)(
+/* Optional T5C multi-key collision-bucket Stage-A orientation callback (<=2 remote, <=8 local) */
+using V2T5CDupResolveFn = uint32_t (*)(
     const void* ctx,
     const uint64_t* y_odd,
     uint32_t n_odd,
-    uint64_t& out_h0_dup,
+    uint64_t out_h0_cands[8],
     V2BumpArena& arena) noexcept;
 
 /* Saved decoder 2-flight continuation state across Flight 1 -> OR20 -> Flight 2 */
 struct V2FlightState {
     uint8_t   phase;         /* 0=idle, 1=awaiting_slpb8_f2, 2=awaiting_slpb8_10k_f2, 4=awaiting_stage_b */
-    bool      used_10k;
     V2DualVtc dvtc;
     uint64_t  diff_ps[24];
     uint8_t   sign_small[168];

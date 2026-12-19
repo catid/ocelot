@@ -320,6 +320,7 @@ static void test_mt_receiver_guard_and_large_parallel_directional() {
         cfg.max_keys = 0u;
         cfg.max_cells = 1024u;
         cfg.max_diff = 1024u;
+        cfg.commitment_bytes = 32u;
         cfg.session_id[3] = 0x9Du;
 
         size_t e_ws = 0u, d_ws = 0u, enc_mt_ws = 0u, dec_mt_ws = 0u, fb = 0u, wlen = 0u;
@@ -342,15 +343,27 @@ static void test_mt_receiver_guard_and_large_parallel_directional() {
                   real_thread_pool_cb, nullptr, enc_scr.ptr, enc_mt_ws) == OCELOT_OK);
         CHECK(ocelot_decoder_ingest_local_batch(dec_ref, b_keys.data(), b_keys.size()) == OCELOT_OK);
 
-        /* Malformed worker callbacks at N >= 131,072 MUST rollback worker 0 cleanly with 0 residual state! */
+        /* Copy ground-truth encoder set commitment into both decoders so commitment verification also succeeds end-to-end */
+        for (uint32_t cw = 0u; cw < 4u; ++cw) {
+            ocelot::core_store_le64(cfg.remote_commitment + cw * 8u, enc->commit_acc[cw]);
+        }
+        CHECK(ocelot_decoder_reset(dec_ref, &cfg, 0) == OCELOT_OK);
+        CHECK(ocelot_decoder_reset(dec_mt, &cfg, 0) == OCELOT_OK);
+        CHECK(ocelot_decoder_ingest_local_batch(dec_ref, b_keys.data(), b_keys.size()) == OCELOT_OK);
+
+        /* Malformed worker callbacks at N >= 131,072 MUST rollback worker 0 cleanly (including local_commit[4]!) */
         CHECK(ocelot_decoder_ingest_local_batch_mt(
                   dec_mt, b_keys.data(), b_keys.size(), 4u,
                   bad_missing_worker_cb, nullptr, dec_scr.ptr, dec_mt_ws) == OCELOT_BAD_STATE);
         CHECK(dec_mt->diff_vtc_lo == 0ULL && dec_mt->diff_vtc_hi == 0ULL);
+        CHECK(dec_mt->local_commit[0] == 0ULL && dec_mt->local_commit[1] == 0ULL &&
+              dec_mt->local_commit[2] == 0ULL && dec_mt->local_commit[3] == 0ULL);
         CHECK(ocelot_decoder_ingest_local_batch_mt(
                   dec_mt, b_keys.data(), b_keys.size(), 4u,
                   bad_dup_worker_cb, nullptr, dec_scr.ptr, dec_mt_ws) == OCELOT_BAD_STATE);
         CHECK(dec_mt->diff_vtc_lo == 0ULL && dec_mt->diff_vtc_hi == 0ULL);
+        CHECK(dec_mt->local_commit[0] == 0ULL && dec_mt->local_commit[1] == 0ULL &&
+              dec_mt->local_commit[2] == 0ULL && dec_mt->local_commit[3] == 0ULL);
 
         /* Real 4-worker parallel ingestion at N = 132,220 >= 131,072 */
         PoolTrace trace{};
@@ -361,6 +374,7 @@ static void test_mt_receiver_guard_and_large_parallel_directional() {
 
         const size_t cell_bytes = static_cast<size_t>(cfg.max_cells) * dec_ref->spec.ram_cell_stride;
         CHECK(dec_mt->diff_vtc_lo == dec_ref->diff_vtc_lo && dec_mt->diff_vtc_hi == dec_ref->diff_vtc_hi);
+        CHECK(std::memcmp(dec_mt->local_commit, dec_ref->local_commit, sizeof(dec_ref->local_commit)) == 0);
         CHECK(std::memcmp(dec_mt->diff_s3, dec_ref->diff_s3, sizeof(dec_ref->diff_s3)) == 0);
         CHECK(std::memcmp(dec_mt->diff_pinsketch_odd, dec_ref->diff_pinsketch_odd, sizeof(dec_ref->diff_pinsketch_odd)) == 0);
         CHECK(std::memcmp(dec_mt->diff_cells, dec_ref->diff_cells, cell_bytes) == 0);
@@ -526,11 +540,42 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
         CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, ps24_padded, 24u, 1, out_roots, out_cnt));
         CHECK(out_cnt == 1u && out_roots[0] == single_nz);
 
-        /* cap = 1 and cap = 2 boundary calls MUST NOT read past cap */
+        /* cap = 1 and cap = 2 boundary calls MUST NOT read past cap (R3-Nit-05) */
         CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, &single_nz, 1u, 1, out_roots, out_cnt));
         CHECK(out_cnt == 1u && out_roots[0] == single_nz);
         /* {0, single_nz} at cap = 1 exceeds capacity -> must reject! */
         CHECK(!ocelot::ocelot_v2_pinsketch_solve_cap(kt, &single_nz, 1u, 0, out_roots, out_cnt));
+
+        /* Explicit cap = 2 tests: d=1, d=2 ({0,a} & {a,b}), and d=3 rejection on exact 2-word buffer */
+        uint64_t syn2_bad[2] = {single_nz, 0ULL};
+        CHECK(!ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2_bad, 2u, 1, out_roots, out_cnt));
+        uint64_t syn2[2] = {syn32[0], syn32[1]};
+        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2, 2u, 1, out_roots, out_cnt));
+        CHECK(out_cnt == 1u && out_roots[0] == single_nz);
+        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2, 2u, 0, out_roots, out_cnt));
+        CHECK(out_cnt == 2u && out_roots[0] == 0ULL && out_roots[1] == single_nz);
+
+        const uint64_t roots_ab[2] = {0x13579BDF2468ACE1ULL, 0xFEDCBA9876543213ULL};
+        std::memset(syn32, 0, sizeof(syn32));
+        kt->gf64_pinsketch_accum_d32(roots_ab, 2u, syn32);
+        syn2[0] = syn32[0];
+        syn2[1] = syn32[1];
+        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2, 2u, 0, out_roots, out_cnt));
+        CHECK(out_cnt == 2u && out_roots[0] == roots_ab[0] && out_roots[1] == roots_ab[1]);
+
+        /* 3-root {0, a, b} (expected_parity = 1): rejected at cap = 2, solved at cap = 24 via d=2 + 0-root Newton branch! */
+        CHECK(!ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2, 2u, 1, out_roots, out_cnt));
+        std::memset(ps24_padded, 0, sizeof(ps24_padded));
+        std::memcpy(ps24_padded, syn32, 24u * sizeof(uint64_t));
+        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, ps24_padded, 24u, 1, out_roots, out_cnt));
+        CHECK(out_cnt == 3u && out_roots[0] == 0ULL && out_roots[1] == roots_ab[0] && out_roots[2] == roots_ab[1]);
+
+        const uint64_t roots_abc[3] = {0x1111ULL, 0x2222ULL, 0x4444ULL};
+        std::memset(syn32, 0, sizeof(syn32));
+        kt->gf64_pinsketch_accum_d32(roots_abc, 3u, syn32);
+        syn2[0] = syn32[0];
+        syn2[1] = syn32[1];
+        CHECK(!ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2, 2u, 1, out_roots, out_cnt));
 
         /* Exhaustively verify Win #1 v2_gf48_mul_short18_batch_hw across all 48 x 18 = 864 basis pairs + boundary 2^17! */
         std::vector<uint64_t> a_vec, b_vec, ref_out(864u), fast_out(864u);
@@ -549,6 +594,127 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
         std::vector<uint64_t> inplace_a = a_vec;
         ocelot::v2_gf48_mul_short18_batch_hw(kt, inplace_a.data(), b_vec.data(), inplace_a.data(), 864u);
         CHECK(inplace_a == ref_out);
+    }
+
+    /* R3-Nit-04: Closed-form 64-bit RHS wrap discriminator on 100 * E <= 2 * T * (n - 65) * n:
+     * At n = 65601, n_span = (n - 65) * n = 2^16 * (2^16 + 65) = 2^32 + 65 * 2^16.
+     * With T = 2^31 (0x80000000u -> 2*T = 2^32), exact 128-bit RHS = 2^64 + 65 * 2^48 (rhs_hi = 1, rhs_lo = 18295873486192640).
+     * Setting c[64] = 20000000, c[65..n-1] = 0 yields E = 65 * (2e7)^2 = 2.6e16 -> lhs = 100 * E = 2.6e18 (lhs_hi = 0).
+     * Since lhs_lo (2.6e18) > rhs_lo (1.83e16), a 64-bit RHS wrap bug would keep gate asleep, whereas exact 128-bit
+     * (0, 2.6e18) <= (1, 1.83e16) MUST wake the gate! */
+    {
+        ocelot_config_t cfg_rhs{};
+        CHECK(ocelot_config_init(&cfg_rhs, sizeof(cfg_rhs)) == OCELOT_OK);
+        cfg_rhs.profile = OCELOT_PROFILE_PAIR3_24B;
+        cfg_rhs.key_bytes = 8u;
+        cfg_rhs.max_keys = 0u;
+        cfg_rhs.max_cells = 65664u;
+        cfg_rhs.max_diff = 128u;
+        size_t d_rhs_ws = 0u;
+        CHECK(ocelot_decoder_workspace_bytes(&cfg_rhs, &d_rhs_ws) == OCELOT_OK);
+        AlignedBuf da_rhs(d_rhs_ws);
+        ocelot_decoder_t* dec_rhs = nullptr;
+        CHECK(ocelot_decoder_init(&cfg_rhs, da_rhs.ptr, da_rhs.cap, &dec_rhs) == OCELOT_OK);
+        CHECK(ocelot_decoder_set_peel_gate(dec_rhs, 0x80000000u) == OCELOT_OK);
+        dec_rhs->anchor_received = true;
+        std::memset(dec_rhs->rx_bitmap, 0xFF, 65600u / 8u);
+        dec_rhs->rx_bitmap[65600u >> 3] = 0x01u;
+        dec_rhs->rx_cell_count = 65601u;
+        dec_rhs->max_rx_cell_plus1 = 65601u;
+        const int32_t big_cnt = 20000000;
+        const uint32_t st_rhs = dec_rhs->spec.ram_cell_stride;
+        std::memcpy(dec_rhs->diff_cells + 64u * st_rhs + (st_rhs - 4u), &big_cnt, 4u);
+        (void)ocelot_decoder_step_peel_gated(dec_rhs, 0u, 0u);
+        CHECK(dec_rhs->gate_awake && dec_rhs->gate_adj_energy_lo == 26000000000000000ULL && dec_rhs->gate_adj_energy_hi == 0ULL);
+    }
+
+    /* R3-P1-06, R3-P1-07 & R3-P2-05:
+     * 1) Mixed step_peel -> set_peel_gate (OCELOT_BAD_STATE) -> step_peel_gated (never suppresses mid-peel!)
+     * 2) Sleeping Packet-0 (n = 16 <= 65) honors pop_budget == 0 && force_final_peel == 0 (R3-P2-05)
+     * 3) Sleeping Packet-0 propagates definitive OCELOT_CORRUPT (tampered remote_commitment) and OCELOT_CAPACITY (R3-P1-07) */
+    {
+        ocelot_config_t cfg_p0{};
+        CHECK(ocelot_config_init(&cfg_p0, sizeof(cfg_p0)) == OCELOT_OK);
+        cfg_p0.profile = OCELOT_PROFILE_PAIR3_21B;
+        cfg_p0.flags = OCELOT_FLAG_PRF_AES128_MMO | OCELOT_FLAG_PINSKETCH_D32;
+        cfg_p0.key_bytes = 8u;
+        cfg_p0.max_keys = 0u;
+        cfg_p0.max_cells = 128u;
+        cfg_p0.max_diff = 16u;
+        cfg_p0.commitment_bytes = 32u;
+
+        size_t ep_ws = 0u, dp_ws = 0u, p0_fb = 0u, p0_len = 0u, f96_len = 0u;
+        CHECK(ocelot_encoder_workspace_bytes(&cfg_p0, &ep_ws) == OCELOT_OK);
+        CHECK(ocelot_decoder_workspace_bytes(&cfg_p0, &dp_ws) == OCELOT_OK);
+        CHECK(ocelot_frame_bytes_bound(OCELOT_PROFILE_PAIR3_21B, cfg_p0.flags, 0u, 96u, &p0_fb) == OCELOT_OK);
+        AlignedBuf ea_p0(ep_ws), da_p0(dp_ws);
+        ocelot_encoder_t* enc_p0 = nullptr;
+        ocelot_decoder_t* dec_p0 = nullptr;
+        CHECK(ocelot_encoder_init(&cfg_p0, ea_p0.ptr, ea_p0.cap, &enc_p0) == OCELOT_OK);
+        const uint64_t two_keys[2] = {0xA11CE001ULL, 0xA11CE002ULL};
+        CHECK(ocelot_encoder_ingest_batch(enc_p0, two_keys, 2u) == OCELOT_OK);
+        for (uint32_t cw = 0u; cw < 4u; ++cw) {
+            ocelot::core_store_le64(cfg_p0.remote_commitment + cw * 8u, enc_p0->commit_acc[cw]);
+        }
+        std::vector<uint8_t> frm16(p0_fb), frm96(p0_fb);
+        CHECK(ocelot_encoder_emit_cells(enc_p0, 0u, 16u, frm16.data(), frm16.size(), &p0_len) == OCELOT_OK);
+        CHECK(ocelot_encoder_emit_cells(enc_p0, 0u, 96u, frm96.data(), frm96.size(), &f96_len) == OCELOT_OK);
+
+        /* (a) R3-P2-05: Solvable n=16 sleeping gate with pop_budget=0, force_final_peel=0 MUST NOT peel/commit */
+        CHECK(ocelot_decoder_init(&cfg_p0, da_p0.ptr, da_p0.cap, &dec_p0) == OCELOT_OK);
+        CHECK(ocelot_decoder_set_peel_gate(dec_p0, 300u) == OCELOT_OK);
+        CHECK(ocelot_decoder_ingest_remote_frame(dec_p0, frm16.data(), p0_len) == OCELOT_OK);
+        CHECK(ocelot_decoder_step_peel_gated(dec_p0, 0u, 0u) == OCELOT_NEED_MORE);
+        CHECK(!dec_p0->reconciled && !dec_p0->gate_awake);
+        /* With budget >= 1, Packet-0 PinSketch solves and reconciles cleanly */
+        CHECK(ocelot_decoder_step_peel_gated(dec_p0, 1u, 0u) == OCELOT_OK);
+        CHECK(dec_p0->reconciled);
+        /* R3-P1-06: set_peel_gate after reconciled MUST reject with OCELOT_BAD_STATE */
+        CHECK(ocelot_decoder_set_peel_gate(dec_p0, 100u) == OCELOT_BAD_STATE);
+
+        /* (b) R3-P1-07: Sleeping n=16 gate with tampered remote_commitment MUST return OCELOT_CORRUPT (never NEED_MORE!) */
+        ocelot_config_t bad_cmt_cfg = cfg_p0;
+        bad_cmt_cfg.remote_commitment[0] ^= 0xFFu;
+        CHECK(ocelot_decoder_reset(dec_p0, &bad_cmt_cfg, 0) == OCELOT_OK);
+        CHECK(ocelot_decoder_set_peel_gate(dec_p0, 300u) == OCELOT_OK);
+        CHECK(ocelot_decoder_ingest_remote_frame(dec_p0, frm16.data(), p0_len) == OCELOT_OK);
+        CHECK(ocelot_decoder_step_peel_gated(dec_p0, 16u, 0u) == OCELOT_CORRUPT);
+
+        /* (c) R3-P1-07: Sleeping n=16 gate exceeding max_diff=1 MUST return OCELOT_CAPACITY (never NEED_MORE!) */
+        ocelot_config_t cap_cfg = cfg_p0;
+        cap_cfg.max_diff = 1u;
+        CHECK(ocelot_decoder_reset(dec_p0, &cap_cfg, 0) == OCELOT_OK);
+        CHECK(ocelot_decoder_set_peel_gate(dec_p0, 300u) == OCELOT_OK);
+        CHECK(ocelot_decoder_ingest_remote_frame(dec_p0, frm16.data(), p0_len) == OCELOT_OK);
+        CHECK(ocelot_decoder_step_peel_gated(dec_p0, 16u, 0u) == OCELOT_CAPACITY);
+
+        /* (d) R3-P1-06: Mixed step_peel(1) -> set_peel_gate (OCELOT_BAD_STATE) -> step_peel_gated continues to OCELOT_OK */
+        ocelot_config_t mix_cfg = cfg_p0;
+        mix_cfg.flags = OCELOT_FLAG_PRF_AES128_MMO; /* no PinSketch Packet-0 shortcut, pure peel */
+        CHECK(ocelot_encoder_reset(enc_p0, &mix_cfg, 0) == OCELOT_OK);
+        const uint64_t four_keys[4] = {0xB001ULL, 0xB002ULL, 0xB003ULL, 0xB004ULL};
+        CHECK(ocelot_encoder_ingest_batch(enc_p0, four_keys, 4u) == OCELOT_OK);
+        for (uint32_t cw = 0u; cw < 4u; ++cw) {
+            ocelot::core_store_le64(mix_cfg.remote_commitment + cw * 8u, enc_p0->commit_acc[cw]);
+        }
+        CHECK(ocelot_encoder_emit_cells(enc_p0, 0u, 96u, frm96.data(), frm96.size(), &f96_len) == OCELOT_OK);
+        CHECK(ocelot_decoder_reset(dec_p0, &mix_cfg, 0) == OCELOT_OK);
+        /* Huge gate threshold that would stay asleep if step_peel did not permanently wake the gate */
+        CHECK(ocelot_decoder_set_peel_gate(dec_p0, UINT32_MAX) == OCELOT_OK);
+        CHECK(ocelot_decoder_ingest_remote_frame(dec_p0, frm96.data(), f96_len) == OCELOT_OK);
+        CHECK(ocelot_decoder_step_peel(dec_p0, 1u) == OCELOT_MORE_WORK);
+        CHECK(dec_p0->peel_started && dec_p0->gate_awake);
+        CHECK(ocelot_decoder_set_peel_gate(dec_p0, 150u) == OCELOT_BAD_STATE);
+        CHECK(ocelot_decoder_step_peel_gated(dec_p0, UINT32_MAX, 0u) == OCELOT_OK);
+
+        /* (e) R3-P2-05: Awake gated Packet-0 (n=16, threshold=0, pure peel without PinSketch) strictly obeys pop_budget=0 and pop_budget=1! */
+        CHECK(ocelot_encoder_emit_cells(enc_p0, 0u, 16u, frm16.data(), frm16.size(), &p0_len) == OCELOT_OK);
+        CHECK(ocelot_decoder_reset(dec_p0, &mix_cfg, 0) == OCELOT_OK);
+        CHECK(ocelot_decoder_ingest_remote_frame(dec_p0, frm16.data(), p0_len) == OCELOT_OK);
+        const ocelot_status_t b0_st = ocelot_decoder_step_peel_gated(dec_p0, 0u, 0u);
+        CHECK((b0_st == OCELOT_MORE_WORK || b0_st == OCELOT_NEED_MORE) && !dec_p0->reconciled);
+        const ocelot_status_t b1_st = ocelot_decoder_step_peel_gated(dec_p0, 1u, 0u);
+        CHECK(b1_st != OCELOT_OK && !dec_p0->reconciled);
     }
 }
 

@@ -1,4 +1,4 @@
-//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0` + `OCELOT_2.0`, all 51 exports).
+//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0` + `OCELOT_2.0`, all 59 exports).
 //!
 //! All workspaces are 64-byte aligned, owned by RAII [`Encoder`] / [`Decoder`] / [`MtScratch`]
 //! handles, and freed deterministically on [`Drop`]. All handle types implement [`Send`] and
@@ -1168,6 +1168,11 @@ impl Decoder {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
+        if self.config.as_raw().max_keys != 0 {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_INPUT,
+            });
+        }
         let count = keys.len() / kb;
         if num_threads > 1 {
             let req_threads = if count >= 2 {
@@ -1182,10 +1187,7 @@ impl Decoder {
                 });
             }
         }
-        if count == 0 {
-            return self.ingest_local_batch(keys);
-        }
-        if count == 1 || num_threads == 1 {
+        if count == 0 || count == 1 || num_threads == 1 {
             return self.ingest_local_batch(keys);
         }
         let eff_threads = num_threads.min(u32::try_from(count).unwrap_or(u32::MAX));
@@ -1214,7 +1216,7 @@ impl Decoder {
         }
         if self.config.as_raw().max_keys != 0 {
             return Err(Error {
-                code: sys::OCELOT_UNSUPPORTED_FLAGS,
+                code: sys::OCELOT_INVALID_INPUT,
             });
         }
         let count = keys.len() / kb;
@@ -1519,13 +1521,18 @@ impl V2Encoder {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
-        let need = self.config.encoder_mt_scratch_bytes(num_threads)?;
+        let count = keys.len() / kb;
+        let req_threads = if count >= 2 {
+            num_threads.min(u32::try_from(count).unwrap_or(u32::MAX))
+        } else {
+            num_threads
+        };
+        let need = self.config.encoder_mt_scratch_bytes(req_threads)?;
         if num_threads > 1 && scratch.arena.len() < need {
             return Err(Error {
                 code: sys::OCELOT_BUFFER_TOO_SMALL,
             });
         }
-        let count = keys.len() / kb;
         if count == 0 {
             return Ok(());
         }
@@ -1538,7 +1545,7 @@ impl V2Encoder {
                 self.handle.as_ptr(),
                 keys.as_ptr().cast::<c_void>(),
                 count,
-                num_threads,
+                req_threads,
                 Some(persistent_pool_runner),
                 pool_ptr,
                 scratch.arena.as_mut_ptr(),
