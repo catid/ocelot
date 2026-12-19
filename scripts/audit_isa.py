@@ -944,6 +944,11 @@ def audit_su_for_obj(
     return []
 
 
+def extract_objdump_file_format(hdr_text: str) -> str:
+    fmt_m = re.search(r"file format\s+([^\r\n]+)", hdr_text, re.IGNORECASE)
+    return fmt_m.group(1).strip().lower() if fmt_m else ""
+
+
 def audit_arm64_obj(
     obj_path: Path,
     *,
@@ -958,8 +963,7 @@ def audit_arm64_obj(
         return [f"Missing ARM64 object {obj_path}"]
     objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
     hdr = subprocess.run([objdump_bin, "-h", str(obj_path)], check=True, capture_output=True, text=True)
-    fmt_m = re.search(r"file format\s+([^\r\n]+)", hdr.stdout, re.IGNORECASE)
-    fmt_str = fmt_m.group(1).strip().lower() if fmt_m else ""
+    fmt_str = extract_objdump_file_format(hdr.stdout)
     if not any(k in fmt_str for k in ("aarch64", "arm64")):
         return [f"{obj_path}: expected AArch64/arm64 object format, got '{fmt_str or '?'}'"]
     errors.extend(audit_su_for_obj(obj_path, max_stack_bytes=max_stack_bytes, require_su=require_su))
@@ -1456,9 +1460,7 @@ def audit_objects(
             continue
 
         obj_hdr = subprocess.run([objdump_hdr_bin, "-h", str(obj)], check=True, capture_output=True, text=True)
-        hdr_low = obj_hdr.stdout.lower()
-        fmt_m = re.search(r"file format\s+(\S+)", hdr_low)
-        fmt_tok = fmt_m.group(1) if fmt_m else ""
+        fmt_tok = extract_objdump_file_format(obj_hdr.stdout)
         if any(k in fmt_tok for k in ("aarch64", "arm64")) or tier in ("NEON_V80", "NEON_PMULL"):
             errors.extend(
                 audit_arm64_obj(
@@ -1529,6 +1531,17 @@ def build_symbol_tier_map(
                     sym_to_tier[sym] = tier
                     norm_to_tier[nsym] = tier
     return sym_to_tier
+
+
+def is_any_macho(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    with path.open("rb") as f:
+        hdr = f.read(4)
+    if len(hdr) < 4:
+        return False
+    (magic,) = struct.unpack("<I", hdr)
+    return magic in (0xFEEDFACF, 0xFEEDFACE, 0xCAFEBABE, 0xBEBAFECA, 0xCFFAEDFE, 0xCEFAEDFE)
 
 
 def is_arm64_macho(path: Path) -> bool:
@@ -2138,6 +2151,25 @@ def run_selftest() -> None:
     expect(bool(check_arm64_disassembly_rules("arm_real_simd_leak", m_rl, a_rl, forbid_all_simd=True)),
            "ARM64 real SIMD register leak fmov x0, d0 was not caught")
 
+    expect(
+        "arm64" in extract_objdump_file_format("core.o:\tfile format mach-o arm64\nSections:\n")
+        and "arm64" not in extract_objdump_file_format("/tmp/build-arm64-opt/core.o:\tfile format elf64-x86-64\n"),
+        "extract_objdump_file_format failed on 'file format mach-o arm64' or arm64-named x86 path",
+    )
+    with tempfile.TemporaryDirectory() as td_mo:
+        mo_arm_exec = Path(td_mo) / "test_arm"
+        mo_x86_exec = Path(td_mo) / "test_x86"
+        mo_univ_exec = Path(td_mo) / "test_univ"
+        mo_arm_obj = Path(td_mo) / "obj.o"
+        mo_arm_exec.write_bytes(struct.pack("<IIII", 0xFEEDFACF, 0x0100000C, 0, 2))
+        mo_x86_exec.write_bytes(struct.pack("<IIII", 0xFEEDFACF, 0x01000007, 0, 2))
+        mo_univ_exec.write_bytes(struct.pack("<IIII", 0xBEBAFECA, 2, 0, 0))
+        mo_arm_obj.write_bytes(struct.pack("<IIII", 0xFEEDFACF, 0x0100000C, 0, 1))
+        expect(is_any_macho(mo_arm_exec) and is_arm64_macho(mo_arm_exec), "arm64 MH_EXECUTE rejected")
+        expect(is_any_macho(mo_x86_exec) and not is_arm64_macho(mo_x86_exec), "x86_64 Mach-O falsely accepted as arm64")
+        expect(is_any_macho(mo_univ_exec) and not is_arm64_macho(mo_univ_exec), "universal Mach-O falsely accepted as arm64")
+        expect(is_any_macho(mo_arm_obj) and not is_arm64_macho(mo_arm_obj), "MH_OBJECT falsely accepted as linked arm64 Mach-O")
+
     arm_linked_dis = (
         "libocelot.so:     file format elf64-littleaarch64\n"
         "Disassembly of section .text:\n"
@@ -2284,11 +2316,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.check_linked_elfs or args.linked_elf:
         linked_targets: List[Tuple[Path, bool]] = []
-        if so_path is not None and so_path.exists() and (is_arm64_macho(so_path) or so_path.read_bytes()[:4] == b"\x7fELF"):
+        if so_path is not None and so_path.exists() and (is_any_macho(so_path) or so_path.read_bytes()[:4] == b"\x7fELF"):
             linked_targets.append((so_path, True))
         if build_dir is not None:
             for cand in sorted(build_dir.glob("test_*")):
-                if cand.is_file() and cand.stat().st_mode & 0o111 and (is_arm64_macho(cand) or cand.read_bytes()[:4] == b"\x7fELF"):
+                if cand.is_file() and cand.stat().st_mode & 0o111 and (is_any_macho(cand) or cand.read_bytes()[:4] == b"\x7fELF"):
                     linked_targets.append((cand, False))
         for extra in args.linked_elf:
             is_extra_so = extra.suffix in (".so", ".dylib") or ".so." in extra.name
@@ -2297,7 +2329,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             errs.append("--check-linked-elfs specified, but 0 linked ELF/Mach-O binaries were discovered")
         else:
             has_macho = any(is_arm64_macho(lp) for lp, _ in linked_targets if lp.is_file())
-            has_elf = any(not is_arm64_macho(lp) for lp, _ in linked_targets)
+            has_elf = any(not is_any_macho(lp) for lp, _ in linked_targets)
             sym_to_tier_elf = build_symbol_tier_map(objs_by_tier, errs, macho=False) if has_elf else {}
             sym_to_tier_macho = build_symbol_tier_map(objs_by_tier, errs, macho=True) if has_macho else {}
             seen_lnk: Set[Path] = set()
@@ -2306,7 +2338,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if rlp in seen_lnk:
                     continue
                 seen_lnk.add(rlp)
-                if is_arm64_macho(lp):
+                if is_any_macho(lp):
+                    if not is_arm64_macho(lp):
+                        errs.append(f"{lp}: expected arm64 Mach-O (MH_EXECUTE/MH_DYLIB)")
+                        continue
                     audit_linked_macho(lp, sym_to_tier_macho, errs, library=is_so)
                     verified_macho += 1
                     continue
