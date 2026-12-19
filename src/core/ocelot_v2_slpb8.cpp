@@ -3276,7 +3276,7 @@ static void v2_compute_t3_t5_dims(
         return;
     }
     const bool two_fl = ((cfg.flags & OCELOT_V2_FLAG_TWO_FLIGHT) != 0u);
-    /* Always compute all 24 Cauchy heavy rows so every small-tier planner request is populated (R1-P1-05) */
+    /* Always compute all 24 Vandermonde heavy rows so every small-tier planner request is populated (R1-P1-05) */
     out_H = 24;
     if (!mode_10k) {
         if (two_fl) {

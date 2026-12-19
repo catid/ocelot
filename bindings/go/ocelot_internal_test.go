@@ -390,7 +390,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 	}
 	defer v2Scr.Close()
 
-	v2ParKeys := makeTestKeys(8192, 0x50000001)
+	v2ParKeys := makeTestKeys(131072, 0x50000001)
 
 	// Warm V2 cached scratch & mtNeedLocked cache on genuine 8,192-key parallel batch
 	if err := v2Enc.IngestBatchMT(v2ParKeys, 4); err != nil {
@@ -401,7 +401,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 	}
 
 	allocV2Shortcut := testing.AllocsPerRun(10, func() {
-		if err := v2Enc.IngestBatchMTWithScratch(smallKeys, 4, v2Scr); err != nil {
+		if err := v2Enc.IngestBatchMTWithScratch(smallKeys[:8], 4, v2Scr); err != nil {
 			panic(err)
 		}
 	})
@@ -453,7 +453,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 			t.Fatal(err)
 		}
 		v2DecCfg := v2Cfg
-		v2DecCfg.MaxKeys = 16384
+		v2DecCfg.MaxKeys = 262144
 		v2Dec1T, err := NewV2Decoder(v2DecCfg)
 		if err != nil {
 			t.Fatal(err)
@@ -627,6 +627,15 @@ func TestR3P214AndP217ValidationAndBoundaryMatrix(t *testing.T) {
 	// 4 keys with numThreads=4 exceeds 2-thread scratch -> BufferTooSmall
 	k4 := makeTestKeys(4, 0x5678)
 	assertGoStatus(t, stDec.IngestLocalBatchMTWithScratch(k4, 4, scr2), StatusBufferTooSmall)
+	// R5-P2-12: Large-byte 2-worker scratch MUST still reject 4 requested threads when count >= 4!
+	bigCellCfg := stCfg
+	bigCellCfg.MaxCells = 2048
+	scrBig2, err := NewDecoderMtScratch(bigCellCfg, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scrBig2.Close()
+	assertGoStatus(t, stDec.IngestLocalBatchMTWithScratch(makeTestKeys(8, 0x9ABC), 4, scrBig2), StatusBufferTooSmall)
 	assertGoStatus(t, stDec.IngestLocalBatchMT(k2, 0), StatusInvalidSize)
 
 	// V2Encoder thread boundary matrix {0, 1, 1024, 1025} x {0, 1, 2} keys

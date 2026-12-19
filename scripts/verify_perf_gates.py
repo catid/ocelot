@@ -3745,41 +3745,77 @@ def audit_v2_hybrid_and_specialization_reachability(fs: FSView) -> List[str]:
                 errs.append("S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes missing 3rd uint32_t m_checks parameter")
             else:
                 wp_m_name = m_param_match.group(1)
-                if re.search(
-                    rf"\b{re.escape(wp_m_name)}\s*(?:=(?!=)|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=|--|\+\+)",
-                    wp_body,
+                wp_m_esc = re.escape(wp_m_name)
+                if re.search(r"[&*]", wp_params[2][: m_param_match.start()]):
+                    errs.append(
+                        f"S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes 3rd parameter {wp_m_name!r} must be passed by value"
+                    )
+                # R5-P1-01: Catch prefix/postfix ++/--, direct/compound assignments, reference/pointer aliasing,
+                # helper calls taking m_checks, or interior [1..255] value guards/branches before dispatch!
+                if (
+                    re.search(
+                        rf"\b{wp_m_esc}\b\s*\)*\s*(?:=(?!=)|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=|--|\+\+)",
+                        wp_body,
+                    )
+                    or re.search(rf"(?:\+\+|--)\s*\(*\s*\b{wp_m_esc}\b", wp_body)
+                    or re.search(rf"&\s*\(*\s*\b{wp_m_esc}\b", wp_body)
+                    or re.search(
+                        rf"&\s*(?:const\s+|volatile\s+)*[A-Za-z_][A-Za-z0-9_]*\s*(?:=|\(|\{{)\s*[^;{{}}]*\b{wp_m_esc}\b",
+                        wp_body,
+                    )
+                    or re.search(
+                        rf"\b(?:std::)?(?:ref|cref|addressof|swap|exchange)\s*\([^;{{}}]*\b{wp_m_esc}\b",
+                        wp_body,
+                    )
                 ):
                     errs.append(
-                        f"S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes mutates {wp_m_name} before v2_sr_irs_encode_planes128 dispatch"
+                        f"S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes mutates or aliases {wp_m_name} before v2_sr_irs_encode_planes128 dispatch"
                     )
                 wp_calls = list(re.finditer(r"->\s*v2_sr_irs_encode_planes128\s*\(([^;{}]*)\)\s*;", wp_body, re.S))
-                if not wp_calls:
+                if len(wp_calls) != 1:
                     errs.append(
-                        "S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes must invoke kt->v2_sr_irs_encode_planes128(...)"
+                        "S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes must invoke kt->v2_sr_irs_encode_planes128(...) unconditionally once"
                     )
                 else:
-                    for mc in wp_calls:
-                        raw_args = mc.group(1)
-                        # Split top-level comma arguments respecting parentheses
-                        args_top = []
-                        depth_p = 0
-                        cur_a = []
-                        for ch in raw_args:
-                            if ch == "(":
-                                depth_p += 1
-                            elif ch == ")":
-                                depth_p -= 1
-                            if ch == "," and depth_p == 0:
-                                args_top.append("".join(cur_a).strip())
-                                cur_a = []
-                            else:
-                                cur_a.append(ch)
-                        args_top.append("".join(cur_a).strip())
-                        if len(args_top) != 4 or args_top[1] != wp_m_name:
+                    mc = wp_calls[0]
+                    pre_dispatch = wp_body[: mc.start()]
+                    # Before kt->v2_sr_irs_encode_planes128, only bounds checks against 0 or 256 are permitted on wp_m_name
+                    for m_cmp in re.finditer(
+                        rf"\b{wp_m_esc}\b\s*(?:==|!=|<=|>=|<|>)\s*(0x[0-9a-fA-F]+|\d+)[uUlL]*|"
+                        rf"(0x[0-9a-fA-F]+|\d+)[uUlL]*\s*(?:==|!=|<=|>=|<|>)\s*\b{wp_m_esc}\b",
+                        pre_dispatch,
+                    ):
+                        lit_s = m_cmp.group(1) or m_cmp.group(2)
+                        lit_v = int(lit_s, 0)
+                        if lit_v not in (0, 256):
                             errs.append(
-                                f"S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes must forward unmodified 3rd parameter "
-                                f"{wp_m_name!r} as 2nd argument to v2_sr_irs_encode_planes128 (got {args_top[1] if len(args_top) > 1 else raw_args!r})"
+                                f"S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes tests {wp_m_name} against interior constant {lit_v} before v2_sr_irs_encode_planes128 dispatch"
                             )
+                    if re.search(rf"\b(?!if\b)[A-Za-z_][A-Za-z0-9_:]*\s*\([^;{{}}]*\b{wp_m_esc}\b", pre_dispatch):
+                        errs.append(
+                            f"S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes passes {wp_m_name} to helper call before v2_sr_irs_encode_planes128 dispatch"
+                        )
+                    raw_args = mc.group(1)
+                    # Split top-level comma arguments respecting parentheses
+                    args_top = []
+                    depth_p = 0
+                    cur_a = []
+                    for ch in raw_args:
+                        if ch == "(":
+                            depth_p += 1
+                        elif ch == ")":
+                            depth_p -= 1
+                        if ch == "," and depth_p == 0:
+                            args_top.append("".join(cur_a).strip())
+                            cur_a = []
+                        else:
+                            cur_a.append(ch)
+                    args_top.append("".join(cur_a).strip())
+                    if len(args_top) != 4 or args_top[1] != wp_m_name:
+                        errs.append(
+                            f"S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes must forward unmodified 3rd parameter "
+                            f"{wp_m_name!r} as 2nd argument to v2_sr_irs_encode_planes128 (got {args_top[1] if len(args_top) > 1 else raw_args!r})"
+                        )
 
     for rel in (
         "src/kernels/ocelot_v2_generic_impl.hpp",
@@ -5150,14 +5186,14 @@ def run_self_tests() -> int:
 
     mfs = clean.clone()
     mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"].replace("ocelot_api_version;\n", "")
-    expect(any("S2:" in e for e in audit_source_tree(mfs)), "29-symbol ocelot.map not caught")
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "58-symbol ocelot.map not caught")
 
     mfs = clean.clone()
     mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace(
         "OCELOT_API int ocelot_workspace_alignment(int x);\n",
         "OCELOT_API int ocelot_workspace_alignment(int x);\nOCELOT_API int ocelot_extra_unmapped(void);\n",
     )
-    expect(any("S2:" in e for e in audit_source_tree(mfs)), "31-symbol ocelot.h not caught")
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "60-symbol ocelot.h not caught")
 
     mfs = clean.clone()
     mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("sizeof(ocelot_config_t) == 128", "sizeof(ocelot_config_t) == 64")
@@ -5269,6 +5305,26 @@ def run_self_tests() -> int:
     )
     expect(any("S7-HYBRID:" in e and "v2_sr_irs_encode_planes128" in e for e in audit_source_tree(mfs)),
            "R4-P1-01(4b): wide-plane m=10 -> 11 argument remapping in ocelot_v2_hybrid_encode_wide_planes not rejected")
+
+    # (4c) R5-P1-01: Prefix increment `if (m == 10u) ++m;` before v2_sr_irs_encode_planes128 -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_v2_sr_irs.cpp"] = mfs.files["src/core/ocelot_v2_sr_irs.cpp"].replace(
+        "kt->v2_sr_irs_encode_planes128(pl, m, o, sc);",
+        "if (m == 10u) ++m; kt->v2_sr_irs_encode_planes128(pl, m, o, sc);",
+        1,
+    )
+    expect(any("S7-HYBRID:" in e and "v2_sr_irs_encode_planes128" in e for e in audit_source_tree(mfs)),
+           "R5-P1-01(4c): prefix ++m before v2_sr_irs_encode_planes128 not rejected")
+
+    # (4d) R5-P1-01: Reference alias `uint32_t& mr = m; if (mr == 10u) mr = 11u;` before v2_sr_irs_encode_planes128 -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_v2_sr_irs.cpp"] = mfs.files["src/core/ocelot_v2_sr_irs.cpp"].replace(
+        "kt->v2_sr_irs_encode_planes128(pl, m, o, sc);",
+        "uint32_t& mr = m; if (mr == 10u) mr = 11u; kt->v2_sr_irs_encode_planes128(pl, m, o, sc);",
+        1,
+    )
+    expect(any("S7-HYBRID:" in e and "v2_sr_irs_encode_planes128" in e for e in audit_source_tree(mfs)),
+           "R5-P1-01(4d): uint32_t& reference alias mutation before v2_sr_irs_encode_planes128 not rejected")
 
     # (5) Disabling O3 PinSketch Newton fastpath (`cap >= 3u` -> `cap >= 99u`)
     mfs = clean.clone()

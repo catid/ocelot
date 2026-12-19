@@ -3361,7 +3361,7 @@ def test_ocelot_v2_all_profiles_and_lookup_callback():
                 req = dec.process_frame(f1)
                 rounds = 0
                 while req is not None:
-                    assert len(req) in (16, 32)
+                    assert len(req) == 16
                     f2 = enc.respond(req)
                     req = dec.process_frame(f2)
                     rounds += 1
@@ -3988,7 +3988,8 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
     v2_cfg = ocelot.V2Config(profile=ocelot.V2Profile.T3_INDEXED46, key_bytes=8, max_keys=0, max_diff=64)
 
     # ------------------------------------------------------------------
-    # 1. R4-P1-09: Delayed (> 120 ms > 50 ms) reserve_mt_scratch vs concurrent close()
+    # 1. R4-P1-09 & R5-P1-08: Both post-ctor AND earlier pre-begin_mutation interleavings of
+    #    delayed (> 90 ms > 50 ms) reserve_mt_scratch replacement vs concurrent close()!
     #    Inspect live_worker_count() and live_arena_bytes() BEFORE any second close()!
     # ------------------------------------------------------------------
     real_for_dec = ocelot.MtScratch.for_decoder
@@ -3996,11 +3997,12 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
 
     def _delayed_for_decoder(cls_cfg, n_thr):
         in_ctor.set()
-        time.sleep(0.12)
+        time.sleep(0.10)
         return real_for_dec(cls_cfg, n_thr)
 
     monkeypatch.setattr(ocelot.MtScratch, "for_decoder", staticmethod(_delayed_for_decoder))
     try:
+        # (a) Close starts after constructor entry while active_ops == 1
         dec_race = ocelot.Decoder(st_cfg)
         res_errs = []
 
@@ -4020,18 +4022,66 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
         t_cls.join(timeout=5.0)
         assert not t_res.is_alive() and not t_cls.is_alive()
         assert not res_errs, f"unexpected reserve_mt_scratch errors: {res_errs}"
-        # CRITICAL (R4-P1-09): Inspect resource counters BEFORE any second close()!
         assert dec_race._dec_mt_scratch is None
+        assert _py_mt.live_worker_count() == base_workers
+        assert _py_mt.live_arena_bytes() == base_bytes
+
+        # (b) R5-P1-08 earlier interleaving:
+        #     1. Pre-populate cur_ms (2 threads) so replacement later reads old cur_ms.byte_len (releasing GIL).
+        #     2. Reservation acquires `with native:` monitor BEFORE `active_ops` increments.
+        #     3. Close enters `NativeArena.close()`, sees `active_ops == 0, lock_depth == 1`, and enters 50 ms timed wait.
+        #     4. Reservation calls `begin_mutation()` (`active_ops = 1`) and spends 100 ms (> 50 ms) constructing replacement.
+        #     5. Close MUST recheck `active_ops` after timed wait and retire ALL scratch resources cleanly!
+        monkeypatch.setattr(ocelot.MtScratch, "for_decoder", real_for_dec)
+        dec_early = ocelot.Decoder(st_cfg)
+        dec_early.reserve_mt_scratch(2)
+        assert dec_early._dec_mt_scratch is not None
+        monkeypatch.setattr(ocelot.MtScratch, "for_decoder", staticmethod(_delayed_for_decoder))
+
+        orig_ensure = dec_early._ensure_open_locked
+        entered_pre_mut = threading.Event()
+        first_call = {"arm": True}
+
+        def _hooked_ensure_open():
+            cfg_res = orig_ensure()
+            if first_call["arm"]:
+                first_call["arm"] = False
+                entered_pre_mut.set()
+                time.sleep(0.015)  # Let t_cls2 enter NativeArena.close() 50 ms timedwait while active_ops == 0
+            return cfg_res
+
+        dec_early._ensure_open_locked = _hooked_ensure_open
+        early_errs = []
+
+        def _reserve_early():
+            try:
+                dec_early.reserve_mt_scratch(4)
+            except ocelot.OcelotError as e:
+                if e.code != ocelot._ffi.OCELOT_BAD_STATE:
+                    early_errs.append(e)
+
+        t_res2 = threading.Thread(target=_reserve_early)
+        t_cls2 = threading.Thread(target=dec_early.close)
+        t_res2.start()
+        assert entered_pre_mut.wait(timeout=5.0)
+        t_cls2.start()
+        t_res2.join(timeout=5.0)
+        t_cls2.join(timeout=5.0)
+        assert not t_res2.is_alive() and not t_cls2.is_alive()
+        assert not early_errs, f"unexpected earlier-interleaving errors: {early_errs}"
+        # CRITICAL (R5-P1-08): Verify 0 leaked scratch/workers/bytes BEFORE any second close()!
+        assert dec_early._dec_mt_scratch is None
         assert _py_mt.live_worker_count() == base_workers
         assert _py_mt.live_arena_bytes() == base_bytes
     finally:
         monkeypatch.setattr(ocelot.MtScratch, "for_decoder", real_for_dec)
 
     # ------------------------------------------------------------------
-    # 2. R4-P2-09: Genuine parallel worker dispatch + 0 B tracemalloc + 1T == MT directional outputs
+    # 2. R4-P2-09 & R5-P2-11: Full 131,072-key parallel dispatch (Decoder & V2) + 0 B tracemalloc + Windows sync support + receipt
     # ------------------------------------------------------------------
+    exp_disp = 0 if sys.platform == "win32" else 1
     big_keys = memoryview(_pack_u64s([(i + 1) * 0x9E3779B97F4A7C15 & 0xFFFFFFFFFFFFFFFF for i in range(131072)]))
-    v2_par_keys = big_keys[:8192 * 8]
+    v2_par_keys = big_keys
     rem_extra = _pack_u64s([0xDEAD0001, 0xDEAD0002])
     loc_extra = _pack_u64s([0xBEEF0001])
 
@@ -4058,7 +4108,7 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
             dec_mt.reset(st_cfg, keep_keys=False)
             dec_mt.ingest_local_batch_mt_with_scratch(big_keys, 4, dec_scr4)
 
-        # Measure cached 131k Decoder MT: 0 B tracemalloc AND +1 native dispatch
+        # Measure cached 131k Decoder MT: 0 B tracemalloc AND +exp_disp native dispatch
         dec_mt.reset(st_cfg, keep_keys=False)
         gc.collect()
         d0 = _py_mt.total_mt_dispatches()
@@ -4067,14 +4117,14 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
         cur_dc, peak_dc = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         d1 = _py_mt.total_mt_dispatches()
-        assert cur_dc == 0 and peak_dc == 0 and d1 == d0 + 1
+        assert cur_dc == 0 and peak_dc == 0 and d1 == d0 + exp_disp
         dec_mt.ingest_local_batch(loc_extra)
         dec_mt.ingest_remote_frame(frm131)
         assert dec_mt.peel_all() == ocelot.DecodeProgress.SOLVED
         diff_cached = dec_mt.extract_diff()
         assert diff_cached.only_remote == diff_1t.only_remote and diff_cached.only_local == diff_1t.only_local
 
-        # Measure explicit 131k Decoder MT: 0 B tracemalloc AND +1 native dispatch
+        # Measure explicit 131k Decoder MT: 0 B tracemalloc AND +exp_disp native dispatch
         dec_mt.reset(st_cfg, keep_keys=False)
         gc.collect()
         d2 = _py_mt.total_mt_dispatches()
@@ -4083,7 +4133,7 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
         cur_de, peak_de = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         d3 = _py_mt.total_mt_dispatches()
-        assert cur_de == 0 and peak_de == 0 and d3 == d2 + 1
+        assert cur_de == 0 and peak_de == 0 and d3 == d2 + exp_disp
         dec_mt.ingest_local_batch(loc_extra)
         dec_mt.ingest_remote_frame(frm131)
         assert dec_mt.peel_all() == ocelot.DecodeProgress.SOLVED
@@ -4113,7 +4163,7 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
         vcur_c, vpeak_c = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         vd1 = _py_mt.total_mt_dispatches()
-        assert vcur_c == 0 and vpeak_c == 0 and vd1 == vd0 + 1
+        assert vcur_c == 0 and vpeak_c == 0 and vd1 == vd0 + exp_disp
         v2_mt.ingest_batch(rem_extra)
         assert v2_mt.emit_flight1() == v2_f1_1t
 
@@ -4125,11 +4175,11 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
         vcur_e, vpeak_e = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         vd3 = _py_mt.total_mt_dispatches()
-        assert vcur_e == 0 and vpeak_e == 0 and vd3 == vd2 + 1
+        assert vcur_e == 0 and vpeak_e == 0 and vd3 == vd2 + exp_disp
         v2_mt.ingest_batch(rem_extra)
         v2_f1_mt = v2_mt.emit_flight1()
         assert v2_f1_mt == v2_f1_1t
-        v2_dec_cfg = ocelot.V2Config(profile=ocelot.V2Profile.T3_INDEXED46, key_bytes=8, max_keys=16384, max_diff=64)
+        v2_dec_cfg = ocelot.V2Config(profile=ocelot.V2Profile.T3_INDEXED46, key_bytes=8, max_keys=262144, max_diff=64)
         with ocelot.V2Decoder(v2_dec_cfg) as v2_dec:
             v2_dec.ingest_local_batch(v2_par_keys)
             v2_dec.ingest_local_batch(loc_extra)
@@ -4137,8 +4187,15 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
             vdiff = v2_dec.extract_diff()
             assert vdiff.only_remote == rem_extra and vdiff.only_local == loc_extra
 
+    print(
+        f"ZERO_ALLOC_MT_RECEIPT: dec_explicit={cur_de}/{peak_de}B(disp+{d3 - d2}) "
+        f"dec_cached={cur_dc}/{peak_dc}B(disp+{d1 - d0}) "
+        f"v2_explicit={vcur_e}/{vpeak_e}B(disp+{vd3 - vd2}) "
+        f"v2_cached={vcur_c}/{vpeak_c}B(disp+{vd1 - vd0})"
+    )
+
     # ------------------------------------------------------------------
-    # 3. R4-P2-10 & R4-P2-12: Cross-language validation parity + {0, 1, 1024, 1025} x {0, 1, 2, 8} matrix
+    # 3. R4-P2-10 & R5-P2-12: Cross-language worker-capacity & thread-cap parity + {0, 1, 1024, 1025} x {0, 1, 2, 8} matrix
     # ------------------------------------------------------------------
     big_cell_cfg = ocelot.Config(profile=ocelot.Profile.PAIR3_21B, key_bytes=8, max_keys=0, max_cells=2048, max_diff=64)
     with (
@@ -4146,9 +4203,11 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
         ocelot.MtScratch.for_decoder(st_cfg, 2) as scr_sm2,
         ocelot.MtScratch.for_decoder(big_cell_cfg, 2) as scr_big2,
     ):
-        # Bytes-only sufficiency on explicit WithScratch: scr_big2 has max_threads=2 (< 4) yet >= 3*unit_bytes!
+        # R5-P2-12: Explicit receiver WithScratch enforces worker-thread capacity consistently across Rust/Go/Python!
         assert scr_big2.max_threads == 2 and scr_big2.byte_len >= st_cfg.decoder_mt_scratch_bytes(4)
-        dec_p.ingest_local_batch_mt_with_scratch(big_keys[:64], 4, scr_big2)
+        with pytest.raises(ocelot.OcelotError) as ei_wcap:
+            dec_p.ingest_local_batch_mt_with_scratch(big_keys[:64], 4, scr_big2)
+        assert ei_wcap.value.code == ocelot._ffi.OCELOT_BUFFER_TOO_SMALL
 
         # Start peeling -> empty serial AND MT ingests MUST return OCELOT_BAD_STATE (even with undersized scratch or 0 threads!)
         dec_p.step_peel(0)
@@ -4268,6 +4327,7 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
     class _InterruptPostNativeResetProxy:
         def __init__(self, real_nat):
             self._real = real_nat
+            self.captured = None
 
         def __getattr__(self, name):
             return getattr(self._real, name)
@@ -4279,19 +4339,28 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
             return self._real.__exit__(*args)
 
         def exec_v2_reset(self, *args):
-            _st, _nh, _ep = self._real.exec_v2_reset(*args)
+            st, nh, ep = self._real.exec_v2_reset(*args)
+            self.captured = (st, nh, ep)
             raise KeyboardInterrupt("immediate-post-native-exec_v2_reset")
 
-    for rst_arg in (None, v2_cfg):
+    for rst_arg in (None, t5c_cfg):
         dec_rst = ocelot.V2Decoder(t5c_cfg)
         dec_rst.set_lookup(lambda _h0: [])
+        assert dec_rst._lookup_fn is not None and not dec_rst._native.is_poisoned
         rn = dec_rst._native
-        dec_rst._native = _InterruptPostNativeResetProxy(rn)
+        proxy = _InterruptPostNativeResetProxy(rn)
+        dec_rst._native = proxy
         try:
             with pytest.raises(KeyboardInterrupt, match="immediate-post-native-exec_v2_reset"):
                 dec_rst.reset(rst_arg)
         finally:
             dec_rst._native = rn
+        # R5-P2-13: Prove native reset succeeded (status == OK, epoch > 0), arena poisoned, and Python cfg/callback cleared!
+        assert proxy.captured is not None
+        cap_st, _cap_nh, cap_ep = proxy.captured
+        assert cap_st == ocelot._ffi.OCELOT_OK and cap_ep > 0
+        assert rn.is_poisoned is True
+        assert dec_rst._cfg is None and dec_rst._lookup_fn is None and dec_rst._lookup_exc is None
         with pytest.raises(ocelot.OcelotError) as ei_poison:
             dec_rst.diff_counts()
         assert ei_poison.value.code == ocelot._ffi.OCELOT_BAD_STATE

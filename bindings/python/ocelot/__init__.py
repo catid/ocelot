@@ -600,6 +600,8 @@ class Encoder:
                 cur_ms = self._mt_scratch
                 if cur_ms is not None and cur_ms.byte_len >= need and cur_ms.max_threads >= n_thr:
                     return
+                if self._ensure_open_locked() is not cfg:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 self._mt_scratch = new_ms
                 published = True
                 if cur_ms is not None:
@@ -1109,6 +1111,8 @@ class Decoder:
                 cur_ms = self._dec_mt_scratch
                 if cur_ms is not None and cur_ms.byte_len >= need and cur_ms.max_threads >= n_thr:
                     return
+                if self._ensure_open_locked() is not cfg:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 self._dec_mt_scratch = new_ms
                 published = True
                 if cur_ms is not None:
@@ -1534,6 +1538,8 @@ class V2Encoder:
                 cur_ms = self._mt_scratch
                 if cur_ms is not None and cur_ms.byte_len >= need and cur_ms.max_threads >= n_thr:
                     return
+                if self._ensure_open_locked() is not cfg:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 self._mt_scratch = new_ms
                 published = True
                 if cur_ms is not None:
@@ -1934,7 +1940,7 @@ class V2Decoder:
     def process_frame(self, remote_frame) -> Optional[bytes]:
         """Processes an `OC20` frame.
 
-        Returns `None` when reconciliation succeeds (`OCELOT_OK`), or the `16 B` / `32 B`
+        Returns `None` when reconciliation succeeds (`OCELOT_OK`), or the `16 B`
         `OR20` feedback request `bytes` when a second flight is required (`OCELOT_NEED_MORE`).
         """
         native = self._reject_if_busy_nonblocking()

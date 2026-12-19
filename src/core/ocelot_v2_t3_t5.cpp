@@ -1057,7 +1057,7 @@ static bool v2_extract_band_single_residual(
     }
 
     if (R_send <= 512u && d <= 512u) {
-        /* R4-P0-06: Carry 512-bit orig[8] row-combination mask in-place (96 KiB max vs 2.62 MiB ExtOp log!) */
+        /* R4-P0-06 / R5-Nit-03: Carry 512-bit orig[8] row-combination mask in-place (96 KiB max vs ~2.502 MiB ExtOp log!) */
         struct alignas(64) DenseExtRow {
             V2Pay24  y;
             uint64_t m[8];
@@ -1412,7 +1412,7 @@ static bool v2_extract_band_single_residual(
     for (uint32_t r = 0u; r < R; ++r) if (!has_piv[r] && cut_row_is_active(r)) ++n_np;
     if (n_np == 0u) { arena.rewind(mark); return false; }
 
-    /* R4-P0-06: Bitpacked pivot history (<= 33 KiB at R=1024 vs 3.16 MiB WrapOp array!) */
+    /* R4-P0-06 / R5-Nit-03: Bitpacked pivot history (<= 33 KiB at R=1024 vs ~3.015 MiB WrapOp array!) */
     V2T5FusedRow* drow = arena.alloc<V2T5FusedRow>(n_np + 1u, 64u);
     const size_t words_np = (static_cast<size_t>(n_np) + 63u) >> 6u;
     uint32_t* piv_swap  = opt_dual_mask ? arena.alloc<uint32_t>(static_cast<size_t>(kMaxWrap), 64u) : nullptr;
@@ -2522,7 +2522,7 @@ static bool v2_t3_solve_band_pay18(
         return true;
     }
     if (d == 0u || !kt || !locs || !Y_in || !H_in || !X_out ||
-        H_rows <= 0 || H_rows > 24 || R_send == 0u || R_send > 1024u || d > 1024u || R_send > R_full) {
+        H_rows <= 0 || H_rows > 24 || R_send == 0u || R_send > 10800u || d > 1024u || R_send > R_full) {
         return false;
     }
 
@@ -3031,7 +3031,7 @@ static ocelot_status_t v2_t3_finish_stage_b(
                 /* 3. Wide-nr span-dependent recovery when b(l_hid) in col(B_vis), including dependent/equal-incidence
                  *    visible columns (0 <= nullity(B_vis) <= 11 via 12x(k+1) Frobenius + Artin-Schreier, R4-P0-05)
                  *    and Known-Visible Complementation + 1-visible-flip PinSketch-12 (R4-P0-07)! */
-                if (hp_send == 24 && Rp_send <= 1024u && nr <= 1024u) {
+                if (hp_send == 24 && Rp_send <= 10800u && nr <= 1024u) {
                     const size_t rmark = arena.mark();
                     struct alignas(64) SpanVisRow {
                         uint64_t y18;
@@ -3273,21 +3273,18 @@ static ocelot_status_t v2_t3_finish_stage_b(
                                         }
                                     };
 
-                                    uint32_t coset_masks[16] = {0u};
-                                    uint32_t n_cosets = 1u;
-                                    if (k_null > 0u && k_null <= 3u) {
-                                        n_cosets = (1u << k_null);
-                                        for (uint32_t cm = 0u; cm < n_cosets; ++cm) coset_masks[cm] = cm;
-                                    } else if (k_null > 3u) {
-                                        for (uint32_t i = 0u; i < k_null && n_cosets < 16u; ++i) {
-                                            coset_masks[n_cosets++] = (1u << i);
-                                        }
-                                    }
+                                    /* R5-P0-03: Exhaust all 2^k cosets for k <= 8 (<= 256 cosets, 0 B stack table!),
+                                     * and probe base + k single-basis toggles for k = 9..11; run 1-visible-flip
+                                     * weight-12 probing across the first min(64, nr) locators on ci < 16! */
+                                    const bool exhaustive_cosets = (k_null <= 8u);
+                                    const uint32_t n_cosets = exhaustive_cosets ? (1u << k_null) : (1u + k_null);
 
                                     const uint32_t flip_lim = (d_vis < 64u) ? d_vis : 64u;
                                     bool solved_span = false;
                                     for (uint32_t ci = 0u; ci < n_cosets && !solved_span; ++ci) {
-                                        const uint32_t cm = coset_masks[ci];
+                                        const uint32_t cm = exhaustive_cosets
+                                            ? ci
+                                            : ((ci == 0u) ? 0u : (1u << (ci - 1u)));
                                         uint64_t q_odd[12];
                                         for (uint32_t q = 0u; q < 12u; ++q) q_odd[q] = base_odd[q];
                                         uint32_t q_p0 = base_p0;
@@ -3309,7 +3306,7 @@ static ocelot_status_t v2_t3_finish_stage_b(
                                         if (solved_span) break;
 
                                         /* (c) 1-visible-flip probing: wt(u) == 12 or nr - wt(u) == 12 (100% of nr <= 25!) */
-                                        for (uint32_t a = 0u; a < flip_lim && !solved_span; ++a) {
+                                        for (uint32_t a = 0u; ci < 16u && a < flip_lim && !solved_span; ++a) {
                                             const uint64_t la = rem_loc[a];
                                             const uint64_t la2 = gf64_sq(la);
                                             uint64_t fl_dir[12], fl_cmp[12];
@@ -3743,16 +3740,30 @@ ocelot_status_t v2_t3_process_frame(
             return OCELOT_CORRUPT;
         }
 
-        /* Preserve dec->fstate.phase == 1 until v2_t3_finish_stage_b commits so Stage-B corruption is 100% retry-safe */
+        /* R5-P2-03: Stage Flight-2 Stage-A outputs in scratch arena so rejected Flight-2 leaves dec->fstate byte-immutable! */
+        const size_t mark = arena.mark();
+        const size_t cap = (dec->max_out_cap > 0u) ? dec->max_out_cap : 1u;
+        uint32_t* stg_odd = arena.alloc<uint32_t>(2048u, 64u);
+        uint64_t* tmp_rem = arena.alloc<uint64_t>(cap, 64u);
+        uint64_t* tmp_loc = arena.alloc<uint64_t>(cap, 64u);
+        if (!stg_odd || !tmp_rem || !tmp_loc) { arena.rewind(mark); return OCELOT_CAPACITY; }
+        if (dec->fstate.n_odd_small > 0u) {
+            memcpy(stg_odd, dec->fstate.odd_L_small, dec->fstate.n_odd_small * sizeof(uint32_t));
+        }
         V2FlightState stg_f2 = dec->fstate;
+        stg_f2.odd_L_small = stg_odd;
+        stg_f2.stage_a_rem = tmp_rem;
+        stg_f2.stage_a_loc = tmp_loc;
         size_t nr = 0u, nl = 0u, dummy_wr = 0u;
         ocelot_status_t sa_st = v2_slpb8_process_2flight(
             dec->kt, &dec->prp, dec->kseed, local_b.stage_a, nullptr, stg_f2,
             frame + 52u, sa_len, nullptr, 0u, dummy_wr,
-            dec->fstate.stage_a_rem, nr, dec->fstate.stage_a_loc, nl, dec->max_out_cap, arena, jr_req_bit);
-        if (sa_st != OCELOT_OK) return (sa_st == OCELOT_NEED_MORE) ? OCELOT_STALLED : sa_st;
+            tmp_rem, nr, tmp_loc, nl, dec->max_out_cap, arena, jr_req_bit);
+        if (sa_st != OCELOT_OK) {
+            arena.rewind(mark);
+            return (sa_st == OCELOT_NEED_MORE) ? OCELOT_STALLED : sa_st;
+        }
 
-        const size_t mark = arena.mark();
         V2Pay24* Y_pay = (rs > 0u) ? arena.alloc_zero<V2Pay24>(rs, 64u) : nullptr;
         uint64_t* raw18 = (rs > 0u) ? arena.alloc<uint64_t>(rs, 64u) : nullptr;
         if (rs > 0u && (!Y_pay || !raw18)) { arena.rewind(mark); return OCELOT_CAPACITY; }
@@ -3771,7 +3782,7 @@ ocelot_status_t v2_t3_process_frame(
         }
         ocelot_status_t st = v2_t3_finish_stage_b(
             dec, local_b, dvtc64, dec->fstate.t3_diff_s1, dec->fstate.t3_diff_s3,
-            dec->fstate.stage_a_rem, nr, dec->fstate.stage_a_loc, nl,
+            tmp_rem, nr, tmp_loc, nl,
             rs, static_cast<int32_t>(hs), Y_pay, H_pay, arena);
         if (st == OCELOT_NEED_MORE) st = OCELOT_STALLED;
         arena.rewind(mark);
@@ -4161,7 +4172,8 @@ enum class V2LookupFault : uint8_t {
 };
 
 static inline ocelot_status_t v2_fault_to_status(V2LookupFault f) noexcept {
-    return (f == V2LookupFault::kBackendError) ? OCELOT_BAD_STATE : OCELOT_INVALID_INPUT;
+    (void)f;
+    return OCELOT_BAD_STATE;
 }
 
 static uint32_t v2_t5c_lookup_h0(
@@ -5402,13 +5414,24 @@ ocelot_status_t v2_t5_process_frame(
         V2T5CDupResolveCtx f2_dup_ctx{
             dec, &local_b, &dec->fstate.t5c_diff_anchor, rs, static_cast<int32_t>(hs), Y_diff, H_diff
         };
-        /* Preserve dec->fstate.phase == 1 until v2_t5_finish_stage_b commits so Stage-B corruption is 100% retry-safe */
+        /* R5-P2-03: Stage Flight-2 Stage-A outputs in scratch arena so rejected Flight-2 leaves dec->fstate byte-immutable! */
+        const size_t cap = (dec->max_out_cap > 0u) ? dec->max_out_cap : 1u;
+        uint32_t* stg_odd = arena.alloc<uint32_t>(2048u, 64u);
+        uint64_t* tmp_rem = arena.alloc<uint64_t>(cap, 64u);
+        uint64_t* tmp_loc = arena.alloc<uint64_t>(cap, 64u);
+        if (!stg_odd || !tmp_rem || !tmp_loc) { arena.rewind(mark); return OCELOT_CAPACITY; }
+        if (dec->fstate.n_odd_small > 0u) {
+            memcpy(stg_odd, dec->fstate.odd_L_small, dec->fstate.n_odd_small * sizeof(uint32_t));
+        }
         V2FlightState stg_f2 = dec->fstate;
+        stg_f2.odd_L_small = stg_odd;
+        stg_f2.stage_a_rem = tmp_rem;
+        stg_f2.stage_a_loc = tmp_loc;
         size_t nr = 0u, nl = 0u, dummy_wr = 0u;
         ocelot_status_t sa_st = v2_slpb8_process_2flight(
             dec->kt, &dec->prp, dec->kseed, local_b.stage_a, nullptr, stg_f2,
             frame + 52u, sa_len, nullptr, 0u, dummy_wr,
-            dec->fstate.stage_a_rem, nr, dec->fstate.stage_a_loc, nl, dec->max_out_cap, arena, jr_req_bit,
+            tmp_rem, nr, tmp_loc, nl, dec->max_out_cap, arena, jr_req_bit,
             local_b.is_t5c ? &v2_t5c_resolve_stage_a_dup : nullptr,
             local_b.is_t5c ? &f2_dup_ctx : nullptr);
         if (sa_st != OCELOT_OK) {
@@ -5418,7 +5441,7 @@ ocelot_status_t v2_t5_process_frame(
 
         ocelot_status_t st = v2_t5_finish_stage_b(
             dec, local_b, dvtc32, dec->fstate.t5c_diff_anchor,
-            dec->fstate.stage_a_rem, nr, dec->fstate.stage_a_loc, nl,
+            tmp_rem, nr, tmp_loc, nl,
             rs, static_cast<int32_t>(hs), Y_diff, H_diff, arena);
         if (st == OCELOT_NEED_MORE) st = OCELOT_STALLED;
         arena.rewind(mark);

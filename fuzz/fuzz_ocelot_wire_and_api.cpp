@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -284,24 +285,37 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
         br.bytes(cfg.channel_exporter, 32u);
     }
 
+    const bool require_10k_seed_env = []() noexcept -> bool {
+        const char* ev = std::getenv("OCELOT_FUZZ_REQUIRE_10K_SEED");
+        return ev != nullptr && ev[0] == '1' && ev[1] == '\0';
+    }();
+    const bool valid_10k_cfg =
+        full_10k_scale && ((sel & 0x18u) == 0u) && ((sel & 7u) < 4u) && ((fl_byte & 4u) == 0u) &&
+        (cfg.profile != OCELOT_V2_PROFILE_T3_INDEXED46 || cfg.max_keys > 0u);
+    if (require_10k_seed_env && !valid_10k_cfg) __builtin_trap();
     size_t ews = 0u, dws = 0u, mtws = 0u, fb = 0u;
     const uint32_t n_thr = (fl_byte & 0x20u) ? 2u : 1u;
-    if (ocelot_v2_encoder_workspace_bytes(&cfg, &ews) != OCELOT_OK) return;
-    if (ocelot_v2_decoder_workspace_bytes(&cfg, &dws) != OCELOT_OK) return;
-    if (ocelot_v2_encoder_mt_scratch_bytes(&cfg, n_thr, &mtws) != OCELOT_OK) return;
-    if (ocelot_v2_frame_bytes_bound(&cfg, &fb) != OCELOT_OK) return;
+    if (ocelot_v2_encoder_workspace_bytes(&cfg, &ews) != OCELOT_OK) { if (valid_10k_cfg) __builtin_trap(); return; }
+    if (ocelot_v2_decoder_workspace_bytes(&cfg, &dws) != OCELOT_OK) { if (valid_10k_cfg) __builtin_trap(); return; }
+    if (ocelot_v2_encoder_mt_scratch_bytes(&cfg, n_thr, &mtws) != OCELOT_OK) { if (valid_10k_cfg) __builtin_trap(); return; }
+    if (ocelot_v2_frame_bytes_bound(&cfg, &fb) != OCELOT_OK) { if (valid_10k_cfg) __builtin_trap(); return; }
     if (ews > sizeof(g_v2_enc_arena) || dws > sizeof(g_v2_dec_arena) ||
         mtws > sizeof(g_v2_mt_scratch) || fb > sizeof(g_v2_frame1)) {
+        if (valid_10k_cfg) __builtin_trap();
         return;
     }
 
     ocelot_v2_encoder_t* enc = nullptr;
     ocelot_v2_decoder_t* dec = nullptr;
-    if (ocelot_v2_encoder_init(&cfg, g_v2_enc_arena, ews, &enc) != OCELOT_OK) return;
-    if (ocelot_v2_decoder_init(&cfg, g_v2_dec_arena, dws, &dec) != OCELOT_OK) return;
+    if (ocelot_v2_encoder_init(&cfg, g_v2_enc_arena, ews, &enc) != OCELOT_OK) { if (valid_10k_cfg) __builtin_trap(); return; }
+    if (ocelot_v2_decoder_init(&cfg, g_v2_dec_arena, dws, &dec) != OCELOT_OK) { if (valid_10k_cfg) __builtin_trap(); return; }
 
     const uint8_t plan = br.u8();
     const bool clean_valid_exchange = ((plan & 0x1Fu) == 0u);
+    /* R5-P2-08: Canonical 10K valid seeds MUST execute setup, emission, processing, and 2-Flight escalation cleanly! */
+    const bool must_complete_10k =
+        valid_10k_cfg && clean_valid_exchange && ((fl_byte & 0xC0u) == 0u) && (br.rem >= 3u);
+    if (require_10k_seed_env && !must_complete_10k) __builtin_trap();
 
     uint8_t* const rem_keys = g_fuzz_rem_keys;
     uint8_t* const loc_keys = g_fuzz_loc_keys;
@@ -386,6 +400,13 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
         const uint32_t tier = (!clean_valid_exchange && (plan & 2u) != 0u)
                                   ? static_cast<uint32_t>(br.u8() % 10u)
                                   : OCELOT_V2_TIER_AUTO;
+        if (must_complete_10k) {
+            if (ing_r_st != OCELOT_OK || ing_l_st != OCELOT_OK || !all_unique ||
+                (exp_rn + exp_ln) <= 996u || (exp_rn + exp_ln) > cfg.max_diff ||
+                exp_rn > kFuzzMaxExtractDiffs || exp_ln > kFuzzMaxExtractDiffs) {
+                __builtin_trap();
+            }
+        }
         if (ocelot_v2_encoder_emit_flight1(enc, tier, g_v2_frame1, sizeof(g_v2_frame1), &f1_len) == OCELOT_OK) {
             bool tampered = false;
             if (!clean_valid_exchange && f1_len > 0u && (plan & 4u) != 0u && br.rem >= 2u) {
@@ -397,6 +418,16 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
             const ocelot_status_t st1 = ocelot_v2_decoder_process_frame(
                 dec, g_v2_frame1, f1_len, req_buf, sizeof(req_buf), &req_len);
             final_proc_st = st1;
+            if (must_complete_10k) {
+                if ((cfg.flags & OCELOT_V2_FLAG_TWO_FLIGHT) != 0u) {
+                    if (st1 != OCELOT_NEED_MORE || req_len != OCELOT_V2_WIRE_REQ16_BYTES ||
+                        (req_buf[5u] & OCELOT_V2_REQ_FLAG_NEED_10K) == 0u) {
+                        __builtin_trap();
+                    }
+                } else if (st1 != OCELOT_OK) {
+                    __builtin_trap();
+                }
+            }
             if (st1 == OCELOT_NEED_MORE && req_len > 0u) {
                 if (!clean_valid_exchange && (plan & 8u) != 0u && br.rem >= 2u) {
                     req_buf[br.u8() % req_len] ^= static_cast<uint8_t>(br.u8() | 1u);
@@ -416,14 +447,23 @@ static void fuzz_ocelot_v2_path(ByteReader& br, const uint8_t* raw_data, size_t 
                     size_t req2_len = 0x55AAu;
                     final_proc_st = ocelot_v2_decoder_process_frame(
                         dec, g_v2_frame2, f2_len, req2_buf, sizeof(req2_buf), &req2_len);
+                } else if (must_complete_10k) {
+                    __builtin_trap();
                 }
             }
             if (sender_frames > 2u) __builtin_trap();
+            if (must_complete_10k &&
+                (((cfg.flags & OCELOT_V2_FLAG_TWO_FLIGHT) != 0u) ? (sender_frames != 2u) : (sender_frames != 1u))) {
+                __builtin_trap();
+            }
             untampered_ran = (!tampered && tier == OCELOT_V2_TIER_AUTO && !cb_err_mode &&
                               (cfg.profile != OCELOT_V2_PROFILE_T5C_LOOKUP32 || cb_registered) &&
                               ing_r_st == OCELOT_OK && ing_l_st == OCELOT_OK && all_unique &&
                               (exp_rn + exp_ln) <= cfg.max_diff);
+        } else if (must_complete_10k) {
+            __builtin_trap();
         }
+        if (must_complete_10k && !untampered_ran) __builtin_trap();
     }
 
     size_t out_rn = 0x7777u, out_ln = 0x8888u;
@@ -549,13 +589,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     ocelot_v2_wire_header_t raw_v2_wh{};
     (void)ocelot_v2_wire_header_decode(data, size, &raw_v2_wh);
-    if (size < 6u) return 0;
+    const char* req_10k_ev = std::getenv("OCELOT_FUZZ_REQUIRE_10K_SEED");
+    const bool req_10k = (req_10k_ev != nullptr && req_10k_ev[0] == '1' && req_10k_ev[1] == '\0');
+    if (size < 6u) {
+        if (req_10k) __builtin_trap();
+        return 0;
+    }
     ByteReader br{data, size};
     if ((data[0] & 0x80u) != 0u) {
         (void)br.u8();
         fuzz_ocelot_v2_path(br, data, size);
         return 0;
     }
+    if (req_10k) __builtin_trap();
 
     /* 2. Build bounded fuzzed ocelot_config_t (including occasional invalid fields to test validation) */
     ocelot_config_t cfg{};

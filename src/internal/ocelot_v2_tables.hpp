@@ -291,7 +291,6 @@ inline constexpr V2Gf48AsRoTable kV2Gf48As = make_v2_gf48_as_ro_table();
 
 /* ==========================================================================
  * 4. SLPB-8 Stencils (`1.3 KiB`) & Closed-Form Heavy Pattern Generator
- *    + T5A/T5C/T3 Heavy Flush Matrix (`6 KiB`)
  * ========================================================================== */
 
 struct alignas(64) V2Slpb8RoStencils {

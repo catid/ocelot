@@ -653,6 +653,11 @@ static int test_ocelot_v2_c99_abi(void) {
                     CHECK(can_r[bi] == 0xA5u && can_l[bi] == 0x5Au);
                 }
 
+                /* R5-P2-10: Retry the SAME unmodified frame on the SAME decoder handle WITHOUT reset after restoring valid lookup_fn! */
+                CHECK(ocelot_v2_decoder_set_lookup(t5_dec, c99_t5c_lookup_cb, &db_ctx) == OCELOT_OK);
+                CHECK(ocelot_v2_decoder_process_frame(t5_dec, t5_f, t5_flen, NULL, 0u, NULL) == OCELOT_OK);
+                CHECK(ocelot_v2_decoder_diff_counts(t5_dec, &rn, &ln) == OCELOT_OK && rn == 6u && ln == 4u);
+
                 /* Successful reset(NULL) clears lookup_fn -> missing local key fails closed with exact OCELOT_MISSING_KEY */
                 CHECK(ocelot_v2_decoder_reset(t5_dec, NULL) == OCELOT_OK);
                 CHECK(ocelot_v2_decoder_ingest_local_batch(t5_dec, local_db, 24u) == OCELOT_OK);

@@ -1,12 +1,13 @@
-use ocelot::{frame_bytes_bound, Config, DecodeProgress, Decoder, Encoder, MtScratch, Profile, V2Config, V2Encoder, V2Profile};
+use ocelot::{
+    frame_bytes_bound, Config, DecodeProgress, Decoder, Encoder, MtScratch, Profile, V2Config,
+    V2Encoder, V2Profile,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct CountingAlloc;
 
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-/* Global allocator counter is process-wide: serialize tests in this binary under default multi-threaded cargo test */
-static SERIAL_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for CountingAlloc {
@@ -35,9 +36,7 @@ fn reset_counters() {
     ALLOC_BYTES.store(0, Ordering::SeqCst);
 }
 
-#[test]
-fn p0_11_zero_alloc_short_circuit_and_steady_state_mt_reuse() {
-    let _serial = SERIAL_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+fn subcase_p0_11_encoder_zero_alloc_and_reuse() {
     let cfg = Config::new(Profile::Pair3_21B, 8, 256, 64, 32)
         .unwrap()
         .with_session_id([0x44; 16]);
@@ -102,13 +101,11 @@ fn p0_11_zero_alloc_short_circuit_and_steady_state_mt_reuse() {
     enc.ingest_batch_mt(&batch, 4).unwrap();
     let mut scratch32 = MtScratch::new(cfg32, 4).unwrap();
     enc.reset(cfg32, false).unwrap();
-    enc.ingest_batch_mt_with_scratch(&batch, 4, &mut scratch32).unwrap();
+    enc.ingest_batch_mt_with_scratch(&batch, 4, &mut scratch32)
+        .unwrap();
 }
 
-
-#[test]
-fn r3_p2_14_and_p2_17_decoder_and_v2_parallel_zero_alloc_and_boundaries() {
-    let _serial = SERIAL_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+fn subcase_decoder_and_v2_131k_parallel_zero_alloc_and_boundaries() {
     let st_cfg = Config::new(Profile::Pair3_21B, 8, 0, 256, 64)
         .unwrap()
         .with_session_id([0x77; 16]);
@@ -116,41 +113,63 @@ fn r3_p2_14_and_p2_17_decoder_and_v2_parallel_zero_alloc_and_boundaries() {
         .flat_map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes())
         .collect();
     let small_keys = &big_keys[..64 * 8];
+    let one_key = &big_keys[..8];
 
     let mut dec = Decoder::new(st_cfg).unwrap();
     let mut dec_scr4 = MtScratch::new_for_decoder(st_cfg, 4).unwrap();
     let mut dec_scr2 = MtScratch::new_for_decoder(st_cfg, 2).unwrap();
 
-    // Warm genuine >= 131,072-key parallel dispatch & cached scratch
+    // Warm genuine 131,072-key parallel dispatch & cached scratch
     dec.ingest_local_batch_mt(&big_keys, 4).unwrap();
     dec.reset(st_cfg, false).unwrap();
-    dec.ingest_local_batch_mt_with_scratch(&big_keys, 4, &mut dec_scr4).unwrap();
+    dec.ingest_local_batch_mt_with_scratch(&big_keys, 4, &mut dec_scr4)
+        .unwrap();
 
-    // 1a. Cached 131k parallel path: 0 allocs AND verified worker dispatches
+    // 1a. Cached 131,072-key parallel path: 0 allocs AND +4 worker dispatches
     let disp0 = ocelot::total_mt_dispatches();
     reset_counters();
     for _ in 0..4 {
         dec.reset(st_cfg, false).unwrap();
         dec.ingest_local_batch_mt(&big_keys, 4).unwrap();
     }
+    let dec_cached_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let dec_cached_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
     let disp1 = ocelot::total_mt_dispatches();
-    assert_eq!(ALLOC_COUNT.load(Ordering::SeqCst), 0);
-    assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), 0);
+    assert_eq!(dec_cached_allocs, 0);
+    assert_eq!(dec_cached_bytes, 0);
     assert_eq!(disp1 - disp0, 4);
 
-    // 1b. Explicit 131k parallel path: 0 allocs AND verified worker dispatches (+ separate 64-key shortcut)
+    // 1b. Explicit 131,072-key parallel path (measured separately from shortcut!): 0 allocs AND +4 dispatches
     reset_counters();
     for _ in 0..4 {
         dec.reset(st_cfg, false).unwrap();
-        dec.ingest_local_batch_mt_with_scratch(&big_keys, 4, &mut dec_scr4).unwrap();
-        dec.ingest_local_batch_mt_with_scratch(small_keys, 4, &mut dec_scr4).unwrap();
+        dec.ingest_local_batch_mt_with_scratch(&big_keys, 4, &mut dec_scr4)
+            .unwrap();
     }
+    let dec_explicit_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let dec_explicit_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
     let disp2 = ocelot::total_mt_dispatches();
-    assert_eq!(ALLOC_COUNT.load(Ordering::SeqCst), 0);
-    assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), 0);
+    assert_eq!(dec_explicit_allocs, 0);
+    assert_eq!(dec_explicit_bytes, 0);
     assert_eq!(disp2 - disp1, 4);
 
-    // 1c. Exact serial == parallel directional reconciliation parity on 131,072 keys (R4-P2-09)
+    // 1c. Separate Decoder small-batch shortcut (1 key / 1 thread): 0 allocs AND +0 dispatches
+    reset_counters();
+    for _ in 0..4 {
+        dec.reset(st_cfg, false).unwrap();
+        dec.ingest_local_batch_mt_with_scratch(one_key, 4, &mut dec_scr4)
+            .unwrap();
+        dec.ingest_local_batch_mt_with_scratch(small_keys, 1, &mut dec_scr4)
+            .unwrap();
+    }
+    let dec_shortcut_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let dec_shortcut_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+    let disp3 = ocelot::total_mt_dispatches();
+    assert_eq!(dec_shortcut_allocs, 0);
+    assert_eq!(dec_shortcut_bytes, 0);
+    assert_eq!(disp3 - disp2, 0);
+
+    // 1d. Exact serial == parallel directional reconciliation parity on 131,072 keys
     let rem_extra = 0xDEAD_0001u64.to_le_bytes();
     let loc_extra = 0xBEEF_0002u64.to_le_bytes();
     let mut enc131 = Encoder::new(st_cfg).unwrap();
@@ -171,7 +190,8 @@ fn r3_p2_14_and_p2_17_decoder_and_v2_parallel_zero_alloc_and_boundaries() {
     for explicit in [false, true] {
         dec.reset(st_cfg, false).unwrap();
         if explicit {
-            dec.ingest_local_batch_mt_with_scratch(&big_keys, 4, &mut dec_scr4).unwrap();
+            dec.ingest_local_batch_mt_with_scratch(&big_keys, 4, &mut dec_scr4)
+                .unwrap();
         } else {
             dec.ingest_local_batch_mt(&big_keys, 4).unwrap();
         }
@@ -181,8 +201,16 @@ fn r3_p2_14_and_p2_17_decoder_and_v2_parallel_zero_alloc_and_boundaries() {
         let diff_mt = dec.extract_diff().unwrap();
         assert_eq!(diff_mt.only_remote, diff_1t.only_remote);
         assert_eq!(diff_mt.only_local, diff_1t.only_local);
-        assert_eq!(dec.ingest_local_batch_mt(&[], 4).unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
-        assert_eq!(dec.ingest_local_batch_mt_with_scratch(&small_keys[..32], 4, &mut dec_scr2).unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
+        assert_eq!(
+            dec.ingest_local_batch_mt(&[], 4).unwrap_err().code(),
+            ocelot_sys::OCELOT_BAD_STATE
+        );
+        assert_eq!(
+            dec.ingest_local_batch_mt_with_scratch(&small_keys[..32], 4, &mut dec_scr2)
+                .unwrap_err()
+                .code(),
+            ocelot_sys::OCELOT_BAD_STATE
+        );
     }
 
     // Non-stateless max_keys != 0 rejected across 1T & 4T on both MT methods
@@ -190,7 +218,10 @@ fn r3_p2_14_and_p2_17_decoder_and_v2_parallel_zero_alloc_and_boundaries() {
     let mut idx_dec = Decoder::new(idx_cfg).unwrap();
     for nt in [1u32, 2, 4] {
         assert_eq!(
-            idx_dec.ingest_local_batch_mt(&small_keys[..16], nt).unwrap_err().code(),
+            idx_dec
+                .ingest_local_batch_mt(&small_keys[..16], nt)
+                .unwrap_err()
+                .code(),
             ocelot_sys::OCELOT_INVALID_INPUT
         );
         assert_eq!(
@@ -202,10 +233,20 @@ fn r3_p2_14_and_p2_17_decoder_and_v2_parallel_zero_alloc_and_boundaries() {
         );
     }
 
-    // Effective-thread scratch check: 2 keys with 8 threads succeeds on 2-thread scratch
+    // Effective-thread & worker-capacity scratch checks (R5-P2-12):
+    // - 2 keys with 8 threads succeeds on 2-thread scratch (req_threads = 2 <= max_threads = 2)
+    // - 8 keys with 4 threads on a large-byte 2-worker scratch rejects with OCELOT_BUFFER_TOO_SMALL!
+    let big_cell_cfg = Config::new(Profile::Pair3_21B, 8, 0, 2048, 64).unwrap();
+    let mut dec_scr_big2 = MtScratch::new_for_decoder(big_cell_cfg, 2).unwrap();
     dec.reset(st_cfg, false).unwrap();
     dec.ingest_local_batch_mt_with_scratch(&small_keys[..16], 8, &mut dec_scr2)
         .unwrap();
+    assert_eq!(
+        dec.ingest_local_batch_mt_with_scratch(&small_keys[..64], 4, &mut dec_scr_big2)
+            .unwrap_err()
+            .code(),
+        ocelot_sys::OCELOT_BUFFER_TOO_SMALL
+    );
     assert_eq!(
         dec.ingest_local_batch_mt_with_scratch(&small_keys[..32], 4, &mut dec_scr2)
             .unwrap_err()
@@ -213,48 +254,95 @@ fn r3_p2_14_and_p2_17_decoder_and_v2_parallel_zero_alloc_and_boundaries() {
         ocelot_sys::OCELOT_BUFFER_TOO_SMALL
     );
 
-    // V2Encoder MT zero-alloc (genuine >= 8,192-key parallel dispatch + 64-key shortcut + 1T==MT oracle)
+    // 2. V2Encoder MT zero-alloc on full 131,072-key workload (R5-P2-11: separated cached, explicit, shortcut)
     let v2_cfg = V2Config::new(V2Profile::T3Indexed46, 8, 0, 64).unwrap();
     let mut v2_enc = V2Encoder::new(v2_cfg).unwrap();
     let mut v2_scr4 = MtScratch::new_v2(v2_cfg, 4).unwrap();
     let mut v2_scr2 = MtScratch::new_v2(v2_cfg, 2).unwrap();
-    let v2_par_keys = &big_keys[..8192 * 8];
+    let v2_par_keys = &big_keys[..];
 
     v2_enc.ingest_batch_mt(v2_par_keys, 4).unwrap();
+    v2_enc.reset(None).unwrap();
+    v2_enc
+        .ingest_batch_mt_with_scratch(v2_par_keys, 4, &mut v2_scr4)
+        .unwrap();
+
+    // 2a. V2 cached 131,072-key parallel: 0 allocs AND +6 dispatches
     let v2_d0 = ocelot::total_mt_dispatches();
     reset_counters();
     for _ in 0..6 {
         v2_enc.reset(None).unwrap();
         v2_enc.ingest_batch_mt(v2_par_keys, 4).unwrap();
-        v2_enc.reset(None).unwrap();
-        v2_enc.ingest_batch_mt_with_scratch(v2_par_keys, 4, &mut v2_scr4).unwrap();
-        v2_enc.ingest_batch_mt_with_scratch(small_keys, 4, &mut v2_scr4).unwrap();
     }
+    let v2_cached_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let v2_cached_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
     let v2_d1 = ocelot::total_mt_dispatches();
-    assert_eq!(ALLOC_COUNT.load(Ordering::SeqCst), 0);
-    assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), 0);
-    assert_eq!(v2_d1 - v2_d0, 18);
+    assert_eq!(v2_cached_allocs, 0);
+    assert_eq!(v2_cached_bytes, 0);
+    assert_eq!(v2_d1 - v2_d0, 6);
 
-    // Exact V2 1T == MT directional reconciliation parity on 8,192 keys
+    // 2b. V2 explicit 131,072-key parallel: 0 allocs AND +6 dispatches
+    reset_counters();
+    for _ in 0..6 {
+        v2_enc.reset(None).unwrap();
+        v2_enc
+            .ingest_batch_mt_with_scratch(v2_par_keys, 4, &mut v2_scr4)
+            .unwrap();
+    }
+    let v2_explicit_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let v2_explicit_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+    let v2_d2 = ocelot::total_mt_dispatches();
+    assert_eq!(v2_explicit_allocs, 0);
+    assert_eq!(v2_explicit_bytes, 0);
+    assert_eq!(v2_d2 - v2_d1, 6);
+
+    // 2c. V2 small-batch shortcut (1 key / 1 thread): 0 allocs AND +0 dispatches
+    reset_counters();
+    for _ in 0..6 {
+        v2_enc.reset(None).unwrap();
+        v2_enc
+            .ingest_batch_mt_with_scratch(one_key, 4, &mut v2_scr4)
+            .unwrap();
+        v2_enc
+            .ingest_batch_mt_with_scratch(small_keys, 1, &mut v2_scr4)
+            .unwrap();
+    }
+    let v2_shortcut_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let v2_shortcut_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+    let v2_d3 = ocelot::total_mt_dispatches();
+    assert_eq!(v2_shortcut_allocs, 0);
+    assert_eq!(v2_shortcut_bytes, 0);
+    assert_eq!(v2_d3 - v2_d2, 0);
+
+    // 2d. Exact V2 1T == MT directional reconciliation parity on 131,072 keys
     let mut v2_1t = V2Encoder::new(v2_cfg).unwrap();
     v2_1t.ingest_batch(v2_par_keys).unwrap();
     v2_1t.ingest_batch(&rem_extra).unwrap();
-    let v2_frm_1t = v2_1t.emit_flight1(ocelot_sys::OCELOT_V2_TIER_AUTO).unwrap();
+    let v2_frm_1t = v2_1t
+        .emit_flight1(ocelot_sys::OCELOT_V2_TIER_AUTO)
+        .unwrap();
+    let v2_dec_cfg = V2Config::new(V2Profile::T3Indexed46, 8, 262_144, 64).unwrap();
     for explicit in [false, true] {
         v2_enc.reset(None).unwrap();
         if explicit {
-            v2_enc.ingest_batch_mt_with_scratch(v2_par_keys, 4, &mut v2_scr4).unwrap();
+            v2_enc
+                .ingest_batch_mt_with_scratch(v2_par_keys, 4, &mut v2_scr4)
+                .unwrap();
         } else {
             v2_enc.ingest_batch_mt(v2_par_keys, 4).unwrap();
         }
         v2_enc.ingest_batch(&rem_extra).unwrap();
-        let v2_frm_mt = v2_enc.emit_flight1(ocelot_sys::OCELOT_V2_TIER_AUTO).unwrap();
+        let v2_frm_mt = v2_enc
+            .emit_flight1(ocelot_sys::OCELOT_V2_TIER_AUTO)
+            .unwrap();
         assert_eq!(v2_frm_mt, v2_frm_1t);
-        let v2_dec_cfg = V2Config::new(V2Profile::T3Indexed46, 8, 16384, 64).unwrap();
         let mut v2_dec = ocelot::V2Decoder::new(v2_dec_cfg).unwrap();
         v2_dec.ingest_local_batch(v2_par_keys).unwrap();
         v2_dec.ingest_local_batch(&loc_extra).unwrap();
-        assert!(matches!(v2_dec.process_frame(&v2_frm_mt).unwrap(), ocelot::V2ProcessOutcome::Solved));
+        assert!(matches!(
+            v2_dec.process_frame(&v2_frm_mt).unwrap(),
+            ocelot::V2ProcessOutcome::Solved
+        ));
         let vd = v2_dec.extract_diff().unwrap();
         assert_eq!(vd.only_remote.as_slice(), &rem_extra);
         assert_eq!(vd.only_local.as_slice(), &loc_extra);
@@ -262,12 +350,62 @@ fn r3_p2_14_and_p2_17_decoder_and_v2_parallel_zero_alloc_and_boundaries() {
 
     for kc in [0usize, 1, 2] {
         let sl = &small_keys[..kc * 8];
-        assert_eq!(v2_enc.ingest_batch_mt(sl, 0).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_SIZE);
-        assert_eq!(v2_enc.ingest_batch_mt(sl, 1025).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_SIZE);
-        assert_eq!(v2_enc.ingest_batch_mt_with_scratch(sl, 0, &mut v2_scr2).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_SIZE);
-        assert_eq!(v2_enc.ingest_batch_mt_with_scratch(sl, 1025, &mut v2_scr2).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_SIZE);
+        assert_eq!(
+            v2_enc.ingest_batch_mt(sl, 0).unwrap_err().code(),
+            ocelot_sys::OCELOT_INVALID_SIZE
+        );
+        assert_eq!(
+            v2_enc.ingest_batch_mt(sl, 1025).unwrap_err().code(),
+            ocelot_sys::OCELOT_INVALID_SIZE
+        );
+        assert_eq!(
+            v2_enc
+                .ingest_batch_mt_with_scratch(sl, 0, &mut v2_scr2)
+                .unwrap_err()
+                .code(),
+            ocelot_sys::OCELOT_INVALID_SIZE
+        );
+        assert_eq!(
+            v2_enc
+                .ingest_batch_mt_with_scratch(sl, 1025, &mut v2_scr2)
+                .unwrap_err()
+                .code(),
+            ocelot_sys::OCELOT_INVALID_SIZE
+        );
         v2_enc.ingest_batch_mt(sl, 1).unwrap();
         v2_enc.ingest_batch_mt(sl, 1024).unwrap();
     }
-    v2_enc.ingest_batch_mt_with_scratch(&small_keys[..16], 1024, &mut v2_scr2).unwrap();
+    v2_enc
+        .ingest_batch_mt_with_scratch(&small_keys[..16], 1024, &mut v2_scr2)
+        .unwrap();
+
+    println!(
+        "ZERO_ALLOC_MT_RECEIPT: dec_explicit={}/{}B(disp+{}) dec_cached={}/{}B(disp+{}) v2_explicit={}/{}B(disp+{}) v2_cached={}/{}B(disp+{}) shortcuts=({}/{}B@disp+{},{}/{}B@disp+{})",
+        dec_explicit_allocs,
+        dec_explicit_bytes,
+        disp2 - disp1,
+        dec_cached_allocs,
+        dec_cached_bytes,
+        disp1 - disp0,
+        v2_explicit_allocs,
+        v2_explicit_bytes,
+        v2_d2 - v2_d1,
+        v2_cached_allocs,
+        v2_cached_bytes,
+        v2_d1 - v2_d0,
+        dec_shortcut_allocs,
+        dec_shortcut_bytes,
+        disp3 - disp2,
+        v2_shortcut_allocs,
+        v2_shortcut_bytes,
+        v2_d3 - v2_d2
+    );
+}
+
+#[test]
+fn zero_alloc_mt_isolated_suite() {
+    /* R5-P1-09: Single #[test] entry point so default parallel `cargo test --workspace --release`
+     * spawns zero concurrent libtest threads in this process while CountingAlloc is active! */
+    subcase_p0_11_encoder_zero_alloc_and_reuse();
+    subcase_decoder_and_v2_131k_parallel_zero_alloc_and_boundaries();
 }

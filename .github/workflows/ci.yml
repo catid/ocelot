@@ -149,18 +149,12 @@ jobs:
       - name: Audit Per-TU ISA Isolation, Effective Opt Flag, Hot-Loop Spills & 59-Symbol OCELOT_1.0 + OCELOT_2.0 ABI
         if: ${{ matrix.audit_shared && matrix.audit_linked_elf }}
         run: |
-          python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs --verify-opt-flag="${{ matrix.expect_opt }}"
+          python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs --check-consumer-imports --verify-opt-flag="${{ matrix.expect_opt }}"
           python3 -B scripts/verify_perf_gates.py --check-source . --build-dir build
-          UNDEF_V1=$(nm -u build/CMakeFiles/test_frozen_v1_consumer.dir/tests/test_frozen_v1_consumer.c.o | grep -c 'ocelot_')
-          test "${UNDEF_V1}" -eq 31
-          UNDEF_59=$(nm -u build/CMakeFiles/test_c99_abi.dir/tests/test_c99_abi.c.o | grep -c 'ocelot_')
-          test "${UNDEF_59}" -eq 59
-          UNDEF_59_EXE=$(nm -u build/test_c99_abi | grep -c 'ocelot_')
-          test "${UNDEF_59_EXE}" -eq 59
       - name: Audit Per-TU ISA Isolation, Effective Opt Flag & Mach-O 59-Symbol Shared Exports
         if: ${{ matrix.audit_shared && !matrix.audit_linked_elf }}
         run: |
-          python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --verify-opt-flag="${{ matrix.expect_opt }}"
+          python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-consumer-imports --verify-opt-flag="${{ matrix.expect_opt }}"
       - name: Verify Relocated CMake Install, pkg-config & find_package(ocelot)
         if: ${{ matrix.test_install }}
         env:
@@ -247,6 +241,8 @@ jobs:
         run: |
           cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOCELOT_BUILD_SHARED=OFF -DOCELOT_BUILD_TESTS=OFF -DOCELOT_BUILD_FUZZERS=ON -DOCELOT_WARNINGS_AS_ERRORS=ON -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-fuzz -j
+          test "$(ls -1 fuzz/corpus/v2_10k_*.bin | wc -l)" -eq 20
+          OCELOT_FUZZ_REQUIRE_10K_SEED=1 ./build-fuzz/fuzz_ocelot_wire_and_api fuzz/corpus/v2_10k_*.bin
           mkdir -p "${RUNNER_TEMP}/fuzz-work"
           cp -f fuzz/corpus/* "${RUNNER_TEMP}/fuzz-work/"
           ./build-fuzz/fuzz_ocelot_wire_and_api "${RUNNER_TEMP}/fuzz-work" -max_total_time=10 -max_len=131072 -print_final_stats=1
@@ -277,6 +273,12 @@ jobs:
         working-directory: bindings/go
         run: |
           ./build_native.sh
+          # R5-P2-01: Permanent negative probes verifying GCC-12 pragma pop restores -Werror=-W(maybe-)uninitialized in both AVX-512 TUs
+          { awk '/^namespace /{exit} {print}' ../../src/kernels/ocelot_kernels_avx512.cpp; printf '\nint ocelot_ci_uninit_probe(int c){int u; if(c>99) u=7; return u;}\n'; } > /tmp/probe_avx512.cpp
+          ! c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mbmi -mbmi2 -mlzcnt -mpopcnt -mno-gfni -mno-vaes -I../../include -I../../src/kernels -c /tmp/probe_avx512.cpp -o /dev/null
+          { awk '/^namespace /{exit} {print}' ../../src/kernels/ocelot_kernels_avx512_gfni_vaes.cpp; printf '\nint ocelot_ci_uninit_probe(int c){int u; if(c>99) u=7; return u;}\n'; } > /tmp/probe_avx512_gfni.cpp
+          ! c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mvaes -mgfni -mbmi -mbmi2 -mlzcnt -mpopcnt -I../../include -I../../src/kernels -c /tmp/probe_avx512_gfni.cpp -o /dev/null
+          rm -f /tmp/probe_avx512.cpp /tmp/probe_avx512_gfni.cpp
           for o in native/obj/*.o; do python3 -B ../../scripts/audit_isa.py --plain-obj "${o}"; done
           go vet ./...
           GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
@@ -284,8 +286,8 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip pytest setuptools wheel
           python3 -m pip install --no-build-isolation ./bindings/python
-          python3 -B -m pytest bindings/python/tests
-          python3 -B -O -m pytest bindings/python/tests
+          python3 -B -m pytest -o pythonpath= bindings/python/tests
+          python3 -B -O -m pytest -o pythonpath= bindings/python/tests
           (cd bindings/python && python3 setup.py build_ext --inplace && python3 -m pytest -v && python3 -B -m pytest -v && python3 -B -O -m pytest -v)
           PY_OBJS=$(find bindings/python/build -name 'ocelot_*.o' -print)
           test -n "${PY_OBJS}"
@@ -304,6 +306,12 @@ jobs:
         working-directory: bindings/go
         run: |
           ./build_native.sh
+          # R5-P2-01: Permanent negative probes verifying GCC-12 pragma pop restores -Werror=-W(maybe-)uninitialized in both AVX-512 TUs
+          { awk '/^namespace /{exit} {print}' ../../src/kernels/ocelot_kernels_avx512.cpp; printf '\nint ocelot_ci_uninit_probe(int c){int u; if(c>99) u=7; return u;}\n'; } > /tmp/probe_avx512.cpp
+          ! c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mbmi -mbmi2 -mlzcnt -mpopcnt -mno-gfni -mno-vaes -I../../include -I../../src/kernels -c /tmp/probe_avx512.cpp -o /dev/null
+          { awk '/^namespace /{exit} {print}' ../../src/kernels/ocelot_kernels_avx512_gfni_vaes.cpp; printf '\nint ocelot_ci_uninit_probe(int c){int u; if(c>99) u=7; return u;}\n'; } > /tmp/probe_avx512_gfni.cpp
+          ! c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mvaes -mgfni -mbmi -mbmi2 -mlzcnt -mpopcnt -I../../include -I../../src/kernels -c /tmp/probe_avx512_gfni.cpp -o /dev/null
+          rm -f /tmp/probe_avx512.cpp /tmp/probe_avx512_gfni.cpp
           for o in native/obj/*.o; do python3 -B ../../scripts/audit_isa.py --plain-obj "${o}"; done
           go vet ./...
           GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...

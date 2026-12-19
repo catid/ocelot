@@ -1621,6 +1621,15 @@ static PyObject *NativeArena_close(NativeArenaObject *self, PyObject *Py_UNUSED(
                     same_os_err = 1;
                 } else {
                     (void)py_mt_os_timedwait_ms(s, 50u);
+                    /* R5-P1-08: Recheck active_ops under native mutex after timed wait in case
+                     * an owner holding lock_depth began mutation while close() waited! */
+                    while (in->active_ops > 0u) {
+                        if (in->owner_os_tid != 0ULL && in->owner_os_tid == cur_os_tid) {
+                            same_os_err = 1;
+                            break;
+                        }
+                        py_mt_os_wait(s);
+                    }
                 }
             }
         }
@@ -4197,7 +4206,7 @@ static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const 
                 } else {
                     if (atomic_load_explicit(&scratch->closed, memory_order_relaxed) || !scratch->arena_ptr) {
                         ret_code = (int64_t)OCELOT_BAD_STATE;
-                    } else if (scratch->arena_bytes < need_bytes) {
+                    } else if (scratch->arena_bytes < need_bytes || scratch->max_threads < req_thr) {
                         ret_code = (int64_t)OCELOT_BUFFER_TOO_SMALL;
                     } else if (key_count == 0u) {
                         ret_code = (int64_t)OCELOT_OK;
@@ -4209,7 +4218,7 @@ static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const 
                             (ocelot_v2_encoder_t *)enc->handle,
                             ptr,
                             key_count,
-                            num_threads,
+                            req_thr,
                             ocelot_py_mt_dispatch,
                             (void *)scratch,
                             scratch->arena_ptr,
@@ -4224,28 +4233,29 @@ static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const 
                 ret_code = (int64_t)st_fn((ocelot_v2_encoder_t *)enc->handle, ptr, key_count);
                 py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
             } else {
+                uint32_t eff_thr = (key_count < (size_t)num_threads) ? (uint32_t)key_count : num_threads;
                 size_t need_bytes = 0u;
-                ocelot_status_t bst = bytes_fn(&enc->v2_cfg, num_threads, &need_bytes);
+                ocelot_status_t bst = bytes_fn(&enc->v2_cfg, eff_thr, &need_bytes);
                 if (bst != OCELOT_OK) {
                     ret_code = (int64_t)bst;
                 } else if (!scratch) {
-                    ret_code = allow_need_scratch ? -(int64_t)num_threads : (int64_t)OCELOT_BAD_STATE;
+                    ret_code = allow_need_scratch ? -(int64_t)eff_thr : (int64_t)OCELOT_BAD_STATE;
                 } else if (scratch_monitor_acquire(scratch, 1) != 0) {
                     ret_code = (int64_t)OCELOT_BAD_STATE;
                 } else {
                     if (atomic_load_explicit(&scratch->closed, memory_order_relaxed) || !scratch->arena_ptr) {
-                        ret_code = allow_need_scratch ? -(int64_t)num_threads : (int64_t)OCELOT_BAD_STATE;
+                        ret_code = allow_need_scratch ? -(int64_t)eff_thr : (int64_t)OCELOT_BAD_STATE;
                     } else if (allow_need_scratch &&
-                               (scratch->arena_bytes < need_bytes || scratch->max_threads < num_threads)) {
-                        ret_code = -(int64_t)num_threads;
-                    } else if (scratch->arena_bytes < need_bytes) {
+                               (scratch->arena_bytes < need_bytes || scratch->max_threads < eff_thr)) {
+                        ret_code = -(int64_t)eff_thr;
+                    } else if (scratch->arena_bytes < need_bytes || scratch->max_threads < eff_thr) {
                         ret_code = (int64_t)OCELOT_BUFFER_TOO_SMALL;
                     } else {
                         ret_code = (int64_t)mt_fn(
                             (ocelot_v2_encoder_t *)enc->handle,
                             ptr,
                             key_count,
-                            num_threads,
+                            eff_thr,
                             ocelot_py_mt_dispatch,
                             (void *)scratch,
                             scratch->arena_ptr,
@@ -4414,8 +4424,8 @@ static PyObject *py_dec_ingest_local_batch_mt_fast(PyObject *self, PyObject *con
                         ret_code = (int64_t)OCELOT_BAD_STATE;
                     } else if (unit_bytes > 0u && aux > SIZE_MAX / unit_bytes) {
                         ret_code = (int64_t)OCELOT_INVALID_SIZE;
-                    } else if (num_threads > 1u && scratch->arena_bytes < unit_bytes * aux) {
-                        /* R4-P2-10: Explicit WithScratch validates bytes sufficiency (overflow threads execute on caller) */
+                    } else if (num_threads > 1u && (scratch->arena_bytes < unit_bytes * aux || scratch->max_threads < req_thr)) {
+                        /* R5-P2-12: Explicit receiver WithScratch enforces both byte and worker-thread capacity */
                         ret_code = (int64_t)OCELOT_BUFFER_TOO_SMALL;
                     } else if (key_count <= 1u || num_threads <= 1u) {
                         ret_code = (int64_t)st_fn((ocelot_decoder_t *)dec->handle, key_count > 0u ? ptr : NULL, key_count);

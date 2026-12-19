@@ -1150,7 +1150,7 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 		t.Fatal("expected go_t5c_callback_panic to propagate after C cleanup")
 	}
 
-	// Malformed candidate prefix must be rejected with INVALID_INPUT
+	// Malformed candidate prefix must be rejected with BAD_STATE (R5-P1-06)
 	if err := decC.Reset(nil); err != nil {
 		t.Fatalf("Reset(nil) after panic: %v", err)
 	}
@@ -1163,7 +1163,7 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 		t.Fatalf("IngestLocalBatch: %v", err)
 	}
 	_, err = decC.ProcessFrame(f1c)
-	assertStatusCode(t, err, ocelot.StatusInvalidInput)
+	assertStatusCode(t, err, ocelot.StatusBadState)
 }
 
 func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
@@ -1308,18 +1308,23 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, errPF := decT.ProcessFrame(fT)
-	assertStatusCode(t, errPF, ocelot.StatusInvalidInput)
+	assertStatusCode(t, errPF, ocelot.StatusBadState)
 	_, _, errDC = decT.DiffCounts()
 	assertStatusCode(t, errDC, ocelot.StatusBadState)
 
-	// Explicit Reset(nil), Reset(&cfg), and SetLookup replacement callback owner retirement observation (R2-P2-19)
-	var retired atomic.Int32
-	installTracked := func() {
+	// R5-P2-13: Track each callback individually so retirement of #0..#3 and liveness of active replacement #4 are proven independently!
+	var retiredEach [5]atomic.Bool
+	var liveInvoked4 atomic.Int32
+	installTrackedAt := func(slot int) {
 		token := new([64]byte)
-		token[0] = 1
-		runtime.SetFinalizer(token, func(*[64]byte) { retired.Add(1) })
-		if err := decT.SetLookup(func(uint64) [][]byte {
+		token[0] = byte(slot + 1)
+		runtime.SetFinalizer(token, func(*[64]byte) { retiredEach[slot].Store(true) })
+		if err := decT.SetLookup(func(h0 uint64) [][]byte {
 			runtime.KeepAlive(token)
+			if slot == 4 {
+				liveInvoked4.Add(1)
+				return [][]byte{mk32(h0, 9, 8, 7)}
+			}
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -1328,37 +1333,71 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 	if err := decT.Reset(nil); err != nil {
 		t.Fatal(err)
 	}
-	installTracked()
+	installTrackedAt(0)
 	if err := decT.SetLookup(nil); err != nil {
 		t.Fatal(err)
 	}
-	installTracked()
+	installTrackedAt(1)
 	if err := decT.Reset(nil); err != nil {
 		t.Fatal(err)
 	}
-	installTracked()
+	installTrackedAt(2)
 	if err := decT.Reset(&t5cCfg); err != nil {
 		t.Fatal(err)
 	}
-	// R4-P2-12: Direct non-null -> non-null SetLookup replacement MUST retire replaced owner immediately
-	installTracked()
-	installTracked()
-	for tries := 0; tries < 20 && retired.Load() < 4; tries++ {
+	// Direct non-null (#3) -> non-null (#4) SetLookup replacement MUST retire #3 while #4 stays live and callable!
+	installTrackedAt(3)
+	installTrackedAt(4)
+	for tries := 0; tries < 30; tries++ {
 		runtime.GC()
+		if retiredEach[0].Load() && retiredEach[1].Load() && retiredEach[2].Load() && retiredEach[3].Load() {
+			break
+		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	if retired.Load() < 4 {
-		t.Fatalf("expected direct non-null replaced callback retired while replacement stays active, got %d", retired.Load())
+	for s := 0; s < 4; s++ {
+		if !retiredEach[s].Load() {
+			t.Fatalf("expected replaced/reset callback #%d retired by GC", s)
+		}
+	}
+	if retiredEach[4].Load() {
+		t.Fatalf("active replacement callback #4 retired prematurely while still registered")
+	}
+	// Prove replacement callback #4 is genuinely live and invoked during ProcessFrame
+	encLive, err := ocelot.NewV2Encoder(t5cCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := encLive.IngestBatch(mk32(0x4444555566667777, 1, 2, 3)); err != nil {
+		encLive.Close()
+		t.Fatal(err)
+	}
+	fLive, err := encLive.EmitFlight1(ocelot.V2TierAuto)
+	encLive.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decT.IngestLocalBatch(mk32(0x4444555566667777, 9, 8, 7)); err != nil {
+		t.Fatalf("IngestLocalBatch for replacement callback #4: %v", err)
+	}
+	if _, err := decT.ProcessFrame(fLive); err != nil {
+		t.Fatalf("ProcessFrame with active replacement callback #4 failed: %v", err)
+	}
+	if nr, nl, err := decT.DiffCounts(); err != nil || nr != 1 || nl != 1 {
+		t.Fatalf("unexpected DiffCounts after replacement callback #4: nr=%d nl=%d err=%v", nr, nl, err)
+	}
+	if liveInvoked4.Load() == 0 || retiredEach[4].Load() {
+		t.Fatalf("expected replacement callback #4 invoked and still live (invoked=%d retired=%v)", liveInvoked4.Load(), retiredEach[4].Load())
 	}
 	if err := decT.SetLookup(nil); err != nil {
 		t.Fatal(err)
 	}
-	for tries := 0; tries < 20 && retired.Load() < 5; tries++ {
+	for tries := 0; tries < 30 && !retiredEach[4].Load(); tries++ {
 		runtime.GC()
 		time.Sleep(2 * time.Millisecond)
 	}
-	if retired.Load() < 5 {
-		t.Fatalf("expected all 5 replaced/reset callbacks retired by GC, got %d", retired.Load())
+	if !retiredEach[4].Load() {
+		t.Fatalf("expected deregistered callback #4 retired by GC after SetLookup(nil)")
 	}
 
 	// Excessive 100,000-record slice bounded to <= 8 inspections in O(1) (R2-P2-18)

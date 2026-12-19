@@ -393,7 +393,7 @@ fn ocelot_v2_all_profiles_and_lookup_callback() {
             let mut outcome = dec.process_frame(&f1).unwrap();
             let mut rounds = 0usize;
             while let V2ProcessOutcome::NeedMore(req) = outcome {
-                assert!(req.len() == 16 || req.len() == 32);
+                assert_eq!(req.len(), 16);
                 let f2 = enc.respond(&req).unwrap();
                 outcome = dec.process_frame(&f2).unwrap();
                 rounds += 1;
@@ -562,7 +562,7 @@ fn v2_r2_version_callback_reset_empty_and_collision_hardening() {
     dec.ingest_local_batch(&loc_blob).unwrap();
     assert!(dec.process_frame(&f1).is_err());
 
-    // Malformed candidate prefix must return OCELOT_INVALID_INPUT
+    // Malformed candidate prefix must return OCELOT_BAD_STATE (R5-P1-06)
     dec.reset(Some(t5c_cfg)).unwrap();
     dec.set_lookup(|h0| vec![{
         let mut b = [0u8; 32];
@@ -571,7 +571,7 @@ fn v2_r2_version_callback_reset_empty_and_collision_hardening() {
     }])
     .unwrap();
     dec.ingest_local_batch(&loc_blob).unwrap();
-    assert_eq!(dec.process_frame(&f1).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_INPUT);
+    assert_eq!(dec.process_frame(&f1).unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
 }
 
 
@@ -643,7 +643,7 @@ fn v2_r3_lifecycle_retirement_excessive_traits_and_additive_apis() {
         b
     }])
     .unwrap();
-    assert_eq!(dec.process_frame(&f1).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_INPUT);
+    assert_eq!(dec.process_frame(&f1).unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
     assert_eq!(dec.diff_counts().unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
 
     // 2. R2-P2-19: Failed reset MUST preserve installed callback; replacement, clear_lookup, reset(None), reset(Some) retire owners!

@@ -1798,7 +1798,7 @@ func (d *Decoder) IngestLocalBatchMTWithScratch(keys []byte, numThreads uint32, 
 		if err != nil {
 			return err
 		}
-		if sst.arenaBytes < need {
+		if sst.arenaBytes < need || sst.maxThreads < reqThreads {
 			return StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
 		}
 	}

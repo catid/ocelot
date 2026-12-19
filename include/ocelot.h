@@ -366,10 +366,11 @@ OCELOT_API ocelot_status_t ocelot_decoder_try_packet0(
     ocelot_decoder_t *decoder);
 
 /*
- * Execute up to `pop_budget` bounded candidate-peel / conservative-recovery work units.
- * Returns `OCELOT_MORE_WORK` when `pop_budget` is reached with queued or paused work remaining;
- * pass `UINT32_MAX` to drain the current frame to a quiescent status (`OCELOT_OK`, `OCELOT_NEED_MORE`,
- * `OCELOT_CORRUPT`, `OCELOT_CAPACITY`, `OCELOT_STALLED`, or `OCELOT_EXHAUSTED`).
+ * Execute up to `pop_budget` bounded coded-cell queue pops / conservative-recovery work units
+ * (`pop_budget == 0` performs zero queue pops). Returns `OCELOT_MORE_WORK` when `pop_budget` is
+ * reached with queued pops or paused recovery remaining; pass `UINT32_MAX` to drain the current
+ * frame to a quiescent status (`OCELOT_OK`, `OCELOT_NEED_MORE`, `OCELOT_CORRUPT`, `OCELOT_CAPACITY`,
+ * `OCELOT_STALLED`, or `OCELOT_EXHAUSTED`).
  */
 OCELOT_API ocelot_status_t ocelot_decoder_step_peel(
     ocelot_decoder_t *decoder,
@@ -445,17 +446,21 @@ typedef enum ocelot_v2_profile_t OCELOT_ENUM_U32 {
     /* 8B keys: Short-Label Pooled-Band (GF(2^8) Stage-1 RS + GF(2)/GF(4) band + GF(2^48) cubic + Mod-4 Sign + DualVtc) */
     OCELOT_V2_PROFILE_SLPB8        = 0x03,
     /* 8B keys: 46b locator + 18b directional payload + 16B GF(2^64) (S_1, S_3) cancelled-pair healer
-     * (conditional on full combined [Ribbon ; 24-row Vandermonde] rank: scalar nullity <= 24 or 18-bit F_2
-     * nullity <= 80; wide n_r > 23 span-dependent cancelled pairs require visible nullity <= 11 and
-     * dependency weight <= 12 or >= n_r - 12, covering 100% of n_r <= 25; fails closed with 0 mutation outside). */
+     * (conditional on ribbon nullity nu <= 24 with rank(V*N) == nu, or expanded 18-bit F_2 rank 18*nu for
+     * d <= 1024, 0 < R_send <= 10800, 0 < nu <= 80; wide n_r > 23 span-dependent cancelled pairs require
+     * H_send == 24, 0 < R_send <= 10800, n_r <= 1024, visible ribbon nullity k <= 11, full 12x(k+1) Frobenius
+     * column rank, exhaustive 2^k cosets at k <= 8 or base + k basis toggles at k = 9..11 for direct/complement
+     * weight <= 11, and first-min(64, n_r) 1-flip weight-12/(n_r-12) probing on cosets < 16; fails closed outside). */
     OCELOT_V2_PROFILE_T3_INDEXED46 = 0x04,
     /* 32B keys: Feistel-whitened Stage-A SLPB-8 + cyclic W<=127 folded 24B payload band + 128b+32b+count full-key DualVtc
-     * (conditional on full combined scalar [Ribbon ; 24-row Vandermonde] rank nullity <= 24; fails closed outside). */
+     * (conditional on ribbon nullity nu <= 24 and full projected Vandermonde rank rank(V*N) == nu; fails closed outside). */
     OCELOT_V2_PROFILE_T5A_CYCLIC32 = 0x05,
     /* 32B keys: Stage-A SLPB-8 + cold-DB full-key lookup peel + directional A\\B 32B band + 96B F_{2^192} (S_1, S_3, H_1, H_3)
-     * Subcase A/B/C prefix-collision anchor (conditional on Stage-B rank nullity <= 24, non-vanishing aggregate anchor
-     * (S_1, S_3) != (0, 0) on even-multiplicity (0..2, 0..8) single-bucket collisions, and active residue-pure non-vanishing
-     * MDS row rank rank(B_act) < rank([B_act | b_act(h_0)]) for m_vis > 23; fails closed with 0 mutation outside). */
+     * Subcase A/B/C prefix-collision anchor (conditional on Stage-B ribbon nullity nu <= 24 with rank(V*N) == nu,
+     * non-vanishing aggregate anchor (S_1, S_3) != (0, 0) on even-multiplicity (0..2, 0..8) single-bucket collisions,
+     * and — for wide m_vis > 23 zero-heavy 191-plane hidden-h_0 extraction when not resolved by a nonzero cubic anchor —
+     * both full visible binary ribbon column rank rank(B_vis) == m_vis and surviving active-row rank increase
+     * rank(B_act) < rank([B_act | b_act(h_0)]); fails closed with 0 output mutation outside). */
     OCELOT_V2_PROFILE_T5C_LOOKUP32 = 0x07,
 
     OCELOT_V2_PROFILE_PADDING      = 0x7fffffff
@@ -497,7 +502,9 @@ typedef struct ocelot_v2_decoder_t ocelot_v2_decoder_t;
  * Writes up to `max_matches` distinct local 32-byte keys whose leading 64-bit
  * little-endian word equals `h0_header64` into `out_keys32`, and returns the
  * number of matches written (`<= max_matches`). Returning `OCELOT_V2_LOOKUP_ERROR`
- * aborts reconciliation fail-closed with `OCELOT_BAD_STATE`; other counts
+ * or any malformed candidate (wrong leading `h0_header64` prefix or duplicate 32-byte
+ * key within the returned batch) immediately aborts reconciliation fail-closed with
+ * `OCELOT_BAD_STATE` (`0` retries, `0` caller-output mutation); valid counts
  * `> max_matches` are clamped to `max_matches`.
  * Invoked synchronously during `ocelot_v2_decoder_process_frame`; re-entering the
  * same decoder handle from inside the callback is rejected with `OCELOT_BAD_STATE`.
@@ -547,7 +554,7 @@ typedef struct ocelot_v2_wire_req_t {
     uint8_t  profile_id;              /* 4:      Serialized profile identifier */
     uint8_t  req_flags;               /* 5:      OCELOT_V2_REQ_FLAG_* (bit0=need_10k, bit1=jr_irs, bit2=stage_a_band, bit3=stage_b_band) */
     uint16_t aux_u16;                 /* 6..7:   Requested n_cube, H_rows, or packed (nc_sa & 0x3F) | (H_sb << 6) */
-    uint32_t req_param_u32;           /* 8..11:  Requested R_band, packed (R_sa & 0xFFF) | (R_sb << 12), or 0 for 10K escalation */
+    uint32_t req_param_u32;           /* 8..11:  Requested R_band, packed (R_sa & 0xFFF) | (R_sb << 12), or NEED_10K max_diff budget (configured decoder max_diff e.g. 1000..10000; 0 selects full 10000) */
     uint32_t req_mac32;               /* 12..15: Exporter-keyed AES request authentication tag */
     uint16_t r_e[8];                  /* 16..31: Reserved / zero-initialized in-memory padding for 32 B C99 ABI layout (never on 16 B OR20 wire) */
 } ocelot_v2_wire_req_t;
@@ -741,7 +748,11 @@ OCELOT_API ocelot_status_t ocelot_decoder_set_peel_gate(
     ocelot_decoder_t *decoder,
     uint32_t threshold_x100);
 
-/* Gated streaming peel step (bypasses suppression on any gap or `force_final_peel != 0`). */
+/* Gated streaming peel step (bypasses suppression on any gap, full receipt, or `force_final_peel != 0`).
+ * `pop_budget` uses the same coded-cell queue-pop / recovery-step units as `ocelot_decoder_step_peel`:
+ * `pop_budget == 0` performs non-committing definitive corruption checks only, whereas `pop_budget > 0`
+ * authorizes Packet-0 PinSketch algebraic insertion (0 queue pops) and threads remaining `pop_budget`
+ * into nested residual cell-queue peeling, returning `OCELOT_MORE_WORK` when queued or paused work remains. */
 OCELOT_API ocelot_status_t ocelot_decoder_step_peel_gated(
     ocelot_decoder_t *decoder,
     uint32_t pop_budget,

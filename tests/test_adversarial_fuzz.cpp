@@ -1561,7 +1561,7 @@ static void run_v2_soundness_worker(
             if (cb_fault >= 1u && cb_fault <= 3u) {
                 FCHECK(db.invoked_count > 0ULL);
                 if (cb_fault == 1u) {
-                    FCHECK(st == OCELOT_INVALID_INPUT);
+                    FCHECK(st == OCELOT_BAD_STATE && db.invoked_count == 1ULL);
                 } else if (cb_fault == 2u) {
                     FCHECK(st == OCELOT_MISSING_KEY);
                 } else {

@@ -87,7 +87,7 @@ func ocelotGoV2LookupTrampoline(handleID C.uintptr_t, h0 C.uint64_t, outKeys32 u
 			for i := range dst {
 				dst[i] = 0
 			}
-			op.badCandErr = StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
+			op.badCandErr = StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 			completed = true
 			return C.OCELOT_V2_LOOKUP_ERROR
 		}
@@ -98,7 +98,7 @@ func ocelotGoV2LookupTrampoline(handleID C.uintptr_t, h0 C.uint64_t, outKeys32 u
 				for i := range dst {
 					dst[i] = 0
 				}
-				op.badCandErr = StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
+				op.badCandErr = StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 				completed = true
 				return C.OCELOT_V2_LOOKUP_ERROR
 			}

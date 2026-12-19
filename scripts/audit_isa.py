@@ -573,18 +573,33 @@ def _step_x86_stack_alias_insn(
     return cur
 
 
+def _is_x86_alignment_padding_insn(ins: Tuple[int, str, str, str, str, str]) -> bool:
+    mnem, code = ins[1].lower(), " ".join(ins[2].lower().split())
+    if mnem in ("nop", "nopl", "nopw", "int3", "data16"):
+        return True
+    if mnem in ("cs", "ds") and "nop" in code:
+        return True
+    if code in ("xchg %ax,%ax", "xchg %ax, %ax", "xchgw %ax,%ax", "xchgw %ax, %ax"):
+        return True
+    return False
+
+
 def _compute_x86_stack_alias_at_insns(
     insns: Sequence[Tuple[int, str, str, str, str, str]],
     has_rbp_frame: bool,
 ) -> List[Dict[str, Tuple[str, int]]]:
     """CFG-aware monotone dataflow tracker for fixed-offset stack-derived GPR aliases (%rsp/%rbp -> %rN).
-    Never leaks dead aliases across unconditional jmp/ret/ud2 non-fallthrough boundaries (R3-P2-02)."""
+    Never leaks dead aliases across unconditional jmp/ret/ud2 non-fallthrough boundaries (R3-P2-02),
+    skips unreachable alignment padding (R4-P1-02), and connects unresolved intra-function indirect
+    jumps to post-barrier non-padding indirect target blocks (R5-P1-02)."""
     n_ins = len(insns)
     if n_ins == 0:
         return []
     addr_to_idx = {ins[0]: idx for idx, ins in enumerate(insns)}
     succs: List[List[int]] = [[] for _ in range(n_ins)]
     preds: List[List[int]] = [[] for _ in range(n_ins)]
+    barrier_idxs: List[int] = []
+    indirect_jmp_idxs: List[int] = []
     for i, ins in enumerate(insns):
         mnem, raw_code = ins[1].lower(), ins[3]
         uncond_jmp = False
@@ -599,9 +614,39 @@ def _compute_x86_stack_alias_at_insns(
                     uncond_jmp = True
             elif mnem in ("jmp", "jmpq"):
                 uncond_jmp = True
-        if mnem not in ("ret", "retq", "ud2", "hlt") and not uncond_jmp and (i + 1) < n_ins:
+                if "@plt" not in raw_code.lower():
+                    indirect_jmp_idxs.append(i)
+        if mnem in ("ret", "retq", "ud2", "hlt") or uncond_jmp:
+            barrier_idxs.append(i)
+        elif (i + 1) < n_ins:
             succs[i].append(i + 1)
             preds[i + 1].append(i)
+
+    if indirect_jmp_idxs:
+        # R5-P1-02: Identify blocks unreachable via direct branches alone (ignoring fall-through from
+        # unreachable NOP sleds!) and connect intra-function indirect jumps to every post-barrier
+        # non-padding indirect target leader!
+        direct_reach: Set[int] = {0}
+        dq: List[int] = [0]
+        while dq:
+            cur_d = dq.pop()
+            for nxt_d in succs[cur_d]:
+                if nxt_d not in direct_reach:
+                    direct_reach.add(nxt_d)
+                    dq.append(nxt_d)
+        indirect_leaders: List[int] = []
+        for b in barrier_idxs:
+            k = b + 1
+            while k < n_ins and _is_x86_alignment_padding_insn(insns[k]):
+                k += 1
+            if k < n_ins and k not in direct_reach and not _is_x86_alignment_padding_insn(insns[k]):
+                if k not in indirect_leaders:
+                    indirect_leaders.append(k)
+        for u in indirect_jmp_idxs:
+            for k in indirect_leaders:
+                if k != u and k not in succs[u]:
+                    succs[u].append(k)
+                    preds[k].append(u)
 
     # R4-P1-02: Seed strictly from function entry (idx 0) so unreachable alignment padding
     # following an unconditional jmp never participates in loop-header alias merges!
@@ -1300,50 +1345,197 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
                 loop_callees.add(v)
                 st_c.append(v)
 
+    def _arm64_scalar_reg_width(reg_tok: str) -> int:
+        rtk = reg_tok.strip().lower()
+        if rtk.startswith("q") and rtk[1:].isdigit():
+            return 16
+        if rtk in ("xzr", "sp") or ((rtk.startswith("x") or rtk.startswith("d")) and rtk[1:].isdigit()):
+            return 8
+        if rtk == "wzr" or ((rtk.startswith("w") or rtk.startswith("s")) and rtk[1:].isdigit()):
+            return 4
+        if rtk.startswith("h") and rtk[1:].isdigit():
+            return 2
+        if rtk.startswith("b") and rtk[1:].isdigit():
+            return 1
+        return 8
+
+    def _arm64_mem_transfer_width(norm_ins: str) -> int:
+        # R5-P1-03: Parse strictly before '[' so base/index address registers (e.g. x8 in [x8, #0xf8]) are NEVER counted!
+        pre_mem = norm_ins.split("[", 1)[0].strip()
+        if not pre_mem:
+            return 8
+        parts = pre_mem.split(None, 1)
+        mn0 = parts[0]
+        ops_str = parts[1].strip() if len(parts) > 1 else ""
+        if mn0 == "ldpsw":
+            return 8
+        if mn0 in ("ldp", "stp", "ldnp", "stnp"):
+            dregs = [p.strip() for p in ops_str.split(",") if p.strip()]
+            if len(dregs) >= 2:
+                return _arm64_scalar_reg_width(dregs[0]) + _arm64_scalar_reg_width(dregs[1])
+            return 8
+        if mn0.startswith(("ld1", "st1", "ld2", "st2", "ld3", "st3", "ld4", "st4")):
+            arrs = re.findall(r"\bv[0-9]+\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d)\b", pre_mem)
+            if arrs:
+                arr_bytes = {
+                    "16b": 16, "8h": 16, "4s": 16, "2d": 16, "1q": 16,
+                    "8b": 8, "4h": 8, "2s": 8, "1d": 8, "d": 8,
+                    "s": 4, "h": 2, "b": 1,
+                }
+                return sum(arr_bytes[a] for a in arrs)
+            return 16
+        if mn0 in ("ldrb", "ldrsb", "ldarb", "ldurb", "ldursb", "ldtrb", "ldtrsb", "strb", "stlrb", "sturb", "sttrb"):
+            return 1
+        if mn0 in ("ldrh", "ldrsh", "ldarh", "ldurh", "ldursh", "ldtrh", "ldtrsh", "strh", "stlrh", "sturh", "sttrh"):
+            return 2
+        if mn0 in ("ldrsw", "ldursw", "ldtrsw"):
+            return 4
+        dregs = [p.strip() for p in ops_str.split(",") if p.strip()]
+        if dregs:
+            return _arm64_scalar_reg_width(dregs[0])
+        return 8
+
+    def _step_arm64_reg_off(
+        cur_in: Dict[str, Tuple[str, int, int]],
+        norm_ins: str,
+    ) -> Dict[str, Tuple[str, int, int]]:
+        cur = dict(cur_in)
+        ma = ARM_ADD_SUB_IMM_ALIAS_RE.match(norm_ins)
+        if ma:
+            op, dst, src, imm_s, sh_s = ma.groups()
+            imm = int(imm_s, 0) << (int(sh_s, 0) if sh_s else 0)
+            if dst != "sp":
+                if src in cur:
+                    rtag, cur_off, anc = cur[src]
+                    noff = cur_off + (imm if op == "add" else -imm)
+                    nanc = noff if src in ("sp", "x29", "fp") else anc
+                    cur[dst] = (rtag, noff, nanc)
+                else:
+                    cur.pop(dst, None)
+            return cur
+        mm = ARM_MOV_ALIAS_RE.match(norm_ins)
+        if mm:
+            dst, src = mm.groups()
+            if src in cur:
+                cur[dst] = cur[src]
+            else:
+                cur.pop(dst, None)
+            return cur
+        m_post = re.search(r"\[(x[0-9]+)\],\s*([^,\s]+)$", norm_ins)
+        if m_post:
+            breg, post_op = m_post.group(1), m_post.group(2).strip()
+            m_pimm = re.match(r"^#(-?0x[0-9a-f]+|-?\d+)$", post_op)
+            if breg in cur and m_pimm:
+                rt, boff, anc = cur[breg]
+                cur[breg] = (rt, boff + int(m_pimm.group(1), 0), anc)
+            else:
+                cur.pop(breg, None)
+        else:
+            m_pre = re.search(r"\[(x[0-9]+),\s*#(-?0x[0-9a-f]+|-?\d+)\]!$", norm_ins)
+            if m_pre:
+                breg, pimm_s = m_pre.group(1), m_pre.group(2)
+                if breg in cur:
+                    rt, boff, anc = cur[breg]
+                    cur[breg] = (rt, boff + int(pimm_s, 0), anc)
+                else:
+                    cur.pop(breg, None)
+        toks = norm_ins.split(None, 1)
+        if len(toks) == 2 and toks[0] in ("bl", "blr"):
+            for cs in [f"x{i}" for i in range(18)]:
+                cur.pop(cs, None)
+        elif len(toks) == 2 and not toks[0].startswith(("str", "stp", "stur", "stnp", "stlr", "sttr", "st1", "st2", "st3", "st4")) and toks[0] not in ("cmp", "cmn", "tst", "cbz", "cbnz", "tbz", "tbnz"):
+            pre_b = toks[1].split("[", 1)[0]
+            ops = [p.strip() for p in pre_b.split(",") if p.strip()]
+            if ops:
+                clob_ops = ops[:2] if toks[0] in ("ldp", "ldnp", "ldpsw") else ops[:1]
+                for op0 in clob_ops:
+                    if op0.startswith("w") and op0[1:].isdigit():
+                        cur.pop("x" + op0[1:], None)
+                    elif op0.startswith("x") and op0[1:].isdigit():
+                        cur.pop(op0, None)
+        return cur
+
+    def _compute_arm64_reg_off_at_insns(
+        ins_list: Sequence[Tuple[int, str, str, str]]
+    ) -> List[Dict[str, Tuple[str, int, int]]]:
+        n = len(ins_list)
+        if n == 0:
+            return []
+        a2i = {ins[0]: i for i, ins in enumerate(ins_list)}
+        succs: List[List[int]] = [[] for _ in range(n)]
+        for i, (_a, norm_i, _rb, _or) in enumerate(ins_list):
+            uncond = False
+            mbr = ARM_BRANCH_REL_RE.match(norm_i)
+            if mbr:
+                ti = a2i.get(int(mbr.group(1), 16))
+                if ti is not None:
+                    succs[i].append(ti)
+                if norm_i.startswith("b ") or norm_i.startswith("b\t"):
+                    uncond = True
+            elif norm_i == "ret" or norm_i.startswith(("ret ", "br ")):
+                uncond = True
+            if not uncond and (i + 1) < n:
+                succs[i].append(i + 1)
+        init_map: Dict[str, Tuple[str, int, int]] = {"sp": ("sp", 0, 0), "x29": ("fp", 0, 0), "fp": ("fp", 0, 0)}
+        in_maps: List[Optional[Dict[str, Tuple[str, int, int]]]] = [None] * n
+        in_maps[0] = dict(init_map)
+        wl = [0]
+        while wl:
+            u = wl.pop()
+            cin = in_maps[u]
+            if cin is None:
+                continue
+            cout = _step_arm64_reg_off(cin, ins_list[u][1])
+            for v in succs[u]:
+                pv = in_maps[v]
+                if pv is None:
+                    in_maps[v] = dict(cout)
+                    wl.append(v)
+                else:
+                    merged = {k: val for k, val in pv.items() if cout.get(k) == val}
+                    if merged != pv:
+                        in_maps[v] = merged
+                        wl.append(v)
+        return [dict(m) if m is not None else {} for m in in_maps]
+
     spills: List[Tuple[str, str]] = []
     explicit_scratch_ops = 0
     for fn, ins in funcs:
         if not ins or ARM_ELF_MAPPING_SYM_RE.match(fn):
             continue
-        reg_off: Dict[str, Tuple[str, int, int]] = {"sp": ("sp", 0, 0), "x29": ("fp", 0, 0), "fp": ("fp", 0, 0)}
-        # Track per-(root, base_anchor) contiguous array spans vs isolated single-slot alias spills
+        reg_off_at = _compute_arm64_reg_off_at_insns(ins)
+        # Track per-(root, base_anchor) contiguous 16B-adjacent array spans & proven scratch byte intervals (R5-P1-03)
         store_by_slot: Dict[Tuple[str, int], List[Tuple[int, int, str]]] = {}
         load_by_slot: Dict[Tuple[str, int], List[Tuple[int, int, str]]] = {}
         slots_by_anchor: Dict[Tuple[str, int], Set[int]] = {}
-        dynamic_idx_anchors: Set[Tuple[str, int]] = set()
         gpr_or_struct_ranges: List[Tuple[str, int, int]] = []
 
         for idx, (_a, norm, _raw_b, orig) in enumerate(ins):
-            ma = ARM_ADD_SUB_IMM_ALIAS_RE.match(norm)
-            if ma:
-                op, dst, src, imm_s, sh_s = ma.groups()
-                imm = int(imm_s, 0) << (int(sh_s, 0) if sh_s else 0)
-                if dst != "sp":
-                    if src in reg_off:
-                        rtag, cur_off, anc = reg_off[src]
-                        noff = cur_off + (imm if op == "add" else -imm)
-                        nanc = noff if src in ("sp", "x29", "fp") else anc
-                        reg_off[dst] = (rtag, noff, nanc)
-                    else:
-                        reg_off.pop(dst, None)
-                continue
-            mm = ARM_MOV_ALIAS_RE.match(norm)
-            if mm:
-                dst, src = mm.groups()
-                if src in reg_off:
-                    reg_off[dst] = reg_off[src]
-                else:
-                    reg_off.pop(dst, None)
+            reg_off = reg_off_at[idx]
+            if ARM_ADD_SUB_IMM_ALIAS_RE.match(norm) or ARM_MOV_ALIAS_RE.match(norm):
                 continue
 
-            # Post-indexed vector access `[xAlias], #imm` -> explicit array stream
-            if re.match(r"^(?:str|ldr|stp|ldp|st[1-4]|ld[1-4])\b.*\[x[0-9]+\],", norm):
-                m_b = re.search(r"\[(x[0-9]+)\],", norm)
-                if m_b and m_b.group(1) in reg_off:
-                    rt, _, anc = reg_off[m_b.group(1)]
-                    dynamic_idx_anchors.add((rt, anc))
+            # Post-indexed `[xBase], #imm` / `[xBase], xIdx` -> record ONLY the proven accessed byte span `[boff, boff + width)`!
+            m_post = re.search(r"\[(x[0-9]+)\],\s*([^,\s]+)$", norm)
+            if m_post:
+                breg = m_post.group(1)
+                if breg not in ("sp", "x29", "fp") and breg in reg_off:
+                    rt, boff, _anc = reg_off[breg]
+                    width = _arm64_mem_transfer_width(norm)
+                    gpr_or_struct_ranges.append((rt, boff, boff + width))
                     explicit_scratch_ops += 1
-                    reg_off.pop(m_b.group(1), None)
+                continue
+
+            # Pre-indexed `[xBase, #imm]!` -> record ONLY the proven accessed byte span `[boff + imm, boff + imm + width)`!
+            m_pre = re.search(r"\[(x[0-9]+),\s*#(-?0x[0-9a-f]+|-?\d+)\]!$", norm)
+            if m_pre:
+                breg, pimm_s = m_pre.group(1), m_pre.group(2)
+                if breg not in ("sp", "x29", "fp") and breg in reg_off:
+                    rt, boff, _anc = reg_off[breg]
+                    acc_off = boff + int(pimm_s, 0)
+                    width = _arm64_mem_transfer_width(norm)
+                    gpr_or_struct_ranges.append((rt, acc_off, acc_off + width))
+                    explicit_scratch_ops += 1
                 continue
 
             mq1 = ARM_Q_SINGLE_ALIAS_RE.match(norm)
@@ -1369,50 +1561,17 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
                     tgt_d.setdefault((rt, off + 16), []).append((idx, anc, orig))
                 continue
 
-            # R4-P1-03: Distinguish dynamic register-indexed addressing `[xBase, xIdx/wIdx...]` from
-            # constant-offset GPR/NEON-struct loads/stores `[xBase, #imm]` (which ONLY bridge their own byte span!).
+            # R5-P1-03: Constrain constant-offset GPR / scalar FP / NEON-struct exemptions strictly to proven byte spans!
             m_mem_op = re.search(r"\[(x[0-9]+)(?:,\s*([^\]]+))?\]", norm)
             if m_mem_op and m_mem_op.group(1) in reg_off and m_mem_op.group(1) not in ("sp", "x29", "fp"):
-                rt, boff, anc = reg_off[m_mem_op.group(1)]
+                rt, boff, _anc = reg_off[m_mem_op.group(1)]
                 disp_part = (m_mem_op.group(2) or "").strip()
-                if disp_part and not disp_part.startswith("#"):
-                    dynamic_idx_anchors.add((rt, anc))
+                m_imm = re.match(r"^#(-?0x[0-9a-f]+|-?\d+)$", disp_part) if disp_part else None
+                if disp_part == "" or m_imm is not None:
+                    acc_off = boff + (int(m_imm.group(1), 0) if m_imm else 0)
+                    width = _arm64_mem_transfer_width(norm)
+                    gpr_or_struct_ranges.append((rt, acc_off, acc_off + width))
                     explicit_scratch_ops += 1
-                else:
-                    m_imm = re.match(r"^#(-?0x[0-9a-f]+|-?\d+)$", disp_part) if disp_part else None
-                    if disp_part == "" or m_imm is not None:
-                        acc_off = boff + (int(m_imm.group(1), 0) if m_imm else 0)
-                        mn0 = norm.split()[0] if norm else ""
-                        if mn0 in ("ldp", "stp", "ldnp", "stnp"):
-                            width = 16 if re.search(r"\bx[0-9]+\s*,", norm) else 8
-                        elif mn0.startswith(("ld1", "st1", "ld2", "st2", "ld3", "st3", "ld4", "st4")):
-                            n_vecs = max(1, len(re.findall(r"\bv[0-9]+\.", norm)))
-                            width = 16 * n_vecs
-                        elif mn0.endswith("b"):
-                            width = 1
-                        elif mn0.endswith("h"):
-                            width = 2
-                        elif re.search(r"\bw[0-9]+\s*,", norm):
-                            width = 4
-                        else:
-                            width = 8
-                        gpr_or_struct_ranges.append((rt, acc_off, acc_off + width))
-                        explicit_scratch_ops += 1
-
-            toks = norm.split(None, 1)
-            if len(toks) == 2 and toks[0] in ("bl", "blr"):
-                for cs in [f"x{i}" for i in range(18)]:
-                    reg_off.pop(cs, None)
-            elif len(toks) == 2 and toks[0] not in ("str", "stp", "stur", "stnp", "strb", "strh", "cmp", "cmn", "tst", "cbz", "cbnz", "tbz", "tbnz"):
-                ops = [p.strip() for p in toks[1].split(",")]
-                if len(ops) >= 3 and toks[0] in ("add", "sub") and ops[1] in reg_off and ops[1] not in ("sp", "x29", "fp"):
-                    rt, _, anc = reg_off[ops[1]]
-                    dynamic_idx_anchors.add((rt, anc))
-                op0 = ops[0]
-                if op0.startswith("w") and op0[1:].isdigit():
-                    reg_off.pop("x" + op0[1:], None)
-                elif op0.startswith("x") and op0[1:].isdigit():
-                    reg_off.pop(op0, None)
 
         fn_loops = loops_by_fn[fn]
         regions: List[FrozenSet[int]] = list(fn_loops)
@@ -1428,11 +1587,10 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
             ld_entries = load_by_slot[sk]
             anc = st_entries[0][1]
             s_offs = slots_by_anchor.get((rt, anc), set())
-            # Multi-element (>= 2 x 16B = >= 32B) CONTIGUOUS 16B-adjacent C++ local array, dynamic index, or overlapping GPR/struct slot (R4-P1-03)
             overlaps_gpr_or_struct = any(
                 (r2 == rt and lo < off + 16 and off < hi) for (r2, lo, hi) in gpr_or_struct_ranges
             )
-            if (rt, anc) in dynamic_idx_anchors or ((off - 16) in s_offs or (off + 16) in s_offs) or overlaps_gpr_or_struct:
+            if ((off - 16) in s_offs or (off + 16) in s_offs) or overlaps_gpr_or_struct:
                 explicit_scratch_ops += len(st_entries) + len(ld_entries)
                 continue
             for lp in regions:
@@ -2157,6 +2315,161 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
             f"extra={sorted(got_syms - FROZEN_ALL_OCELOT_EXPORTS)}"
         )
     return len(got_syms), errors
+
+
+def parse_consumer_obj_nm_undef(nm_stdout: str) -> Tuple[Set[str], List[str]]:
+    """Extract normalized strong-undefined ('U') ocelot* imports from `nm -u <consumer.o>`,
+    rejecting weak ('w'/'v') or malformed ocelot* references (R5-P2-02)."""
+    strong_ocelot: Set[str] = set()
+    bad_entries: List[str] = []
+    for raw in nm_stdout.splitlines():
+        parts = raw.strip().split()
+        if len(parts) < 2:
+            continue
+        stype, rname = parts[-2], parts[-1]
+        base = rname.split("@", 1)[0]
+        if base.startswith("_ocelot"):
+            base = base[1:]
+        if not base.lower().startswith("ocelot"):
+            continue
+        if stype != "U":
+            bad_entries.append(f"{stype} {rname}")
+            continue
+        strong_ocelot.add(base)
+    return strong_ocelot, bad_entries
+
+
+def parse_consumer_elf_dynsym_imports(dynsym_stdout: str) -> Tuple[Dict[str, str], List[str]]:
+    """Extract strong GLOBAL DEFAULT UND `ocelot*` imports with exact `@OCELOT_1.0` / `@OCELOT_2.0`
+    version tags from `readelf --dyn-syms -W <consumer_exe>`, rejecting weak or unversioned imports (R5-P2-02)."""
+    ver_by_sym: Dict[str, str] = {}
+    bad_entries: List[str] = []
+    for line in dynsym_stdout.splitlines():
+        m = READELF_DYNSYM_RE.match(line)
+        if not m:
+            continue
+        _num_s, sym_type, bind, vis, ndx, rest = m.groups()
+        if ndx != "UND" or not rest.strip():
+            continue
+        raw_tok = rest.strip().split()[0]
+        base = raw_tok.split("@", 1)[0]
+        if not base.lower().startswith("ocelot"):
+            continue
+        if bind != "GLOBAL" or vis != "DEFAULT" or sym_type not in ("FUNC", "NOTYPE") or "@@" in raw_tok or "@" not in raw_tok:
+            bad_entries.append(f"{sym_type} {bind} {vis} {ndx} {raw_tok}")
+            continue
+        sym_name, vnode = raw_tok.split("@", 1)
+        if sym_name in ver_by_sym and ver_by_sym[sym_name] != vnode:
+            bad_entries.append(f"conflicting versions for {sym_name}: {ver_by_sym[sym_name]} vs {vnode}")
+            continue
+        ver_by_sym[sym_name] = vnode
+    return ver_by_sym, bad_entries
+
+
+def _parse_version_map_manifest(map_path: Path) -> Tuple[Dict[str, str], List[str]]:
+    """Parse independent `cmake/ocelot.map` symbol->version manifest for R5-P2-02 cross-verification."""
+    if not map_path.is_file():
+        return {}, [f"missing version script {map_path}"]
+    txt = re.sub(r"/\*.*?\*/", "", map_path.read_text(encoding="utf-8"), flags=re.S)
+    manifest: Dict[str, str] = {}
+    errs: List[str] = []
+    for m_blk in re.finditer(r"\b(OCELOT_[0-9]+\.[0-9]+)\s*\{([^}]*)\}", txt, re.S):
+        vnode, body = m_blk.group(1), m_blk.group(2)
+        g_sec = body.split("local:", 1)[0]
+        if "global:" in g_sec:
+            g_sec = g_sec.split("global:", 1)[1]
+        for tok in g_sec.split(";"):
+            s = tok.strip()
+            if not s:
+                continue
+            if "*" in s or s in manifest:
+                errs.append(f"{map_path}: invalid or duplicate map entry '{s}'")
+            else:
+                manifest[s] = vnode
+    return manifest, errs
+
+
+def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
+    """Enforce exact normalized 31-symbol OCELOT_1.0 and 59-symbol OCELOT_1.0+2.0 import sets
+    and linked ELF symbol versions on test_frozen_v1_consumer and test_c99_abi (R5-P2-02)."""
+    errs: List[str] = []
+    map_manifest, map_errs = _parse_version_map_manifest(source_dir / "cmake" / "ocelot.map")
+    errs.extend(map_errs)
+    if map_manifest and map_manifest != EXPECTED_SYMBOL_VERSIONS:
+        errs.append("cmake/ocelot.map manifest diverges from frozen EXPECTED_SYMBOL_VERSIONS")
+
+    exp_v1_vers = {s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_1_0_EXPORTS}
+    exp_all_vers = dict(EXPECTED_SYMBOL_VERSIONS)
+
+    nm_bin = (
+        shutil.which("nm")
+        or shutil.which("llvm-nm-20")
+        or shutil.which("llvm-nm")
+        or shutil.which("aarch64-linux-gnu-nm")
+    )
+    readelf_bin = (
+        shutil.which("readelf")
+        or shutil.which("llvm-readelf-20")
+        or shutil.which("llvm-readelf")
+        or shutil.which("aarch64-linux-gnu-readelf")
+    )
+    if not nm_bin:
+        return [f"{build_dir}: 'nm' tool not found for --check-consumer-imports"]
+
+    specs = (
+        (
+            "test_frozen_v1_consumer",
+            list(build_dir.glob("CMakeFiles/test_frozen_v1_consumer.dir/**/test_frozen_v1_consumer.c.o")),
+            build_dir / "test_frozen_v1_consumer",
+            FROZEN_OCELOT_1_0_EXPORTS,
+            exp_v1_vers,
+        ),
+        (
+            "test_c99_abi",
+            list(build_dir.glob("CMakeFiles/test_c99_abi.dir/**/test_c99_abi.c.o")),
+            build_dir / "test_c99_abi",
+            FROZEN_ALL_OCELOT_EXPORTS,
+            exp_all_vers,
+        ),
+    )
+
+    for label, obj_cands, exe_path, exp_set, exp_vers in specs:
+        if len(obj_cands) != 1 or not obj_cands[0].is_file():
+            errs.append(f"{build_dir}: expected unique {label}.c.o consumer object, found {obj_cands}")
+        else:
+            nm_out = subprocess.run([nm_bin, "-u", str(obj_cands[0])], check=True, capture_output=True, text=True).stdout
+            got_obj, bad_obj = parse_consumer_obj_nm_undef(nm_out)
+            if bad_obj:
+                errs.append(f"{obj_cands[0]}: forbidden weak/non-standard ocelot imports: {bad_obj}")
+            if got_obj != exp_set:
+                errs.append(
+                    f"{obj_cands[0]}: consumer object import set mismatch: "
+                    f"missing={sorted(exp_set - got_obj)}, extra={sorted(got_obj - exp_set)}"
+                )
+
+        if not exe_path.is_file():
+            errs.append(f"{exe_path}: consumer executable missing")
+        elif exe_path.read_bytes()[:4] == b"\x7fELF":
+            if not readelf_bin:
+                errs.append(f"{exe_path}: 'readelf' tool not found for ELF consumer version check")
+            else:
+                dyn_out = subprocess.run([readelf_bin, "--dyn-syms", "-W", str(exe_path)], check=True, capture_output=True, text=True).stdout
+                got_vers, bad_dyn = parse_consumer_elf_dynsym_imports(dyn_out)
+                if bad_dyn:
+                    errs.append(f"{exe_path}: forbidden weak/unversioned ELF ocelot imports: {bad_dyn}")
+                if got_vers != exp_vers:
+                    missing_k = sorted(set(exp_vers) - set(got_vers))
+                    extra_k = sorted(set(got_vers) - set(exp_vers))
+                    wrong_v = sorted(
+                        f"{k}: got @{got_vers[k]}, expected @{exp_vers[k]}"
+                        for k in (set(exp_vers) & set(got_vers))
+                        if got_vers[k] != exp_vers[k]
+                    )
+                    errs.append(
+                        f"{exe_path}: linked ELF consumer import/version mismatch: "
+                        f"missing={missing_k}, extra={extra_k}, wrong_version={wrong_v}"
+                    )
+    return errs
 
 
 # ============================================================================
@@ -3365,6 +3678,112 @@ def run_selftest() -> None:
     sp_ug4, _ = scan_arm64_stack_alias_q_spills(arm_unrelated_gpr_4)
     expect(len(sp_ug4) == 4, f"R4-P1-03: unrelated str x2,[x8,#0x80] suppressed {4 - len(sp_ug4)} of 4 Q-spills: {sp_ug4}")
 
+    # 10k. R5-P1-02: Indirect jump-table targets (with NOP alignment padding) establishing their own stack alias
+    #      MUST produce 2 detections each for YMM and ZMM under BOTH GNU and LLVM objdump!
+    ymm_ind_gnu = (
+        "0000000000000000 <avx2_switch_indirect>:\n"
+        "       0:\tff 24 f7\tjmpq *(%rdi,%rsi,8)\n"
+        "       3:\t66 90\txchg %ax,%ax\n"
+        "       5:\t48 8d 44 24 20\tleaq 0x20(%rsp),%rax\n"
+        "       a:\tc5 fd 7f 00\tvmovdqa %ymm0,(%rax)\n"
+        "       e:\tc5 f5 ef c1\tvpxor %ymm1,%ymm0,%ymm0\n"
+        "      12:\tc5 fd 6f 10\tvmovdqa (%rax),%ymm2\n"
+        "      16:\t75 f2\tjne a <avx2_switch_indirect+0xa>\n"
+        "      18:\tc3\tretq\n"
+    )
+    ymm_ind_llvm = (
+        "0000000000000000 <avx2_switch_indirect_llvm>:\n"
+        "       0: ff 24 f7\tjmpq\t*(%rdi,%rsi,8)\n"
+        "       3: 66 90\tnop\n"
+        "       5: 48 8d 44 24 20\tleaq\t0x20(%rsp), %rax\n"
+        "       a: c5 fd 7f 00\tvmovdqa\t%ymm0, (%rax)\n"
+        "       e: c5 f5 ef c1\tvpxor\t%ymm1, %ymm0, %ymm0\n"
+        "      12: c5 fd 6f 10\tvmovdqa\t(%rax), %ymm2\n"
+        "      16: 75 f2\tjne\t0xa <avx2_switch_indirect_llvm+0xa>\n"
+        "      18: c3\tretq\n"
+    )
+    expect(len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(ymm_ind_gnu))) == 2,
+           "R5-P1-02: GNU YMM indirect-target loop spill detection count != 2")
+    expect(len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(ymm_ind_llvm))) == 2,
+           "R5-P1-02: LLVM YMM indirect-target loop spill detection count != 2")
+
+    zmm_ind_gnu = (
+        "0000000000000000 <avx512_switch_indirect>:\n"
+        "       0:\tff 24 f7\tjmpq *(%rdi,%rsi,8)\n"
+        "       3:\t66 90\txchg %ax,%ax\n"
+        "       5:\t48 8d 44 24 40\tleaq 0x40(%rsp),%rax\n"
+        "       a:\t62 f1 7d 48 7f 00\tvmovdqa64 %zmm0,(%rax)\n"
+        "      10:\t62 f1 7d 48 ef c1\tvpxord %zmm1,%zmm0,%zmm0\n"
+        "      16:\t62 f1 7d 48 6f 10\tvmovdqa64 (%rax),%zmm2\n"
+        "      1c:\t75 ec\tjne a <avx512_switch_indirect+0xa>\n"
+        "      1e:\tc3\tretq\n"
+    )
+    zmm_ind_llvm = (
+        "0000000000000000 <avx512_switch_indirect_llvm>:\n"
+        "       0: ff 24 f7\tjmpq\t*(%rdi,%rsi,8)\n"
+        "       3: 66 90\tnop\n"
+        "       5: 48 8d 44 24 40\tleaq\t0x40(%rsp), %rax\n"
+        "       a: 62 f1 7d 48 7f 00\tvmovdqa64\t%zmm0, (%rax)\n"
+        "      10: 62 f1 7d 48 ef c1\tvpxord\t%zmm1, %zmm0, %zmm0\n"
+        "      16: 62 f1 7d 48 6f 10\tvmovdqa64\t(%rax), %zmm2\n"
+        "      1c: 75 ec\tjne\t0xa <avx512_switch_indirect_llvm+0xa>\n"
+        "      1e: c3\tretq\n"
+    )
+    expect(len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(zmm_ind_gnu))) == 2,
+           "R5-P1-02: GNU ZMM indirect-target loop spill detection count != 2")
+    expect(len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(zmm_ind_llvm))) == 2,
+           "R5-P1-02: LLVM ZMM indirect-target loop spill detection count != 2")
+
+    # 10l. R5-P1-03: Exact ARM64 byte-span & post-index alias negative controls between separated Q-slots {0, 0x100} -> ALL 4 hits each!
+    for tag_arm, mid_insns in (
+        ("str_x2_0xf8", "       c:\tf9007d02\tstr\tx2, [x8, #0xf8]\n"),
+        ("stp_w2_w3_0xf8", "       c:\t291f0d02\tstp\tw2, w3, [x8, #0xf8]\n"),
+        ("str_s2_0xfc", "       c:\tbd00fd02\tstr\ts2, [x8, #0xfc]\n"),
+        (
+            "derived_alias_post_idx",
+            "       c:\t91020109\tadd\tx9, x8, #0x80\n"
+            "      10:\tf8008522\tstr\tx2, [x9], #8\n",
+        ),
+    ):
+        arm_span_neg = (
+            f"0000000000000000 <neon_span_{tag_arm}>:\n"
+            "       0:\t910103e8\tadd\tx8, sp, #0x40\n"
+            "       4:\t3d800100\tstr\tq0, [x8]\n"
+            "       8:\t3d804101\tstr\tq1, [x8, #0x100]\n"
+            f"{mid_insns}"
+            "      14:\t4e218400\teor\tv0.16b, v0.16b, v1.16b\n"
+            "      18:\t3dc00102\tldr\tq2, [x8]\n"
+            "      1c:\t3dc04103\tldr\tq3, [x8, #0x100]\n"
+            f"      20:\t54ffff21\tb.ne\t4 <neon_span_{tag_arm}+0x4>\n"
+            "      24:\td65f03c0\tret\n"
+        )
+        sp_s4, _ = scan_arm64_stack_alias_q_spills(arm_span_neg)
+        expect(len(sp_s4) == 4, f"R5-P1-03 ({tag_arm}): expected 4 Q-spills, got {len(sp_s4)}: {sp_s4}")
+
+    # 10m. R5-P2-02: Consumer ABI import-set & ELF version-tag parser negative self-tests!
+    v1_list = sorted(FROZEN_OCELOT_1_0_EXPORTS)
+    v2_list = sorted(FROZEN_OCELOT_2_0_EXPORTS)
+    all_list = sorted(FROZEN_ALL_OCELOT_EXPORTS)
+    mut_v1_nm = "\n".join(f"                 U {s}" for s in (v1_list[:-1] + [v2_list[0]])) + "\n"
+    got_m1, bad_m1 = parse_consumer_obj_nm_undef(mut_v1_nm)
+    expect(not bad_m1 and got_m1 != FROZEN_OCELOT_1_0_EXPORTS, "R5-P2-02: v1->v2 31-symbol exchange not caught on object nm")
+    mut_v1_dyn = "\n".join(
+        f"    {i+1}: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND {s}@{EXPECTED_SYMBOL_VERSIONS[s]} (2)"
+        for i, s in enumerate(v1_list[:-1] + [v2_list[0]])
+    )
+    got_d1, bad_d1 = parse_consumer_elf_dynsym_imports(mut_v1_dyn)
+    expect(not bad_d1 and got_d1 != {s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_1_0_EXPORTS},
+           "R5-P2-02: v1->v2 31-symbol exchange not caught on linked ELF dynsyms")
+    mut_59_nm = "\n".join(f"                 U {s}" for s in all_list[:-1]) + "\n                 w ocelot_optional\n"
+    got_m2, bad_m2 = parse_consumer_obj_nm_undef(mut_59_nm)
+    expect(bool(bad_m2) and got_m2 != FROZEN_ALL_OCELOT_EXPORTS, "R5-P2-02: 58+weak ocelot_optional not caught on object nm")
+    mut_59_dyn = "\n".join(
+        f"    {i+1}: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND {s}@{EXPECTED_SYMBOL_VERSIONS[s]} (2)"
+        for i, s in enumerate(all_list[:-1])
+    ) + "\n   60: 0000000000000000     0 NOTYPE  WEAK   DEFAULT  UND ocelot_optional\n"
+    got_d2, bad_d2 = parse_consumer_elf_dynsym_imports(mut_59_dyn)
+    expect(bool(bad_d2) and got_d2 != EXPECTED_SYMBOL_VERSIONS, "R5-P2-02: 58+WEAK ocelot_optional not caught on linked ELF dynsyms")
+
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))
 
@@ -3391,6 +3810,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--require-shared", action="store_true", help="Fail if shared library is missing.")
     ap.add_argument("--hooks-off", action="store_true", help="Fail if any test-hook symbol exists in library artifacts.")
     ap.add_argument("--check-linked-elfs", action="store_true", help="Audit linked x86-64/AArch64 ELF or arm64 Mach-O library and tests per symbol tier.")
+    ap.add_argument("--check-consumer-imports", action="store_true", help="Audit exact 31-symbol OCELOT_1.0 and 59-symbol OCELOT_1.0+2.0 consumer object & linked-ELF imports (R5-P2-02).")
     ap.add_argument("--linked-elf", action="append", default=[], type=Path, help="Extra linked ELF to audit (implies --check-linked-elfs).")
     ap.add_argument("--arm64-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A NEON .o to audit.")
     ap.add_argument("--arm64-baseline-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A core/scalar .o to audit.")
@@ -3484,6 +3904,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             verified_shared = True
     elif args.require_shared:
         errs.append(f"--require-shared specified, but no libocelot.so* / .dylib found in {build_dir}")
+
+    if args.check_consumer_imports:
+        if build_dir is None:
+            errs.append("--check-consumer-imports requires --build-dir")
+        else:
+            errs.extend(audit_consumer_abi_imports(build_dir, args.source_dir))
 
     if args.check_linked_elfs or args.linked_elf:
         linked_targets: List[Tuple[Path, bool]] = []

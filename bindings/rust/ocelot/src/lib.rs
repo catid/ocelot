@@ -1196,7 +1196,7 @@ impl Decoder {
                 num_threads
             };
             let need = self.config.decoder_mt_scratch_bytes(req_threads)?;
-            if scratch.arena.len() < need {
+            if scratch.arena.len() < need || scratch.max_threads < req_threads {
                 return Err(Error {
                     code: sys::OCELOT_BUFFER_TOO_SMALL,
                 });
@@ -1549,7 +1549,7 @@ impl V2Encoder {
             num_threads
         };
         let need = self.config.encoder_mt_scratch_bytes(req_threads)?;
-        if num_threads > 1 && scratch.arena.len() < need {
+        if num_threads > 1 && (scratch.arena.len() < need || scratch.max_threads < req_threads) {
             return Err(Error {
                 code: sys::OCELOT_BUFFER_TOO_SMALL,
             });
@@ -1595,13 +1595,14 @@ impl V2Encoder {
         if num_threads == 1 || count <= 1 {
             return self.ingest_batch(keys);
         }
-        let need = self.config.encoder_mt_scratch_bytes(num_threads)?;
+        let eff_threads = num_threads.min(u32::try_from(count).unwrap_or(u32::MAX));
+        let need = self.config.encoder_mt_scratch_bytes(eff_threads)?;
         let enough = self
             .mt_scratch
             .as_ref()
-            .is_some_and(|s| s.arena.len() >= need && s.max_threads >= num_threads);
+            .is_some_and(|s| s.arena.len() >= need && s.max_threads >= eff_threads);
         if !enough {
-            self.mt_scratch = Some(MtScratch::from_bytes(need, num_threads)?);
+            self.mt_scratch = Some(MtScratch::from_bytes(need, eff_threads)?);
         }
         let scr = self.mt_scratch.as_mut().unwrap();
         let pool_ptr = (&scr.pool as *const PersistentWorkerPool) as *mut c_void;
@@ -1610,7 +1611,7 @@ impl V2Encoder {
                 self.handle.as_ptr(),
                 keys.as_ptr().cast::<c_void>(),
                 count,
-                num_threads,
+                eff_threads,
                 Some(persistent_pool_runner),
                 pool_ptr,
                 scr.arena.as_mut_ptr(),
@@ -1943,7 +1944,7 @@ impl V2Decoder {
         }
         if bad_cand {
             return Err(Error {
-                code: sys::OCELOT_INVALID_INPUT,
+                code: sys::OCELOT_BAD_STATE,
             });
         }
         match st {
