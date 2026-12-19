@@ -75,7 +75,7 @@ u^2 \oplus u = h, \qquad h = 1 \oplus s_3 s_1^{-3}.
 Because $`u \mapsto u^2 \oplus u`$ is $`\mathbb{F}_2`$-linear with kernel $`\{0, 1\}`$ and image equal to the trace-zero hyperplane:
 
 1. **Two-bit trace filter:** For `0x1B`, $`\mathrm{Tr}_{\mathbb{F}_{2^{64}}/\mathbb{F}_2}(h) = h_{63} \oplus h_{61}`$ (`0xA000000000000000`). If $`\mathrm{Tr}(h) = 1`$, no pair in $`\mathbb{F}_{2^{64}}`$ satisfies the cell equations and the candidate is rejected immediately.
-2. **`512 B` Artin–Schreier linear solve:** If $`\mathrm{Tr}(h) = 0`$, multiplying by the rank-63 right-inverse matrix $`H_{\mathrm{AS}}`$ (`kArtinSchreierH[64]`) yields $`u = H_{\mathrm{AS}} h`$ with canonical bit pinning $`(H_{\mathrm{AS}} h)_0 = 0`$, recovering $`\{a, b\} = \{s_1 u,\; s_1(u \oplus 1)\}`$. `AVX-512+GFNI` evaluates `8` solves in `8` `VGF2P8AFFINEQB` instructions (`16` instructions for `8` solves on `AVX2+GFNI`), and the decoder batches up to `16` pair candidates through one Montgomery batch inversion.
+2. **`512 B` Artin–Schreier linear solve:** If $`\mathrm{Tr}(h) = 0`$, multiplying by the rank-63 right-inverse matrix $`H_{\mathrm{AS}}`$ (`kArtinSchreierH[64]`) yields $`u = H_{\mathrm{AS}} h`$ with canonical bit pinning $`(H_{\mathrm{AS}} h)_0 = 0`$, recovering $`\{a, b\} = \{s_1 u,\; s_1(u \oplus 1)\}`$. `AVX-512+GFNI` evaluates `8` solves in `8` `VGF2P8AFFINEQB` instructions (`16` instructions for `8` solves on `AVX2+GFNI`), and the decoder batches up to `24` pair candidates through one fused 8-lane SIMD Montgomery batch inversion.
 3. **Closed-form upper limbs (`16 B`/`32 B`):** When $`\tilde{a}_0 \ne \tilde{b}_0`$, each upper limb separates in two multiplications and two XORs:
 
 ```math
