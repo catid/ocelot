@@ -1291,16 +1291,12 @@ __attribute__((noinline)) static void gf64_batch_inv_simd64(
 
 template <uint32_t SchedId>
 static inline uint32_t step_next_cell_fast(uint32_t idx, uint64_t u_rand) noexcept {
-    if (idx >= OCELOT_MAX_CELL || u_rand == 0ULL) return OCELOT_CELL_END;
-    if constexpr (SchedId == kSchedBeta150) {
-        return next_cell_q24(idx, u_rand, kSchedE_Beta150Est, kSchedM_Beta150Est, 2u);
-    } else if constexpr (SchedId == kSchedBeta120) {
-        return next_cell_q24(idx, u_rand, kSchedE_Beta120, kSchedM_Beta120, 2u);
-    } else if constexpr (SchedId == kSchedBeta162) {
-        return next_cell_q24(idx, u_rand, kSchedE_Beta162, kSchedM_Beta162, 3u);
-    } else {
-        return ocelot_next_cell(idx, u_rand, kSchedHarmonic);
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
+    if constexpr (SchedId <= kSchedBeta162) {
+        return next_cell_q24_small(idx, u_rand, q24_sched_spec(SchedId));
     }
+#endif
+    return ocelot_next_cell(idx, u_rand, SchedId);
 }
 
 template <uint32_t SchedId>

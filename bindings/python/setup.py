@@ -247,6 +247,8 @@ class BuildOcelotShared(build_ext):
         if arch in ("x86_64", "amd64"):
             cmd.extend(X86_BASELINE_FLAGS)
         elif arch in ("aarch64", "arm64"):
+            if sys.platform == "darwin":
+                cmd.extend(["-mcpu=generic", "-mtune=apple-m1"])
             cmd.extend(["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"])
             if sys.platform != "darwin":
                 cmd.append("-mno-outline-atomics")
@@ -395,6 +397,8 @@ class BuildOcelotShared(build_ext):
             simd_table = X86_SIMD_TUS
             baseline_flags = X86_BASELINE_FLAGS
         elif is_arm64:
+            if sys.platform == "darwin":
+                common.extend(["-mcpu=generic", "-mtune=apple-m1"])
             simd_table = ARM64_SIMD_TUS
             baseline_flags = ["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"] + ([] if sys.platform == "darwin" else ["-mno-outline-atomics"])
         elif is_wasm:

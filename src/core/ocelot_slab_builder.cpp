@@ -117,8 +117,46 @@ __attribute__((always_inline)) static inline void accum_cell_fast(
 template <uint32_t SchedId>
 __attribute__((always_inline)) static inline uint32_t next_cell_fast(
     uint32_t idx,
-    uint64_t u_rand) noexcept {
-    return ocelot_next_cell(idx, u_rand, SchedId);
+    uint64_t u_rand,
+    uint32_t max_cells,
+    uint64_t harmonic_f_end) noexcept {
+    if constexpr (SchedId == kSchedHarmonic) {
+        return ocelot_next_cell_bounded(idx, u_rand, kSchedHarmonic, max_cells, harmonic_f_end);
+    } else {
+        (void)max_cells;
+        (void)harmonic_f_end;
+        return ocelot_next_cell(idx, u_rand, SchedId);
+    }
+}
+
+template <uint32_t SchedId, uint32_t NumXorWords, uint32_t Stride>
+__attribute__((always_inline)) static inline void push_or_drain_far_item(
+    uint32_t fidx,
+    uint64_t st,
+    uint64_t inc,
+    uint32_t stag,
+    uint32_t signed_cnt,
+    uint32_t max_cells,
+    uint64_t harmonic_f_end,
+    const uint64_t* __restrict words,
+    uint8_t* __restrict io_cells,
+    SlabCursor* __restrict cursor_scratch64,
+    uint32_t& n_far) noexcept {
+    if (cursor_scratch64) {
+        SlabCursor cur{};
+        cur.prng_state = st;
+        cur.prng_inc_odd = inc;
+        for (uint32_t w = 0; w < NumXorWords; ++w) cur.words[w] = words[w];
+        cur.tag32_odd = stag;
+        cur.next_cell = fidx;
+        cursor_scratch64[n_far++] = cur;
+    } else {
+        while (fidx < max_cells) {
+            accum_cell_fast<NumXorWords, Stride>(io_cells, fidx, words, stag, signed_cnt);
+            const uint64_t u = splitmix64_step_one(st, inc);
+            fidx = next_cell_fast<SchedId>(fidx, u, max_cells, harmonic_f_end);
+        }
+    }
 }
 
 template <uint32_t SchedId, uint32_t NumXorWords, uint32_t Stride>
@@ -135,12 +173,29 @@ static void slab_step_chunk_specialized(
     const uint64_t item_words[64][8],
     uint8_t* __restrict io_cells,
     SlabCursor* __restrict cursor_scratch64) noexcept {
+    if (max_cells == 0u || chunk == 0u) return;
+
+    /* Hoist Cell-0 accumulation once per 64-key chunk in registers */
+    uint64_t c0_words[NumXorWords] = {};
+    uint32_t c0_stag = 0u;
+    for (size_t i = 0; i < chunk; ++i) {
+        const uint32_t stg = (sign >= 0) ? tag32[i] : (0u - tag32[i]);
+        c0_stag += stg;
+        for (uint32_t w = 0; w < NumXorWords; ++w) {
+            c0_words[w] ^= item_words[i][w];
+        }
+    }
+    accum_cell_fast<NumXorWords, Stride>(
+        io_cells, 0u, c0_words, c0_stag, static_cast<uint32_t>(chunk) * signed_cnt);
+    if (max_cells <= 1u) return;
+
     uint32_t n_far = 0u;
+    const uint64_t harmonic_f_end =
+        static_cast<uint64_t>(max_cells) * (static_cast<uint64_t>(max_cells) + 1ULL);
 
     /*
-     * Continuous 8-Slot SIMD Work-Queue Refill for L1D Slab 0 (`cells[0..511]`):
-     * Keeps all 8 lanes 100% occupied so `kt->splitmix64_step_batch(..., 8u)` executes full
-     * 8-lane ZMM `VPMULLQ` vectors (0 scalar tail fallback, 0 stack gather/scatter copies!).
+     * Continuous 8-Slot SIMD Work-Queue Refill for L1D Slab 0 (`cells[1..511]`):
+     * Keeps all 8 lanes 100% occupied; advances directly past hoisted Cell 0 on refill.
      */
     if (chunk >= 8u) {
         alignas(64) uint64_t slot_st[8];
@@ -153,60 +208,108 @@ static void slab_step_chunk_specialized(
         for (uint32_t s = 0; s < 8u; ++s) {
             slot_st[s]   = prng_lo[s];
             slot_inc[s]  = prng_hi[s];
-            slot_idx[s]  = 0u;
             slot_item[s] = s;
             slot_stag[s] = (sign >= 0) ? tag32[s] : (0u - tag32[s]);
         }
-        size_t next_item = 8u;
+        kt->splitmix64_step_batch(slot_st, slot_inc, u_b, 8u);
 
-        for (;;) {
+        size_t next_item = 8u;
+        bool can_continue_full = true;
+
+        for (uint32_t s = 0; s < 8u; ++s) {
+            const uint32_t nxt = next_cell_fast<SchedId>(0u, u_b[s], max_cells, harmonic_f_end);
+            if (nxt < slab0_end) {
+                slot_idx[s] = nxt;
+            } else {
+                if (nxt < max_cells) {
+                    push_or_drain_far_item<SchedId, NumXorWords, Stride>(
+                        nxt, slot_st[s], slot_inc[s], slot_stag[s], signed_cnt,
+                        max_cells, harmonic_f_end, item_words[slot_item[s]],
+                        io_cells, cursor_scratch64, n_far);
+                }
+                bool refilled = false;
+                while (next_item < chunk) {
+                    const uint32_t ni = static_cast<uint32_t>(next_item++);
+                    uint64_t nst = prng_lo[ni];
+                    const uint64_t ninc = prng_hi[ni];
+                    const uint32_t nstag = (sign >= 0) ? tag32[ni] : (0u - tag32[ni]);
+                    const uint64_t u0 = splitmix64_step_one(nst, ninc);
+                    const uint32_t nxt0 = next_cell_fast<SchedId>(0u, u0, max_cells, harmonic_f_end);
+                    if (nxt0 < slab0_end) {
+                        slot_st[s]   = nst;
+                        slot_inc[s]  = ninc;
+                        slot_idx[s]  = nxt0;
+                        slot_item[s] = ni;
+                        slot_stag[s] = nstag;
+                        refilled = true;
+                        break;
+                    }
+                    if (nxt0 < max_cells) {
+                        push_or_drain_far_item<SchedId, NumXorWords, Stride>(
+                            nxt0, nst, ninc, nstag, signed_cnt, max_cells, harmonic_f_end,
+                            item_words[ni], io_cells, cursor_scratch64, n_far);
+                    }
+                }
+                if (!refilled) {
+                    slot_idx[s] = OCELOT_CELL_END;
+                    can_continue_full = false;
+                }
+            }
+        }
+
+        while (can_continue_full) {
             for (uint32_t s = 0; s < 8u; ++s) {
                 accum_cell_fast<NumXorWords, Stride>(
                     io_cells, slot_idx[s], item_words[slot_item[s]], slot_stag[s], signed_cnt);
             }
-            kt->splitmix64_step_batch(slot_st, slot_inc, u_b, 8u);
-
-            bool can_continue_full = true;
+#if defined(__aarch64__) || defined(_M_ARM64)
             for (uint32_t s = 0; s < 8u; ++s) {
-                const uint32_t nxt = next_cell_fast<SchedId>(slot_idx[s], u_b[s]);
+                u_b[s] = splitmix64_step_one(slot_st[s], slot_inc[s]);
+            }
+#else
+            kt->splitmix64_step_batch(slot_st, slot_inc, u_b, 8u);
+#endif
+
+            for (uint32_t s = 0; s < 8u; ++s) {
+                const uint32_t nxt = next_cell_fast<SchedId>(slot_idx[s], u_b[s], max_cells, harmonic_f_end);
                 if (nxt < slab0_end) {
                     slot_idx[s] = nxt;
                 } else {
                     if (nxt < max_cells) {
-                        const uint32_t it = slot_item[s];
-                        if (cursor_scratch64) {
-                            SlabCursor& cur = cursor_scratch64[n_far++];
-                            cur.prng_state = slot_st[s];
-                            cur.prng_inc_odd = slot_inc[s];
-                            for (uint32_t w = 0; w < NumXorWords; ++w) cur.words[w] = item_words[it][w];
-                            cur.tag32_odd = slot_stag[s];
-                            cur.next_cell = nxt;
-                        } else {
-                            uint64_t st = slot_st[s];
-                            const uint64_t inc = slot_inc[s];
-                            uint32_t fidx = nxt;
-                            while (fidx < max_cells) {
-                                accum_cell_fast<NumXorWords, Stride>(
-                                    io_cells, fidx, item_words[it], slot_stag[s], signed_cnt);
-                                const uint64_t u = splitmix64_step_one(st, inc);
-                                fidx = next_cell_fast<SchedId>(fidx, u);
-                            }
+                        push_or_drain_far_item<SchedId, NumXorWords, Stride>(
+                            nxt, slot_st[s], slot_inc[s], slot_stag[s], signed_cnt,
+                            max_cells, harmonic_f_end, item_words[slot_item[s]],
+                            io_cells, cursor_scratch64, n_far);
+                    }
+                    bool refilled = false;
+                    while (next_item < chunk) {
+                        const uint32_t ni = static_cast<uint32_t>(next_item++);
+                        uint64_t nst = prng_lo[ni];
+                        const uint64_t ninc = prng_hi[ni];
+                        const uint32_t nstag = (sign >= 0) ? tag32[ni] : (0u - tag32[ni]);
+                        const uint64_t u0 = splitmix64_step_one(nst, ninc);
+                        const uint32_t nxt0 = next_cell_fast<SchedId>(0u, u0, max_cells, harmonic_f_end);
+                        if (nxt0 < slab0_end) {
+                            slot_st[s]   = nst;
+                            slot_inc[s]  = ninc;
+                            slot_idx[s]  = nxt0;
+                            slot_item[s] = ni;
+                            slot_stag[s] = nstag;
+                            refilled = true;
+                            break;
+                        }
+                        if (nxt0 < max_cells) {
+                            push_or_drain_far_item<SchedId, NumXorWords, Stride>(
+                                nxt0, nst, ninc, nstag, signed_cnt, max_cells, harmonic_f_end,
+                                item_words[ni], io_cells, cursor_scratch64, n_far);
                         }
                     }
-                    if (next_item < chunk) {
-                        const uint32_t ni = static_cast<uint32_t>(next_item++);
-                        slot_st[s]   = prng_lo[ni];
-                        slot_inc[s]  = prng_hi[ni];
-                        slot_idx[s]  = 0u;
-                        slot_item[s] = ni;
-                        slot_stag[s] = (sign >= 0) ? tag32[ni] : (0u - tag32[ni]);
-                    } else {
+                    if (!refilled) {
                         slot_idx[s] = OCELOT_CELL_END;
                         can_continue_full = false;
                     }
                 }
             }
-            if (!can_continue_full) break;
         }
 
         /* Drain the final <= 7 surviving slots */
@@ -220,23 +323,12 @@ static void slab_step_chunk_specialized(
             while (idx < slab0_end) {
                 accum_cell_fast<NumXorWords, Stride>(io_cells, idx, item_words[it], stag, signed_cnt);
                 const uint64_t u = splitmix64_step_one(st, inc);
-                idx = next_cell_fast<SchedId>(idx, u);
+                idx = next_cell_fast<SchedId>(idx, u, max_cells, harmonic_f_end);
             }
             if (idx < max_cells) {
-                if (cursor_scratch64) {
-                    SlabCursor& cur = cursor_scratch64[n_far++];
-                    cur.prng_state = st;
-                    cur.prng_inc_odd = inc;
-                    for (uint32_t w = 0; w < NumXorWords; ++w) cur.words[w] = item_words[it][w];
-                    cur.tag32_odd = stag;
-                    cur.next_cell = idx;
-                } else {
-                    while (idx < max_cells) {
-                        accum_cell_fast<NumXorWords, Stride>(io_cells, idx, item_words[it], stag, signed_cnt);
-                        const uint64_t u = splitmix64_step_one(st, inc);
-                        idx = next_cell_fast<SchedId>(idx, u);
-                    }
-                }
+                push_or_drain_far_item<SchedId, NumXorWords, Stride>(
+                    idx, st, inc, stag, signed_cnt, max_cells, harmonic_f_end,
+                    item_words[it], io_cells, cursor_scratch64, n_far);
             }
         }
     } else {
@@ -244,27 +336,17 @@ static void slab_step_chunk_specialized(
             const uint32_t stag = (sign >= 0) ? tag32[i] : (0u - tag32[i]);
             uint64_t st = prng_lo[i];
             const uint64_t inc = prng_hi[i];
-            uint32_t idx = 0u;
+            const uint64_t u0 = splitmix64_step_one(st, inc);
+            uint32_t idx = next_cell_fast<SchedId>(0u, u0, max_cells, harmonic_f_end);
             while (idx < slab0_end) {
                 accum_cell_fast<NumXorWords, Stride>(io_cells, idx, item_words[i], stag, signed_cnt);
                 const uint64_t u = splitmix64_step_one(st, inc);
-                idx = next_cell_fast<SchedId>(idx, u);
+                idx = next_cell_fast<SchedId>(idx, u, max_cells, harmonic_f_end);
             }
             if (idx < max_cells) {
-                if (cursor_scratch64) {
-                    SlabCursor& cur = cursor_scratch64[n_far++];
-                    cur.prng_state = st;
-                    cur.prng_inc_odd = inc;
-                    for (uint32_t w = 0; w < NumXorWords; ++w) cur.words[w] = item_words[i][w];
-                    cur.tag32_odd = stag;
-                    cur.next_cell = idx;
-                } else {
-                    while (idx < max_cells) {
-                        accum_cell_fast<NumXorWords, Stride>(io_cells, idx, item_words[i], stag, signed_cnt);
-                        const uint64_t u = splitmix64_step_one(st, inc);
-                        idx = next_cell_fast<SchedId>(idx, u);
-                    }
-                }
+                push_or_drain_far_item<SchedId, NumXorWords, Stride>(
+                    idx, st, inc, stag, signed_cnt, max_cells, harmonic_f_end,
+                    item_words[i], io_cells, cursor_scratch64, n_far);
             }
         }
     }
@@ -284,7 +366,7 @@ static void slab_step_chunk_specialized(
                 accum_cell_fast<NumXorWords, Stride>(
                     io_cells, cur.next_cell, cur.words, cur.tag32_odd, signed_cnt);
                 const uint64_t u = splitmix64_step_one(cur.prng_state, cur.prng_inc_odd);
-                cur.next_cell = next_cell_fast<SchedId>(cur.next_cell, u);
+                cur.next_cell = next_cell_fast<SchedId>(cur.next_cell, u, max_cells, harmonic_f_end);
             }
             if (cur.next_cell < max_cells) {
                 cursor_scratch64[write_pos++] = cur;

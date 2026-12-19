@@ -17,7 +17,7 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #  if defined(_MSC_VER)
 #    include <intrin.h>
-#  else
+#  elif defined(__x86_64__) || defined(__i386__)
 #    include <cpuid.h>
 #  endif
 #elif defined(__aarch64__) && defined(__linux__)
@@ -209,13 +209,16 @@ static inline void release_epoch_spinlock(uint64_t* lock_var) noexcept {
 }
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-static inline uint64_t xgetbv_u64(uint32_t idx) noexcept {
-#if defined(_MSC_VER)
+[[maybe_unused]] static inline uint64_t xgetbv_u64(uint32_t idx) noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     return _xgetbv(idx);
-#else
+#elif defined(__x86_64__) || defined(__i386__)
     uint32_t eax = 0, edx = 0;
     __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(idx));
     return (static_cast<uint64_t>(edx) << 32) | eax;
+#else
+    (void)idx;
+    return 0ULL;
 #endif
 }
 

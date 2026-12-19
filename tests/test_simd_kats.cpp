@@ -18,7 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__linux__) && defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 #  if defined(__has_feature)
 #    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
 #      define OCELOT_KAT_HAS_SPARSE_MMAP 1
@@ -443,7 +443,7 @@ static void test_prf_parity(
 static void test_splitmix64_parity(
     const ocelot::OcelotKernelTable* ref,
     const ocelot::OcelotKernelTable* kt) noexcept {
-    static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 257};
+    static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 64, 65, 257};
     Rng rng(0x5117111122223333ULL);
     for (size_t n : kCounts) {
         Buf<uint64_t> st_r(n), st_t(n), inc(n), out_r(n), out_t(n);
@@ -471,7 +471,7 @@ static void test_splitmix64_parity(
 static void test_gf64_parity(
     const ocelot::OcelotKernelTable* ref,
     const ocelot::OcelotKernelTable* kt) noexcept {
-    static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 257};
+    static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 64, 65, 257};
     static constexpr uint64_t kEdges[] = {
         0ULL, 1ULL, 2ULL, 3ULL, 0x1BULL, 0x8000000000000000ULL,
         0x8000000000000001ULL, 0xA000000000000000ULL, ~0ULL
@@ -760,6 +760,7 @@ static void test_ingest_q24_parity(
     };
     static constexpr LayoutCase kLayouts[] = {
         {4u,  0u, 0u, 16u},
+        {4u,  0u, 1u, 32u},
         {8u,  0u, 0u, 16u},
         {8u,  0u, 1u, 32u},
         {16u, 1u, 0u, 32u},
@@ -906,13 +907,13 @@ static void test_ingest_q24_parity(
         }
     }
 
-    /* [Astra P1-12] Unaligned (+1 byte) cell buffers under UBSan for Slot #8 & Slot #9 */
+    /* [Astra P1-12] Unaligned (+1 byte) key & cell buffers under UBSan across all 4 key_bytes & both PRFs */
     {
-        static constexpr uint32_t kStrides[] = { 16u, 32u, 48u, 80u };
-        static constexpr uint32_t kKb[]      = {  8u,  8u, 16u, 32u };
-        static constexpr uint32_t kLimbs[]   = {  0u,  0u,  1u,  3u };
-        static constexpr uint32_t kP3[]      = {  0u,  1u,  1u,  1u };
-        for (size_t idx = 0; idx < 4u; ++idx) {
+        static constexpr uint32_t kStrides[] = { 16u, 32u, 16u, 32u, 48u, 80u };
+        static constexpr uint32_t kKb[]      = {  4u,  4u,  8u,  8u, 16u, 32u };
+        static constexpr uint32_t kLimbs[]   = {  0u,  0u,  0u,  0u,  1u,  3u };
+        static constexpr uint32_t kP3[]      = {  0u,  1u,  0u,  1u,  1u,  1u };
+        for (size_t idx = 0; idx < 6u; ++idx) {
             const uint32_t mc = 37u;
             const size_t cb = static_cast<size_t>(mc) * kStrides[idx];
             Buf<uint8_t> raw_ref(cb + 16u), raw_got(cb + 16u), raw_src(cb + 16u);
@@ -923,29 +924,54 @@ static void test_ingest_q24_parity(
             memcpy(cg, cr, cb);
             rng.fill_bytes(cs, cb);
 
-            /* Slot #8 unaligned (+1) */
-            scalar->cells_combine_homomorphic(cr, cs, mc, kStrides[idx], +1);
-            kt->cells_combine_homomorphic(cg, cs, mc, kStrides[idx], +1);
-            if (memcmp(cr, cg, cb) != 0) {
-                fail_msg(kt->isa_name, "cells_combine_homomorphic unaligned+1", "mismatch vs SCALAR");
-                return;
+            /* Slot #8 unaligned (+1) (+1 & -1) */
+            static constexpr int32_t kSigns2[] = { +1, -1 };
+            for (int32_t sgn : kSigns2) {
+                scalar->cells_combine_homomorphic(cr, cs, mc, kStrides[idx], sgn);
+                kt->cells_combine_homomorphic(cg, cs, mc, kStrides[idx], sgn);
+                if (memcmp(cr, cg, cb) != 0) {
+                    fail_msg(kt->isa_name, "cells_combine_homomorphic unaligned+1", "mismatch vs SCALAR");
+                    return;
+                }
             }
 
-            /* Slot #9 unaligned (+1) */
-            ocelot::OcelotPrfCtx prf{};
-            ocelot::ocelot_prf_ctx_init(&prf, sid, exp, 32u, 1u, kKb[idx]);
+            /* Slot #1 (fused full-outputs) & Slot #9 unaligned (+1) across both SipHash (0) & AES (1) */
             const size_t nkeys = 73u;
             Buf<uint8_t> raw_k(nkeys * kKb[idx] + 8u);
             uint8_t* kp = raw_k.data() + 1u;
             rng.fill_bytes(kp, nkeys * kKb[idx]);
-            uint64_t rvlo = 7, rvhi = 9, tvlo = 7, tvhi = 9;
-            scalar->ingest_q24_stream(&prf, kp, nkeys, +1, 0u, mc, kStrides[idx], kP3[idx], kLimbs[idx], 0u, 0u,
-                                      cr, &rvlo, &rvhi, nullptr, nullptr);
-            kt->ingest_q24_stream(&prf, kp, nkeys, +1, 0u, mc, kStrides[idx], kP3[idx], kLimbs[idx], 0u, 0u,
-                                  cg, &tvlo, &tvhi, nullptr, nullptr);
-            if (memcmp(cr, cg, cb) != 0 || rvlo != tvlo || rvhi != tvhi) {
-                fail_msg(kt->isa_name, "ingest_q24_stream unaligned+1", "mismatch vs SCALAR");
-                return;
+            for (uint32_t prf_mode = 0u; prf_mode <= 1u; ++prf_mode) {
+                ocelot::OcelotPrfCtx prf{};
+                ocelot::ocelot_prf_ctx_init(&prf, sid, exp, 32u, prf_mode, kKb[idx]);
+
+                Buf<uint64_t> r_lo(nkeys), r_hi(nkeys), r_wx(nkeys), g_lo(nkeys), g_hi(nkeys), g_wx(nkeys);
+                Buf<uint32_t> r_tg(nkeys), g_tg(nkeys);
+                uint64_t p_rvlo = 11, p_rvhi = 13, p_gvlo = 11, p_gvhi = 13;
+                scalar->prf_eval_batch(&prf, kp, nkeys, r_lo.data(), r_hi.data(), r_tg.data(), r_wx.data(),
+                                       &p_rvlo, &p_rvhi, +1);
+                kt->prf_eval_batch(&prf, kp, nkeys, g_lo.data(), g_hi.data(), g_tg.data(), g_wx.data(),
+                                   &p_gvlo, &p_gvhi, +1);
+                if (memcmp(r_lo.data(), g_lo.data(), nkeys * sizeof(uint64_t)) != 0 ||
+                    memcmp(r_hi.data(), g_hi.data(), nkeys * sizeof(uint64_t)) != 0 ||
+                    memcmp(r_tg.data(), g_tg.data(), nkeys * sizeof(uint32_t)) != 0 ||
+                    memcmp(r_wx.data(), g_wx.data(), nkeys * sizeof(uint64_t)) != 0 ||
+                    p_rvlo != p_gvlo || p_rvhi != p_gvhi) {
+                    fail_msg(kt->isa_name, "prf_eval_batch unaligned+1", "fused full-output mismatch vs SCALAR");
+                    return;
+                }
+
+                uint64_t rvlo = 7, rvhi = 9, tvlo = 7, tvhi = 9;
+                uint64_t rs3[4] = {1, 2, 3, 4}, ts3[4] = {1, 2, 3, 4};
+                uint64_t rps[32] = {}, tps[32] = {};
+                scalar->ingest_q24_stream(&prf, kp, nkeys, +1, 0u, mc, kStrides[idx], kP3[idx], kLimbs[idx], 1u, 1u,
+                                          cr, &rvlo, &rvhi, rs3, rps);
+                kt->ingest_q24_stream(&prf, kp, nkeys, +1, 0u, mc, kStrides[idx], kP3[idx], kLimbs[idx], 1u, 1u,
+                                      cg, &tvlo, &tvhi, ts3, tps);
+                if (memcmp(cr, cg, cb) != 0 || rvlo != tvlo || rvhi != tvhi ||
+                    memcmp(rs3, ts3, sizeof(rs3)) != 0 || memcmp(rps, tps, sizeof(rps)) != 0) {
+                    fail_msg(kt->isa_name, "ingest_q24_stream unaligned+1", "mismatch vs SCALAR");
+                    return;
+                }
             }
         }
     }
@@ -964,7 +990,8 @@ static void test_ingest_q24_parity(
             return;
         }
         uint8_t* cells = static_cast<uint8_t*>(mem);
-        const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        const long ps_raw = sysconf(_SC_PAGESIZE);
+        const size_t page_sz = (ps_raw > 0) ? static_cast<size_t>(ps_raw) : 4096u;
         const size_t n_pages = (map_bytes + page_sz - 1u) / page_sz;
         Buf<unsigned char> vec(n_pages);
 
@@ -1068,6 +1095,18 @@ static void test_dispatch_contract() noexcept {
         st = OCELOT_OK;
         if (ocelot::ocelot_resolve_kernels(foreign, &st) != nullptr || st != OCELOT_UNSUPPORTED_ISA) {
             fail_msg("DISPATCH", "foreign ISA", "expected OCELOT_UNSUPPORTED_ISA on x86-64");
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    /* Cross-arch tiers must cleanly fail with OCELOT_UNSUPPORTED_ISA on ARM64 */
+    static constexpr ocelot_isa_t kForeign[] = {
+        OCELOT_ISA_SSSE3, OCELOT_ISA_AVX2, OCELOT_ISA_AVX2_GFNI,
+        OCELOT_ISA_AVX512, OCELOT_ISA_AVX512_GFNI_VAES, OCELOT_ISA_WASM_SIMD128
+    };
+    for (ocelot_isa_t foreign : kForeign) {
+        st = OCELOT_OK;
+        if (ocelot::ocelot_resolve_kernels(foreign, &st) != nullptr || st != OCELOT_UNSUPPORTED_ISA) {
+            fail_msg("DISPATCH", "foreign ISA", "expected OCELOT_UNSUPPORTED_ISA on ARM64");
         }
     }
 #endif

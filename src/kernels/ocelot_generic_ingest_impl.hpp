@@ -13,13 +13,17 @@
 
 #if defined(__clang__)
 #  define OCELOT_GEN_NO_AUTOVEC _Pragma("clang loop vectorize(disable) interleave(disable)")
-#  define OCELOT_GEN_SCATTER_ATTR
-#elif defined(__GNUC__) && defined(__aarch64__)
-#  define OCELOT_GEN_NO_AUTOVEC
-#  define OCELOT_GEN_SCATTER_ATTR __attribute__((optimize("no-tree-vectorize", "no-tree-slp-vectorize")))
+#  define OCELOT_GEN_FN_NO_AUTOVEC
+#elif defined(__GNUC__)
+#  if __GNUC__ >= 14
+#    define OCELOT_GEN_NO_AUTOVEC _Pragma("GCC novector")
+#  else
+#    define OCELOT_GEN_NO_AUTOVEC
+#  endif
+#  define OCELOT_GEN_FN_NO_AUTOVEC __attribute__((optimize("no-tree-vectorize", "no-tree-slp-vectorize")))
 #else
 #  define OCELOT_GEN_NO_AUTOVEC
-#  define OCELOT_GEN_SCATTER_ATTR
+#  define OCELOT_GEN_FN_NO_AUTOVEC
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -106,10 +110,10 @@ OCELOT_NOINLINE void gen_stage_prepare(
 }
 
 template <uint32_t NumWords, uint32_t Stride>
-OCELOT_NOINLINE OCELOT_GEN_SCATTER_ATTR void gen_scatter_chunk(
+OCELOT_NOINLINE OCELOT_GEN_FN_NO_AUTOVEC void gen_scatter_chunk(
     GenStageBuf* sb,
     size_t ch,
-    uint8_t* io_cells,
+    uint8_t* __restrict io_cells,
     uint32_t max_cells,
     uint32_t signed_cnt,
     const Q24SchedSpec* sched,
@@ -135,7 +139,15 @@ OCELOT_NOINLINE OCELOT_GEN_SCATTER_ATTR void gen_scatter_chunk(
         OCELOT_GEN_NO_AUTOVEC
         for (uint32_t w = 0; w < NumWords; ++w) c0_words[w] ^= iw[w];
         uint64_t ls = sb->st[i], li = sb->inc[i];
-        uint32_t idx = next_cell_q24(0u, splitmix64_step_one(ls, li), sched->E64, sched->M16, sched->two_c);
+        auto advance = [&](uint32_t cell) noexcept {
+            const uint64_t u = splitmix64_step_one(ls, li);
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
+            return next_cell_q24_small(cell, u, *sched);
+#else
+            return next_cell_q24(cell, u, sched->E64, sched->M16, sched->two_c);
+#endif
+        };
+        uint32_t idx = advance(0u);
         while (idx < max_cells) {
             uint8_t* c = io_cells + static_cast<size_t>(idx) * Stride;
             OCELOT_GEN_NO_AUTOVEC
@@ -150,7 +162,7 @@ OCELOT_NOINLINE OCELOT_GEN_SCATTER_ATTR void gen_scatter_chunk(
             tp[0] += stag;
             tp[1] += signed_cnt;
             OCELOT_GEN_MEMCPY(c + Stride - 8u, tp, sizeof(tp));
-            idx = next_cell_q24(idx, splitmix64_step_one(ls, li), sched->E64, sched->M16, sched->two_c);
+            idx = advance(idx);
         }
     }
     if (is_last) {

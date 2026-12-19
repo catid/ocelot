@@ -50,22 +50,28 @@ struct BenchHotGuard {
     ~BenchHotGuard() noexcept { --g_bench_hot_guard; }
 };
 
-void* operator new(std::size_t sz) {
+#if defined(__GNUC__) || defined(__clang__)
+#  define OCELOT_BENCH_ALLOC_NOINLINE __attribute__((noinline))
+#else
+#  define OCELOT_BENCH_ALLOC_NOINLINE
+#endif
+
+OCELOT_BENCH_ALLOC_NOINLINE void* operator new(std::size_t sz) {
     if (g_bench_hot_guard > 0) g_bench_hot_allocs.fetch_add(1, std::memory_order_relaxed);
     void* p = std::malloc(sz ? sz : 1u);
     if (!p) throw std::bad_alloc();
     return p;
 }
-void* operator new[](std::size_t sz) {
+OCELOT_BENCH_ALLOC_NOINLINE void* operator new[](std::size_t sz) {
     if (g_bench_hot_guard > 0) g_bench_hot_allocs.fetch_add(1, std::memory_order_relaxed);
     void* p = std::malloc(sz ? sz : 1u);
     if (!p) throw std::bad_alloc();
     return p;
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+OCELOT_BENCH_ALLOC_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+OCELOT_BENCH_ALLOC_NOINLINE void operator delete[](void* p) noexcept { std::free(p); }
+OCELOT_BENCH_ALLOC_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+OCELOT_BENCH_ALLOC_NOINLINE void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 

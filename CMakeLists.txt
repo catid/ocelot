@@ -52,6 +52,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             -mno-bmi -mno-bmi2 -mno-lzcnt -mno-popcnt -mno-fma -mno-f16c -mno-movbe -mno-adx
         )
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        # Darwin Clang otherwise inherits apple-m1 ISA features even with -march=armv8-a.
+        # Keep Apple scheduling independent of the per-object instruction set.
+        if(APPLE)
+            list(APPEND OCELOT_COMMON_CXX_FLAGS -mcpu=generic -mtune=apple-m1)
+        endif()
         list(APPEND OCELOT_BASELINE_ISA_FLAGS -march=armv8-a+nosimd+nocrypto -mgeneral-regs-only)
         if(NOT APPLE)
             list(APPEND OCELOT_COMMON_CXX_FLAGS -mno-outline-atomics)

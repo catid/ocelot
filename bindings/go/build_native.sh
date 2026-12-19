@@ -31,6 +31,9 @@ case "$ARCH" in
     )
     ;;
   aarch64|arm64)
+    if [[ "$(uname -s)" == Darwin ]]; then
+      COMMON_FLAGS+=(-mcpu=generic -mtune=apple-m1)
+    fi
     BASELINE_FLAGS=(-march=armv8-a+nosimd+nocrypto -mgeneral-regs-only)
     if [ "$(uname -s)" != "Darwin" ]; then
       BASELINE_FLAGS+=(-mno-outline-atomics)
