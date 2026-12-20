@@ -3660,7 +3660,61 @@ def test_v2_r2_callback_reset_reentry_copy_scratch_and_collision_hardening():
                     dec.extract_diff()
                 assert ei_sub_ed.value.code == ocelot._ffi.OCELOT_BAD_STATE
 
-        # R7-P1-07: Per-item snapshot & validation BEFORE advancing generator:
+        # R9-P2-03: Malformed subclass conversion results (where the user hook returns normally
+        # rather than raising — e.g. `bytes` subclass `__bytes__` returning `bytearray(self)`, or
+        # `bytearray` subclass `__buffer__` returning a released `memoryview`) MUST map to
+        # `OCELOT_BAD_STATE` with exactly 1 callback invocation, 0 committed diff, and untouched
+        # output sentinels under both normal Python and `-O`!
+        class _BytesReturningBytearray(bytes):
+            def __bytes__(self):
+                return bytearray(self)
+
+        class _BytearrayReturningReleasedView(bytearray):
+            def __buffer__(self, _flags: int):
+                mv_rel = memoryview(bytearray(32))
+                mv_rel.release()
+                return mv_rel
+
+        for mal_sub_cls in (_BytesReturningBytearray, _BytearrayReturningReleasedView):
+            mal_calls = []
+
+            def mal_sub_lookup(h0: int, _cls=mal_sub_cls):
+                mal_calls.append(h0)
+                return [_cls(struct.pack("<4Q", h0, 1, 2, 3))]
+
+            dec.reset(t5c_cfg)
+            dec.set_lookup(mal_sub_lookup)
+            dec.ingest_local_batch(b"".join(loc_keys))
+            with pytest.raises(ocelot.OcelotError) as ei_mal_sub:
+                dec.process_frame(f1)
+            assert ei_mal_sub.value.code == ocelot._ffi.OCELOT_BAD_STATE
+            assert len(mal_calls) == 1
+            n_rem_ms = ocelot.ctypes.c_size_t(0xA5A5)
+            n_loc_ms = ocelot.ctypes.c_size_t(0x5A5A)
+            out_rem_ms = (ocelot.ctypes.c_uint8 * 64)(*([0xCC] * 64))
+            out_loc_ms = (ocelot.ctypes.c_uint8 * 64)(*([0xDD] * 64))
+            assert ocelot._ffi.lib.ocelot_v2_decoder_diff_counts(
+                dec._handle,
+                ocelot.ctypes.byref(n_rem_ms),
+                ocelot.ctypes.byref(n_loc_ms),
+            ) == ocelot._ffi.OCELOT_BAD_STATE
+            assert n_rem_ms.value == 0xA5A5 and n_loc_ms.value == 0x5A5A
+            assert ocelot._ffi.lib.ocelot_v2_decoder_extract_diff(
+                dec._handle,
+                out_rem_ms,
+                2,
+                out_loc_ms,
+                2,
+            ) == ocelot._ffi.OCELOT_BAD_STATE
+            assert bytes(out_rem_ms) == b"\xcc" * 64 and bytes(out_loc_ms) == b"\xdd" * 64
+            with pytest.raises(ocelot.OcelotError) as ei_ms_dc:
+                dec.diff_counts()
+            assert ei_ms_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
+            with pytest.raises(ocelot.OcelotError) as ei_ms_ed:
+                dec.extract_diff()
+            assert ei_ms_ed.value.code == ocelot._ffi.OCELOT_BAD_STATE
+
+                # R7-P1-07: Per-item snapshot & validation BEFORE advancing generator:
         # (a) Reusing one mutable bytearray across distinct valid keys reconciles exactly;
         # (b) Releasing each yielded memoryview upon generator resumption reconciles exactly;
         # (c) Enforcing the 8-item bound stops without pulling item 9;

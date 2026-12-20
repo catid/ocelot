@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import argparse
+import heapq
+import platform
 import json
 import re
 import shlex
@@ -439,13 +441,47 @@ def parse_x86_disassembly_funcs(
     return [(fn, ins) for _sec, fn, ins in parse_x86_disassembly_funcs_with_sections(text)]
 
 
-def _extract_x86_elf_jtab_targets_by_fn_idx(
+X86_GPR64_SET: FrozenSet[str] = frozenset({
+    "%rsp", "%rbp", "%rax", "%rbx", "%rcx", "%rdx", "%rsi", "%rdi",
+    *(f"%r{i}" for i in range(8, 16)),
+})
+
+X86_ANY_GPR_TO_64: Dict[str, str] = {
+    "%rsp": "%rsp", "%esp": "%rsp", "%sp": "%rsp", "%spl": "%rsp",
+    "%rbp": "%rbp", "%ebp": "%rbp", "%bp": "%rbp", "%bpl": "%rbp",
+    "%rax": "%rax", "%eax": "%rax", "%ax": "%rax", "%al": "%rax", "%ah": "%rax",
+    "%rbx": "%rbx", "%ebx": "%rbx", "%bx": "%rbx", "%bl": "%rbx", "%bh": "%rbx",
+    "%rcx": "%rcx", "%ecx": "%rcx", "%cx": "%rcx", "%cl": "%rcx", "%ch": "%rcx",
+    "%rdx": "%rdx", "%edx": "%rdx", "%dx": "%rdx", "%dl": "%rdx", "%dh": "%rdx",
+    "%rsi": "%rsi", "%esi": "%rsi", "%si": "%rsi", "%sil": "%rsi",
+    "%rdi": "%rdi", "%edi": "%rdi", "%di": "%rdi", "%dil": "%rdi",
+    **{
+        sub_r: f"%r{i}"
+        for i in range(8, 16)
+        for sub_r in (f"%r{i}", f"%r{i}d", f"%r{i}w", f"%r{i}b")
+    },
+}
+
+X86_GPR_TOKEN_RE = re.compile(r"%[a-z0-9]+")
+
+
+def _extract_gprs_in_expr(expr: str) -> Set[str]:
+    out: Set[str] = set()
+    for tok in X86_GPR_TOKEN_RE.findall(expr.lower()):
+        g64 = X86_ANY_GPR_TO_64.get(tok)
+        if g64 is not None:
+            out.add(g64)
+    return out
+
+
+def _extract_x86_elf_per_jmp_targets_by_fn_idx(
     obj_path: Path,
     sec_funcs: Sequence[Tuple[str, str, Sequence[Tuple[int, str, str, str, str, str]]]],
-) -> Dict[int, Set[int]]:
-    """Parse ELF64 ET_REL (.o) .rela.text* + .rela.rodata*/.rela.data* jump-table relocations
-    (supporting both PIC R_X86_64_PC32 `.long .Lcase - .Ljtab` and non-PIC R_X86_64_64/32/32S)
-    so intra-function indirect jump targets are exact (R8-P1-02 & R8-P1-03)."""
+) -> Dict[int, Dict[int, Set[int]]]:
+    """Parse ELF64 ET_REL (.o) relocations and attribute jump-table target sets and external
+    GOT/PLT tail-call transfers to each INDIVIDUAL indirect `jmp` instruction index `u`
+    (`fi -> {u: Set[target_addr]}`), preserving `u not in out[fi]` fallback for any
+    genuinely unresolved indirect dispatch (R8-P1-02, R8-P1-03, R9-P1-01, R9-P1-02, R9-P2-01)."""
     if not obj_path.is_file() or not sec_funcs:
         return {}
     raw = obj_path.read_bytes()
@@ -506,6 +542,15 @@ def _extract_x86_elf_jtab_targets_by_fn_idx(
         sym_cache[symtab_idx] = out_s
         return out_s
 
+    def _is_data_sec(shndx: int) -> bool:
+        if shndx <= 0 or shndx >= len(shdrs):
+            return False
+        fl = shdrs[shndx][2]
+        nm = sec_names[shndx]
+        if (fl & 0x4) != 0 or (fl & 0x2) == 0:
+            return False
+        return not nm.startswith((".eh_frame", ".gcc_except_table", ".debug", ".note", ".comment"))
+
     funcs_by_sec: Dict[str, List[Tuple[int, int, int, Sequence[Tuple[int, str, str, str, str, str]]]]] = {}
     for fi, (sname, _fn, insns) in enumerate(sec_funcs):
         if not insns:
@@ -513,17 +558,16 @@ def _extract_x86_elf_jtab_targets_by_fn_idx(
         last_len = max(1, len(insns[-1][5].split()))
         funcs_by_sec.setdefault(sname, []).append((fi, insns[0][0], insns[-1][0] + last_len, insns))
 
-    fn_tables: Dict[int, Set[Tuple[int, int]]] = {}
+    ins_data_refs: Dict[int, Dict[int, Set[Tuple[int, int]]]] = {}
+    ext_reloc_insns: Dict[int, Set[int]] = {}
     all_ro_tbs: Dict[int, Set[int]] = {}
 
-    for si, (_sn, sh_type, _sfl, sh_off, sh_sz, sh_link, sh_info, sh_entsz) in enumerate(shdrs):
-        if sh_type != 4 or sh_info <= 0 or sh_info >= len(shdrs):  # SHT_RELA == 4
+    for _si, (_sn, sh_type, _sfl, sh_off, sh_sz, sh_link, sh_info, sh_entsz) in enumerate(shdrs):
+        if sh_type != 4 or sh_info <= 0 or sh_info >= len(shdrs):
             continue
-        tgt_flags = shdrs[sh_info][2]
-        if (tgt_flags & 0x4) == 0:  # must relocate an executable section
+        if (shdrs[sh_info][2] & 0x4) == 0:
             continue
-        exec_sec = sec_names[sh_info]
-        cand_fns = funcs_by_sec.get(exec_sec, ())
+        cand_fns = funcs_by_sec.get(sec_names[sh_info], ())
         if not cand_fns or sh_off + sh_sz > len(raw):
             continue
         syms = _get_syms(sh_link)
@@ -535,39 +579,71 @@ def _extract_x86_elf_jtab_targets_by_fn_idx(
             if sym_i >= len(syms):
                 continue
             st_shndx, st_val = syms[sym_i]
-            if st_shndx <= 0 or st_shndx >= len(shdrs):
-                continue
-            ro_flags = shdrs[st_shndx][2]
-            ro_name = sec_names[st_shndx]
-            if (ro_flags & 0x4) != 0 or (ro_flags & 0x2) == 0:
-                continue
-            if ro_name.startswith((".eh_frame", ".gcc_except_table", ".debug", ".note", ".comment")):
-                continue
             for fi, f_lo, f_hi, insns in cand_fns:
-                if f_lo <= r_offset < f_hi:
-                    if r_type in (2, 4):  # R_X86_64_PC32 / PLT32
-                        rip_delta = 4
-                        for ins_idx, ins in enumerate(insns):
-                            i_lo = ins[0]
-                            i_hi = insns[ins_idx + 1][0] if (ins_idx + 1) < len(insns) else f_hi
-                            if i_lo <= r_offset < i_hi:
-                                rip_delta = i_hi - r_offset
-                                break
-                        tb = st_val + r_addend + rip_delta
-                    elif r_type in (1, 10, 11):  # R_X86_64_64 / 32 / 32S
-                        tb = st_val + r_addend
-                    else:
+                if not (f_lo <= r_offset < f_hi):
+                    continue
+                matched_idx: Optional[int] = None
+                rip_delta = 4
+                for ins_idx, ins in enumerate(insns):
+                    i_lo = ins[0]
+                    i_hi = insns[ins_idx + 1][0] if (ins_idx + 1) < len(insns) else f_hi
+                    if i_lo <= r_offset < i_hi:
+                        matched_idx = ins_idx
+                        rip_delta = i_hi - r_offset
                         break
-                    if tb >= 0:
-                        fn_tables.setdefault(fi, set()).add((st_shndx, tb))
-                        all_ro_tbs.setdefault(st_shndx, set()).add(tb)
+                if matched_idx is None:
                     break
+                if st_shndx == 0:  # SHN_UNDEF external symbol (e.g. external@GOTPCREL / PLT)
+                    ext_reloc_insns.setdefault(fi, set()).add(matched_idx)
+                    break
+                if not _is_data_sec(st_shndx):
+                    break
+                if r_type in (2, 4, 9, 41, 42):  # PC32 / PLT32 / GOTPCREL*
+                    tb = st_val + r_addend + rip_delta
+                elif r_type in (1, 10, 11):  # R_X86_64_64 / 32 / 32S
+                    tb = st_val + r_addend
+                else:
+                    break
+                if tb >= 0:
+                    ins_data_refs.setdefault(fi, {}).setdefault(matched_idx, set()).add((st_shndx, tb))
+                    all_ro_tbs.setdefault(st_shndx, set()).add(tb)
+                break
 
-    if not fn_tables:
+    if not ins_data_refs and not ext_reloc_insns:
         return {}
 
+    # 1-hop pointer dereference (e.g. `.data.rel.ro` pointer `.quad .Ljtab` -> `.rodata` jump table -> `.text`, R9-P1-02)
+    ptr_forward: Dict[Tuple[int, int], Set[Tuple[int, int]]] = {}
+    if all_ro_tbs:
+        for _hop in range(2):
+            added_hop = False
+            for _si, (_sn, sh_type, _sfl, sh_off, sh_sz, sh_link, sh_info, sh_entsz) in enumerate(shdrs):
+                if sh_type != 4 or sh_info not in all_ro_tbs or sh_off + sh_sz > len(raw):
+                    continue
+                known_tbs = set(all_ro_tbs[sh_info])
+                syms = _get_syms(sh_link)
+                entsz = sh_entsz if sh_entsz >= 24 else 24
+                for pos in range(sh_off, sh_off + sh_sz - entsz + 1, entsz):
+                    ro_off, r_info, r_addend = struct.unpack_from("<QQq", raw, pos)
+                    if ro_off not in known_tbs:
+                        continue
+                    sym_i = r_info >> 32
+                    r_type = r_info & 0xFFFFFFFF
+                    if sym_i >= len(syms) or r_type not in (1, 10, 11):
+                        continue
+                    tgt_shndx, tgt_val = syms[sym_i]
+                    if _is_data_sec(tgt_shndx):
+                        tb2 = tgt_val + r_addend
+                        if tb2 >= 0 and (tgt_shndx, tb2) not in ptr_forward.get((sh_info, ro_off), ()):
+                            ptr_forward.setdefault((sh_info, ro_off), set()).add((tgt_shndx, tb2))
+                            if tb2 not in all_ro_tbs.setdefault(tgt_shndx, set()):
+                                all_ro_tbs[tgt_shndx].add(tb2)
+                                added_hop = True
+            if not added_hop:
+                break
+
     targets_of_table: Dict[Tuple[int, int], Set[Tuple[str, int]]] = {}
-    for si, (_sn, sh_type, _sfl, sh_off, sh_sz, sh_link, sh_info, sh_entsz) in enumerate(shdrs):
+    for _si, (_sn, sh_type, _sfl, sh_off, sh_sz, sh_link, sh_info, sh_entsz) in enumerate(shdrs):
         if sh_type != 4 or sh_info not in all_ro_tbs or sh_off + sh_sz > len(raw):
             continue
         tbs_sorted = sorted(all_ro_tbs[sh_info])
@@ -575,10 +651,13 @@ def _extract_x86_elf_jtab_targets_by_fn_idx(
         entsz = sh_entsz if sh_entsz >= 24 else 24
         for pos in range(sh_off, sh_off + sh_sz - entsz + 1, entsz):
             ro_off, r_info, r_addend = struct.unpack_from("<QQq", raw, pos)
+            # Do not let a 1-hop pointer cell at `ro_off` swallow subsequent table entries
             tb_candidates = [t for t in tbs_sorted if t <= ro_off]
             if not tb_candidates:
                 continue
             tb = tb_candidates[-1]
+            if (sh_info, tb) in ptr_forward and ro_off >= tb + 8:
+                continue
             sym_i = r_info >> 32
             r_type = r_info & 0xFFFFFFFF
             if sym_i >= len(syms):
@@ -594,20 +673,164 @@ def _extract_x86_elf_jtab_targets_by_fn_idx(
                 continue
             targets_of_table.setdefault((sh_info, tb), set()).add((sec_names[tgt_shndx], tgt_addr))
 
-    out_by_fi: Dict[int, Set[int]] = {}
-    for fi, tbls in fn_tables.items():
+    for _hop in range(2):
+        for src_k, dst_ks in ptr_forward.items():
+            for dk in dst_ks:
+                if dk in targets_of_table:
+                    targets_of_table.setdefault(src_k, set()).update(targets_of_table[dk])
+
+    # Only data symbols that actually resolve to >= 1 executable target are code jump tables (R9-P1-02)!
+    resolved_code_tables = frozenset(k for k, v in targets_of_table.items() if v)
+
+    out_per_fn: Dict[int, Dict[int, Set[int]]] = {}
+    affected_fis = sorted(set(ins_data_refs) | set(ext_reloc_insns))
+    for fi in affected_fis:
         f_sec, _f_nm, insns = sec_funcs[fi]
-        if not insns:
+        n_ins = len(insns)
+        if n_ins == 0:
             continue
         f_lo, f_hi = insns[0][0], insns[-1][0]
-        addrs: Set[int] = set()
-        for key in tbls:
-            for t_sec, addr in targets_of_table.get(key, ()):
-                if t_sec == f_sec and f_lo <= addr <= f_hi:
-                    addrs.add(addr)
-        out_by_fi[fi] = addrs
-    return out_by_fi
+        addr_to_idx = {ins[0]: idx for idx, ins in enumerate(insns)}
+        direct_succs: List[List[int]] = [[] for _ in range(n_ins)]
+        ind_jmps: List[int] = []
+        for idx, ins in enumerate(insns):
+            eff_raw = re.sub(r"^(?:notrack|bnd)\s+", "", ins[3].strip(), flags=re.I)
+            eff_mnem = eff_raw.split()[0].lower() if eff_raw else ins[1].lower()
+            uncond = False
+            if eff_mnem.startswith("j"):
+                mb = X86_BRANCH_TARGET_RE.match(eff_raw)
+                if mb:
+                    t_i = addr_to_idx.get(int(mb.group(1), 16))
+                    if t_i is not None:
+                        direct_succs[idx].append(t_i)
+                    if eff_mnem in ("jmp", "jmpq"):
+                        uncond = True
+                elif eff_mnem in ("jmp", "jmpq"):
+                    uncond = True
+                    if "@plt" not in eff_raw.lower():
+                        ind_jmps.append(idx)
+            if not (eff_mnem in ("ret", "retq", "ud2", "hlt") or uncond) and (idx + 1) < n_ins:
+                direct_succs[idx].append(idx + 1)
 
+        if not ind_jmps:
+            continue
+
+        f_drefs = ins_data_refs.get(fi, {})
+        f_ext = ext_reloc_insns.get(fi, set())
+
+        # Forward GPR provenance tracking: Tag = ("TBL", ro_shndx, tb) | ("EXT",)
+        prov_in: List[Optional[Dict[str, FrozenSet[Tuple[object, ...]]]]] = [None] * n_ins
+        prov_in[0] = {}
+        wl: List[int] = [0]
+        while wl:
+            u = wl.pop()
+            pin = prov_in[u]
+            if pin is None:
+                continue
+            pout = dict(pin)
+            ins_u = insns[u]
+            mn_u = ins_u[1].lower()
+            code_u = ins_u[2]
+            if mn_u in ("notrack", "bnd"):
+                sp_u = code_u.split(None, 1)
+                code_u = sp_u[1].strip() if len(sp_u) > 1 else ""
+                mn_u = code_u.split()[0].lower() if code_u else ""
+
+            u_tbl_tags: Set[Tuple[object, ...]] = {
+                ("TBL", rs, tb)
+                for (rs, tb) in f_drefs.get(u, ())
+                if (rs, tb) in resolved_code_tables
+            }
+            u_is_ext = u in f_ext
+
+            if mn_u in ("call", "callq"):
+                for cs_r in ("%rax", "%rcx", "%rdx", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"):
+                    pout.pop(cs_r, None)
+            elif "," in code_u and not mn_u.startswith(("cmp", "test")):
+                src_part, dst_part = code_u.rsplit(",", 1)
+                dst_g = X86_ANY_GPR_TO_64.get(dst_part.strip().lower())
+                if dst_g is not None and dst_g != "%rsp":
+                    if u_tbl_tags:
+                        pout[dst_g] = frozenset(u_tbl_tags)
+                    elif u_is_ext and mn_u.startswith(("mov", "lea")):
+                        pout[dst_g] = frozenset({("EXT",)})
+                    elif mn_u.startswith(("mov", "lea", "add")):
+                        src_expr = src_part.split(None, 1)[1] if len(src_part.split(None, 1)) > 1 else ""
+                        src_regs = _extract_gprs_in_expr(src_expr)
+                        if mn_u.startswith("add"):
+                            src_regs.add(dst_g)
+                        acc_tags: Set[Tuple[object, ...]] = set()
+                        has_mem_deref = "(" in src_expr and not mn_u.startswith("lea")
+                        for sr in src_regs:
+                            for tg in pin.get(sr, ()):
+                                if tg[0] == "EXT" and (has_mem_deref or mn_u.startswith("add")):
+                                    continue
+                                acc_tags.add(tg)
+                        if acc_tags:
+                            pout[dst_g] = frozenset(acc_tags)
+                        else:
+                            pout.pop(dst_g, None)
+                    else:
+                        pout.pop(dst_g, None)
+            elif mn_u in ("pop", "popq"):
+                op_p = code_u.split(None, 1)[1].strip().lower() if len(code_u.split(None, 1)) > 1 else ""
+                dg = X86_ANY_GPR_TO_64.get(op_p)
+                if dg is not None:
+                    pout.pop(dg, None)
+
+            for v in direct_succs[u]:
+                pv = prov_in[v]
+                if pv is None:
+                    prov_in[v] = dict(pout)
+                    wl.append(v)
+                else:
+                    all_ks = set(pv) | set(pout)
+                    m_pv: Dict[str, FrozenSet[Tuple[object, ...]]] = {}
+                    for rk in all_ks:
+                        u_set = pv.get(rk, frozenset()) | pout.get(rk, frozenset())
+                        if u_set:
+                            m_pv[rk] = u_set
+                    if m_pv != pv:
+                        prov_in[v] = m_pv
+                        wl.append(v)
+
+        fn_jmp_map: Dict[int, Set[int]] = {}
+        for u in ind_jmps:
+            if u in f_ext:
+                fn_jmp_map[u] = set()
+                continue
+            direct_tbls = [
+                (rs, tb) for (rs, tb) in f_drefs.get(u, ()) if (rs, tb) in resolved_code_tables
+            ]
+            if direct_tbls:
+                fn_jmp_map[u] = {
+                    addr
+                    for key in direct_tbls
+                    for (t_sec, addr) in targets_of_table.get(key, ())
+                    if t_sec == f_sec and f_lo <= addr <= f_hi
+                }
+                continue
+            u_pin = prov_in[u] or {}
+            eff_u = re.sub(r"^(?:notrack|bnd)\s+", "", insns[u][2].strip(), flags=re.I)
+            jmp_op = eff_u.split(None, 1)[1].strip() if len(eff_u.split(None, 1)) > 1 else ""
+            u_regs = _extract_gprs_in_expr(jmp_op)
+            reg_tags: Set[Tuple[object, ...]] = set()
+            for ur in u_regs:
+                reg_tags.update(u_pin.get(ur, ()))
+            tbl_from_regs = [(int(t[1]), int(t[2])) for t in reg_tags if t[0] == "TBL"]  # type: ignore[arg-type]
+            if tbl_from_regs:
+                fn_jmp_map[u] = {
+                    addr
+                    for key in tbl_from_regs
+                    for (t_sec, addr) in targets_of_table.get(key, ())
+                    if t_sec == f_sec and f_lo <= addr <= f_hi
+                }
+            elif ("EXT",) in reg_tags and "(" not in jmp_op:
+                fn_jmp_map[u] = set()
+            # Otherwise leave `u` unmapped so per-dispatch fallback remains active (R9-P1-02)!
+        if fn_jmp_map:
+            out_per_fn[fi] = fn_jmp_map
+    return out_per_fn
 
 def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[str]]]:
     """Parse both 3-column GNU objdump and 4-column ELF/Mach-O llvm-objdump -d output."""
@@ -710,15 +933,46 @@ def _extract_stack_slot_key(
     return None
 
 
+X86_MOV_REG_TO_MEM_RE = re.compile(
+    r"^movq?\s+(%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))\s*,\s*(-?(?:0x[0-9a-fA-F]+|\d+)?\(%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5])\))$"
+)
+X86_MOV_MEM_TO_REG_RE = re.compile(
+    r"^movq?\s+(-?(?:0x[0-9a-fA-F]+|\d+)?\(%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5])\))\s*,\s*(%r(?:bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))$"
+)
+X86_FIXED_RIP_JMP_OP_RE = re.compile(r"^\*[^,()]*\(%rip\)", re.I)
+
+
+def _invalidate_x86_saved_mem_range(
+    cur: Dict[str, Tuple[str, int]],
+    slot_key: str,
+    width_bytes: int,
+) -> None:
+    if ":" not in slot_key:
+        return
+    rtag, boff_s = slot_key.rsplit(":", 1)
+    try:
+        boff = int(boff_s)
+    except ValueError:
+        return
+    prefix = f"@mem:{rtag}:"
+    for mk in [k for k in cur if k.startswith(prefix)]:
+        try:
+            moff = int(mk[len(prefix):])
+        except ValueError:
+            continue
+        if (boff - 8) < moff < (boff + width_bytes):
+            cur.pop(mk, None)
+
+
 def _step_x86_stack_alias_insn(
     cur_in: Dict[str, Tuple[str, int]],
     ins: Tuple[int, str, str, str, str, str],
     has_rbp_frame: bool,
 ) -> Dict[str, Tuple[str, int]]:
-    """Canonicalize every stack pointer and stack-derived GPR alias against a stable function-entry
-    frame origin `("cfa", offset_from_entry_rsp)` (or `("rsp@<addr>", 0)` after dynamic stack
-    realignment), so stack-pointer movement (`push`/`pop`, `sub`/`add`, `lea`/`mov` into `%rsp`)
-    never alters the canonical slot key of an unchanged stack-derived GPR like `%r12` (R8-P1-04 & R8-P1-05)."""
+    """Canonicalize every stack pointer and stack-derived GPR alias against stable frame origins
+    (`"cfa"`, dynamic realignment `"rsp@<addr>"`, or join-epoch `"spj@<idx>"`), while tracking
+    saved/restored stack-slot GPR provenance across balanced `pushq`/`popq` and 64-bit `movq`
+    spills (R8-P1-04, R8-P1-05, R9-P1-03, R9-P1-04)."""
     cur = dict(cur_in)
     mnem, code = ins[1].lower(), ins[2]
     if mnem in ("notrack", "bnd"):
@@ -751,6 +1005,25 @@ def _step_x86_stack_alias_insn(
         else:
             cur.pop(dst, None)
         return cur
+    m_r2m = X86_MOV_REG_TO_MEM_RE.match(code)
+    if m_r2m:
+        src_r, dst_mem = m_r2m.groups()
+        sk = _extract_stack_slot_key(dst_mem, has_rbp_frame, cur)
+        if sk is not None:
+            _invalidate_x86_saved_mem_range(cur, sk, 8)
+            if src_r in cur and sum(1 for k in cur if k.startswith("@mem:")) < 16:
+                cur[f"@mem:{sk}"] = cur[src_r]
+        return cur
+    m_m2r = X86_MOV_MEM_TO_REG_RE.match(code)
+    if m_m2r:
+        src_mem, dst_r = m_m2r.groups()
+        sk = _extract_stack_slot_key(src_mem, has_rbp_frame, cur)
+        mem_k = f"@mem:{sk}" if sk is not None else ""
+        if mem_k and mem_k in cur:
+            cur[dst_r] = cur[mem_k]
+        else:
+            cur.pop(dst_r, None)
+        return cur
     mad = X86_ADD_IMM_GPR_RE.match(code)
     if mad:
         op, imm_s, dst = mad.groups()
@@ -760,46 +1033,53 @@ def _step_x86_stack_alias_insn(
             cur[dst] = (rtag, boff + (imm if op == "add" else -imm))
         return cur
     if mnem in ("push", "pushq"):
+        op_part = code.split(None, 1)[1].strip().lower() if len(code.split(None, 1)) > 1 else ""
+        src_g64 = X86_ANY_GPR_TO_64.get(op_part)
         if "%rsp" in cur:
             rtag, boff = cur["%rsp"]
-            cur["%rsp"] = (rtag, boff - 8)
+            saved_val = cur.get(src_g64) if (src_g64 is not None and op_part == src_g64) else None
+            new_off = boff - 8
+            cur["%rsp"] = (rtag, new_off)
+            _invalidate_x86_saved_mem_range(cur, f"{rtag}:{new_off}", 8)
+            if saved_val is not None and sum(1 for k in cur if k.startswith("@mem:")) < 16:
+                cur[f"@mem:{rtag}:{new_off}"] = saved_val
         return cur
     if mnem in ("call", "callq"):
         for caller_saved in ("%rax", "%rcx", "%rdx", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"):
             cur.pop(caller_saved, None)
         return cur
     if mnem in ("pop", "popq"):
+        op_part = code.split(None, 1)[1].strip().lower() if len(code.split(None, 1)) > 1 else ""
+        dst_g64 = X86_ANY_GPR_TO_64.get(op_part)
+        restored_val: Optional[Tuple[str, int]] = None
         if "%rsp" in cur:
             rtag, boff = cur["%rsp"]
+            restored_val = cur.pop(f"@mem:{rtag}:{boff}", None)
             cur["%rsp"] = (rtag, boff + 8)
-        op_part = code.split(None, 1)[1].strip() if len(code.split(None, 1)) > 1 else ""
-        if op_part in ("%rsp", "%esp"):
-            cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
-        else:
-            for g64, g32 in X86_GPR64_TO_32.items():
-                if op_part in (g64, g32):
-                    cur.pop(g64, None)
-                    break
+        if dst_g64 == "%rsp":
+            cur["%rsp"] = restored_val if (restored_val is not None and op_part == "%rsp") else (f"rsp@{ins[0]:x}", 0)
+        elif dst_g64 is not None:
+            if restored_val is not None and op_part == dst_g64:
+                cur[dst_g64] = restored_val
+            else:
+                cur.pop(dst_g64, None)
         return cur
     if mnem in ("inc", "incq", "dec", "decq"):
-        op_part = code.split(None, 1)[1].strip() if len(code.split(None, 1)) > 1 else ""
+        op_part = code.split(None, 1)[1].strip().lower() if len(code.split(None, 1)) > 1 else ""
         delta = 1 if mnem.startswith("inc") else -1
-        if op_part == "%rsp":
-            if "%rsp" in cur:
+        g64 = X86_ANY_GPR_TO_64.get(op_part)
+        if g64 == "%rsp":
+            if op_part == "%rsp" and "%rsp" in cur:
                 rtag, boff = cur["%rsp"]
                 cur["%rsp"] = (rtag, boff + delta)
-        elif op_part == "%esp":
-            cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
-        else:
-            for g64, g32 in X86_GPR64_TO_32.items():
-                if op_part == g64:
-                    if g64 in cur:
-                        rtag, boff = cur[g64]
-                        cur[g64] = (rtag, boff + delta)
-                    break
-                if op_part == g32:
-                    cur.pop(g64, None)
-                    break
+            else:
+                cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
+        elif g64 is not None:
+            if op_part == g64 and g64 in cur:
+                rtag, boff = cur[g64]
+                cur[g64] = (rtag, boff + delta)
+            else:
+                cur.pop(g64, None)
         return cur
     if mnem in ("leave", "leaveq"):
         if "%rbp" in cur:
@@ -812,23 +1092,26 @@ def _step_x86_stack_alias_insn(
     if "," in code and not mnem.startswith(("cmp", "test")):
         if mnem.startswith("xchg") and not _is_x86_alignment_padding_insn(ins):
             lhs_rhs = code.split(None, 1)[1] if len(code.split(None, 1)) > 1 else ""
-            for op_tok in (t.strip() for t in lhs_rhs.split(",")):
-                if op_tok in ("%rsp", "%esp"):
+            for op_tok in (t.strip().lower() for t in lhs_rhs.split(",")):
+                g64 = X86_ANY_GPR_TO_64.get(op_tok)
+                if g64 == "%rsp":
                     cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
-                else:
-                    for g64, g32 in X86_GPR64_TO_32.items():
-                        if op_tok in (g64, g32):
-                            cur.pop(g64, None)
-                            break
+                elif g64 is not None:
+                    cur.pop(g64, None)
             return cur
         dst_op = code.rsplit(",", 1)[-1].strip()
-        if dst_op in ("%rsp", "%esp"):
+        if "(" in dst_op:
+            sk_d = _extract_stack_slot_key(dst_op, has_rbp_frame, cur)
+            if sk_d is not None:
+                w_b = 64 if "%zmm" in code else (32 if "%ymm" in code else (16 if "%xmm" in code else 8))
+                _invalidate_x86_saved_mem_range(cur, sk_d, w_b)
+            return cur
+        dst_g64 = X86_ANY_GPR_TO_64.get(dst_op.lower())
+        if dst_g64 == "%rsp":
             cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
             return cur
-        for g64, g32 in X86_GPR64_TO_32.items():
-            if dst_op in (g64, g32):
-                cur.pop(g64, None)
-                break
+        if dst_g64 is not None:
+            cur.pop(dst_g64, None)
     return cur
 
 
@@ -843,13 +1126,43 @@ def _is_x86_alignment_padding_insn(ins: Tuple[int, str, str, str, str, str]) -> 
     return False
 
 
+def _is_x86_raw_external_tail_jmp(
+    insns: Sequence[Tuple[int, str, str, str, str, str]],
+    u: int,
+) -> bool:
+    """Detect proven external / single-slot RIP-relative indirect tail transfers in raw disassembly
+    (`jmp *sym@GOTPCREL(%rip)`, `jmp *0x0(%rip)`, `@plt`, or `mov sym@GOTPCREL(%rip), %reg; jmp *%reg`)
+    so acyclic tail calls never fabricate speculative local backedges (R9-P2-01)."""
+    eff_raw = re.sub(r"^(?:notrack|bnd)\s+", "", insns[u][3].strip(), flags=re.I)
+    low_raw = eff_raw.lower()
+    if any(tok in low_raw for tok in ("@plt", "@gotpcrel", "@got")):
+        return True
+    eff_code = re.sub(r"^(?:notrack|bnd)\s+", "", insns[u][2].strip(), flags=re.I)
+    jmp_op = eff_code.split(None, 1)[1].strip() if len(eff_code.split(None, 1)) > 1 else ""
+    if X86_FIXED_RIP_JMP_OP_RE.match(jmp_op):
+        return True
+    if jmp_op.startswith("*%") and "(" not in jmp_op:
+        treg = X86_ANY_GPR_TO_64.get(jmp_op[1:].strip().lower())
+        if treg is not None:
+            for k in range(u - 1, max(-1, u - 8), -1):
+                k_raw = insns[k][3].lower()
+                k_code = insns[k][2]
+                if insns[k][1].lower().startswith("j") or insns[k][1].lower() in ("ret", "retq", "call", "callq"):
+                    break
+                if "," in k_code:
+                    d_op = X86_ANY_GPR_TO_64.get(k_code.rsplit(",", 1)[-1].strip().lower())
+                    if d_op == treg:
+                        return any(tok in k_raw for tok in ("@gotpcrel", "@got", "@plt"))
+    return False
+
+
 def _build_x86_cfg_with_speculative(
     insns: Sequence[Tuple[int, str, str, str, str, str]],
-    exact_indirect_addrs: Optional[Set[int]] = None,
+    per_jmp_exact_addrs: Optional[Dict[int, Set[int]]] = None,
 ) -> Tuple[List[List[int]], List[List[int]], List[List[int]], List[Tuple[int, int]]]:
     """Build shared intra-function x86-64 CFG honoring non-fallthrough barriers, CET `notrack jmp`,
-    exact ELF jump-table relocation targets when available (`exact_indirect_addrs`), and
-    fall-through shared `jcc`/`jmp` case leaders (R3-P2-02..R8-P1-03)."""
+    per-dispatch ELF jump-table relocation targets (`per_jmp_exact_addrs`), proven external tail-call
+    exclusions (R9-P2-01), and per-dispatch fallback for unresolved indirect jumps (R9-P1-01 & R9-P1-02)."""
     n_ins = len(insns)
     if n_ins == 0:
         return [], [], [], []
@@ -890,33 +1203,33 @@ def _build_x86_cfg_with_speculative(
             confirmed_succs[i].append(i + 1)
 
     if indirect_jmp_idxs:
-        if exact_indirect_addrs is not None:
-            exact_leaders = sorted(
-                addr_to_idx[a] for a in exact_indirect_addrs if a in addr_to_idx
-            )
-            for u in indirect_jmp_idxs:
+        heuristic_leaders: Optional[List[int]] = None
+        for u in indirect_jmp_idxs:
+            if per_jmp_exact_addrs is not None and u in per_jmp_exact_addrs:
+                exact_leaders = sorted(
+                    addr_to_idx[a] for a in per_jmp_exact_addrs[u] if a in addr_to_idx
+                )
                 for k in exact_leaders:
                     if k != u and k not in succs[u]:
                         succs[u].append(k)
                         preds[k].append(u)
                         confirmed_succs[u].append(k)
-        else:
-            # Heuristic fallback for raw disassembly text without ELF relocations:
-            # include both post-barrier leaders and intra-function direct branch targets (R8-P1-03),
-            # while marking these edges speculative so they never erase direct-path aliases (R8-P1-02)!
-            indirect_leaders: List[int] = []
-            for b in barrier_idxs:
-                k = b + 1
-                while k < n_ins and _is_x86_alignment_padding_insn(insns[k]):
-                    k += 1
-                if k < n_ins and not _is_x86_alignment_padding_insn(insns[k]):
-                    if k not in indirect_leaders:
-                        indirect_leaders.append(k)
-            for dt in direct_branch_targets:
-                if not _is_x86_alignment_padding_insn(insns[dt]) and dt not in indirect_leaders:
-                    indirect_leaders.append(dt)
-            for u in indirect_jmp_idxs:
-                for k in indirect_leaders:
+            else:
+                if _is_x86_raw_external_tail_jmp(insns, u):
+                    continue
+                if heuristic_leaders is None:
+                    heuristic_leaders = []
+                    for b in barrier_idxs:
+                        k = b + 1
+                        while k < n_ins and _is_x86_alignment_padding_insn(insns[k]):
+                            k += 1
+                        if k < n_ins and not _is_x86_alignment_padding_insn(insns[k]):
+                            if k not in heuristic_leaders:
+                                heuristic_leaders.append(k)
+                    for dt in direct_branch_targets:
+                        if not _is_x86_alignment_padding_insn(insns[dt]) and dt not in heuristic_leaders:
+                            heuristic_leaders.append(dt)
+                for k in heuristic_leaders:
                     if k != u and k not in succs[u]:
                         succs[u].append(k)
                         preds[k].append(u)
@@ -927,33 +1240,104 @@ def _build_x86_cfg_with_speculative(
 
 def _build_x86_cfg(
     insns: Sequence[Tuple[int, str, str, str, str, str]],
-    exact_indirect_addrs: Optional[Set[int]] = None,
+    per_jmp_exact_addrs: Optional[Dict[int, Set[int]]] = None,
 ) -> Tuple[List[List[int]], List[List[int]]]:
-    succs, preds, _csuccs, _spec = _build_x86_cfg_with_speculative(insns, exact_indirect_addrs)
+    succs, preds, _csuccs, _spec = _build_x86_cfg_with_speculative(insns, per_jmp_exact_addrs)
     return succs, preds
+
+
+def _compute_x86_rpo_ranks(n_ins: int, succs: Sequence[Sequence[int]]) -> List[int]:
+    visited = [False] * n_ins
+    post: List[int] = []
+    for root in range(n_ins):
+        if visited[root]:
+            continue
+        st: List[Tuple[int, int]] = [(root, 0)]
+        visited[root] = True
+        while st:
+            u, ei = st[-1]
+            if ei < len(succs[u]):
+                st[-1] = (u, ei + 1)
+                v = succs[u][ei]
+                if not visited[v]:
+                    visited[v] = True
+                    st.append((v, 0))
+            else:
+                post.append(u)
+                st.pop()
+    ranks = [n_ins] * n_ins
+    for r_i, node in enumerate(reversed(post)):
+        ranks[node] = r_i
+    return ranks
 
 
 def _compute_x86_stack_alias_at_insns(
     insns: Sequence[Tuple[int, str, str, str, str, str]],
     has_rbp_frame: bool,
-    exact_indirect_addrs: Optional[Set[int]] = None,
+    per_jmp_exact_addrs: Optional[Dict[int, Set[int]]] = None,
 ) -> List[Dict[str, Tuple[str, int]]]:
     """CFG-aware monotone dataflow tracker for fixed-offset stack-derived GPR aliases (%rsp/%rbp -> %rN)."""
     n_ins = len(insns)
     if n_ins == 0:
         return []
-    _succs, _preds, confirmed_succs, speculative_edges = _build_x86_cfg_with_speculative(
-        insns, exact_indirect_addrs
+    full_succs, _preds, confirmed_succs, speculative_edges = _build_x86_cfg_with_speculative(
+        insns, per_jmp_exact_addrs
     )
+    rpo_ranks = _compute_x86_rpo_ranks(n_ins, full_succs)
 
-    # Seed strictly from function entry (idx 0) with canonical entry-RSP origin `("cfa", 0)`.
+    def _tag_level(rtag: str) -> int:
+        if rtag in ("cfa", "rbp"):
+            return 0
+        if rtag.startswith("rsp@"):
+            return 1
+        if rtag.startswith("spj@"):
+            try:
+                jv = int(rtag[4:])
+                return 2 + (n_ins - rpo_ranks[jv])
+            except (ValueError, IndexError):
+                return 2
+        return 0
+
     in_maps: List[Optional[Dict[str, Tuple[str, int]]]] = [None] * n_ins
     in_maps[0] = {"%rsp": ("cfa", 0)}
-    worklist: List[int] = [0]
+    heap_wl: List[Tuple[int, int]] = [(rpo_ranks[0], 0)]
+    in_wl: Set[int] = {0}
+
+    def _push_wl(node: int) -> None:
+        if node not in in_wl:
+            in_wl.add(node)
+            heapq.heappush(heap_wl, (rpo_ranks[node], node))
+
+    def _merge_into(prev_v: Dict[str, Tuple[str, int]], cur_out: Dict[str, Tuple[str, int]], v: int) -> Dict[str, Tuple[str, int]]:
+        merged: Dict[str, Tuple[str, int]] = {}
+        for k, pval in prev_v.items():
+            cval = cur_out.get(k)
+            if cval is None:
+                continue
+            if cval == pval:
+                merged[k] = pval
+                continue
+            plev, clev = _tag_level(pval[0]), _tag_level(cval[0])
+            if k == "%rsp":
+                # R9-P1-03: Preserve stack-pointer provenance when incoming %rsp offsets differ!
+                jtag = f"spj@{v}"
+                jlev = _tag_level(jtag)
+                best_tag = jtag
+                best_lev = jlev
+                if plev > best_lev:
+                    best_tag, best_lev = pval[0], plev
+                if clev > best_lev:
+                    best_tag, best_lev = cval[0], clev
+                merged[k] = (best_tag, 0)
+            elif not k.startswith("@mem:") and plev != clev:
+                # Upgrade stale pre-widening origin to coarser enclosing join-epoch origin
+                merged[k] = cval if clev > plev else pval
+        return merged
 
     def _drain_confirmed() -> None:
-        while worklist:
-            u = worklist.pop()
+        while heap_wl:
+            _rk, u = heapq.heappop(heap_wl)
+            in_wl.discard(u)
             cur_in = in_maps[u]
             if cur_in is None:
                 continue
@@ -962,43 +1346,44 @@ def _compute_x86_stack_alias_at_insns(
                 prev_v = in_maps[v]
                 if prev_v is None:
                     in_maps[v] = dict(cur_out)
-                    worklist.append(v)
+                    _push_wl(v)
                 else:
-                    merged = {k: val for k, val in prev_v.items() if cur_out.get(k) == val}
+                    merged = _merge_into(prev_v, cur_out, v)
                     if merged != prev_v:
                         in_maps[v] = merged
-                        worklist.append(v)
+                        _push_wl(v)
 
     _drain_confirmed()
     if speculative_edges:
-        # Seed switch-only leaders that were unreachable via direct edges alone without
-        # erasing aliases on blocks already reached along confirmed direct paths (R8-P1-02).
         progressed = True
         while progressed:
             progressed = False
-            for u, v in sorted(speculative_edges, key=lambda uv: uv[1]):
+            for u, v in sorted(speculative_edges, key=lambda uv: rpo_ranks[uv[1]]):
                 u_in = in_maps[u]
                 if u_in is not None and in_maps[v] is None:
                     in_maps[v] = dict(_step_x86_stack_alias_insn(u_in, insns[u], has_rbp_frame))
-                    worklist.append(v)
+                    _push_wl(v)
                     _drain_confirmed()
                     progressed = True
                     break
 
-    return [dict(m) if m is not None else {} for m in in_maps]
+    return [
+        {k: val for k, val in m.items() if not k.startswith("@mem:")} if m is not None else {}
+        for m in in_maps
+    ]
 
 
 def _find_natural_loops(
     insns: Sequence[Tuple[int, str, str, str, str, str]],
-    exact_indirect_addrs: Optional[Set[int]] = None,
+    per_jmp_exact_addrs: Optional[Dict[int, Set[int]]] = None,
 ) -> List[FrozenSet[int]]:
     """Construct exact intra-function CFG natural-loop instruction-index sets
     L(h, t) = {v in B(h, t) : h ->* v inside B(h, t)} over the shared indirect-target-aware
-    CFG (R6-P1-02..R8-P1-03), excluding one-shot prologues and ret/exit epilogues."""
+    CFG (R6-P1-02..R9-P1-02), excluding one-shot prologues and ret/exit epilogues."""
     n_ins = len(insns)
     if n_ins == 0:
         return []
-    succs, preds = _build_x86_cfg(insns, exact_indirect_addrs)
+    succs, preds = _build_x86_cfg(insns, per_jmp_exact_addrs)
     back_edges_set: Set[Tuple[int, int]] = set()
     for u in range(n_ins):
         for v in succs[u]:
@@ -1053,7 +1438,7 @@ def _find_natural_loops(
 
 def _collect_x86_loop_called_intra_tu_fns(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
-    jtab_targets_by_fn_idx: Optional[Dict[int, Set[int]]] = None,
+    jtab_targets_by_fn_idx: Optional[Dict[int, Dict[int, Set[int]]]] = None,
 ) -> Set[str]:
     """Return transitive closure of intra-TU functions called inside any natural loop."""
     fn_map = {fn: insns for fn, insns in func_insns}
@@ -1087,7 +1472,7 @@ def _collect_x86_loop_called_intra_tu_fns(
 
 def scan_avx512_hot_loop_zmm_spills(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
-    jtab_targets_by_fn_idx: Optional[Dict[int, Set[int]]] = None,
+    jtab_targets_by_fn_idx: Optional[Dict[int, Dict[int, Set[int]]]] = None,
 ) -> List[Tuple[str, str]]:
     """Detect 64-byte %zmm stack spills/reloads (%rsp/%rbp and stack-derived GPR aliases)
     across ALL loop nesting levels AND transitive intra-TU loop-called helpers."""
@@ -1179,7 +1564,7 @@ YMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa|dqu|ap[sd]|up[sd]|ntdq[a]?)$")
 
 def scan_avx2_hot_loop_ymm_spills(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
-    jtab_targets_by_fn_idx: Optional[Dict[int, Set[int]]] = None,
+    jtab_targets_by_fn_idx: Optional[Dict[int, Dict[int, Set[int]]]] = None,
 ) -> List[Tuple[str, str]]:
     """Detect 32-byte %ymm allocator stack spills and folded reloads (%rsp/%rbp and stack-derived
     GPR aliases) across ALL functions, ALL natural loop levels, and ALL transitive intra-TU
@@ -1412,7 +1797,7 @@ def check_x86_tu_isa_rules(
     allow_fma: bool = False,
     allow_avx512_vnni: bool = False,
     check_zmm_spills: bool = True,
-    jtab_targets_by_fn_idx: Optional[Dict[int, Set[int]]] = None,
+    jtab_targets_by_fn_idx: Optional[Dict[int, Dict[int, Set[int]]]] = None,
 ) -> List[str]:
     errors: List[str] = []
     if not mnemonics:
@@ -3006,12 +3391,16 @@ def audit_objects(
 
         is_x86_64 = any(k in fmt_tok for k in ("x86-64", "x86_64", "amd64"))
         errors.extend(audit_obj_hygiene(obj))
-        objdump_x86 = pick_tool("objdump", "llvm-objdump-20", "llvm-objdump")
+        objdump_x86 = (
+            pick_tool("objdump", "llvm-objdump-20", "llvm-objdump")
+            if platform.machine().lower() in ("x86_64", "amd64")
+            else pick_tool("llvm-objdump-20", "llvm-objdump", "x86_64-linux-gnu-objdump", "objdump")
+        )
         dis_raw = subprocess.run([objdump_x86, "-d", "-C", str(obj)], check=True, capture_output=True, text=True).stdout
         mnemonics, asm, fn_mnemonics = parse_disassembly_text(dis_raw)
         sec_funcs = parse_x86_disassembly_funcs_with_sections(dis_raw)
         parsed_funcs = [(fn, ins) for _sec, fn, ins in sec_funcs]
-        jtab_by_fi = _extract_x86_elf_jtab_targets_by_fn_idx(obj, sec_funcs) if is_x86_64 else {}
+        jtab_by_fi = _extract_x86_elf_per_jmp_targets_by_fn_idx(obj, sec_funcs) if is_x86_64 else {}
         errors.extend(
             check_x86_tu_isa_rules(
                 str(obj),
@@ -4139,7 +4528,7 @@ def run_selftest() -> None:
             f"       {loop_off}:\tc5 fd 7f 00\tvmovdqa %ymm0,(%rax)\n"
             f"       d:\tc5 f5 ef c1\tvpxor %ymm1,%ymm0,%ymm0\n"
             f"      11:\tc5 fd 6f 10\tvmovdqa (%rax),%ymm2\n"
-            f"      15:\t75 f2\tjne {loop_off} <avx2_loop_{pad_tag}+0x{loop_off}>\n"
+            f"      15:\t75 {'f0' if pad_tag == 'unpadded' else 'f2'}\tjne {loop_off} <avx2_loop_{pad_tag}+0x{loop_off}>\n"
             f"      17:\tc3\tretq\n"
         )
         ymm_llvm = (
@@ -4150,7 +4539,7 @@ def run_selftest() -> None:
             f"       {loop_off}: c5 fd 7f 00\tvmovdqa\t%ymm0, (%rax)\n"
             f"       d: c5 f5 ef c1\tvpxor\t%ymm1, %ymm0, %ymm0\n"
             f"      11: c5 fd 6f 10\tvmovdqa\t(%rax), %ymm2\n"
-            f"      15: 75 f2\tjne\t0x{loop_off} <avx2_loop_llvm_{pad_tag}+0x{loop_off}>\n"
+            f"      15: 75 {'f0' if pad_tag == 'unpadded' else 'f2'}\tjne\t0x{loop_off} <avx2_loop_llvm_{pad_tag}+0x{loop_off}>\n"
             f"      17: c3\tretq\n"
         )
         expect(len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(ymm_gnu))) == 2,
@@ -4166,7 +4555,7 @@ def run_selftest() -> None:
             f"       {loop_off}:\t62 f1 7d 48 7f 00\tvmovdqa64 %zmm0,(%rax)\n"
             f"       f:\t62 f1 7d 48 ef c1\tvpxord %zmm1,%zmm0,%zmm0\n"
             f"      15:\t62 f1 7d 48 6f 10\tvmovdqa64 (%rax),%zmm2\n"
-            f"      1b:\t75 ec\tjne {loop_off} <avx512_loop_{pad_tag}+0x{loop_off}>\n"
+            f"      1b:\t75 {'ea' if pad_tag == 'unpadded' else 'ec'}\tjne {loop_off} <avx512_loop_{pad_tag}+0x{loop_off}>\n"
             f"      1d:\tc3\tretq\n"
         )
         zmm_llvm = (
@@ -4177,7 +4566,7 @@ def run_selftest() -> None:
             f"       {loop_off}: 62 f1 7d 48 7f 00\tvmovdqa64\t%zmm0, (%rax)\n"
             f"       f: 62 f1 7d 48 ef c1\tvpxord\t%zmm1, %zmm0, %zmm0\n"
             f"      15: 62 f1 7d 48 6f 10\tvmovdqa64\t(%rax), %zmm2\n"
-            f"      1b: 75 ec\tjne\t0x{loop_off} <avx512_loop_llvm_{pad_tag}+0x{loop_off}>\n"
+            f"      1b: 75 {'ea' if pad_tag == 'unpadded' else 'ec'}\tjne\t0x{loop_off} <avx512_loop_llvm_{pad_tag}+0x{loop_off}>\n"
             f"      1d: c3\tretq\n"
         )
         expect(len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(zmm_gnu))) == 2,
@@ -4699,10 +5088,8 @@ def run_selftest() -> None:
                 f"R7-P1-05: host shell-substituted consumer executables not both rejected with {exp_host_diag!r}: {cons_errs}",
             )
 
-    # 10r. R8-P1-02..05: Speculative indirect dispatch preservation (`%r11` vs `%r10` control),
-    # shared fall-through `je` case leader after `incq %rcx` (with & without preceding jmp + assembled ELF .o),
-    # `%rsp` destinations in LEA/MOV (`leaq -32(%rsp),%rsp` & `movq %r11,%rsp`), and stable `"cfa"` frame
-    # origin across nested-loop `pushq %rdi`/`popq %rdi` and balanced `subq`/`addq`!
+    # 10r. R8-P1-02..05, R9-P2-02 & R9-Nit-01: Byte-exact assembled synthetic x86 fixtures
+    # (including discriminating `jmp .Llp` barrier before loop in R8-P1-02)!
     for disp_reg, lea_tbl_hex, jmp_tbl_hex in (
         ("%r11", "4c 8d 1d 00 00 00 00", "41 ff 24 c3"),
         ("%r10", "4c 8d 15 00 00 00 00", "41 ff 24 c2"),
@@ -4710,78 +5097,101 @@ def run_selftest() -> None:
         r8_p1_02_zmm = (
             f"0000000000000000 <r8_p1_02_zmm_{disp_reg[1:]}>:\n"
             "   0:\t85 ff                \ttest   %edi,%edi\n"
-            "   2:\t74 20                \tje     24 <r8_p1_02_zmm+0x24>\n"
-            "   4:\t4c 8d 5c 24 40       \tleaq   0x40(%rsp),%r11\n"
-            "   9:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
-            "   f:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
-            "  15:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
-            "  1b:\t48 ff c9             \tdecq   %rcx\n"
-            "  1e:\t75 e9                \tjne    9 <r8_p1_02_zmm+0x9>\n"
-            "  20:\tc3                   \tretq\n"
-            f"  24:\t{lea_tbl_hex} \tleaq   0x0(%rip),{disp_reg}\n"
-            f"  2b:\t{jmp_tbl_hex}          \tjmpq   *({disp_reg},%rax,8)\n"
-            "  2f:\t31 c0                \txorl   %eax,%eax\n"
-            "  31:\tc3                   \tretq\n"
+            f"   2:\t74 1f                \tje     23 <r8_p1_02_zmm_{disp_reg[1:]}+0x23>\n"
+            "   4:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+            f"   9:\teb 00                \tjmp    b <r8_p1_02_zmm_{disp_reg[1:]}+0xb>\n"
+            "   b:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
+            "  11:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  17:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
+            "  1d:\t48 ff c9             \tdec    %rcx\n"
+            f"  20:\t75 e9                \tjne    b <r8_p1_02_zmm_{disp_reg[1:]}+0xb>\n"
+            "  22:\tc3                   \tret\n"
+            f"  23:\t{lea_tbl_hex} \tlea    0x0(%rip),{disp_reg}\n"
+            f"  2a:\t{jmp_tbl_hex}          \tjmp    *({disp_reg},%rax,8)\n"
+            "  2e:\t31 c0                \txor    %eax,%eax\n"
+            "  30:\tc3                   \tret\n"
         )
         r8_p1_02_ymm = (
             f"0000000000000000 <r8_p1_02_ymm_{disp_reg[1:]}>:\n"
             "   0:\t85 ff                \ttest   %edi,%edi\n"
-            "   2:\t74 1c                \tje     20 <r8_p1_02_ymm+0x20>\n"
-            "   4:\t4c 8d 5c 24 40       \tleaq   0x40(%rsp),%r11\n"
-            "   9:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
-            "   e:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
-            "  12:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
-            "  17:\t48 ff c9             \tdecq   %rcx\n"
-            "  1a:\t75 ed                \tjne    9 <r8_p1_02_ymm+0x9>\n"
-            "  1c:\tc3                   \tretq\n"
-            f"  20:\t{lea_tbl_hex} \tleaq   0x0(%rip),{disp_reg}\n"
-            f"  27:\t{jmp_tbl_hex}          \tjmpq   *({disp_reg},%rax,8)\n"
-            "  2b:\t31 c0                \txorl   %eax,%eax\n"
-            "  2d:\tc3                   \tretq\n"
+            f"   2:\t74 1b                \tje     1f <r8_p1_02_ymm_{disp_reg[1:]}+0x1f>\n"
+            "   4:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+            f"   9:\teb 00                \tjmp    b <r8_p1_02_ymm_{disp_reg[1:]}+0xb>\n"
+            "   b:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
+            "  10:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  14:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
+            "  19:\t48 ff c9             \tdec    %rcx\n"
+            f"  1c:\t75 ed                \tjne    b <r8_p1_02_ymm_{disp_reg[1:]}+0xb>\n"
+            "  1e:\tc3                   \tret\n"
+            f"  1f:\t{lea_tbl_hex} \tlea    0x0(%rip),{disp_reg}\n"
+            f"  26:\t{jmp_tbl_hex}          \tjmp    *({disp_reg},%rax,8)\n"
+            "  2a:\t31 c0                \txor    %eax,%eax\n"
+            "  2c:\tc3                   \tret\n"
         )
         expect(
             len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r8_p1_02_zmm))) == 2,
-            f"R8-P1-02 (ZMM direct-loop %r11 with {disp_reg} dispatch): expected 2 spills",
+            f"R8-P1-02/R9-P2-02 (ZMM direct-loop %r11 with jmp barrier & {disp_reg} dispatch): expected 2 spills",
         )
         expect(
             len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r8_p1_02_ymm))) == 2,
-            f"R8-P1-02 (YMM direct-loop %r11 with {disp_reg} dispatch): expected 2 spills",
+            f"R8-P1-02/R9-P2-02 (YMM direct-loop %r11 with jmp barrier & {disp_reg} dispatch): expected 2 spills",
         )
 
-    # R8-P1-03: Shared fall-through `je` target after `incq %rcx` (both without and with preceding jmp)
-    for has_pre_jmp, pre_jmp_z, case_addr_z, pre_jmp_y, case_addr_y in (
-        (False, "", "a", "", "a"),
-        (True, "   a:\teb 00                \tjmp    c <r8_p1_03_zmm+0xc>\n", "c",
-               "   a:\teb 00                \tjmp    c <r8_p1_03_ymm+0xc>\n", "c"),
-    ):
-        disp_z = "20" if not has_pre_jmp else "22"
-        disp_y = "1c" if not has_pre_jmp else "1e"
-        r8_p1_03_zmm = (
-            f"0000000000000000 <r8_p1_03_zmm_{int(has_pre_jmp)}>:\n"
-            "   0:\t4c 8d 5c 24 40       \tleaq   0x40(%rsp),%r11\n"
-            f"   5:\t74 03                \tje     {case_addr_z} <r8_p1_03_zmm+0x{case_addr_z}>\n"
-            "   7:\t48 ff c1             \tincq   %rcx\n"
-            f"{pre_jmp_z}"
-            f"   {case_addr_z}:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
+    # R8-P1-03: Shared fall-through `je` target after `inc %rcx` (both without and with preceding jmp; byte-exact R9-Nit-01)
+    for has_pre_jmp, r8_p1_03_zmm, r8_p1_03_ymm in (
+        (
+            False,
+            "0000000000000000 <r8_p1_03_zmm_0>:\n"
+            "   0:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+            "   5:\t74 03                \tje     a <r8_p1_03_zmm_0+0xa>\n"
+            "   7:\t48 ff c1             \tinc    %rcx\n"
+            "   a:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
             "  10:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
             "  16:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
-            f"  1c:\teb 02                \tjmp    {disp_z} <r8_p1_03_zmm+0x{disp_z}>\n"
-            f"  {disp_z}:\t41 ff 24 c0          \tjmpq   *(%r8,%rax,8)\n"
-            "  26:\tc3                   \tretq\n"
-        )
-        r8_p1_03_ymm = (
-            f"0000000000000000 <r8_p1_03_ymm_{int(has_pre_jmp)}>:\n"
-            "   0:\t4c 8d 5c 24 40       \tleaq   0x40(%rsp),%r11\n"
-            f"   5:\t74 03                \tje     {case_addr_y} <r8_p1_03_ymm+0x{case_addr_y}>\n"
-            "   7:\t48 ff c1             \tincq   %rcx\n"
-            f"{pre_jmp_y}"
-            f"   {case_addr_y}:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
+            "  1c:\teb 01                \tjmp    1f <r8_p1_03_zmm_0+0x1f>\n"
+            "  1e:\t90                   \tnop\n"
+            "  1f:\t41 ff 24 c0          \tjmp    *(%r8,%rax,8)\n"
+            "  23:\tc3                   \tret\n",
+            "0000000000000000 <r8_p1_03_ymm_0>:\n"
+            "   0:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+            "   5:\t74 03                \tje     a <r8_p1_03_ymm_0+0xa>\n"
+            "   7:\t48 ff c1             \tinc    %rcx\n"
+            "   a:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
             "   f:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
             "  13:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
-            f"  18:\teb 02                \tjmp    {disp_y} <r8_p1_03_ymm+0x{disp_y}>\n"
-            f"  {disp_y}:\t41 ff 24 c0          \tjmpq   *(%r8,%rax,8)\n"
-            "  22:\tc3                   \tretq\n"
-        )
+            "  18:\teb 01                \tjmp    1b <r8_p1_03_ymm_0+0x1b>\n"
+            "  1a:\t90                   \tnop\n"
+            "  1b:\t41 ff 24 c0          \tjmp    *(%r8,%rax,8)\n"
+            "  1f:\tc3                   \tret\n",
+        ),
+        (
+            True,
+            "0000000000000000 <r8_p1_03_zmm_1>:\n"
+            "   0:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+            "   5:\t74 05                \tje     c <r8_p1_03_zmm_1+0xc>\n"
+            "   7:\t48 ff c1             \tinc    %rcx\n"
+            "   a:\teb 00                \tjmp    c <r8_p1_03_zmm_1+0xc>\n"
+            "   c:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
+            "  12:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  18:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
+            "  1e:\teb 01                \tjmp    21 <r8_p1_03_zmm_1+0x21>\n"
+            "  20:\t90                   \tnop\n"
+            "  21:\t41 ff 24 c0          \tjmp    *(%r8,%rax,8)\n"
+            "  25:\tc3                   \tret\n",
+            "0000000000000000 <r8_p1_03_ymm_1>:\n"
+            "   0:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+            "   5:\t74 05                \tje     c <r8_p1_03_ymm_1+0xc>\n"
+            "   7:\t48 ff c1             \tinc    %rcx\n"
+            "   a:\teb 00                \tjmp    c <r8_p1_03_ymm_1+0xc>\n"
+            "   c:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
+            "  11:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  15:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
+            "  1a:\teb 01                \tjmp    1d <r8_p1_03_ymm_1+0x1d>\n"
+            "  1c:\t90                   \tnop\n"
+            "  1d:\t41 ff 24 c0          \tjmp    *(%r8,%rax,8)\n"
+            "  21:\tc3                   \tret\n",
+        ),
+    ):
         expect(
             len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r8_p1_03_zmm))) == 2,
             f"R8-P1-03 (ZMM fall-through je case, pre_jmp={has_pre_jmp}): expected 2 spills",
@@ -4791,127 +5201,99 @@ def run_selftest() -> None:
             f"R8-P1-03 (YMM fall-through je case, pre_jmp={has_pre_jmp}): expected 2 spills",
         )
 
-    # Also test real assembled ELF64 `.o` probes for R8-P1-02 & R8-P1-03 (including pure relocation-only fall-through) when clang/gcc exists!
-    asm_cc = shutil.which("clang-20") or shutil.which("clang") or shutil.which("gcc-13") or shutil.which("gcc")
-    if asm_cc:
-        with tempfile.TemporaryDirectory() as td_x86_probes:
-            txp = Path(td_x86_probes)
-            for tier_tag, tu_nm, vec_reg, vmov_op, vxor_op in (
-                ("ymm", "probe_avx2.cpp.o", "%ymm", "vmovdqu", "vpxor"),
-                ("zmm", "probe_avx512.cpp.o", "%zmm", "vmovdqu64", "vpxord"),
-            ):
-                # Assembled R8-P1-02 ELF .o (table excludes direct loop, %r11 used for both stack alias and jump-table base)
-                s_p102 = txp / f"p102_{tier_tag}.s"
-                o_p102 = txp / f"p102_{tu_nm}"
-                s_p102.write_text(
-                    ".text\n.globl probe_p102\n.type probe_p102,@function\nprobe_p102:\n"
-                    "  testl %edi, %edi\n  je .Lsw\n"
-                    "  leaq 64(%rsp), %r11\n"
-                    ".Llp:\n"
-                    f"  {vmov_op} {vec_reg}0, (%r11)\n"
-                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
-                    f"  {vmov_op} (%r11), {vec_reg}1\n"
-                    "  decq %rcx\n  jne .Llp\n  retq\n"
-                    ".Lsw:\n"
-                    "  leaq .Ljtab(%rip), %r11\n"
-                    "  movslq (%r11,%rax,4), %rax\n"
-                    "  addq %r11, %rax\n"
-                    "  jmpq *%rax\n"
-                    ".Lc0:\n  xorl %eax, %eax\n  retq\n"
-                    ".Lc1:\n  movl $1, %eax\n  retq\n"
-                    ".section .rodata\n.p2align 2\n.Ljtab:\n"
-                    "  .long .Lc0 - .Ljtab\n  .long .Lc1 - .Ljtab\n"
-                )
-                subprocess.run([asm_cc, "-c", str(s_p102), "-o", str(o_p102)], check=True)
-                (txp / f"p102_{tu_nm}.su").write_text("probe.s:1:1:probe_p102\t128\tstatic\n")
-                _, _, _, e_p102 = audit_objects(txp, [o_p102], {o_p102.resolve(): {"-mavx2", "-mavx512f", "-mavx512bw", "-mavx512vl"}})
-                spill_e102 = [e for e in e_p102 if "stack spill" in e]
-                expect(len(spill_e102) == 2, f"R8-P1-02 assembled ELF ({tier_tag}): expected 2 spills, got {e_p102}")
-
-                # Assembled R8-P1-03 ELF .o (shared fall-through case after incq %rcx referenced by .rodata jump table)
-                s_p103 = txp / f"p103_{tier_tag}.s"
-                o_p103 = txp / f"p103_{tu_nm}"
-                s_p103.write_text(
-                    ".text\n.globl probe_p103\n.type probe_p103,@function\nprobe_p103:\n"
-                    "  leaq 64(%rsp), %r12\n"
-                    "  testl %edi, %edi\n  je .Lcase_ft\n"
-                    ".Lcase0:\n  incq %rcx\n"
-                    ".Lcase_ft:\n"
-                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
-                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
-                    f"  {vmov_op} (%r12), {vec_reg}1\n"
-                    "  jmp .Ldisp\n"
-                    ".Lexit:\n  retq\n"
-                    ".Ldisp:\n"
-                    "  cmpl $1, %eax\n  ja .Lexit\n"
-                    "  leaq .Ljtab103(%rip), %r11\n"
-                    "  movslq (%r11,%rax,4), %rdx\n"
-                    "  addq %r11, %rdx\n"
-                    "  jmpq *%rdx\n"
-                    ".section .rodata\n.p2align 2\n.Ljtab103:\n"
-                    "  .long .Lcase0 - .Ljtab103\n  .long .Lcase_ft - .Ljtab103\n"
-                )
-                subprocess.run([asm_cc, "-c", str(s_p103), "-o", str(o_p103)], check=True)
-                (txp / f"p103_{tu_nm}.su").write_text("probe.s:1:1:probe_p103\t128\tstatic\n")
-                _, _, _, e_p103 = audit_objects(txp, [o_p103], {o_p103.resolve(): {"-mavx2", "-mavx512f", "-mavx512bw", "-mavx512vl"}})
-                spill_e103 = [e for e in e_p103 if "stack spill" in e]
-                expect(len(spill_e103) == 2, f"R8-P1-03 assembled PIC ELF ({tier_tag}): expected 2 spills, got {e_p103}")
-
-                # Non-PIC `.quad` + `-ffunction-sections` `.text.probe_p103_abs` variant
-                s_p103_abs = txp / f"p103_abs_{tier_tag}.s"
-                o_p103_abs = txp / f"p103_abs_{tu_nm}"
-                s_p103_abs.write_text(
-                    '.section .text.probe_p103_abs,"ax",@progbits\n'
-                    ".globl probe_p103_abs\n.type probe_p103_abs,@function\nprobe_p103_abs:\n"
-                    "  leaq 64(%rsp), %r12\n"
-                    "  testl %edi, %edi\n  je .Lcase_ft2\n"
-                    ".Lcase0_2:\n  incq %rcx\n"
-                    ".Lcase_ft2:\n"
-                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
-                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
-                    f"  {vmov_op} (%r12), {vec_reg}1\n"
-                    "  jmp .Ldisp2\n"
-                    ".Lexit2:\n  retq\n"
-                    ".Ldisp2:\n"
-                    "  cmpl $1, %eax\n  ja .Lexit2\n"
-                    "  jmpq *.Ljtab103_abs(,%rax,8)\n"
-                    '.section .rodata.jtab103_abs,"a",@progbits\n.p2align 3\n.Ljtab103_abs:\n'
-                    "  .quad .Lcase0_2\n  .quad .Lcase_ft2\n"
-                )
-                subprocess.run([asm_cc, "-c", str(s_p103_abs), "-o", str(o_p103_abs)], check=True)
-                (txp / f"p103_abs_{tu_nm}.su").write_text("probe.s:1:1:probe_p103_abs\t128\tstatic\n")
-                _, _, _, e_p103_abs = audit_objects(txp, [o_p103_abs], {o_p103_abs.resolve(): {"-mavx2", "-mavx512f", "-mavx512bw", "-mavx512vl"}})
-                spill_e103_abs = [e for e in e_p103_abs if "stack spill" in e]
-                expect(len(spill_e103_abs) == 2, f"R8-P1-03 assembled non-PIC ffunction-sections ELF ({tier_tag}): expected 2 spills, got {e_p103_abs}")
-
-    # R8-P1-04: `%rsp` destinations in LEA and MOV matchers (`%rbp -> leaq -32(%rsp),%rsp -> %r12`,
-    # already-established `%r12`, `movq %r11,%rsp`, and `subq` control) -> 2/2 YMM & 2/2 ZMM!
-    for sp_adj_tag, prologue_asm in (
-        ("lea_chain", "   0:\t48 8d 6c 24 10       \tleaq   0x10(%rsp),%rbp\n   5:\t48 8d 64 24 e0       \tleaq   -0x20(%rsp),%rsp\n   a:\t4c 8d 65 10          \tleaq   0x10(%rbp),%r12\n"),
-        ("pre_r12_lea_rsp", "   0:\t4c 8d 64 24 20       \tleaq   0x20(%rsp),%r12\n   5:\t48 8d 64 24 e0       \tleaq   -0x20(%rsp),%rsp\n"),
-        ("mov_rsp", "   0:\t4c 8d 64 24 20       \tleaq   0x20(%rsp),%r12\n   5:\t4c 8d 5c 24 e0       \tleaq   -0x20(%rsp),%r11\n   a:\t4c 89 dc             \tmovq   %r11,%rsp\n"),
-        ("sub_ctrl", "   0:\t48 8d 6c 24 10       \tleaq   0x10(%rsp),%rbp\n   5:\t48 83 ec 20          \tsubq   $0x20,%rsp\n   a:\t4c 8d 65 10          \tleaq   0x10(%rbp),%r12\n"),
+    # R8-P1-04: `%rsp` destinations in LEA and MOV matchers (byte-exact R9-Nit-01)
+    for sp_adj_tag, r8_p1_04_z, r8_p1_04_y in (
+        (
+            "lea_chain",
+            "0000000000000000 <r8_p1_04_z_lea_chain>:\n"
+            "   0:\t48 8d 6c 24 10       \tlea    0x10(%rsp),%rbp\n"
+            "   5:\t48 8d 64 24 e0       \tlea    -0x20(%rsp),%rsp\n"
+            "   a:\t4c 8d 65 10          \tlea    0x10(%rbp),%r12\n"
+            "   e:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+            "  15:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  1b:\t62 f1 fe 48 6f 4c 24 01 \tvmovdqu64 0x40(%rsp),%zmm1\n"
+            "  23:\t48 ff c9             \tdec    %rcx\n"
+            "  26:\t75 e6                \tjne    e <r8_p1_04_z_lea_chain+0xe>\n"
+            "  28:\tc3                   \tret\n",
+            "0000000000000000 <r8_p1_04_y_lea_chain>:\n"
+            "   0:\t48 8d 6c 24 10       \tlea    0x10(%rsp),%rbp\n"
+            "   5:\t48 8d 64 24 e0       \tlea    -0x20(%rsp),%rsp\n"
+            "   a:\t4c 8d 65 10          \tlea    0x10(%rbp),%r12\n"
+            "   e:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+            "  14:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  18:\tc5 fe 6f 4c 24 40    \tvmovdqu 0x40(%rsp),%ymm1\n"
+            "  1e:\t48 ff c9             \tdec    %rcx\n"
+            "  21:\t75 eb                \tjne    e <r8_p1_04_y_lea_chain+0xe>\n"
+            "  23:\tc3                   \tret\n",
+        ),
+        (
+            "pre_r12_lea_rsp",
+            "0000000000000000 <r8_p1_04_z_pre_r12_lea_rsp>:\n"
+            "   0:\t4c 8d 64 24 20       \tlea    0x20(%rsp),%r12\n"
+            "   5:\t48 8d 64 24 e0       \tlea    -0x20(%rsp),%rsp\n"
+            "   a:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+            "  11:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  17:\t62 f1 fe 48 6f 4c 24 01 \tvmovdqu64 0x40(%rsp),%zmm1\n"
+            "  1f:\t48 ff c9             \tdec    %rcx\n"
+            "  22:\t75 e6                \tjne    a <r8_p1_04_z_pre_r12_lea_rsp+0xa>\n"
+            "  24:\tc3                   \tret\n",
+            "0000000000000000 <r8_p1_04_y_pre_r12_lea_rsp>:\n"
+            "   0:\t4c 8d 64 24 20       \tlea    0x20(%rsp),%r12\n"
+            "   5:\t48 8d 64 24 e0       \tlea    -0x20(%rsp),%rsp\n"
+            "   a:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+            "  10:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  14:\tc5 fe 6f 4c 24 40    \tvmovdqu 0x40(%rsp),%ymm1\n"
+            "  1a:\t48 ff c9             \tdec    %rcx\n"
+            "  1d:\t75 eb                \tjne    a <r8_p1_04_y_pre_r12_lea_rsp+0xa>\n"
+            "  1f:\tc3                   \tret\n",
+        ),
+        (
+            "mov_rsp",
+            "0000000000000000 <r8_p1_04_z_mov_rsp>:\n"
+            "   0:\t4c 8d 64 24 20       \tlea    0x20(%rsp),%r12\n"
+            "   5:\t4c 8d 5c 24 e0       \tlea    -0x20(%rsp),%r11\n"
+            "   a:\t4c 89 dc             \tmov    %r11,%rsp\n"
+            "   d:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+            "  14:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  1a:\t62 f1 fe 48 6f 4c 24 01 \tvmovdqu64 0x40(%rsp),%zmm1\n"
+            "  22:\t48 ff c9             \tdec    %rcx\n"
+            "  25:\t75 e6                \tjne    d <r8_p1_04_z_mov_rsp+0xd>\n"
+            "  27:\tc3                   \tret\n",
+            "0000000000000000 <r8_p1_04_y_mov_rsp>:\n"
+            "   0:\t4c 8d 64 24 20       \tlea    0x20(%rsp),%r12\n"
+            "   5:\t4c 8d 5c 24 e0       \tlea    -0x20(%rsp),%r11\n"
+            "   a:\t4c 89 dc             \tmov    %r11,%rsp\n"
+            "   d:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+            "  13:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  17:\tc5 fe 6f 4c 24 40    \tvmovdqu 0x40(%rsp),%ymm1\n"
+            "  1d:\t48 ff c9             \tdec    %rcx\n"
+            "  20:\t75 eb                \tjne    d <r8_p1_04_y_mov_rsp+0xd>\n"
+            "  22:\tc3                   \tret\n",
+        ),
+        (
+            "sub_ctrl",
+            "0000000000000000 <r8_p1_04_z_sub_ctrl>:\n"
+            "   0:\t48 8d 6c 24 10       \tlea    0x10(%rsp),%rbp\n"
+            "   5:\t48 83 ec 20          \tsub    $0x20,%rsp\n"
+            "   9:\t4c 8d 65 10          \tlea    0x10(%rbp),%r12\n"
+            "   d:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+            "  14:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  1a:\t62 f1 fe 48 6f 4c 24 01 \tvmovdqu64 0x40(%rsp),%zmm1\n"
+            "  22:\t48 ff c9             \tdec    %rcx\n"
+            "  25:\t75 e6                \tjne    d <r8_p1_04_z_sub_ctrl+0xd>\n"
+            "  27:\tc3                   \tret\n",
+            "0000000000000000 <r8_p1_04_y_sub_ctrl>:\n"
+            "   0:\t48 8d 6c 24 10       \tlea    0x10(%rsp),%rbp\n"
+            "   5:\t48 83 ec 20          \tsub    $0x20,%rsp\n"
+            "   9:\t4c 8d 65 10          \tlea    0x10(%rbp),%r12\n"
+            "   d:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+            "  13:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  17:\tc5 fe 6f 4c 24 40    \tvmovdqu 0x40(%rsp),%ymm1\n"
+            "  1d:\t48 ff c9             \tdec    %rcx\n"
+            "  20:\t75 eb                \tjne    d <r8_p1_04_y_sub_ctrl+0xd>\n"
+            "  22:\tc3                   \tret\n",
+        ),
     ):
-        r8_p1_04_z = (
-            f"0000000000000000 <r8_p1_04_z_{sp_adj_tag}>:\n"
-            f"{prologue_asm}"
-            "  10:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
-            "  17:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
-            "  1d:\t62 f1 fe 48 6f 4c 24 01 \tvmovdqu64 0x40(%rsp),%zmm1\n"
-            "  25:\t48 ff c9             \tdecq   %rcx\n"
-            "  28:\t75 e6                \tjne    10 <r8_p1_04_z+0x10>\n"
-            "  2a:\tc3                   \tretq\n"
-        )
-        r8_p1_04_y = (
-            f"0000000000000000 <r8_p1_04_y_{sp_adj_tag}>:\n"
-            f"{prologue_asm}"
-            "  10:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
-            "  16:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
-            "  1a:\tc5 fe 6f 4c 24 40    \tvmovdqu 0x40(%rsp),%ymm1\n"
-            "  20:\t48 ff c9             \tdecq   %rcx\n"
-            "  23:\t75 eb                \tjne    10 <r8_p1_04_y+0x10>\n"
-            "  25:\tc3                   \tretq\n"
-        )
         expect(
             len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r8_p1_04_z))) == 2,
             f"R8-P1-04 (ZMM {sp_adj_tag}): expected 2 spills",
@@ -4921,39 +5303,63 @@ def run_selftest() -> None:
             f"R8-P1-04 (YMM {sp_adj_tag}): expected 2 spills",
         )
 
-    # R8-P1-05: Stable `"cfa"` frame origin across nested-loop `pushq %rdi`/`popq %rdi` AND balanced `subq`/`addq`!
-    for bal_tag, pre_sp_ins, post_sp_ins in (
-        ("push_pop", "  1c:\t57                   \tpushq  %rdi\n", "  25:\t5f                   \tpopq   %rdi\n"),
-        ("sub_add", "  1c:\t48 83 ec 20          \tsubq   $0x20,%rsp\n", "  25:\t48 83 c4 20          \taddq   $0x20,%rsp\n"),
-    ):
-        r8_p1_05_z = (
-            f"0000000000000000 <r8_p1_05_z_{bal_tag}>:\n"
-            "   0:\t4c 8d 64 24 40       \tleaq   0x40(%rsp),%r12\n"
+    # R8-P1-05: Stable `"cfa"` frame origin across nested-loop `push %rdi`/`pop %rdi` & `sub`/`add` (byte-exact R9-Nit-01)
+    for bal_tag, r8_p1_05_z, r8_p1_05_y in (
+        (
+            "push_pop",
+            "0000000000000000 <r8_p1_05_z_push_pop>:\n"
+            "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
             "   5:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
             "   c:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
-            "  12:\t48 ff c8             \tdecq   %rax\n"
-            "  15:\t75 f5                \tjne    c <r8_p1_05_z+0xc>\n"
-            f"{pre_sp_ins}"
-            "  1e:\t62 d1 fe 48 6f 0c 24 \tvmovdqu64 (%r12),%zmm1\n"
-            f"{post_sp_ins}"
-            "  29:\t48 ff c9             \tdecq   %rcx\n"
-            "  2c:\t75 d7                \tjne    5 <r8_p1_05_z+0x5>\n"
-            "  2e:\tc3                   \tretq\n"
-        )
-        r8_p1_05_y = (
-            f"0000000000000000 <r8_p1_05_y_{bal_tag}>:\n"
-            "   0:\t4c 8d 64 24 40       \tleaq   0x40(%rsp),%r12\n"
+            "  12:\t48 ff c8             \tdec    %rax\n"
+            "  15:\t75 f5                \tjne    c <r8_p1_05_z_push_pop+0xc>\n"
+            "  17:\t57                   \tpush   %rdi\n"
+            "  18:\t62 d1 fe 48 6f 0c 24 \tvmovdqu64 (%r12),%zmm1\n"
+            "  1f:\t5f                   \tpop    %rdi\n"
+            "  20:\t48 ff c9             \tdec    %rcx\n"
+            "  23:\t75 e0                \tjne    5 <r8_p1_05_z_push_pop+0x5>\n"
+            "  25:\tc3                   \tret\n",
+            "0000000000000000 <r8_p1_05_y_push_pop>:\n"
+            "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
             "   5:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
             "   b:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
-            "   f:\t48 ff c8             \tdecq   %rax\n"
-            "  12:\t75 f7                \tjne    b <r8_p1_05_y+0xb>\n"
-            f"{pre_sp_ins}"
-            "  1e:\tc4 c1 7e 6f 0c 24    \tvmovdqu (%r12),%ymm1\n"
-            f"{post_sp_ins}"
-            "  29:\t48 ff c9             \tdecq   %rcx\n"
-            "  2c:\t75 d7                \tjne    5 <r8_p1_05_y+0x5>\n"
-            "  2e:\tc3                   \tretq\n"
-        )
+            "   f:\t48 ff c8             \tdec    %rax\n"
+            "  12:\t75 f7                \tjne    b <r8_p1_05_y_push_pop+0xb>\n"
+            "  14:\t57                   \tpush   %rdi\n"
+            "  15:\tc4 c1 7e 6f 0c 24    \tvmovdqu (%r12),%ymm1\n"
+            "  1b:\t5f                   \tpop    %rdi\n"
+            "  1c:\t48 ff c9             \tdec    %rcx\n"
+            "  1f:\t75 e4                \tjne    5 <r8_p1_05_y_push_pop+0x5>\n"
+            "  21:\tc3                   \tret\n",
+        ),
+        (
+            "sub_add",
+            "0000000000000000 <r8_p1_05_z_sub_add>:\n"
+            "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
+            "   5:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+            "   c:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  12:\t48 ff c8             \tdec    %rax\n"
+            "  15:\t75 f5                \tjne    c <r8_p1_05_z_sub_add+0xc>\n"
+            "  17:\t48 83 ec 20          \tsub    $0x20,%rsp\n"
+            "  1b:\t62 d1 fe 48 6f 0c 24 \tvmovdqu64 (%r12),%zmm1\n"
+            "  22:\t48 83 c4 20          \tadd    $0x20,%rsp\n"
+            "  26:\t48 ff c9             \tdec    %rcx\n"
+            "  29:\t75 da                \tjne    5 <r8_p1_05_z_sub_add+0x5>\n"
+            "  2b:\tc3                   \tret\n",
+            "0000000000000000 <r8_p1_05_y_sub_add>:\n"
+            "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
+            "   5:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+            "   b:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "   f:\t48 ff c8             \tdec    %rax\n"
+            "  12:\t75 f7                \tjne    b <r8_p1_05_y_sub_add+0xb>\n"
+            "  14:\t48 83 ec 20          \tsub    $0x20,%rsp\n"
+            "  18:\tc4 c1 7e 6f 0c 24    \tvmovdqu (%r12),%ymm1\n"
+            "  1e:\t48 83 c4 20          \tadd    $0x20,%rsp\n"
+            "  22:\t48 ff c9             \tdec    %rcx\n"
+            "  25:\t75 de                \tjne    5 <r8_p1_05_y_sub_add+0x5>\n"
+            "  27:\tc3                   \tret\n",
+        ),
+    ):
         expect(
             len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r8_p1_05_z))) == 2,
             f"R8-P1-05 (ZMM nested-loop {bal_tag}): expected 2 spills",
@@ -4963,8 +5369,392 @@ def run_selftest() -> None:
             f"R8-P1-05 (YMM nested-loop {bal_tag}): expected 2 spills",
         )
 
-    # 10s. R8-P2-01..03: Mach-O canonical underscore & `@alt` rejection, static PIE (`DF_1_PIE`) recognition,
-    # and `(resolved_path, is_so)` deduplication when `test_scalar_core` aliases `libocelot.so`!
+    # 10r-2. R9-P1-03, R9-P1-04 & R9-P2-01 pure-Python byte-exact text fixtures (run unconditionally on ALL hosts!):
+    for join_tag, r9_03_z, r9_03_y in (
+        (
+            "lea32",
+            "0000000000000000 <r9_p1_03_z_lea>:\n"
+            "   0:\t85 ff                \ttest   %edi,%edi\n"
+            "   2:\t74 04                \tje     8 <r9_p1_03_z_lea+0x8>\n"
+            "   4:\t48 83 ec 20          \tsub    $0x20,%rsp\n"
+            "   8:\t4c 8d 5c 24 20       \tlea    0x20(%rsp),%r11\n"
+            "   d:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
+            "  13:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  19:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
+            "  1f:\t48 ff c9             \tdec    %rcx\n"
+            "  22:\t75 e9                \tjne    d <r9_p1_03_z_lea+0xd>\n"
+            "  24:\tc3                   \tret\n",
+            "0000000000000000 <r9_p1_03_y_lea>:\n"
+            "   0:\t85 ff                \ttest   %edi,%edi\n"
+            "   2:\t74 04                \tje     8 <r9_p1_03_y_lea+0x8>\n"
+            "   4:\t48 83 ec 20          \tsub    $0x20,%rsp\n"
+            "   8:\t4c 8d 5c 24 20       \tlea    0x20(%rsp),%r11\n"
+            "   d:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
+            "  12:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  16:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
+            "  1b:\t48 ff c9             \tdec    %rcx\n"
+            "  1e:\t75 ed                \tjne    d <r9_p1_03_y_lea+0xd>\n"
+            "  20:\tc3                   \tret\n",
+        ),
+        (
+            "mov_rsp",
+            "0000000000000000 <r9_p1_03_z_mov>:\n"
+            "   0:\t85 ff                \ttest   %edi,%edi\n"
+            "   2:\t74 04                \tje     8 <r9_p1_03_z_mov+0x8>\n"
+            "   4:\t48 83 ec 20          \tsub    $0x20,%rsp\n"
+            "   8:\t49 89 e3             \tmov    %rsp,%r11\n"
+            "   b:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
+            "  11:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  17:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
+            "  1d:\t48 ff c9             \tdec    %rcx\n"
+            "  20:\t75 e9                \tjne    b <r9_p1_03_z_mov+0xb>\n"
+            "  22:\tc3                   \tret\n",
+            "0000000000000000 <r9_p1_03_y_mov>:\n"
+            "   0:\t85 ff                \ttest   %edi,%edi\n"
+            "   2:\t74 04                \tje     8 <r9_p1_03_y_mov+0x8>\n"
+            "   4:\t48 83 ec 20          \tsub    $0x20,%rsp\n"
+            "   8:\t49 89 e3             \tmov    %rsp,%r11\n"
+            "   b:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
+            "  10:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  14:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
+            "  19:\t48 ff c9             \tdec    %rcx\n"
+            "  1c:\t75 ed                \tjne    b <r9_p1_03_y_mov+0xb>\n"
+            "  1e:\tc3                   \tret\n",
+        ),
+    ):
+        expect(
+            len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r9_03_z))) == 2,
+            f"R9-P1-03 (ZMM divergent %rsp join {join_tag}): expected 2 spills",
+        )
+        expect(
+            len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r9_03_y))) == 2,
+            f"R9-P1-03 (YMM divergent %rsp join {join_tag}): expected 2 spills",
+        )
+
+    r9_p1_04_z_txt = (
+        "0000000000000000 <r9_p1_04_z>:\n"
+        "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
+        "   5:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+        "   c:\t41 54                \tpush   %r12\n"
+        "   e:\t45 31 e4             \txor    %r12d,%r12d\n"
+        "  11:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+        "  17:\t41 5c                \tpop    %r12\n"
+        "  19:\t62 d1 fe 48 6f 0c 24 \tvmovdqu64 (%r12),%zmm1\n"
+        "  20:\t48 ff c9             \tdec    %rcx\n"
+        "  23:\t75 e0                \tjne    5 <r9_p1_04_z+0x5>\n"
+        "  25:\tc3                   \tret\n"
+    )
+    r9_p1_04_y_txt = (
+        "0000000000000000 <r9_p1_04_y>:\n"
+        "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
+        "   5:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+        "   b:\t41 54                \tpush   %r12\n"
+        "   d:\t45 31 e4             \txor    %r12d,%r12d\n"
+        "  10:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+        "  14:\t41 5c                \tpop    %r12\n"
+        "  16:\tc4 c1 7e 6f 0c 24    \tvmovdqu (%r12),%ymm1\n"
+        "  1c:\t48 ff c9             \tdec    %rcx\n"
+        "  1f:\t75 e4                \tjne    5 <r9_p1_04_y+0x5>\n"
+        "  21:\tc3                   \tret\n"
+    )
+    expect(
+        len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r9_p1_04_z_txt))) == 2,
+        "R9-P1-04 (ZMM pushq/popq %r12 loop restoration): expected 2 spills",
+    )
+    expect(
+        len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r9_p1_04_y_txt))) == 2,
+        "R9-P1-04 (YMM pushq/popq %r12 loop restoration): expected 2 spills",
+    )
+
+    r9_p2_01_z_txt = (
+        "0000000000000000 <r9_p2_01_z>:\n"
+        "   0:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+        "   5:\t85 ff                \ttest   %edi,%edi\n"
+        "   7:\t74 03                \tje     c <r9_p2_01_z+0xc>\n"
+        "   9:\t48 ff c1             \tinc    %rcx\n"
+        "   c:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
+        "  12:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+        "  18:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
+        "  1e:\tff 25 00 00 00 00    \tjmp    *0x0(%rip)        # 24 <r9_p2_01_z+0x24>\n"
+    )
+    r9_p2_01_y_txt = (
+        "0000000000000000 <r9_p2_01_y>:\n"
+        "   0:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+        "   5:\t85 ff                \ttest   %edi,%edi\n"
+        "   7:\t74 03                \tje     c <r9_p2_01_y+0xc>\n"
+        "   9:\t48 ff c1             \tinc    %rcx\n"
+        "   c:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
+        "  11:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+        "  15:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
+        "  1a:\tff 25 00 00 00 00    \tjmp    *0x0(%rip)        # 20 <r9_p2_01_y+0x20>\n"
+    )
+    expect(
+        len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r9_p2_01_z_txt))) == 0,
+        "R9-P2-01 (ZMM acyclic shared je + external GOTPCREL tail jump): expected 0 spills",
+    )
+    expect(
+        len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r9_p2_01_y_txt))) == 0,
+        "R9-P2-01 (YMM acyclic shared je + external GOTPCREL tail jump): expected 0 spills",
+    )
+
+    # 10r-3. R9-P1-05: Target-gated x86-64 ELF assembled probes (`check_x86_tu_isa_rules` / `audit_objects`)
+    # covering R8-P1-02 (with jmp barrier), R8-P1-03 (PIC & non-PIC), R9-P1-01 (two dispatches PIC & abs),
+    # R9-P1-02 (.data.rel.ro pointer & unrelated constant), R9-P1-03, R9-P1-04, and R9-P2-01!
+    def _find_x86_64_elf_asm_cmd() -> Optional[List[str]]:
+        cands: List[List[str]] = []
+        for cl_nm in ("clang-20", "clang"):
+            cl_p = shutil.which(cl_nm)
+            if cl_p:
+                cands.append([cl_p, "--target=x86_64-unknown-linux-gnu"])
+        for gc_nm in ("x86_64-linux-gnu-gcc-13", "x86_64-linux-gnu-gcc", "gcc-13", "gcc", "cc"):
+            gc_p = shutil.which(gc_nm)
+            if gc_p:
+                cands.append([gc_p])
+        if not cands:
+            return None
+        with tempfile.TemporaryDirectory() as td_prb:
+            tp_p = Path(td_prb)
+            s_prb = tp_p / "prb_avx512.s"
+            o_prb = tp_p / "prb_avx512.cpp.o"
+            s_prb.write_text(
+                ".text\n.globl prb_fn\n.type prb_fn,@function\nprb_fn:\n"
+                "  vpxord %zmm1, %zmm0, %zmm0\n  retq\n"
+            )
+            (tp_p / "prb_avx512.cpp.o.su").write_text("prb.s:1:1:prb_fn\t16\tstatic\n")
+            for cmd_prefix in cands:
+                try:
+                    r_p = subprocess.run([*cmd_prefix, "-c", str(s_prb), "-o", str(o_prb)], capture_output=True)
+                    if r_p.returncode != 0 or not o_prb.is_file():
+                        continue
+                    ob = o_prb.read_bytes()
+                    if len(ob) < 64 or ob[:4] != b"\x7fELF" or ob[4] != 2 or ob[5] != 1:
+                        continue
+                    if struct.unpack_from("<HH", ob, 16) != (1, 62):
+                        continue
+                    _, _, _, prb_errs = audit_objects(
+                        tp_p, [o_prb], {o_prb.resolve(): {"-mavx512f", "-mavx512bw", "-mavx512vl"}}
+                    )
+                    if not prb_errs:
+                        return cmd_prefix
+                except (OSError, subprocess.CalledProcessError):
+                    continue
+        return None
+
+    x86_elf_asm_cmd = _find_x86_64_elf_asm_cmd()
+    if sys.platform == "linux" and platform.machine().lower() in ("x86_64", "amd64") and (shutil.which("clang-20") or shutil.which("gcc-13") or shutil.which("gcc")):
+        expect(x86_elf_asm_cmd is not None, "R9-P1-05: native Linux x86-64 failed to enable assembled x86-64 ELF probes")
+
+    if x86_elf_asm_cmd is not None:
+        with tempfile.TemporaryDirectory() as td_x86_probes:
+            txp = Path(td_x86_probes)
+            x86_probe_flags = {"-mavx2", "-mavx512f", "-mavx512bw", "-mavx512vl"}
+
+            def _run_x86_asm_probe(stem: str, tu_nm: str, asm_body: str, exp_spills: int, label: str) -> None:
+                s_f = txp / f"{stem}.s"
+                o_f = txp / f"{stem}_{tu_nm}"
+                s_f.write_text(asm_body)
+                subprocess.run([*x86_elf_asm_cmd, "-c", str(s_f), "-o", str(o_f)], check=True)
+                (txp / f"{stem}_{tu_nm}.su").write_text(f"{stem}.s:1:1:{stem}\t128\tstatic\n")
+                _, _, _, p_errs = audit_objects(txp, [o_f], {o_f.resolve(): x86_probe_flags})
+                sp_list = [e for e in p_errs if "stack spill" in e]
+                non_sp = [e for e in p_errs if "stack spill" not in e]
+                expect(
+                    len(sp_list) == exp_spills and not non_sp,
+                    f"{label}: expected {exp_spills} spills and 0 other errors, got {p_errs}",
+                )
+
+            for tier_tag, tu_nm, vec_reg, vmov_op, vxor_op in (
+                ("ymm", "probe_avx2.cpp.o", "%ymm", "vmovdqu", "vpxor"),
+                ("zmm", "probe_avx512.cpp.o", "%zmm", "vmovdqu64", "vpxord"),
+            ):
+                # R8-P1-02 + R9-P2-02 (discriminating `jmp .Llp` barrier immediately before loop)
+                _run_x86_asm_probe(
+                    f"p102_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_p102\n.type probe_p102,@function\nprobe_p102:\n"
+                    "  testl %edi, %edi\n  je .Lsw\n"
+                    "  leaq 64(%rsp), %r11\n  jmp .Llp\n"
+                    ".Llp:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r11)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r11), {vec_reg}1\n"
+                    "  decq %rcx\n  jne .Llp\n  retq\n"
+                    ".Lsw:\n"
+                    "  leaq .Ljtab(%rip), %r11\n"
+                    "  movslq (%r11,%rax,4), %rax\n"
+                    "  addq %r11, %rax\n  jmpq *%rax\n"
+                    ".Lc0:\n  xorl %eax, %eax\n  retq\n"
+                    ".Lc1:\n  movl $1, %eax\n  retq\n"
+                    ".section .rodata\n.p2align 2\n.Ljtab:\n"
+                    "  .long .Lc0 - .Ljtab\n  .long .Lc1 - .Ljtab\n",
+                    2, f"R8-P1-02/R9-P2-02 assembled ELF ({tier_tag})",
+                )
+
+                # R8-P1-03 PIC & non-PIC ffunction-sections
+                _run_x86_asm_probe(
+                    f"p103_pic_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_p103\n.type probe_p103,@function\nprobe_p103:\n"
+                    "  leaq 64(%rsp), %r12\n  testl %edi, %edi\n  je .Lcase_ft\n"
+                    ".Lcase0:\n  incq %rcx\n"
+                    ".Lcase_ft:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  jmp .Ldisp\n.Lexit:\n  retq\n.Ldisp:\n"
+                    "  cmpl $1, %eax\n  ja .Lexit\n"
+                    "  leaq .Ljtab103(%rip), %r11\n"
+                    "  movslq (%r11,%rax,4), %rdx\n"
+                    "  addq %r11, %rdx\n  jmpq *%rdx\n"
+                    ".section .rodata\n.p2align 2\n.Ljtab103:\n"
+                    "  .long .Lcase0 - .Ljtab103\n  .long .Lcase_ft - .Ljtab103\n",
+                    2, f"R8-P1-03 assembled PIC ELF ({tier_tag})",
+                )
+                _run_x86_asm_probe(
+                    f"p103_abs_{tier_tag}", tu_nm,
+                    '.section .text.probe_p103_abs,"ax",@progbits\n'
+                    ".globl probe_p103_abs\n.type probe_p103_abs,@function\nprobe_p103_abs:\n"
+                    "  leaq 64(%rsp), %r12\n  testl %edi, %edi\n  je .Lcase_ft2\n"
+                    ".Lcase0_2:\n  incq %rcx\n"
+                    ".Lcase_ft2:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  jmp .Ldisp2\n.Lexit2:\n  retq\n.Ldisp2:\n"
+                    "  cmpl $1, %eax\n  ja .Lexit2\n"
+                    "  jmpq *.Ljtab103_abs(,%rax,8)\n"
+                    '.section .rodata.jtab103_abs,"a",@progbits\n.p2align 3\n.Ljtab103_abs:\n'
+                    "  .quad .Lcase0_2\n  .quad .Lcase_ft2\n",
+                    2, f"R8-P1-03 assembled non-PIC ELF ({tier_tag})",
+                )
+
+                # R9-P1-01: Two dispatches in one function (table A reaches spill loop; table B overwrites %r11) — PIC & absolute!
+                _run_x86_asm_probe(
+                    f"r9_p101_pic_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r9_101_pic\n.type probe_r9_101_pic,@function\nprobe_r9_101_pic:\n"
+                    "  testl %edi, %edi\n  je .LswB\n"
+                    "  leaq 64(%rsp), %r11\n"
+                    "  leaq .LtblA(%rip), %r10\n"
+                    "  movslq (%r10,%rax,4), %rdx\n"
+                    "  addq %r10, %rdx\n  jmpq *%rdx\n"
+                    ".LlpA:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r11)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r11), {vec_reg}1\n"
+                    "  decq %rcx\n  jne .LlpA\n  retq\n"
+                    ".Lca1:\n  retq\n"
+                    ".LswB:\n"
+                    "  leaq .LtblB(%rip), %r11\n"
+                    "  movslq (%r11,%rax,4), %rdx\n"
+                    "  addq %r11, %rdx\n  jmpq *%rdx\n"
+                    ".Lcb0:\n  xorl %eax, %eax\n  retq\n"
+                    ".Lcb1:\n  movl $2, %eax\n  retq\n"
+                    ".section .rodata\n.p2align 2\n"
+                    ".LtblA:\n  .long .LlpA - .LtblA\n  .long .Lca1 - .LtblA\n"
+                    ".LtblB:\n  .long .Lcb0 - .LtblB\n  .long .Lcb1 - .LtblB\n",
+                    2, f"R9-P1-01 two-dispatch PIC ELF ({tier_tag})",
+                )
+                _run_x86_asm_probe(
+                    f"r9_p101_abs_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r9_101_abs\n.type probe_r9_101_abs,@function\nprobe_r9_101_abs:\n"
+                    "  testl %edi, %edi\n  je .LswB2\n"
+                    "  leaq 64(%rsp), %r11\n"
+                    "  jmpq *.LtblA2(,%rax,8)\n"
+                    ".LlpA2:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r11)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r11), {vec_reg}1\n"
+                    "  decq %rcx\n  jne .LlpA2\n  retq\n"
+                    ".Lca2:\n  retq\n"
+                    ".LswB2:\n"
+                    "  xorl %r11d, %r11d\n"
+                    "  jmpq *.LtblB2(,%rax,8)\n"
+                    ".Lcb2_0:\n  xorl %eax, %eax\n  retq\n"
+                    ".Lcb2_1:\n  movl $2, %eax\n  retq\n"
+                    ".section .rodata\n.p2align 3\n"
+                    ".LtblA2:\n  .quad .LlpA2\n  .quad .Lca2\n"
+                    ".LtblB2:\n  .quad .Lcb2_0\n  .quad .Lcb2_1\n",
+                    2, f"R9-P1-01 two-dispatch absolute ELF ({tier_tag})",
+                )
+
+                # R9-P1-02: (a) Jump-table pointer loaded through .data.rel.ro, and (b) unrelated .rodata constant in register-dispatch loop!
+                _run_x86_asm_probe(
+                    f"r9_p102_datarel_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r9_102_dr\n.type probe_r9_102_dr,@function\nprobe_r9_102_dr:\n"
+                    "  leaq 64(%rsp), %r11\n"
+                    ".Ldisp_dr:\n"
+                    "  movq .Ljptr(%rip), %r8\n"
+                    "  jmpq *(%r8,%rax,8)\n"
+                    ".Lret_dr:\n  retq\n"
+                    ".Lcase_dr:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r11)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r11), {vec_reg}1\n"
+                    "  jmp .Ldisp_dr\n"
+                    '.section .data.rel.ro,"aw",@progbits\n.p2align 3\n.Ljptr:\n  .quad .Ljtab_dr\n'
+                    ".section .rodata\n.p2align 3\n.Ljtab_dr:\n  .quad .Lret_dr\n  .quad .Lcase_dr\n",
+                    2, f"R9-P1-02 .data.rel.ro table pointer ELF ({tier_tag})",
+                )
+                _run_x86_asm_probe(
+                    f"r9_p102_const_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r9_102_c\n.type probe_r9_102_c,@function\nprobe_r9_102_c:\n"
+                    "  leaq 64(%rsp), %r11\n"
+                    "  movq .Lkconst(%rip), %rdx\n"
+                    ".Ldisp_c:\n"
+                    "  jmpq *(%r8,%rax,8)\n"
+                    ".Lret_c:\n  retq\n"
+                    ".Lcase_c:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r11)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r11), {vec_reg}1\n"
+                    "  jmp .Ldisp_c\n"
+                    ".section .rodata\n.p2align 3\n.Lkconst:\n  .quad 0x0102030405060708\n",
+                    2, f"R9-P1-02 unrelated .rodata constant + register dispatch ELF ({tier_tag})",
+                )
+
+                # R9-P1-03: Conditional `subq $32, %rsp` before join -> `leaq 32(%rsp), %r11` AND `movq %rsp, %r11`
+                for j_tag, j_ins in (("lea", "leaq 32(%rsp), %r11"), ("mov", "movq %rsp, %r11")):
+                    _run_x86_asm_probe(
+                        f"r9_p103_{j_tag}_{tier_tag}", tu_nm,
+                        ".text\n.globl probe_r9_103\n.type probe_r9_103,@function\nprobe_r9_103:\n"
+                        "  testl %edi, %edi\n  je .Lj103\n  subq $32, %rsp\n"
+                        f".Lj103:\n  {j_ins}\n"
+                        ".Llp103:\n"
+                        f"  {vmov_op} {vec_reg}0, (%r11)\n"
+                        f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                        f"  {vmov_op} (%r11), {vec_reg}1\n"
+                        "  decq %rcx\n  jne .Llp103\n  retq\n",
+                        2, f"R9-P1-03 assembled ELF ({j_tag}, {tier_tag})",
+                    )
+
+                # R9-P1-04: Store (%r12), pushq %r12, clobber + vector compute, popq %r12, reload (%r12)
+                _run_x86_asm_probe(
+                    f"r9_p104_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r9_104\n.type probe_r9_104,@function\nprobe_r9_104:\n"
+                    "  leaq 64(%rsp), %r12\n"
+                    ".Llp104:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    "  pushq %r12\n  xorl %r12d, %r12d\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    "  popq %r12\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  decq %rcx\n  jne .Llp104\n  retq\n",
+                    2, f"R9-P1-04 assembled ELF ({tier_tag})",
+                )
+
+                # R9-P2-01: Acyclic shared `je` target followed by `jmp *external@GOTPCREL(%rip)` -> 0 false spills!
+                _run_x86_asm_probe(
+                    f"r9_p201_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r9_201\n.type probe_r9_201,@function\nprobe_r9_201:\n"
+                    "  leaq 64(%rsp), %r11\n  testl %edi, %edi\n  je .Lsh201\n  incq %rcx\n"
+                    ".Lsh201:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r11)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r11), {vec_reg}1\n"
+                    "  jmpq *external_fn@GOTPCREL(%rip)\n",
+                    0, f"R9-P2-01 assembled external GOTPCREL tail jump ({tier_tag})",
+                )
+
+    # 10s. R8-P2-01..03 & R9-P1-05: Mach-O canonical underscore & `@alt` rejection, static PIE (`DF_1_PIE`) recognition,
+    # and architecture- & format-aware `(resolved_path, is_so)` deduplication on BOTH ELF and Mach-O!
     for exp_syms in (FROZEN_OCELOT_1_0_EXPORTS, FROZEN_ALL_OCELOT_EXPORTS):
         s_rest = [s for s in sorted(exp_syms) if s != "ocelot_api_version"]
         for bad_rep in ("ocelot_api_version", "_ocelot_api_version@alt"):
@@ -5017,24 +5807,59 @@ def run_selftest() -> None:
             err_ldcfg, _ = verify_linked_elf_arch(ldcfg, is_library=False)
             expect(err_ldcfg is None, f"R8-P2-02: host /sbin/ldconfig.real rejected: {err_ldcfg}")
 
-        # R8-P2-03: With libocelot.so (`is_so=True`) queued BEFORE `test_scalar_core` symlink (`is_so=False`)
-        # resolving to `libocelot.so`, `(resolved_path, is_so)` deduplication MUST still validate & reject `test_scalar_core`!
-        if asm_cc:
+        # R8-P2-03 & R9-P1-05: Architecture- and format-aware `_audit_linked_targets` deduplication test!
+        # Always test the Mach-O MH_DYLIB -> MH_EXECUTE rejection path directly via `_audit_linked_targets`
+        # (and via live compiled host library/executable alias across x86-64 ELF, ARM64 ELF, and macOS Mach-O)!
+        fake_arm64_dylib = tr8 / "libocelot_fake.dylib"
+        fake_arm64_dylib.write_bytes(struct.pack("<IIII", 0xFEEDFACF, 0x0100000C, 0, 6))
+        alias_macho_exe = tr8 / "test_scalar_core_macho"
+        alias_macho_exe.symlink_to(fake_arm64_dylib)
+        mo_dedup_errs: List[str] = []
+        _audit_linked_targets([(alias_macho_exe, False)], {}, {}, mo_dedup_errs)
+        expect(
+            any("test_scalar_core_macho:" in e and "expected Mach-O MH_EXECUTE (2) for executable" in e for e in mo_dedup_errs),
+            f"R8-P2-03/R9-P1-05 (Mach-O executable role check): unexpected diagnostics: {mo_dedup_errs}",
+        )
+
+        host_cc_dedup = shutil.which("cc") or shutil.which("clang-20") or shutil.which("clang") or shutil.which("gcc-13") or shutil.which("gcc")
+        if host_cc_dedup:
             real_so_c = tr8 / "stub_so.c"
-            real_so_o = tr8 / "stub_so.c.o"
-            real_so_p = tr8 / "libocelot_real.so"
+            probe_o = tr8 / "probe_arch.c.o"
             real_so_c.write_text("int ocelot_api_version(void) { return 2; }\n")
-            subprocess.run([asm_cc, "-O2", "-fPIC", "-mno-mmx", "-mno-sse", "-mno-sse2", "-c", str(real_so_c), "-o", str(real_so_o)], check=True)
-            subprocess.run([asm_cc, "-shared", str(real_so_o), "-o", str(real_so_p)], check=True)
-            alias_exe = tr8 / "test_scalar_core"
-            alias_exe.symlink_to(real_so_p)
-            dedup_errs: List[str] = []
-            _audit_linked_targets([(real_so_p, True), (alias_exe, False)], {"BASELINE": [real_so_o]}, {}, dedup_errs)
-            expect(
-                any("test_scalar_core:" in e and ("shared library ET_DYN" in e or "zero-entry" in e) for e in dedup_errs)
-                and not any("libocelot_real.so:" in e for e in dedup_errs),
-                f"R8-P2-03: _audit_linked_targets failed to validate library=OK + symlinked executable=REJECT: {dedup_errs}",
-            )
+            if subprocess.run([host_cc_dedup, "-O2", "-fPIC", "-c", str(real_so_c), "-o", str(probe_o)], capture_output=True).returncode == 0 and probe_o.is_file():
+                p_bytes = probe_o.read_bytes()
+                obj_is_mo = is_any_macho(probe_o)
+                elf_mach = struct.unpack_from("<H", p_bytes, 18)[0] if (len(p_bytes) >= 20 and p_bytes[:4] == b"\x7fELF") else 0
+                extra_cflags: List[str] = []
+                if not obj_is_mo and elf_mach == 62:
+                    extra_cflags = ["-mno-mmx", "-mno-sse", "-mno-sse2"]
+                elif elf_mach == 183 or obj_is_mo:
+                    extra_cflags = ["-mgeneral-regs-only"]
+                real_so_o = tr8 / "stub_so.c.o"
+                c_res = subprocess.run([host_cc_dedup, "-O2", "-fPIC", *extra_cflags, "-c", str(real_so_c), "-o", str(real_so_o)], capture_output=True)
+                if c_res.returncode != 0:
+                    subprocess.run([host_cc_dedup, "-O2", "-fPIC", "-c", str(real_so_c), "-o", str(real_so_o)], check=True)
+                lib_ext = ".dylib" if obj_is_mo else ".so"
+                link_flag = "-dynamiclib" if obj_is_mo else "-shared"
+                real_so_p = tr8 / f"libocelot_real{lib_ext}"
+                if subprocess.run([host_cc_dedup, link_flag, str(real_so_o), "-o", str(real_so_p)], capture_output=True).returncode == 0:
+                    alias_exe = tr8 / "test_scalar_core"
+                    alias_exe.symlink_to(real_so_p)
+                    dedup_errs: List[str] = []
+                    _audit_linked_targets([(real_so_p, True), (alias_exe, False)], {"BASELINE": [real_so_o]}, {}, dedup_errs)
+                    expect(
+                        any(
+                            "test_scalar_core:" in e
+                            and (
+                                "shared library ET_DYN" in e
+                                or "zero-entry" in e
+                                or "expected Mach-O MH_EXECUTE (2) for executable" in e
+                            )
+                            for e in dedup_errs
+                        )
+                        and not any(f"libocelot_real{lib_ext}:" in e for e in dedup_errs),
+                        f"R8-P2-03/R9-P1-05: _audit_linked_targets failed library=OK + symlinked executable=REJECT: {dedup_errs}",
+                    )
 
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))

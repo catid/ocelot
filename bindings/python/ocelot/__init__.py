@@ -1747,6 +1747,68 @@ class V2Encoder:
             return _slice_c_u8_array(out_buf, int(written.value))
 
 
+def _snapshot_v2_lookup_candidate_bytes(item: object) -> Optional[bytes]:
+    """Snapshot a V2 T5C lookup candidate into an exact `bytes` object.
+
+    Separates user-defined `__bytes__` / `__buffer__` hook invocation (whose explicitly
+    raised exceptions propagate unchanged by object identity) from post-hook conversion
+    validation and buffer acquisition (where malformed return values such as `__bytes__`
+    returning `bytearray(self)` or `__buffer__` returning a released `memoryview` return
+    `None` -> `OCELOT_BAD_STATE`, R8-P2-04 & R9-P2-03).
+    """
+    cls = type(item)
+    if cls is bytes:
+        return item  # type: ignore[return-value]
+    if cls is bytearray:
+        return bytes(item)  # type: ignore[arg-type]
+    if cls is memoryview:
+        try:
+            return item.tobytes()  # type: ignore[attr-defined]
+        except (BufferError, TypeError, ValueError):
+            return None
+    if not isinstance(item, (bytes, bytearray, memoryview)):
+        return None
+
+    bytes_hook = getattr(cls, "__bytes__", None)
+    if bytes_hook is bytes.__bytes__:
+        return bytes.__bytes__(item)  # type: ignore[arg-type]
+    if bytes_hook is not None:
+        if not callable(bytes_hook):
+            return None
+        res = bytes_hook(item)
+        if type(res) is bytes:
+            return res
+        if not isinstance(res, bytes):
+            return None
+        return bytes.__bytes__(res)
+
+    buf_hook = getattr(cls, "__buffer__", None)
+    if buf_hook is not None and buf_hook not in (
+        getattr(bytes, "__buffer__", None),
+        getattr(bytearray, "__buffer__", None),
+    ):
+        if not callable(buf_hook):
+            return None
+        mv_obj = buf_hook(item, 0)
+        if type(mv_obj) is not memoryview:
+            return None
+        try:
+            data = mv_obj.tobytes()
+        except (BufferError, TypeError, ValueError):
+            return None
+        try:
+            mv_obj.release()
+        except (BufferError, TypeError, ValueError):
+            pass
+        return data
+
+    try:
+        with memoryview(item) as mv:
+            return mv.tobytes()
+    except (BufferError, TypeError, ValueError):
+        return None
+
+
 class V2Decoder:
     def __init__(self, config: V2Config) -> None:
         self._native = None
@@ -1980,25 +2042,11 @@ class V2Decoder:
                                         item = next(it)
                                     except StopIteration:
                                         break
-                                    if not isinstance(item, (bytes, bytearray, memoryview)):
+                                    b = _snapshot_v2_lookup_candidate_bytes(item)
+                                    if b is None:
                                         ctypes.memset(base_addr, 0, cap * 32)
                                         lookup_bad_cand = True
                                         return _ffi.OCELOT_V2_LOOKUP_ERROR
-                                    if type(item) is memoryview:
-                                        try:
-                                            b = item.tobytes()
-                                        except (BufferError, TypeError, ValueError):
-                                            ctypes.memset(base_addr, 0, cap * 32)
-                                            lookup_bad_cand = True
-                                            return _ffi.OCELOT_V2_LOOKUP_ERROR
-                                    elif type(item) is bytes:
-                                        b = item
-                                    elif type(item) is bytearray:
-                                        b = bytes(item)
-                                    else:
-                                        b = bytes(item)
-                                        if type(b) is not bytes:
-                                            b = memoryview(b).tobytes()
                                     if len(b) != 32 or int.from_bytes(b[:8], "little") != target_h0 or b in validated:
                                         ctypes.memset(base_addr, 0, cap * 32)
                                         lookup_bad_cand = True
