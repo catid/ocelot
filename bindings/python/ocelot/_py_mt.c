@@ -49,34 +49,34 @@
 
 /* Exact C99 ABI function pointer typedefs matching include/ocelot.h */
 typedef ocelot_status_t (*ocelot_encoder_init_fn_t)(
-    const ocelot_config_t *config,
+    const ocelot_stream_config_t *config,
     void *arena,
     size_t arena_bytes,
-    ocelot_encoder_t **encoder_out
+    ocelot_stream_encoder_t **encoder_out
 );
 typedef ocelot_status_t (*ocelot_encoder_reset_fn_t)(
-    ocelot_encoder_t *encoder,
-    const ocelot_config_t *config,
+    ocelot_stream_encoder_t *encoder,
+    const ocelot_stream_config_t *config,
     uint32_t keep_keys
 );
 typedef ocelot_status_t (*ocelot_decoder_init_fn_t)(
-    const ocelot_config_t *config,
+    const ocelot_stream_config_t *config,
     void *arena,
     size_t arena_bytes,
-    ocelot_decoder_t **decoder_out
+    ocelot_stream_decoder_t **decoder_out
 );
 typedef ocelot_status_t (*ocelot_decoder_reset_fn_t)(
-    ocelot_decoder_t *decoder,
-    const ocelot_config_t *config,
+    ocelot_stream_decoder_t *decoder,
+    const ocelot_stream_config_t *config,
     uint32_t keep_keys
 );
 typedef ocelot_status_t (*ocelot_encoder_ingest_batch_fn_t)(
-    ocelot_encoder_t *encoder,
+    ocelot_stream_encoder_t *encoder,
     const void *keys,
     size_t key_count
 );
 typedef ocelot_status_t (*ocelot_encoder_ingest_batch_mt_fn_t)(
-    ocelot_encoder_t *encoder,
+    ocelot_stream_encoder_t *encoder,
     const void *keys,
     size_t key_count,
     uint32_t num_threads,
@@ -86,83 +86,83 @@ typedef ocelot_status_t (*ocelot_encoder_ingest_batch_mt_fn_t)(
     size_t mt_scratch_bytes
 );
 typedef ocelot_status_t (*ocelot_encoder_add_key_fn_t)(
-    ocelot_encoder_t *encoder,
+    ocelot_stream_encoder_t *encoder,
     const void *key
 );
 typedef ocelot_status_t (*ocelot_encoder_remove_key_fn_t)(
-    ocelot_encoder_t *encoder,
+    ocelot_stream_encoder_t *encoder,
     const void *key
 );
 typedef ocelot_status_t (*ocelot_decoder_ingest_local_batch_fn_t)(
-    ocelot_decoder_t *decoder,
+    ocelot_stream_decoder_t *decoder,
     const void *keys,
     size_t key_count
 );
 typedef ocelot_status_t (*ocelot_decoder_ingest_remote_frame_fn_t)(
-    ocelot_decoder_t *decoder,
+    ocelot_stream_decoder_t *decoder,
     const void *frame,
     size_t frame_bytes
 );
 typedef ocelot_status_t (*ocelot_wire_header_decode_fn_t)(
     const void *src,
     size_t src_bytes,
-    ocelot_wire_header_t *header_out,
+    ocelot_stream_wire_header_t *header_out,
     size_t *header_bytes_out
 );
 
 /* Compile-time C11 _Generic proof of exact ABI signature compatibility (11/11, zero link deps). */
 _Static_assert(
-    _Generic(&ocelot_encoder_init, ocelot_encoder_init_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_encoder_init"
+    _Generic(&ocelot_stream_encoder_init, ocelot_encoder_init_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_encoder_init"
 );
 _Static_assert(
-    _Generic(&ocelot_encoder_reset, ocelot_encoder_reset_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_encoder_reset"
+    _Generic(&ocelot_stream_encoder_reset, ocelot_encoder_reset_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_encoder_reset"
 );
 _Static_assert(
-    _Generic(&ocelot_decoder_init, ocelot_decoder_init_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_decoder_init"
+    _Generic(&ocelot_stream_decoder_init, ocelot_decoder_init_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_decoder_init"
 );
 _Static_assert(
-    _Generic(&ocelot_decoder_reset, ocelot_decoder_reset_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_decoder_reset"
+    _Generic(&ocelot_stream_decoder_reset, ocelot_decoder_reset_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_decoder_reset"
 );
 _Static_assert(
-    _Generic(&ocelot_encoder_ingest_batch, ocelot_encoder_ingest_batch_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_encoder_ingest_batch"
+    _Generic(&ocelot_stream_encoder_ingest_batch, ocelot_encoder_ingest_batch_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_encoder_ingest_batch"
 );
 _Static_assert(
-    _Generic(&ocelot_encoder_ingest_batch_mt, ocelot_encoder_ingest_batch_mt_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_encoder_ingest_batch_mt"
+    _Generic(&ocelot_stream_encoder_ingest_batch_mt, ocelot_encoder_ingest_batch_mt_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_encoder_ingest_batch_mt"
 );
 _Static_assert(
-    _Generic(&ocelot_encoder_add_key, ocelot_encoder_add_key_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_encoder_add_key"
+    _Generic(&ocelot_stream_encoder_add_key, ocelot_encoder_add_key_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_encoder_add_key"
 );
 _Static_assert(
-    _Generic(&ocelot_encoder_remove_key, ocelot_encoder_remove_key_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_encoder_remove_key"
+    _Generic(&ocelot_stream_encoder_remove_key, ocelot_encoder_remove_key_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_encoder_remove_key"
 );
 _Static_assert(
-    _Generic(&ocelot_decoder_ingest_local_batch, ocelot_decoder_ingest_local_batch_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_decoder_ingest_local_batch"
+    _Generic(&ocelot_stream_decoder_ingest_local_batch, ocelot_decoder_ingest_local_batch_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_decoder_ingest_local_batch"
 );
 _Static_assert(
-    _Generic(&ocelot_decoder_ingest_remote_frame, ocelot_decoder_ingest_remote_frame_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_decoder_ingest_remote_frame"
+    _Generic(&ocelot_stream_decoder_ingest_remote_frame, ocelot_decoder_ingest_remote_frame_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_decoder_ingest_remote_frame"
 );
 _Static_assert(
-    _Generic(&ocelot_wire_header_decode, ocelot_wire_header_decode_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_wire_header_decode"
+    _Generic(&ocelot_stream_wire_header_decode, ocelot_wire_header_decode_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_wire_header_decode"
 );
 
-typedef ocelot_status_t (*ocelot_v2_encoder_ingest_batch_fn_t)(
-    ocelot_v2_encoder_t *encoder,
+typedef ocelot_status_t (*ocelot_sync_encoder_ingest_batch_fn_t)(
+    ocelot_sync_encoder_t *encoder,
     const void *keys,
     size_t key_count
 );
-typedef ocelot_status_t (*ocelot_v2_encoder_ingest_batch_mt_fn_t)(
-    ocelot_v2_encoder_t *encoder,
+typedef ocelot_status_t (*ocelot_sync_encoder_ingest_batch_mt_fn_t)(
+    ocelot_sync_encoder_t *encoder,
     const void *keys,
     size_t key_count,
     uint32_t num_threads,
@@ -171,57 +171,57 @@ typedef ocelot_status_t (*ocelot_v2_encoder_ingest_batch_mt_fn_t)(
     void *mt_scratch,
     size_t mt_scratch_bytes
 );
-typedef ocelot_status_t (*ocelot_v2_decoder_ingest_local_batch_fn_t)(
-    ocelot_v2_decoder_t *decoder,
+typedef ocelot_status_t (*ocelot_sync_decoder_ingest_local_batch_fn_t)(
+    ocelot_sync_decoder_t *decoder,
     const void *keys,
     size_t key_count
 );
 
 _Static_assert(
-    _Generic(&ocelot_v2_encoder_ingest_batch, ocelot_v2_encoder_ingest_batch_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_v2_encoder_ingest_batch"
+    _Generic(&ocelot_sync_encoder_ingest_batch, ocelot_sync_encoder_ingest_batch_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_sync_encoder_ingest_batch"
 );
 _Static_assert(
-    _Generic(&ocelot_v2_encoder_ingest_batch_mt, ocelot_v2_encoder_ingest_batch_mt_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_v2_encoder_ingest_batch_mt"
+    _Generic(&ocelot_sync_encoder_ingest_batch_mt, ocelot_sync_encoder_ingest_batch_mt_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_sync_encoder_ingest_batch_mt"
 );
 _Static_assert(
-    _Generic(&ocelot_v2_decoder_ingest_local_batch, ocelot_v2_decoder_ingest_local_batch_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_v2_decoder_ingest_local_batch"
+    _Generic(&ocelot_sync_decoder_ingest_local_batch, ocelot_sync_decoder_ingest_local_batch_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_sync_decoder_ingest_local_batch"
 );
 
-typedef ocelot_status_t (*ocelot_v2_encoder_init_fn_t)(
-    const ocelot_v2_config_t *config,
+typedef ocelot_status_t (*ocelot_sync_encoder_init_fn_t)(
+    const ocelot_sync_config_t *config,
     void *arena,
     size_t arena_bytes,
-    ocelot_v2_encoder_t **encoder_out
+    ocelot_sync_encoder_t **encoder_out
 );
-typedef ocelot_status_t (*ocelot_v2_encoder_reset_fn_t)(
-    ocelot_v2_encoder_t *encoder,
-    const ocelot_v2_config_t *config
+typedef ocelot_status_t (*ocelot_sync_encoder_reset_fn_t)(
+    ocelot_sync_encoder_t *encoder,
+    const ocelot_sync_config_t *config
 );
-typedef ocelot_status_t (*ocelot_v2_decoder_init_fn_t)(
-    const ocelot_v2_config_t *config,
+typedef ocelot_status_t (*ocelot_sync_decoder_init_fn_t)(
+    const ocelot_sync_config_t *config,
     void *arena,
     size_t arena_bytes,
-    ocelot_v2_decoder_t **decoder_out
+    ocelot_sync_decoder_t **decoder_out
 );
-typedef ocelot_status_t (*ocelot_v2_decoder_reset_fn_t)(
-    ocelot_v2_decoder_t *decoder,
-    const ocelot_v2_config_t *config
+typedef ocelot_status_t (*ocelot_sync_decoder_reset_fn_t)(
+    ocelot_sync_decoder_t *decoder,
+    const ocelot_sync_config_t *config
 );
-typedef ocelot_status_t (*ocelot_v2_encoder_mt_scratch_bytes_fn_t)(
-    const ocelot_v2_config_t *config,
+typedef ocelot_status_t (*ocelot_sync_encoder_mt_scratch_bytes_fn_t)(
+    const ocelot_sync_config_t *config,
     uint32_t num_threads,
     size_t *bytes_out
 );
 typedef ocelot_status_t (*ocelot_decoder_mt_scratch_bytes_fn_t)(
-    const ocelot_config_t *config,
+    const ocelot_stream_config_t *config,
     uint32_t num_threads,
     size_t *bytes_out
 );
 typedef ocelot_status_t (*ocelot_decoder_ingest_local_batch_mt_fn_t)(
-    ocelot_decoder_t *decoder,
+    ocelot_stream_decoder_t *decoder,
     const void *keys,
     size_t key_count,
     uint32_t num_threads,
@@ -232,32 +232,32 @@ typedef ocelot_status_t (*ocelot_decoder_ingest_local_batch_mt_fn_t)(
 );
 
 _Static_assert(
-    _Generic(&ocelot_v2_encoder_init, ocelot_v2_encoder_init_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_v2_encoder_init"
+    _Generic(&ocelot_sync_encoder_init, ocelot_sync_encoder_init_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_sync_encoder_init"
 );
 _Static_assert(
-    _Generic(&ocelot_v2_encoder_reset, ocelot_v2_encoder_reset_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_v2_encoder_reset"
+    _Generic(&ocelot_sync_encoder_reset, ocelot_sync_encoder_reset_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_sync_encoder_reset"
 );
 _Static_assert(
-    _Generic(&ocelot_v2_decoder_init, ocelot_v2_decoder_init_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_v2_decoder_init"
+    _Generic(&ocelot_sync_decoder_init, ocelot_sync_decoder_init_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_sync_decoder_init"
 );
 _Static_assert(
-    _Generic(&ocelot_v2_decoder_reset, ocelot_v2_decoder_reset_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_v2_decoder_reset"
+    _Generic(&ocelot_sync_decoder_reset, ocelot_sync_decoder_reset_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_sync_decoder_reset"
 );
 _Static_assert(
-    _Generic(&ocelot_v2_encoder_mt_scratch_bytes, ocelot_v2_encoder_mt_scratch_bytes_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_v2_encoder_mt_scratch_bytes"
+    _Generic(&ocelot_sync_encoder_mt_scratch_bytes, ocelot_sync_encoder_mt_scratch_bytes_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_sync_encoder_mt_scratch_bytes"
 );
 _Static_assert(
-    _Generic(&ocelot_decoder_mt_scratch_bytes, ocelot_decoder_mt_scratch_bytes_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_decoder_mt_scratch_bytes"
+    _Generic(&ocelot_stream_decoder_mt_scratch_bytes, ocelot_decoder_mt_scratch_bytes_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_decoder_mt_scratch_bytes"
 );
 _Static_assert(
-    _Generic(&ocelot_decoder_ingest_local_batch_mt, ocelot_decoder_ingest_local_batch_mt_fn_t: 1, default: 0),
-    "ABI signature mismatch: ocelot_decoder_ingest_local_batch_mt"
+    _Generic(&ocelot_stream_decoder_ingest_local_batch_mt, ocelot_decoder_ingest_local_batch_mt_fn_t: 1, default: 0),
+    "ABI signature mismatch: ocelot_stream_decoder_ingest_local_batch_mt"
 );
 
 static _Atomic uint64_t g_live_workers = 0;
@@ -996,9 +996,9 @@ typedef struct {
     uint64_t reset_epoch;
     int reset_active;
     int reset_publishing;
-    ocelot_v2_config_t v2_cfg;
-    int has_v2_cfg;
-    _Atomic int v2_busy;
+    ocelot_sync_config_t sync_cfg;
+    int has_sync_cfg;
+    _Atomic int sync_busy;
 
     int detached;
     void *reclaim_ptr;
@@ -1040,7 +1040,7 @@ static void arena_unwind_abandoned_py_mut_locked(NativeArenaInner *in) {
         in->poisoned = 1;
     }
     in->reset_active = 0;
-    atomic_store_explicit(&in->v2_busy, 0, memory_order_release);
+    atomic_store_explicit(&in->sync_busy, 0, memory_order_release);
 }
 
 /* Must be called with in->sync->mu held (or exclusive refcnt == 0); atomically detaches live pointer
@@ -1072,7 +1072,7 @@ static DetachedArenaResources native_arena_detach_if_ready_locked(NativeArenaInn
     in->poisoned = 0;
     in->reset_active = 0;
     in->reset_publishing = 0;
-    atomic_store_explicit(&in->v2_busy, 0, memory_order_release);
+    atomic_store_explicit(&in->sync_busy, 0, memory_order_release);
 
     in->reclaim_ptr = d.ptr;
     in->reclaim_alloc_bytes = d.alloc_bytes;
@@ -1170,11 +1170,11 @@ static PyMtOsSync *arena_ensure_gen(NativeArenaInner *in) {
                 in->in_flight_mut = in->py_mut_depth;
             } else {
                 if (in->active_ops > 0u || in->py_mut_depth > 0u || in->reset_publishing ||
-                    atomic_load_explicit(&in->v2_busy, memory_order_acquire) != 0) {
+                    atomic_load_explicit(&in->sync_busy, memory_order_acquire) != 0) {
                     in->fork_invalidated = 1;
                     in->poisoned = 1;
                 }
-                atomic_store_explicit(&in->v2_busy, 0, memory_order_release);
+                atomic_store_explicit(&in->sync_busy, 0, memory_order_release);
                 in->owner_tid = 0ULL;
                 in->owner_os_tid = 0ULL;
                 in->lock_depth = 0u;
@@ -1187,12 +1187,12 @@ static PyMtOsSync *arena_ensure_gen(NativeArenaInner *in) {
             }
         } else {
             if (in->reset_publishing ||
-                atomic_load_explicit(&in->v2_busy, memory_order_acquire) != 0) {
+                atomic_load_explicit(&in->sync_busy, memory_order_acquire) != 0) {
                 in->fork_invalidated = 1;
                 in->poisoned = 1;
                 in->reset_publishing = 0;
             }
-            atomic_store_explicit(&in->v2_busy, 0, memory_order_release);
+            atomic_store_explicit(&in->sync_busy, 0, memory_order_release);
             in->reset_active = 0;
             in->owner_tid = 0ULL;
             in->owner_os_tid = 0ULL;
@@ -1419,7 +1419,7 @@ static PyObject *NativeArena_new(PyTypeObject *type, PyObject *args, PyObject *k
     atomic_init(&in->sync_gen, cur_gen);
     atomic_init(&in->closed, 0);
     atomic_init(&in->reclaimed, 0);
-    atomic_init(&in->v2_busy, 0);
+    atomic_init(&in->sync_busy, 0);
 
     in->sync = py_mt_os_sync_new(cur_gen);
     if (!in->sync) {
@@ -1890,12 +1890,12 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
     if (pin_ro_buffer(args[3], &cfg_view, &cfg_ptr, &cfg_len, &cfg_tmp) != 0) {
         return NULL;
     }
-    if (cfg_len != sizeof(ocelot_config_t) || !cfg_ptr) {
+    if (cfg_len != sizeof(ocelot_stream_config_t) || !cfg_ptr) {
         unpin_ro_buffer(&cfg_view, cfg_tmp);
         PyErr_SetString(PyExc_ValueError, "raw config buffer size mismatch");
         return NULL;
     }
-    ocelot_config_t cfg_copy;
+    ocelot_stream_config_t cfg_copy;
     memcpy(&cfg_copy, cfg_ptr, sizeof(cfg_copy));
     unpin_ro_buffer(&cfg_view, cfg_tmp);
 
@@ -1920,7 +1920,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
             } else if (!is_decoder) {
                 ocelot_encoder_init_fn_t init_fn = NULL;
                 memcpy(&init_fn, &fn_addr, sizeof(init_fn));
-                ocelot_encoder_t *new_enc = NULL;
+                ocelot_stream_encoder_t *new_enc = NULL;
                 ocelot_status_t st = init_fn(&cfg_copy, in->ptr, in->bytes, &new_enc);
                 st_code = (int64_t)st;
                 if (st == OCELOT_OK && new_enc != NULL) {
@@ -1942,7 +1942,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
             } else {
                 ocelot_decoder_init_fn_t init_fn = NULL;
                 memcpy(&init_fn, &fn_addr, sizeof(init_fn));
-                ocelot_decoder_t *new_dec = NULL;
+                ocelot_stream_decoder_t *new_dec = NULL;
                 ocelot_status_t st = init_fn(&cfg_copy, in->ptr, in->bytes, &new_dec);
                 st_code = (int64_t)st;
                 if (st == OCELOT_OK && new_dec != NULL) {
@@ -1968,7 +1968,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
             } else if (!is_decoder) {
                 ocelot_encoder_reset_fn_t rst_fn = NULL;
                 memcpy(&rst_fn, &fn_addr, sizeof(rst_fn));
-                ocelot_status_t st = rst_fn((ocelot_encoder_t *)in->handle, &cfg_copy, keep_keys);
+                ocelot_status_t st = rst_fn((ocelot_stream_encoder_t *)in->handle, &cfg_copy, keep_keys);
                 st_code = (int64_t)st;
                 if (st == OCELOT_OK) {
                     in->key_bytes = new_kb;
@@ -1987,7 +1987,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
             } else {
                 ocelot_decoder_reset_fn_t rst_fn = NULL;
                 memcpy(&rst_fn, &fn_addr, sizeof(rst_fn));
-                ocelot_status_t st = rst_fn((ocelot_decoder_t *)in->handle, &cfg_copy, keep_keys);
+                ocelot_status_t st = rst_fn((ocelot_stream_decoder_t *)in->handle, &cfg_copy, keep_keys);
                 st_code = (int64_t)st;
                 if (st == OCELOT_OK) {
                     in->key_bytes = new_kb;
@@ -2031,9 +2031,9 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
     return ret;
 }
 
-static PyObject *NativeArena_set_v2_config(NativeArenaObject *self, PyObject *const *args, Py_ssize_t nargs) {
+static PyObject *NativeArena_set_sync_config(NativeArenaObject *self, PyObject *const *args, Py_ssize_t nargs) {
     if (nargs != 1) {
-        PyErr_SetString(PyExc_TypeError, "set_v2_config(raw_cfg_bytes) expects 1 argument");
+        PyErr_SetString(PyExc_TypeError, "set_sync_config(raw_cfg_bytes) expects 1 argument");
         return NULL;
     }
     Py_buffer cfg_view;
@@ -2043,12 +2043,12 @@ static PyObject *NativeArena_set_v2_config(NativeArenaObject *self, PyObject *co
     if (pin_ro_buffer(args[0], &cfg_view, &cfg_ptr, &cfg_len, &cfg_tmp) != 0) {
         return NULL;
     }
-    if (cfg_len != sizeof(ocelot_v2_config_t) || !cfg_ptr) {
+    if (cfg_len != sizeof(ocelot_sync_config_t) || !cfg_ptr) {
         unpin_ro_buffer(&cfg_view, cfg_tmp);
-        PyErr_SetString(PyExc_ValueError, "raw v2 config buffer size mismatch");
+        PyErr_SetString(PyExc_ValueError, "raw sync config buffer size mismatch");
         return NULL;
     }
-    ocelot_v2_config_t cfg_copy;
+    ocelot_sync_config_t cfg_copy;
     memcpy(&cfg_copy, cfg_ptr, sizeof(cfg_copy));
     unpin_ro_buffer(&cfg_view, cfg_tmp);
 
@@ -2059,8 +2059,8 @@ static PyObject *NativeArena_set_v2_config(NativeArenaObject *self, PyObject *co
     Py_BEGIN_ALLOW_THREADS
     if (arena_monitor_acquire(in, 0, 0) == 0) {
         if (!atomic_load_explicit(&in->closed, memory_order_relaxed)) {
-            in->v2_cfg = cfg_copy;
-            in->has_v2_cfg = 1;
+            in->sync_cfg = cfg_copy;
+            in->has_sync_cfg = 1;
         }
         arena_monitor_release(in, 0, 0);
     }
@@ -2068,9 +2068,9 @@ static PyObject *NativeArena_set_v2_config(NativeArenaObject *self, PyObject *co
     Py_RETURN_NONE;
 }
 
-static PyObject *NativeArena_set_v2_busy(NativeArenaObject *self, PyObject *const *args, Py_ssize_t nargs) {
+static PyObject *NativeArena_set_sync_busy(NativeArenaObject *self, PyObject *const *args, Py_ssize_t nargs) {
     if (nargs != 1) {
-        PyErr_SetString(PyExc_TypeError, "set_v2_busy(flag) expects 1 argument");
+        PyErr_SetString(PyExc_TypeError, "set_sync_busy(flag) expects 1 argument");
         return NULL;
     }
     int flag = PyObject_IsTrue(args[0]);
@@ -2079,12 +2079,12 @@ static PyObject *NativeArena_set_v2_busy(NativeArenaObject *self, PyObject *cons
     }
     NativeArenaInner *in = self->inner;
     if (in) {
-        atomic_store_explicit(&in->v2_busy, flag ? 1 : 0, memory_order_release);
+        atomic_store_explicit(&in->sync_busy, flag ? 1 : 0, memory_order_release);
     }
     Py_RETURN_NONE;
 }
 
-static PyObject *NativeArena_v2_busy_get(NativeArenaObject *self, void *closure) {
+static PyObject *NativeArena_sync_busy_get(NativeArenaObject *self, void *closure) {
     (void)closure;
     NativeArenaInner *in = self->inner;
     if (!in) {
@@ -2095,15 +2095,15 @@ static PyObject *NativeArena_v2_busy_get(NativeArenaObject *self, void *closure)
         (void)arena_ensure_gen(in);
         Py_END_ALLOW_THREADS
     }
-    return PyBool_FromLong(atomic_load_explicit(&in->v2_busy, memory_order_acquire) != 0);
+    return PyBool_FromLong(atomic_load_explicit(&in->sync_busy, memory_order_acquire) != 0);
 }
 
-/* Atomic OCELOT_2.0 native init/reset + epoch-guarded two-phase C/Python commit [R2-P0-05, R2-P2-16]
- * Signature: exec_v2_reset(is_decoder, is_reinit, fn_addr, raw_cfg_or_none, new_key_bytes, new_ws_bytes)
+/* Atomic OCELOT_1.0 sync native init/reset + epoch-guarded two-phase C/Python commit [R2-P0-05, R2-P2-16]
+ * Signature: exec_sync_reset(is_decoder, is_reinit, fn_addr, raw_cfg_or_none, new_key_bytes, new_ws_bytes)
  * Returns: (status_code, handle_addr, reset_epoch) */
-static PyObject *NativeArena_exec_v2_reset(NativeArenaObject *self, PyObject *const *args, Py_ssize_t nargs) {
+static PyObject *NativeArena_exec_sync_reset(NativeArenaObject *self, PyObject *const *args, Py_ssize_t nargs) {
     if (nargs != 6) {
-        PyErr_SetString(PyExc_TypeError, "exec_v2_reset expects 6 arguments");
+        PyErr_SetString(PyExc_TypeError, "exec_sync_reset expects 6 arguments");
         return NULL;
     }
     int is_decoder = PyObject_IsTrue(args[0]);
@@ -2119,7 +2119,7 @@ static PyObject *NativeArena_exec_v2_reset(NativeArenaObject *self, PyObject *co
         return NULL;
     }
     int has_new_cfg = (args[3] != Py_None);
-    ocelot_v2_config_t cfg_copy;
+    ocelot_sync_config_t cfg_copy;
     memset(&cfg_copy, 0, sizeof(cfg_copy));
     if (has_new_cfg) {
         Py_buffer cfg_view;
@@ -2129,9 +2129,9 @@ static PyObject *NativeArena_exec_v2_reset(NativeArenaObject *self, PyObject *co
         if (pin_ro_buffer(args[3], &cfg_view, &cfg_ptr, &cfg_len, &cfg_tmp) != 0) {
             return NULL;
         }
-        if (cfg_len != sizeof(ocelot_v2_config_t) || !cfg_ptr) {
+        if (cfg_len != sizeof(ocelot_sync_config_t) || !cfg_ptr) {
             unpin_ro_buffer(&cfg_view, cfg_tmp);
-            PyErr_SetString(PyExc_ValueError, "raw v2 config buffer size mismatch");
+            PyErr_SetString(PyExc_ValueError, "raw sync config buffer size mismatch");
             return NULL;
         }
         memcpy(&cfg_copy, cfg_ptr, sizeof(cfg_copy));
@@ -2141,7 +2141,7 @@ static PyObject *NativeArena_exec_v2_reset(NativeArenaObject *self, PyObject *co
     NativeArenaInner *in = self->inner;
     if (!in || fn_addr == 0u ||
         atomic_load_explicit(&in->closed, memory_order_acquire) ||
-        atomic_load_explicit(&in->v2_busy, memory_order_acquire)) {
+        atomic_load_explicit(&in->sync_busy, memory_order_acquire)) {
         return Py_BuildValue("(LKK)", (long long)OCELOT_BAD_STATE, 0ULL, 0ULL);
     }
 
@@ -2153,18 +2153,18 @@ static PyObject *NativeArena_exec_v2_reset(NativeArenaObject *self, PyObject *co
     Py_BEGIN_ALLOW_THREADS
     if (arena_monitor_acquire(in, 1, 1) == 0) {
         if (atomic_load_explicit(&in->closed, memory_order_relaxed) ||
-            atomic_load_explicit(&in->v2_busy, memory_order_acquire) ||
+            atomic_load_explicit(&in->sync_busy, memory_order_acquire) ||
             !in->ptr || in->reset_publishing) {
             st_code = (int64_t)OCELOT_BAD_STATE;
         } else if (is_reinit) {
-            if (!has_new_cfg && !in->has_v2_cfg) {
+            if (!has_new_cfg && !in->has_sync_cfg) {
                 st_code = (int64_t)OCELOT_BAD_STATE;
             } else {
-                const ocelot_v2_config_t *use_cfg = has_new_cfg ? &cfg_copy : &in->v2_cfg;
+                const ocelot_sync_config_t *use_cfg = has_new_cfg ? &cfg_copy : &in->sync_cfg;
                 if (!is_decoder) {
-                    ocelot_v2_encoder_init_fn_t init_fn = NULL;
+                    ocelot_sync_encoder_init_fn_t init_fn = NULL;
                     memcpy(&init_fn, &fn_addr, sizeof(init_fn));
-                    ocelot_v2_encoder_t *new_enc = NULL;
+                    ocelot_sync_encoder_t *new_enc = NULL;
                     ocelot_status_t st = init_fn(use_cfg, in->ptr, in->bytes, &new_enc);
                     st_code = (int64_t)st;
                     if (st == OCELOT_OK && new_enc != NULL) {
@@ -2172,8 +2172,8 @@ static PyObject *NativeArena_exec_v2_reset(NativeArenaObject *self, PyObject *co
                         if (has_new_cfg) {
                             in->key_bytes = new_kb;
                             in->ws_bytes = new_ws;
-                            in->v2_cfg = cfg_copy;
-                            in->has_v2_cfg = 1;
+                            in->sync_cfg = cfg_copy;
+                            in->has_sync_cfg = 1;
                         }
                         in->fork_invalidated = 0;
                         in->poisoned = 1;
@@ -2188,9 +2188,9 @@ static PyObject *NativeArena_exec_v2_reset(NativeArenaObject *self, PyObject *co
                         out_handle_addr = (uintptr_t)new_enc;
                     }
                 } else {
-                    ocelot_v2_decoder_init_fn_t init_fn = NULL;
+                    ocelot_sync_decoder_init_fn_t init_fn = NULL;
                     memcpy(&init_fn, &fn_addr, sizeof(init_fn));
-                    ocelot_v2_decoder_t *new_dec = NULL;
+                    ocelot_sync_decoder_t *new_dec = NULL;
                     ocelot_status_t st = init_fn(use_cfg, in->ptr, in->bytes, &new_dec);
                     st_code = (int64_t)st;
                     if (st == OCELOT_OK && new_dec != NULL) {
@@ -2198,8 +2198,8 @@ static PyObject *NativeArena_exec_v2_reset(NativeArenaObject *self, PyObject *co
                         if (has_new_cfg) {
                             in->key_bytes = new_kb;
                             in->ws_bytes = new_ws;
-                            in->v2_cfg = cfg_copy;
-                            in->has_v2_cfg = 1;
+                            in->sync_cfg = cfg_copy;
+                            in->has_sync_cfg = 1;
                         }
                         in->fork_invalidated = 0;
                         in->poisoned = 1;
@@ -2219,16 +2219,16 @@ static PyObject *NativeArena_exec_v2_reset(NativeArenaObject *self, PyObject *co
             if (in->fork_invalidated || !in->handle || (in->poisoned && !has_new_cfg)) {
                 st_code = (int64_t)OCELOT_BAD_STATE;
             } else if (!is_decoder) {
-                ocelot_v2_encoder_reset_fn_t rst_fn = NULL;
+                ocelot_sync_encoder_reset_fn_t rst_fn = NULL;
                 memcpy(&rst_fn, &fn_addr, sizeof(rst_fn));
-                ocelot_status_t st = rst_fn((ocelot_v2_encoder_t *)in->handle, has_new_cfg ? &cfg_copy : NULL);
+                ocelot_status_t st = rst_fn((ocelot_sync_encoder_t *)in->handle, has_new_cfg ? &cfg_copy : NULL);
                 st_code = (int64_t)st;
                 if (st == OCELOT_OK) {
                     if (has_new_cfg) {
                         in->key_bytes = new_kb;
                         in->ws_bytes = new_ws;
-                        in->v2_cfg = cfg_copy;
-                        in->has_v2_cfg = 1;
+                        in->sync_cfg = cfg_copy;
+                        in->has_sync_cfg = 1;
                     }
                     in->poisoned = 1;
                     had_claim = (in->reset_active && in->reset_epoch != 0ULL) ? 1 : 0;
@@ -2242,16 +2242,16 @@ static PyObject *NativeArena_exec_v2_reset(NativeArenaObject *self, PyObject *co
                     out_handle_addr = (uintptr_t)in->handle;
                 }
             } else {
-                ocelot_v2_decoder_reset_fn_t rst_fn = NULL;
+                ocelot_sync_decoder_reset_fn_t rst_fn = NULL;
                 memcpy(&rst_fn, &fn_addr, sizeof(rst_fn));
-                ocelot_status_t st = rst_fn((ocelot_v2_decoder_t *)in->handle, has_new_cfg ? &cfg_copy : NULL);
+                ocelot_status_t st = rst_fn((ocelot_sync_decoder_t *)in->handle, has_new_cfg ? &cfg_copy : NULL);
                 st_code = (int64_t)st;
                 if (st == OCELOT_OK) {
                     if (has_new_cfg) {
                         in->key_bytes = new_kb;
                         in->ws_bytes = new_ws;
-                        in->v2_cfg = cfg_copy;
-                        in->has_v2_cfg = 1;
+                        in->sync_cfg = cfg_copy;
+                        in->has_sync_cfg = 1;
                     }
                     in->poisoned = 1;
                     had_claim = (in->reset_active && in->reset_epoch != 0ULL) ? 1 : 0;
@@ -2549,9 +2549,9 @@ static PyMethodDef NativeArena_methods[] = {
     {"end_mutation", (PyCFunction)NativeArena_end_mutation, METH_NOARGS, "Complete native mutation under held monitor."},
     {"begin_reset", (PyCFunction)NativeArena_begin_reset, METH_NOARGS, "Claim fork-repaired reset epoch on native handle."},
     {"exec_reset", (PyCFunction)(void (*)(void))NativeArena_exec_reset, METH_FASTCALL, "Atomically execute native init/reset and return reset epoch."},
-    {"exec_v2_reset", (PyCFunction)(void (*)(void))NativeArena_exec_v2_reset, METH_FASTCALL, "Atomically execute native v2 init/reset and return reset epoch."},
-    {"set_v2_config", (PyCFunction)(void (*)(void))NativeArena_set_v2_config, METH_FASTCALL, "Snapshot 128B ocelot_v2_config_t inside native arena."},
-    {"set_v2_busy", (PyCFunction)(void (*)(void))NativeArena_set_v2_busy, METH_FASTCALL, "Set atomic v2 callback busy flag."},
+    {"exec_sync_reset", (PyCFunction)(void (*)(void))NativeArena_exec_sync_reset, METH_FASTCALL, "Atomically execute native sync init/reset and return reset epoch."},
+    {"set_sync_config", (PyCFunction)(void (*)(void))NativeArena_set_sync_config, METH_FASTCALL, "Snapshot 128B ocelot_sync_config_t inside native arena."},
+    {"set_sync_busy", (PyCFunction)(void (*)(void))NativeArena_set_sync_busy, METH_FASTCALL, "Set atomic sync callback busy flag."},
     {"commit_reset", (PyCFunction)(void (*)(void))NativeArena_commit_reset, METH_FASTCALL, "Commit epoch-matched Python reset publication."},
     {"abort_reset", (PyCFunction)(void (*)(void))NativeArena_abort_reset, METH_FASTCALL, "Abort interrupted Python reset publication."},
     {"release_reset", (PyCFunction)(void (*)(void))NativeArena_release_reset, METH_FASTCALL, "Release epoch-matched reset ownership after Python cleanup."},
@@ -2568,7 +2568,7 @@ static PyGetSetDef NativeArena_getset[] = {
     {"is_poisoned", (getter)NativeArena_is_poisoned_get, NULL, "True iff invalidated by abandoned/interrupted mutation.", NULL},
     {"is_detached", (getter)NativeArena_is_detached_get, NULL, "True iff live pointer has been detached for teardown.", NULL},
     {"is_reclaimed", (getter)NativeArena_is_reclaimed_get, NULL, "True iff aligned storage has been physically freed.", NULL},
-    {"v2_busy", (getter)NativeArena_v2_busy_get, NULL, "True iff a v2 lookup callback is active on this decoder.", NULL},
+    {"sync_busy", (getter)NativeArena_sync_busy_get, NULL, "True iff a sync lookup callback is active on this decoder.", NULL},
     {NULL, NULL, NULL, NULL, NULL},
 };
 
@@ -3863,11 +3863,11 @@ static PyObject *py_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const *ar
                     } else if (key_count == 0u) {
                         ret_code = (int64_t)OCELOT_OK;
                     } else if (key_count == 1u) {
-                        ret_code = (int64_t)st_fn((ocelot_encoder_t *)enc->handle, ptr, key_count);
+                        ret_code = (int64_t)st_fn((ocelot_stream_encoder_t *)enc->handle, ptr, key_count);
                         py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
                     } else {
                         ret_code = (int64_t)mt_fn(
-                            (ocelot_encoder_t *)enc->handle,
+                            (ocelot_stream_encoder_t *)enc->handle,
                             ptr,
                             key_count,
                             req_thr,
@@ -3882,7 +3882,7 @@ static PyObject *py_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const *ar
             } else if (key_count == 0u) {
                 ret_code = (int64_t)OCELOT_OK;
             } else if (key_count <= 1u || num_threads <= 1u) {
-                ret_code = (int64_t)st_fn((ocelot_encoder_t *)enc->handle, ptr, key_count);
+                ret_code = (int64_t)st_fn((ocelot_stream_encoder_t *)enc->handle, ptr, key_count);
                 py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
             } else {
                 size_t aux = (size_t)(num_threads - 1u);
@@ -3904,7 +3904,7 @@ static PyObject *py_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const *ar
                             ret_code = (int64_t)OCELOT_BUFFER_TOO_SMALL;
                         } else {
                             ret_code = (int64_t)mt_fn(
-                                (ocelot_encoder_t *)enc->handle,
+                                (ocelot_stream_encoder_t *)enc->handle,
                                 ptr,
                                 key_count,
                                 num_threads,
@@ -3970,7 +3970,7 @@ static PyObject *py_enc_ingest_batch_fast(PyObject *self, PyObject *const *args,
         } else {
             size_t key_count = nbytes / enc->key_bytes;
             if (key_count > 0u) {
-                ret_code = (int64_t)fn((ocelot_encoder_t *)enc->handle, ptr, key_count);
+                ret_code = (int64_t)fn((ocelot_stream_encoder_t *)enc->handle, ptr, key_count);
                 py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
             }
         }
@@ -4023,7 +4023,7 @@ static PyObject *py_enc_key_op_fast(PyObject *self, PyObject *const *args, Py_ss
         } else if (enc->key_bytes == 0u || nbytes != enc->key_bytes || !ptr) {
             ret_code = (int64_t)OCELOT_INVALID_SIZE;
         } else {
-            ret_code = (int64_t)fn((ocelot_encoder_t *)enc->handle, ptr);
+            ret_code = (int64_t)fn((ocelot_stream_encoder_t *)enc->handle, ptr);
             py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
         }
         arena_monitor_release(enc, 1, 1);
@@ -4077,7 +4077,7 @@ static PyObject *py_dec_ingest_local_batch_fast(PyObject *self, PyObject *const 
         } else {
             size_t key_count = nbytes / dec->key_bytes;
             /* Always delegate key_count == 0 to C so peel_started / reconciled returns BAD_STATE (R4-P2-10) */
-            ret_code = (int64_t)fn((ocelot_decoder_t *)dec->handle, key_count > 0u ? ptr : NULL, key_count);
+            ret_code = (int64_t)fn((ocelot_stream_decoder_t *)dec->handle, key_count > 0u ? ptr : NULL, key_count);
             if (key_count > 0u) {
                 py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
             }
@@ -4091,10 +4091,10 @@ static PyObject *py_dec_ingest_local_batch_fast(PyObject *self, PyObject *const 
 }
 
 
-static PyObject *py_v2_enc_ingest_batch_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+static PyObject *py_sync_enc_ingest_batch_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 3) {
-        PyErr_SetString(PyExc_TypeError, "v2_enc_ingest_batch_fast expects 3 arguments");
+        PyErr_SetString(PyExc_TypeError, "sync_enc_ingest_batch_fast expects 3 arguments");
         return NULL;
     }
     uintptr_t fn_addr = 0;
@@ -4118,7 +4118,7 @@ static PyObject *py_v2_enc_ingest_batch_fast(PyObject *self, PyObject *const *ar
         return NULL;
     }
 
-    ocelot_v2_encoder_ingest_batch_fn_t fn = NULL;
+    ocelot_sync_encoder_ingest_batch_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
 
     int64_t ret_code = (int64_t)OCELOT_OK;
@@ -4134,7 +4134,7 @@ static PyObject *py_v2_enc_ingest_batch_fast(PyObject *self, PyObject *const *ar
         } else {
             size_t key_count = nbytes / enc->key_bytes;
             if (key_count > 0u) {
-                ret_code = (int64_t)fn((ocelot_v2_encoder_t *)enc->handle, ptr, key_count);
+                ret_code = (int64_t)fn((ocelot_sync_encoder_t *)enc->handle, ptr, key_count);
                 py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
             }
         }
@@ -4146,10 +4146,10 @@ static PyObject *py_v2_enc_ingest_batch_fast(PyObject *self, PyObject *const *ar
     return PyLong_FromLongLong((long long)ret_code);
 }
 
-static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+static PyObject *py_sync_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 8) {
-        PyErr_SetString(PyExc_TypeError, "v2_enc_ingest_batch_mt_fast expects 8 arguments");
+        PyErr_SetString(PyExc_TypeError, "sync_enc_ingest_batch_mt_fast expects 8 arguments");
         return NULL;
     }
     uintptr_t st_fn_addr = 0;
@@ -4196,9 +4196,9 @@ static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const 
         return NULL;
     }
 
-    ocelot_v2_encoder_ingest_batch_fn_t st_fn = NULL;
-    ocelot_v2_encoder_ingest_batch_mt_fn_t mt_fn = NULL;
-    ocelot_v2_encoder_mt_scratch_bytes_fn_t bytes_fn = NULL;
+    ocelot_sync_encoder_ingest_batch_fn_t st_fn = NULL;
+    ocelot_sync_encoder_ingest_batch_mt_fn_t mt_fn = NULL;
+    ocelot_sync_encoder_mt_scratch_bytes_fn_t bytes_fn = NULL;
     memcpy(&st_fn, &st_fn_addr, sizeof(st_fn));
     memcpy(&mt_fn, &mt_fn_addr, sizeof(mt_fn));
     memcpy(&bytes_fn, &bytes_fn_addr, sizeof(bytes_fn));
@@ -4209,7 +4209,7 @@ static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const 
         ret_code = (int64_t)OCELOT_BAD_STATE;
     } else {
         if (atomic_load_explicit(&enc->closed, memory_order_relaxed) ||
-            enc->fork_invalidated || enc->poisoned || !enc->handle || !enc->has_v2_cfg) {
+            enc->fork_invalidated || enc->poisoned || !enc->handle || !enc->has_sync_cfg) {
             ret_code = (int64_t)OCELOT_BAD_STATE;
         } else if (enc->key_bytes == 0u || (nbytes % enc->key_bytes) != 0u) {
             ret_code = (int64_t)OCELOT_INVALID_SIZE;
@@ -4220,7 +4220,7 @@ static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const 
                                        ? (uint32_t)key_count
                                        : num_threads;
                 size_t need_bytes = 0u;
-                ocelot_status_t bst = bytes_fn(&enc->v2_cfg, req_thr, &need_bytes);
+                ocelot_status_t bst = bytes_fn(&enc->sync_cfg, req_thr, &need_bytes);
                 if (bst != OCELOT_OK) {
                     ret_code = (int64_t)bst;
                 } else if (!scratch || scratch_monitor_acquire(scratch, 1) != 0) {
@@ -4233,11 +4233,11 @@ static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const 
                     } else if (key_count == 0u) {
                         ret_code = (int64_t)OCELOT_OK;
                     } else if (key_count == 1u) {
-                        ret_code = (int64_t)st_fn((ocelot_v2_encoder_t *)enc->handle, ptr, 1u);
+                        ret_code = (int64_t)st_fn((ocelot_sync_encoder_t *)enc->handle, ptr, 1u);
                         py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
                     } else {
                         ret_code = (int64_t)mt_fn(
-                            (ocelot_v2_encoder_t *)enc->handle,
+                            (ocelot_sync_encoder_t *)enc->handle,
                             ptr,
                             key_count,
                             req_thr,
@@ -4252,12 +4252,12 @@ static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const 
             } else if (key_count == 0u) {
                 ret_code = (int64_t)OCELOT_OK;
             } else if (key_count <= 1u || num_threads <= 1u) {
-                ret_code = (int64_t)st_fn((ocelot_v2_encoder_t *)enc->handle, ptr, key_count);
+                ret_code = (int64_t)st_fn((ocelot_sync_encoder_t *)enc->handle, ptr, key_count);
                 py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
             } else {
                 uint32_t eff_thr = (key_count < (size_t)num_threads) ? (uint32_t)key_count : num_threads;
                 size_t need_bytes = 0u;
-                ocelot_status_t bst = bytes_fn(&enc->v2_cfg, eff_thr, &need_bytes);
+                ocelot_status_t bst = bytes_fn(&enc->sync_cfg, eff_thr, &need_bytes);
                 if (bst != OCELOT_OK) {
                     ret_code = (int64_t)bst;
                 } else if (!scratch) {
@@ -4274,7 +4274,7 @@ static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const 
                         ret_code = (int64_t)OCELOT_BUFFER_TOO_SMALL;
                     } else {
                         ret_code = (int64_t)mt_fn(
-                            (ocelot_v2_encoder_t *)enc->handle,
+                            (ocelot_sync_encoder_t *)enc->handle,
                             ptr,
                             key_count,
                             eff_thr,
@@ -4296,10 +4296,10 @@ static PyObject *py_v2_enc_ingest_batch_mt_fast(PyObject *self, PyObject *const 
     return PyLong_FromLongLong((long long)ret_code);
 }
 
-static PyObject *py_v2_dec_ingest_local_batch_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+static PyObject *py_sync_dec_ingest_local_batch_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 3) {
-        PyErr_SetString(PyExc_TypeError, "v2_dec_ingest_local_batch_fast expects 3 arguments");
+        PyErr_SetString(PyExc_TypeError, "sync_dec_ingest_local_batch_fast expects 3 arguments");
         return NULL;
     }
     uintptr_t fn_addr = 0;
@@ -4320,7 +4320,7 @@ static PyObject *py_v2_dec_ingest_local_batch_fast(PyObject *self, PyObject *con
         (void)arena_ensure_gen(dec);
         Py_END_ALLOW_THREADS
     }
-    if (atomic_load_explicit(&dec->v2_busy, memory_order_acquire)) {
+    if (atomic_load_explicit(&dec->sync_busy, memory_order_acquire)) {
         return PyLong_FromLongLong((long long)OCELOT_BAD_STATE);
     }
 
@@ -4332,17 +4332,17 @@ static PyObject *py_v2_dec_ingest_local_batch_fast(PyObject *self, PyObject *con
         return NULL;
     }
 
-    ocelot_v2_decoder_ingest_local_batch_fn_t fn = NULL;
+    ocelot_sync_decoder_ingest_local_batch_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
 
     int64_t ret_code = (int64_t)OCELOT_OK;
     Py_BEGIN_ALLOW_THREADS
-    if (atomic_load_explicit(&dec->v2_busy, memory_order_acquire) ||
+    if (atomic_load_explicit(&dec->sync_busy, memory_order_acquire) ||
         arena_monitor_acquire(dec, 1, 1) != 0) {
         ret_code = (int64_t)OCELOT_BAD_STATE;
     } else {
         if (atomic_load_explicit(&dec->closed, memory_order_relaxed) ||
-            atomic_load_explicit(&dec->v2_busy, memory_order_acquire) ||
+            atomic_load_explicit(&dec->sync_busy, memory_order_acquire) ||
             dec->fork_invalidated || dec->poisoned || !dec->handle) {
             ret_code = (int64_t)OCELOT_BAD_STATE;
         } else if (dec->key_bytes == 0u || (nbytes % dec->key_bytes) != 0u) {
@@ -4350,7 +4350,7 @@ static PyObject *py_v2_dec_ingest_local_batch_fast(PyObject *self, PyObject *con
         } else {
             size_t key_count = nbytes / dec->key_bytes;
             /* Always delegate key_count == 0 to C so post-reconciled empty ingestion returns BAD_STATE [R2-P2-17]! */
-            ret_code = (int64_t)fn((ocelot_v2_decoder_t *)dec->handle, key_count > 0u ? ptr : NULL, key_count);
+            ret_code = (int64_t)fn((ocelot_sync_decoder_t *)dec->handle, key_count > 0u ? ptr : NULL, key_count);
             if (key_count > 0u) {
                 py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
             }
@@ -4423,7 +4423,7 @@ static PyObject *py_dec_ingest_local_batch_mt_fast(PyObject *self, PyObject *con
             ret_code = (int64_t)OCELOT_INVALID_SIZE;
         } else {
             /* Check native peel_started / reconciled state FIRST, then stateless max_keys == 0, then num_threads (R4-P2-10) */
-            ocelot_status_t pre_st = st_fn((ocelot_decoder_t *)dec->handle, NULL, 0u);
+            ocelot_status_t pre_st = st_fn((ocelot_stream_decoder_t *)dec->handle, NULL, 0u);
             if (pre_st != OCELOT_OK) {
                 ret_code = (int64_t)pre_st;
             } else if (dec->ws_bytes == 0u) {
@@ -4450,10 +4450,10 @@ static PyObject *py_dec_ingest_local_batch_mt_fast(PyObject *self, PyObject *con
                         /* R5-P2-12: Explicit receiver WithScratch enforces both byte and worker-thread capacity */
                         ret_code = (int64_t)OCELOT_BUFFER_TOO_SMALL;
                     } else if (key_count <= 1u || num_threads <= 1u) {
-                        ret_code = (int64_t)st_fn((ocelot_decoder_t *)dec->handle, key_count > 0u ? ptr : NULL, key_count);
+                        ret_code = (int64_t)st_fn((ocelot_stream_decoder_t *)dec->handle, key_count > 0u ? ptr : NULL, key_count);
                     } else {
                         ret_code = (int64_t)mt_fn(
-                            (ocelot_decoder_t *)dec->handle,
+                            (ocelot_stream_decoder_t *)dec->handle,
                             ptr,
                             key_count,
                             req_thr,
@@ -4466,7 +4466,7 @@ static PyObject *py_dec_ingest_local_batch_mt_fast(PyObject *self, PyObject *con
                     scratch_monitor_release(scratch, 1);
                 }
             } else if (num_threads <= 1u || key_count < 131072u) {
-                ret_code = (int64_t)st_fn((ocelot_decoder_t *)dec->handle, key_count > 0u ? ptr : NULL, key_count);
+                ret_code = (int64_t)st_fn((ocelot_stream_decoder_t *)dec->handle, key_count > 0u ? ptr : NULL, key_count);
                 if (key_count > 0u) {
                     py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
                 }
@@ -4487,7 +4487,7 @@ static PyObject *py_dec_ingest_local_batch_mt_fast(PyObject *self, PyObject *con
                             ret_code = -(int64_t)eff_thr;
                         } else {
                             ret_code = (int64_t)mt_fn(
-                                (ocelot_decoder_t *)dec->handle,
+                                (ocelot_stream_decoder_t *)dec->handle,
                                 ptr,
                                 key_count,
                                 eff_thr,
@@ -4552,7 +4552,7 @@ static PyObject *py_dec_ingest_remote_frame_fast(PyObject *self, PyObject *const
         } else if (nbytes == 0u || !ptr) {
             ret_code = (int64_t)OCELOT_INCOMPLETE;
         } else {
-            ret_code = (int64_t)fn((ocelot_decoder_t *)dec->handle, ptr, nbytes);
+            ret_code = (int64_t)fn((ocelot_stream_decoder_t *)dec->handle, ptr, nbytes);
             py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
         }
         arena_monitor_release(dec, 1, 1);
@@ -4592,7 +4592,7 @@ static PyObject *py_wire_header_decode_fast(PyObject *self, PyObject *const *arg
     size_t hdr_bytes = 0;
     ocelot_status_t st = OCELOT_INCOMPLETE;
     if (nbytes > 0u && ptr != NULL) {
-        st = fn(ptr, nbytes, (ocelot_wire_header_t *)hdr_out_addr, &hdr_bytes);
+        st = fn(ptr, nbytes, (ocelot_stream_wire_header_t *)hdr_out_addr, &hdr_bytes);
     }
     unpin_ro_buffer(&view, tmp_buf);
     return Py_BuildValue("(LK)", (long long)st, (unsigned long long)hdr_bytes);
@@ -4865,12 +4865,12 @@ static PyMethodDef g_py_mt_methods[] = {
      "Zero-copy, zero-alloc encoder add_key / remove_key."},
     {"dec_ingest_local_batch_fast", (PyCFunction)(void (*)(void))py_dec_ingest_local_batch_fast, METH_FASTCALL,
      "Zero-copy, zero-alloc decoder ingest_local_batch."},
-    {"v2_enc_ingest_batch_fast", (PyCFunction)(void (*)(void))py_v2_enc_ingest_batch_fast, METH_FASTCALL,
-     "Zero-copy, zero-alloc v2 single-thread encoder batch ingest."},
-    {"v2_enc_ingest_batch_mt_fast", (PyCFunction)(void (*)(void))py_v2_enc_ingest_batch_mt_fast, METH_FASTCALL,
-     "Zero-copy, zero-alloc v2 MT encoder batch ingest via native pthread epoch barrier."},
-    {"v2_dec_ingest_local_batch_fast", (PyCFunction)(void (*)(void))py_v2_dec_ingest_local_batch_fast, METH_FASTCALL,
-     "Zero-copy, zero-alloc v2 decoder ingest_local_batch."},
+    {"sync_enc_ingest_batch_fast", (PyCFunction)(void (*)(void))py_sync_enc_ingest_batch_fast, METH_FASTCALL,
+     "Zero-copy, zero-alloc sync single-thread encoder batch ingest."},
+    {"sync_enc_ingest_batch_mt_fast", (PyCFunction)(void (*)(void))py_sync_enc_ingest_batch_mt_fast, METH_FASTCALL,
+     "Zero-copy, zero-alloc sync MT encoder batch ingest via native pthread epoch barrier."},
+    {"sync_dec_ingest_local_batch_fast", (PyCFunction)(void (*)(void))py_sync_dec_ingest_local_batch_fast, METH_FASTCALL,
+     "Zero-copy, zero-alloc sync decoder ingest_local_batch."},
     {"dec_ingest_local_batch_mt_fast", (PyCFunction)(void (*)(void))py_dec_ingest_local_batch_mt_fast, METH_FASTCALL,
      "Zero-copy, zero-alloc stateless MT decoder ingest_local_batch_mt."},
     {"dec_ingest_remote_frame_fast", (PyCFunction)(void (*)(void))py_dec_ingest_remote_frame_fast, METH_FASTCALL,

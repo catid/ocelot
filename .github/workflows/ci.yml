@@ -146,7 +146,7 @@ jobs:
           cmake --build build -j
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure
-      - name: Audit Per-TU ISA Isolation, Effective Opt Flag, Hot-Loop Spills & 59-Symbol OCELOT_1.0 + OCELOT_2.0 ABI
+      - name: Audit Per-TU ISA Isolation, Effective Opt Flag, Hot-Loop Spills & 59-Symbol OCELOT_1.0 ABI
         if: ${{ matrix.audit_shared && matrix.audit_linked_elf }}
         run: |
           python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs --check-consumer-imports --verify-opt-flag="${{ matrix.expect_opt }}"
@@ -166,12 +166,12 @@ jobs:
           PKG_CONFIG_PATH="${PC_PATH}" pkg-config --modversion ocelot
           PKG_CONFIG_PATH="${PC_PATH}" pkg-config --modversion ocelot_static
           mkdir -p "${RUNNER_TEMP}/ocelot-consumer"
-          printf '#include <ocelot.h>\nint main(void){ocelot_v2_config_t c; return (ocelot_api_version() == OCELOT_API_VERSION && ocelot_v2_config_init(&c, sizeof(c)) == OCELOT_OK) ? 0 : 1;}\n' > "${RUNNER_TEMP}/ocelot-consumer/main.c"
+          printf '#include <ocelot.h>\nint main(void){ocelot_sync_config_t c; return (ocelot_api_version() == OCELOT_API_VERSION && ocelot_sync_config_init(&c, sizeof(c)) == OCELOT_OK) ? 0 : 1;}\n' > "${RUNNER_TEMP}/ocelot-consumer/main.c"
           ${CC} -std=c99 "${RUNNER_TEMP}/ocelot-consumer/main.c" $(PKG_CONFIG_PATH="${PC_PATH}" pkg-config --cflags --libs ocelot) -Wl,-rpath,"${RUNNER_TEMP}/ocelot-prefix/lib:${RUNNER_TEMP}/ocelot-prefix/lib/x86_64-linux-gnu" -o "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
           "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
           ${CC} -std=c99 "${RUNNER_TEMP}/ocelot-consumer/main.c" $(PKG_CONFIG_PATH="${PC_PATH}" pkg-config --cflags --libs --static ocelot_static) -o "${RUNNER_TEMP}/ocelot-consumer/c_pkg_static"
           "${RUNNER_TEMP}/ocelot-consumer/c_pkg_static"
-          printf 'cmake_minimum_required(VERSION 3.22)\nproject(ocelot_consumer C)\nfind_package(ocelot 2.0.0...<3.0.0 CONFIG REQUIRED)\nadd_executable(app main.c)\ntarget_link_libraries(app PRIVATE ocelot::ocelot_shared)\nadd_executable(app_st main.c)\ntarget_link_libraries(app_st PRIVATE ocelot::ocelot)\n' > "${RUNNER_TEMP}/ocelot-consumer/CMakeLists.txt"
+          printf 'cmake_minimum_required(VERSION 3.22)\nproject(ocelot_consumer C)\nfind_package(ocelot 1.0.0...<2.0.0 CONFIG REQUIRED)\nadd_executable(app main.c)\ntarget_link_libraries(app PRIVATE ocelot::ocelot_shared)\nadd_executable(app_st main.c)\ntarget_link_libraries(app_st PRIVATE ocelot::ocelot)\n' > "${RUNNER_TEMP}/ocelot-consumer/CMakeLists.txt"
           cmake -S "${RUNNER_TEMP}/ocelot-consumer" -B "${RUNNER_TEMP}/ocelot-consumer/build" -DCMAKE_PREFIX_PATH="${RUNNER_TEMP}/ocelot-prefix"
           cmake --build "${RUNNER_TEMP}/ocelot-consumer/build"
           "${RUNNER_TEMP}/ocelot-consumer/build/app"
@@ -203,7 +203,6 @@ jobs:
             cmake --build "${bdir}" -j
             python3 -B scripts/audit_isa.py --build-dir "${bdir}" --hooks-off --verify-opt-flag="${opt}"
             node "${bdir}/test_c99_abi.js"
-            node "${bdir}/test_frozen_v1_consumer.js"
             node "${bdir}/test_simd_kats.js"
             node "${bdir}/test_kit_experiments.js"
             node "${bdir}/test_scalar_core.js"
@@ -241,8 +240,8 @@ jobs:
         run: |
           cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOCELOT_BUILD_SHARED=OFF -DOCELOT_BUILD_TESTS=OFF -DOCELOT_BUILD_FUZZERS=ON -DOCELOT_WARNINGS_AS_ERRORS=ON -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-fuzz -j
-          test "$(ls -1 fuzz/corpus/v2_10k_*.bin | wc -l)" -eq 20
-          OCELOT_FUZZ_REQUIRE_10K_SEED=1 ./build-fuzz/fuzz_ocelot_wire_and_api fuzz/corpus/v2_10k_*.bin
+          test "$(ls -1 fuzz/corpus/sync_10k_*.bin | wc -l)" -eq 20
+          OCELOT_FUZZ_REQUIRE_10K_SEED=1 ./build-fuzz/fuzz_ocelot_wire_and_api fuzz/corpus/sync_10k_*.bin
           mkdir -p "${RUNNER_TEMP}/fuzz-work"
           cp -f fuzz/corpus/* "${RUNNER_TEMP}/fuzz-work/"
           ./build-fuzz/fuzz_ocelot_wire_and_api "${RUNNER_TEMP}/fuzz-work" -max_total_time=10 -max_len=131072 -print_final_stats=1

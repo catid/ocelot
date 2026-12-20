@@ -63,10 +63,10 @@ Floating-point `pow()` / `sqrt()` / `fma()` calls can diverge by 1 ULP across li
 
 | Schedule ID & Wire Flag | Target Profile | Approximate Power Law | Exact Wire-Pinned Integer Mechanism |
 | :--- | :--- | :--- | :--- |
-| `kSchedBeta150` (`OCELOT_SCHED_AUTO` for `PAIR3`) | All `PAIR3` profiles | $`\beta = 1.50`$, $`c = 1.0`$ ($`2c = 2`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta150Est`, `kSchedM_Beta150Est`) |
-| `kSchedBeta120` (`OCELOT_SCHED_BETA_120`) | Asymptotic `PAIR3` | $`\beta = 1.20`$, $`c = 1.0`$ ($`2c = 2`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta120`, `kSchedM_Beta120`) |
-| `kSchedBeta162` (`OCELOT_SCHED_AUTO` for `SINGLETON` / `OCELOT_SCHED_BETA_162`) | All `SINGLETON` profiles | $`\beta = 1.62`$, $`c = 1.5`$ ($`2c = 3`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta162`, `kSchedM_Beta162`) |
-| `kSchedHarmonic` (`OCELOT_SCHED_HARMONIC`) | Classical Yang compatibility | $`\beta = 2.00`$ ($`\rho(k) = 2/(k+2)`$) | Exact 128-bit division + `isqrt64` bracket on $`F(k) = (k+1)(k+2)`$ |
+| `kSchedBeta150` (`OCELOT_STREAM_SCHED_AUTO` for `PAIR3`) | All `PAIR3` profiles | $`\beta = 1.50`$, $`c = 1.0`$ ($`2c = 2`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta150Est`, `kSchedM_Beta150Est`) |
+| `kSchedBeta120` (`OCELOT_STREAM_SCHED_BETA_120`) | Asymptotic `PAIR3` | $`\beta = 1.20`$, $`c = 1.0`$ ($`2c = 2`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta120`, `kSchedM_Beta120`) |
+| `kSchedBeta162` (`OCELOT_STREAM_SCHED_AUTO` for `SINGLETON` / `OCELOT_STREAM_SCHED_BETA_162`) | All `SINGLETON` profiles | $`\beta = 1.62`$, $`c = 1.5`$ ($`2c = 3`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta162`, `kSchedM_Beta162`) |
+| `kSchedHarmonic` (`OCELOT_STREAM_SCHED_HARMONIC`) | Classical Yang compatibility | $`\beta = 2.00`$ ($`\rho(k) = 2/(k+2)`$) | Exact 128-bit division + `isqrt64` bracket on $`F(k) = (k+1)(k+2)`$ |
 
 ### Empirical Schedule Selection (`PAIR3` vs `SINGLETON`)
 
@@ -102,7 +102,7 @@ Two distinct guards enforce exact 32-bit bounds: `(p_hi >> 25) != 0` traps produ
 
 ### Exact `HARMONIC` ($`\beta = 2.00`$) & `isqrt64` Bracket
 
-For `OCELOT_SCHED_HARMONIC`, $`F(k) = (k+1)(k+2)`$ satisfies Yang's exact survival ratio $`F(i)/F(i+s) = (i+1)(i+2)/((i+s+1)(i+s+2))`$ (Lean `sampler_nonhit_telescopes`). Setting $`W = u`$, $`N = 2^{64} F(i) - 1`$, and $`q = \lfloor N / W \rfloor`$ (`div128_by_64(F(i) - 1, UINT64_MAX, u)`), Ocelot enforces the exact upper bracket $`q \lt F_{\max} = F(2^{32} - 2) = (2^{32} - 1) 2^{32} = \mathtt{0xFFFFFFFF00000000}`$ (`ocelot_sampler.hpp:97-101`, returning `OCELOT_CELL_END` whenever $`u \lt F(i)`$ or $`q \ge F_{\max}`$), then solves $`j(j+1) \le q \lt (j+1)(j+2)`$ via $`s = \lfloor \sqrt{q} \rfloor`$ (`isqrt64`) and one test $`s(s+1) \le q`$.
+For `OCELOT_STREAM_SCHED_HARMONIC`, $`F(k) = (k+1)(k+2)`$ satisfies Yang's exact survival ratio $`F(i)/F(i+s) = (i+1)(i+2)/((i+s+1)(i+s+2))`$ (Lean `sampler_nonhit_telescopes`). Setting $`W = u`$, $`N = 2^{64} F(i) - 1`$, and $`q = \lfloor N / W \rfloor`$ (`div128_by_64(F(i) - 1, UINT64_MAX, u)`), Ocelot enforces the exact upper bracket $`q \lt F_{\max} = F(2^{32} - 2) = (2^{32} - 1) 2^{32} = \mathtt{0xFFFFFFFF00000000}`$ (`ocelot_sampler.hpp:97-101`, returning `OCELOT_CELL_END` whenever $`u \lt F(i)`$ or $`q \ge F_{\max}`$), then solves $`j(j+1) \le q \lt (j+1)(j+2)`$ via $`s = \lfloor \sqrt{q} \rfloor`$ (`isqrt64`) and one test $`s(s+1) \le q`$.
 
 **Theorem 1.2 (Harmonic Bracket Monotonicity & No-Overflow Preconditions; Lean `sampler_isqrt_step_monotone`, `sampler_step_no_overflow`).**
 *Let $`F(k) = (k+1)(k+2)`$, $`0 \le i \le 2^{32} - 2`$, $`W = u \in [F(i), 2^{64} - 1]`$, $`N = 2^{64} F(i) - 1`$, and $`F_{\max} = (2^{32} - 1) 2^{32} = \mathtt{0xFFFFFFFF00000000}`$. Whenever the non-exhausted condition $`q = \lfloor N / W \rfloor \lt F_{\max}`$ holds (equivalently $`N \lt W F_{\max}`$), there is a unique integer $`j`$ satisfying the bracket:*
@@ -153,4 +153,4 @@ Naively scattering $`N = 1{,}000{,}000`$ keys across thousands of coded cells th
 
 - **Path A — L2-Resident Fused Streaming (`ingest_q24_stream`):** Active for all `Q24` schedules (`sched_id <= kSchedBeta162`) whenever `max_cells * stride <= 524,288 B` (`512 KiB`, covering standard sessions including the `N = 1,000,000, d = 1,000` benchmark). Linear Cell-0 register hoisting removes $`N`$ random writes, while persistent 16-lane `VPEXPANDQ`/`VPEXPANDD` lane compaction with full 64-bit `_mm512_mullo_epi64` jump arithmetic (followed by a short final drain once the batch ends) achieves **`19.10 ms` (`AUTO`) / `18.42 ms` (forced `AVX-512+GFNI+VAES`, `18.4×` over scalar `338.30 ms`)** at `1T` (`2.34 ms` at `8T` sender) on `8 B` keys and **`32.84 ms` (`AUTO`) / `32.98 ms` (forced, `31.5×` over scalar `1,040.42 ms`)** at `1T` (`4.21 ms` at `8T` sender) on `32 B` keys (`AMD Ryzen Threadripper 9980X`; [`BENCHMARKS.md`](../../BENCHMARKS.md)).
 - **Path B — Two-Pass `512`-Cell L1D Radix Slab (`kL1SlabCells = 512`):** Active for giant sketches exceeding `512 KiB` or exact `HARMONIC` sessions. Keeps random cell updates inside a `512`-cell L1D tile (`8–40 KiB` across `16–80 B` RAM strides) using an 8-slot SIMD stepper and an **`8 KiB` (`64 × 128 B`)** caller-arena `SlabCursor` buffer before sweeping higher `512`-cell tiles.
-- **Lock-Free Multi-Threading (`ocelot_encoder_ingest_batch_mt`):** Splits keys across $`T`$ threads into caller-provided aligned per-thread sketches inside `mt_scratch`, then reduces thread partials with `cells_combine_homomorphic` — zero mutexes, zero atomics, bit-identical to `1T`.
+- **Lock-Free Multi-Threading (`ocelot_stream_encoder_ingest_batch_mt`):** Splits keys across $`T`$ threads into caller-provided aligned per-thread sketches inside `mt_scratch`, then reduces thread partials with `cells_combine_homomorphic` — zero mutexes, zero atomics, bit-identical to `1T`.

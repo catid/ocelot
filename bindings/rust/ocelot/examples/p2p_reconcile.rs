@@ -2,8 +2,8 @@
 //! and streaming rateless `PAIR3_21B` continuation frames.
 
 use ocelot::{
-    active_isa, api_version, frame_bytes_bound, Config, DecodeProgress, Decoder, Encoder, Isa,
-    Profile, OCELOT_FLAG_PINSKETCH_D32, OCELOT_FLAG_PRF_AES128_MMO, OCELOT_PACKET0_CELLS,
+    active_isa, api_version, stream_frame_bytes_bound, StreamConfig, DecodeProgress, StreamDecoder, StreamEncoder, Isa,
+    StreamProfile, OCELOT_STREAM_FLAG_PINSKETCH_D32, OCELOT_STREAM_FLAG_PRF_AES128_MMO, OCELOT_STREAM_PACKET0_CELLS,
 };
 
 fn u64s_to_bytes(vals: &[u64]) -> Vec<u8> {
@@ -36,16 +36,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         peer_b.push(0xBBBB_0000_0000_0001u64 + i);
     }
 
-    let cfg = Config::new(Profile::Pair3_21B, 8, 2048, 512, 512)?
-        .with_flags(OCELOT_FLAG_PINSKETCH_D32 | OCELOT_FLAG_PRF_AES128_MMO)
+    let cfg = StreamConfig::new(StreamProfile::Pair3_21B, 8, 2048, 512, 512)?
+        .with_flags(OCELOT_STREAM_FLAG_PINSKETCH_D32 | OCELOT_STREAM_FLAG_PRF_AES128_MMO)
         .with_session_id([0x42; 16]);
 
-    let mut enc = Encoder::new(cfg)?;
-    let mut dec = Decoder::new(cfg)?;
+    let mut enc = StreamEncoder::new(cfg)?;
+    let mut dec = StreamDecoder::new(cfg)?;
     enc.ingest_batch(&u64s_to_bytes(&peer_a))?;
     dec.ingest_local_batch(&u64s_to_bytes(&peer_b))?;
 
-    let pkt0_cap = frame_bytes_bound(Profile::Pair3_21B, cfg.flags(), 0, OCELOT_PACKET0_CELLS)?;
+    let pkt0_cap = stream_frame_bytes_bound(StreamProfile::Pair3_21B, cfg.flags(), 0, OCELOT_STREAM_PACKET0_CELLS)?;
     let mut pkt0 = vec![0u8; pkt0_cap];
     let pkt0_len = enc.emit_packet0(&mut pkt0)?;
     dec.ingest_remote_frame(&pkt0[..pkt0_len])?;
@@ -63,8 +63,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         peer_a.push(0xCCCC_0000_0000_0001u64 + i);
         peer_b.push(0xDDDD_0000_0000_0001u64 + i);
     }
-    let cfg2 = Config::new(Profile::Pair3_21B, 8, 2048, 512, 512)?
-        .with_flags(OCELOT_FLAG_PRF_AES128_MMO)
+    let cfg2 = StreamConfig::new(StreamProfile::Pair3_21B, 8, 2048, 512, 512)?
+        .with_flags(OCELOT_STREAM_FLAG_PRF_AES128_MMO)
         .with_session_id([0x77; 16]);
     enc.reset(cfg2, false)?;
     dec.reset(cfg2, false)?;
@@ -75,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut start = 0u32;
     let chunk = 32u32;
     loop {
-        let cap = frame_bytes_bound(Profile::Pair3_21B, cfg2.flags(), start, chunk)?;
+        let cap = stream_frame_bytes_bound(StreamProfile::Pair3_21B, cfg2.flags(), start, chunk)?;
         let mut buf = vec![0u8; cap];
         let n = enc.emit_cells(start, chunk, &mut buf)?;
         total_bytes += n;

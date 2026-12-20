@@ -1,38 +1,38 @@
 use ocelot::{
-    active_isa, api_version, frame_bytes_bound, recommended_max_diff, workspace_alignment, Config,
-    DecodeProgress, Decoder, Encoder, Isa, Profile, WireHeader, OCELOT_API_VERSION,
-    OCELOT_FLAG_PINSKETCH_D32, OCELOT_FLAG_PRF_AES128_MMO, OCELOT_FLAG_S3_ESCAPE,
-    OCELOT_PACKET0_CELLS, OCELOT_WIRE_MAGIC_ANCHOR,
+    active_isa, api_version, stream_frame_bytes_bound, stream_recommended_max_diff, workspace_alignment, StreamConfig,
+    DecodeProgress, StreamDecoder, StreamEncoder, Isa, StreamProfile, StreamWireHeader, OCELOT_API_VERSION,
+    OCELOT_STREAM_FLAG_PINSKETCH_D32, OCELOT_STREAM_FLAG_PRF_AES128_MMO, OCELOT_STREAM_FLAG_S3_ESCAPE,
+    OCELOT_STREAM_PACKET0_CELLS, OCELOT_STREAM_WIRE_MAGIC_ANCHOR,
 };
 
 fn assert_send<T: Send>() {}
 
 #[test]
 fn abi_diagnostics_and_send_bounds() {
-    assert_send::<Encoder>();
-    assert_send::<Decoder>();
+    assert_send::<StreamEncoder>();
+    assert_send::<StreamDecoder>();
     assert_eq!(api_version(), OCELOT_API_VERSION);
     assert_eq!(workspace_alignment(), 64);
     assert_eq!(active_isa(Isa::Scalar).unwrap(), Isa::Scalar);
-    assert!(recommended_max_diff(10_000, 8, Profile::Pair3_21B) > 0);
+    assert!(stream_recommended_max_diff(10_000, 8, StreamProfile::Pair3_21B) > 0);
 }
 
 #[test]
 fn wire_header_roundtrip_and_pinsketch_ws() {
-    let cfg = Config::new(Profile::Pair3_21B, 8, 512, 256, 128)
+    let cfg = StreamConfig::new(StreamProfile::Pair3_21B, 8, 512, 256, 128)
         .unwrap()
-        .with_flags(OCELOT_FLAG_PINSKETCH_D32)
+        .with_flags(OCELOT_STREAM_FLAG_PINSKETCH_D32)
         .with_session_id([0xAB; 16]);
     let (ew, dw) = cfg.pinsketch_workspace_bytes().unwrap();
     assert!(ew > 0 && dw > 0);
 
-    let hdr = WireHeader {
-        raw: ocelot_sys::ocelot_wire_header_t {
-            magic: OCELOT_WIRE_MAGIC_ANCHOR,
+    let hdr = StreamWireHeader {
+        raw: ocelot_sys::ocelot_stream_wire_header_t {
+            magic: OCELOT_STREAM_WIRE_MAGIC_ANCHOR,
             version_major: 1,
             version_minor: 0,
-            profile: Profile::Pair3_21B as u8,
-            flags: OCELOT_FLAG_PINSKETCH_D32 as u8,
+            profile: StreamProfile::Pair3_21B as u8,
+            flags: OCELOT_STREAM_FLAG_PINSKETCH_D32 as u8,
             cell_start: 0,
             cell_count: 16,
             session_id: [0xAB; 16],
@@ -42,7 +42,7 @@ fn wire_header_roundtrip_and_pinsketch_ws() {
     let mut wire = [0u8; 64];
     let n = hdr.encode(&mut wire).unwrap();
     assert_eq!(n, 48);
-    let (decoded, consumed) = WireHeader::decode(&wire[..n]).unwrap();
+    let (decoded, consumed) = StreamWireHeader::decode(&wire[..n]).unwrap();
     assert_eq!(consumed, 48);
     assert_eq!(decoded, hdr);
 }
@@ -71,16 +71,16 @@ fn mt_merge_live_ops_and_key256() {
         want_b.push(kb);
     }
 
-    let cfg = Config::new(Profile::Key256Pair3, 32, 1024, 512, 256)
+    let cfg = StreamConfig::new(StreamProfile::Key256Pair3, 32, 1024, 512, 256)
         .unwrap()
-        .with_flags(OCELOT_FLAG_PRF_AES128_MMO)
+        .with_flags(OCELOT_STREAM_FLAG_PRF_AES128_MMO)
         .with_session_id([0x33; 16]);
 
     // Compare 1T vs 4T vs merge_partial bit-for-bit
-    let mut e1 = Encoder::new(cfg).unwrap();
-    let mut e4 = Encoder::new(cfg).unwrap();
-    let mut em0 = Encoder::new(cfg).unwrap();
-    let mut em1 = Encoder::new(cfg).unwrap();
+    let mut e1 = StreamEncoder::new(cfg).unwrap();
+    let mut e4 = StreamEncoder::new(cfg).unwrap();
+    let mut em0 = StreamEncoder::new(cfg).unwrap();
+    let mut em1 = StreamEncoder::new(cfg).unwrap();
 
     e1.ingest_batch(&keys_a).unwrap();
     e4.ingest_batch_mt(&keys_a, 4).unwrap();
@@ -94,7 +94,7 @@ fn mt_merge_live_ops_and_key256() {
     e1.add_key(&temp_key).unwrap();
     e1.remove_key(&temp_key).unwrap();
 
-    let cap = frame_bytes_bound(Profile::Key256Pair3, cfg.flags(), 0, 128).unwrap();
+    let cap = stream_frame_bytes_bound(StreamProfile::Key256Pair3, cfg.flags(), 0, 128).unwrap();
     let (mut f1, mut f4, mut fm) = (vec![0u8; cap], vec![0u8; cap], vec![0u8; cap]);
     let w1 = e1.emit_cells(0, 128, &mut f1).unwrap();
     let w4 = e4.emit_cells(0, 128, &mut f4).unwrap();
@@ -105,7 +105,7 @@ fn mt_merge_live_ops_and_key256() {
     assert_eq!(&f1[..w1], &fm[..wm]);
 
     // Full decode check
-    let mut dec = Decoder::new(cfg).unwrap();
+    let mut dec = StreamDecoder::new(cfg).unwrap();
     dec.ingest_local_batch(&keys_b).unwrap();
     dec.ingest_remote_frame(&f1[..w1]).unwrap();
     assert_eq!(dec.step_peel(u32::MAX).unwrap(), DecodeProgress::Solved);
@@ -120,12 +120,12 @@ fn mt_merge_live_ops_and_key256() {
 
 #[test]
 fn singleton_s3_escape_and_error_guards() {
-    let cfg = Config::new(Profile::Singleton13B, 8, 256, 128, 64)
+    let cfg = StreamConfig::new(StreamProfile::Singleton13B, 8, 256, 128, 64)
         .unwrap()
-        .with_flags(OCELOT_FLAG_S3_ESCAPE)
+        .with_flags(OCELOT_STREAM_FLAG_S3_ESCAPE)
         .with_session_id([0x19; 16]);
-    let mut enc = Encoder::new(cfg).unwrap();
-    let mut dec = Decoder::new(cfg).unwrap();
+    let mut enc = StreamEncoder::new(cfg).unwrap();
+    let mut dec = StreamDecoder::new(cfg).unwrap();
 
     // Bad slice length rejected cleanly without FFI UB
     assert!(enc.ingest_batch(&[1u8; 7]).is_err());
@@ -137,9 +137,9 @@ fn singleton_s3_escape_and_error_guards() {
     enc.ingest_batch(&a_key).unwrap();
     dec.ingest_local_batch(&b_key).unwrap();
 
-    let cap = frame_bytes_bound(Profile::Singleton13B, cfg.flags(), 0, OCELOT_PACKET0_CELLS).unwrap();
+    let cap = stream_frame_bytes_bound(StreamProfile::Singleton13B, cfg.flags(), 0, OCELOT_STREAM_PACKET0_CELLS).unwrap();
     let mut buf = vec![0u8; cap];
-    let n = enc.emit_cells(0, OCELOT_PACKET0_CELLS, &mut buf).unwrap();
+    let n = enc.emit_cells(0, OCELOT_STREAM_PACKET0_CELLS, &mut buf).unwrap();
     dec.ingest_remote_frame(&buf[..n]).unwrap();
     let prog = dec.step_peel(u32::MAX).unwrap();
     if prog == DecodeProgress::Stalled {
@@ -154,11 +154,11 @@ fn singleton_s3_escape_and_error_guards() {
 
 #[test]
 fn mt_scratch_reuse_and_default_flag_parity() {
-    // P1-25: Config::new inherits C default OCELOT_FLAG_S3_ESCAPE
-    let cfg = Config::new(Profile::Pair3_21B, 8, 1024, 256, 128)
+    // P1-25: StreamConfig::new inherits C default OCELOT_STREAM_FLAG_S3_ESCAPE
+    let cfg = StreamConfig::new(StreamProfile::Pair3_21B, 8, 1024, 256, 128)
         .unwrap()
         .with_session_id([0x5A; 16]);
-    assert_eq!(cfg.flags(), OCELOT_FLAG_S3_ESCAPE);
+    assert_eq!(cfg.flags(), OCELOT_STREAM_FLAG_S3_ESCAPE);
 
     // P0-11: Reusable caller-owned MtScratch & internal reserve_mt_scratch
     let mut scratch = ocelot::MtScratch::new(cfg, 4).unwrap();
@@ -170,8 +170,8 @@ fn mt_scratch_reuse_and_default_flag_parity() {
         keys.extend_from_slice(&i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
     }
 
-    let mut e1 = Encoder::new(cfg).unwrap();
-    let mut e2 = Encoder::new(cfg).unwrap();
+    let mut e1 = StreamEncoder::new(cfg).unwrap();
+    let mut e2 = StreamEncoder::new(cfg).unwrap();
     e1.ingest_batch_mt_with_scratch(&keys, 4, &mut scratch)
         .unwrap();
     e2.reserve_mt_scratch(4).unwrap();
@@ -180,7 +180,7 @@ fn mt_scratch_reuse_and_default_flag_parity() {
     e2.reset(cfg, false).unwrap();
     e2.ingest_batch_mt(&keys, 4).unwrap();
 
-    let cap = frame_bytes_bound(Profile::Pair3_21B, cfg.flags(), 0, 64).unwrap();
+    let cap = stream_frame_bytes_bound(StreamProfile::Pair3_21B, cfg.flags(), 0, 64).unwrap();
     let (mut f1, mut f2) = (vec![0u8; cap], vec![0u8; cap]);
     let w1 = e1.emit_cells(0, 64, &mut f1).unwrap();
     let w2 = e2.emit_cells(0, 64, &mut f2).unwrap();
@@ -193,7 +193,7 @@ fn mt_scratch_reuse_and_default_flag_parity() {
         .is_err());
 
     // Empty remote frame returns OCELOT_INCOMPLETE (15) consistently
-    let mut dec = Decoder::new(cfg).unwrap();
+    let mut dec = StreamDecoder::new(cfg).unwrap();
     let err = dec.ingest_remote_frame(&[]).unwrap_err();
     assert_eq!(err.code(), ocelot_sys::OCELOT_INCOMPLETE);
 }
@@ -201,7 +201,7 @@ fn mt_scratch_reuse_and_default_flag_parity() {
 
 #[test]
 fn c8_stateful_mt_scratch_bytes_255x_reduction() {
-    let cfg = Config::new(Profile::Pair3_21B, 8, 1_000_000, 2048, 1024).unwrap();
+    let cfg = StreamConfig::new(StreamProfile::Pair3_21B, 8, 1_000_000, 2048, 1024).unwrap();
     let ws = cfg.encoder_workspace_bytes().unwrap();
     assert!(ws > 15_000_000);
     assert_eq!(cfg.encoder_mt_scratch_bytes(1).unwrap(), 0);
@@ -214,9 +214,9 @@ fn c8_stateful_mt_scratch_bytes_255x_reduction() {
 
 #[test]
 fn r4_terminal_statuses_bounded_resumption_and_extraction() {
-    let cfg = Config::new(Profile::Pair3_21B, 8, 64, 64, 32).unwrap();
-    let mut enc = Encoder::new(cfg).unwrap();
-    let mut dec = Decoder::new(cfg).unwrap();
+    let cfg = StreamConfig::new(StreamProfile::Pair3_21B, 8, 64, 64, 32).unwrap();
+    let mut enc = StreamEncoder::new(cfg).unwrap();
+    let mut dec = StreamDecoder::new(cfg).unwrap();
 
     let mut rem = Vec::with_capacity(12 * 8);
     for i in 0..12u64 {
@@ -242,45 +242,45 @@ fn r4_terminal_statuses_bounded_resumption_and_extraction() {
     assert!(diff.only_local.is_empty());
 
     // Terminal OCELOT_EXHAUSTED (19) on 1-cell singleton frame with 4 keys
-    let ex_cfg = Config::new(Profile::Singleton16B, 8, 0, 1, 8)
+    let ex_cfg = StreamConfig::new(StreamProfile::Singleton16B, 8, 0, 1, 8)
         .unwrap()
-        .with_flags(ocelot_sys::OCELOT_FLAG_PINSKETCH_D32);
-    let mut ex_enc = Encoder::new(ex_cfg).unwrap();
+        .with_flags(ocelot_sys::OCELOT_STREAM_FLAG_PINSKETCH_D32);
+    let mut ex_enc = StreamEncoder::new(ex_cfg).unwrap();
     ex_enc.ingest_batch(&rem[..4 * 8]).unwrap();
     let wn = ex_enc.emit_cells(0, 1, &mut frame).unwrap();
-    let mut ex_dec = Decoder::new(ex_cfg).unwrap();
+    let mut ex_dec = StreamDecoder::new(ex_cfg).unwrap();
     ex_dec.ingest_remote_frame(&frame[..wn]).unwrap();
     let err = ex_dec.peel_all().unwrap_err();
     assert_eq!(err.code(), ocelot_sys::OCELOT_EXHAUSTED);
 
     // Forced DecodeProgress::Stalled (OCELOT_STALLED == 21) on try_packet0 and peel_all [Nit-16]
-    let st_cfg = Config::new(Profile::Singleton16B, 8, 0, 96, 8)
+    let st_cfg = StreamConfig::new(StreamProfile::Singleton16B, 8, 0, 96, 8)
         .unwrap()
-        .with_flags(ocelot_sys::OCELOT_FLAG_PINSKETCH_D32);
-    let mut st_enc = Encoder::new(st_cfg).unwrap();
+        .with_flags(ocelot_sys::OCELOT_STREAM_FLAG_PINSKETCH_D32);
+    let mut st_enc = StreamEncoder::new(st_cfg).unwrap();
     let mut many_keys = Vec::with_capacity(2048 * 8);
     for i in 0..2048u64 {
         many_keys.extend_from_slice(&(0x77_0000u64 + i * 11u64).to_le_bytes());
     }
     st_enc.ingest_batch(&many_keys).unwrap();
-    let st_cap = frame_bytes_bound(Profile::Singleton16B, st_cfg.flags(), 0, 48).unwrap();
+    let st_cap = stream_frame_bytes_bound(StreamProfile::Singleton16B, st_cfg.flags(), 0, 48).unwrap();
     let (mut st_f0, mut st_f1) = (vec![0u8; st_cap], vec![0u8; st_cap]);
     let n0 = st_enc.emit_cells(0, 48, &mut st_f0).unwrap();
     let n1 = st_enc.emit_cells(48, 48, &mut st_f1).unwrap();
-    let mut st_dec = Decoder::new(st_cfg).unwrap();
+    let mut st_dec = StreamDecoder::new(st_cfg).unwrap();
     st_dec.ingest_remote_frame(&st_f0[..n0]).unwrap();
     st_dec.ingest_remote_frame(&st_f1[..n1]).unwrap();
     assert_eq!(st_dec.try_packet0().unwrap(), DecodeProgress::Stalled);
     assert_eq!(st_dec.peel_all().unwrap(), DecodeProgress::Stalled);
 
     // Explicit zero-fill checks on 16B continuation wire header decode & reset(keep_keys=false) [Nit-16]
-    let cont_in = WireHeader {
-        raw: ocelot_sys::ocelot_wire_header_t {
-            magic: ocelot_sys::OCELOT_WIRE_MAGIC_CONT,
+    let cont_in = StreamWireHeader {
+        raw: ocelot_sys::ocelot_stream_wire_header_t {
+            magic: ocelot_sys::OCELOT_STREAM_WIRE_MAGIC_CONT,
             version_major: 1,
             version_minor: 0,
-            profile: Profile::Pair3_21B as u8,
-            flags: OCELOT_FLAG_PINSKETCH_D32 as u8,
+            profile: StreamProfile::Pair3_21B as u8,
+            flags: OCELOT_STREAM_FLAG_PINSKETCH_D32 as u8,
             cell_start: 16,
             cell_count: 4,
             session_id: [0xAA; 16],
@@ -289,12 +289,12 @@ fn r4_terminal_statuses_bounded_resumption_and_extraction() {
     };
     let mut cont_wire = [0xFFu8; 32];
     let cn = cont_in.encode(&mut cont_wire).unwrap();
-    assert_eq!(cn, ocelot_sys::OCELOT_WIRE_CONT_HEADER_BYTES);
-    let (cont_out, c_consumed) = WireHeader::decode(&cont_wire[..cn]).unwrap();
-    assert_eq!(c_consumed, ocelot_sys::OCELOT_WIRE_CONT_HEADER_BYTES);
+    assert_eq!(cn, ocelot_sys::OCELOT_STREAM_WIRE_CONT_HEADER_BYTES);
+    let (cont_out, c_consumed) = StreamWireHeader::decode(&cont_wire[..cn]).unwrap();
+    assert_eq!(c_consumed, ocelot_sys::OCELOT_STREAM_WIRE_CONT_HEADER_BYTES);
     assert_eq!(cont_out.raw.version_major, 1);
     assert_eq!(cont_out.raw.version_minor, 0);
-    assert_eq!(cont_out.raw.flags, OCELOT_FLAG_PINSKETCH_D32 as u8);
+    assert_eq!(cont_out.raw.flags, OCELOT_STREAM_FLAG_PINSKETCH_D32 as u8);
     assert_eq!(&cont_out.raw.session_id[..4], &[0xAAu8; 4]);
     assert_eq!(&cont_out.raw.session_id[4..], &[0u8; 12]);
     assert_eq!(cont_out.raw.vtc_sum128, [0u8; 16]);
@@ -302,18 +302,18 @@ fn r4_terminal_statuses_bounded_resumption_and_extraction() {
     enc.reset(cfg, false).unwrap();
     let mut empty_frame = vec![0xFFu8; 4096];
     let en = enc.emit_cells(0, 4, &mut empty_frame).unwrap();
-    let (ehdr, eh_bytes) = WireHeader::decode(&empty_frame[..en]).unwrap();
+    let (ehdr, eh_bytes) = StreamWireHeader::decode(&empty_frame[..en]).unwrap();
     assert_eq!(ehdr.raw.vtc_sum128, [0u8; 16]);
     assert!(empty_frame[eh_bytes..en].iter().all(|&b| b == 0));
 }
 
 
 #[test]
-fn ocelot_v2_all_profiles_and_lookup_callback() {
+fn ocelot_sync_all_profiles_and_lookup_callback() {
     use ocelot::{
-        V2Config, V2Decoder, V2Encoder, V2ProcessOutcome, V2Profile, V2WireHeader,
-        OCELOT_V2_FLAG_JR_IRS, OCELOT_V2_FLAG_TWO_FLIGHT, OCELOT_V2_TIER_AUTO,
-        OCELOT_V2_WIRE_MAGIC,
+        SyncConfig, SyncDecoder, SyncEncoder, SyncProcessOutcome, SyncProfile, SyncWireHeader,
+        OCELOT_SYNC_FLAG_JR_IRS, OCELOT_SYNC_FLAG_TWO_FLIGHT, OCELOT_SYNC_TIER_AUTO,
+        OCELOT_SYNC_WIRE_MAGIC,
     };
     use std::collections::HashMap;
 
@@ -321,19 +321,19 @@ fn ocelot_v2_all_profiles_and_lookup_callback() {
     let exp = [0x99u8; 32];
 
     for prof in [
-        V2Profile::Slpb8,
-        V2Profile::T3Indexed46,
-        V2Profile::T5aCyclic32,
-        V2Profile::T5cLookup32,
+        SyncProfile::Slpb8,
+        SyncProfile::Indexed46,
+        SyncProfile::Cyclic32,
+        SyncProfile::Lookup32,
     ] {
         let kb: u32 = match prof {
-            V2Profile::T5aCyclic32 | V2Profile::T5cLookup32 => 32,
+            SyncProfile::Cyclic32 | SyncProfile::Lookup32 => 32,
             _ => 8,
         };
         for two_fl in [false, true] {
-            let use_cb = prof == V2Profile::T5cLookup32 && two_fl;
-            let flags = OCELOT_V2_FLAG_JR_IRS | if two_fl { OCELOT_V2_FLAG_TWO_FLIGHT } else { 0 };
-            let cfg = V2Config::new(prof, kb, if use_cb { 0 } else { 256 }, 128)
+            let use_cb = prof == SyncProfile::Lookup32 && two_fl;
+            let flags = OCELOT_SYNC_FLAG_JR_IRS | if two_fl { OCELOT_SYNC_FLAG_TWO_FLIGHT } else { 0 };
+            let cfg = SyncConfig::new(prof, kb, if use_cb { 0 } else { 256 }, 128)
                 .unwrap()
                 .with_flags(flags)
                 .with_session_id(sid)
@@ -371,9 +371,9 @@ fn ocelot_v2_all_profiles_and_lookup_callback() {
                 }
             }
 
-            let mut enc = V2Encoder::new(cfg).unwrap();
-            let mut enc2 = V2Encoder::new(cfg).unwrap();
-            let mut dec = V2Decoder::new(cfg).unwrap();
+            let mut enc = SyncEncoder::new(cfg).unwrap();
+            let mut enc2 = SyncEncoder::new(cfg).unwrap();
+            let mut dec = SyncDecoder::new(cfg).unwrap();
             if use_cb {
                 dec.set_lookup(move |h0| by_h0.get(&h0).cloned().unwrap_or_default())
                     .unwrap();
@@ -385,21 +385,21 @@ fn ocelot_v2_all_profiles_and_lookup_callback() {
             enc.merge_partial(&enc2).unwrap();
             dec.ingest_local_batch(&loc_blob).unwrap();
 
-            let f1 = enc.emit_flight1(OCELOT_V2_TIER_AUTO).unwrap();
-            let wh = V2WireHeader::decode(&f1).unwrap();
-            assert_eq!(wh.raw.magic, OCELOT_V2_WIRE_MAGIC);
+            let f1 = enc.emit_flight1(OCELOT_SYNC_TIER_AUTO).unwrap();
+            let wh = SyncWireHeader::decode(&f1).unwrap();
+            assert_eq!(wh.raw.magic, OCELOT_SYNC_WIRE_MAGIC);
             assert_eq!(wh.raw.sender_count, 54);
 
             let mut outcome = dec.process_frame(&f1).unwrap();
             let mut rounds = 0usize;
-            while let V2ProcessOutcome::NeedMore(req) = outcome {
+            while let SyncProcessOutcome::NeedMore(req) = outcome {
                 assert_eq!(req.len(), 16);
                 let f2 = enc.respond(&req).unwrap();
                 outcome = dec.process_frame(&f2).unwrap();
                 rounds += 1;
                 assert!(rounds <= 1);
             }
-            assert_eq!(outcome, V2ProcessOutcome::Solved);
+            assert_eq!(outcome, SyncProcessOutcome::Solved);
 
             assert_eq!(dec.diff_counts().unwrap(), (16, 13));
             let diff = dec.extract_diff().unwrap();
@@ -413,7 +413,7 @@ fn ocelot_v2_all_profiles_and_lookup_callback() {
     }
 
     // Verify Rust panic inside T5C lookup closure is caught across FFI and resumed safely in Rust
-    let p_cfg = V2Config::new(V2Profile::T5cLookup32, 32, 0, 64)
+    let p_cfg = SyncConfig::new(SyncProfile::Lookup32, 32, 0, 64)
         .unwrap()
         .with_session_id(sid);
     let mut k_rem = Vec::new();
@@ -428,8 +428,8 @@ fn ocelot_v2_all_profiles_and_lookup_callback() {
         k[0..8].copy_from_slice(&(1000 + i).to_le_bytes());
         k_loc.extend_from_slice(&k);
     }
-    let mut p_enc = V2Encoder::new(p_cfg).unwrap();
-    let mut p_dec = V2Decoder::new(p_cfg).unwrap();
+    let mut p_enc = SyncEncoder::new(p_cfg).unwrap();
+    let mut p_dec = SyncDecoder::new(p_cfg).unwrap();
     p_dec
         .set_lookup(|_h0| -> Vec<[u8; 32]> {
             panic!("simulated_t5c_cold_db_panic");
@@ -437,7 +437,7 @@ fn ocelot_v2_all_profiles_and_lookup_callback() {
         .unwrap();
     p_enc.ingest_batch(&k_rem).unwrap();
     p_dec.ingest_local_batch(&k_loc).unwrap();
-    let f1 = p_enc.emit_flight1(OCELOT_V2_TIER_AUTO).unwrap();
+    let f1 = p_enc.emit_flight1(OCELOT_SYNC_TIER_AUTO).unwrap();
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = p_dec.process_frame(&f1);
     }));
@@ -446,37 +446,37 @@ fn ocelot_v2_all_profiles_and_lookup_callback() {
 
 
 #[test]
-fn v2_r2_version_callback_reset_empty_and_collision_hardening() {
+fn sync_version_callback_reset_empty_and_collision_hardening() {
     use ocelot::*;
 
-    assert_eq!(ocelot_sys::OCELOT_VERSION_MAJOR, 2);
+    assert_eq!(ocelot_sys::OCELOT_VERSION_MAJOR, 1);
     assert_eq!(ocelot_sys::OCELOT_VERSION_MINOR, 0);
     assert_eq!(ocelot_sys::OCELOT_VERSION_PATCH, 0);
     assert_eq!(ocelot_sys::OCELOT_API_VERSION, 1);
-    assert_eq!(ocelot_sys::OCELOT_V2_API_VERSION, 2);
+    assert_eq!(ocelot_sys::OCELOT_API_VERSION, 1);
 
     let sid = [7u8; 16];
 
     // 1. set_lookup rejected on non-T5C profiles (R1-P0-05)
     for (prof, kb, mk) in [
-        (V2Profile::Slpb8, 8, 0),
-        (V2Profile::T3Indexed46, 8, 64),
-        (V2Profile::T5aCyclic32, 32, 0),
+        (SyncProfile::Slpb8, 8, 0),
+        (SyncProfile::Indexed46, 8, 64),
+        (SyncProfile::Cyclic32, 32, 0),
     ] {
-        let cfg = V2Config::new(prof, kb, mk, 24).unwrap().with_session_id(sid);
-        let mut dec = V2Decoder::new(cfg).unwrap();
+        let cfg = SyncConfig::new(prof, kb, mk, 24).unwrap().with_session_id(sid);
+        let mut dec = SyncDecoder::new(cfg).unwrap();
         let err = dec.set_lookup(|_h0| Vec::new()).unwrap_err();
         assert_eq!(err.code(), ocelot_sys::OCELOT_UNSUPPORTED_PROFILE);
     }
 
     // 2. Uniform empty-input statuses (OCELOT_INCOMPLETE) & 0/1025 thread validation (R1-P2-16)
-    let tf_cfg = V2Config::new(V2Profile::Slpb8, 8, 0, 64)
+    let tf_cfg = SyncConfig::new(SyncProfile::Slpb8, 8, 0, 64)
         .unwrap()
-        .with_flags(OCELOT_V2_FLAG_TWO_FLIGHT)
+        .with_flags(OCELOT_SYNC_FLAG_TWO_FLIGHT)
         .with_session_id(sid);
-    assert_eq!(V2WireHeader::decode(&[]).unwrap_err().code(), ocelot_sys::OCELOT_INCOMPLETE);
-    let mut enc_e = V2Encoder::new(tf_cfg).unwrap();
-    let mut dec_e = V2Decoder::new(tf_cfg).unwrap();
+    assert_eq!(SyncWireHeader::decode(&[]).unwrap_err().code(), ocelot_sys::OCELOT_INCOMPLETE);
+    let mut enc_e = SyncEncoder::new(tf_cfg).unwrap();
+    let mut dec_e = SyncDecoder::new(tf_cfg).unwrap();
     assert_eq!(dec_e.process_frame(&[]).unwrap_err().code(), ocelot_sys::OCELOT_INCOMPLETE);
     assert_eq!(enc_e.respond(&[]).unwrap_err().code(), ocelot_sys::OCELOT_INCOMPLETE);
     assert_eq!(enc_e.ingest_batch_mt(&[], 0).unwrap_err().code(), ocelot_sys::OCELOT_INVALID_SIZE);
@@ -491,7 +491,7 @@ fn v2_r2_version_callback_reset_empty_and_collision_hardening() {
         b[24..32].copy_from_slice(&w3.to_le_bytes());
         b
     };
-    let t5c_cfg = V2Config::new(V2Profile::T5cLookup32, 32, 0, 64)
+    let t5c_cfg = SyncConfig::new(SyncProfile::Lookup32, 32, 0, 64)
         .unwrap()
         .with_session_id(sid);
     {
@@ -507,16 +507,16 @@ fn v2_r2_version_callback_reset_empty_and_collision_hardening() {
         l11.sort();
         let rb11: Vec<u8> = r11.iter().flat_map(|k| *k).collect();
         let lb11: Vec<u8> = l11.iter().flat_map(|k| *k).collect();
-        let mut e11 = V2Encoder::new(t5c_cfg).unwrap();
-        let mut d11 = V2Decoder::new(t5c_cfg).unwrap();
+        let mut e11 = SyncEncoder::new(t5c_cfg).unwrap();
+        let mut d11 = SyncDecoder::new(t5c_cfg).unwrap();
         e11.ingest_batch(&rb11).unwrap();
-        let f11 = e11.emit_flight1(OCELOT_V2_TIER_AUTO).unwrap();
+        let f11 = e11.emit_flight1(OCELOT_SYNC_TIER_AUTO).unwrap();
         let l11_cb = l11.clone();
         d11.set_lookup(move |h0| {
             l11_cb.iter().copied().filter(|k| u64::from_le_bytes(k[0..8].try_into().unwrap()) == h0).collect()
         }).unwrap();
         d11.ingest_local_batch(&lb11).unwrap();
-        assert_eq!(d11.process_frame(&f11).unwrap(), V2ProcessOutcome::Solved);
+        assert_eq!(d11.process_frame(&f11).unwrap(), SyncProcessOutcome::Solved);
         let df11 = d11.extract_diff().unwrap();
         assert_eq!(df11.only_remote, rb11);
         assert_eq!(df11.only_local, lb11);
@@ -537,10 +537,10 @@ fn v2_r2_version_callback_reset_empty_and_collision_hardening() {
     let rem_blob: Vec<u8> = rem_keys.iter().flat_map(|k| *k).collect();
     let loc_blob: Vec<u8> = loc_keys.iter().flat_map(|k| *k).collect();
 
-    let mut enc = V2Encoder::new(t5c_cfg).unwrap();
-    let mut dec = V2Decoder::new(t5c_cfg).unwrap();
+    let mut enc = SyncEncoder::new(t5c_cfg).unwrap();
+    let mut dec = SyncDecoder::new(t5c_cfg).unwrap();
     enc.ingest_batch(&rem_blob).unwrap();
-    let f1 = enc.emit_flight1(OCELOT_V2_TIER_AUTO).unwrap();
+    let f1 = enc.emit_flight1(OCELOT_SYNC_TIER_AUTO).unwrap();
 
     let loc_for_cb = loc_keys.clone();
     dec.set_lookup(move |h0| {
@@ -552,7 +552,7 @@ fn v2_r2_version_callback_reset_empty_and_collision_hardening() {
     })
     .unwrap();
     dec.ingest_local_batch(&loc_blob).unwrap();
-    assert_eq!(dec.process_frame(&f1).unwrap(), V2ProcessOutcome::Solved);
+    assert_eq!(dec.process_frame(&f1).unwrap(), SyncProcessOutcome::Solved);
     let diff = dec.extract_diff().unwrap();
     assert_eq!(diff.only_remote, rem_blob);
     assert_eq!(diff.only_local, loc_blob);
@@ -575,11 +575,11 @@ fn v2_r2_version_callback_reset_empty_and_collision_hardening() {
 }
 
 
-// Compile-time static assertions: V2Encoder & V2Decoder are Send and strictly !Sync (R2-P2-19)
+// Compile-time static assertions: SyncEncoder & SyncDecoder are Send and strictly !Sync (R2-P2-19)
 const _: () = {
     const fn assert_send<T: Send>() {}
-    assert_send::<ocelot::V2Encoder>();
-    assert_send::<ocelot::V2Decoder>();
+    assert_send::<ocelot::SyncEncoder>();
+    assert_send::<ocelot::SyncDecoder>();
 };
 
 trait AmbiguousIfSync<A> {
@@ -589,12 +589,12 @@ impl<T: ?Sized> AmbiguousIfSync<()> for T {}
 struct IsSyncTag;
 impl<T: ?Sized + Sync> AmbiguousIfSync<IsSyncTag> for T {}
 const _: () = {
-    let _ = <ocelot::V2Encoder as AmbiguousIfSync<_>>::check;
-    let _ = <ocelot::V2Decoder as AmbiguousIfSync<_>>::check;
+    let _ = <ocelot::SyncEncoder as AmbiguousIfSync<_>>::check;
+    let _ = <ocelot::SyncDecoder as AmbiguousIfSync<_>>::check;
 };
 
 #[test]
-fn v2_r3_lifecycle_retirement_excessive_traits_and_additive_apis() {
+fn sync_lifecycle_retirement_excessive_traits_and_additive_apis() {
     use ocelot::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -617,16 +617,16 @@ fn v2_r3_lifecycle_retirement_excessive_traits_and_additive_apis() {
         b
     };
 
-    let t5c_cfg = V2Config::new(V2Profile::T5cLookup32, 32, 0, 64)
+    let t5c_cfg = SyncConfig::new(SyncProfile::Lookup32, 32, 0, 64)
         .unwrap()
         .with_session_id(sid);
-    let mut enc = V2Encoder::new(t5c_cfg).unwrap();
+    let mut enc = SyncEncoder::new(t5c_cfg).unwrap();
     let r_key = mk32(0x1122_3344_5566_7788, 1, 2, 3);
     enc.ingest_batch(&r_key).unwrap();
-    let f1 = enc.emit_flight1(OCELOT_V2_TIER_AUTO).unwrap();
+    let f1 = enc.emit_flight1(OCELOT_SYNC_TIER_AUTO).unwrap();
 
     // 1. R2-P1-09: Panic or bad candidate during remote-only verification MUST NOT commit reconciliation!
-    let mut dec = V2Decoder::new(t5c_cfg).unwrap();
+    let mut dec = SyncDecoder::new(t5c_cfg).unwrap();
     dec.set_lookup(|_h0| panic!("db_failure_during_remote_verify"))
         .unwrap();
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -662,12 +662,12 @@ fn v2_r3_lifecycle_retirement_excessive_traits_and_additive_apis() {
     }
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     // Construct an oversized config exceeding current workspace so reset(Some(big_cfg)) fails!
-    let big_cfg = V2Config::new(V2Profile::T5cLookup32, 32, 4096, 996)
+    let big_cfg = SyncConfig::new(SyncProfile::Lookup32, 32, 4096, 996)
         .unwrap()
         .with_session_id(sid);
     assert!(dec.reset(Some(big_cfg)).is_err());
     assert_eq!(drops.load(Ordering::SeqCst), 0);
-    assert_eq!(dec.process_frame(&f1).unwrap(), V2ProcessOutcome::Solved);
+    assert_eq!(dec.process_frame(&f1).unwrap(), SyncProcessOutcome::Solved);
     assert!(calls.load(Ordering::SeqCst) >= 1);
     // R2-P2-17: Post-reconciled empty ingest_local_batch MUST return OCELOT_BAD_STATE
     assert_eq!(dec.ingest_local_batch(&[]).unwrap_err().code(), ocelot_sys::OCELOT_BAD_STATE);
@@ -721,43 +721,43 @@ fn v2_r3_lifecycle_retirement_excessive_traits_and_additive_apis() {
     })
     .unwrap();
     let t0 = Instant::now();
-    assert_eq!(dec.process_frame(&f1).unwrap(), V2ProcessOutcome::Solved);
+    assert_eq!(dec.process_frame(&f1).unwrap(), SyncProcessOutcome::Solved);
     assert!(t0.elapsed().as_millis() < 250);
 
     // 4. R2-P2-17 & R2-P2-19: Valid 1024-thread boundary + explicit-scratch precedence
-    let s_cfg = V2Config::new(V2Profile::Slpb8, 8, 0, 64).unwrap().with_session_id(sid);
-    let mut s_enc = V2Encoder::new(s_cfg).unwrap();
+    let s_cfg = SyncConfig::new(SyncProfile::Slpb8, 8, 0, 64).unwrap().with_session_id(sid);
+    let mut s_enc = SyncEncoder::new(s_cfg).unwrap();
     s_enc.ingest_batch_mt(&[], 1024).unwrap();
     s_enc.ingest_batch_mt(&42u64.to_le_bytes(), 1024).unwrap();
-    let mut small_v2_scr = MtScratch::new_v2(s_cfg, 2).unwrap();
+    let mut small_sync_scr = MtScratch::new_sync(s_cfg, 2).unwrap();
     assert_eq!(
-        s_enc.ingest_batch_mt_with_scratch(&[], 4, &mut small_v2_scr).unwrap_err().code(),
+        s_enc.ingest_batch_mt_with_scratch(&[], 4, &mut small_sync_scr).unwrap_err().code(),
         ocelot_sys::OCELOT_BUFFER_TOO_SMALL
     );
 
-    // 5. Verify 8 additive OCELOT_2.0 streaming / MT-receiver / gated-peel functions
-    assert_eq!(burst_interleave32_frame(2), 9);
-    assert_eq!(schedule_tx_frame(4, 4, true), 0);
-    let v1_cfg = Config::new(Profile::Pair3_21B, 8, 0, 256, 64).unwrap();
-    let mut dec_scr = MtScratch::new_for_decoder(v1_cfg, 2).unwrap();
-    let mut v1_enc = Encoder::new(v1_cfg).unwrap();
-    let mut v1_dec = Decoder::new(v1_cfg).unwrap();
+    // 5. Verify 8 additive OCELOT_1.0 streaming / MT-receiver / gated-peel functions
+    assert_eq!(stream_burst_interleave32_frame(2), 9);
+    assert_eq!(stream_schedule_tx_frame(4, 4, true), 0);
+    let stream_cfg = StreamConfig::new(StreamProfile::Pair3_21B, 8, 0, 256, 64).unwrap();
+    let mut dec_scr = MtScratch::new_stream_decoder(stream_cfg, 2).unwrap();
+    let mut stream_enc = StreamEncoder::new(stream_cfg).unwrap();
+    let mut stream_dec = StreamDecoder::new(stream_cfg).unwrap();
     let mut k16 = Vec::new();
     k16.extend_from_slice(&0x1001u64.to_le_bytes());
     k16.extend_from_slice(&0x2002u64.to_le_bytes());
-    v1_enc.ingest_batch(&k16).unwrap();
-    v1_dec
+    stream_enc.ingest_batch(&k16).unwrap();
+    stream_dec
         .ingest_local_batch_mt_with_scratch(&k16[..8], 2, &mut dec_scr)
         .unwrap();
-    v1_dec.set_peel_gate(250).unwrap();
-    assert!(!v1_dec.has_anchor());
+    stream_dec.set_peel_gate(250).unwrap();
+    assert!(!stream_dec.has_anchor());
     let mut frm_buf = vec![0u8; 4096];
-    let fn_bytes = v1_enc.emit_cells(0, 32, &mut frm_buf).unwrap();
-    v1_dec.ingest_remote_frame(&frm_buf[..fn_bytes]).unwrap();
-    assert!(v1_dec.has_anchor());
-    assert_eq!(v1_dec.contiguous_prefix_cells(), 32);
+    let fn_bytes = stream_enc.emit_cells(0, 32, &mut frm_buf).unwrap();
+    stream_dec.ingest_remote_frame(&frm_buf[..fn_bytes]).unwrap();
+    assert!(stream_dec.has_anchor());
+    assert_eq!(stream_dec.contiguous_prefix_cells(), 32);
     assert_eq!(
-        v1_dec.step_peel_gated(u32::MAX, true).unwrap(),
+        stream_dec.step_peel_gated(u32::MAX, true).unwrap(),
         DecodeProgress::Solved
     );
 }

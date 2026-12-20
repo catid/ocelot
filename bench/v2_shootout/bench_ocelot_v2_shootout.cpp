@@ -826,7 +826,7 @@ static void run_8b_scenario(
     //    Profiles: PAIR3_20B, PAIR3_21B, SINGLETON_13B (+ S3 Escape)
     // -------------------------------------------------------------------------
     struct Oc8Spec {
-        ocelot_profile_t prof;
+        ocelot_stream_profile_t prof;
         uint32_t         extra_flags;
         bool             is_pair3;
         const char*      oc10_name;
@@ -834,9 +834,9 @@ static void run_8b_scenario(
         bool             run_in_10m;
     };
     const Oc8Spec oc_specs[3] = {
-        {OCELOT_PROFILE_PAIR3_20B,     OCELOT_FLAG_PINSKETCH_D32, true,  "OCELOT10_PAIR3_20B",        "T0_CB5_PAIR3_20B",        true},
-        {OCELOT_PROFILE_PAIR3_21B,     OCELOT_FLAG_PINSKETCH_D32, true,  "OCELOT10_PAIR3_21B",        "T0_CB5_PAIR3_21B",        false},
-        {OCELOT_PROFILE_SINGLETON_13B, OCELOT_FLAG_PINSKETCH_D32 | OCELOT_FLAG_S3_ESCAPE,
+        {OCELOT_STREAM_PROFILE_PAIR3_20B,     OCELOT_STREAM_FLAG_PINSKETCH_D32, true,  "OCELOT10_PAIR3_20B",        "T0_CB5_PAIR3_20B",        true},
+        {OCELOT_STREAM_PROFILE_PAIR3_21B,     OCELOT_STREAM_FLAG_PINSKETCH_D32, true,  "OCELOT10_PAIR3_21B",        "T0_CB5_PAIR3_21B",        false},
+        {OCELOT_STREAM_PROFILE_SINGLETON_13B, OCELOT_STREAM_FLAG_PINSKETCH_D32 | OCELOT_STREAM_FLAG_S3_ESCAPE,
                                                                   false, "OCELOT10_SINGLETON_13B_S3", "T0_CB5_SINGLETON_13B_S3", false}
     };
 
@@ -886,14 +886,14 @@ static void run_8b_scenario(
                 generate_dataset8(N, a_rem, b_loc, 0x1000ULL + d * 17ULL + N + sd * 997ULL,
                                   ws.k8_a, ws.k8_b, ws.gt8_rem, ws.gt8_loc, ws.main_arena, ds);
             }
-            ocelot_encoder_t* enc_a = sess.build_8t(ds.keys_a, ds.n_a, ws.oc10_enc_ws, pool, ws.oc10_mt_ws);
-            ocelot_decoder_t* dec_b = sess.build_local_decoder_template(ds.keys_b, ds.n_b, ws.oc10_dec_tmpl);
+            ocelot_stream_encoder_t* enc_a = sess.build_8t(ds.keys_a, ds.n_a, ws.oc10_enc_ws, pool, ws.oc10_mt_ws);
+            ocelot_stream_decoder_t* dec_b = sess.build_local_decoder_template(ds.keys_b, ds.n_b, ws.oc10_dec_tmpl);
 
             // Emit exact 1-RTT OCELOT_1.0 frame for T0 (CB-5) (with automatic +64 cell bump if a rare seed needs it)
             size_t t0_wl = 0;
             uint32_t cur_c = c_1rtt;
             while (true) {
-                V2_CHECK(ocelot_encoder_emit_cells(enc_a, 0u, cur_c, ws.wire_buf2, 8ULL * 1024ULL * 1024ULL, &t0_wl) == OCELOT_OK,
+                V2_CHECK(ocelot_stream_encoder_emit_cells(enc_a, 0u, cur_c, ws.wire_buf2, 8ULL * 1024ULL * 1024ULL, &t0_wl) == OCELOT_OK,
                          "emit_cells T0 failed");
                 ws.main_arena.reset();
                 size_t nr = 0, nl = 0;
@@ -1290,14 +1290,14 @@ static void run_32b_scenario(
     // 1. Baseline OCELOT_1.0 32B Profiles: KEY256_40B (+S3) & KEY256_PAIR3
     // -------------------------------------------------------------------------
     struct Oc32Spec {
-        ocelot_profile_t prof;
+        ocelot_stream_profile_t prof;
         uint32_t         extra_flags;
         const char*      name;
         bool             run_in_10m;
     };
     const Oc32Spec oc32_specs[2] = {
-        {OCELOT_PROFILE_KEY256_40B,   OCELOT_FLAG_S3_ESCAPE, "OCELOT10_KEY256_40B_S3", true},
-        {OCELOT_PROFILE_KEY256_PAIR3, 0u,                    "OCELOT10_KEY256_PAIR3",  false}
+        {OCELOT_STREAM_PROFILE_KEY256_40B,   OCELOT_STREAM_FLAG_S3_ESCAPE, "OCELOT10_KEY256_40B_S3", true},
+        {OCELOT_STREAM_PROFILE_KEY256_PAIR3, 0u,                    "OCELOT10_KEY256_PAIR3",  false}
     };
 
     for (int sp = 0; sp < 2; ++sp) {
@@ -1342,7 +1342,7 @@ static void run_32b_scenario(
                 generate_dataset32(N, a_rem, b_loc, 0x2000ULL + d * 23ULL + N + sd * 997ULL,
                                    ws.k32_a, ws.k32_b, ws.gt32_rem, ws.gt32_loc, ws.main_arena, ds);
             }
-            ocelot_encoder_t* enc_a = sess.build_8t(ds.keys_a, ds.n_a, ws.oc10_enc_ws, pool, ws.oc10_mt_ws);
+            ocelot_stream_encoder_t* enc_a = sess.build_8t(ds.keys_a, ds.n_a, ws.oc10_enc_ws, pool, ws.oc10_mt_ws);
             (void)sess.build_local_decoder_template(ds.keys_b, ds.n_b, ws.oc10_dec_tmpl);
 
             uint32_t reps_seed = std::max<uint32_t>(1u, dec_reps_oc10 / n_seeds);

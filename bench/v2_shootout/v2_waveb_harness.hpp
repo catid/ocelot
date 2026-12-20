@@ -89,7 +89,7 @@ static inline void free_obj64(T* p) noexcept {
  * ============================================================================ */
 static inline bool oc10_sync_zero_oracle_geom(
     const Ocelot10Session& sess,
-    ocelot_encoder_t* enc,
+    ocelot_stream_encoder_t* enc,
     const void* dec_tmpl_arena,
     void* dec_work_arena,
     uint8_t* wire_buf,
@@ -102,7 +102,7 @@ static inline bool oc10_sync_zero_oracle_geom(
     double& out_dec_us) noexcept
 {
     double t0 = now_us();
-    ocelot_decoder_t* dec = Ocelot10Session::rebind_decoder_clone(dec_tmpl_arena, dec_work_arena, sess.dec_ws_bytes);
+    ocelot_stream_decoder_t* dec = Ocelot10Session::rebind_decoder_clone(dec_tmpl_arena, dec_work_arena, sess.dec_ws_bytes);
     out_wire_bytes = 0ULL;
     out_rtts = 0.0;
 
@@ -112,27 +112,27 @@ static inline bool oc10_sync_zero_oracle_geom(
     while (st == OCELOT_NEED_MORE && sent < sess.cfg.max_cells) {
         uint32_t take = std::min<uint32_t>(step, sess.cfg.max_cells - sent);
         size_t wr = 0;
-        ocelot_status_t est = ocelot_encoder_emit_cells(enc, sent, take, wire_buf, sess.max_frame_bytes, &wr);
+        ocelot_status_t est = ocelot_stream_encoder_emit_cells(enc, sent, take, wire_buf, sess.max_frame_bytes, &wr);
         if (est != OCELOT_OK) { out_dec_us = now_us() - t0; return false; }
         if (sent > 0u) out_wire_bytes += 16ULL; // 16B continuation request
         out_wire_bytes += wr;
         out_rtts += 1.0;
 
-        est = ocelot_decoder_ingest_remote_frame(dec, wire_buf, wr);
+        est = ocelot_stream_decoder_ingest_remote_frame(dec, wire_buf, wr);
         if (est != OCELOT_OK) { out_dec_us = now_us() - t0; return false; }
         if (sent == 0u) {
-            st = ocelot_decoder_try_packet0(dec);
-            if (st == OCELOT_NEED_MORE) st = ocelot_decoder_step_peel(dec, UINT32_MAX);
+            st = ocelot_stream_decoder_try_packet0(dec);
+            if (st == OCELOT_NEED_MORE) st = ocelot_stream_decoder_step_peel(dec, UINT32_MAX);
         } else {
-            st = ocelot_decoder_step_peel(dec, UINT32_MAX);
+            st = ocelot_stream_decoder_step_peel(dec, UINT32_MAX);
         }
         sent += take;
         if (st == OCELOT_OK) {
-            if (ocelot_decoder_diff_counts(dec, &out_rem_cnt, &out_loc_cnt) != OCELOT_OK) {
+            if (ocelot_stream_decoder_diff_counts(dec, &out_rem_cnt, &out_loc_cnt) != OCELOT_OK) {
                 out_dec_us = now_us() - t0;
                 return false;
             }
-            if (ocelot_decoder_extract_diff(dec, out_remote, sess.cfg.max_diff, out_local, sess.cfg.max_diff) != OCELOT_OK) {
+            if (ocelot_stream_decoder_extract_diff(dec, out_remote, sess.cfg.max_diff, out_local, sess.cfg.max_diff) != OCELOT_OK) {
                 out_dec_us = now_us() - t0;
                 return false;
             }
@@ -743,8 +743,8 @@ static inline int run_waveb_20k_shootout(const char* csv_path, BumpArena& arena,
 
     // Configure OCELOT_1.0 sessions ONCE with fixed max_diff_cap = 10,000 (ZERO d oracle!)
     Ocelot10Session sess8, sess32;
-    sess8.configure(OCELOT_PROFILE_PAIR3_20B, 8u, 10000u, OCELOT_FLAG_PINSKETCH_D32);
-    sess32.configure(OCELOT_PROFILE_KEY256_PAIR3, 32u, 10000u, 0u);
+    sess8.configure(OCELOT_STREAM_PROFILE_PAIR3_20B, 8u, 10000u, OCELOT_STREAM_FLAG_PINSKETCH_D32);
+    sess32.configure(OCELOT_STREAM_PROFILE_KEY256_PAIR3, 32u, 10000u, 0u);
 
     const size_t arm_sizeof[N_ARMS] = {
         sess8.enc_ws_bytes,
@@ -883,7 +883,7 @@ static inline int run_waveb_20k_shootout(const char* csv_path, BumpArena& arena,
 
             // Arm 0: T0_OCELOT10_PAIR3_20B (honest geometric rateless!)
             {
-                ocelot_encoder_t* e8 = sess8.build_1t(ka8.data(), ka8.size(), oc8_enc);
+                ocelot_stream_encoder_t* e8 = sess8.build_1t(ka8.data(), ka8.size(), oc8_enc);
                 (void)sess8.build_local_decoder_template(kb8.data(), kb8.size(), oc8_dtmpl);
                 size_t nr = 0, nl = 0, wb = 0; double rtts = 0, dus = 0;
                 bool ok = oc10_sync_zero_oracle_geom(sess8, e8, oc8_dtmpl, oc8_dwork, w1.data(),
@@ -967,7 +967,7 @@ static inline int run_waveb_20k_shootout(const char* csv_path, BumpArena& arena,
 
             // Arm 9: T0_OCELOT10_KEY256_PAIR3 (honest geometric rateless!)
             {
-                ocelot_encoder_t* e32 = sess32.build_1t(ka32.data(), ka32.size(), oc8_enc);
+                ocelot_stream_encoder_t* e32 = sess32.build_1t(ka32.data(), ka32.size(), oc8_enc);
                 (void)sess32.build_local_decoder_template(kb32.data(), kb32.size(), oc8_dtmpl);
                 size_t nr = 0, nl = 0, wb = 0; double rtts = 0, dus = 0;
                 bool ok = oc10_sync_zero_oracle_geom(sess32, e32, oc8_dtmpl, oc8_dwork, w1.data(),

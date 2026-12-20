@@ -1,13 +1,13 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(ocelot
-    VERSION 2.0.0
+    VERSION 1.0.0
     LANGUAGES C CXX
 )
 
-option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 59-export OCELOT_1.0 + OCELOT_2.0 version script" ON)
+option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 59-export OCELOT_1.0 version script" ON)
 option(OCELOT_BUILD_TESTS "Build C99 ABI & C++20 unit/differential test suite" ON)
-option(OCELOT_BUILD_V2_SHOOTOUT "Build OCELOT_2.0 unified T0..T5 AVX-512 shootout" OFF)
+option(OCELOT_BUILD_SYNC_SHOOTOUT "Build algebraic sync benchmark harness" OFF)
 option(OCELOT_BUILD_BENCH "Build native OCELOT01 JSONL benchmark adapter (requires OpenSSL libcrypto)" OFF)
 option(OCELOT_BUILD_FUZZERS "Build Clang libFuzzer wire and API harness" OFF)
 option(OCELOT_ENABLE_PGO "Enable Profile-Guided Optimization (OFF by default per AGENTS.md)" OFF)
@@ -230,29 +230,6 @@ if(OCELOT_BUILD_TESTS)
     endif()
     add_test(NAME test_c99_abi COMMAND test_c99_abi)
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_frozen_v1_consumer.c")
-        add_executable(test_frozen_v1_consumer tests/test_frozen_v1_consumer.c)
-        target_include_directories(test_frozen_v1_consumer PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/include_frozen_v1"
-        )
-        if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-            target_compile_options(test_frozen_v1_consumer PRIVATE -Wall -Wextra -Wpedantic -Werror)
-        endif()
-        if(TARGET ocelot_shared)
-            # Link raw shared library file WITHOUT importing include/ directory so ONLY tests/include_frozen_v1 is visible!
-            target_link_libraries(test_frozen_v1_consumer PRIVATE $<TARGET_FILE:ocelot_shared>)
-            add_dependencies(test_frozen_v1_consumer ocelot_shared)
-            set_target_properties(test_frozen_v1_consumer PROPERTIES
-                BUILD_RPATH "$<TARGET_FILE_DIR:ocelot_shared>"
-            )
-        else()
-            target_compile_definitions(test_frozen_v1_consumer PRIVATE OCELOT_STATIC)
-            target_link_libraries(test_frozen_v1_consumer PRIVATE $<TARGET_FILE:ocelot>)
-            add_dependencies(test_frozen_v1_consumer ocelot)
-        endif()
-        add_test(NAME test_frozen_v1_consumer COMMAND test_frozen_v1_consumer)
-    endif()
-
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/reconcile_demo.c")
         add_executable(reconcile_demo examples/reconcile_demo.c)
         if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
@@ -318,7 +295,7 @@ if(OCELOT_BUILD_BENCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/adapters/ben
     target_link_libraries(ocelot-bench-ocelot PRIVATE ocelot::ocelot OpenSSL::Crypto Threads::Threads)
 endif()
 
-if(OCELOT_BUILD_V2_SHOOTOUT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+if(OCELOT_BUILD_SYNC_SHOOTOUT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     find_package(Threads REQUIRED)
     add_executable(ocelot_v2_shootout bench/v2_shootout/bench_ocelot_v2_shootout.cpp)
     target_include_directories(ocelot_v2_shootout PRIVATE

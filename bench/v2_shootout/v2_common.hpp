@@ -354,7 +354,7 @@ struct SpinPool8 {
         while (done_cnt.load(std::memory_order_acquire) != 7u) _mm_pause();
     }
 
-    /* Direct C99 hook for OCELOT_1.0 ocelot_encoder_ingest_batch_mt! */
+    /* Direct C99 hook for OCELOT_1.0 ocelot_stream_encoder_ingest_batch_mt! */
     static void ocelot_c_hook(void* pool_ctx, uint32_t num_threads, ocelot_task_fn_t task_fn, void* task_ctx) noexcept {
         auto* pool = static_cast<SpinPool8*>(pool_ctx);
         pool->run(num_threads, task_fn, task_ctx);
@@ -540,7 +540,7 @@ static_assert(sizeof(V2Anchor32) == 32, "V2Anchor32 == 32B");
 
 static inline void pack_anchor32(const DualVtcAcc& acc, uint8_t dst[32]) noexcept {
     V2Anchor32 hdr{};
-    hdr.magic   = 0x3032434Fu;
+    hdr.magic   = 0x5953434Fu;
     hdr.g32     = acc.g32;
     hdr.count64 = static_cast<uint64_t>(acc.cnt);
     hdr.vtc_lo  = acc.lo;
@@ -738,8 +738,8 @@ struct alignas(64) FeistelPrp64 {
  * 3B. Explicit 48-Byte Authenticated OC20 Wire Protocol Header & Request Frames
  *     Zero-oracle self-describing framing (every wire byte accounted in B/d).
  * ============================================================================ */
-static constexpr uint32_t OC20_MAGIC     = 0x3032434Fu; // "OC20"
-static constexpr uint32_t OC20_REQ_MAGIC = 0x3032524Fu; // "OR20"
+static constexpr uint32_t OC20_MAGIC     = 0x5953434Fu; // "OC20"
+static constexpr uint32_t OC20_REQ_MAGIC = 0x5253434Fu; // "OR20"
 
 enum Oc20Profile : uint8_t {
     OC20_PROF_T0_OCELOT10 = 0u,
@@ -836,7 +836,7 @@ static inline void pack_oc20_header48(
 {
     Oc20Header48 hdr{};
     hdr.magic         = OC20_MAGIC;
-    hdr.version_major = 2u;
+    hdr.version_major = 1u;
     hdr.version_minor = 0u;
     hdr.profile_id    = profile_id;
     hdr.flight_flags  = flight_flags;
@@ -862,7 +862,7 @@ static inline bool unpack_oc20_header48(
     if (!wire_in || wire_len < 48ULL) return false;
     std::memcpy(&out_hdr, wire_in, 48);
     if (out_hdr.magic != OC20_MAGIC) return false;
-    if (out_hdr.version_major != 2u || out_hdr.version_minor != 0u) return false;
+    if (out_hdr.version_major != 1u || out_hdr.version_minor != 0u) return false;
     if (out_hdr.profile_id != expected_profile) return false;
     if (static_cast<size_t>(out_hdr.payload_bytes) + 48ULL != wire_len) return false;
     if (out_hdr.session_tag32 != oc20_header_tag32(prp, out_hdr)) return false;

@@ -36,23 +36,23 @@ func main() {
 		bIDs = append(bIDs, 0xBBBB000000000001+i)
 	}
 
-	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 2048, 512, 512)
-	cfg.Flags = ocelot.FlagPinSketchD32 | ocelot.FlagPRFAES128MMO
+	cfg := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 2048, 512, 512)
+	cfg.Flags = ocelot.StreamFlagPinSketchD32 | ocelot.StreamFlagPRFAES128MMO
 	cfg.SessionID[0] = 0x42
 
-	enc, err := ocelot.NewEncoder(cfg)
+	enc, err := ocelot.NewStreamEncoder(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer enc.Close()
 
-	dec, err := ocelot.NewDecoder(cfg)
+	dec, err := ocelot.NewStreamDecoder(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer dec.Close()
 
-	scratch, err := ocelot.NewMtScratch(cfg, 4)
+	scratch, err := ocelot.NewStreamMtScratch(cfg, 4)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	pkt0Cap, err := ocelot.FrameBytesBound(cfg.Profile, cfg.Flags, 0, ocelot.Packet0Cells)
+	pkt0Cap, err := ocelot.StreamFrameBytesBound(cfg.Profile, cfg.Flags, 0, ocelot.StreamPacket0Cells)
 	if err != nil {
 		log.Fatal(err)
 	}

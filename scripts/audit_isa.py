@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Strict Per-TU 7-ISA Isolation, Pure-Binary GFNI, ARM64 NEON/PMULL, WASM SIMD128,
-.su Stack Ceiling, -fno-lto, Hooks-OFF, Linked-ELF & Frozen 59-Symbol OCELOT_1.0 + OCELOT_2.0 ABI Auditor."""
+.su Stack Ceiling, -fno-lto, Hooks-OFF, Linked-ELF & Frozen 59-Symbol OCELOT_1.0 ABI Auditor."""
 
 from __future__ import annotations
 
@@ -19,97 +19,81 @@ from pathlib import Path
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 # ============================================================================
-# 1. Frozen 31-Symbol OCELOT_1.0 + 28-Symbol OCELOT_2.0 C99 ABI Manifest (59 Total)
+# 1. Unified 59-Symbol OCELOT_1.0 C99 ABI Manifest
 # ============================================================================
 
 EXPECTED_ELF_VERSION_NODE = "OCELOT_1.0"
-EXPECTED_ELF_V2_VERSION_NODE = "OCELOT_2.0"
-EXPECTED_ELF_VERSION_NODES: Tuple[str, ...] = (EXPECTED_ELF_VERSION_NODE, EXPECTED_ELF_V2_VERSION_NODE)
+EXPECTED_ELF_VERSION_NODES: Tuple[str, ...] = (EXPECTED_ELF_VERSION_NODE,)
 
 FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = frozenset({
-    # Version, Diagnostics & Config (5)
+    "ocelot_active_isa",
     "ocelot_api_version",
     "ocelot_status_string",
-    "ocelot_active_isa",
-    "ocelot_config_init",
-    "ocelot_recommended_max_diff",
-    # Checked Workspace Sizing (5)
+    "ocelot_stream_burst_interleave32_frame",
+    "ocelot_stream_config_init",
+    "ocelot_stream_decoder_contiguous_prefix_cells",
+    "ocelot_stream_decoder_diff_counts",
+    "ocelot_stream_decoder_extract_diff",
+    "ocelot_stream_decoder_has_anchor",
+    "ocelot_stream_decoder_ingest_local_batch",
+    "ocelot_stream_decoder_ingest_local_batch_mt",
+    "ocelot_stream_decoder_ingest_remote_frame",
+    "ocelot_stream_decoder_init",
+    "ocelot_stream_decoder_mt_scratch_bytes",
+    "ocelot_stream_decoder_reset",
+    "ocelot_stream_decoder_set_peel_gate",
+    "ocelot_stream_decoder_step_peel",
+    "ocelot_stream_decoder_step_peel_gated",
+    "ocelot_stream_decoder_try_packet0",
+    "ocelot_stream_decoder_try_s3_escape",
+    "ocelot_stream_decoder_workspace_bytes",
+    "ocelot_stream_encoder_add_key",
+    "ocelot_stream_encoder_emit_cells",
+    "ocelot_stream_encoder_emit_packet0",
+    "ocelot_stream_encoder_ingest_batch",
+    "ocelot_stream_encoder_ingest_batch_mt",
+    "ocelot_stream_encoder_init",
+    "ocelot_stream_encoder_merge_partial",
+    "ocelot_stream_encoder_mt_scratch_bytes",
+    "ocelot_stream_encoder_remove_key",
+    "ocelot_stream_encoder_reset",
+    "ocelot_stream_encoder_workspace_bytes",
+    "ocelot_stream_frame_bytes_bound",
+    "ocelot_stream_pinsketch_workspace_bytes",
+    "ocelot_stream_recommended_max_diff",
+    "ocelot_stream_schedule_tx_frame",
+    "ocelot_stream_wire_header_decode",
+    "ocelot_stream_wire_header_encode",
+    "ocelot_sync_config_init",
+    "ocelot_sync_decoder_diff_counts",
+    "ocelot_sync_decoder_extract_diff",
+    "ocelot_sync_decoder_ingest_local_batch",
+    "ocelot_sync_decoder_init",
+    "ocelot_sync_decoder_process_frame",
+    "ocelot_sync_decoder_reset",
+    "ocelot_sync_decoder_set_lookup",
+    "ocelot_sync_decoder_workspace_bytes",
+    "ocelot_sync_encoder_emit_flight1",
+    "ocelot_sync_encoder_ingest_batch",
+    "ocelot_sync_encoder_ingest_batch_mt",
+    "ocelot_sync_encoder_init",
+    "ocelot_sync_encoder_merge_partial",
+    "ocelot_sync_encoder_mt_scratch_bytes",
+    "ocelot_sync_encoder_reset",
+    "ocelot_sync_encoder_respond",
+    "ocelot_sync_encoder_workspace_bytes",
+    "ocelot_sync_frame_bytes_bound",
+    "ocelot_sync_wire_header_decode",
     "ocelot_workspace_alignment",
-    "ocelot_encoder_workspace_bytes",
-    "ocelot_encoder_mt_scratch_bytes",
-    "ocelot_decoder_workspace_bytes",
-    "ocelot_pinsketch_workspace_bytes",
-    # Encoder Lifecycle, Live Maintenance & MT Slab Build (9)
-    "ocelot_encoder_init",
-    "ocelot_encoder_reset",
-    "ocelot_encoder_ingest_batch",
-    "ocelot_encoder_ingest_batch_mt",
-    "ocelot_encoder_add_key",
-    "ocelot_encoder_remove_key",
-    "ocelot_encoder_merge_partial",
-    "ocelot_encoder_emit_cells",
-    "ocelot_encoder_emit_packet0",
-    # Streaming Resumable Decoder & VTC Extraction (9)
-    "ocelot_decoder_init",
-    "ocelot_decoder_reset",
-    "ocelot_decoder_ingest_local_batch",
-    "ocelot_decoder_ingest_remote_frame",
-    "ocelot_decoder_try_packet0",
-    "ocelot_decoder_step_peel",
-    "ocelot_decoder_try_s3_escape",
-    "ocelot_decoder_diff_counts",
-    "ocelot_decoder_extract_diff",
-    # Wire Framing & Bounds (3)
-    "ocelot_wire_header_encode",
-    "ocelot_wire_header_decode",
-    "ocelot_frame_bytes_bound",
 })
 
-FROZEN_OCELOT_2_0_EXPORTS: FrozenSet[str] = frozenset({
-    # OCELOT_2.0 Config & Arena Sizing (5)
-    "ocelot_v2_config_init",
-    "ocelot_v2_encoder_workspace_bytes",
-    "ocelot_v2_encoder_mt_scratch_bytes",
-    "ocelot_v2_decoder_workspace_bytes",
-    "ocelot_v2_frame_bytes_bound",
-    # OCELOT_2.0 Encoder & 2-Flight Responder (7)
-    "ocelot_v2_encoder_init",
-    "ocelot_v2_encoder_reset",
-    "ocelot_v2_encoder_ingest_batch",
-    "ocelot_v2_encoder_ingest_batch_mt",
-    "ocelot_v2_encoder_merge_partial",
-    "ocelot_v2_encoder_emit_flight1",
-    "ocelot_v2_encoder_respond",
-    # OCELOT_2.0 Decoder, Cold-DB Lookup & Wire Header (8)
-    "ocelot_v2_decoder_init",
-    "ocelot_v2_decoder_reset",
-    "ocelot_v2_decoder_set_lookup",
-    "ocelot_v2_decoder_ingest_local_batch",
-    "ocelot_v2_decoder_process_frame",
-    "ocelot_v2_decoder_diff_counts",
-    "ocelot_v2_decoder_extract_diff",
-    "ocelot_v2_wire_header_decode",
-    # OCELOT_2.0 Additive Stateless MT Receiver, Burst Interleave & Contiguous Peel Gate (8)
-    "ocelot_burst_interleave32_frame",
-    "ocelot_schedule_tx_frame",
-    "ocelot_decoder_has_anchor",
-    "ocelot_decoder_contiguous_prefix_cells",
-    "ocelot_decoder_mt_scratch_bytes",
-    "ocelot_decoder_ingest_local_batch_mt",
-    "ocelot_decoder_set_peel_gate",
-    "ocelot_decoder_step_peel_gated",
-})
-
-FROZEN_ALL_OCELOT_EXPORTS: FrozenSet[str] = FROZEN_OCELOT_1_0_EXPORTS | FROZEN_OCELOT_2_0_EXPORTS
+FROZEN_ALL_OCELOT_EXPORTS: FrozenSet[str] = FROZEN_OCELOT_1_0_EXPORTS
 EXPECTED_SYMBOL_VERSIONS: Dict[str, str] = {
-    **{s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_1_0_EXPORTS},
-    **{s: EXPECTED_ELF_V2_VERSION_NODE for s in FROZEN_OCELOT_2_0_EXPORTS},
+    s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_1_0_EXPORTS
 }
 
-if len(FROZEN_OCELOT_1_0_EXPORTS) != 31:
+if len(FROZEN_OCELOT_1_0_EXPORTS) != 59 or len(FROZEN_ALL_OCELOT_EXPORTS) != 59:
     raise RuntimeError(f"Corrupted FROZEN_OCELOT_1_0_EXPORTS count: {len(FROZEN_OCELOT_1_0_EXPORTS)}")
-if len(FROZEN_OCELOT_2_0_EXPORTS) != 28 or len(FROZEN_ALL_OCELOT_EXPORTS) != 59:
-    raise RuntimeError(f"Corrupted FROZEN_OCELOT_2_0_EXPORTS count: {len(FROZEN_OCELOT_2_0_EXPORTS)}")
 
 # ============================================================================
 # 2. Per-ISA Disassembly Patterns (x86-64, ARM64 v8.0 & PMULL, WASM SIMD128)
@@ -2956,9 +2940,10 @@ def parse_expected_map_versioned_symbols(map_path: Path) -> Tuple[Dict[str, Set[
     errors: List[str] = []
     text = map_path.read_text(encoding="utf-8")
     by_ver: Dict[str, Set[str]] = {}
+    if re.search(r"\bOCELOT_2\.0\b", text):
+        errors.append(f"{map_path}: forbidden legacy OCELOT_2.0 block (single OCELOT_1.0 ABI required)")
     for vnode, tail_re in (
         (EXPECTED_ELF_VERSION_NODE, r"OCELOT_1\.0\s*\{([^}]*)\}\s*;"),
-        (EXPECTED_ELF_V2_VERSION_NODE, r"OCELOT_2\.0\s*\{([^}]*)\}\s*OCELOT_1\.0\s*;"),
     ):
         blk_m = re.search(tail_re, text, re.S)
         if not blk_m:
@@ -3104,12 +3089,9 @@ def parse_shared_readelf(
             )
     if len(set(ver_idx_by_node.values())) != len(ver_idx_by_node):
         version_errors.append(f"colliding '.gnu.version_d' indices across version nodes: {ver_idx_by_node}")
-    v2_parents = verdef_parents.get(EXPECTED_ELF_V2_VERSION_NODE, [])
-    if EXPECTED_ELF_VERSION_NODE not in v2_parents:
-        version_errors.append(
-            f"'{EXPECTED_ELF_V2_VERSION_NODE}' must inherit parent '{EXPECTED_ELF_VERSION_NODE}' "
-            f"in '.gnu.version_d' (found parents={v2_parents})"
-        )
+    extra_vnodes = [nm for nm, entries in verdefs.items() if nm != EXPECTED_ELF_VERSION_NODE and any(fl != "BASE" for _, fl in entries)]
+    if extra_vnodes:
+        version_errors.append(f"unexpected extra ELF version definition nodes: {extra_vnodes}")
     base_sonames = [nm for nm, entries in verdefs.items() if any(fl == "BASE" for _, fl in entries)]
     if base_sonames and "libocelot.so.1" not in base_sonames:
         version_errors.append(f"BASE '.gnu.version_d' entry must be 'libocelot.so.1' (found {base_sonames})")
@@ -3221,18 +3203,11 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
             f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - got1)}, "
             f"extra={sorted(got1 - FROZEN_OCELOT_1_0_EXPORTS)}"
         )
-    if by_ver.get(EXPECTED_ELF_V2_VERSION_NODE) != FROZEN_OCELOT_2_0_EXPORTS:
-        got2 = by_ver.get(EXPECTED_ELF_V2_VERSION_NODE, set())
-        errors.append(
-            f"{map_path}: OCELOT_2.0 manifest drift vs frozen 28-symbol ABI! "
-            f"missing={sorted(FROZEN_OCELOT_2_0_EXPORTS - got2)}, "
-            f"extra={sorted(got2 - FROZEN_OCELOT_2_0_EXPORTS)}"
-        )
 
     hdr_syms = parse_header_c_exports(hdr_path)
     if hdr_syms != FROZEN_ALL_OCELOT_EXPORTS:
         errors.append(
-            f"{hdr_path}: header drift vs frozen 59-symbol (31 OCELOT_1.0 + 28 OCELOT_2.0) ABI! "
+            f"{hdr_path}: header drift vs frozen 59-symbol (59 OCELOT_1.0) ABI! "
             f"missing={sorted(FROZEN_ALL_OCELOT_EXPORTS - hdr_syms)}, "
             f"extra={sorted(hdr_syms - FROZEN_ALL_OCELOT_EXPORTS)}"
         )
@@ -3427,13 +3402,6 @@ def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
         return [f"{build_dir}: 'nm' tool not found for --check-consumer-imports"]
 
     specs = (
-        (
-            "test_frozen_v1_consumer",
-            list(build_dir.glob("CMakeFiles/test_frozen_v1_consumer.dir/**/test_frozen_v1_consumer.c.o")),
-            build_dir / "test_frozen_v1_consumer",
-            FROZEN_OCELOT_1_0_EXPORTS,
-            exp_v1_vers,
-        ),
         (
             "test_c99_abi",
             list(build_dir.glob("CMakeFiles/test_c99_abi.dir/**/test_c99_abi.c.o")),
@@ -3761,7 +3729,7 @@ def audit_linked_macho(
             f"{path.name} <{sym}>", ops, asm, allow_crypto_pmull_aes=tier == "NEON_PMULL",
             forbid_all_simd=tier in ("BASELINE", "SCALAR"),
         ))
-    if not matched and not library and path.name in ("test_c99_abi", "test_frozen_v1_consumer"):
+    if not matched and not library and path.name == "test_c99_abi":
         nm = pick_tool("llvm-nm-20", "llvm-nm", "nm")
         imports = subprocess.check_output([nm, "-u", str(path)], text=True)
         if "_ocelot_api_version" in imports.split() and parse_disassembly_text(dis)[0]:
@@ -4347,18 +4315,13 @@ def run_selftest() -> None:
     expect(bool(parse_su_text("dyn_unb.su", "src/a.cpp:10:1:void f()\t128\tdynamic,unbounded\n", 12288)), "dynamic,unbounded .su not caught")
     expect(bool(parse_su_text("empty.su", "   \n\n", 12288)), "empty .su not caught")
 
-    # 6. Frozen 59-export (31 @@OCELOT_1.0 + 28 @@OCELOT_2.0) ELF readelf + Mach-O + ocelot.map fixtures
-    sorted_31 = sorted(FROZEN_OCELOT_1_0_EXPORTS)
-    sorted_28 = sorted(FROZEN_OCELOT_2_0_EXPORTS)
+    # 6. Unified 59-export @@OCELOT_1.0 ELF readelf + Mach-O + ocelot.map fixtures
     sorted_59 = sorted(FROZEN_ALL_OCELOT_EXPORTS)
     dynsym_lines = ["   0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND "]
     versym_entries = ["0 (*local*)"]
-    for idx, s in enumerate(sorted_31, start=1):
+    for idx, s in enumerate(sorted_59, start=1):
         dynsym_lines.append(f"   {idx}: 0000000000001000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_1.0")
         versym_entries.append("2 (OCELOT_1.0)")
-    for idx, s in enumerate(sorted_28, start=len(sorted_31) + 1):
-        dynsym_lines.append(f"   {idx}: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_2.0")
-        versym_entries.append("3 (OCELOT_2.0)")
     ver_lines = [
         "Version symbols section '.gnu.version' contains 60 entries:",
         " Addr: 0x0000000000000500  Offset: 0x000500  Link: 4 (.dynsym)",
@@ -4366,27 +4329,25 @@ def run_selftest() -> None:
     for off in range(0, len(versym_entries), 4):
         ver_lines.append(f"  {off:03x}:   " + "   ".join(versym_entries[off:off + 4]))
     ver_lines.extend([
-        "Version definition section '.gnu.version_d' contains 3 entries:",
+        "Version definition section '.gnu.version_d' contains 2 entries:",
         "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: libocelot.so.1",
         "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: OCELOT_1.0",
-        "  0x0038: Rev: 1  Flags: none  Index: 3  Cnt: 2  Name: OCELOT_2.0",
-        "  0x0054: Parent 1: OCELOT_1.0",
     ])
     got, non_oc, bad_u, ok_vd, v_errs = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(ver_lines))
     expect(got == FROZEN_ALL_OCELOT_EXPORTS and not non_oc and not bad_u and ok_vd and not v_errs,
            f"valid 59-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
 
-    # Cross-version symbol tag drift (ocelot_v2_* tagged @@OCELOT_1.0) must fail
+    # Wrong version symbol tag (@@OCELOT_2.0 on OCELOT_1.0 symbol) must fail
     wrong_ver_dynsym = list(dynsym_lines)
-    wrong_ver_dynsym[-1] = f"   59: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {sorted_28[-1]}@@OCELOT_1.0"
+    wrong_ver_dynsym[-1] = f"   59: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {sorted_59[-1]}@@OCELOT_2.0"
     _, non_oc_wv, _, _, _ = parse_shared_readelf("\n".join(wrong_ver_dynsym), "\n".join(ver_lines))
-    expect(bool(non_oc_wv), "cross-version @@OCELOT_1.0 tag on OCELOT_2.0 symbol was not rejected")
+    expect(bool(non_oc_wv), "wrong @@OCELOT_2.0 tag on OCELOT_1.0 symbol was not rejected")
 
-    # Missing OCELOT_2.0 -> Parent 1: OCELOT_1.0 inheritance must fail (R1-P2-06)
-    no_parent_ver_lines = [ln for ln in ver_lines if "Parent 1: OCELOT_1.0" not in ln]
-    _, _, _, ok_vd_np, v_errs_np = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(no_parent_ver_lines))
-    expect(not ok_vd_np and any("inherit parent" in e for e in v_errs_np),
-           f"missing OCELOT_2.0 -> OCELOT_1.0 parent inheritance not rejected: {v_errs_np}")
+    # Unexpected extra ELF version node in .gnu.version_d must fail
+    extra_ver_lines = list(ver_lines) + ["  0x0038: Rev: 1  Flags: none  Index: 3  Cnt: 1  Name: OCELOT_2.0"]
+    _, _, _, ok_vd_ex, v_errs_ex = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(extra_ver_lines))
+    expect(not ok_vd_ex and any("unexpected extra ELF version" in e for e in v_errs_ex),
+           f"unexpected OCELOT_2.0 version definition node not rejected: {v_errs_ex}")
 
     # Multi-function ARM64 Q-spill reporting must report ALL hits with function names (R1-P1-15)
     multi_q_arm = (
@@ -4921,19 +4882,17 @@ def run_selftest() -> None:
         expect(len(sp_s4) == 4, f"R5-P1-03 ({tag_arm}): expected 4 Q-spills, got {len(sp_s4)}: {sp_s4}")
 
     # 10m. R5-P2-02: Consumer ABI import-set & ELF version-tag parser negative self-tests!
-    v1_list = sorted(FROZEN_OCELOT_1_0_EXPORTS)
-    v2_list = sorted(FROZEN_OCELOT_2_0_EXPORTS)
     all_list = sorted(FROZEN_ALL_OCELOT_EXPORTS)
-    mut_v1_nm = "\n".join(f"                 U {s}" for s in (v1_list[:-1] + [v2_list[0]])) + "\n"
-    got_m1, bad_m1 = parse_consumer_obj_nm_undef(mut_v1_nm)
-    expect(not bad_m1 and got_m1 != FROZEN_OCELOT_1_0_EXPORTS, "R5-P2-02: v1->v2 31-symbol exchange not caught on object nm")
-    mut_v1_dyn = "\n".join(
-        f"    {i+1}: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND {s}@{EXPECTED_SYMBOL_VERSIONS[s]} (2)"
-        for i, s in enumerate(v1_list[:-1] + [v2_list[0]])
+    mut_sub_nm = "\n".join(f"                 U {s}" for s in (all_list[:-1] + ["ocelot_extra_fake"])) + "\n"
+    got_m1, bad_m1 = parse_consumer_obj_nm_undef(mut_sub_nm)
+    expect(not bad_m1 and got_m1 != FROZEN_ALL_OCELOT_EXPORTS, "R5-P2-02: 59-symbol substitution not caught on object nm")
+    mut_sub_dyn = "\n".join(
+        f"    {i+1}: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND {s}@OCELOT_1.0 (2)"
+        for i, s in enumerate(all_list[:-1] + ["ocelot_extra_fake"])
     )
-    got_d1, bad_d1 = parse_consumer_elf_dynsym_imports(mut_v1_dyn)
-    expect(not bad_d1 and got_d1 != {s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_1_0_EXPORTS},
-           "R5-P2-02: v1->v2 31-symbol exchange not caught on linked ELF dynsyms")
+    got_d1, bad_d1 = parse_consumer_elf_dynsym_imports(mut_sub_dyn)
+    expect(not bad_d1 and got_d1 != EXPECTED_SYMBOL_VERSIONS,
+           "R5-P2-02: 59-symbol substitution not caught on linked ELF dynsyms")
     mut_59_nm = "\n".join(f"                 U {s}" for s in all_list[:-1]) + "\n                 w ocelot_optional\n"
     got_m2, bad_m2 = parse_consumer_obj_nm_undef(mut_59_nm)
     expect(bool(bad_m2) and got_m2 != FROZEN_ALL_OCELOT_EXPORTS, "R5-P2-02: 58+weak ocelot_optional not caught on object nm")
@@ -5162,7 +5121,7 @@ def run_selftest() -> None:
 
     # 10q. R7-P1-05, R7-P2-01 & R7-P2-02: Mach-O import parsing (`nm -m` & 1-col `nm -u`), format-specific
     # shell-substitution diagnostics on BOTH ELF and Mach-O, and shared-object vs PIE executable role validation!
-    for exp_syms in (FROZEN_OCELOT_1_0_EXPORTS, FROZEN_ALL_OCELOT_EXPORTS):
+    for exp_syms in (FROZEN_ALL_OCELOT_EXPORTS,):
         s_list = sorted(exp_syms)
         bare_u = "\n".join(f"_{s}" for s in s_list) + "\n"
         got_bu, bad_bu = parse_consumer_obj_nm_undef(bare_u)
@@ -5210,7 +5169,7 @@ def run_selftest() -> None:
         td_mo_sub.mkdir()
         (td_elf_sub / "libocelot.so").write_bytes(so_zero_entry.read_bytes())
         (td_mo_sub / "libocelot.dylib").write_bytes(struct.pack("<IIII", 0xFEEDFACF, 0x0100000C, 0, 6))
-        for cname in ("test_frozen_v1_consumer", "test_c99_abi"):
+        for cname in ("test_c99_abi",):
             sh_e = td_elf_sub / cname
             sh_e.write_text("#!/bin/sh\nexit 0\n")
             sh_e.chmod(0o755)
@@ -5221,28 +5180,24 @@ def run_selftest() -> None:
         errs_elf_sh = audit_consumer_abi_imports(td_elf_sub, repo_root_st)
         errs_mo_sh = audit_consumer_abi_imports(td_mo_sub, repo_root_st)
         expect(
-            any("test_frozen_v1_consumer" in e and "non-ELF" in e for e in errs_elf_sh)
-            and any("test_c99_abi" in e and "non-ELF" in e for e in errs_elf_sh),
+            any("test_c99_abi" in e and "non-ELF" in e for e in errs_elf_sh),
             f"R7-P1-05 (ELF shell substitution): expected non-ELF diagnostic on both consumers: {errs_elf_sh}",
         )
         expect(
-            any("test_frozen_v1_consumer" in e and "expected linked Mach-O consumer executable" in e for e in errs_mo_sh)
-            and any("test_c99_abi" in e and "expected linked Mach-O consumer executable" in e for e in errs_mo_sh),
+            any("test_c99_abi" in e and "expected linked Mach-O consumer executable" in e for e in errs_mo_sh),
             f"R7-P1-05 (Mach-O shell substitution): expected Mach-O executable diagnostic on both consumers: {errs_mo_sh}",
         )
-        for cname in ("test_frozen_v1_consumer", "test_c99_abi"):
+        for cname in ("test_c99_abi",):
             (td_elf_sub / cname).write_bytes(so_zero_entry.read_bytes())
             (td_mo_sub / cname).write_bytes(struct.pack("<IIII", 0xFEEDFACF, 0x0100000C, 0, 6))
         errs_elf_so_sub = audit_consumer_abi_imports(td_elf_sub, repo_root_st)
         errs_mo_dylib = audit_consumer_abi_imports(td_mo_sub, repo_root_st)
         expect(
-            any("test_frozen_v1_consumer" in e and "expected linked ELF consumer executable" in e for e in errs_elf_so_sub)
-            and any("test_c99_abi" in e and "expected linked ELF consumer executable" in e for e in errs_elf_so_sub),
+            any("test_c99_abi" in e and "expected linked ELF consumer executable" in e for e in errs_elf_so_sub),
             f"R7-P2-02 (ELF zero-entry shared-object consumer substitute): not rejected: {errs_elf_so_sub}",
         )
         expect(
-            any("test_frozen_v1_consumer" in e and "expected linked Mach-O consumer executable" in e for e in errs_mo_dylib)
-            and any("test_c99_abi" in e and "expected linked Mach-O consumer executable" in e for e in errs_mo_dylib),
+            any("test_c99_abi" in e and "expected linked Mach-O consumer executable" in e for e in errs_mo_dylib),
             f"R7-P2-02 (Mach-O MH_DYLIB consumer substitute): not rejected: {errs_mo_dylib}",
         )
 
@@ -5263,7 +5218,6 @@ def run_selftest() -> None:
                     check=True,
                 )
                 for cname, syms in (
-                    ("test_frozen_v1_consumer", sorted(FROZEN_OCELOT_1_0_EXPORTS)),
                     ("test_c99_abi", sorted(FROZEN_ALL_OCELOT_EXPORTS)),
                 ):
                     odir = trm / f"CMakeFiles/{cname}.dir/tests"
@@ -5298,7 +5252,6 @@ def run_selftest() -> None:
             td_cp = Path(td_cons)
             host_is_macho = False
             for cname, syms in (
-                ("test_frozen_v1_consumer", sorted(FROZEN_OCELOT_1_0_EXPORTS)),
                 ("test_c99_abi", sorted(FROZEN_ALL_OCELOT_EXPORTS)),
             ):
                 odir = td_cp / f"CMakeFiles/{cname}.dir/tests"
@@ -5321,8 +5274,7 @@ def run_selftest() -> None:
                 f"R7-P2-01: host consumer .c.o 31/59 import parsing failed: {cons_errs}",
             )
             expect(
-                any("test_frozen_v1_consumer" in e and exp_host_diag in e for e in cons_errs)
-                and any("test_c99_abi" in e and exp_host_diag in e for e in cons_errs),
+                any("test_c99_abi" in e and exp_host_diag in e for e in cons_errs),
                 f"R7-P1-05: host shell-substituted consumer executables not both rejected with {exp_host_diag!r}: {cons_errs}",
             )
 
@@ -6276,7 +6228,7 @@ def run_selftest() -> None:
 
     # 10s. R8-P2-01..03 & R9-P1-05: Mach-O canonical underscore & `@alt` rejection, static PIE (`DF_1_PIE`) recognition,
     # and architecture- & format-aware `(resolved_path, is_so)` deduplication on BOTH ELF and Mach-O!
-    for exp_syms in (FROZEN_OCELOT_1_0_EXPORTS, FROZEN_ALL_OCELOT_EXPORTS):
+    for exp_syms in (FROZEN_ALL_OCELOT_EXPORTS,):
         s_rest = [s for s in sorted(exp_syms) if s != "ocelot_api_version"]
         for bad_rep in ("ocelot_api_version", "_ocelot_api_version@alt"):
             bare_mut = "\n".join([f"_{s}" for s in s_rest] + [bad_rep]) + "\n"
@@ -6440,7 +6392,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             "PASS: audit_isa.py 7-ISA (x86-64/ARMv8.0-A/ARM64-PMULL/WASM-SIMD128), EVEX/VEX/opmask, "
             "ZMM/Q-spill, GFNI isolation, .su stack ceiling, linked-ELF, @rsp/-march=native & "
-            "frozen 59-export (31 OCELOT_1.0 + 28 OCELOT_2.0) ELF/Mach-O ABI self-tests passed."
+            "frozen 59-export (59 OCELOT_1.0) ELF/Mach-O ABI self-tests passed."
         )
         return 0
 
@@ -6638,7 +6590,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if so_path and is_arm64_macho(so_path):
             parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_ALL_OCELOT_EXPORTS)} Mach-O exports)")
         else:
-            parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_ALL_OCELOT_EXPORTS)} exports: 31 @@OCELOT_1.0 + {len(FROZEN_OCELOT_2_0_EXPORTS)} @@OCELOT_2.0)")
+            parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_ALL_OCELOT_EXPORTS)} @@OCELOT_1.0 exports)")
     if verified_macho:
         parts.append(f"linked Mach-O per-symbol ISA verified ({verified_macho} binaries)")
     if verified_linked > 0:

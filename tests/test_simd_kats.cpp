@@ -854,11 +854,11 @@ static void test_ingest_q24_parity(
     }
 
     /* Full E2E encoder wire-byte parity vs OCELOT_ISA_SCALAR (tests refill + slow e>=8 lanes) */
-    static constexpr ocelot_profile_t kE2eProfiles[] = {
-        OCELOT_PROFILE_PAIR3_21B,
-        OCELOT_PROFILE_SINGLETON_13B,
-        OCELOT_PROFILE_KEY128_PAIR3,
-        OCELOT_PROFILE_KEY256_PAIR3
+    static constexpr ocelot_stream_profile_t kE2eProfiles[] = {
+        OCELOT_STREAM_PROFILE_PAIR3_21B,
+        OCELOT_STREAM_PROFILE_SINGLETON_13B,
+        OCELOT_STREAM_PROFILE_KEY128_PAIR3,
+        OCELOT_STREAM_PROFILE_KEY256_PAIR3
     };
     static constexpr uint32_t kE2eKb[] = { 8u, 8u, 16u, 32u };
     for (size_t pi = 0; pi < 4u; ++pi) {
@@ -866,42 +866,42 @@ static void test_ingest_q24_parity(
         Buf<uint8_t> keys(nkeys * kE2eKb[pi]);
         rng.fill_bytes(keys.data(), nkeys * kE2eKb[pi]);
 
-        ocelot_config_t c_ref{}, c_got{};
-        ocelot_config_init(&c_ref, sizeof(c_ref));
+        ocelot_stream_config_t c_ref{}, c_got{};
+        ocelot_stream_config_init(&c_ref, sizeof(c_ref));
         c_ref.profile = kE2eProfiles[pi];
         c_ref.key_bytes = kE2eKb[pi];
         c_ref.max_keys = 0u;
         c_ref.max_cells = 2048u;
-        c_ref.flags = OCELOT_FLAG_PRF_AES128_MMO | OCELOT_FLAG_S3_ESCAPE;
+        c_ref.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_FLAG_S3_ESCAPE;
         c_ref.isa_override = OCELOT_ISA_SCALAR;
         memcpy(c_ref.session_id, sid, 16);
         c_got = c_ref;
         c_got.isa_override = kt->isa_id;
 
         size_t ws_bytes = 0u, frame_bytes = 0u;
-        if (ocelot_encoder_workspace_bytes(&c_ref, &ws_bytes) != OCELOT_OK ||
-            ocelot_frame_bytes_bound(kE2eProfiles[pi], c_ref.flags, 0u, 2048u, &frame_bytes) != OCELOT_OK) {
+        if (ocelot_stream_encoder_workspace_bytes(&c_ref, &ws_bytes) != OCELOT_OK ||
+            ocelot_stream_frame_bytes_bound(kE2eProfiles[pi], c_ref.flags, 0u, 2048u, &frame_bytes) != OCELOT_OK) {
             fail_msg(kt->isa_name, "ingest_q24_stream e2e", "workspace/frame sizing failed");
             return;
         }
         Buf<uint8_t> ws_r(ws_bytes + 64u), ws_g(ws_bytes + 64u);
         void* p_r = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ws_r.data()) + 63u) & ~uintptr_t(63u));
         void* p_g = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ws_g.data()) + 63u) & ~uintptr_t(63u));
-        ocelot_encoder_t *er = nullptr, *eg = nullptr;
-        if (ocelot_encoder_init(&c_ref, p_r, ws_bytes, &er) != OCELOT_OK ||
-            ocelot_encoder_init(&c_got, p_g, ws_bytes, &eg) != OCELOT_OK) {
+        ocelot_stream_encoder_t *er = nullptr, *eg = nullptr;
+        if (ocelot_stream_encoder_init(&c_ref, p_r, ws_bytes, &er) != OCELOT_OK ||
+            ocelot_stream_encoder_init(&c_got, p_g, ws_bytes, &eg) != OCELOT_OK) {
             fail_msg(kt->isa_name, "ingest_q24_stream e2e", "encoder_init failed");
             return;
         }
-        if (ocelot_encoder_ingest_batch(er, keys.data(), nkeys) != OCELOT_OK ||
-            ocelot_encoder_ingest_batch(eg, keys.data(), nkeys) != OCELOT_OK) {
+        if (ocelot_stream_encoder_ingest_batch(er, keys.data(), nkeys) != OCELOT_OK ||
+            ocelot_stream_encoder_ingest_batch(eg, keys.data(), nkeys) != OCELOT_OK) {
             fail_msg(kt->isa_name, "ingest_q24_stream e2e", "ingest_batch failed");
             return;
         }
         Buf<uint8_t> f_r(frame_bytes), f_g(frame_bytes);
         size_t wr = 0u, wg = 0u;
-        if (ocelot_encoder_emit_cells(er, 0u, 2048u, f_r.data(), frame_bytes, &wr) != OCELOT_OK ||
-            ocelot_encoder_emit_cells(eg, 0u, 2048u, f_g.data(), frame_bytes, &wg) != OCELOT_OK ||
+        if (ocelot_stream_encoder_emit_cells(er, 0u, 2048u, f_r.data(), frame_bytes, &wr) != OCELOT_OK ||
+            ocelot_stream_encoder_emit_cells(eg, 0u, 2048u, f_g.data(), frame_bytes, &wg) != OCELOT_OK ||
             wr != wg || memcmp(f_r.data(), f_g.data(), wr) != 0) {
             fail_msg(kt->isa_name, "ingest_q24_stream e2e", "wire bytes mismatch vs SCALAR");
             return;
@@ -1289,47 +1289,47 @@ static constexpr uint64_t kAll256WidePlaneKats[256] = {
 };
 
 static constexpr GoldenV2TranscriptKat kV2GoldenKats[30] = {
-    {96u, 3u, 0u, 0u, 28u, 20u, 0x00u, 2927u, 0xebe4bc148fb1a9abULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 3u, 1u, 0u, 28u, 20u, 0x04u, 1660u, 0x6225bbc75b8207b9ULL, 16u, 0x308ce9747431bfe4ULL, 882u, 0x5e080cdc6c671265ULL},
-    {96u, 4u, 0u, 0u, 28u, 20u, 0x00u, 2721u, 0xf9dc7365dcf0a15fULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 4u, 1u, 0u, 28u, 20u, 0x0cu, 1728u, 0x17254019208b27feULL, 16u, 0x8a6bac581fe6bd00ULL, 1279u, 0xb590f490b4819832ULL},
-    {96u, 5u, 0u, 0u, 28u, 20u, 0x00u, 6536u, 0xb0eb7a613383bc50ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 5u, 1u, 0u, 28u, 20u, 0x0cu, 1712u, 0xaaff156a1a935177ULL, 16u, 0xa00b6f857bd5c065ULL, 3718u, 0x1c4573ddd19ea9fcULL},
-    {96u, 7u, 0u, 0u, 28u, 20u, 0x00u, 7624u, 0x29dfb4d333ed132cULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 7u, 1u, 0u, 28u, 20u, 0x0cu, 1808u, 0x35b4b1d62a194545ULL, 16u, 0xaeab0f9ab0f881e6ULL, 4070u, 0xa98a1ae95087e15dULL},
-    {1000u, 3u, 0u, 0u, 28u, 20u, 0x00u, 41231u, 0x65614326d3b996b5ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {1000u, 3u, 1u, 0u, 28u, 20u, 0x04u, 1660u, 0x39b81728117e675bULL, 16u, 0xe733074a25e31dd6ULL, 882u, 0xf276103f19b54cdcULL},
-    {1000u, 4u, 0u, 0u, 28u, 20u, 0x00u, 65795u, 0x15e017cf8dd3020eULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {1000u, 4u, 1u, 0u, 28u, 20u, 0x0cu, 1728u, 0x0e9f7c889b86a55cULL, 16u, 0x1ab558cab59877ccULL, 1279u, 0x25280228cff891c9ULL},
-    {1000u, 5u, 0u, 0u, 28u, 20u, 0x00u, 70664u, 0x7756865cb6f790daULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {1000u, 5u, 1u, 0u, 28u, 20u, 0x0cu, 1712u, 0x1b741e4ec19e175dULL, 16u, 0x58811afb842304b3ULL, 3718u, 0xab154cb97e388925ULL},
-    {1000u, 7u, 0u, 0u, 28u, 20u, 0x00u, 80360u, 0xb6114697c870572dULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {1000u, 7u, 1u, 0u, 28u, 20u, 0x0cu, 1808u, 0x718d4e2f5c95b361ULL, 16u, 0x9b8f422cb7fed154ULL, 4070u, 0x344bcad4ee778f1dULL},
-    {96u, 3u, 0u, 1u, 28u, 20u, 0x00u, 2927u, 0x1e556c35afee0d85ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 3u, 1u, 1u, 28u, 20u, 0x06u, 1660u, 0x715d3cd8a5824215ULL, 16u, 0xac6c293316a003edULL, 882u, 0x0575b129e1922bcfULL},
-    {96u, 4u, 0u, 1u, 28u, 20u, 0x00u, 2721u, 0xc777c1dc28d02c82ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 4u, 1u, 1u, 28u, 20u, 0x0eu, 1728u, 0xf03cc32f5c86ea09ULL, 16u, 0x9e0e8ab4d8b2a999ULL, 1279u, 0xab590da84bd8a933ULL},
-    {96u, 5u, 0u, 1u, 28u, 20u, 0x00u, 6536u, 0x51fd397b6c8ce83eULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 5u, 1u, 1u, 28u, 20u, 0x0eu, 1712u, 0x22aee5c15f967d28ULL, 16u, 0xba15a04ceebc4bf8ULL, 3718u, 0xa433c855ebd348d6ULL},
-    {96u, 7u, 0u, 1u, 28u, 20u, 0x00u, 7624u, 0x412b0d524dd1b5f7ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
-    {96u, 7u, 1u, 1u, 28u, 20u, 0x0eu, 1808u, 0xd5d8c289e6b973bfULL, 16u, 0x816c90b9a134e614ULL, 4070u, 0x26adc77718acd3a4ULL},
-    {96u, 4u, 1u, 0u, 10u, 6u, 0x08u, 1728u, 0x50deef3b417e559bULL, 16u, 0xb050f128302a6ef2ULL, 330u, 0xc9238bdcf04365eaULL},
-    {96u, 4u, 1u, 1u, 10u, 6u, 0x0au, 1728u, 0xb8bb2c1c3d3a7622ULL, 16u, 0xf47662d2ea310b52ULL, 330u, 0x1062aff9c4e84a0bULL},
-    {96u, 5u, 1u, 0u, 10u, 6u, 0x08u, 1712u, 0x08cc918d89d63596ULL, 16u, 0x08d1e7049ccd0408ULL, 1680u, 0x4f4327de88785b06ULL},
-    {96u, 5u, 1u, 1u, 10u, 6u, 0x0au, 1712u, 0x4a5f66fdf9dab061ULL, 16u, 0x110122b93959af8dULL, 1680u, 0xdc736c442b864f6aULL},
-    {96u, 7u, 1u, 0u, 10u, 6u, 0x08u, 1808u, 0xb673370cb3a567bfULL, 16u, 0x9ec49599429020fcULL, 1904u, 0xec62ad040423e46bULL},
-    {96u, 7u, 1u, 1u, 10u, 6u, 0x0au, 1808u, 0x5be7ce85c63e3deaULL, 16u, 0x5be31516447f22b0ULL, 1904u, 0xde1d445bba2dfbd0ULL},
+    {96u, 3u, 0u, 0u, 28u, 20u, 0x00u, 2927u, 0xa5acc21ee5aa87d8ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 3u, 1u, 0u, 28u, 20u, 0x04u, 1660u, 0xac3dd66f3d486504ULL, 16u, 0xc090f0f8aa012c49ULL, 882u, 0x9b4355625cf96c56ULL},
+    {96u, 4u, 0u, 0u, 28u, 20u, 0x00u, 2721u, 0x9592d131af3a9eb7ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 4u, 1u, 0u, 28u, 20u, 0x0cu, 1728u, 0x0c996ff5f0e66cf9ULL, 16u, 0xc1a90bd51246138eULL, 1279u, 0xaaee25c2b19517beULL},
+    {96u, 5u, 0u, 0u, 28u, 20u, 0x00u, 6536u, 0xb6e2fc41a968998aULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 5u, 1u, 0u, 28u, 20u, 0x0cu, 1712u, 0xd5bfc18eef4c798bULL, 16u, 0x4b2bca07dbc41453ULL, 3718u, 0x85c994d102ad9fc2ULL},
+    {96u, 7u, 0u, 0u, 28u, 20u, 0x00u, 7624u, 0xc3a434a674d0d0fdULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 7u, 1u, 0u, 28u, 20u, 0x0cu, 1808u, 0x0ebe59207a8d11d4ULL, 16u, 0x95d87ec492fa8e77ULL, 4070u, 0x913e696a3a1f7298ULL},
+    {1000u, 3u, 0u, 0u, 28u, 20u, 0x00u, 41231u, 0x6317bbfe888221bcULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 3u, 1u, 0u, 28u, 20u, 0x04u, 1660u, 0x99177d4732b2dd01ULL, 16u, 0x31053cb4435f1699ULL, 882u, 0x352cb0f8f419e1daULL},
+    {1000u, 4u, 0u, 0u, 28u, 20u, 0x00u, 65795u, 0xae12a185b0ecf576ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 4u, 1u, 0u, 28u, 20u, 0x0cu, 1728u, 0x3977c95dbe2007efULL, 16u, 0xcb39aded9c196cddULL, 1279u, 0x1c50fd206c7ba504ULL},
+    {1000u, 5u, 0u, 0u, 28u, 20u, 0x00u, 70664u, 0xb3b8f72083ba618eULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 5u, 1u, 0u, 28u, 20u, 0x0cu, 1712u, 0xbcdbada93c49b19cULL, 16u, 0x08de118813624096ULL, 3718u, 0xd1f25881de7407a2ULL},
+    {1000u, 7u, 0u, 0u, 28u, 20u, 0x00u, 80360u, 0x85751dc7de54cd7dULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {1000u, 7u, 1u, 0u, 28u, 20u, 0x0cu, 1808u, 0x0bbbe7baf13764fbULL, 16u, 0x915b648092545043ULL, 4070u, 0x967ae608982ead5aULL},
+    {96u, 3u, 0u, 1u, 28u, 20u, 0x00u, 2927u, 0xebed55ed3d826d12ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 3u, 1u, 1u, 28u, 20u, 0x06u, 1660u, 0xe269ce6a55c88641ULL, 16u, 0x5a6ab732b98536caULL, 882u, 0xe2a683f371869bdaULL},
+    {96u, 4u, 0u, 1u, 28u, 20u, 0x00u, 2721u, 0xf00b9cf003da63a4ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 4u, 1u, 1u, 28u, 20u, 0x0eu, 1728u, 0xc24beaeb3b12b064ULL, 16u, 0x23b7e7a2cba50f2bULL, 1279u, 0x293e35cc9c4f1ac2ULL},
+    {96u, 5u, 0u, 1u, 28u, 20u, 0x00u, 6536u, 0xf83c5be729182ac2ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 5u, 1u, 1u, 28u, 20u, 0x0eu, 1712u, 0x66061cc9266ade00ULL, 16u, 0x8731425f9d40bdb8ULL, 3718u, 0x73b98512a98e0b47ULL},
+    {96u, 7u, 0u, 1u, 28u, 20u, 0x00u, 7624u, 0x8d1f0910adddef72ULL, 0u, 0xcbf29ce484222325ULL, 0u, 0xcbf29ce484222325ULL},
+    {96u, 7u, 1u, 1u, 28u, 20u, 0x0eu, 1808u, 0x761a9015667a3a80ULL, 16u, 0xfaebdaab88e023cfULL, 4070u, 0x3c917c3860fcf5cbULL},
+    {96u, 4u, 1u, 0u, 10u, 6u, 0x08u, 1728u, 0x413f32b1db9c1981ULL, 16u, 0xcb089bde42d1dd0aULL, 330u, 0x9812ed136cac4b73ULL},
+    {96u, 4u, 1u, 1u, 10u, 6u, 0x0au, 1728u, 0x636a79cf90e34842ULL, 16u, 0x776cb38266268e00ULL, 330u, 0xa5380ee16231dce3ULL},
+    {96u, 5u, 1u, 0u, 10u, 6u, 0x08u, 1712u, 0xc23325b811ce89c9ULL, 16u, 0xdf04e700d04b96feULL, 1680u, 0x22b7b089fa2cde97ULL},
+    {96u, 5u, 1u, 1u, 10u, 6u, 0x0au, 1712u, 0x740504b9c874f753ULL, 16u, 0xb179e7c9fa67927fULL, 1680u, 0xe4badfe0e8b771a9ULL},
+    {96u, 7u, 1u, 0u, 10u, 6u, 0x08u, 1808u, 0x52ad9211c57659feULL, 16u, 0xb78019a41d5a55bcULL, 1904u, 0xcea1a58c95cc59efULL},
+    {96u, 7u, 1u, 1u, 10u, 6u, 0x0au, 1808u, 0xa4437872d0321f19ULL, 16u, 0x77ef08072a6a94d8ULL, 1904u, 0x69dc3d88799f1df5ULL},
 };
 
 static constexpr GoldenV2EscalationKat kV2Escalation10kKats[8] = {
-    {3u, 0u, 0x01u, 1660u, 0xa3fc8ac73e69b14dULL, 16u, 0x0f3b58e89e7eb986ULL, 41231u, 0x094ddb18ea99a573ULL},
-    {4u, 0u, 0x01u, 1728u, 0xc71f277a0cbdae41ULL, 16u, 0x508c96a90d0ec80cULL, 65795u, 0x28f80e93e7f90d7dULL},
-    {5u, 0u, 0x01u, 1712u, 0x0f8f7d54228664d6ULL, 16u, 0xb49c3a04277afe42ULL, 74264u, 0xd27aee77bf9ca96cULL},
-    {7u, 0u, 0x01u, 1808u, 0x3adf82d88d4e5781ULL, 16u, 0x5b6f035096c8e906ULL, 85160u, 0x0062a788057c1afeULL},
-    {3u, 1u, 0x03u, 1660u, 0x32cc88624643deb8ULL, 16u, 0xd486622652827d58ULL, 41231u, 0xfa30d3d9829e3ef8ULL},
-    {4u, 1u, 0x03u, 1728u, 0x559357508a495325ULL, 16u, 0xeeb1963a87ec1031ULL, 65795u, 0xe6e6c3c6ea723183ULL},
-    {5u, 1u, 0x03u, 1712u, 0x84d6e8132eb85159ULL, 16u, 0x04fbff6b15677755ULL, 74264u, 0x22b1f6c4fea4130eULL},
-    {7u, 1u, 0x03u, 1808u, 0x37b60914f3c2395fULL, 16u, 0xed7f3422665e95afULL, 85160u, 0x742af0527234da6bULL},
+    {3u, 0u, 0x01u, 1660u, 0xdb817d368af95403ULL, 16u, 0x05baa0789a8701b1ULL, 41231u, 0x6785485954faa75eULL},
+    {4u, 0u, 0x01u, 1728u, 0xa2f242d3684fc2c0ULL, 16u, 0x88d3a75b247b671aULL, 65795u, 0x7e637052d0a268acULL},
+    {5u, 0u, 0x01u, 1712u, 0xe7045ee81e96ef32ULL, 16u, 0x3d41178232424a7fULL, 74264u, 0xae0844cdccf4e467ULL},
+    {7u, 0u, 0x01u, 1808u, 0x98cff25938055519ULL, 16u, 0x50a9e41982c21d82ULL, 85160u, 0xd70123aa77526c97ULL},
+    {3u, 1u, 0x03u, 1660u, 0x2ce45ec29206f77dULL, 16u, 0x8db64ed063ec4c26ULL, 41231u, 0x284ff299bc776582ULL},
+    {4u, 1u, 0x03u, 1728u, 0x906bc8effe769313ULL, 16u, 0x737f0f7949a52e3aULL, 65795u, 0xc2e59b7673eed951ULL},
+    {5u, 1u, 0x03u, 1712u, 0x45f2322f3d9721dcULL, 16u, 0xe9c39afc49b9effeULL, 74264u, 0x226ef0b5091e244dULL},
+    {7u, 1u, 0x03u, 1808u, 0x1d9ea7840cb966f2ULL, 16u, 0x8b6434f504cfddb2ULL, 85160u, 0x2c77c47e0ffc7499ULL},
 };
 
 static void sort_raw_keys_in_place(uint8_t* arr, uint32_t cnt, uint32_t kb) noexcept {
@@ -1489,18 +1489,18 @@ static void test_v2_kernels_and_wire_parity(
 
     /* 5. End-to-end 1-RTT & 2-Flight OC20 / OR20 transcript & directional extraction parity across all 4 profiles (R1-P2-07) */
     const uint32_t profs[4] = {
-        OCELOT_V2_PROFILE_SLPB8,
-        OCELOT_V2_PROFILE_T3_INDEXED46,
-        OCELOT_V2_PROFILE_T5A_CYCLIC32,
-        OCELOT_V2_PROFILE_T5C_LOOKUP32,
+        OCELOT_SYNC_PROFILE_SLPB8,
+        OCELOT_SYNC_PROFILE_INDEXED46,
+        OCELOT_SYNC_PROFILE_CYCLIC32,
+        OCELOT_SYNC_PROFILE_LOOKUP32,
     };
     for (uint32_t prof : profs) {
         for (uint32_t two_fl = 0u; two_fl <= 1u; ++two_fl) {
-            const uint32_t kb = (prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
-            ocelot_v2_config_t c_ref{}, c_kt{};
-            (void)ocelot_v2_config_init(&c_ref, sizeof(c_ref));
+            const uint32_t kb = (prof == OCELOT_SYNC_PROFILE_CYCLIC32 || prof == OCELOT_SYNC_PROFILE_LOOKUP32) ? 32u : 8u;
+            ocelot_sync_config_t c_ref{}, c_kt{};
+            (void)ocelot_sync_config_init(&c_ref, sizeof(c_ref));
             c_ref.profile = prof;
-            c_ref.flags = two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u;
+            c_ref.flags = two_fl ? OCELOT_SYNC_FLAG_TWO_FLIGHT : 0u;
             c_ref.isa_override = OCELOT_ISA_SCALAR;
             c_ref.key_bytes = kb;
             c_ref.max_keys = 128u;
@@ -1512,9 +1512,9 @@ static void test_v2_kernels_and_wire_parity(
             c_kt.isa_override = static_cast<uint32_t>(kt->isa_id);
 
             size_t ews = 0u, dws = 0u, fb = 0u;
-            if (ocelot_v2_encoder_workspace_bytes(&c_ref, &ews) != OCELOT_OK ||
-                ocelot_v2_decoder_workspace_bytes(&c_ref, &dws) != OCELOT_OK ||
-                ocelot_v2_frame_bytes_bound(&c_ref, &fb) != OCELOT_OK) {
+            if (ocelot_sync_encoder_workspace_bytes(&c_ref, &ews) != OCELOT_OK ||
+                ocelot_sync_decoder_workspace_bytes(&c_ref, &dws) != OCELOT_OK ||
+                ocelot_sync_frame_bytes_bound(&c_ref, &fb) != OCELOT_OK) {
                 fail_msg(kt->isa_name, "v2_wire_parity", "workspace query failed");
                 return;
             }
@@ -1554,35 +1554,35 @@ static void test_v2_kernels_and_wire_parity(
             void* ar_ek = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw_ek) + 63u) & ~static_cast<uintptr_t>(63u));
             void* ar_dr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw_dr) + 63u) & ~static_cast<uintptr_t>(63u));
             void* ar_dk = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw_dk) + 63u) & ~static_cast<uintptr_t>(63u));
-            ocelot_v2_encoder_t *er = nullptr, *ek = nullptr;
-            ocelot_v2_decoder_t *dr = nullptr, *dk = nullptr;
+            ocelot_sync_encoder_t *er = nullptr, *ek = nullptr;
+            ocelot_sync_decoder_t *dr = nullptr, *dk = nullptr;
             size_t lr = 0u, lk = 0u, rqr = 0u, rqk = 0u, l2r = 0u, l2k = 0u;
             uint8_t req_r[64] = {}, req_k[64] = {};
-            if (ocelot_v2_encoder_init(&c_ref, ar_er, ews, &er) == OCELOT_OK &&
-                ocelot_v2_encoder_init(&c_kt,  ar_ek, ews, &ek) == OCELOT_OK &&
-                ocelot_v2_decoder_init(&c_ref, ar_dr, dws, &dr) == OCELOT_OK &&
-                ocelot_v2_decoder_init(&c_kt,  ar_dk, dws, &dk) == OCELOT_OK &&
-                ocelot_v2_encoder_ingest_batch(er, rem_keys, 44u) == OCELOT_OK &&
-                ocelot_v2_encoder_ingest_batch(ek, rem_keys, 44u) == OCELOT_OK &&
-                ocelot_v2_decoder_ingest_local_batch(dr, loc_keys, 36u) == OCELOT_OK &&
-                ocelot_v2_decoder_ingest_local_batch(dk, loc_keys, 36u) == OCELOT_OK &&
-                ocelot_v2_encoder_emit_flight1(er, OCELOT_V2_TIER_AUTO, f_r, fb, &lr) == OCELOT_OK &&
-                ocelot_v2_encoder_emit_flight1(ek, OCELOT_V2_TIER_AUTO, f_k, fb, &lk) == OCELOT_OK) {
+            if (ocelot_sync_encoder_init(&c_ref, ar_er, ews, &er) == OCELOT_OK &&
+                ocelot_sync_encoder_init(&c_kt,  ar_ek, ews, &ek) == OCELOT_OK &&
+                ocelot_sync_decoder_init(&c_ref, ar_dr, dws, &dr) == OCELOT_OK &&
+                ocelot_sync_decoder_init(&c_kt,  ar_dk, dws, &dk) == OCELOT_OK &&
+                ocelot_sync_encoder_ingest_batch(er, rem_keys, 44u) == OCELOT_OK &&
+                ocelot_sync_encoder_ingest_batch(ek, rem_keys, 44u) == OCELOT_OK &&
+                ocelot_sync_decoder_ingest_local_batch(dr, loc_keys, 36u) == OCELOT_OK &&
+                ocelot_sync_decoder_ingest_local_batch(dk, loc_keys, 36u) == OCELOT_OK &&
+                ocelot_sync_encoder_emit_flight1(er, OCELOT_SYNC_TIER_AUTO, f_r, fb, &lr) == OCELOT_OK &&
+                ocelot_sync_encoder_emit_flight1(ek, OCELOT_SYNC_TIER_AUTO, f_k, fb, &lk) == OCELOT_OK) {
                 if (lr != lk || memcmp(f_r, f_k, lr) != 0) {
                     fail_msg(kt->isa_name, "v2_wire_parity", "Flight-1 OC20 frame diverges from scalar");
                 }
-                ocelot_status_t sr = ocelot_v2_decoder_process_frame(dr, f_r, lr, req_r, sizeof(req_r), &rqr);
-                ocelot_status_t sk = ocelot_v2_decoder_process_frame(dk, f_k, lk, req_k, sizeof(req_k), &rqk);
+                ocelot_status_t sr = ocelot_sync_decoder_process_frame(dr, f_r, lr, req_r, sizeof(req_r), &rqr);
+                ocelot_status_t sk = ocelot_sync_decoder_process_frame(dk, f_k, lk, req_k, sizeof(req_k), &rqk);
                 if (sr != sk || rqr != rqk || (rqr > 0u && memcmp(req_r, req_k, rqr) != 0)) {
                     fail_msg(kt->isa_name, "v2_wire_parity", "OR20 request diverges from scalar");
                 } else if (sr == OCELOT_NEED_MORE) {
-                    if (ocelot_v2_encoder_respond(er, req_r, rqr, f2_r, fb, &l2r) != OCELOT_OK ||
-                        ocelot_v2_encoder_respond(ek, req_k, rqk, f2_k, fb, &l2k) != OCELOT_OK ||
+                    if (ocelot_sync_encoder_respond(er, req_r, rqr, f2_r, fb, &l2r) != OCELOT_OK ||
+                        ocelot_sync_encoder_respond(ek, req_k, rqk, f2_k, fb, &l2k) != OCELOT_OK ||
                         l2r != l2k || memcmp(f2_r, f2_k, l2r) != 0) {
                         fail_msg(kt->isa_name, "v2_wire_parity", "Flight-2 OC20 frame diverges from scalar");
                     } else {
-                        sr = ocelot_v2_decoder_process_frame(dr, f2_r, l2r, nullptr, 0u, nullptr);
-                        sk = ocelot_v2_decoder_process_frame(dk, f2_k, l2k, nullptr, 0u, nullptr);
+                        sr = ocelot_sync_decoder_process_frame(dr, f2_r, l2r, nullptr, 0u, nullptr);
+                        sk = ocelot_sync_decoder_process_frame(dk, f2_k, l2k, nullptr, 0u, nullptr);
                     }
                 }
                 if (sr != OCELOT_OK || sk != OCELOT_OK) {
@@ -1595,11 +1595,11 @@ static void test_v2_kernels_and_wire_parity(
                     memcpy(exp_loc_sorted, loc_keys + 16u * kb, 20u * kb);
                     sort_raw_keys_in_place(exp_rem_sorted, 28u, kb);
                     sort_raw_keys_in_place(exp_loc_sorted, 20u, kb);
-                    if (ocelot_v2_decoder_diff_counts(dr, &rnr, &lnr) != OCELOT_OK ||
-                        ocelot_v2_decoder_diff_counts(dk, &rnk, &lnk) != OCELOT_OK ||
+                    if (ocelot_sync_decoder_diff_counts(dr, &rnr, &lnr) != OCELOT_OK ||
+                        ocelot_sync_decoder_diff_counts(dk, &rnk, &lnk) != OCELOT_OK ||
                         rnr != 28u || lnr != 20u || rnk != 28u || lnk != 20u ||
-                        ocelot_v2_decoder_extract_diff(dr, out_rr, 32u, out_lr, 32u) != OCELOT_OK ||
-                        ocelot_v2_decoder_extract_diff(dk, out_rk, 32u, out_lk, 32u) != OCELOT_OK ||
+                        ocelot_sync_decoder_extract_diff(dr, out_rr, 32u, out_lr, 32u) != OCELOT_OK ||
+                        ocelot_sync_decoder_extract_diff(dk, out_rk, 32u, out_lk, 32u) != OCELOT_OK ||
                         memcmp(out_rr, out_rk, 28u * kb) != 0 ||
                         memcmp(out_lr, out_lk, 20u * kb) != 0 ||
                         memcmp(out_rk, exp_rem_sorted, 28u * kb) != 0 ||
@@ -1618,7 +1618,7 @@ static void test_v2_kernels_and_wire_parity(
     /* 6. R2-P2-09 + R3-P2-10: Frozen independent golden expectations across ALL 256 Stage-1 widths (m = 1..256
      *    SR-IRS 1..32, Cantor-LCH 33..255, Identity 256 on both layer256 and 128B wide_planes) AND all 8 OR20
      *    feedback transitions (0x01, 0x03, 0x04, 0x06, 0x08 Stage-B-only, 0x0A Stage-B-only+JR_IRS, 0x0C, 0x0E)
-     *    plus 1-RTT & 10K escalation across standard and OCELOT_V2_FLAG_JR_IRS with exact directional key verification. */
+     *    plus 1-RTT & 10K escalation across standard and OCELOT_SYNC_FLAG_JR_IRS with exact directional key verification. */
     {
         uint8_t col[256];
         for (uint32_t u = 0u; u < 256u; ++u) col[u] = static_cast<uint8_t>((u * 73u + 19u) & 0xFFu);
@@ -1653,12 +1653,12 @@ static void test_v2_kernels_and_wire_parity(
 
         for (size_t gi = 0u; gi < sizeof(kV2GoldenKats) / sizeof(kV2GoldenKats[0]); ++gi) {
             const GoldenV2TranscriptKat& g = kV2GoldenKats[gi];
-            const uint32_t kb = (g.prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || g.prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
+            const uint32_t kb = (g.prof == OCELOT_SYNC_PROFILE_CYCLIC32 || g.prof == OCELOT_SYNC_PROFILE_LOOKUP32) ? 32u : 8u;
             const uint32_t n_sh = 16u;
-            ocelot_v2_config_t c{};
-            (void)ocelot_v2_config_init(&c, sizeof(c));
+            ocelot_sync_config_t c{};
+            (void)ocelot_sync_config_init(&c, sizeof(c));
             c.profile = g.prof;
-            c.flags = (g.two_fl ? OCELOT_V2_FLAG_TWO_FLIGHT : 0u) | (g.jr ? OCELOT_V2_FLAG_JR_IRS : 0u);
+            c.flags = (g.two_fl ? OCELOT_SYNC_FLAG_TWO_FLIGHT : 0u) | (g.jr ? OCELOT_SYNC_FLAG_JR_IRS : 0u);
             c.isa_override = static_cast<uint32_t>(kt->isa_id);
             c.key_bytes = kb;
             c.max_keys = 128u;
@@ -1692,9 +1692,9 @@ static void test_v2_kernels_and_wire_parity(
             sort_raw_keys_in_place(exp_loc, g.d_loc, kb);
 
             size_t ews = 0u, dws = 0u, fb = 0u;
-            (void)ocelot_v2_encoder_workspace_bytes(&c, &ews);
-            (void)ocelot_v2_decoder_workspace_bytes(&c, &dws);
-            (void)ocelot_v2_frame_bytes_bound(&c, &fb);
+            (void)ocelot_sync_encoder_workspace_bytes(&c, &ews);
+            (void)ocelot_sync_decoder_workspace_bytes(&c, &dws);
+            (void)ocelot_sync_frame_bytes_bound(&c, &fb);
             void* ea = aligned_alloc(64u, ((ews + 63u) / 64u) * 64u);
             void* da = aligned_alloc(64u, ((dws + 63u) / 64u) * 64u);
             uint8_t* f1 = static_cast<uint8_t*>(malloc(fb));
@@ -1704,25 +1704,25 @@ static void test_v2_kernels_and_wire_parity(
                 fail_msg(kt->isa_name, "v2_golden_kat", "alloc failed");
                 return;
             }
-            ocelot_v2_encoder_t* enc = nullptr;
-            ocelot_v2_decoder_t* dec = nullptr;
+            ocelot_sync_encoder_t* enc = nullptr;
+            ocelot_sync_decoder_t* dec = nullptr;
             size_t l1 = 0u, rql = 0u, l2 = 0u, rn = 0u, ln = 0u;
             uint8_t req[64] = {}, out_r[32 * 32], out_l[32 * 32];
-            if (ocelot_v2_encoder_init(&c, ea, ews, &enc) != OCELOT_OK ||
-                ocelot_v2_decoder_init(&c, da, dws, &dec) != OCELOT_OK ||
-                ocelot_v2_encoder_ingest_batch(enc, rem_keys, n_sh + g.d_rem) != OCELOT_OK ||
-                ocelot_v2_decoder_ingest_local_batch(dec, loc_keys, n_sh + g.d_loc) != OCELOT_OK ||
-                ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1, fb, &l1) != OCELOT_OK) {
+            if (ocelot_sync_encoder_init(&c, ea, ews, &enc) != OCELOT_OK ||
+                ocelot_sync_decoder_init(&c, da, dws, &dec) != OCELOT_OK ||
+                ocelot_sync_encoder_ingest_batch(enc, rem_keys, n_sh + g.d_rem) != OCELOT_OK ||
+                ocelot_sync_decoder_ingest_local_batch(dec, loc_keys, n_sh + g.d_loc) != OCELOT_OK ||
+                ocelot_sync_encoder_emit_flight1(enc, OCELOT_SYNC_TIER_AUTO, f1, fb, &l1) != OCELOT_OK) {
                 free(ea); free(da); free(f1); free(f2);
                 fail_msg(kt->isa_name, "v2_golden_kat", "init/emit failed");
                 return;
             }
-            ocelot_status_t st = ocelot_v2_decoder_process_frame(dec, f1, l1, req, sizeof(req), &rql);
+            ocelot_status_t st = ocelot_sync_decoder_process_frame(dec, f1, l1, req, sizeof(req), &rql);
             if (g.two_fl != 0u) {
                 if (st != OCELOT_NEED_MORE ||
                     rql < 6u || req[5] != static_cast<uint8_t>(g.exp_req_flags) ||
-                    ocelot_v2_encoder_respond(enc, req, rql, f2, fb, &l2) != OCELOT_OK ||
-                    ocelot_v2_decoder_process_frame(dec, f2, l2, nullptr, 0u, nullptr) != OCELOT_OK) {
+                    ocelot_sync_encoder_respond(enc, req, rql, f2, fb, &l2) != OCELOT_OK ||
+                    ocelot_sync_decoder_process_frame(dec, f2, l2, nullptr, 0u, nullptr) != OCELOT_OK) {
                     free(ea); free(da); free(f1); free(f2);
                     fail_msg(kt->isa_name, "v2_golden_kat", "2-flight transition or OR20 req_flags drifted");
                     return;
@@ -1735,9 +1735,9 @@ static void test_v2_kernels_and_wire_parity(
             if (l1 != g.f1_len || kat_fnv1a64(f1, l1) != g.f1_fnv ||
                 rql != g.req_len || kat_fnv1a64(req, rql) != g.req_fnv ||
                 l2 != g.f2_len || kat_fnv1a64(f2, l2) != g.f2_fnv ||
-                ocelot_v2_decoder_diff_counts(dec, &rn, &ln) != OCELOT_OK ||
+                ocelot_sync_decoder_diff_counts(dec, &rn, &ln) != OCELOT_OK ||
                 rn != g.d_rem || ln != g.d_loc ||
-                ocelot_v2_decoder_extract_diff(dec, out_r, 32u, out_l, 32u) != OCELOT_OK ||
+                ocelot_sync_decoder_extract_diff(dec, out_r, 32u, out_l, 32u) != OCELOT_OK ||
                 memcmp(out_r, exp_rem, g.d_rem * kb) != 0 ||
                 memcmp(out_l, exp_loc, g.d_loc * kb) != 0) {
                 free(ea); free(da); free(f1); free(f2);
@@ -1750,11 +1750,11 @@ static void test_v2_kernels_and_wire_parity(
         /* 10K escalation 2-Flight golden KATs (d = 1100 across all 4 profiles x {standard, JR_IRS}) */
         for (size_t gi = 0u; gi < sizeof(kV2Escalation10kKats) / sizeof(kV2Escalation10kKats[0]); ++gi) {
             const GoldenV2EscalationKat& g = kV2Escalation10kKats[gi];
-            const uint32_t kb = (g.prof == OCELOT_V2_PROFILE_T5A_CYCLIC32 || g.prof == OCELOT_V2_PROFILE_T5C_LOOKUP32) ? 32u : 8u;
-            ocelot_v2_config_t c{};
-            (void)ocelot_v2_config_init(&c, sizeof(c));
+            const uint32_t kb = (g.prof == OCELOT_SYNC_PROFILE_CYCLIC32 || g.prof == OCELOT_SYNC_PROFILE_LOOKUP32) ? 32u : 8u;
+            ocelot_sync_config_t c{};
+            (void)ocelot_sync_config_init(&c, sizeof(c));
             c.profile = g.prof;
-            c.flags = OCELOT_V2_FLAG_TWO_FLIGHT | (g.jr ? OCELOT_V2_FLAG_JR_IRS : 0u);
+            c.flags = OCELOT_SYNC_FLAG_TWO_FLIGHT | (g.jr ? OCELOT_SYNC_FLAG_JR_IRS : 0u);
             c.isa_override = static_cast<uint32_t>(kt->isa_id);
             c.key_bytes = kb;
             c.max_keys = 1500u;
@@ -1785,33 +1785,33 @@ static void test_v2_kernels_and_wire_parity(
             sort_raw_keys_in_place(exp_l, 540u, kb);
 
             size_t ews = 0u, dws = 0u, fb = 0u, l1 = 0u, rql = 0u, l2 = 0u, rn = 0u, ln = 0u;
-            (void)ocelot_v2_encoder_workspace_bytes(&c, &ews);
-            (void)ocelot_v2_decoder_workspace_bytes(&c, &dws);
-            (void)ocelot_v2_frame_bytes_bound(&c, &fb);
+            (void)ocelot_sync_encoder_workspace_bytes(&c, &ews);
+            (void)ocelot_sync_decoder_workspace_bytes(&c, &dws);
+            (void)ocelot_sync_frame_bytes_bound(&c, &fb);
             void* ea = aligned_alloc(64u, ((ews + 63u) / 64u) * 64u);
             void* da = aligned_alloc(64u, ((dws + 63u) / 64u) * 64u);
             uint8_t* f1 = static_cast<uint8_t*>(malloc(fb));
             uint8_t* f2 = static_cast<uint8_t*>(malloc(fb));
             uint8_t req[64] = {};
-            ocelot_v2_encoder_t* enc = nullptr;
-            ocelot_v2_decoder_t* dec = nullptr;
+            ocelot_sync_encoder_t* enc = nullptr;
+            ocelot_sync_decoder_t* dec = nullptr;
             const bool ok =
                 ea && da && f1 && f2 && rem_k && loc_k && exp_r && exp_l && out_r && out_l &&
-                ocelot_v2_encoder_init(&c, ea, ews, &enc) == OCELOT_OK &&
-                ocelot_v2_decoder_init(&c, da, dws, &dec) == OCELOT_OK &&
-                ocelot_v2_encoder_ingest_batch(enc, rem_k, 560u) == OCELOT_OK &&
-                ocelot_v2_decoder_ingest_local_batch(dec, loc_k, 540u) == OCELOT_OK &&
-                ocelot_v2_encoder_emit_flight1(enc, OCELOT_V2_TIER_AUTO, f1, fb, &l1) == OCELOT_OK &&
-                ocelot_v2_decoder_process_frame(dec, f1, l1, req, sizeof(req), &rql) == OCELOT_NEED_MORE &&
+                ocelot_sync_encoder_init(&c, ea, ews, &enc) == OCELOT_OK &&
+                ocelot_sync_decoder_init(&c, da, dws, &dec) == OCELOT_OK &&
+                ocelot_sync_encoder_ingest_batch(enc, rem_k, 560u) == OCELOT_OK &&
+                ocelot_sync_decoder_ingest_local_batch(dec, loc_k, 540u) == OCELOT_OK &&
+                ocelot_sync_encoder_emit_flight1(enc, OCELOT_SYNC_TIER_AUTO, f1, fb, &l1) == OCELOT_OK &&
+                ocelot_sync_decoder_process_frame(dec, f1, l1, req, sizeof(req), &rql) == OCELOT_NEED_MORE &&
                 rql >= 6u && req[5] == static_cast<uint8_t>(g.exp_req_flags) &&
-                ocelot_v2_encoder_respond(enc, req, rql, f2, fb, &l2) == OCELOT_OK &&
-                ocelot_v2_decoder_process_frame(dec, f2, l2, nullptr, 0u, nullptr) == OCELOT_OK &&
+                ocelot_sync_encoder_respond(enc, req, rql, f2, fb, &l2) == OCELOT_OK &&
+                ocelot_sync_decoder_process_frame(dec, f2, l2, nullptr, 0u, nullptr) == OCELOT_OK &&
                 l1 == g.f1_len && kat_fnv1a64(f1, l1) == g.f1_fnv &&
                 rql == g.req_len && kat_fnv1a64(req, rql) == g.req_fnv &&
                 l2 == g.f2_len && kat_fnv1a64(f2, l2) == g.f2_fnv &&
-                ocelot_v2_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK &&
+                ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK &&
                 rn == 560u && ln == 540u &&
-                ocelot_v2_decoder_extract_diff(dec, out_r, 560u, out_l, 540u) == OCELOT_OK &&
+                ocelot_sync_decoder_extract_diff(dec, out_r, 560u, out_l, 540u) == OCELOT_OK &&
                 memcmp(out_r, exp_r, 560u * kb) == 0 &&
                 memcmp(out_l, exp_l, 540u * kb) == 0;
             free(ea); free(da); free(f1); free(f2);

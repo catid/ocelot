@@ -1,24 +1,24 @@
-//! Raw C99 FFI bindings to `libocelot` (`OCELOT_1.0` + `OCELOT_2.0`, exact 59 exports).
+//! Raw C99 FFI bindings to `libocelot` (`OCELOT_1.0` + `OCELOT_1.0`, exact 59 exports).
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
 use core::ffi::{c_char, c_void};
 
-pub const OCELOT_VERSION_MAJOR: u32 = 2;
+pub const OCELOT_VERSION_MAJOR: u32 = 1;
 pub const OCELOT_VERSION_MINOR: u32 = 0;
 pub const OCELOT_VERSION_PATCH: u32 = 0;
 pub const OCELOT_API_VERSION: u32 = 1;
 
-pub const OCELOT_WIRE_MAGIC_ANCHOR: u32 = 0x314C_434F; // "OCL1" LE
-pub const OCELOT_WIRE_MAGIC_CONT: u32 = 0x434C_434F; // "OCLC" LE
-pub const OCELOT_WIRE_MAJOR: u8 = 1;
-pub const OCELOT_WIRE_MINOR: u8 = 0;
-pub const OCELOT_WIRE_HEADER_BYTES: usize = 48;
-pub const OCELOT_WIRE_CONT_HEADER_BYTES: usize = 16;
+pub const OCELOT_STREAM_WIRE_MAGIC_ANCHOR: u32 = 0x314C_434F; // "OCL1" LE
+pub const OCELOT_STREAM_WIRE_MAGIC_CONT: u32 = 0x434C_434F; // "OCLC" LE
+pub const OCELOT_STREAM_WIRE_MAJOR: u8 = 1;
+pub const OCELOT_STREAM_WIRE_MINOR: u8 = 0;
+pub const OCELOT_STREAM_WIRE_HEADER_BYTES: usize = 48;
+pub const OCELOT_STREAM_WIRE_CONT_HEADER_BYTES: usize = 16;
 pub const OCELOT_WORKSPACE_ALIGNMENT: usize = 64;
-pub const OCELOT_PACKET0_CELLS: u32 = 16;
-pub const OCELOT_PINSKETCH_D32_CAPACITY: u32 = 32;
-pub const OCELOT_PINSKETCH_BYTES: usize = 256;
+pub const OCELOT_STREAM_PACKET0_CELLS: u32 = 16;
+pub const OCELOT_STREAM_PINSKETCH_D32_CAPACITY: u32 = 32;
+pub const OCELOT_STREAM_PINSKETCH_BYTES: usize = 256;
 pub const OCELOT_CELL_END: u32 = 0xFFFF_FFFF;
 pub const OCELOT_MAX_CELL: u32 = 0xFFFF_FFFE;
 
@@ -48,28 +48,28 @@ pub const OCELOT_MORE_WORK: ocelot_status_t = 20;
 pub const OCELOT_STALLED: ocelot_status_t = 21;
 
 // Profiles (4-byte fixed width)
-pub type ocelot_profile_t = u32;
-pub const OCELOT_PROFILE_PAIR3_21B: ocelot_profile_t = 0x01;
-pub const OCELOT_PROFILE_PAIR3_20B: ocelot_profile_t = 0x02;
-pub const OCELOT_PROFILE_PAIR3_24B: ocelot_profile_t = 0x03;
-pub const OCELOT_PROFILE_SINGLETON_13B: ocelot_profile_t = 0x04;
-pub const OCELOT_PROFILE_SINGLETON_16B: ocelot_profile_t = 0x05;
-pub const OCELOT_PROFILE_KEY128_24B: ocelot_profile_t = 0x11;
-pub const OCELOT_PROFILE_KEY128_PAIR3: ocelot_profile_t = 0x12;
-pub const OCELOT_PROFILE_KEY256_40B: ocelot_profile_t = 0x21;
-pub const OCELOT_PROFILE_KEY256_PAIR3: ocelot_profile_t = 0x22;
+pub type ocelot_stream_profile_t = u32;
+pub const OCELOT_STREAM_PROFILE_PAIR3_21B: ocelot_stream_profile_t = 0x01;
+pub const OCELOT_STREAM_PROFILE_PAIR3_20B: ocelot_stream_profile_t = 0x02;
+pub const OCELOT_STREAM_PROFILE_PAIR3_24B: ocelot_stream_profile_t = 0x03;
+pub const OCELOT_STREAM_PROFILE_SINGLETON_13B: ocelot_stream_profile_t = 0x04;
+pub const OCELOT_STREAM_PROFILE_SINGLETON_16B: ocelot_stream_profile_t = 0x05;
+pub const OCELOT_STREAM_PROFILE_KEY128_24B: ocelot_stream_profile_t = 0x11;
+pub const OCELOT_STREAM_PROFILE_KEY128_PAIR3: ocelot_stream_profile_t = 0x12;
+pub const OCELOT_STREAM_PROFILE_KEY256_40B: ocelot_stream_profile_t = 0x21;
+pub const OCELOT_STREAM_PROFILE_KEY256_PAIR3: ocelot_stream_profile_t = 0x22;
 
 // Wire feature & schedule flags
-pub const OCELOT_FLAG_S3_ESCAPE: u32 = 0x01;
-pub const OCELOT_FLAG_PINSKETCH_D32: u32 = 0x02;
-pub const OCELOT_FLAG_PRF_AES128_MMO: u32 = 0x04;
-pub const OCELOT_FLAG_SCHED_SHIFT: u32 = 4;
-pub const OCELOT_FLAG_SCHED_MASK: u32 = 0x30;
-pub const OCELOT_SCHED_AUTO: u32 = 0x00;
-pub const OCELOT_SCHED_BETA_120: u32 = 0x10;
-pub const OCELOT_SCHED_BETA_162: u32 = 0x20;
-pub const OCELOT_SCHED_HARMONIC: u32 = 0x30;
-pub const OCELOT_WIRE_FLAGS_VALID_MASK: u32 = 0x37;
+pub const OCELOT_STREAM_FLAG_S3_ESCAPE: u32 = 0x01;
+pub const OCELOT_STREAM_FLAG_PINSKETCH_D32: u32 = 0x02;
+pub const OCELOT_STREAM_FLAG_PRF_AES128_MMO: u32 = 0x04;
+pub const OCELOT_STREAM_FLAG_SCHED_SHIFT: u32 = 4;
+pub const OCELOT_STREAM_FLAG_SCHED_MASK: u32 = 0x30;
+pub const OCELOT_STREAM_SCHED_AUTO: u32 = 0x00;
+pub const OCELOT_STREAM_SCHED_BETA_120: u32 = 0x10;
+pub const OCELOT_STREAM_SCHED_BETA_162: u32 = 0x20;
+pub const OCELOT_STREAM_SCHED_HARMONIC: u32 = 0x30;
+pub const OCELOT_STREAM_WIRE_FLAGS_VALID_MASK: u32 = 0x37;
 
 // ISA selector (4-byte fixed width)
 pub type ocelot_isa_t = u32;
@@ -85,12 +85,12 @@ pub const OCELOT_ISA_NEON_PMULL: ocelot_isa_t = 8;
 pub const OCELOT_ISA_WASM_SIMD128: ocelot_isa_t = 9;
 
 #[repr(C)]
-pub struct ocelot_encoder_t {
+pub struct ocelot_stream_encoder_t {
     _private: [u8; 0],
 }
 
 #[repr(C)]
-pub struct ocelot_decoder_t {
+pub struct ocelot_stream_decoder_t {
     _private: [u8; 0],
 }
 
@@ -109,7 +109,7 @@ pub type ocelot_thread_fn_t = Option<
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ocelot_config_t {
+pub struct ocelot_stream_config_t {
     pub struct_bytes: u32,
     pub api_version: u32,
     pub profile: u32,
@@ -129,7 +129,7 @@ pub struct ocelot_config_t {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ocelot_wire_header_t {
+pub struct ocelot_stream_wire_header_t {
     pub magic: u32,
     pub version_major: u8,
     pub version_minor: u8,
@@ -143,7 +143,7 @@ pub struct ocelot_wire_header_t {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ocelot_wire_cont_header_t {
+pub struct ocelot_stream_wire_cont_header_t {
     pub magic: u32,
     pub profile: u8,
     pub flags: u8,
@@ -154,11 +154,11 @@ pub struct ocelot_wire_cont_header_t {
 
 const _: () = {
     assert!(core::mem::size_of::<ocelot_status_t>() == 4);
-    assert!(core::mem::size_of::<ocelot_profile_t>() == 4);
+    assert!(core::mem::size_of::<ocelot_stream_profile_t>() == 4);
     assert!(core::mem::size_of::<ocelot_isa_t>() == 4);
-    assert!(core::mem::size_of::<ocelot_config_t>() == 128);
-    assert!(core::mem::size_of::<ocelot_wire_header_t>() == 48);
-    assert!(core::mem::size_of::<ocelot_wire_cont_header_t>() == 16);
+    assert!(core::mem::size_of::<ocelot_stream_config_t>() == 128);
+    assert!(core::mem::size_of::<ocelot_stream_wire_header_t>() == 48);
+    assert!(core::mem::size_of::<ocelot_stream_wire_cont_header_t>() == 16);
 };
 
 extern "C" {
@@ -169,56 +169,56 @@ extern "C" {
         isa_override: ocelot_isa_t,
         isa_out: *mut ocelot_isa_t,
     ) -> ocelot_status_t;
-    pub fn ocelot_config_init(
-        config_out: *mut ocelot_config_t,
+    pub fn ocelot_stream_config_init(
+        config_out: *mut ocelot_stream_config_t,
         config_bytes: usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_recommended_max_diff(
+    pub fn ocelot_stream_recommended_max_diff(
         set_cardinality: u32,
         key_bytes: u32,
-        profile: ocelot_profile_t,
+        profile: ocelot_stream_profile_t,
     ) -> u32;
 
     // 2. Checked Workspace Requirements (5 exports)
     pub fn ocelot_workspace_alignment() -> usize;
-    pub fn ocelot_encoder_workspace_bytes(
-        config: *const ocelot_config_t,
+    pub fn ocelot_stream_encoder_workspace_bytes(
+        config: *const ocelot_stream_config_t,
         bytes_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_encoder_mt_scratch_bytes(
-        config: *const ocelot_config_t,
+    pub fn ocelot_stream_encoder_mt_scratch_bytes(
+        config: *const ocelot_stream_config_t,
         num_threads: u32,
         bytes_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_decoder_workspace_bytes(
-        config: *const ocelot_config_t,
+    pub fn ocelot_stream_decoder_workspace_bytes(
+        config: *const ocelot_stream_config_t,
         bytes_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_pinsketch_workspace_bytes(
-        config: *const ocelot_config_t,
+    pub fn ocelot_stream_pinsketch_workspace_bytes(
+        config: *const ocelot_stream_config_t,
         encoder_bytes_out: *mut usize,
         decoder_bytes_out: *mut usize,
     ) -> ocelot_status_t;
 
-    // 3. Encoder Construction, Live Maintenance & Frame Emission (9 exports)
-    pub fn ocelot_encoder_init(
-        config: *const ocelot_config_t,
+    // 3. StreamEncoder Construction, Live Maintenance & Frame Emission (9 exports)
+    pub fn ocelot_stream_encoder_init(
+        config: *const ocelot_stream_config_t,
         arena: *mut c_void,
         arena_bytes: usize,
-        encoder_out: *mut *mut ocelot_encoder_t,
+        encoder_out: *mut *mut ocelot_stream_encoder_t,
     ) -> ocelot_status_t;
-    pub fn ocelot_encoder_reset(
-        encoder: *mut ocelot_encoder_t,
-        config: *const ocelot_config_t,
+    pub fn ocelot_stream_encoder_reset(
+        encoder: *mut ocelot_stream_encoder_t,
+        config: *const ocelot_stream_config_t,
         keep_keys: u32,
     ) -> ocelot_status_t;
-    pub fn ocelot_encoder_ingest_batch(
-        encoder: *mut ocelot_encoder_t,
+    pub fn ocelot_stream_encoder_ingest_batch(
+        encoder: *mut ocelot_stream_encoder_t,
         keys: *const c_void,
         key_count: usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_encoder_ingest_batch_mt(
-        encoder: *mut ocelot_encoder_t,
+    pub fn ocelot_stream_encoder_ingest_batch_mt(
+        encoder: *mut ocelot_stream_encoder_t,
         keys: *const c_void,
         key_count: usize,
         num_threads: u32,
@@ -227,68 +227,68 @@ extern "C" {
         mt_scratch: *mut c_void,
         mt_scratch_bytes: usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_encoder_add_key(
-        encoder: *mut ocelot_encoder_t,
+    pub fn ocelot_stream_encoder_add_key(
+        encoder: *mut ocelot_stream_encoder_t,
         key: *const c_void,
     ) -> ocelot_status_t;
-    pub fn ocelot_encoder_remove_key(
-        encoder: *mut ocelot_encoder_t,
+    pub fn ocelot_stream_encoder_remove_key(
+        encoder: *mut ocelot_stream_encoder_t,
         key: *const c_void,
     ) -> ocelot_status_t;
-    pub fn ocelot_encoder_merge_partial(
-        dst: *mut ocelot_encoder_t,
-        src: *const ocelot_encoder_t,
+    pub fn ocelot_stream_encoder_merge_partial(
+        dst: *mut ocelot_stream_encoder_t,
+        src: *const ocelot_stream_encoder_t,
     ) -> ocelot_status_t;
-    pub fn ocelot_encoder_emit_cells(
-        encoder: *mut ocelot_encoder_t,
+    pub fn ocelot_stream_encoder_emit_cells(
+        encoder: *mut ocelot_stream_encoder_t,
         cell_start: u32,
         cell_count: u32,
         dst: *mut c_void,
         dst_bytes: usize,
         written_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_encoder_emit_packet0(
-        encoder: *mut ocelot_encoder_t,
+    pub fn ocelot_stream_encoder_emit_packet0(
+        encoder: *mut ocelot_stream_encoder_t,
         dst: *mut c_void,
         dst_bytes: usize,
         written_out: *mut usize,
     ) -> ocelot_status_t;
 
-    // 4. Streaming Resumable Decoder & Verified Directional Extraction (9 exports)
-    pub fn ocelot_decoder_init(
-        config: *const ocelot_config_t,
+    // 4. Streaming Resumable StreamDecoder & Verified Directional Extraction (9 exports)
+    pub fn ocelot_stream_decoder_init(
+        config: *const ocelot_stream_config_t,
         arena: *mut c_void,
         arena_bytes: usize,
-        decoder_out: *mut *mut ocelot_decoder_t,
+        decoder_out: *mut *mut ocelot_stream_decoder_t,
     ) -> ocelot_status_t;
-    pub fn ocelot_decoder_reset(
-        decoder: *mut ocelot_decoder_t,
-        config: *const ocelot_config_t,
+    pub fn ocelot_stream_decoder_reset(
+        decoder: *mut ocelot_stream_decoder_t,
+        config: *const ocelot_stream_config_t,
         keep_keys: u32,
     ) -> ocelot_status_t;
-    pub fn ocelot_decoder_ingest_local_batch(
-        decoder: *mut ocelot_decoder_t,
+    pub fn ocelot_stream_decoder_ingest_local_batch(
+        decoder: *mut ocelot_stream_decoder_t,
         keys: *const c_void,
         key_count: usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_decoder_ingest_remote_frame(
-        decoder: *mut ocelot_decoder_t,
+    pub fn ocelot_stream_decoder_ingest_remote_frame(
+        decoder: *mut ocelot_stream_decoder_t,
         frame: *const c_void,
         frame_bytes: usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_decoder_try_packet0(decoder: *mut ocelot_decoder_t) -> ocelot_status_t;
-    pub fn ocelot_decoder_step_peel(
-        decoder: *mut ocelot_decoder_t,
+    pub fn ocelot_stream_decoder_try_packet0(decoder: *mut ocelot_stream_decoder_t) -> ocelot_status_t;
+    pub fn ocelot_stream_decoder_step_peel(
+        decoder: *mut ocelot_stream_decoder_t,
         pop_budget: u32,
     ) -> ocelot_status_t;
-    pub fn ocelot_decoder_try_s3_escape(decoder: *mut ocelot_decoder_t) -> ocelot_status_t;
-    pub fn ocelot_decoder_diff_counts(
-        decoder: *const ocelot_decoder_t,
+    pub fn ocelot_stream_decoder_try_s3_escape(decoder: *mut ocelot_stream_decoder_t) -> ocelot_status_t;
+    pub fn ocelot_stream_decoder_diff_counts(
+        decoder: *const ocelot_stream_decoder_t,
         only_remote_count_out: *mut usize,
         only_local_count_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_decoder_extract_diff(
-        decoder: *const ocelot_decoder_t,
+    pub fn ocelot_stream_decoder_extract_diff(
+        decoder: *const ocelot_stream_decoder_t,
         only_remote: *mut c_void,
         remote_capacity: usize,
         only_local: *mut c_void,
@@ -296,20 +296,20 @@ extern "C" {
     ) -> ocelot_status_t;
 
     // 5. Wire Header Serialization & Frame Sizing (3 exports)
-    pub fn ocelot_wire_header_encode(
-        header: *const ocelot_wire_header_t,
+    pub fn ocelot_stream_wire_header_encode(
+        header: *const ocelot_stream_wire_header_t,
         dst: *mut c_void,
         dst_bytes: usize,
         written_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_wire_header_decode(
+    pub fn ocelot_stream_wire_header_decode(
         src: *const c_void,
         src_bytes: usize,
-        header_out: *mut ocelot_wire_header_t,
+        header_out: *mut ocelot_stream_wire_header_t,
         header_bytes_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_frame_bytes_bound(
-        profile: ocelot_profile_t,
+    pub fn ocelot_stream_frame_bytes_bound(
+        profile: ocelot_stream_profile_t,
         flags: u32,
         cell_start: u32,
         cell_count: u32,
@@ -319,57 +319,56 @@ extern "C" {
 
 
 // =========================================================================
-// OCELOT_2.0 (`OC20` / `OR20`) Additive 28-Export C99 ABI
+// 2-Flight Algebraic Sync (`ocelot_sync_*`, `OCSY` / `OCSR`)
 // =========================================================================
 
-pub const OCELOT_V2_API_VERSION: u32 = 2;
-pub const OCELOT_V2_WIRE_MAGIC: u32 = 0x3032_434F;
-pub const OCELOT_V2_WIRE_REQ_MAGIC: u32 = 0x3032_524F;
-pub const OCELOT_V2_WIRE_MAJOR: u8 = 2;
-pub const OCELOT_V2_WIRE_MINOR: u8 = 0;
-pub const OCELOT_V2_WIRE_HEADER_BYTES: usize = 48;
-pub const OCELOT_V2_WIRE_REQ16_BYTES: usize = 16;
-pub const OCELOT_V2_WIRE_REQ32_BYTES: usize = 32;
-pub const OCELOT_V2_MAX_DIFF_SMALL: u32 = 996;
-pub const OCELOT_V2_MAX_DIFF_10K: u32 = 10_000;
-pub const OCELOT_V2_TIER_AUTO: u32 = 0xFFFF_FFFF;
-pub const OCELOT_V2_LOOKUP_ERROR: u32 = 0xFFFF_FFFF;
+pub const OCELOT_SYNC_WIRE_MAGIC: u32 = 0x5953_434F;
+pub const OCELOT_SYNC_WIRE_REQ_MAGIC: u32 = 0x5253_434F;
+pub const OCELOT_SYNC_WIRE_MAJOR: u8 = 2;
+pub const OCELOT_SYNC_WIRE_MINOR: u8 = 0;
+pub const OCELOT_SYNC_WIRE_HEADER_BYTES: usize = 48;
+pub const OCELOT_SYNC_WIRE_REQ16_BYTES: usize = 16;
+pub const OCELOT_SYNC_WIRE_REQ32_BYTES: usize = 32;
+pub const OCELOT_SYNC_MAX_DIFF_SMALL: u32 = 996;
+pub const OCELOT_SYNC_MAX_DIFF_10K: u32 = 10_000;
+pub const OCELOT_SYNC_TIER_AUTO: u32 = 0xFFFF_FFFF;
+pub const OCELOT_SYNC_LOOKUP_ERROR: u32 = 0xFFFF_FFFF;
 
-pub type ocelot_v2_profile_t = u32;
-pub const OCELOT_V2_PROFILE_SLPB8: ocelot_v2_profile_t = 0x03;
-pub const OCELOT_V2_PROFILE_T3_INDEXED46: ocelot_v2_profile_t = 0x04;
-pub const OCELOT_V2_PROFILE_T5A_CYCLIC32: ocelot_v2_profile_t = 0x05;
-pub const OCELOT_V2_PROFILE_T5C_LOOKUP32: ocelot_v2_profile_t = 0x07;
+pub type ocelot_sync_profile_t = u32;
+pub const OCELOT_SYNC_PROFILE_SLPB8: ocelot_sync_profile_t = 0x03;
+pub const OCELOT_SYNC_PROFILE_INDEXED46: ocelot_sync_profile_t = 0x04;
+pub const OCELOT_SYNC_PROFILE_CYCLIC32: ocelot_sync_profile_t = 0x05;
+pub const OCELOT_SYNC_PROFILE_LOOKUP32: ocelot_sync_profile_t = 0x07;
 
-pub const OCELOT_V2_FLAG_JR_IRS: u32 = 0x08;
-pub const OCELOT_V2_FLAG_TWO_FLIGHT: u32 = 0x40;
+pub const OCELOT_SYNC_FLAG_JR_IRS: u32 = 0x08;
+pub const OCELOT_SYNC_FLAG_TWO_FLIGHT: u32 = 0x40;
 
-pub const OCELOT_V2_REQ_FLAG_NEED_10K: u8 = 0x01;
-pub const OCELOT_V2_REQ_FLAG_JR_IRS: u8 = 0x02;
-pub const OCELOT_V2_REQ_FLAG_STAGE_A_BAND: u8 = 0x04;
-pub const OCELOT_V2_REQ_FLAG_STAGE_B_BAND: u8 = 0x08;
+pub const OCELOT_SYNC_REQ_FLAG_NEED_10K: u8 = 0x01;
+pub const OCELOT_SYNC_REQ_FLAG_JR_IRS: u8 = 0x02;
+pub const OCELOT_SYNC_REQ_FLAG_STAGE_A_BAND: u8 = 0x04;
+pub const OCELOT_SYNC_REQ_FLAG_STAGE_B_BAND: u8 = 0x08;
 
-pub const OCELOT_V2_FLIGHT_MASK: u8 = 0x03;
-pub const OCELOT_V2_FLIGHT_1RTT: u8 = 0x00;
-pub const OCELOT_V2_FLIGHT_1: u8 = 0x01;
-pub const OCELOT_V2_FLIGHT_2: u8 = 0x02;
-pub const OCELOT_V2_FLIGHT_STAGE_B: u8 = 0x03;
-pub const OCELOT_V2_WIRE_FLAG_MODE_10K: u8 = 0x04;
-pub const OCELOT_V2_WIRE_FLAG_JR_IRS: u8 = 0x08;
-pub const OCELOT_V2_WIRE_FLAG_PS24_ONLY: u8 = 0x10;
-pub const OCELOT_V2_WIRE_FLAG_ANCHOR_ONLY: u8 = 0x20;
+pub const OCELOT_SYNC_FLIGHT_MASK: u8 = 0x03;
+pub const OCELOT_SYNC_FLIGHT_1RTT: u8 = 0x00;
+pub const OCELOT_SYNC_FLIGHT_1: u8 = 0x01;
+pub const OCELOT_SYNC_FLIGHT_2: u8 = 0x02;
+pub const OCELOT_SYNC_FLIGHT_STAGE_B: u8 = 0x03;
+pub const OCELOT_SYNC_WIRE_FLAG_MODE_10K: u8 = 0x04;
+pub const OCELOT_SYNC_WIRE_FLAG_JR_IRS: u8 = 0x08;
+pub const OCELOT_SYNC_WIRE_FLAG_PS24_ONLY: u8 = 0x10;
+pub const OCELOT_SYNC_WIRE_FLAG_ANCHOR_ONLY: u8 = 0x20;
 
 #[repr(C)]
-pub struct ocelot_v2_encoder_t {
+pub struct ocelot_sync_encoder_t {
     _private: [u8; 0],
 }
 
 #[repr(C)]
-pub struct ocelot_v2_decoder_t {
+pub struct ocelot_sync_decoder_t {
     _private: [u8; 0],
 }
 
-pub type ocelot_v2_lookup_key_fn_t = Option<
+pub type ocelot_sync_lookup_key_fn_t = Option<
     unsafe extern "C" fn(
         lookup_ctx: *mut c_void,
         h0_header64: u64,
@@ -380,7 +379,7 @@ pub type ocelot_v2_lookup_key_fn_t = Option<
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ocelot_v2_config_t {
+pub struct ocelot_sync_config_t {
     pub struct_bytes: u32,
     pub api_version: u32,
     pub profile: u32,
@@ -398,7 +397,7 @@ pub struct ocelot_v2_config_t {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ocelot_v2_wire_header_t {
+pub struct ocelot_sync_wire_header_t {
     pub magic: u32,
     pub version_major: u8,
     pub version_minor: u8,
@@ -415,7 +414,7 @@ pub struct ocelot_v2_wire_header_t {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ocelot_v2_wire_req_t {
+pub struct ocelot_sync_wire_req_t {
     pub magic: u32,
     pub profile_id: u8,
     pub req_flags: u8,
@@ -425,50 +424,50 @@ pub struct ocelot_v2_wire_req_t {
     pub r_e: [u16; 8],
 }
 
-const _: [(); 128] = [(); core::mem::size_of::<ocelot_v2_config_t>()];
-const _: [(); 48] = [(); core::mem::size_of::<ocelot_v2_wire_header_t>()];
-const _: [(); 32] = [(); core::mem::size_of::<ocelot_v2_wire_req_t>()];
+const _: [(); 128] = [(); core::mem::size_of::<ocelot_sync_config_t>()];
+const _: [(); 48] = [(); core::mem::size_of::<ocelot_sync_wire_header_t>()];
+const _: [(); 32] = [(); core::mem::size_of::<ocelot_sync_wire_req_t>()];
 
 extern "C" {
-    pub fn ocelot_v2_config_init(
-        config_out: *mut ocelot_v2_config_t,
+    pub fn ocelot_sync_config_init(
+        config_out: *mut ocelot_sync_config_t,
         struct_bytes: usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_encoder_workspace_bytes(
-        config: *const ocelot_v2_config_t,
+    pub fn ocelot_sync_encoder_workspace_bytes(
+        config: *const ocelot_sync_config_t,
         bytes_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_encoder_mt_scratch_bytes(
-        config: *const ocelot_v2_config_t,
+    pub fn ocelot_sync_encoder_mt_scratch_bytes(
+        config: *const ocelot_sync_config_t,
         num_threads: u32,
         bytes_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_decoder_workspace_bytes(
-        config: *const ocelot_v2_config_t,
+    pub fn ocelot_sync_decoder_workspace_bytes(
+        config: *const ocelot_sync_config_t,
         bytes_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_frame_bytes_bound(
-        config: *const ocelot_v2_config_t,
+    pub fn ocelot_sync_frame_bytes_bound(
+        config: *const ocelot_sync_config_t,
         bytes_out: *mut usize,
     ) -> ocelot_status_t;
 
-    pub fn ocelot_v2_encoder_init(
-        config: *const ocelot_v2_config_t,
+    pub fn ocelot_sync_encoder_init(
+        config: *const ocelot_sync_config_t,
         arena: *mut c_void,
         arena_bytes: usize,
-        encoder_out: *mut *mut ocelot_v2_encoder_t,
+        encoder_out: *mut *mut ocelot_sync_encoder_t,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_encoder_reset(
-        encoder: *mut ocelot_v2_encoder_t,
-        config: *const ocelot_v2_config_t,
+    pub fn ocelot_sync_encoder_reset(
+        encoder: *mut ocelot_sync_encoder_t,
+        config: *const ocelot_sync_config_t,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_encoder_ingest_batch(
-        encoder: *mut ocelot_v2_encoder_t,
+    pub fn ocelot_sync_encoder_ingest_batch(
+        encoder: *mut ocelot_sync_encoder_t,
         keys: *const c_void,
         key_count: usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_encoder_ingest_batch_mt(
-        encoder: *mut ocelot_v2_encoder_t,
+    pub fn ocelot_sync_encoder_ingest_batch_mt(
+        encoder: *mut ocelot_sync_encoder_t,
         keys: *const c_void,
         key_count: usize,
         num_threads: u32,
@@ -477,19 +476,19 @@ extern "C" {
         mt_scratch: *mut c_void,
         mt_scratch_bytes: usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_encoder_merge_partial(
-        dst: *mut ocelot_v2_encoder_t,
-        src: *const ocelot_v2_encoder_t,
+    pub fn ocelot_sync_encoder_merge_partial(
+        dst: *mut ocelot_sync_encoder_t,
+        src: *const ocelot_sync_encoder_t,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_encoder_emit_flight1(
-        encoder: *mut ocelot_v2_encoder_t,
+    pub fn ocelot_sync_encoder_emit_flight1(
+        encoder: *mut ocelot_sync_encoder_t,
         tier_hint: u32,
         dst: *mut c_void,
         dst_bytes: usize,
         written_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_encoder_respond(
-        encoder: *mut ocelot_v2_encoder_t,
+    pub fn ocelot_sync_encoder_respond(
+        encoder: *mut ocelot_sync_encoder_t,
         req_frame: *const c_void,
         req_bytes: usize,
         dst: *mut c_void,
@@ -497,69 +496,69 @@ extern "C" {
         written_out: *mut usize,
     ) -> ocelot_status_t;
 
-    pub fn ocelot_v2_decoder_init(
-        config: *const ocelot_v2_config_t,
+    pub fn ocelot_sync_decoder_init(
+        config: *const ocelot_sync_config_t,
         arena: *mut c_void,
         arena_bytes: usize,
-        decoder_out: *mut *mut ocelot_v2_decoder_t,
+        decoder_out: *mut *mut ocelot_sync_decoder_t,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_decoder_reset(
-        decoder: *mut ocelot_v2_decoder_t,
-        config: *const ocelot_v2_config_t,
+    pub fn ocelot_sync_decoder_reset(
+        decoder: *mut ocelot_sync_decoder_t,
+        config: *const ocelot_sync_config_t,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_decoder_set_lookup(
-        decoder: *mut ocelot_v2_decoder_t,
-        lookup_fn: ocelot_v2_lookup_key_fn_t,
+    pub fn ocelot_sync_decoder_set_lookup(
+        decoder: *mut ocelot_sync_decoder_t,
+        lookup_fn: ocelot_sync_lookup_key_fn_t,
         lookup_ctx: *mut c_void,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_decoder_ingest_local_batch(
-        decoder: *mut ocelot_v2_decoder_t,
+    pub fn ocelot_sync_decoder_ingest_local_batch(
+        decoder: *mut ocelot_sync_decoder_t,
         keys: *const c_void,
         key_count: usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_decoder_process_frame(
-        decoder: *mut ocelot_v2_decoder_t,
+    pub fn ocelot_sync_decoder_process_frame(
+        decoder: *mut ocelot_sync_decoder_t,
         remote_frame: *const c_void,
         remote_bytes: usize,
         req_out: *mut c_void,
         req_capacity: usize,
         req_written_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_decoder_diff_counts(
-        decoder: *const ocelot_v2_decoder_t,
+    pub fn ocelot_sync_decoder_diff_counts(
+        decoder: *const ocelot_sync_decoder_t,
         only_remote_count_out: *mut usize,
         only_local_count_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_v2_decoder_extract_diff(
-        decoder: *const ocelot_v2_decoder_t,
+    pub fn ocelot_sync_decoder_extract_diff(
+        decoder: *const ocelot_sync_decoder_t,
         only_remote: *mut c_void,
         remote_capacity: usize,
         only_local: *mut c_void,
         local_capacity: usize,
     ) -> ocelot_status_t;
 
-    pub fn ocelot_v2_wire_header_decode(
+    pub fn ocelot_sync_wire_header_decode(
         src: *const c_void,
         src_bytes: usize,
-        header_out: *mut ocelot_v2_wire_header_t,
+        header_out: *mut ocelot_sync_wire_header_t,
     ) -> ocelot_status_t;
 
-    // Additive OCELOT_2.0 streaming transport, stateless MT receiver & peel-gate exports (8)
-    pub fn ocelot_burst_interleave32_frame(slot_idx: u32) -> u32;
-    pub fn ocelot_schedule_tx_frame(
+    // Additive OCELOT_1.0 streaming transport, stateless MT receiver & peel-gate exports (8)
+    pub fn ocelot_stream_burst_interleave32_frame(slot_idx: u32) -> u32;
+    pub fn ocelot_stream_schedule_tx_frame(
         tx_slot: u32,
         anchor_dup_slot: u32,
         use_interleave32: u32,
     ) -> u32;
-    pub fn ocelot_decoder_has_anchor(decoder: *const ocelot_decoder_t) -> u32;
-    pub fn ocelot_decoder_contiguous_prefix_cells(decoder: *const ocelot_decoder_t) -> u32;
-    pub fn ocelot_decoder_mt_scratch_bytes(
-        config: *const ocelot_config_t,
+    pub fn ocelot_stream_decoder_has_anchor(decoder: *const ocelot_stream_decoder_t) -> u32;
+    pub fn ocelot_stream_decoder_contiguous_prefix_cells(decoder: *const ocelot_stream_decoder_t) -> u32;
+    pub fn ocelot_stream_decoder_mt_scratch_bytes(
+        config: *const ocelot_stream_config_t,
         num_threads: u32,
         bytes_out: *mut usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_decoder_ingest_local_batch_mt(
-        decoder: *mut ocelot_decoder_t,
+    pub fn ocelot_stream_decoder_ingest_local_batch_mt(
+        decoder: *mut ocelot_stream_decoder_t,
         keys: *const c_void,
         key_count: usize,
         num_threads: u32,
@@ -568,12 +567,12 @@ extern "C" {
         mt_scratch: *mut c_void,
         mt_scratch_bytes: usize,
     ) -> ocelot_status_t;
-    pub fn ocelot_decoder_set_peel_gate(
-        decoder: *mut ocelot_decoder_t,
+    pub fn ocelot_stream_decoder_set_peel_gate(
+        decoder: *mut ocelot_stream_decoder_t,
         threshold_x100: u32,
     ) -> ocelot_status_t;
-    pub fn ocelot_decoder_step_peel_gated(
-        decoder: *mut ocelot_decoder_t,
+    pub fn ocelot_stream_decoder_step_peel_gated(
+        decoder: *mut ocelot_stream_decoder_t,
         pop_budget: u32,
         force_final_peel: u32,
     ) -> ocelot_status_t;

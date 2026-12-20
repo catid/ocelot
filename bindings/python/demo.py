@@ -14,17 +14,17 @@ def main() -> None:
     only_a = [0xAAAA000000000001 + i for i in range(6)]
     only_b = [0xBBBB000000000001 + i for i in range(4)]
 
-    cfg = ocelot.Config(
-        profile=ocelot.Profile.PAIR3_21B,
+    cfg = ocelot.StreamConfig(
+        profile=ocelot.StreamProfile.PAIR3_21B,
         key_bytes=8,
         max_keys=2048,
         max_cells=512,
         max_diff=512,
-        flags=ocelot.OCELOT_FLAG_PINSKETCH_D32 | ocelot.OCELOT_FLAG_PRF_AES128_MMO,
+        flags=ocelot.OCELOT_STREAM_FLAG_PINSKETCH_D32 | ocelot.OCELOT_STREAM_FLAG_PRF_AES128_MMO,
         session_id=b"\x42" * 16,
     )
 
-    with ocelot.Encoder(cfg) as enc, ocelot.Decoder(cfg) as dec:
+    with ocelot.StreamEncoder(cfg) as enc, ocelot.StreamDecoder(cfg) as dec:
         enc.ingest_batch_mt(pack_u64s(shared + only_a), num_threads=4)
         dec.ingest_local_batch(pack_u64s(shared + only_b))
         pkt0 = enc.emit_packet0()

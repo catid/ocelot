@@ -25,11 +25,11 @@ func makeTestKeys(count int, seed uint64) []byte {
 // Regression test for P0-11: empty, single-key, and numThreads==1 calls must
 // short-circuit BEFORE allocating or reserving any MT scratch or worker threads.
 func TestMtShortCircuitZeroScratchAlloc(t *testing.T) {
-	cfg := NewConfig(ProfilePair3_21B, 8, 2048, 512, 512)
-	cfg.Flags = FlagPinSketchD32 | FlagPRFAES128MMO
+	cfg := NewStreamConfig(StreamProfilePair3_21B, 8, 2048, 512, 512)
+	cfg.Flags = StreamFlagPinSketchD32 | StreamFlagPRFAES128MMO
 	cfg.SessionID[0] = 0x33
 
-	enc, err := NewEncoder(cfg)
+	enc, err := NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestMtShortCircuitZeroScratchAlloc(t *testing.T) {
 	}
 
 	// Verify the short-circuited 33 keys actually ingested cleanly into the sketch.
-	ref, err := NewEncoder(cfg)
+	ref, err := NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestMtShortCircuitZeroScratchAlloc(t *testing.T) {
 	if err := ref.IngestBatch(allKeys); err != nil {
 		t.Fatal(err)
 	}
-	capBytes, err := FrameBytesBound(cfg.Profile, cfg.Flags, 0, Packet0Cells)
+	capBytes, err := StreamFrameBytesBound(cfg.Profile, cfg.Flags, 0, StreamPacket0Cells)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,20 +91,20 @@ func TestMtShortCircuitZeroScratchAlloc(t *testing.T) {
 }
 
 // Regression test for P0-11: persistent native pthread pool spawns workers once
-// inside NewMtScratch and performs 0 pthread spawns and 0 Go allocations across
+// inside NewStreamMtScratch and performs 0 pthread spawns and 0 Go allocations across
 // steady-state repeated MT ingest calls.
 func TestMtPersistentWorkerPoolReuseAndZeroAllocs(t *testing.T) {
-	cfg := NewConfig(ProfilePair3_21B, 8, 0, 256, 128)
-	cfg.Flags = FlagPinSketchD32 | FlagPRFAES128MMO
+	cfg := NewStreamConfig(StreamProfilePair3_21B, 8, 0, 256, 128)
+	cfg.Flags = StreamFlagPinSketchD32 | StreamFlagPRFAES128MMO
 	cfg.SessionID[0] = 0x5A
 
-	enc, err := NewEncoder(cfg)
+	enc, err := NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer enc.Close()
 
-	scratch, err := NewMtScratch(cfg, 4)
+	scratch, err := NewStreamMtScratch(cfg, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestMtPersistentWorkerPoolReuseAndZeroAllocs(t *testing.T) {
 	}
 
 	// Verify wire output matches 1T reference after 32nd reused dispatch.
-	ref, err := NewEncoder(cfg)
+	ref, err := NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestMtPersistentWorkerPoolReuseAndZeroAllocs(t *testing.T) {
 	if err := ref.IngestBatch(keys); err != nil {
 		t.Fatal(err)
 	}
-	capBytes, err := FrameBytesBound(cfg.Profile, cfg.Flags, 0, Packet0Cells)
+	capBytes, err := StreamFrameBytesBound(cfg.Profile, cfg.Flags, 0, StreamPacket0Cells)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,21 +198,21 @@ func TestMtPersistentWorkerPoolReuseAndZeroAllocs(t *testing.T) {
 }
 
 func TestR2P214TrampolineInvalidHandleRecovery(t *testing.T) {
-	// Zero handle returns OCELOT_V2_LOOKUP_ERROR without panic.
-	if got := callV2TrampolineForTest(0, 42); got != V2LookupError {
-		t.Fatalf("handle 0 returned %d, want %d", got, V2LookupError)
+	// Zero handle returns OCELOT_SYNC_LOOKUP_ERROR without panic.
+	if got := callSyncTrampolineForTest(0, 42); got != SyncLookupError {
+		t.Fatalf("handle 0 returned %d, want %d", got, SyncLookupError)
 	}
 	// Retired nonzero cgo.Handle triggers panic inside cgo.Handle.Value(), which MUST be caught at trampoline entry!
 	h := cgo.NewHandle(12345)
 	h.Delete()
-	if got := callV2TrampolineForTest(uintptr(h), 42); got != V2LookupError {
-		t.Fatalf("deleted handle returned %d, want %d", got, V2LookupError)
+	if got := callSyncTrampolineForTest(uintptr(h), 42); got != SyncLookupError {
+		t.Fatalf("deleted handle returned %d, want %d", got, SyncLookupError)
 	}
-	// Valid cgo.Handle holding wrong type returns OCELOT_V2_LOOKUP_ERROR cleanly.
+	// Valid cgo.Handle holding wrong type returns OCELOT_SYNC_LOOKUP_ERROR cleanly.
 	hWrong := cgo.NewHandle("wrong_type")
 	defer hWrong.Delete()
-	if got := callV2TrampolineForTest(uintptr(hWrong), 42); got != V2LookupError {
-		t.Fatalf("wrong-type handle returned %d, want %d", got, V2LookupError)
+	if got := callSyncTrampolineForTest(uintptr(hWrong), 42); got != SyncLookupError {
+		t.Fatalf("wrong-type handle returned %d, want %d", got, SyncLookupError)
 	}
 }
 
@@ -227,19 +227,19 @@ func assertGoStatus(t *testing.T, err error, want int32) {
 	}
 }
 
-func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
-	// 1. Stateless v1 Decoder MT: genuine >= 131,072-key parallel dispatch + explicit scratch
-	cfg := NewConfig(ProfilePair3_21B, 8, 0, 256, 128)
-	cfg.Flags = FlagPinSketchD32 | FlagPRFAES128MMO
+func TestZeroAllocsDecoderAndSyncEncoderMT(t *testing.T) {
+	// 1. Stateless StreamDecoder MT: genuine >= 131,072-key parallel dispatch + explicit scratch
+	cfg := NewStreamConfig(StreamProfilePair3_21B, 8, 0, 256, 128)
+	cfg.Flags = StreamFlagPinSketchD32 | StreamFlagPRFAES128MMO
 	cfg.SessionID[0] = 0x71
 
-	dec, err := NewDecoder(cfg)
+	dec, err := NewStreamDecoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dec.Close()
 
-	decScr, err := NewDecoderMtScratch(cfg, 4)
+	decScr, err := NewStreamDecoderMtScratch(cfg, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 		}
 	})
 	if allocDecShortcut != 0 {
-		t.Fatalf("expected 0 Go allocs/run for shortcut Decoder.IngestLocalBatchMTWithScratch, got %v", allocDecShortcut)
+		t.Fatalf("expected 0 Go allocs/run for shortcut StreamDecoder.IngestLocalBatchMTWithScratch, got %v", allocDecShortcut)
 	}
 
 	_, decScrCreated0, decScrDisp0 := decScr.state.poolStats()
@@ -278,7 +278,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 	})
 	_, decScrCreated1, decScrDisp1 := decScr.state.poolStats()
 	if allocDecWithScratch != 0 || decScrCreated1 != decScrCreated0 || decScrDisp1 < decScrDisp0+4 {
-		t.Fatalf("explicit 131k Decoder MT: allocs=%v created %d->%d disp %d->%d",
+		t.Fatalf("explicit 131k StreamDecoder MT: allocs=%v created %d->%d disp %d->%d",
 			allocDecWithScratch, decScrCreated0, decScrCreated1, decScrDisp0, decScrDisp1)
 	}
 
@@ -289,13 +289,13 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 	})
 	_, decCreated1, decDisp1 := dec.state.mtScratch.state.poolStats()
 	if allocDecCached != 0 || decCreated1 != decCreated0 || decDisp1 < decDisp0+4 {
-		t.Fatalf("cached 131k Decoder MT: allocs=%v created %d->%d disp %d->%d",
+		t.Fatalf("cached 131k StreamDecoder MT: allocs=%v created %d->%d disp %d->%d",
 			allocDecCached, decCreated0, decCreated1, decDisp0, decDisp1)
 	}
 
 	// Verify exact serial vs parallel directional reconciliation parity on 131,072 keys (R4-P2-09)
 	{
-		enc131, err := NewEncoder(cfg)
+		enc131, err := NewStreamEncoder(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -308,7 +308,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 		if err := enc131.IngestBatch(remOnly); err != nil {
 			t.Fatal(err)
 		}
-		bound, err := FrameBytesBound(cfg.Profile, cfg.Flags, 0, cfg.MaxCells)
+		bound, err := StreamFrameBytesBound(cfg.Profile, cfg.Flags, 0, cfg.MaxCells)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -318,7 +318,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 			t.Fatal(err)
 		}
 		frm := frmBuf[:nFrm]
-		dec1T, err := NewDecoder(cfg)
+		dec1T, err := NewStreamDecoder(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -366,177 +366,177 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 				t.Fatal(err)
 			}
 			if string(remMT) != string(rem1T) || string(locMT) != string(loc1T) {
-				t.Fatalf("131k Decoder 1T vs MT(explicit=%v) directional diff mismatch", useExplicit)
+				t.Fatalf("131k StreamDecoder 1T vs MT(explicit=%v) directional diff mismatch", useExplicit)
 			}
 		}
 	}
 
-	// 2. V2Encoder MT: explicit scratch + cached genuine parallel dispatch (131,072-key workload) + 1-key shortcut
-	v2Cfg := V2Config{
-		Profile:   V2ProfileT3Indexed46,
+	// 2. SyncEncoder MT: explicit scratch + cached genuine parallel dispatch (131,072-key workload) + 1-key shortcut
+	syncCfg := SyncConfig{
+		Profile:   SyncProfileIndexed46,
 		KeyBytes:  8,
 		MaxDiff:   64,
 		SessionID: [16]byte{0x91, 0x92},
 	}
-	v2Enc, err := NewV2Encoder(v2Cfg)
+	syncEnc, err := NewSyncEncoder(syncCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer v2Enc.Close()
+	defer syncEnc.Close()
 
-	v2Scr, err := NewV2MtScratch(v2Cfg, 4)
+	syncScr, err := NewSyncMtScratch(syncCfg, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer v2Scr.Close()
+	defer syncScr.Close()
 
-	v2ParKeys := makeTestKeys(131072, 0x50000001)
+	syncParKeys := makeTestKeys(131072, 0x50000001)
 
-	// Warm V2 cached scratch & mtNeedLocked cache on genuine 131,072-key parallel batch
-	if err := v2Enc.IngestBatchMT(v2ParKeys, 4); err != nil {
+	// Warm Sync cached scratch & mtNeedLocked cache on genuine 131,072-key parallel batch
+	if err := syncEnc.IngestBatchMT(syncParKeys, 4); err != nil {
 		t.Fatal(err)
 	}
-	if err := v2Enc.IngestBatchMTWithScratch(v2ParKeys, 4, v2Scr); err != nil {
+	if err := syncEnc.IngestBatchMTWithScratch(syncParKeys, 4, syncScr); err != nil {
 		t.Fatal(err)
 	}
 
-	allocV2Shortcut := testing.AllocsPerRun(10, func() {
-		if err := v2Enc.IngestBatchMTWithScratch(smallKeys[:8], 4, v2Scr); err != nil {
+	allocSyncShortcut := testing.AllocsPerRun(10, func() {
+		if err := syncEnc.IngestBatchMTWithScratch(smallKeys[:8], 4, syncScr); err != nil {
 			panic(err)
 		}
 	})
-	if allocV2Shortcut != 0 {
-		t.Fatalf("expected 0 Go allocs/run for shortcut V2Encoder.IngestBatchMTWithScratch, got %v", allocV2Shortcut)
+	if allocSyncShortcut != 0 {
+		t.Fatalf("expected 0 Go allocs/run for shortcut SyncEncoder.IngestBatchMTWithScratch, got %v", allocSyncShortcut)
 	}
 
-	_, v2ScrCreated0, v2ScrDisp0 := v2Scr.state.poolStats()
-	allocV2WithScratch := testing.AllocsPerRun(6, func() {
-		if err := v2Enc.IngestBatchMTWithScratch(v2ParKeys, 4, v2Scr); err != nil {
+	_, syncScrCreated0, syncScrDisp0 := syncScr.state.poolStats()
+	allocSyncWithScratch := testing.AllocsPerRun(6, func() {
+		if err := syncEnc.IngestBatchMTWithScratch(syncParKeys, 4, syncScr); err != nil {
 			panic(err)
 		}
 	})
-	_, v2ScrCreated1, v2ScrDisp1 := v2Scr.state.poolStats()
-	if allocV2WithScratch != 0 || v2ScrCreated1 != v2ScrCreated0 || v2ScrDisp1 < v2ScrDisp0+6 {
-		t.Fatalf("explicit 131k V2Encoder MT: allocs=%v created %d->%d disp %d->%d",
-			allocV2WithScratch, v2ScrCreated0, v2ScrCreated1, v2ScrDisp0, v2ScrDisp1)
+	_, syncScrCreated1, syncScrDisp1 := syncScr.state.poolStats()
+	if allocSyncWithScratch != 0 || syncScrCreated1 != syncScrCreated0 || syncScrDisp1 < syncScrDisp0+6 {
+		t.Fatalf("explicit 131k SyncEncoder MT: allocs=%v created %d->%d disp %d->%d",
+			allocSyncWithScratch, syncScrCreated0, syncScrCreated1, syncScrDisp0, syncScrDisp1)
 	}
 
-	_, v2CachedCreated0, v2CachedDisp0 := v2Enc.state.mtScratch.state.poolStats()
-	allocV2Cached := testing.AllocsPerRun(6, func() {
-		if err := v2Enc.IngestBatchMT(v2ParKeys, 4); err != nil {
+	_, syncCachedCreated0, syncCachedDisp0 := syncEnc.state.mtScratch.state.poolStats()
+	allocSyncCached := testing.AllocsPerRun(6, func() {
+		if err := syncEnc.IngestBatchMT(syncParKeys, 4); err != nil {
 			panic(err)
 		}
 	})
-	_, v2CachedCreated1, v2CachedDisp1 := v2Enc.state.mtScratch.state.poolStats()
-	if allocV2Cached != 0 || v2CachedCreated1 != v2CachedCreated0 || v2CachedDisp1 < v2CachedDisp0+6 {
-		t.Fatalf("cached 131k V2Encoder MT: allocs=%v created %d->%d disp %d->%d",
-			allocV2Cached, v2CachedCreated0, v2CachedCreated1, v2CachedDisp0, v2CachedDisp1)
+	_, syncCachedCreated1, syncCachedDisp1 := syncEnc.state.mtScratch.state.poolStats()
+	if allocSyncCached != 0 || syncCachedCreated1 != syncCachedCreated0 || syncCachedDisp1 < syncCachedDisp0+6 {
+		t.Fatalf("cached 131k SyncEncoder MT: allocs=%v created %d->%d disp %d->%d",
+			allocSyncCached, syncCachedCreated0, syncCachedCreated1, syncCachedDisp0, syncCachedDisp1)
 	}
 
-	// Verify exact serial vs parallel V2 directional reconciliation parity on 131,072 keys (R4-P2-09, R6-Nit-06)
+	// Verify exact serial vs parallel Sync directional reconciliation parity on 131,072 keys (R4-P2-09, R6-Nit-06)
 	{
-		v2RemExtra := makeTestKeys(4, 0x99990001)
-		v2LocExtra := makeTestKeys(3, 0xAAAA0001)
-		v2Enc1T, err := NewV2Encoder(v2Cfg)
+		syncRemExtra := makeTestKeys(4, 0x99990001)
+		syncLocExtra := makeTestKeys(3, 0xAAAA0001)
+		syncEnc1T, err := NewSyncEncoder(syncCfg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer v2Enc1T.Close()
-		if err := v2Enc1T.IngestBatch(v2ParKeys); err != nil {
+		defer syncEnc1T.Close()
+		if err := syncEnc1T.IngestBatch(syncParKeys); err != nil {
 			t.Fatal(err)
 		}
-		if err := v2Enc1T.IngestBatch(v2RemExtra); err != nil {
+		if err := syncEnc1T.IngestBatch(syncRemExtra); err != nil {
 			t.Fatal(err)
 		}
-		f1T, err := v2Enc1T.EmitFlight1(V2TierAuto)
+		f1T, err := syncEnc1T.EmitFlight1(SyncTierAuto)
 		if err != nil {
 			t.Fatal(err)
 		}
-		v2DecCfg := v2Cfg
-		v2DecCfg.MaxKeys = 262144
-		v2Dec1T, err := NewV2Decoder(v2DecCfg)
+		syncDecCfg := syncCfg
+		syncDecCfg.MaxKeys = 262144
+		syncDec1T, err := NewSyncDecoder(syncDecCfg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer v2Dec1T.Close()
-		if err := v2Dec1T.IngestLocalBatch(v2ParKeys); err != nil {
+		defer syncDec1T.Close()
+		if err := syncDec1T.IngestLocalBatch(syncParKeys); err != nil {
 			t.Fatal(err)
 		}
-		if err := v2Dec1T.IngestLocalBatch(v2LocExtra); err != nil {
+		if err := syncDec1T.IngestLocalBatch(syncLocExtra); err != nil {
 			t.Fatal(err)
 		}
-		if req, err := v2Dec1T.ProcessFrame(f1T); err != nil || req != nil {
-			t.Fatalf("v2 1T ProcessFrame: req=%v err=%v", req, err)
+		if req, err := syncDec1T.ProcessFrame(f1T); err != nil || req != nil {
+			t.Fatalf("sync 1T ProcessFrame: req=%v err=%v", req, err)
 		}
-		v2Rem1T, v2Loc1T, err := v2Dec1T.ExtractDiff()
+		syncRem1T, syncLoc1T, err := syncDec1T.ExtractDiff()
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, useExplicit := range []bool{false, true} {
-			if err := v2Enc.Reset(nil); err != nil {
+			if err := syncEnc.Reset(nil); err != nil {
 				t.Fatal(err)
 			}
 			if useExplicit {
-				if err := v2Enc.IngestBatchMTWithScratch(v2ParKeys, 4, v2Scr); err != nil {
+				if err := syncEnc.IngestBatchMTWithScratch(syncParKeys, 4, syncScr); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				if err := v2Enc.IngestBatchMT(v2ParKeys, 4); err != nil {
+				if err := syncEnc.IngestBatchMT(syncParKeys, 4); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := v2Enc.IngestBatch(v2RemExtra); err != nil {
+			if err := syncEnc.IngestBatch(syncRemExtra); err != nil {
 				t.Fatal(err)
 			}
-			fMT, err := v2Enc.EmitFlight1(V2TierAuto)
+			fMT, err := syncEnc.EmitFlight1(SyncTierAuto)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if string(fMT) != string(f1T) {
-				t.Fatalf("131k V2Encoder 1T vs MT(explicit=%v) frame mismatch", useExplicit)
+				t.Fatalf("131k SyncEncoder 1T vs MT(explicit=%v) frame mismatch", useExplicit)
 			}
-			v2DecMT, err := NewV2Decoder(v2DecCfg)
+			syncDecMT, err := NewSyncDecoder(syncDecCfg)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := v2DecMT.IngestLocalBatch(v2ParKeys); err != nil {
-				v2DecMT.Close()
+			if err := syncDecMT.IngestLocalBatch(syncParKeys); err != nil {
+				syncDecMT.Close()
 				t.Fatal(err)
 			}
-			if err := v2DecMT.IngestLocalBatch(v2LocExtra); err != nil {
-				v2DecMT.Close()
+			if err := syncDecMT.IngestLocalBatch(syncLocExtra); err != nil {
+				syncDecMT.Close()
 				t.Fatal(err)
 			}
-			if req, err := v2DecMT.ProcessFrame(fMT); err != nil || req != nil {
-				v2DecMT.Close()
-				t.Fatalf("v2 MT ProcessFrame: req=%v err=%v", req, err)
+			if req, err := syncDecMT.ProcessFrame(fMT); err != nil || req != nil {
+				syncDecMT.Close()
+				t.Fatalf("sync MT ProcessFrame: req=%v err=%v", req, err)
 			}
-			v2RemMT, v2LocMT, err := v2DecMT.ExtractDiff()
-			v2DecMT.Close()
+			syncRemMT, syncLocMT, err := syncDecMT.ExtractDiff()
+			syncDecMT.Close()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(v2RemMT) != string(v2Rem1T) || string(v2LocMT) != string(v2Loc1T) {
-				t.Fatalf("131k V2 1T vs MT(explicit=%v) directional diff mismatch", useExplicit)
+			if string(syncRemMT) != string(syncRem1T) || string(syncLocMT) != string(syncLoc1T) {
+				t.Fatalf("131k Sync 1T vs MT(explicit=%v) directional diff mismatch", useExplicit)
 			}
 		}
 	}
-	t.Logf("ZERO_ALLOC_MT_RECEIPT: dec_explicit=%.1f(disp+%d) dec_cached=%.1f(disp+%d) v2_explicit=%.1f(disp+%d) v2_cached=%.1f(disp+%d) shortcuts=(%.1f,%.1f)",
+	t.Logf("ZERO_ALLOC_MT_RECEIPT: dec_explicit=%.1f(disp+%d) dec_cached=%.1f(disp+%d) sync_explicit=%.1f(disp+%d) sync_cached=%.1f(disp+%d) shortcuts=(%.1f,%.1f)",
 		allocDecWithScratch, decScrDisp1-decScrDisp0, allocDecCached, decDisp1-decDisp0,
-		allocV2WithScratch, v2ScrDisp1-v2ScrDisp0, allocV2Cached, v2CachedDisp1-v2CachedDisp0,
-		allocDecShortcut, allocV2Shortcut)
+		allocSyncWithScratch, syncScrDisp1-syncScrDisp0, allocSyncCached, syncCachedDisp1-syncCachedDisp0,
+		allocDecShortcut, allocSyncShortcut)
 }
 
 func TestR3P110PanicNilUnderGodebugPanicNil1(t *testing.T) {
 	if os.Getenv("OCELOT_TEST_PANICNIL_SUBPROC") == "1" {
-		cfg := V2Config{
-			Profile:   V2ProfileT5CLookup32,
+		cfg := SyncConfig{
+			Profile:   SyncProfileLookup32,
 			KeyBytes:  32,
 			MaxKeys:   0,
 			MaxDiff:   16,
 			SessionID: [16]byte{0x44, 0x55},
 		}
-		enc, err := NewV2Encoder(cfg)
+		enc, err := NewSyncEncoder(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -547,12 +547,12 @@ func TestR3P110PanicNilUnderGodebugPanicNil1(t *testing.T) {
 		if err := enc.IngestBatch(remKey[:]); err != nil {
 			t.Fatal(err)
 		}
-		f1, err := enc.EmitFlight1(V2TierAuto)
+		f1, err := enc.EmitFlight1(SyncTierAuto)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		dec, err := NewV2Decoder(cfg)
+		dec, err := NewSyncDecoder(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -593,15 +593,15 @@ func TestR3P110PanicNilUnderGodebugPanicNil1(t *testing.T) {
 
 func TestR3P214AndP217ValidationAndBoundaryMatrix(t *testing.T) {
 	// Non-stateless (MaxKeys != 0) MUST return StatusInvalidInput across both MT variants and numThreads=1
-	idxCfg := NewConfig(ProfilePair3_21B, 8, 64, 128, 32)
-	idxDec, err := NewDecoder(idxCfg)
+	idxCfg := NewStreamConfig(StreamProfilePair3_21B, 8, 64, 128, 32)
+	idxDec, err := NewStreamDecoder(idxCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer idxDec.Close()
 
-	stCfg := NewConfig(ProfilePair3_21B, 8, 0, 128, 32)
-	scr2, err := NewDecoderMtScratch(stCfg, 2)
+	stCfg := NewStreamConfig(StreamProfilePair3_21B, 8, 0, 128, 32)
+	scr2, err := NewStreamDecoderMtScratch(stCfg, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -614,8 +614,8 @@ func TestR3P214AndP217ValidationAndBoundaryMatrix(t *testing.T) {
 	}
 
 	// Effective-thread scratch check: 2-thread scratch succeeds on 2 keys with numThreads=8 (reqThreads=2),
-	// and rejects 0/1 keys with numThreads=8 > scr2.maxThreads=2 (matching Encoder & V2Encoder WithScratch contract).
-	stDec, err := NewDecoder(stCfg)
+	// and rejects 0/1 keys with numThreads=8 > scr2.maxThreads=2 (matching StreamEncoder & SyncEncoder WithScratch contract).
+	stDec, err := NewStreamDecoder(stCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -630,7 +630,7 @@ func TestR3P214AndP217ValidationAndBoundaryMatrix(t *testing.T) {
 	// R5-P2-12: Large-byte 2-worker scratch MUST still reject 4 requested threads when count >= 4!
 	bigCellCfg := stCfg
 	bigCellCfg.MaxCells = 2048
-	scrBig2, err := NewDecoderMtScratch(bigCellCfg, 2)
+	scrBig2, err := NewStreamDecoderMtScratch(bigCellCfg, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -638,61 +638,61 @@ func TestR3P214AndP217ValidationAndBoundaryMatrix(t *testing.T) {
 	assertGoStatus(t, stDec.IngestLocalBatchMTWithScratch(makeTestKeys(8, 0x9ABC), 4, scrBig2), StatusBufferTooSmall)
 	assertGoStatus(t, stDec.IngestLocalBatchMT(k2, 0), StatusInvalidSize)
 
-	// V2Encoder thread boundary matrix {0, 1, 1024, 1025} x {0, 1, 2} keys
-	v2Cfg := V2Config{Profile: V2ProfileT3Indexed46, KeyBytes: 8, MaxDiff: 32}
-	v2Enc, err := NewV2Encoder(v2Cfg)
+	// SyncEncoder thread boundary matrix {0, 1, 1024, 1025} x {0, 1, 2} keys
+	syncCfg := SyncConfig{Profile: SyncProfileIndexed46, KeyBytes: 8, MaxDiff: 32}
+	syncEnc, err := NewSyncEncoder(syncCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer v2Enc.Close()
-	v2Scr2, err := NewV2MtScratch(v2Cfg, 2)
+	defer syncEnc.Close()
+	syncScr2, err := NewSyncMtScratch(syncCfg, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer v2Scr2.Close()
+	defer syncScr2.Close()
 
 	for _, kc := range []int{0, 1, 2} {
 		slice := k2[:kc*8]
-		assertGoStatus(t, v2Enc.IngestBatchMT(slice, 0), StatusInvalidSize)
-		assertGoStatus(t, v2Enc.IngestBatchMT(slice, 1025), StatusInvalidSize)
-		assertGoStatus(t, v2Enc.IngestBatchMTWithScratch(slice, 0, v2Scr2), StatusInvalidSize)
-		assertGoStatus(t, v2Enc.IngestBatchMTWithScratch(slice, 1025, v2Scr2), StatusInvalidSize)
-		if err := v2Enc.IngestBatchMT(slice, 1); err != nil {
-			t.Fatalf("V2 IngestBatchMT(kc=%d, 1T) failed: %v", kc, err)
+		assertGoStatus(t, syncEnc.IngestBatchMT(slice, 0), StatusInvalidSize)
+		assertGoStatus(t, syncEnc.IngestBatchMT(slice, 1025), StatusInvalidSize)
+		assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(slice, 0, syncScr2), StatusInvalidSize)
+		assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(slice, 1025, syncScr2), StatusInvalidSize)
+		if err := syncEnc.IngestBatchMT(slice, 1); err != nil {
+			t.Fatalf("Sync IngestBatchMT(kc=%d, 1T) failed: %v", kc, err)
 		}
-		if err := v2Enc.IngestBatchMT(slice, 1024); err != nil {
-			t.Fatalf("V2 IngestBatchMT(kc=%d, 1024T) failed: %v", kc, err)
+		if err := syncEnc.IngestBatchMT(slice, 1024); err != nil {
+			t.Fatalf("Sync IngestBatchMT(kc=%d, 1024T) failed: %v", kc, err)
 		}
 	}
 	// 2 keys with numThreads=1024 on 2-thread scratch succeeds (reqThreads=2), while 0/1 keys checks numThreads=1024 > 2
-	if err := v2Enc.IngestBatchMTWithScratch(k2, 1024, v2Scr2); err != nil {
-		t.Fatalf("V2 2-key 1024T on 2T scratch failed: %v", err)
+	if err := syncEnc.IngestBatchMTWithScratch(k2, 1024, syncScr2); err != nil {
+		t.Fatalf("Sync 2-key 1024T on 2T scratch failed: %v", err)
 	}
-	assertGoStatus(t, v2Enc.IngestBatchMTWithScratch(k2[:8], 1024, v2Scr2), StatusBufferTooSmall)
+	assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(k2[:8], 1024, syncScr2), StatusBufferTooSmall)
 
 	// Closed state takes precedence over invalid args
-	v2Enc.Close()
-	assertGoStatus(t, v2Enc.IngestBatchMT(k2[:1], 0), StatusBadState)
+	syncEnc.Close()
+	assertGoStatus(t, syncEnc.IngestBatchMT(k2[:1], 0), StatusBadState)
 }
 
-func TestR3P219SelfCapturingV2DecoderFinalizes(t *testing.T) {
+func TestSelfCapturingSyncDecoderFinalizes(t *testing.T) {
 	var finalized atomic.Bool
 	func() {
-		cfg := V2Config{
-			Profile:   V2ProfileT5CLookup32,
+		cfg := SyncConfig{
+			Profile:   SyncProfileLookup32,
 			KeyBytes:  32,
 			MaxKeys:   0,
 			MaxDiff:   16,
 			SessionID: [16]byte{0xAA, 0xBB},
 		}
-		dec, err := NewV2Decoder(cfg)
+		dec, err := NewSyncDecoder(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		dec.state.testFinHook = func() {
 			finalized.Store(true)
 		}
-		// Install a lookup closure that captures dec (*V2Decoder), then drop dec without Close()!
+		// Install a lookup closure that captures dec (*SyncDecoder), then drop dec without Close()!
 		if err := dec.SetLookup(func(h0 uint64) [][]byte {
 			if dec == nil || h0 == 0 {
 				return nil
@@ -708,17 +708,17 @@ func TestR3P219SelfCapturingV2DecoderFinalizes(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	if !finalized.Load() {
-		t.Fatalf("self-capturing abandoned V2Decoder failed to run arena finalizer (GC cycle!)")
+		t.Fatalf("self-capturing abandoned SyncDecoder failed to run arena finalizer (GC cycle!)")
 	}
 }
 
 func TestR3P220RetainedHandlesCleanedOnClose(t *testing.T) {
-	cfg := V2Config{Profile: V2ProfileT5CLookup32, KeyBytes: 32, MaxKeys: 0, MaxDiff: 16}
-	dec, err := NewV2Decoder(cfg)
+	cfg := SyncConfig{Profile: SyncProfileLookup32, KeyBytes: 32, MaxKeys: 0, MaxDiff: 16}
+	dec, err := NewSyncDecoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := cgo.NewHandle(&v2LookupOp{})
+	h := cgo.NewHandle(&syncLookupOp{})
 	dec.state.mu.Lock()
 	dec.state.retainedHandles = append(dec.state.retainedHandles, h)
 	dec.state.mu.Unlock()
@@ -737,11 +737,11 @@ func TestR3P220RetainedHandlesCleanedOnClose(t *testing.T) {
 	}()
 	if !deleted {
 		h.Delete()
-		t.Fatalf("retained cgo.Handle was not deleted during V2Decoder.Close()")
+		t.Fatalf("retained cgo.Handle was not deleted during SyncDecoder.Close()")
 	}
 
-	// R4-P2-12: Exercise ACTUAL ProcessFrame deregistration failure via v2DeregLookupHook!
-	encF, err := NewV2Encoder(cfg)
+	// R4-P2-12: Exercise ACTUAL ProcessFrame deregistration failure via syncDeregLookupHook!
+	encF, err := NewSyncEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,12 +751,12 @@ func TestR3P220RetainedHandlesCleanedOnClose(t *testing.T) {
 	if err := encF.IngestBatch(k32[:]); err != nil {
 		t.Fatal(err)
 	}
-	f1, err := encF.EmitFlight1(V2TierAuto)
+	f1, err := encF.EmitFlight1(SyncTierAuto)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	decF, err := NewV2Decoder(cfg)
+	decF, err := NewSyncDecoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -765,12 +765,12 @@ func TestR3P220RetainedHandlesCleanedOnClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	origHook := v2DeregLookupHook
-	v2DeregLookupHook = func(_ *v2DecoderState) int32 {
+	origHook := syncDeregLookupHook
+	syncDeregLookupHook = func(_ *syncDecoderState) int32 {
 		return StatusBadState
 	}
 	_, procErr := decF.ProcessFrame(f1)
-	v2DeregLookupHook = origHook
+	syncDeregLookupHook = origHook
 
 	se, ok := procErr.(StatusError)
 	if !ok || se.Code != StatusBadState {
@@ -785,11 +785,11 @@ func TestR3P220RetainedHandlesCleanedOnClose(t *testing.T) {
 		t.Fatalf("expected poisoned=true and 1 retained cgo.Handle, got poisoned=%v retained=%d", decF.state.poisoned, nRet)
 	}
 	retH := decF.state.retainedHandles[0]
-	retOp, _ := retH.Value().(*v2LookupOp)
+	retOp, _ := retH.Value().(*syncLookupOp)
 	decF.state.mu.Unlock()
 	if retOp == nil || retOp.fn != nil || retOp.st != nil {
 		decF.Close()
-		t.Fatalf("retained v2LookupOp failed to sever fn/st references: %+v", retOp)
+		t.Fatalf("retained syncLookupOp failed to sever fn/st references: %+v", retOp)
 	}
 	if _, _, errDC := decF.DiffCounts(); errDC == nil {
 		decF.Close()

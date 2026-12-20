@@ -1,6 +1,6 @@
 # Chapter 4 — 33 Audited Lean 4 Theorems, ISA Primitives & Wire Layout
 
-*[Back to `math_details.md`](../../math_details.md) | [Prev: Chapter 3](03-pinsketch-peeling-and-vtc.md) | [Next: Chapter 5](05-ocelot20-slpb8-sr-irs-and-gf4.md) | [Overview](../../math.md)*
+*[Back to `math_details.md`](../../math_details.md) | [Prev: Chapter 3](03-pinsketch-peeling-and-vtc.md) | [Next: Chapter 5](05-algebraic-sync-slpb8-sr-irs-and-gf4.md) | [Overview](../../math.md)*
 
 ---
 
@@ -39,7 +39,7 @@ All `33` audited theorems (`30` primary advertised theorems in `proofs/ocelot_bo
 | 27 | `V2SlpbSrIrs.lean` | `v2_factored_frobenius_bridge_invertible` | Certifies literal 8-step Cantor basis `{0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84}`, concrete `72 B` `kV2FrobLch` (`sizeof == 72`) inversion (`0` `h_inv` assumption), full 8-stage ascending triangular roundtrip & prefix commutation across $`m \le 256`$, and $`\le 4,608 \lt 256^2`$ muls |
 | 28 | `V2SlpbSrIrs.lean` | `v2_gf4_nullspace_orthogonality_soundness` | $`\mathbb{F}_4`$ field laws, Subspace-MUSIC residual cancellation, isolated & full-row-rank multi-column identification ($`\mathbb{F}_4`$ crumb right-selector), and explicit dependent-payload counterexample |
 | 29 | `V2SlpbSrIrs.lean` | `v2_mod4_sign_delta_recovers_orientation` | $`\mathbb{Z}/4\mathbb{Z}`$ intersection cancellation, singleton orientation ($`1 \ne 3`$), and same-sign pair detection ($`1+1 = 3+3 = 2 \ne 0`$) |
-| 30 | `V2SlpbSrIrs.lean` | `v2_oc20_slpb8_1rtt_wire_bytes_exact` | Exact `OC20` `SLPB-8` Stage-1 `1K` (`1,220 B`), `Flight-1` (`1,660 B`), default `1-RTT` `1K` (`R=996, n_cube=20` -> `7,858 B` $`\lt 8 \cdot 996`$ B), parameterized `(R, n_cube)` (`n_cube=24` -> `7,882 B`), and default `10K` (`41,231 B`) wire sizes |
+| 30 | `V2SlpbSrIrs.lean` | `v2_oc20_slpb8_1rtt_wire_bytes_exact` | Exact `OCSY` `SLPB-8` Stage-1 `1K` (`1,220 B`), `Flight-1` (`1,660 B`), default `1-RTT` `1K` (`R=996, n_cube=20` -> `7,858 B` $`\lt 8 \cdot 996`$ B), parameterized `(R, n_cube)` (`n_cube=24` -> `7,882 B`), and default `10K` (`41,231 B`) wire sizes |
 | 31 | `Sampler.lean` | `q24_step_progress_and_monotone` | Production `Q24*Q15` transition law guarantees strict forward progress ($`i + 1 \le \mathrm{next}`$), global monotonicity in $`q_{24}`$, and sentinel ceiling $`\le \mathtt{0xFFFFFFFF}`$ |
 | 32 | `PinSketch.lean` | `cnt8_signed_unit_injective` | Modular `cnt8` (`BitVec.ofInt 8`) injectivity on $`\{-1, 0, +1\}`$ preserving unique `D(0)` recovery on packed 8-bit count profiles |
 | 33 | `Summary.lean` | `candDiffWeight_eq_iff_exact_sets` | Disjointness (`WellFormedDiffLists`) lifts signed weight equality to exact directional set membership ($`x \in \mathrm{candAOnly} \iff x \in A \setminus B`$, $`x \in \mathrm{candBOnly} \iff x \in B \setminus A`$) |
@@ -48,7 +48,7 @@ All `33` audited theorems (`30` primary advertised theorems in `proofs/ocelot_bo
 
 ## 4.2 9 Isolated Per-ISA Kernel Translation Units
 
-Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` runtime constructors, `0` hot-path allocations, per-function `.su <= 12,288 B`, exact `51/51` C99 ABI exports: `31 @@OCELOT_1.0 + 20 @@OCELOT_2.0`) implementing all `13` functions of `OcelotKernelTable` (`9` `OCELOT_1.0` slots + `4` `OCELOT_2.0` slots `v2_feistel_vtc_batch`, `v2_sr_irs_encode_planes128`, `v2_gf256_mul_xor_batch`, and `v2_gf4_nullspace_scan`). Bit-exact wire equivalence is verified across `384` configurations × `6` live x86-64 backends in `test_simd_kats`; baseline `ARMv8.0-A` NEON, `ARM64` `PMULL+AES` (fail-closed Linux `HWCAP` / Apple `sysctlbyname` gating), and decoupled `WASM SIMD128` (`OCELOT_HAS_KERNEL_WASM_SIMD128` keeping baseline `ocelot_dispatch.o` non-SIMD, live-executed on Node.js V8 resolving `OCELOT_ISA_WASM_SIMD128` bit-identical to scalar) are cross-compiled and disassembly-audited:
+Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` runtime constructors, `0` hot-path allocations, per-function `.su <= 12,288 B`, exact `51/51` C99 ABI exports: `31 @@OCELOT_1.0 + 20 @@OCELOT_1.0`) implementing all `13` functions of `OcelotKernelTable` (`9` `OCELOT_1.0` slots + `4` `OCELOT_1.0` slots `v2_feistel_vtc_batch`, `v2_sr_irs_encode_planes128`, `v2_gf256_mul_xor_batch`, and `v2_gf4_nullspace_scan`). Bit-exact wire equivalence is verified across `384` configurations × `6` live x86-64 backends in `test_simd_kats`; baseline `ARMv8.0-A` NEON, `ARM64` `PMULL+AES` (fail-closed Linux `HWCAP` / Apple `sysctlbyname` gating), and decoupled `WASM SIMD128` (`OCELOT_HAS_KERNEL_WASM_SIMD128` keeping baseline `ocelot_dispatch.o` non-SIMD, live-executed on Node.js V8 resolving `OCELOT_ISA_WASM_SIMD128` bit-identical to scalar) are cross-compiled and disassembly-audited:
 
 | Kernel TU (`src/kernels/`) | Target Flags & Isolation Guarantee | Core Field, PRF & Ingestion Primitives |
 | :--- | :--- | :--- |
@@ -74,14 +74,14 @@ All multibyte wire integers are **little-endian**. `OCELOT_1.0` uses two compact
 | ---: | ---: | :--- | :--- |
 | `0` | `4 B` | `magic` | `"OCL1"` LE (`0x314C434F`) |
 | `4` | `2 B` | `version_major`, `version_minor` | `1`, `0` |
-| `6` | `1 B` | `profile` | Low byte of `ocelot_profile_t` (`0x01..0x05`, `0x11..0x12`, `0x21..0x22`) |
+| `6` | `1 B` | `profile` | Low byte of `ocelot_stream_profile_t` (`0x01..0x05`, `0x11..0x12`, `0x21..0x22`) |
 | `7` | `1 B` | `flags` | Bitmask `OCELOT_FLAG_*` (`valid mask = 0x37`) |
 | `8` | `4 B` | `cell_start` | Must be `0` |
 | `12` | `4 B` | `cell_count` | Number of coded cells carried in Frame 0 (`>= 1`) |
 | `16` | `16 B` | `session_id[16]` | 128-bit session nonce / salt |
 | `32` | `16 B` | `vtc_sum128[16]` | Sender's $`\mathbb{Z}/2^{128}\mathbb{Z}`$ wrapping VTC aggregate (`lo64` then `hi64` LE) |
-| `48` | `P` (`0` or `256 B`) | `pinsketch_odd[32]` | Anchor extension present iff `OCELOT_FLAG_PINSKETCH_D32` set (`4 B`/`8 B` keys; `32` LE `uint64_t` odd power sums) |
-| `48 + P` | `S` (`0, 8, 16`, or `32 B`) | `global_s3` | Anchor extension present iff `OCELOT_FLAG_S3_ESCAPE` set on `SINGLETON_13B/16B`, `KEY128_24B`, or `KEY256_40B` |
+| `48` | `P` (`0` or `256 B`) | `pinsketch_odd[32]` | Anchor extension present iff `OCELOT_STREAM_FLAG_PINSKETCH_D32` set (`4 B`/`8 B` keys; `32` LE `uint64_t` odd power sums) |
+| `48 + P` | `S` (`0, 8, 16`, or `32 B`) | `global_s3` | Anchor extension present iff `OCELOT_STREAM_FLAG_S3_ESCAPE` set on `SINGLETON_13B/16B`, `KEY128_24B`, or `KEY256_40B` |
 | `48 + P + S` | `cell_count * wb` | `cells[]` | Packed coded cells (`wb` in `{13, 16, 20, 21, 24, 37, 40, 69}` B); **0 trailing bytes after `cells[]`** |
 
 ### Continuation Frames (`cell_start >= 1`, `16 B` Fixed Header)
@@ -109,5 +109,5 @@ All multibyte wire integers are **little-endian**. `OCELOT_1.0` uses two compact
 - <a id="ref-siphash12"></a>**[Aumasson–Bernstein 2012]** J.-P. Aumasson and D. J. Bernstein, *"SipHash: a fast short-input PRF"*, INDOCRYPT 2012, LNCS 7668, pp. 489–508. Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
 - <a id="ref-fips197"></a>**[NIST FIPS 197]** National Institute of Standards and Technology, *"Advanced Encryption Standard (AES)"*, Federal Information Processing Standards Publication 197, 2001 (updated 2023). Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
 - <a id="ref-mmo85"></a>**[Matyas–Meyer–Oseas 1985]** S. M. Matyas, C. H. Meyer, and J. Oseas, *"Generating Strong One-Way Functions with Cryptographic Algorithm"*, IBM Technical Disclosure Bulletin 27(10A), pp. 5658–5659, 1985. Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
-- <a id="ref-lch14"></a>**[Lin–Chung–Han 2014]** S.-J. Lin, W.-H. Chung, and Y. S. Han, *"Novel Polynomial Basis and Its Application to Reed-Solomon Erasure Codes"*, IEEE FOCS 2014, pp. 316–325 (Cantor-basis Additive FFT; paired in [Chapter 5](05-ocelot20-slpb8-sr-irs-and-gf4.md) with `OCELOT_2.0`'s `72 B` (`sizeof == 72`) Factored Frobenius `T -> Syn` basis-change bridge).
-- <a id="ref-reid26"></a>**[Reid 2026]** `Correspondence with Jeff Reid <jeffareid@jeffareid.net>`: `< 2 KiB` self-reciprocal Reed–Solomon remainder sketch (`SR-IRS`) and retimed `128 B` wide-plane division (`1 <= m <= 32`) in [Chapter 5](05-ocelot20-slpb8-sr-irs-and-gf4.md).
+- <a id="ref-lch14"></a>**[Lin–Chung–Han 2014]** S.-J. Lin, W.-H. Chung, and Y. S. Han, *"Novel Polynomial Basis and Its Application to Reed-Solomon Erasure Codes"*, IEEE FOCS 2014, pp. 316–325 (Cantor-basis Additive FFT; paired in [Chapter 5](05-algebraic-sync-slpb8-sr-irs-and-gf4.md) with `OCELOT_1.0`'s `72 B` (`sizeof == 72`) Factored Frobenius `T -> Syn` basis-change bridge).
+- <a id="ref-reid26"></a>**[Reid 2026]** `Correspondence with Jeff Reid <jeffareid@jeffareid.net>`: `< 2 KiB` self-reciprocal Reed–Solomon remainder sketch (`SR-IRS`) and retimed `128 B` wide-plane division (`1 <= m <= 32`) in [Chapter 5](05-algebraic-sync-slpb8-sr-irs-and-gf4.md).

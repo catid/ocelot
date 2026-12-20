@@ -101,31 +101,31 @@ struct ProfileSpec {
 
 static inline bool get_profile_spec_raw(uint32_t raw_profile, ProfileSpec& out) noexcept {
     switch (raw_profile) {
-        case static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_21B):
+        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_21B):
             out = {21u, 32u, 4u, 8u, 0u, 0xFFFFFFFFu, true, true};
             return true;
-        case static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_20B):
+        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_20B):
             out = {20u, 32u, 4u, 8u, 0u, 0x00FFFFFFu, true, true};
             return true;
-        case static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_24B):
+        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_24B):
             out = {24u, 32u, 4u, 8u, 0u, 0xFFFFFFFFu, true, false};
             return true;
-        case static_cast<uint32_t>(OCELOT_PROFILE_SINGLETON_13B):
+        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_SINGLETON_13B):
             out = {13u, 16u, 4u, 8u, 0u, 0xFFFFFFFFu, false, true};
             return true;
-        case static_cast<uint32_t>(OCELOT_PROFILE_SINGLETON_16B):
+        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_SINGLETON_16B):
             out = {16u, 16u, 4u, 8u, 0u, 0xFFFFFFFFu, false, false};
             return true;
-        case static_cast<uint32_t>(OCELOT_PROFILE_KEY128_24B):
+        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY128_24B):
             out = {24u, 32u, 16u, 16u, 1u, 0xFFFFFFFFu, false, false};
             return true;
-        case static_cast<uint32_t>(OCELOT_PROFILE_KEY128_PAIR3):
+        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY128_PAIR3):
             out = {37u, 48u, 16u, 16u, 1u, 0xFFFFFFFFu, true, true};
             return true;
-        case static_cast<uint32_t>(OCELOT_PROFILE_KEY256_40B):
+        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY256_40B):
             out = {40u, 48u, 32u, 32u, 3u, 0xFFFFFFFFu, false, false};
             return true;
-        case static_cast<uint32_t>(OCELOT_PROFILE_KEY256_PAIR3):
+        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY256_PAIR3):
             out = {69u, 80u, 32u, 32u, 3u, 0xFFFFFFFFu, true, true};
             return true;
         default:
@@ -133,7 +133,7 @@ static inline bool get_profile_spec_raw(uint32_t raw_profile, ProfileSpec& out) 
     }
 }
 
-static inline bool get_profile_spec(ocelot_profile_t profile, ProfileSpec& out) noexcept {
+static inline bool get_profile_spec(ocelot_stream_profile_t profile, ProfileSpec& out) noexcept {
     return get_profile_spec_raw(static_cast<uint32_t>(profile), out);
 }
 
@@ -142,21 +142,21 @@ static inline bool is_valid_isa_raw(uint32_t raw_isa) noexcept {
 }
 
 static inline uint32_t get_s3_trailer_bytes(const ProfileSpec& spec, uint32_t flags) noexcept {
-    if ((flags & OCELOT_FLAG_S3_ESCAPE) == 0u || spec.is_pair3) return 0u;
+    if ((flags & OCELOT_STREAM_FLAG_S3_ESCAPE) == 0u || spec.is_pair3) return 0u;
     if (spec.upper_limbs == 1u) return 16u;
     if (spec.upper_limbs == 3u) return 32u;
     return 8u;
 }
 
 static inline ocelot_status_t validate_session_config(
-    const ocelot_config_t* cfg,
+    const ocelot_stream_config_t* cfg,
     ProfileSpec* spec_out = nullptr,
     const OcelotKernelTable** kt_out = nullptr) noexcept {
     if (!cfg) return OCELOT_INVALID_INPUT;
-    if (cfg->struct_bytes != sizeof(ocelot_config_t)) return OCELOT_INVALID_SIZE;
+    if (cfg->struct_bytes != sizeof(ocelot_stream_config_t)) return OCELOT_INVALID_SIZE;
     if (cfg->api_version != OCELOT_API_VERSION) return OCELOT_UNSUPPORTED_VERSION;
     if (cfg->reserved != 0u) return OCELOT_RESERVED_NONZERO;
-    if ((cfg->flags & ~OCELOT_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
+    if ((cfg->flags & ~OCELOT_STREAM_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
 
     ProfileSpec spec{};
     if (!get_profile_spec_raw(cfg->profile, spec)) {
@@ -169,7 +169,7 @@ static inline ocelot_status_t validate_session_config(
     if (cfg->key_bytes < spec.key_bytes_min || cfg->key_bytes > spec.key_bytes_max) {
         return OCELOT_UNSUPPORTED_PROFILE;
     }
-    if ((cfg->flags & OCELOT_FLAG_PINSKETCH_D32) != 0u && cfg->key_bytes > 8u) {
+    if ((cfg->flags & OCELOT_STREAM_FLAG_PINSKETCH_D32) != 0u && cfg->key_bytes > 8u) {
         return OCELOT_UNSUPPORTED_FLAGS;
     }
     if (cfg->exporter_bytes != 0u && cfg->exporter_bytes != 32u) return OCELOT_INVALID_SIZE;
@@ -700,8 +700,8 @@ void ocelot_accum_keys_into_sketch(
 
 } // namespace ocelot
 
-struct alignas(64) ocelot_encoder_t {
-    ocelot_config_t                   cfg;
+struct alignas(64) ocelot_stream_encoder_t {
+    ocelot_stream_config_t                   cfg;
     ocelot::OcelotPrfCtx              prf_ctx;
     const ocelot::OcelotKernelTable*  kt;
     ocelot::ProfileSpec               spec;
@@ -718,8 +718,8 @@ struct alignas(64) ocelot_encoder_t {
     ocelot::ArenaKeySet               key_set;
 };
 
-struct alignas(64) ocelot_decoder_t {
-    ocelot_config_t                   cfg;
+struct alignas(64) ocelot_stream_decoder_t {
+    ocelot_stream_config_t                   cfg;
     ocelot::OcelotPrfCtx              prf_ctx;
     const ocelot::OcelotKernelTable*  kt;
     ocelot::ProfileSpec               spec;
@@ -791,7 +791,7 @@ struct alignas(64) ocelot_decoder_t {
     uint64_t                          gate_adj_energy_hi;
 };
 #if INTPTR_MAX == INT64_MAX
-static_assert(sizeof(ocelot_decoder_t) == 1536u, "ocelot_decoder_t must preserve exact 1536 B (+0 B overhead)");
+static_assert(sizeof(ocelot_stream_decoder_t) == 1536u, "ocelot_stream_decoder_t must preserve exact 1536 B (+0 B overhead)");
 #endif
 
 #endif /* OCELOT_CORE_INTERNAL_HPP */

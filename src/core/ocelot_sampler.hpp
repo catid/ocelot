@@ -5,9 +5,9 @@
  *
  * Implements 4 wire-deterministic scale-free pure-integer schedules:
  *   - kSchedBeta150  (PAIR3 default): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.50, c=1.0)
- *   - kSchedBeta120  (OCELOT_SCHED_BETA_120): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.20, c=1.0)
- *   - kSchedBeta162  (SINGLETON default / OCELOT_SCHED_BETA_162): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.62, c=1.5)
- *   - kSchedHarmonic (OCELOT_SCHED_HARMONIC): exact Yang 128-bit isqrt bracket F(k) = (k + 1)(k + 2)
+ *   - kSchedBeta120  (OCELOT_STREAM_SCHED_BETA_120): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.20, c=1.0)
+ *   - kSchedBeta162  (SINGLETON default / OCELOT_STREAM_SCHED_BETA_162): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.62, c=1.5)
+ *   - kSchedHarmonic (OCELOT_STREAM_SCHED_HARMONIC): exact Yang 128-bit isqrt bracket F(k) = (k + 1)(k + 2)
  */
 
 #ifndef OCELOT_CORE_SAMPLER_HPP
@@ -21,18 +21,18 @@
 namespace ocelot {
 
 static inline bool core_profile_is_pair3_raw(uint32_t p) noexcept {
-    return p == static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_21B) ||
-           p == static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_20B) ||
-           p == static_cast<uint32_t>(OCELOT_PROFILE_PAIR3_24B) ||
-           p == static_cast<uint32_t>(OCELOT_PROFILE_KEY128_PAIR3) ||
-           p == static_cast<uint32_t>(OCELOT_PROFILE_KEY256_PAIR3);
+    return p == static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_21B) ||
+           p == static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_20B) ||
+           p == static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_24B) ||
+           p == static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY128_PAIR3) ||
+           p == static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY256_PAIR3);
 }
 
-static inline uint32_t ocelot_resolve_schedule(ocelot_profile_t profile, uint32_t flags) noexcept {
-    const uint32_t sel = flags & OCELOT_FLAG_SCHED_MASK;
-    if (sel == OCELOT_SCHED_BETA_120) return kSchedBeta120;
-    if (sel == OCELOT_SCHED_BETA_162) return kSchedBeta162;
-    if (sel == OCELOT_SCHED_HARMONIC) return kSchedHarmonic;
+static inline uint32_t ocelot_resolve_schedule(ocelot_stream_profile_t profile, uint32_t flags) noexcept {
+    const uint32_t sel = flags & OCELOT_STREAM_FLAG_SCHED_MASK;
+    if (sel == OCELOT_STREAM_SCHED_BETA_120) return kSchedBeta120;
+    if (sel == OCELOT_STREAM_SCHED_BETA_162) return kSchedBeta162;
+    if (sel == OCELOT_STREAM_SCHED_HARMONIC) return kSchedHarmonic;
     return core_profile_is_pair3_raw(static_cast<uint32_t>(profile)) ? kSchedBeta150 : kSchedBeta162;
 }
 

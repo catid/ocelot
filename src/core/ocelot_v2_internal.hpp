@@ -688,8 +688,8 @@ struct V2FlightState {
 
 } // namespace ocelot
 
-struct ocelot_v2_encoder_t {
-    ocelot_v2_config_t               cfg;
+struct ocelot_sync_encoder_t {
+    ocelot_sync_config_t               cfg;
     const ocelot::OcelotKernelTable* kt;
     ocelot::OcelotV2PrpCtx           prp;
     uint64_t                         kseed;
@@ -710,15 +710,15 @@ struct ocelot_v2_encoder_t {
     uint32_t                         busy_depth;
 };
 
-struct ocelot_v2_decoder_t {
-    ocelot_v2_config_t               cfg;
+struct ocelot_sync_decoder_t {
+    ocelot_sync_config_t               cfg;
     const ocelot::OcelotKernelTable* kt;
     ocelot::OcelotV2PrpCtx           prp;
     uint64_t                         kseed;
     bool                             has_10k;
     bool                             use_jr_flag;
 
-    ocelot_v2_lookup_key_fn_t        lookup_fn;
+    ocelot_sync_lookup_key_fn_t        lookup_fn;
     void*                            lookup_ctx;
     ocelot::V2LocalKeyHt             local_ht;
     bool                             local_overflow;
@@ -830,7 +830,7 @@ bool ocelot_v2_t5_solve_cyclic_band(
 uint32_t v2_compute_header_tag32(
     const OcelotKernelTable* kt,
     const OcelotV2PrpCtx* prp,
-    const ocelot_v2_wire_header_t& hdr) noexcept;
+    const ocelot_sync_wire_header_t& hdr) noexcept;
 
 uint32_t v2_compute_req_mac32(
     const OcelotKernelTable* kt,
@@ -855,7 +855,7 @@ ocelot_status_t v2_unpack_and_auth_header48(
     size_t wire_len,
     uint8_t expected_profile,
     const V2DualVtc& local_vtc,
-    ocelot_v2_wire_header_t& out_hdr,
+    ocelot_sync_wire_header_t& out_hdr,
     V2DualVtc& out_dvtc) noexcept;
 
 void v2_pack_req16(
@@ -873,7 +873,7 @@ ocelot_status_t v2_unpack_and_auth_req(
     const uint8_t* src,
     size_t len,
     uint8_t expected_profile,
-    ocelot_v2_wire_req_t& out_req) noexcept;
+    ocelot_sync_wire_req_t& out_req) noexcept;
 
 /* SLPB-8 Stage-A encode/decode helpers shared with T3 / T5A / T5C */
 void v2_sort_bytes_lex(
@@ -883,7 +883,7 @@ void v2_sort_bytes_lex(
     V2BumpArena& arena) noexcept;
 
 bool v2_slpb8_validate_embedded_schema(
-    const ocelot_v2_wire_header_t& sh,
+    const ocelot_sync_wire_header_t& sh,
     bool expected_10k,
     uint8_t expected_flight,
     bool allow_anchor_ps24,
@@ -930,7 +930,7 @@ size_t v2_slpb8_emit_f2(
     const OcelotV2PrpCtx* prp,
     const V2Slpb8Sketch& sk_small,
     const V2Slpb8Sketch* sk_10k,
-    const ocelot_v2_wire_req_t& req,
+    const ocelot_sync_wire_req_t& req,
     uint8_t* wire_out,
     V2BumpArena& arena,
     uint8_t enc_jr_wire_flag = 0u) noexcept;
@@ -991,7 +991,7 @@ void v2_t5_ingest_batch(
     V2BumpArena& arena) noexcept;
 
 ocelot_status_t v2_t3_emit_flight1(
-    ocelot_v2_encoder_t* enc,
+    ocelot_sync_encoder_t* enc,
     uint32_t tier_budget,
     uint8_t* dst,
     size_t dst_bytes,
@@ -999,15 +999,15 @@ ocelot_status_t v2_t3_emit_flight1(
     V2BumpArena& arena) noexcept;
 
 ocelot_status_t v2_t3_respond(
-    ocelot_v2_encoder_t* enc,
-    const ocelot_v2_wire_req_t& req,
+    ocelot_sync_encoder_t* enc,
+    const ocelot_sync_wire_req_t& req,
     uint8_t* dst,
     size_t dst_bytes,
     size_t& written,
     V2BumpArena& arena) noexcept;
 
 ocelot_status_t v2_t3_process_frame(
-    ocelot_v2_decoder_t* dec,
+    ocelot_sync_decoder_t* dec,
     const uint8_t* frame,
     size_t frame_bytes,
     uint8_t* req_out,
@@ -1016,7 +1016,7 @@ ocelot_status_t v2_t3_process_frame(
     V2BumpArena& arena) noexcept;
 
 ocelot_status_t v2_t5_emit_flight1(
-    ocelot_v2_encoder_t* enc,
+    ocelot_sync_encoder_t* enc,
     uint32_t tier_budget,
     uint8_t* dst,
     size_t dst_bytes,
@@ -1024,15 +1024,15 @@ ocelot_status_t v2_t5_emit_flight1(
     V2BumpArena& arena) noexcept;
 
 ocelot_status_t v2_t5_respond(
-    ocelot_v2_encoder_t* enc,
-    const ocelot_v2_wire_req_t& req,
+    ocelot_sync_encoder_t* enc,
+    const ocelot_sync_wire_req_t& req,
     uint8_t* dst,
     size_t dst_bytes,
     size_t& written,
     V2BumpArena& arena) noexcept;
 
 ocelot_status_t v2_t5c_try_heal_prefix_bucket(
-    ocelot_v2_decoder_t* dec,
+    ocelot_sync_decoder_t* dec,
     const V2DualVtc& dvtc32,
     const V2T5CAnchor& base_anc,
     uint64_t h0_col,
@@ -1043,7 +1043,7 @@ ocelot_status_t v2_t5c_try_heal_prefix_bucket(
     V2BumpArena& arena) noexcept;
 
 ocelot_status_t v2_t5_process_frame(
-    ocelot_v2_decoder_t* dec,
+    ocelot_sync_decoder_t* dec,
     const uint8_t* frame,
     size_t frame_bytes,
     uint8_t* req_out,

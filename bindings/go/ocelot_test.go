@@ -45,31 +45,31 @@ func TestDiagnosticsAndWireHeader(t *testing.T) {
 	if err != nil || isa != ocelot.ISAScalar {
 		t.Fatalf("ActiveISA(Scalar) = (%v, %v)", isa, err)
 	}
-	if ocelot.RecommendedMaxDiff(10000, 8, ocelot.ProfilePair3_21B) == 0 {
-		t.Fatalf("RecommendedMaxDiff returned 0")
+	if ocelot.StreamRecommendedMaxDiff(10000, 8, ocelot.StreamProfilePair3_21B) == 0 {
+		t.Fatalf("StreamRecommendedMaxDiff returned 0")
 	}
 
-	// P1-25: NewConfig matches C's ocelot_config_init default (FlagS3Escape)
-	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 512, 256, 128)
-	if cfg.Flags != ocelot.FlagS3Escape {
-		t.Fatalf("expected NewConfig default Flags=%d, got %d", ocelot.FlagS3Escape, cfg.Flags)
+	// P1-25: NewStreamConfig matches C's ocelot_stream_config_init default (StreamFlagS3Escape)
+	cfg := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 512, 256, 128)
+	if cfg.Flags != ocelot.StreamFlagS3Escape {
+		t.Fatalf("expected NewStreamConfig default Flags=%d, got %d", ocelot.StreamFlagS3Escape, cfg.Flags)
 	}
-	cfg.Flags |= ocelot.FlagPinSketchD32
+	cfg.Flags |= ocelot.StreamFlagPinSketchD32
 	ew, dw, err := cfg.PinSketchWorkspaceBytes()
 	if err != nil || ew == 0 || dw == 0 {
 		t.Fatalf("PinSketchWorkspaceBytes = (%d, %d, %v)", ew, dw, err)
 	}
 
-	// P2-05: empty DecodeWireHeader returns OCELOT_INCOMPLETE (15)
-	_, _, err = ocelot.DecodeWireHeader(nil)
+	// P2-05: empty DecodeStreamWireHeader returns OCELOT_INCOMPLETE (15)
+	_, _, err = ocelot.DecodeStreamWireHeader(nil)
 	assertStatusCode(t, err, ocelot.StatusIncomplete)
 
-	hdr := ocelot.WireHeader{
-		Magic:        ocelot.WireMagicAnchor,
+	hdr := ocelot.StreamWireHeader{
+		Magic:        ocelot.StreamWireMagicAnchor,
 		VersionMajor: 1,
 		VersionMinor: 0,
-		Profile:      uint8(ocelot.ProfilePair3_21B),
-		Flags:        uint8(ocelot.FlagPinSketchD32),
+		Profile:      uint8(ocelot.StreamProfilePair3_21B),
+		Flags:        uint8(ocelot.StreamFlagPinSketchD32),
 		CellStart:    0,
 		CellCount:    16,
 	}
@@ -81,9 +81,9 @@ func TestDiagnosticsAndWireHeader(t *testing.T) {
 	if err != nil || n != 48 {
 		t.Fatalf("EncodeWireHeader = (%d, %v)", n, err)
 	}
-	dec, consumed, err := ocelot.DecodeWireHeader(buf[:n])
+	dec, consumed, err := ocelot.DecodeStreamWireHeader(buf[:n])
 	if err != nil || consumed != 48 || dec != hdr {
-		t.Fatalf("DecodeWireHeader mismatch: got=%+v consumed=%d err=%v", dec, consumed, err)
+		t.Fatalf("DecodeStreamWireHeader mismatch: got=%+v consumed=%d err=%v", dec, consumed, err)
 	}
 }
 
@@ -101,17 +101,17 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 		bIDs = append(bIDs, 0xBBBB000000000001+i)
 	}
 
-	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 2048, 512, 512)
-	cfg.Flags = ocelot.FlagPinSketchD32 | ocelot.FlagPRFAES128MMO
+	cfg := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 2048, 512, 512)
+	cfg.Flags = ocelot.StreamFlagPinSketchD32 | ocelot.StreamFlagPRFAES128MMO
 	cfg.SessionID[0] = 0x42
 
-	enc, err := ocelot.NewEncoder(cfg)
+	enc, err := ocelot.NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer enc.Close()
 
-	dec, err := ocelot.NewDecoder(cfg)
+	dec, err := ocelot.NewStreamDecoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 	bBytes := u64SliceToBytes(bIDs)
 
 	// P0-11: reusable MtScratch zero-alloc MT ingest
-	scratch, err := ocelot.NewMtScratch(cfg, 4)
+	scratch, err := ocelot.NewStreamMtScratch(cfg, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pkt0Cap, err := ocelot.FrameBytesBound(cfg.Profile, cfg.Flags, 0, ocelot.Packet0Cells)
+	pkt0Cap, err := ocelot.StreamFrameBytesBound(cfg.Profile, cfg.Flags, 0, ocelot.StreamPacket0Cells)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,12 +170,12 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 	}
 
 	// MergePartial equivalence check (all errors checked per P2-11)
-	enc1, err := ocelot.NewEncoder(cfg)
+	enc1, err := ocelot.NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer enc1.Close()
-	enc2, err := ocelot.NewEncoder(cfg)
+	enc2, err := ocelot.NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,14 +228,14 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 	}
 
 	// Singleton S3 escape test
-	cfgS3 := ocelot.NewConfig(ocelot.ProfileSingleton13B, 8, 256, 128, 64)
+	cfgS3 := ocelot.NewStreamConfig(ocelot.StreamProfileSingleton13B, 8, 256, 128, 64)
 	cfgS3.SessionID[0] = 0x19
-	encS3, err := ocelot.NewEncoder(cfgS3)
+	encS3, err := ocelot.NewStreamEncoder(cfgS3)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer encS3.Close()
-	decS3, err := ocelot.NewDecoder(cfgS3)
+	decS3, err := ocelot.NewStreamDecoder(cfgS3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 	if err := decS3.IngestLocalBatch(kb); err != nil {
 		t.Fatal(err)
 	}
-	capS3, err := ocelot.FrameBytesBound(cfgS3.Profile, cfgS3.Flags, 0, 16)
+	capS3, err := ocelot.StreamFrameBytesBound(cfgS3.Profile, cfgS3.Flags, 0, 16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,10 +281,10 @@ func TestPacket0AndStreamingMTMergeLiveOps(t *testing.T) {
 
 // Regression test for P0-9 (KeepAlive + GC finalizer safety) and P0-10 (concurrent Close synchronization)
 func TestConcurrentCloseAndGCFinalizerSafety(t *testing.T) {
-	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 256, 128, 64)
+	cfg := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 256, 128, 64)
 	keys := u64SliceToBytes([]uint64{1, 2, 3, 4, 5, 6, 7, 8})
 	for round := 0; round < 32; round++ {
-		enc, err := ocelot.NewEncoder(cfg)
+		enc, err := ocelot.NewStreamEncoder(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -307,14 +307,14 @@ func TestConcurrentCloseAndGCFinalizerSafety(t *testing.T) {
 	}
 }
 
-// Regression test for P0-10: accidental value copies of Encoder, Decoder, and MtScratch
+// Regression test for P0-10: accidental value copies of StreamEncoder, StreamDecoder, and MtScratch
 // share a single private pointer-backed owner with synchronized Close and finalizer lifetime.
 func TestValueCopyCloseSafety(t *testing.T) {
-	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 256, 128, 64)
+	cfg := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 256, 128, 64)
 	keys := u64SliceToBytes([]uint64{10, 20, 30, 40})
 
-	// 1. Encoder value copy: closing copy invalidates original with zero double-free / UAF.
-	enc, err := ocelot.NewEncoder(cfg)
+	// 1. StreamEncoder value copy: closing copy invalidates original with zero double-free / UAF.
+	enc, err := ocelot.NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,8 +324,8 @@ func TestValueCopyCloseSafety(t *testing.T) {
 	assertStatusCode(t, enc.IngestBatch(keys), ocelot.StatusBadState)
 	assertStatusCode(t, encCopy.IngestBatch(keys), ocelot.StatusBadState)
 
-	// 2. Value copy outliving original *Encoder across GC cycles (finalizer is on state, not *Encoder).
-	encLive, err := ocelot.NewEncoder(cfg)
+	// 2. Value copy outliving original *StreamEncoder across GC cycles (finalizer is on state, not *StreamEncoder).
+	encLive, err := ocelot.NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,8 +339,8 @@ func TestValueCopyCloseSafety(t *testing.T) {
 	}
 	encCopyLive.Close()
 
-	// 3. Decoder value copy close safety.
-	dec, err := ocelot.NewDecoder(cfg)
+	// 3. StreamDecoder value copy close safety.
+	dec, err := ocelot.NewStreamDecoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,12 +355,12 @@ func TestValueCopyCloseSafety(t *testing.T) {
 	}
 
 	// 4. MtScratch value copy close safety.
-	enc2, err := ocelot.NewEncoder(cfg)
+	enc2, err := ocelot.NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer enc2.Close()
-	scratch, err := ocelot.NewMtScratch(cfg, 4)
+	scratch, err := ocelot.NewStreamMtScratch(cfg, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +375,7 @@ func TestValueCopyCloseSafety(t *testing.T) {
 
 	// 5. Concurrent value-copy Close + Ingest under -race.
 	for round := 0; round < 16; round++ {
-		e, err := ocelot.NewEncoder(cfg)
+		e, err := ocelot.NewStreamEncoder(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -399,8 +399,8 @@ func TestValueCopyCloseSafety(t *testing.T) {
 	}
 
 	// 6. Zero-value structs fail closed without panicking.
-	var zeroEnc ocelot.Encoder
-	var zeroDec ocelot.Decoder
+	var zeroEnc ocelot.StreamEncoder
+	var zeroDec ocelot.StreamDecoder
 	var zeroScratch ocelot.MtScratch
 	zeroEnc.Close()
 	zeroDec.Close()
@@ -415,13 +415,13 @@ func TestValueCopyCloseSafety(t *testing.T) {
 // Regression test for P0-10: MergePartial rejects identical owners (direct and via value copy)
 // and orders locks by owner pointer identity across concurrent cross-merges.
 func TestMergePartialSelfAndCopyRejection(t *testing.T) {
-	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 0, 128, 64)
-	encA, err := ocelot.NewEncoder(cfg)
+	cfg := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 0, 128, 64)
+	encA, err := ocelot.NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer encA.Close()
-	encB, err := ocelot.NewEncoder(cfg)
+	encB, err := ocelot.NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,11 +461,11 @@ func TestMergePartialSelfAndCopyRejection(t *testing.T) {
 // Regression test for Reset reducing max_cells (64 -> 32) followed by MT ingest,
 // plus small batches where key_count < num_threads (e.g. 2 keys with 4 threads).
 func TestResetReducedMaxCellsAndSmallMT(t *testing.T) {
-	cfg64 := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 256, 64, 32)
-	cfg32 := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 256, 32, 16)
+	cfg64 := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 256, 64, 32)
+	cfg32 := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 256, 32, 16)
 	cfg32.SessionID[0] = 0x77
 
-	enc, err := ocelot.NewEncoder(cfg64)
+	enc, err := ocelot.NewStreamEncoder(cfg64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +474,7 @@ func TestResetReducedMaxCellsAndSmallMT(t *testing.T) {
 	if err := enc.Reset(cfg32, false); err != nil {
 		t.Fatal(err)
 	}
-	scratch32, err := ocelot.NewMtScratch(cfg32, 4)
+	scratch32, err := ocelot.NewStreamMtScratch(cfg32, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -485,13 +485,13 @@ func TestResetReducedMaxCellsAndSmallMT(t *testing.T) {
 		t.Fatalf("IngestBatchMTWithScratch after Reset(64->32) failed: %v", err)
 	}
 
-	// Reconcile against Decoder to verify exact sketch fidelity.
-	dec, err := ocelot.NewDecoder(cfg32)
+	// Reconcile against StreamDecoder to verify exact sketch fidelity.
+	dec, err := ocelot.NewStreamDecoder(cfg32)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dec.Close()
-	frameCap, err := ocelot.FrameBytesBound(cfg32.Profile, cfg32.Flags, 0, 32)
+	frameCap, err := ocelot.StreamFrameBytesBound(cfg32.Profile, cfg32.Flags, 0, 32)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,7 +522,7 @@ func TestResetReducedMaxCellsAndSmallMT(t *testing.T) {
 }
 
 func TestC8StatefulMtScratchSizing(t *testing.T) {
-	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 1_000_000, 2048, 1024)
+	cfg := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 1_000_000, 2048, 1024)
 	ws, err := cfg.EncoderWorkspaceBytes()
 	if err != nil {
 		t.Fatal(err)
@@ -538,7 +538,7 @@ func TestC8StatefulMtScratchSizing(t *testing.T) {
 	if err != nil || mt8 != 518784 {
 		t.Fatalf("EncoderMtScratchBytes(8) = (%d, %v), want (518784, nil)", mt8, err)
 	}
-	scratch, err := ocelot.NewMtScratch(cfg, 8)
+	scratch, err := ocelot.NewStreamMtScratch(cfg, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -556,14 +556,14 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	}
 
 	// 2. Bounded StepPeel(1) resumption across ProgressMoreWork -> ProgressSolved
-	cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 64, 64, 32)
-	enc, err := ocelot.NewEncoder(cfg)
+	cfg := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 64, 64, 32)
+	enc, err := ocelot.NewStreamEncoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer enc.Close()
 
-	dec, err := ocelot.NewDecoder(cfg)
+	dec, err := ocelot.NewStreamDecoder(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,9 +610,9 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	}
 
 	// 3. Terminal StatusExhausted (19) when all max_cells=1 are spent without closing residual
-	exCfg := ocelot.NewConfig(ocelot.ProfileSingleton16B, 8, 0, 1, 8)
-	exCfg.Flags = ocelot.FlagPinSketchD32
-	exEnc, err := ocelot.NewEncoder(exCfg)
+	exCfg := ocelot.NewStreamConfig(ocelot.StreamProfileSingleton16B, 8, 0, 1, 8)
+	exCfg.Flags = ocelot.StreamFlagPinSketchD32
+	exEnc, err := ocelot.NewStreamEncoder(exCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +625,7 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exDec, err := ocelot.NewDecoder(exCfg)
+	exDec, err := ocelot.NewStreamDecoder(exCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -637,9 +637,9 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	assertStatusCode(t, err, ocelot.StatusExhausted)
 
 	// 4. Forced ProgressStalled (OCELOT_STALLED == 21) on TryPacket0 and PeelAll [Nit-16]
-	stCfg := ocelot.NewConfig(ocelot.ProfileSingleton16B, 8, 0, 96, 8)
-	stCfg.Flags = ocelot.FlagPinSketchD32
-	stEnc, err := ocelot.NewEncoder(stCfg)
+	stCfg := ocelot.NewStreamConfig(ocelot.StreamProfileSingleton16B, 8, 0, 96, 8)
+	stCfg.Flags = ocelot.StreamFlagPinSketchD32
+	stEnc, err := ocelot.NewStreamEncoder(stCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +651,7 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	if err := stEnc.IngestBatch(manyKeys); err != nil {
 		t.Fatal(err)
 	}
-	stCap, err := ocelot.FrameBytesBound(stCfg.Profile, stCfg.Flags, 0, 48)
+	stCap, err := ocelot.StreamFrameBytesBound(stCfg.Profile, stCfg.Flags, 0, 48)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -665,7 +665,7 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stDec, err := ocelot.NewDecoder(stCfg)
+	stDec, err := ocelot.NewStreamDecoder(stCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -684,12 +684,12 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	}
 
 	// 5. Explicit zero-fill checks on 16B continuation wire header decode & Reset(keepKeys=false) [Nit-16]
-	contIn := ocelot.WireHeader{
-		Magic:        ocelot.WireMagicCont,
+	contIn := ocelot.StreamWireHeader{
+		Magic:        ocelot.StreamWireMagicCont,
 		VersionMajor: 1,
 		VersionMinor: 0,
-		Profile:      uint8(ocelot.ProfilePair3_21B),
-		Flags:        uint8(ocelot.FlagPinSketchD32),
+		Profile:      uint8(ocelot.StreamProfilePair3_21B),
+		Flags:        uint8(ocelot.StreamFlagPinSketchD32),
 		CellStart:    16,
 		CellCount:    4,
 	}
@@ -702,19 +702,19 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 		contBuf[i] = 0xFF
 	}
 	cn, err := ocelot.EncodeWireHeader(contIn, contBuf)
-	if err != nil || cn != ocelot.WireContHeaderBytes {
+	if err != nil || cn != ocelot.StreamWireContHeaderBytes {
 		t.Fatalf("EncodeWireHeader(CONT) = (%d, %v)", cn, err)
 	}
-	contOut, cConsumed, err := ocelot.DecodeWireHeader(contBuf[:cn])
-	if err != nil || cConsumed != ocelot.WireContHeaderBytes {
-		t.Fatalf("DecodeWireHeader(CONT) = (%d, %v)", cConsumed, err)
+	contOut, cConsumed, err := ocelot.DecodeStreamWireHeader(contBuf[:cn])
+	if err != nil || cConsumed != ocelot.StreamWireContHeaderBytes {
+		t.Fatalf("DecodeStreamWireHeader(CONT) = (%d, %v)", cConsumed, err)
 	}
 	var zero16 [16]byte
 	wantSess := [16]byte{0xAA, 0xAA, 0xAA, 0xAA}
 	if contOut.VersionMajor != 1 || contOut.VersionMinor != 0 ||
-		contOut.Flags != uint8(ocelot.FlagPinSketchD32) ||
+		contOut.Flags != uint8(ocelot.StreamFlagPinSketchD32) ||
 		contOut.SessionID != wantSess || contOut.VTCSum128 != zero16 {
-		t.Fatalf("continuation DecodeWireHeader did not zero-fill session_id[4:16] & vtc_sum128: %+v", contOut)
+		t.Fatalf("continuation DecodeStreamWireHeader did not zero-fill session_id[4:16] & vtc_sum128: %+v", contOut)
 	}
 
 	if err := enc.Reset(cfg, false); err != nil {
@@ -725,7 +725,7 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ehdr, ehBytes, err := ocelot.DecodeWireHeader(emptyBuf[:en])
+	ehdr, ehBytes, err := ocelot.DecodeStreamWireHeader(emptyBuf[:en])
 	if err != nil || ehdr.VTCSum128 != zero16 {
 		t.Fatalf("reset(keepKeys=false) VTC not zero-filled: err=%v hdr=%+v", err, ehdr)
 	}
@@ -736,7 +736,7 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	}
 }
 
-func TestOcelotV2AllProfilesAndLookup(t *testing.T) {
+func TestOcelotSyncAllProfilesAndLookup(t *testing.T) {
 	var sid [16]byte
 	var exp [32]byte
 	for i := range sid {
@@ -746,29 +746,29 @@ func TestOcelotV2AllProfilesAndLookup(t *testing.T) {
 		exp[i] = byte(0x71 + i)
 	}
 
-	profiles := []ocelot.V2Profile{
-		ocelot.V2ProfileSLPB8,
-		ocelot.V2ProfileT3Indexed46,
-		ocelot.V2ProfileT5ACyclic32,
-		ocelot.V2ProfileT5CLookup32,
+	profiles := []ocelot.SyncProfile{
+		ocelot.SyncProfileSLPB8,
+		ocelot.SyncProfileIndexed46,
+		ocelot.SyncProfileCyclic32,
+		ocelot.SyncProfileLookup32,
 	}
 
 	for _, prof := range profiles {
 		kb := uint32(8)
-		if prof == ocelot.V2ProfileT5ACyclic32 || prof == ocelot.V2ProfileT5CLookup32 {
+		if prof == ocelot.SyncProfileCyclic32 || prof == ocelot.SyncProfileLookup32 {
 			kb = 32
 		}
 		for _, twoFl := range []bool{false, true} {
-			useCB := prof == ocelot.V2ProfileT5CLookup32 && twoFl
-			flags := ocelot.V2FlagJrIRS
+			useCB := prof == ocelot.SyncProfileLookup32 && twoFl
+			flags := ocelot.SyncFlagJrIRS
 			if twoFl {
-				flags |= ocelot.V2FlagTwoFlight
+				flags |= ocelot.SyncFlagTwoFlight
 			}
 			maxKeys := uint32(256)
 			if useCB {
 				maxKeys = 0
 			}
-			cfg := ocelot.V2Config{
+			cfg := ocelot.SyncConfig{
 				Profile:         prof,
 				Flags:           flags,
 				KeyBytes:        kb,
@@ -812,20 +812,20 @@ func TestOcelotV2AllProfilesAndLookup(t *testing.T) {
 				}
 			}
 
-			enc, err := ocelot.NewV2Encoder(cfg)
+			enc, err := ocelot.NewSyncEncoder(cfg)
 			if err != nil {
-				t.Fatalf("NewV2Encoder(%v): %v", prof, err)
+				t.Fatalf("NewSyncEncoder(%v): %v", prof, err)
 			}
-			enc2, err := ocelot.NewV2Encoder(cfg)
+			enc2, err := ocelot.NewSyncEncoder(cfg)
 			if err != nil {
 				enc.Close()
-				t.Fatalf("NewV2Encoder2(%v): %v", prof, err)
+				t.Fatalf("NewSyncEncoder2(%v): %v", prof, err)
 			}
-			dec, err := ocelot.NewV2Decoder(cfg)
+			dec, err := ocelot.NewSyncDecoder(cfg)
 			if err != nil {
 				enc.Close()
 				enc2.Close()
-				t.Fatalf("NewV2Decoder(%v): %v", prof, err)
+				t.Fatalf("NewSyncDecoder(%v): %v", prof, err)
 			}
 
 			if useCB {
@@ -848,13 +848,13 @@ func TestOcelotV2AllProfilesAndLookup(t *testing.T) {
 				t.Fatalf("IngestLocalBatch: %v", err)
 			}
 
-			f1, err := enc.EmitFlight1(ocelot.V2TierAuto)
+			f1, err := enc.EmitFlight1(ocelot.SyncTierAuto)
 			if err != nil {
 				t.Fatalf("EmitFlight1: %v", err)
 			}
-			wh, err := ocelot.DecodeV2WireHeader(f1)
-			if err != nil || wh.Magic != ocelot.V2WireMagic || wh.SenderCount != 53 {
-				t.Fatalf("DecodeV2WireHeader = (%+v, %v)", wh, err)
+			wh, err := ocelot.DecodeSyncWireHeader(f1)
+			if err != nil || wh.Magic != ocelot.SyncWireMagic || wh.SenderCount != 53 {
+				t.Fatalf("DecodeSyncWireHeader = (%+v, %v)", wh, err)
 			}
 
 			req, err := dec.ProcessFrame(f1)
@@ -897,7 +897,7 @@ func TestOcelotV2AllProfilesAndLookup(t *testing.T) {
 	}
 }
 
-func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
+func TestSyncCallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 	var sid [16]byte
 	for i := 0; i < 16; i++ {
 		sid[i] = byte(i + 1)
@@ -909,46 +909,46 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 
 	// 1. R1-P0-05: SetLookup rejected on non-T5C profiles
 	for _, tc := range []struct {
-		p  ocelot.V2Profile
+		p  ocelot.SyncProfile
 		kb uint32
 		mk uint32
 	}{
-		{ocelot.V2ProfileSLPB8, 8, 0},
-		{ocelot.V2ProfileT3Indexed46, 8, 64},
-		{ocelot.V2ProfileT5ACyclic32, 32, 0},
+		{ocelot.SyncProfileSLPB8, 8, 0},
+		{ocelot.SyncProfileIndexed46, 8, 64},
+		{ocelot.SyncProfileCyclic32, 32, 0},
 	} {
-		dec, err := ocelot.NewV2Decoder(ocelot.V2Config{Profile: tc.p, KeyBytes: tc.kb, MaxKeys: tc.mk, MaxDiff: 24, SessionID: sid})
+		dec, err := ocelot.NewSyncDecoder(ocelot.SyncConfig{Profile: tc.p, KeyBytes: tc.kb, MaxKeys: tc.mk, MaxDiff: 24, SessionID: sid})
 		if err != nil {
-			t.Fatalf("NewV2Decoder(%v): %v", tc.p, err)
+			t.Fatalf("NewSyncDecoder(%v): %v", tc.p, err)
 		}
 		assertStatusCode(t, dec.SetLookup(func(uint64) [][]byte { return nil }), ocelot.StatusUnsupportedProfile)
 		dec.Close()
 	}
 
 	// 2. R1-P1-12 & R1-P2-14 & R1-P2-16: Deep-copied ChannelExporter + IngestBatchMTWithScratch + empty/thread checks
-	cfgExp := ocelot.V2Config{
-		Profile:         ocelot.V2ProfileSLPB8,
-		Flags:           ocelot.V2FlagTwoFlight,
+	cfgExp := ocelot.SyncConfig{
+		Profile:         ocelot.SyncProfileSLPB8,
+		Flags:           ocelot.SyncFlagTwoFlight,
 		KeyBytes:        8,
 		MaxKeys:         0,
 		MaxDiff:         64,
 		SessionID:       sid,
 		ChannelExporter: &exp,
 	}
-	encE, err := ocelot.NewV2Encoder(cfgExp)
+	encE, err := ocelot.NewSyncEncoder(cfgExp)
 	if err != nil {
-		t.Fatalf("NewV2Encoder: %v", err)
+		t.Fatalf("NewSyncEncoder: %v", err)
 	}
 	defer encE.Close()
-	decE, err := ocelot.NewV2Decoder(cfgExp)
+	decE, err := ocelot.NewSyncDecoder(cfgExp)
 	if err != nil {
-		t.Fatalf("NewV2Decoder: %v", err)
+		t.Fatalf("NewSyncDecoder: %v", err)
 	}
 	defer decE.Close()
 
 	// Mutate caller's exporter array after construction: must NOT affect encE/decE!
 	exp[0] ^= 0xFF
-	_, err = ocelot.DecodeV2WireHeader(nil)
+	_, err = ocelot.DecodeSyncWireHeader(nil)
 	assertStatusCode(t, err, ocelot.StatusIncomplete)
 	_, err = decE.ProcessFrame(nil)
 	assertStatusCode(t, err, ocelot.StatusIncomplete)
@@ -956,24 +956,24 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 	assertStatusCode(t, err, ocelot.StatusIncomplete)
 
 	for _, badThr := range []uint32{0, 1025} {
-		_, err := ocelot.NewV2MtScratch(cfgExp, badThr)
+		_, err := ocelot.NewSyncMtScratch(cfgExp, badThr)
 		assertStatusCode(t, err, ocelot.StatusInvalidSize)
 		assertStatusCode(t, encE.IngestBatchMT(nil, badThr), ocelot.StatusInvalidSize)
 	}
 
-	v2Scr, err := ocelot.NewV2MtScratch(cfgExp, 4)
+	syncScr, err := ocelot.NewSyncMtScratch(cfgExp, 4)
 	if err != nil {
-		t.Fatalf("NewV2MtScratch: %v", err)
+		t.Fatalf("NewSyncMtScratch: %v", err)
 	}
-	defer v2Scr.Close()
+	defer syncScr.Close()
 	rem8 := make([]byte, 12*8)
 	for i := 0; i < 12; i++ {
 		binary.LittleEndian.PutUint64(rem8[i*8:], uint64(5000+i))
 	}
-	if err := encE.IngestBatchMTWithScratch(rem8, 4, v2Scr); err != nil {
+	if err := encE.IngestBatchMTWithScratch(rem8, 4, syncScr); err != nil {
 		t.Fatalf("IngestBatchMTWithScratch: %v", err)
 	}
-	f1e, err := encE.EmitFlight1(ocelot.V2TierAuto)
+	f1e, err := encE.EmitFlight1(ocelot.SyncTierAuto)
 	if err != nil {
 		t.Fatalf("EmitFlight1: %v", err)
 	}
@@ -996,7 +996,7 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 	}
 
 	// 3. R1-P0-09, R1-P1-10, R1-P1-11, R1-P1-08 & R1-P0-13:
-	t5cCfg := ocelot.V2Config{Profile: ocelot.V2ProfileT5CLookup32, KeyBytes: 32, MaxKeys: 0, MaxDiff: 64, SessionID: sid}
+	t5cCfg := ocelot.SyncConfig{Profile: ocelot.SyncProfileLookup32, KeyBytes: 32, MaxKeys: 0, MaxDiff: 64, SessionID: sid}
 	mk32 := func(w0, w1, w2, w3 uint64) []byte {
 		b := make([]byte, 32)
 		binary.LittleEndian.PutUint64(b[0:8], w0)
@@ -1008,12 +1008,12 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 
 	// 3a. (1,1) opposite-side prefix cancellation + distinct non-colliding keys
 	{
-		e11, err := ocelot.NewV2Encoder(t5cCfg)
+		e11, err := ocelot.NewSyncEncoder(t5cCfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer e11.Close()
-		d11, err := ocelot.NewV2Decoder(t5cCfg)
+		d11, err := ocelot.NewSyncDecoder(t5cCfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1036,7 +1036,7 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 		if err := d11.IngestLocalBatch(bytes.Join(lk11, nil)); err != nil {
 			t.Fatal(err)
 		}
-		f11, err := e11.EmitFlight1(ocelot.V2TierAuto)
+		f11, err := e11.EmitFlight1(ocelot.SyncTierAuto)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1050,14 +1050,14 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 	}
 
 	// 3b. (2,2) opposite-side multi-way prefix collision + reentry + failed Reset + panic + malformed prefix
-	encC, err := ocelot.NewV2Encoder(t5cCfg)
+	encC, err := ocelot.NewSyncEncoder(t5cCfg)
 	if err != nil {
-		t.Fatalf("NewV2Encoder(T5C): %v", err)
+		t.Fatalf("NewSyncEncoder(T5C): %v", err)
 	}
 	defer encC.Close()
-	decC, err := ocelot.NewV2Decoder(t5cCfg)
+	decC, err := ocelot.NewSyncDecoder(t5cCfg)
 	if err != nil {
-		t.Fatalf("NewV2Decoder(T5C): %v", err)
+		t.Fatalf("NewSyncDecoder(T5C): %v", err)
 	}
 	defer decC.Close()
 
@@ -1083,7 +1083,7 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 	if err := encC.IngestBatch(rBlob); err != nil {
 		t.Fatalf("encC.IngestBatch: %v", err)
 	}
-	f1c, err := encC.EmitFlight1(ocelot.V2TierAuto)
+	f1c, err := encC.EmitFlight1(ocelot.SyncTierAuto)
 	if err != nil {
 		t.Fatalf("encC.EmitFlight1: %v", err)
 	}
@@ -1107,7 +1107,7 @@ func TestV2R2CallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
 		t.Fatalf("SetLookup: %v", err)
 	}
 
-	badCfg := ocelot.V2Config{Profile: ocelot.V2ProfileT5CLookup32, KeyBytes: 4, MaxKeys: 0, MaxDiff: 64, SessionID: sid}
+	badCfg := ocelot.SyncConfig{Profile: ocelot.SyncProfileLookup32, KeyBytes: 4, MaxKeys: 0, MaxDiff: 64, SessionID: sid}
 	if err := decC.Reset(&badCfg); err == nil {
 		t.Fatal("Reset(badCfg) expected error")
 	}
@@ -1185,42 +1185,42 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 	}
 
 	// 1. R2-P2-19: Exporter mutation invariance across scratch sizing & subsequent sessions
-	v2Cfg := ocelot.V2Config{
-		Profile:         ocelot.V2ProfileSLPB8,
+	syncCfg := ocelot.SyncConfig{
+		Profile:         ocelot.SyncProfileSLPB8,
 		KeyBytes:        8,
 		MaxKeys:         0,
 		MaxDiff:         64,
 		SessionID:       sid,
 		ChannelExporter: &exp,
 	}
-	wantScratch, err := v2Cfg.EncoderMtScratchBytes(4)
+	wantScratch, err := syncCfg.EncoderMtScratchBytes(4)
 	if err != nil || wantScratch <= 0 {
 		t.Fatalf("EncoderMtScratchBytes(4) = (%d, %v)", wantScratch, err)
 	}
-	encSnap, err := ocelot.NewV2Encoder(v2Cfg)
+	encSnap, err := ocelot.NewSyncEncoder(syncCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	decSnap, err := ocelot.NewV2Decoder(v2Cfg)
+	decSnap, err := ocelot.NewSyncDecoder(syncCfg)
 	if err != nil {
 		encSnap.Close()
 		t.Fatal(err)
 	}
-	// Mutate caller's exporter array in place AND point v2Cfg.ChannelExporter elsewhere (R4-P2-12)
+	// Mutate caller's exporter array in place AND point syncCfg.ChannelExporter elsewhere (R4-P2-12)
 	for i := range exp {
 		exp[i] ^= 0xFF
 	}
 	otherExp := [32]byte{0xDE, 0xAD, 0xBE, 0xEF}
-	v2Cfg.ChannelExporter = &otherExp
-	afterScratch, err := v2Cfg.EncoderMtScratchBytes(4)
+	syncCfg.ChannelExporter = &otherExp
+	afterScratch, err := syncCfg.EncoderMtScratchBytes(4)
 	if err != nil || afterScratch != wantScratch {
 		t.Fatalf("EncoderMtScratchBytes(4) after exporter mutation = (%d, %v), want %d", afterScratch, err, wantScratch)
 	}
-	mutEnc, err := ocelot.NewV2Encoder(v2Cfg)
+	mutEnc, err := ocelot.NewSyncEncoder(syncCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutFrm, err := mutEnc.EmitFlight1(ocelot.V2TierAuto)
+	mutFrm, err := mutEnc.EmitFlight1(ocelot.SyncTierAuto)
 	mutEnc.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -1234,7 +1234,7 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 	if err := encSnap.IngestBatchMT(k8, 4); err != nil {
 		t.Fatalf("IngestBatchMT after exporter mutation: %v", err)
 	}
-	fSnap, err := encSnap.EmitFlight1(ocelot.V2TierAuto)
+	fSnap, err := encSnap.EmitFlight1(ocelot.SyncTierAuto)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1254,7 +1254,7 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 	if err := encSnap.IngestBatchMT(k8[:8], 1024); err != nil {
 		t.Fatalf("IngestBatchMT(1-key, 1024): %v", err)
 	}
-	smallScr, err := ocelot.NewV2MtScratch(v2Cfg, 2)
+	smallScr, err := ocelot.NewSyncMtScratch(syncCfg, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1266,8 +1266,8 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 	decSnap.Close()
 
 	// 2. R2-P1-09, R2-P2-18 & R2-P2-19: Commit exclusion on panic/bad-candidate, callback retirement, and 100k excess slice
-	t5cCfg := ocelot.V2Config{Profile: ocelot.V2ProfileT5CLookup32, KeyBytes: 32, MaxKeys: 0, MaxDiff: 64, SessionID: sid}
-	encT, err := ocelot.NewV2Encoder(t5cCfg)
+	t5cCfg := ocelot.SyncConfig{Profile: ocelot.SyncProfileLookup32, KeyBytes: 32, MaxKeys: 0, MaxDiff: 64, SessionID: sid}
+	encT, err := ocelot.NewSyncEncoder(t5cCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1276,12 +1276,12 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 	if err := encT.IngestBatch(rOnly); err != nil {
 		t.Fatal(err)
 	}
-	fT, err := encT.EmitFlight1(ocelot.V2TierAuto)
+	fT, err := encT.EmitFlight1(ocelot.SyncTierAuto)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	decT, err := ocelot.NewV2Decoder(t5cCfg)
+	decT, err := ocelot.NewSyncDecoder(t5cCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1364,7 +1364,7 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 		t.Fatalf("active replacement callback #4 retired prematurely while still registered")
 	}
 	// Prove replacement callback #4 is genuinely live and invoked during ProcessFrame
-	encLive, err := ocelot.NewV2Encoder(t5cCfg)
+	encLive, err := ocelot.NewSyncEncoder(t5cCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1372,7 +1372,7 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 		encLive.Close()
 		t.Fatal(err)
 	}
-	fLive, err := encLive.EmitFlight1(ocelot.V2TierAuto)
+	fLive, err := encLive.EmitFlight1(ocelot.SyncTierAuto)
 	encLive.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -1427,7 +1427,7 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 	}
 
 	// 3. R2-P1-11: Concurrent Close() from another goroutine while ProcessFrame is inside lookup callback
-	decConc, err := ocelot.NewV2Decoder(t5cCfg)
+	decConc, err := ocelot.NewSyncDecoder(t5cCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1457,59 +1457,59 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 	assertStatusCode(t, errAfterClose, ocelot.StatusBadState)
 	assertStatusCode(t, decConc.Reset(nil), ocelot.StatusBadState)
 
-	// 4. Verify the 8 additive OCELOT_2.0 streaming / MT-receiver / gated-peel helpers
-	if got := ocelot.BurstInterleave32Frame(2); got != 9 {
-		t.Fatalf("BurstInterleave32Frame(2) = %d, want 9", got)
+	// 4. Verify the 8 additive OCELOT_1.0 streaming / MT-receiver / gated-peel helpers
+	if got := ocelot.StreamBurstInterleave32Frame(2); got != 9 {
+		t.Fatalf("StreamBurstInterleave32Frame(2) = %d, want 9", got)
 	}
-	if got := ocelot.ScheduleTxFrame(4, 4, true); got != 0 {
-		t.Fatalf("ScheduleTxFrame(4, 4, true) = %d, want 0", got)
+	if got := ocelot.StreamScheduleTxFrame(4, 4, true); got != 0 {
+		t.Fatalf("StreamScheduleTxFrame(4, 4, true) = %d, want 0", got)
 	}
-	v1Cfg := ocelot.NewConfig(ocelot.ProfilePair3_21B, 8, 0, 256, 64)
-	decScr, err := ocelot.NewDecoderMtScratch(v1Cfg, 2)
+	streamCfg := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 0, 256, 64)
+	decScr, err := ocelot.NewStreamDecoderMtScratch(streamCfg, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer decScr.Close()
-	v1Enc, err := ocelot.NewEncoder(v1Cfg)
+	streamEnc, err := ocelot.NewStreamEncoder(streamCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer v1Enc.Close()
-	v1Dec, err := ocelot.NewDecoder(v1Cfg)
+	defer streamEnc.Close()
+	streamDec, err := ocelot.NewStreamDecoder(streamCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer v1Dec.Close()
-	if err := v1Enc.IngestBatch(k8); err != nil {
+	defer streamDec.Close()
+	if err := streamEnc.IngestBatch(k8); err != nil {
 		t.Fatal(err)
 	}
-	if err := v1Dec.IngestLocalBatchMTWithScratch(k8[:8], 2, decScr); err != nil {
+	if err := streamDec.IngestLocalBatchMTWithScratch(k8[:8], 2, decScr); err != nil {
 		t.Fatal(err)
 	}
-	if err := v1Dec.SetPeelGate(250); err != nil {
+	if err := streamDec.SetPeelGate(250); err != nil {
 		t.Fatal(err)
 	}
-	hasAnc, err := v1Dec.HasAnchor()
+	hasAnc, err := streamDec.HasAnchor()
 	if err != nil || hasAnc {
 		t.Fatalf("HasAnchor before frame = (%v, %v)", hasAnc, err)
 	}
 	fBuf := make([]byte, 4096)
-	fn, err := v1Enc.EmitCells(0, 32, fBuf)
+	fn, err := streamEnc.EmitCells(0, 32, fBuf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := v1Dec.IngestRemoteFrame(fBuf[:fn]); err != nil {
+	if err := streamDec.IngestRemoteFrame(fBuf[:fn]); err != nil {
 		t.Fatal(err)
 	}
-	hasAnc, err = v1Dec.HasAnchor()
+	hasAnc, err = streamDec.HasAnchor()
 	if err != nil || !hasAnc {
 		t.Fatalf("HasAnchor after frame = (%v, %v)", hasAnc, err)
 	}
-	pfx, err := v1Dec.ContiguousPrefixCells()
+	pfx, err := streamDec.ContiguousPrefixCells()
 	if err != nil || pfx != 32 {
 		t.Fatalf("ContiguousPrefixCells = (%d, %v), want 32", pfx, err)
 	}
-	prog, err := v1Dec.StepPeelGated(math.MaxUint32, true)
+	prog, err := streamDec.StepPeelGated(math.MaxUint32, true)
 	if err != nil || prog != ocelot.ProgressSolved {
 		t.Fatalf("StepPeelGated(force=true) = (%v, %v)", prog, err)
 	}

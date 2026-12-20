@@ -1,4 +1,4 @@
-// Package ocelot provides safe, idiomatic Go bindings for catid/ocelot (OCELOT_1.0 + OCELOT_2.0, all 59 exports).
+// Package ocelot provides safe, idiomatic Go bindings for catid/ocelot (OCELOT_1.0, all 59 exports).
 package ocelot
 
 /*
@@ -235,7 +235,7 @@ static void ocelot_go_pthread_runner(
 }
 
 static ocelot_status_t ocelot_go_ingest_batch_mt(
-    ocelot_encoder_t *enc,
+    ocelot_stream_encoder_t *enc,
     const void *keys,
     size_t key_count,
     uint32_t num_threads,
@@ -243,12 +243,12 @@ static ocelot_status_t ocelot_go_ingest_batch_mt(
     void *scratch,
     size_t scratch_bytes
 ) {
-    return ocelot_encoder_ingest_batch_mt(
+    return ocelot_stream_encoder_ingest_batch_mt(
         enc, keys, key_count, num_threads, ocelot_go_pthread_runner, pool, scratch, scratch_bytes
     );
 }
-ocelot_status_t ocelot_go_v2_ingest_batch_mt(
-    ocelot_v2_encoder_t *enc,
+ocelot_status_t ocelot_go_sync_ingest_batch_mt(
+    ocelot_sync_encoder_t *enc,
     const void *keys,
     size_t key_count,
     uint32_t num_threads,
@@ -256,35 +256,35 @@ ocelot_status_t ocelot_go_v2_ingest_batch_mt(
     void *scratch,
     size_t scratch_bytes
 ) {
-    return ocelot_v2_encoder_ingest_batch_mt(
+    return ocelot_sync_encoder_ingest_batch_mt(
         enc, keys, key_count, num_threads, ocelot_go_pthread_runner, pool, scratch, scratch_bytes
     );
 }
 
-extern uint32_t ocelotGoV2LookupTrampoline(
+extern uint32_t ocelotGoSyncLookupTrampoline(
     uintptr_t handle_id,
     uint64_t h0_header64,
     void *out_keys32,
     uint32_t max_matches
 );
 
-static uint32_t ocelot_go_v2_lookup_c_cb(
+static uint32_t ocelot_go_sync_lookup_c_cb(
     void *lookup_ctx,
     uint64_t h0_header64,
     void *out_keys32,
     uint32_t max_matches
 ) {
-    return ocelotGoV2LookupTrampoline((uintptr_t)lookup_ctx, h0_header64, out_keys32, max_matches);
+    return ocelotGoSyncLookupTrampoline((uintptr_t)lookup_ctx, h0_header64, out_keys32, max_matches);
 }
 
-ocelot_status_t ocelot_go_v2_set_lookup(
-    ocelot_v2_decoder_t *dec,
+ocelot_status_t ocelot_go_sync_set_lookup(
+    ocelot_sync_decoder_t *dec,
     uintptr_t handle_id
 ) {
     if (handle_id == 0u) {
-        return ocelot_v2_decoder_set_lookup(dec, NULL, NULL);
+        return ocelot_sync_decoder_set_lookup(dec, NULL, NULL);
     }
-    return ocelot_v2_decoder_set_lookup(dec, ocelot_go_v2_lookup_c_cb, (void *)handle_id);
+    return ocelot_sync_decoder_set_lookup(dec, ocelot_go_sync_lookup_c_cb, (void *)handle_id);
 }
 
 uint64_t ocelot_go_current_os_tid(void) {
@@ -298,7 +298,7 @@ uint64_t ocelot_go_current_os_tid(void) {
 }
 
 ocelot_status_t ocelot_go_dec_ingest_local_batch_mt(
-    ocelot_decoder_t *dec,
+    ocelot_stream_decoder_t *dec,
     const void *keys,
     size_t key_count,
     uint32_t num_threads,
@@ -306,7 +306,7 @@ ocelot_status_t ocelot_go_dec_ingest_local_batch_mt(
     void *scratch,
     size_t scratch_bytes
 ) {
-    return ocelot_decoder_ingest_local_batch_mt(
+    return ocelot_stream_decoder_ingest_local_batch_mt(
         dec, keys, key_count, num_threads, ocelot_go_pthread_runner, pool, scratch, scratch_bytes
     );
 }
@@ -325,18 +325,18 @@ import (
 // Wire and protocol constants matching include/ocelot.h.
 const (
 	APIVersionConst         uint32 = C.OCELOT_API_VERSION
-	WireMagicAnchor         uint32 = C.OCELOT_WIRE_MAGIC_ANCHOR
-	WireMagicCont           uint32 = C.OCELOT_WIRE_MAGIC_CONT
-	WireHeaderBytes         int    = C.OCELOT_WIRE_HEADER_BYTES
-	WireContHeaderBytes     int    = C.OCELOT_WIRE_CONT_HEADER_BYTES
+	StreamWireMagicAnchor         uint32 = C.OCELOT_STREAM_WIRE_MAGIC_ANCHOR
+	StreamWireMagicCont           uint32 = C.OCELOT_STREAM_WIRE_MAGIC_CONT
+	StreamWireHeaderBytes         int    = C.OCELOT_STREAM_WIRE_HEADER_BYTES
+	StreamWireContHeaderBytes     int    = C.OCELOT_STREAM_WIRE_CONT_HEADER_BYTES
 	WorkspaceAlignmentConst int    = C.OCELOT_WORKSPACE_ALIGNMENT
-	Packet0Cells            uint32 = C.OCELOT_PACKET0_CELLS
-	PinSketchD32Capacity    uint32 = C.OCELOT_PINSKETCH_D32_CAPACITY
-	PinSketchBytes          int    = C.OCELOT_PINSKETCH_BYTES
+	StreamPacket0Cells            uint32 = C.OCELOT_STREAM_PACKET0_CELLS
+	StreamPinSketchD32Capacity    uint32 = C.OCELOT_STREAM_PINSKETCH_D32_CAPACITY
+	StreamPinSketchBytes          int    = C.OCELOT_STREAM_PINSKETCH_BYTES
 
-	FlagS3Escape     uint32 = C.OCELOT_FLAG_S3_ESCAPE
-	FlagPinSketchD32 uint32 = C.OCELOT_FLAG_PINSKETCH_D32
-	FlagPRFAES128MMO uint32 = C.OCELOT_FLAG_PRF_AES128_MMO
+	StreamFlagS3Escape     uint32 = C.OCELOT_STREAM_FLAG_S3_ESCAPE
+	StreamFlagPinSketchD32 uint32 = C.OCELOT_STREAM_FLAG_PINSKETCH_D32
+	StreamFlagPRFAES128MMO uint32 = C.OCELOT_STREAM_FLAG_PRF_AES128_MMO
 
 	StatusOK                 int32 = C.OCELOT_OK
 	StatusNeedMore           int32 = C.OCELOT_NEED_MORE
@@ -363,18 +363,18 @@ const (
 )
 
 // Profile identifies a wire coding profile.
-type Profile uint32
+type StreamProfile uint32
 
 const (
-	ProfilePair3_21B    Profile = C.OCELOT_PROFILE_PAIR3_21B
-	ProfilePair3_20B    Profile = C.OCELOT_PROFILE_PAIR3_20B
-	ProfilePair3_24B    Profile = C.OCELOT_PROFILE_PAIR3_24B
-	ProfileSingleton13B Profile = C.OCELOT_PROFILE_SINGLETON_13B
-	ProfileSingleton16B Profile = C.OCELOT_PROFILE_SINGLETON_16B
-	ProfileKey128_24B   Profile = C.OCELOT_PROFILE_KEY128_24B
-	ProfileKey128Pair3  Profile = C.OCELOT_PROFILE_KEY128_PAIR3
-	ProfileKey256_40B   Profile = C.OCELOT_PROFILE_KEY256_40B
-	ProfileKey256Pair3  Profile = C.OCELOT_PROFILE_KEY256_PAIR3
+	StreamProfilePair3_21B    StreamProfile = C.OCELOT_STREAM_PROFILE_PAIR3_21B
+	StreamProfilePair3_20B    StreamProfile = C.OCELOT_STREAM_PROFILE_PAIR3_20B
+	StreamProfilePair3_24B    StreamProfile = C.OCELOT_STREAM_PROFILE_PAIR3_24B
+	StreamProfileSingleton13B StreamProfile = C.OCELOT_STREAM_PROFILE_SINGLETON_13B
+	StreamProfileSingleton16B StreamProfile = C.OCELOT_STREAM_PROFILE_SINGLETON_16B
+	StreamProfileKey128_24B   StreamProfile = C.OCELOT_STREAM_PROFILE_KEY128_24B
+	StreamProfileKey128Pair3  StreamProfile = C.OCELOT_STREAM_PROFILE_KEY128_PAIR3
+	StreamProfileKey256_40B   StreamProfile = C.OCELOT_STREAM_PROFILE_KEY256_40B
+	StreamProfileKey256Pair3  StreamProfile = C.OCELOT_STREAM_PROFILE_KEY256_PAIR3
 )
 
 // ISA identifies a runtime SIMD dispatch tier.
@@ -459,10 +459,10 @@ func ActiveISA(override ISA) (ISA, error) {
 	return ISA(out), nil
 }
 
-// RecommendedMaxDiff returns the recommended max_diff bound for the given parameters.
-func RecommendedMaxDiff(setCardinality, keyBytes uint32, profile Profile) uint32 {
-	return uint32(C.ocelot_recommended_max_diff(
-		C.uint32_t(setCardinality), C.uint32_t(keyBytes), C.ocelot_profile_t(profile),
+// StreamRecommendedMaxDiff returns the recommended max_diff bound for the given parameters.
+func StreamRecommendedMaxDiff(setCardinality, keyBytes uint32, profile StreamProfile) uint32 {
+	return uint32(C.ocelot_stream_recommended_max_diff(
+		C.uint32_t(setCardinality), C.uint32_t(keyBytes), C.ocelot_stream_profile_t(profile),
 	))
 }
 
@@ -471,21 +471,21 @@ func WorkspaceAlignment() int {
 	return int(C.ocelot_workspace_alignment())
 }
 
-// FrameBytesBound returns the exact upper bound in wire bytes for a frame.
-func FrameBytesBound(profile Profile, flags, cellStart, cellCount uint32) (int, error) {
+// StreamFrameBytesBound returns the exact upper bound in wire bytes for a frame.
+func StreamFrameBytesBound(profile StreamProfile, flags, cellStart, cellCount uint32) (int, error) {
 	var out C.size_t
-	if err := checkStatus(C.ocelot_frame_bytes_bound(
-		C.ocelot_profile_t(profile), C.uint32_t(flags), C.uint32_t(cellStart), C.uint32_t(cellCount), &out,
+	if err := checkStatus(C.ocelot_stream_frame_bytes_bound(
+		C.ocelot_stream_profile_t(profile), C.uint32_t(flags), C.uint32_t(cellStart), C.uint32_t(cellCount), &out,
 	)); err != nil {
 		return 0, err
 	}
 	return checkedSizeToInt(out)
 }
 
-// Config mirrors the 128-byte ocelot_config_t structure.
-// Use NewConfig to inherit C's ocelot_config_init defaults (including FlagS3Escape).
-type Config struct {
-	Profile          Profile
+// StreamConfig mirrors the 128-byte ocelot_stream_config_t structure.
+// Use NewStreamConfig to inherit C's ocelot_stream_config_init defaults (including StreamFlagS3Escape).
+type StreamConfig struct {
+	Profile          StreamProfile
 	Flags            uint32
 	ISAOverride      ISA
 	KeyBytes         uint32
@@ -499,12 +499,12 @@ type Config struct {
 	HasCommitment    bool
 }
 
-// NewConfig initializes a Config matching C's ocelot_config_init defaults
-// (including Flags = FlagS3Escape).
-func NewConfig(profile Profile, keyBytes, maxKeys, maxCells, maxDiff uint32) Config {
-	var raw C.ocelot_config_t
-	_ = C.ocelot_config_init(&raw, C.sizeof_ocelot_config_t)
-	return Config{
+// NewStreamConfig initializes a StreamConfig matching C's ocelot_stream_config_init defaults
+// (including Flags = StreamFlagS3Escape).
+func NewStreamConfig(profile StreamProfile, keyBytes, maxKeys, maxCells, maxDiff uint32) StreamConfig {
+	var raw C.ocelot_stream_config_t
+	_ = C.ocelot_stream_config_init(&raw, C.sizeof_ocelot_stream_config_t)
+	return StreamConfig{
 		Profile:     profile,
 		Flags:       uint32(raw.flags),
 		ISAOverride: ISA(raw.isa_override),
@@ -515,9 +515,9 @@ func NewConfig(profile Profile, keyBytes, maxKeys, maxCells, maxDiff uint32) Con
 	}
 }
 
-func (c Config) toC() (C.ocelot_config_t, error) {
-	var raw C.ocelot_config_t
-	if err := checkStatus(C.ocelot_config_init(&raw, C.sizeof_ocelot_config_t)); err != nil {
+func (c StreamConfig) toC() (C.ocelot_stream_config_t, error) {
+	var raw C.ocelot_stream_config_t
+	if err := checkStatus(C.ocelot_stream_config_init(&raw, C.sizeof_ocelot_stream_config_t)); err != nil {
 		return raw, err
 	}
 	raw.profile = C.uint32_t(c.Profile)
@@ -546,52 +546,52 @@ func (c Config) toC() (C.ocelot_config_t, error) {
 }
 
 // EncoderWorkspaceBytes queries the required 64-byte-aligned encoder workspace size.
-func (c Config) EncoderWorkspaceBytes() (int, error) {
+func (c StreamConfig) EncoderWorkspaceBytes() (int, error) {
 	raw, err := c.toC()
 	if err != nil {
 		return 0, err
 	}
 	var out C.size_t
-	if err := checkStatus(C.ocelot_encoder_workspace_bytes(&raw, &out)); err != nil {
+	if err := checkStatus(C.ocelot_stream_encoder_workspace_bytes(&raw, &out)); err != nil {
 		return 0, err
 	}
 	return checkedSizeToInt(out)
 }
 
 // EncoderMtScratchBytes queries the required 64-byte-aligned MT scratch size for numThreads workers.
-func (c Config) EncoderMtScratchBytes(numThreads uint32) (int, error) {
+func (c StreamConfig) EncoderMtScratchBytes(numThreads uint32) (int, error) {
 	raw, err := c.toC()
 	if err != nil {
 		return 0, err
 	}
 	var out C.size_t
-	if err := checkStatus(C.ocelot_encoder_mt_scratch_bytes(&raw, C.uint32_t(numThreads), &out)); err != nil {
+	if err := checkStatus(C.ocelot_stream_encoder_mt_scratch_bytes(&raw, C.uint32_t(numThreads), &out)); err != nil {
 		return 0, err
 	}
 	return checkedSizeToInt(out)
 }
 
 // DecoderWorkspaceBytes queries the required 64-byte-aligned decoder workspace size.
-func (c Config) DecoderWorkspaceBytes() (int, error) {
+func (c StreamConfig) DecoderWorkspaceBytes() (int, error) {
 	raw, err := c.toC()
 	if err != nil {
 		return 0, err
 	}
 	var out C.size_t
-	if err := checkStatus(C.ocelot_decoder_workspace_bytes(&raw, &out)); err != nil {
+	if err := checkStatus(C.ocelot_stream_decoder_workspace_bytes(&raw, &out)); err != nil {
 		return 0, err
 	}
 	return checkedSizeToInt(out)
 }
 
 // PinSketchWorkspaceBytes queries `(encoderBytes, decoderBytes)` for Packet-0 PinSketch.
-func (c Config) PinSketchWorkspaceBytes() (int, int, error) {
+func (c StreamConfig) PinSketchWorkspaceBytes() (int, int, error) {
 	raw, err := c.toC()
 	if err != nil {
 		return 0, 0, err
 	}
 	var enc, dec C.size_t
-	if err := checkStatus(C.ocelot_pinsketch_workspace_bytes(&raw, &enc, &dec)); err != nil {
+	if err := checkStatus(C.ocelot_stream_pinsketch_workspace_bytes(&raw, &enc, &dec)); err != nil {
 		return 0, 0, err
 	}
 	ei, err := checkedSizeToInt(enc)
@@ -605,8 +605,8 @@ func (c Config) PinSketchWorkspaceBytes() (int, int, error) {
 	return ei, di, nil
 }
 
-// WireHeader represents a decoded 48-byte anchor or 16-byte continuation wire header.
-type WireHeader struct {
+// StreamWireHeader represents a decoded 48-byte anchor or 16-byte continuation wire header.
+type StreamWireHeader struct {
 	Magic        uint32
 	VersionMajor uint8
 	VersionMinor uint8
@@ -619,11 +619,11 @@ type WireHeader struct {
 }
 
 // EncodeWireHeader serializes h into dst, returning bytes written.
-func EncodeWireHeader(h WireHeader, dst []byte) (int, error) {
+func EncodeWireHeader(h StreamWireHeader, dst []byte) (int, error) {
 	if len(dst) == 0 {
 		return 0, StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
 	}
-	var raw C.ocelot_wire_header_t
+	var raw C.ocelot_stream_wire_header_t
 	raw.magic = C.uint32_t(h.Magic)
 	raw.version_major = C.uint8_t(h.VersionMajor)
 	raw.version_minor = C.uint8_t(h.VersionMinor)
@@ -636,7 +636,7 @@ func EncodeWireHeader(h WireHeader, dst []byte) (int, error) {
 		raw.vtc_sum128[i] = C.uint8_t(h.VTCSum128[i])
 	}
 	var written C.size_t
-	err := checkStatus(C.ocelot_wire_header_encode(
+	err := checkStatus(C.ocelot_stream_wire_header_encode(
 		&raw, unsafe.Pointer(&dst[0]), C.size_t(len(dst)), &written,
 	))
 	runtime.KeepAlive(dst)
@@ -646,25 +646,25 @@ func EncodeWireHeader(h WireHeader, dst []byte) (int, error) {
 	return checkedSizeToInt(written)
 }
 
-// DecodeWireHeader parses a wire header from src, returning the header and bytes consumed.
-func DecodeWireHeader(src []byte) (WireHeader, int, error) {
+// DecodeStreamWireHeader parses a wire header from src, returning the header and bytes consumed.
+func DecodeStreamWireHeader(src []byte) (StreamWireHeader, int, error) {
 	if len(src) == 0 {
-		return WireHeader{}, 0, StatusError{Code: int32(C.OCELOT_INCOMPLETE)}
+		return StreamWireHeader{}, 0, StatusError{Code: int32(C.OCELOT_INCOMPLETE)}
 	}
-	var raw C.ocelot_wire_header_t
+	var raw C.ocelot_stream_wire_header_t
 	var consumed C.size_t
-	err := checkStatus(C.ocelot_wire_header_decode(
+	err := checkStatus(C.ocelot_stream_wire_header_decode(
 		unsafe.Pointer(&src[0]), C.size_t(len(src)), &raw, &consumed,
 	))
 	runtime.KeepAlive(src)
 	if err != nil {
-		return WireHeader{}, 0, err
+		return StreamWireHeader{}, 0, err
 	}
 	ci, err := checkedSizeToInt(consumed)
 	if err != nil {
-		return WireHeader{}, 0, err
+		return StreamWireHeader{}, 0, err
 	}
-	h := WireHeader{
+	h := StreamWireHeader{
 		Magic:        uint32(raw.magic),
 		VersionMajor: uint8(raw.version_major),
 		VersionMinor: uint8(raw.version_minor),
@@ -759,9 +759,9 @@ type MtScratch struct {
 	state *mtScratchState
 }
 
-// NewMtScratch allocates a reusable MT scratch buffer and persistent worker pool
+// NewStreamMtScratch allocates a reusable MT scratch buffer and persistent worker pool
 // sized for cfg and maxThreads.
-func NewMtScratch(cfg Config, maxThreads uint32) (*MtScratch, error) {
+func NewStreamMtScratch(cfg StreamConfig, maxThreads uint32) (*MtScratch, error) {
 	if maxThreads == 0 {
 		return nil, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
@@ -770,7 +770,7 @@ func NewMtScratch(cfg Config, maxThreads uint32) (*MtScratch, error) {
 		return nil, err
 	}
 	var total C.size_t
-	if err := checkStatus(C.ocelot_encoder_mt_scratch_bytes(&raw, C.uint32_t(maxThreads), &total)); err != nil {
+	if err := checkStatus(C.ocelot_stream_encoder_mt_scratch_bytes(&raw, C.uint32_t(maxThreads), &total)); err != nil {
 		return nil, err
 	}
 	if _, err := checkedSizeToInt(total); err != nil {
@@ -838,16 +838,16 @@ func (s *MtScratch) ByteLen() int {
 	return int(st.arenaBytes)
 }
 
-// encoderState is the single private pointer-backed owner of an ocelot_encoder_t
+// encoderState is the single private pointer-backed owner of an ocelot_stream_encoder_t
 // workspace, mutex, and cached MT scratch. Finalizers attach exclusively to
-// encoderState so accidental value copies of Encoder share one synchronized owner.
+// encoderState so accidental value copies of StreamEncoder share one synchronized owner.
 type encoderState struct {
 	mu          sync.Mutex
-	handle      *C.ocelot_encoder_t
+	handle      *C.ocelot_stream_encoder_t
 	arena       unsafe.Pointer
 	wsBytes     C.size_t
 	mtUnitBytes C.size_t
-	cfg         Config
+	cfg         StreamConfig
 	mtScratch   *MtScratch
 	closed      bool
 }
@@ -929,24 +929,24 @@ func (st *encoderState) ensureMtScratchLocked(numThreads uint32) error {
 	return nil
 }
 
-// Encoder owns a 64-byte-aligned C workspace and opaque ocelot_encoder_t handle.
+// StreamEncoder owns a 64-byte-aligned C workspace and opaque ocelot_stream_encoder_t handle.
 // All ownership state lives behind a private pointer-backed owner synchronized by
 // an internal mutex so concurrent Close() and value copies remain memory-safe.
-type Encoder struct {
+type StreamEncoder struct {
 	state *encoderState
 }
 
-// NewEncoder allocates a 64-byte-aligned arena and initializes an Encoder.
-func NewEncoder(cfg Config) (*Encoder, error) {
+// NewStreamEncoder allocates a 64-byte-aligned arena and initializes an StreamEncoder.
+func NewStreamEncoder(cfg StreamConfig) (*StreamEncoder, error) {
 	raw, err := cfg.toC()
 	if err != nil {
 		return nil, err
 	}
 	var ws, mtUnit C.size_t
-	if err := checkStatus(C.ocelot_encoder_workspace_bytes(&raw, &ws)); err != nil {
+	if err := checkStatus(C.ocelot_stream_encoder_workspace_bytes(&raw, &ws)); err != nil {
 		return nil, err
 	}
-	if err := checkStatus(C.ocelot_encoder_mt_scratch_bytes(&raw, 2, &mtUnit)); err != nil {
+	if err := checkStatus(C.ocelot_stream_encoder_mt_scratch_bytes(&raw, 2, &mtUnit)); err != nil {
 		return nil, err
 	}
 	if _, err := checkedSizeToInt(ws); err != nil {
@@ -957,19 +957,19 @@ func NewEncoder(cfg Config) (*Encoder, error) {
 	if arena == nil {
 		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
 	}
-	var enc *C.ocelot_encoder_t
-	if err := checkStatus(C.ocelot_encoder_init(&raw, arena, ws, &enc)); err != nil {
+	var enc *C.ocelot_stream_encoder_t
+	if err := checkStatus(C.ocelot_stream_encoder_init(&raw, arena, ws, &enc)); err != nil {
 		C.ocelot_go_free_aligned(arena)
 		return nil, err
 	}
 	st := &encoderState{handle: enc, arena: arena, wsBytes: ws, mtUnitBytes: mtUnit, cfg: cfg}
 	runtime.SetFinalizer(st, (*encoderState).finalizeAsync)
-	return &Encoder{state: st}, nil
+	return &StreamEncoder{state: st}, nil
 }
 
 // Close releases the underlying native workspace and any cached MT scratch.
-// Safe to call multiple times or from any value copy of Encoder.
-func (e *Encoder) Close() {
+// Safe to call multiple times or from any value copy of StreamEncoder.
+func (e *StreamEncoder) Close() {
 	if e == nil || e.state == nil {
 		return
 	}
@@ -979,7 +979,7 @@ func (e *Encoder) Close() {
 // ReserveMtScratch pre-allocates the internal MT scratch buffer and persistent worker pool
 // for up to maxThreads so subsequent IngestBatchMT calls perform zero allocations and
 // spawn zero OS threads.
-func (e *Encoder) ReserveMtScratch(maxThreads uint32) error {
+func (e *StreamEncoder) ReserveMtScratch(maxThreads uint32) error {
 	if e == nil || e.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -994,7 +994,7 @@ func (e *Encoder) ReserveMtScratch(maxThreads uint32) error {
 }
 
 // Reset re-initializes the encoder within its existing workspace.
-func (e *Encoder) Reset(cfg Config, keepKeys bool) error {
+func (e *StreamEncoder) Reset(cfg StreamConfig, keepKeys bool) error {
 	if e == nil || e.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1010,17 +1010,17 @@ func (e *Encoder) Reset(cfg Config, keepKeys bool) error {
 		return err
 	}
 	var newWs, newMtUnit C.size_t
-	if err := checkStatus(C.ocelot_encoder_workspace_bytes(&raw, &newWs)); err != nil {
+	if err := checkStatus(C.ocelot_stream_encoder_workspace_bytes(&raw, &newWs)); err != nil {
 		return err
 	}
-	if err := checkStatus(C.ocelot_encoder_mt_scratch_bytes(&raw, 2, &newMtUnit)); err != nil {
+	if err := checkStatus(C.ocelot_stream_encoder_mt_scratch_bytes(&raw, 2, &newMtUnit)); err != nil {
 		return err
 	}
 	kk := C.uint32_t(0)
 	if keepKeys {
 		kk = 1
 	}
-	if err := checkStatus(C.ocelot_encoder_reset(st.handle, &raw, kk)); err != nil {
+	if err := checkStatus(C.ocelot_stream_encoder_reset(st.handle, &raw, kk)); err != nil {
 		return err
 	}
 	st.cfg = cfg
@@ -1030,7 +1030,7 @@ func (e *Encoder) Reset(cfg Config, keepKeys bool) error {
 }
 
 // IngestBatch ingests contiguous fixed-width keys (`len(keys) % keyBytes == 0`).
-func (e *Encoder) IngestBatch(keys []byte) error {
+func (e *StreamEncoder) IngestBatch(keys []byte) error {
 	if e == nil || e.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1050,14 +1050,14 @@ func (e *Encoder) IngestBatch(keys []byte) error {
 	if count > 0 {
 		ptr = unsafe.Pointer(&keys[0])
 	}
-	err := checkStatus(C.ocelot_encoder_ingest_batch(st.handle, ptr, C.size_t(count)))
+	err := checkStatus(C.ocelot_stream_encoder_ingest_batch(st.handle, ptr, C.size_t(count)))
 	runtime.KeepAlive(keys)
 	return err
 }
 
 // IngestBatchMTWithScratch runs lock-free MT ingestion using a caller-owned reusable MtScratch
 // (zero native/Go allocations and zero pthread spawns on the hot path).
-func (e *Encoder) IngestBatchMTWithScratch(keys []byte, numThreads uint32, scratch *MtScratch) error {
+func (e *StreamEncoder) IngestBatchMTWithScratch(keys []byte, numThreads uint32, scratch *MtScratch) error {
 	if e == nil || e.state == nil || scratch == nil || scratch.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1099,7 +1099,7 @@ func (e *Encoder) IngestBatchMTWithScratch(keys []byte, numThreads uint32, scrat
 		return nil
 	}
 	if count == 1 || numThreads == 1 {
-		err := checkStatus(C.ocelot_encoder_ingest_batch(
+		err := checkStatus(C.ocelot_stream_encoder_ingest_batch(
 			st.handle, unsafe.Pointer(&keys[0]), C.size_t(count),
 		))
 		runtime.KeepAlive(keys)
@@ -1124,7 +1124,7 @@ func (e *Encoder) IngestBatchMTWithScratch(keys []byte, numThreads uint32, scrat
 // IngestBatchMT runs lock-free MT ingestion reusing the encoder's cached MT scratch
 // and persistent worker pool. Empty, single-key, and single-thread calls short-circuit
 // before allocating any MT scratch or worker threads.
-func (e *Encoder) IngestBatchMT(keys []byte, numThreads uint32) error {
+func (e *StreamEncoder) IngestBatchMT(keys []byte, numThreads uint32) error {
 	if e == nil || e.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1144,7 +1144,7 @@ func (e *Encoder) IngestBatchMT(keys []byte, numThreads uint32) error {
 		return nil
 	}
 	if count == 1 || numThreads == 1 {
-		err := checkStatus(C.ocelot_encoder_ingest_batch(
+		err := checkStatus(C.ocelot_stream_encoder_ingest_batch(
 			st.handle, unsafe.Pointer(&keys[0]), C.size_t(count),
 		))
 		runtime.KeepAlive(keys)
@@ -1172,7 +1172,7 @@ func (e *Encoder) IngestBatchMT(keys []byte, numThreads uint32) error {
 }
 
 // AddKey incrementally adds a single key of width KeyBytes.
-func (e *Encoder) AddKey(key []byte) error {
+func (e *StreamEncoder) AddKey(key []byte) error {
 	if e == nil || e.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1186,13 +1186,13 @@ func (e *Encoder) AddKey(key []byte) error {
 	if len(key) != int(st.cfg.KeyBytes) {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	err := checkStatus(C.ocelot_encoder_add_key(st.handle, unsafe.Pointer(&key[0])))
+	err := checkStatus(C.ocelot_stream_encoder_add_key(st.handle, unsafe.Pointer(&key[0])))
 	runtime.KeepAlive(key)
 	return err
 }
 
 // RemoveKey incrementally removes a single key of width KeyBytes.
-func (e *Encoder) RemoveKey(key []byte) error {
+func (e *StreamEncoder) RemoveKey(key []byte) error {
 	if e == nil || e.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1206,13 +1206,13 @@ func (e *Encoder) RemoveKey(key []byte) error {
 	if len(key) != int(st.cfg.KeyBytes) {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	err := checkStatus(C.ocelot_encoder_remove_key(st.handle, unsafe.Pointer(&key[0])))
+	err := checkStatus(C.ocelot_stream_encoder_remove_key(st.handle, unsafe.Pointer(&key[0])))
 	runtime.KeepAlive(key)
 	return err
 }
 
 // MergePartial homomorphically merges a disjoint partial encoder src into e.
-func (e *Encoder) MergePartial(src *Encoder) error {
+func (e *StreamEncoder) MergePartial(src *StreamEncoder) error {
 	if e == nil || e.state == nil || src == nil || src.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1238,14 +1238,14 @@ func (e *Encoder) MergePartial(src *Encoder) error {
 	if err := srcSt.ensureOpenLocked(); err != nil {
 		return err
 	}
-	err := checkStatus(C.ocelot_encoder_merge_partial(dstSt.handle, srcSt.handle))
+	err := checkStatus(C.ocelot_stream_encoder_merge_partial(dstSt.handle, srcSt.handle))
 	runtime.KeepAlive(dstSt)
 	runtime.KeepAlive(srcSt)
 	return err
 }
 
 // EmitCells writes coded cells `[cellStart, cellStart+cellCount)` into dst.
-func (e *Encoder) EmitCells(cellStart, cellCount uint32, dst []byte) (int, error) {
+func (e *StreamEncoder) EmitCells(cellStart, cellCount uint32, dst []byte) (int, error) {
 	if e == nil || e.state == nil {
 		return 0, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1260,7 +1260,7 @@ func (e *Encoder) EmitCells(cellStart, cellCount uint32, dst []byte) (int, error
 		return 0, StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
 	}
 	var written C.size_t
-	err := checkStatus(C.ocelot_encoder_emit_cells(
+	err := checkStatus(C.ocelot_stream_encoder_emit_cells(
 		st.handle, C.uint32_t(cellStart), C.uint32_t(cellCount),
 		unsafe.Pointer(&dst[0]), C.size_t(len(dst)), &written,
 	))
@@ -1272,7 +1272,7 @@ func (e *Encoder) EmitCells(cellStart, cellCount uint32, dst []byte) (int, error
 }
 
 // EmitPacket0 writes Packet 0 into dst, returning bytes written.
-func (e *Encoder) EmitPacket0(dst []byte) (int, error) {
+func (e *StreamEncoder) EmitPacket0(dst []byte) (int, error) {
 	if e == nil || e.state == nil {
 		return 0, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1287,7 +1287,7 @@ func (e *Encoder) EmitPacket0(dst []byte) (int, error) {
 		return 0, StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
 	}
 	var written C.size_t
-	err := checkStatus(C.ocelot_encoder_emit_packet0(
+	err := checkStatus(C.ocelot_stream_encoder_emit_packet0(
 		st.handle, unsafe.Pointer(&dst[0]), C.size_t(len(dst)), &written,
 	))
 	runtime.KeepAlive(dst)
@@ -1297,15 +1297,15 @@ func (e *Encoder) EmitPacket0(dst []byte) (int, error) {
 	return checkedSizeToInt(written)
 }
 
-// decoderState is the single private pointer-backed owner of an ocelot_decoder_t
+// decoderState is the single private pointer-backed owner of an ocelot_stream_decoder_t
 // workspace and mutex. Finalizers attach exclusively to decoderState so accidental
-// value copies of Decoder share one synchronized owner.
+// value copies of StreamDecoder share one synchronized owner.
 type decoderState struct {
 	mu          sync.Mutex
-	handle      *C.ocelot_decoder_t
+	handle      *C.ocelot_stream_decoder_t
 	arena       unsafe.Pointer
 	mtUnitBytes C.size_t
-	cfg         Config
+	cfg         StreamConfig
 	mtScratch   *MtScratch
 	closed      bool
 }
@@ -1348,21 +1348,21 @@ func (st *decoderState) ensureOpenLocked() error {
 	return nil
 }
 
-// Decoder owns a 64-byte-aligned C workspace and opaque ocelot_decoder_t handle.
+// StreamDecoder owns a 64-byte-aligned C workspace and opaque ocelot_stream_decoder_t handle.
 // All ownership state lives behind a private pointer-backed owner synchronized by
 // an internal mutex so concurrent Close() and value copies remain memory-safe.
-type Decoder struct {
+type StreamDecoder struct {
 	state *decoderState
 }
 
-// NewDecoder allocates a 64-byte-aligned arena and initializes a Decoder.
-func NewDecoder(cfg Config) (*Decoder, error) {
+// NewStreamDecoder allocates a 64-byte-aligned arena and initializes a StreamDecoder.
+func NewStreamDecoder(cfg StreamConfig) (*StreamDecoder, error) {
 	raw, err := cfg.toC()
 	if err != nil {
 		return nil, err
 	}
 	var ws C.size_t
-	if err := checkStatus(C.ocelot_decoder_workspace_bytes(&raw, &ws)); err != nil {
+	if err := checkStatus(C.ocelot_stream_decoder_workspace_bytes(&raw, &ws)); err != nil {
 		return nil, err
 	}
 	if _, err := checkedSizeToInt(ws); err != nil {
@@ -1375,24 +1375,24 @@ func NewDecoder(cfg Config) (*Decoder, error) {
 	}
 	var mtUnit C.size_t
 	if cfg.MaxKeys == 0 {
-		if err := checkStatus(C.ocelot_decoder_mt_scratch_bytes(&raw, 2, &mtUnit)); err != nil {
+		if err := checkStatus(C.ocelot_stream_decoder_mt_scratch_bytes(&raw, 2, &mtUnit)); err != nil {
 			C.ocelot_go_free_aligned(arena)
 			return nil, err
 		}
 	}
-	var dec *C.ocelot_decoder_t
-	if err := checkStatus(C.ocelot_decoder_init(&raw, arena, ws, &dec)); err != nil {
+	var dec *C.ocelot_stream_decoder_t
+	if err := checkStatus(C.ocelot_stream_decoder_init(&raw, arena, ws, &dec)); err != nil {
 		C.ocelot_go_free_aligned(arena)
 		return nil, err
 	}
 	st := &decoderState{handle: dec, arena: arena, mtUnitBytes: mtUnit, cfg: cfg}
 	runtime.SetFinalizer(st, (*decoderState).finalizeAsync)
-	return &Decoder{state: st}, nil
+	return &StreamDecoder{state: st}, nil
 }
 
 // Close releases the underlying native workspace. Safe to call multiple times or
-// from any value copy of Decoder.
-func (d *Decoder) Close() {
+// from any value copy of StreamDecoder.
+func (d *StreamDecoder) Close() {
 	if d == nil || d.state == nil {
 		return
 	}
@@ -1400,7 +1400,7 @@ func (d *Decoder) Close() {
 }
 
 // Reset re-initializes the decoder within its existing workspace.
-func (d *Decoder) Reset(cfg Config, keepKeys bool) error {
+func (d *StreamDecoder) Reset(cfg StreamConfig, keepKeys bool) error {
 	if d == nil || d.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1417,7 +1417,7 @@ func (d *Decoder) Reset(cfg Config, keepKeys bool) error {
 	}
 	var newMtUnit C.size_t
 	if cfg.MaxKeys == 0 {
-		if err := checkStatus(C.ocelot_decoder_mt_scratch_bytes(&raw, 2, &newMtUnit)); err != nil {
+		if err := checkStatus(C.ocelot_stream_decoder_mt_scratch_bytes(&raw, 2, &newMtUnit)); err != nil {
 			return err
 		}
 	}
@@ -1425,7 +1425,7 @@ func (d *Decoder) Reset(cfg Config, keepKeys bool) error {
 	if keepKeys {
 		kk = 1
 	}
-	if err := checkStatus(C.ocelot_decoder_reset(st.handle, &raw, kk)); err != nil {
+	if err := checkStatus(C.ocelot_stream_decoder_reset(st.handle, &raw, kk)); err != nil {
 		return err
 	}
 	st.cfg = cfg
@@ -1434,7 +1434,7 @@ func (d *Decoder) Reset(cfg Config, keepKeys bool) error {
 }
 
 // IngestLocalBatch ingests the local peer's contiguous fixed-width keys.
-func (d *Decoder) IngestLocalBatch(keys []byte) error {
+func (d *StreamDecoder) IngestLocalBatch(keys []byte) error {
 	if d == nil || d.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1454,13 +1454,13 @@ func (d *Decoder) IngestLocalBatch(keys []byte) error {
 	if count > 0 {
 		ptr = unsafe.Pointer(&keys[0])
 	}
-	err := checkStatus(C.ocelot_decoder_ingest_local_batch(st.handle, ptr, C.size_t(count)))
+	err := checkStatus(C.ocelot_stream_decoder_ingest_local_batch(st.handle, ptr, C.size_t(count)))
 	runtime.KeepAlive(keys)
 	return err
 }
 
 // IngestRemoteFrame ingests a serialized Packet-0 or continuation wire frame.
-func (d *Decoder) IngestRemoteFrame(frame []byte) error {
+func (d *StreamDecoder) IngestRemoteFrame(frame []byte) error {
 	if d == nil || d.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1474,7 +1474,7 @@ func (d *Decoder) IngestRemoteFrame(frame []byte) error {
 	if len(frame) == 0 {
 		return StatusError{Code: int32(C.OCELOT_INCOMPLETE)}
 	}
-	err := checkStatus(C.ocelot_decoder_ingest_remote_frame(
+	err := checkStatus(C.ocelot_stream_decoder_ingest_remote_frame(
 		st.handle, unsafe.Pointer(&frame[0]), C.size_t(len(frame)),
 	))
 	runtime.KeepAlive(frame)
@@ -1482,7 +1482,7 @@ func (d *Decoder) IngestRemoteFrame(frame []byte) error {
 }
 
 // TryPacket0 attempts 1-RTT Packet-0 PinSketch decoding.
-func (d *Decoder) TryPacket0() (DecodeProgress, error) {
+func (d *StreamDecoder) TryPacket0() (DecodeProgress, error) {
 	if d == nil || d.state == nil {
 		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1493,7 +1493,7 @@ func (d *Decoder) TryPacket0() (DecodeProgress, error) {
 	if err := st.ensureOpenLocked(); err != nil {
 		return ProgressNeedMore, err
 	}
-	rc := C.ocelot_decoder_try_packet0(st.handle)
+	rc := C.ocelot_stream_decoder_try_packet0(st.handle)
 	switch rc {
 	case C.OCELOT_OK:
 		return ProgressSolved, nil
@@ -1507,7 +1507,7 @@ func (d *Decoder) TryPacket0() (DecodeProgress, error) {
 }
 
 // StepPeel executes up to popBudget peeling pops (pass math.MaxUint32 or call PeelAll for unbounded).
-func (d *Decoder) StepPeel(popBudget uint32) (DecodeProgress, error) {
+func (d *StreamDecoder) StepPeel(popBudget uint32) (DecodeProgress, error) {
 	if d == nil || d.state == nil {
 		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1518,7 +1518,7 @@ func (d *Decoder) StepPeel(popBudget uint32) (DecodeProgress, error) {
 	if err := st.ensureOpenLocked(); err != nil {
 		return ProgressNeedMore, err
 	}
-	rc := C.ocelot_decoder_step_peel(st.handle, C.uint32_t(popBudget))
+	rc := C.ocelot_stream_decoder_step_peel(st.handle, C.uint32_t(popBudget))
 	switch rc {
 	case C.OCELOT_OK:
 		return ProgressSolved, nil
@@ -1534,7 +1534,7 @@ func (d *Decoder) StepPeel(popBudget uint32) (DecodeProgress, error) {
 }
 
 // PeelAll peels to completion without a pop budget cap.
-func (d *Decoder) PeelAll() (DecodeProgress, error) {
+func (d *StreamDecoder) PeelAll() (DecodeProgress, error) {
 	for {
 		prog, err := d.StepPeel(math.MaxUint32)
 		if err != nil || prog != ProgressMoreWork {
@@ -1544,7 +1544,7 @@ func (d *Decoder) PeelAll() (DecodeProgress, error) {
 }
 
 // TryS3Escape attempts global S_3 2-key algebraic escape on a stalled singleton residual.
-func (d *Decoder) TryS3Escape() (DecodeProgress, error) {
+func (d *StreamDecoder) TryS3Escape() (DecodeProgress, error) {
 	if d == nil || d.state == nil {
 		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1555,7 +1555,7 @@ func (d *Decoder) TryS3Escape() (DecodeProgress, error) {
 	if err := st.ensureOpenLocked(); err != nil {
 		return ProgressNeedMore, err
 	}
-	rc := C.ocelot_decoder_try_s3_escape(st.handle)
+	rc := C.ocelot_stream_decoder_try_s3_escape(st.handle)
 	switch rc {
 	case C.OCELOT_OK:
 		return ProgressSolved, nil
@@ -1569,7 +1569,7 @@ func (d *Decoder) TryS3Escape() (DecodeProgress, error) {
 }
 
 // DiffCounts returns verified `(onlyRemote, onlyLocal)` key counts once reconciled.
-func (d *Decoder) DiffCounts() (int, int, error) {
+func (d *StreamDecoder) DiffCounts() (int, int, error) {
 	if d == nil || d.state == nil {
 		return 0, 0, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1581,7 +1581,7 @@ func (d *Decoder) DiffCounts() (int, int, error) {
 		return 0, 0, err
 	}
 	var nr, nl C.size_t
-	if err := checkStatus(C.ocelot_decoder_diff_counts(st.handle, &nr, &nl)); err != nil {
+	if err := checkStatus(C.ocelot_stream_decoder_diff_counts(st.handle, &nr, &nl)); err != nil {
 		return 0, 0, err
 	}
 	nri, err := checkedSizeToInt(nr)
@@ -1596,7 +1596,7 @@ func (d *Decoder) DiffCounts() (int, int, error) {
 }
 
 // ExtractDiff returns sorted contiguous fixed-width `(onlyRemote, onlyLocal)` byte slices.
-func (d *Decoder) ExtractDiff() ([]byte, []byte, error) {
+func (d *StreamDecoder) ExtractDiff() ([]byte, []byte, error) {
 	if d == nil || d.state == nil {
 		return nil, nil, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1608,7 +1608,7 @@ func (d *Decoder) ExtractDiff() ([]byte, []byte, error) {
 		return nil, nil, err
 	}
 	var nr, nl C.size_t
-	if err := checkStatus(C.ocelot_decoder_diff_counts(st.handle, &nr, &nl)); err != nil {
+	if err := checkStatus(C.ocelot_stream_decoder_diff_counts(st.handle, &nr, &nl)); err != nil {
 		return nil, nil, err
 	}
 	rBytes, err := checkedMulSize(nr, st.cfg.KeyBytes)
@@ -1636,7 +1636,7 @@ func (d *Decoder) ExtractDiff() ([]byte, []byte, error) {
 	if nl > 0 {
 		lPtr = unsafe.Pointer(&onlyLocal[0])
 	}
-	err = checkStatus(C.ocelot_decoder_extract_diff(
+	err = checkStatus(C.ocelot_stream_decoder_extract_diff(
 		st.handle, rPtr, nr, lPtr, nl,
 	))
 	runtime.KeepAlive(onlyRemote)
@@ -1644,22 +1644,22 @@ func (d *Decoder) ExtractDiff() ([]byte, []byte, error) {
 	return onlyRemote, onlyLocal, err
 }
 
-// BurstInterleave32Frame applies the 4x8 burst-aware frame bijection on slots 1..32.
-func BurstInterleave32Frame(slotIdx uint32) uint32 {
-	return uint32(C.ocelot_burst_interleave32_frame(C.uint32_t(slotIdx)))
+// StreamBurstInterleave32Frame applies the 4x8 burst-aware frame bijection on slots 1..32.
+func StreamBurstInterleave32Frame(slotIdx uint32) uint32 {
+	return uint32(C.ocelot_stream_burst_interleave32_frame(C.uint32_t(slotIdx)))
 }
 
-// ScheduleTxFrame maps transmission slot txSlot to a logical 16-cell frame index with optional spaced anchor retry.
-func ScheduleTxFrame(txSlot, anchorDupSlot uint32, useInterleave32 bool) uint32 {
+// StreamScheduleTxFrame maps transmission slot txSlot to a logical 16-cell frame index with optional spaced anchor retry.
+func StreamScheduleTxFrame(txSlot, anchorDupSlot uint32, useInterleave32 bool) uint32 {
 	inter := C.uint32_t(0)
 	if useInterleave32 {
 		inter = 1
 	}
-	return uint32(C.ocelot_schedule_tx_frame(C.uint32_t(txSlot), C.uint32_t(anchorDupSlot), inter))
+	return uint32(C.ocelot_stream_schedule_tx_frame(C.uint32_t(txSlot), C.uint32_t(anchorDupSlot), inter))
 }
 
 // DecoderMtScratchBytes returns the exact 64-byte-aligned scratch buffer size for stateless parallel receiver ingestion.
-func (c Config) DecoderMtScratchBytes(numThreads uint32) (int, error) {
+func (c StreamConfig) DecoderMtScratchBytes(numThreads uint32) (int, error) {
 	if numThreads == 0 {
 		return 0, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
@@ -1668,14 +1668,14 @@ func (c Config) DecoderMtScratchBytes(numThreads uint32) (int, error) {
 		return 0, err
 	}
 	var out C.size_t
-	if err := checkStatus(C.ocelot_decoder_mt_scratch_bytes(&raw, C.uint32_t(numThreads), &out)); err != nil {
+	if err := checkStatus(C.ocelot_stream_decoder_mt_scratch_bytes(&raw, C.uint32_t(numThreads), &out)); err != nil {
 		return 0, err
 	}
 	return checkedSizeToInt(out)
 }
 
-// NewDecoderMtScratch allocates a reusable MT scratch buffer and persistent pthread pool for stateless Decoder local ingestion.
-func NewDecoderMtScratch(cfg Config, maxThreads uint32) (*MtScratch, error) {
+// NewStreamDecoderMtScratch allocates a reusable MT scratch buffer and persistent pthread pool for stateless StreamDecoder local ingestion.
+func NewStreamDecoderMtScratch(cfg StreamConfig, maxThreads uint32) (*MtScratch, error) {
 	if maxThreads == 0 {
 		return nil, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
@@ -1684,7 +1684,7 @@ func NewDecoderMtScratch(cfg Config, maxThreads uint32) (*MtScratch, error) {
 		return nil, err
 	}
 	var total C.size_t
-	if err := checkStatus(C.ocelot_decoder_mt_scratch_bytes(&raw, C.uint32_t(maxThreads), &total)); err != nil {
+	if err := checkStatus(C.ocelot_stream_decoder_mt_scratch_bytes(&raw, C.uint32_t(maxThreads), &total)); err != nil {
 		return nil, err
 	}
 	if _, err := checkedSizeToInt(total); err != nil {
@@ -1694,7 +1694,7 @@ func NewDecoderMtScratch(cfg Config, maxThreads uint32) (*MtScratch, error) {
 }
 
 // HasAnchor reports whether Frame 0 (session anchor) has been ingested into d.
-func (d *Decoder) HasAnchor() (bool, error) {
+func (d *StreamDecoder) HasAnchor() (bool, error) {
 	if d == nil || d.state == nil {
 		return false, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1705,11 +1705,11 @@ func (d *Decoder) HasAnchor() (bool, error) {
 	if err := st.ensureOpenLocked(); err != nil {
 		return false, err
 	}
-	return C.ocelot_decoder_has_anchor(st.handle) != 0, nil
+	return C.ocelot_stream_decoder_has_anchor(st.handle) != 0, nil
 }
 
 // ContiguousPrefixCells returns the exact gap-free contiguous received prefix length `[0, n)` in coded cells.
-func (d *Decoder) ContiguousPrefixCells() (uint32, error) {
+func (d *StreamDecoder) ContiguousPrefixCells() (uint32, error) {
 	if d == nil || d.state == nil {
 		return 0, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1720,7 +1720,7 @@ func (d *Decoder) ContiguousPrefixCells() (uint32, error) {
 	if err := st.ensureOpenLocked(); err != nil {
 		return 0, err
 	}
-	return uint32(C.ocelot_decoder_contiguous_prefix_cells(st.handle)), nil
+	return uint32(C.ocelot_stream_decoder_contiguous_prefix_cells(st.handle)), nil
 }
 
 func (st *decoderState) ensureMtScratchLocked(numThreads uint32) error {
@@ -1757,7 +1757,7 @@ func (st *decoderState) ensureMtScratchLocked(numThreads uint32) error {
 }
 
 // IngestLocalBatchMTWithScratch ingests local keys across numThreads using caller-provided reusable MtScratch (stateless max_keys == 0).
-func (d *Decoder) IngestLocalBatchMTWithScratch(keys []byte, numThreads uint32, scratch *MtScratch) error {
+func (d *StreamDecoder) IngestLocalBatchMTWithScratch(keys []byte, numThreads uint32, scratch *MtScratch) error {
 	if d == nil || d.state == nil || scratch == nil || scratch.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1779,7 +1779,7 @@ func (d *Decoder) IngestLocalBatchMTWithScratch(keys []byte, numThreads uint32, 
 	if kb <= 0 || len(keys)%kb != 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	if err := checkStatus(C.ocelot_decoder_ingest_local_batch(st.handle, nil, 0)); err != nil {
+	if err := checkStatus(C.ocelot_stream_decoder_ingest_local_batch(st.handle, nil, 0)); err != nil {
 		return err
 	}
 	if st.cfg.MaxKeys != 0 {
@@ -1807,7 +1807,7 @@ func (d *Decoder) IngestLocalBatchMTWithScratch(keys []byte, numThreads uint32, 
 		ptr = unsafe.Pointer(&keys[0])
 	}
 	if numThreads == 1 || cnt <= 1 {
-		err := checkStatus(C.ocelot_decoder_ingest_local_batch(st.handle, ptr, C.size_t(cnt)))
+		err := checkStatus(C.ocelot_stream_decoder_ingest_local_batch(st.handle, ptr, C.size_t(cnt)))
 		runtime.KeepAlive(keys)
 		return err
 	}
@@ -1819,7 +1819,7 @@ func (d *Decoder) IngestLocalBatchMTWithScratch(keys []byte, numThreads uint32, 
 }
 
 // IngestLocalBatchMT ingests local keys across numThreads using an internal cached MtScratch (stateless max_keys == 0).
-func (d *Decoder) IngestLocalBatchMT(keys []byte, numThreads uint32) error {
+func (d *StreamDecoder) IngestLocalBatchMT(keys []byte, numThreads uint32) error {
 	if d == nil || d.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1834,7 +1834,7 @@ func (d *Decoder) IngestLocalBatchMT(keys []byte, numThreads uint32) error {
 	if kb <= 0 || len(keys)%kb != 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	if err := checkStatus(C.ocelot_decoder_ingest_local_batch(st.handle, nil, 0)); err != nil {
+	if err := checkStatus(C.ocelot_stream_decoder_ingest_local_batch(st.handle, nil, 0)); err != nil {
 		return err
 	}
 	if st.cfg.MaxKeys != 0 {
@@ -1849,7 +1849,7 @@ func (d *Decoder) IngestLocalBatchMT(keys []byte, numThreads uint32) error {
 		ptr = unsafe.Pointer(&keys[0])
 	}
 	if numThreads == 1 || cnt < 131072 {
-		err := checkStatus(C.ocelot_decoder_ingest_local_batch(st.handle, ptr, C.size_t(cnt)))
+		err := checkStatus(C.ocelot_stream_decoder_ingest_local_batch(st.handle, ptr, C.size_t(cnt)))
 		runtime.KeepAlive(keys)
 		return err
 	}
@@ -1872,7 +1872,7 @@ func (d *Decoder) IngestLocalBatchMT(keys []byte, numThreads uint32) error {
 }
 
 // SetPeelGate configures the contiguous-prefix adjacent-count peel gate (`0` = stock disabled).
-func (d *Decoder) SetPeelGate(thresholdX100 uint32) error {
+func (d *StreamDecoder) SetPeelGate(thresholdX100 uint32) error {
 	if d == nil || d.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1883,11 +1883,11 @@ func (d *Decoder) SetPeelGate(thresholdX100 uint32) error {
 	if err := st.ensureOpenLocked(); err != nil {
 		return err
 	}
-	return checkStatus(C.ocelot_decoder_set_peel_gate(st.handle, C.uint32_t(thresholdX100)))
+	return checkStatus(C.ocelot_stream_decoder_set_peel_gate(st.handle, C.uint32_t(thresholdX100)))
 }
 
 // StepPeelGated executes a gated streaming peel step (bypasses suppression on any gap or forceFinalPeel).
-func (d *Decoder) StepPeelGated(popBudget uint32, forceFinalPeel bool) (DecodeProgress, error) {
+func (d *StreamDecoder) StepPeelGated(popBudget uint32, forceFinalPeel bool) (DecodeProgress, error) {
 	if d == nil || d.state == nil {
 		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -1902,7 +1902,7 @@ func (d *Decoder) StepPeelGated(popBudget uint32, forceFinalPeel bool) (DecodePr
 	if forceFinalPeel {
 		ff = 1
 	}
-	rc := C.ocelot_decoder_step_peel_gated(st.handle, C.uint32_t(popBudget), ff)
+	rc := C.ocelot_stream_decoder_step_peel_gated(st.handle, C.uint32_t(popBudget), ff)
 	switch rc {
 	case C.OCELOT_OK:
 		return ProgressSolved, nil
