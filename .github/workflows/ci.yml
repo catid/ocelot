@@ -146,12 +146,12 @@ jobs:
           cmake --build build -j
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure
-      - name: Audit Per-TU ISA Isolation, Effective Opt Flag, Hot-Loop Spills & 59-Symbol OCELOT_1.0 ABI
+      - name: Audit Per-TU ISA Isolation, Effective Opt Flag, Hot-Loop Spills & 61-Symbol OCELOT_1.0 ABI
         if: ${{ matrix.audit_shared && matrix.audit_linked_elf }}
         run: |
           python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs --check-consumer-imports --verify-opt-flag="${{ matrix.expect_opt }}"
           python3 -B scripts/verify_perf_gates.py --check-source . --build-dir build
-      - name: Audit Per-TU ISA Isolation, Effective Opt Flag & Mach-O 59-Symbol Shared Exports
+      - name: Audit Per-TU ISA Isolation, Effective Opt Flag & Mach-O 61-Symbol Shared Exports
         if: ${{ matrix.audit_shared && !matrix.audit_linked_elf }}
         run: |
           python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-consumer-imports --verify-opt-flag="${{ matrix.expect_opt }}"
@@ -206,6 +206,13 @@ jobs:
             node "${bdir}/test_simd_kats.js"
             node "${bdir}/test_kit_experiments.js"
             node "${bdir}/test_scalar_core.js"
+            node "${bdir}/test_sync_gf48.js"
+            node "${bdir}/test_sync_wire.js"
+            node "${bdir}/test_sync_haar.js"
+            node "${bdir}/test_sync_grouped.js"
+            node "${bdir}/test_sync_mt.js"
+            node "${bdir}/test_sync_arena.js"
+            node "${bdir}/sync_rateless_demo.js"
           done
 
   sanitizers:
@@ -240,11 +247,13 @@ jobs:
         run: |
           cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOCELOT_BUILD_SHARED=OFF -DOCELOT_BUILD_TESTS=OFF -DOCELOT_BUILD_FUZZERS=ON -DOCELOT_WARNINGS_AS_ERRORS=ON -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-fuzz -j
-          test "$(ls -1 fuzz/corpus/sync_10k_*.bin | wc -l)" -eq 20
-          OCELOT_FUZZ_REQUIRE_10K_SEED=1 ./build-fuzz/fuzz_ocelot_wire_and_api fuzz/corpus/sync_10k_*.bin
-          mkdir -p "${RUNNER_TEMP}/fuzz-work"
+          test "$(ls -1 fuzz/corpus/sync_gold_*.bin | wc -l)" -eq 20
+          OCELOT_FUZZ_REQUIRE_GOLD_SEED=1 ./build-fuzz/fuzz_ocelot_wire_and_api fuzz/corpus/sync_gold_*.bin
+          mkdir -p "${RUNNER_TEMP}/fuzz-work" "${RUNNER_TEMP}/fuzz-sync-work"
           cp -f fuzz/corpus/* "${RUNNER_TEMP}/fuzz-work/"
+          cp -f fuzz/corpus/* "${RUNNER_TEMP}/fuzz-sync-work/"
           ./build-fuzz/fuzz_ocelot_wire_and_api "${RUNNER_TEMP}/fuzz-work" -max_total_time=10 -max_len=131072 -print_final_stats=1
+          ./build-fuzz/fuzz_ocelot_sync "${RUNNER_TEMP}/fuzz-sync-work" -max_total_time=10 -max_len=131072 -print_final_stats=1
 
   bindings:
     name: Language Bindings (Rust, Go, Python + Binding Object ISA/Stack Audit)

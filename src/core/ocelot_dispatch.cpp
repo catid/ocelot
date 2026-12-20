@@ -228,7 +228,8 @@ enum X86CapBits : uint32_t {
     kCapAvx2Pclmul      = 1u << 2,
     kCapAvx2GfniVpclmul = 1u << 3,
     kCapAvx512Vpclmul   = 1u << 4,
-    kCapAvx512GfniVaes  = 1u << 5
+    kCapAvx512GfniVaes  = 1u << 5,
+    kCapSsse3Only       = 1u << 6
 };
 
 static uint32_t g_x86_caps_cache = 0u;
@@ -249,6 +250,7 @@ static uint32_t g_x86_caps_cache = 0u;
         const bool has_aesni   = (ecx & (1u << 25)) != 0;
         const bool has_osxsave = (ecx & (1u << 27)) != 0;
         const bool has_avx     = (ecx & (1u << 28)) != 0;
+        if (has_ssse3) c |= kCapSsse3Only;
         if (has_ssse3 && has_pclmul) c |= kCapSsse3Pclmul;
         if (has_osxsave && has_avx && max_leaf >= 7u) {
             const uint64_t xcr0 = xgetbv_u64(0);
@@ -306,6 +308,7 @@ static uint32_t g_x86_caps_cache = 0u;
         const bool has_aesni   = (ecx & (1u << 25)) != 0;
         const bool has_osxsave = (ecx & (1u << 27)) != 0;
         const bool has_avx     = (ecx & (1u << 28)) != 0;
+        if (has_ssse3) c |= kCapSsse3Only;
         if (has_ssse3 && has_pclmul) c |= kCapSsse3Pclmul;
         if (has_osxsave && has_avx && max_leaf >= 7u) {
             const uint64_t xcr0 = xgetbv_u64(0);
@@ -830,6 +833,58 @@ const OcelotKernelTable* ocelot_resolve_kernels(
         return nullptr;
     }
     if (status_out) *status_out = OCELOT_OK;
+    return kt;
+}
+
+
+#if defined(OCELOT_HAS_KERNEL_SYNC_SSSE3) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
+static const OcelotKernelTable* get_pure_ssse3_sync_kernels() noexcept {
+    const uint32_t caps = detect_x86_caps_once();
+    return ((caps & kCapSsse3Only) != 0u) ? ocelot_get_sync_kernels_ssse3_pure() : nullptr;
+}
+#endif
+
+const OcelotKernelTable* ocelot_resolve_sync_kernels(
+    ocelot_isa_t isa_override,
+    ocelot_status_t* status_out) noexcept {
+#if defined(OCELOT_HAS_KERNEL_SYNC_SSSE3) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
+    if (isa_override == OCELOT_ISA_SSSE3) {
+        const OcelotKernelTable* kt = get_pure_ssse3_sync_kernels();
+        if (!kt) {
+            if (status_out) *status_out = OCELOT_UNSUPPORTED_ISA;
+            return nullptr;
+        }
+        if (status_out) *status_out = OCELOT_OK;
+        return kt;
+    }
+#endif
+    ocelot_status_t st = OCELOT_OK;
+    const OcelotKernelTable* kt = ocelot_resolve_kernels(isa_override, &st);
+#if defined(OCELOT_HAS_KERNEL_SYNC_SSSE3) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
+    if (isa_override == OCELOT_ISA_AUTO) {
+        uint64_t cur_epoch = 0ULL;
+        ocelot_isa_t env_req = OCELOT_ISA_AUTO;
+        if (try_current_fork_epoch(cur_epoch)) {
+            acquire_epoch_spinlock(&g_dispatch_lock_epoch, cur_epoch);
+            env_req = parse_env_isa_locked();
+            release_epoch_spinlock(&g_dispatch_lock_epoch);
+        }
+        if (env_req == OCELOT_ISA_SSSE3) {
+            const OcelotKernelTable* skt = get_pure_ssse3_sync_kernels();
+            if (skt) {
+                if (status_out) *status_out = OCELOT_OK;
+                return skt;
+            }
+        } else if (env_req == OCELOT_ISA_AUTO && kt && kt->isa_id == OCELOT_ISA_SCALAR) {
+            const OcelotKernelTable* skt = get_pure_ssse3_sync_kernels();
+            if (skt) {
+                if (status_out) *status_out = OCELOT_OK;
+                return skt;
+            }
+        }
+    }
+#endif
+    if (status_out) *status_out = st;
     return kt;
 }
 

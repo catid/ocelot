@@ -15,7 +15,7 @@
 
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
-#include "../internal/ocelot_v2_tables.hpp"
+#include "../internal/ocelot_sync_tables.hpp"
 #include <arm_neon.h>
 #include <string.h>
 
@@ -1433,191 +1433,11 @@ static inline uint8_t v80_gf_xtime(uint8_t x) noexcept {
     return static_cast<uint8_t>((static_cast<uint32_t>(x) << 1u) ^ ((x & 0x80u) ? 0x1Bu : 0u));
 }
 
-OCELOT_NOINLINE static void tu_v2_aesenc1_u64x2(
-    uint64_t& io_lo, uint64_t& io_hi, uint64_t rk_lo, uint64_t rk_hi) noexcept {
-    uint8_t s[16], rk[16], out[16];
-    for (unsigned b = 0u; b < 8u; ++b) {
-        s[b]       = static_cast<uint8_t>(io_lo >> (8u * b));
-        s[8u + b]  = static_cast<uint8_t>(io_hi >> (8u * b));
-        rk[b]      = static_cast<uint8_t>(rk_lo >> (8u * b));
-        rk[8u + b] = static_cast<uint8_t>(rk_hi >> (8u * b));
-    }
-    auto mix_col = [&](unsigned c, uint8_t a0, uint8_t a1, uint8_t a2, uint8_t a3) noexcept {
-        const uint8_t xr = static_cast<uint8_t>(a0 ^ a1 ^ a2 ^ a3);
-        out[c + 0u] = static_cast<uint8_t>(a0 ^ xr ^ v80_gf_xtime(static_cast<uint8_t>(a0 ^ a1)) ^ rk[c + 0u]);
-        out[c + 1u] = static_cast<uint8_t>(a1 ^ xr ^ v80_gf_xtime(static_cast<uint8_t>(a1 ^ a2)) ^ rk[c + 1u]);
-        out[c + 2u] = static_cast<uint8_t>(a2 ^ xr ^ v80_gf_xtime(static_cast<uint8_t>(a2 ^ a3)) ^ rk[c + 2u]);
-        out[c + 3u] = static_cast<uint8_t>(a3 ^ xr ^ v80_gf_xtime(static_cast<uint8_t>(a3 ^ a0)) ^ rk[c + 3u]);
-    };
-    mix_col(0u,  kAesSbox[s[0]],  kAesSbox[s[5]],  kAesSbox[s[10]], kAesSbox[s[15]]);
-    mix_col(4u,  kAesSbox[s[4]],  kAesSbox[s[9]],  kAesSbox[s[14]], kAesSbox[s[3]]);
-    mix_col(8u,  kAesSbox[s[8]],  kAesSbox[s[13]], kAesSbox[s[2]],  kAesSbox[s[7]]);
-    mix_col(12u, kAesSbox[s[12]], kAesSbox[s[1]],  kAesSbox[s[6]],  kAesSbox[s[11]]);
-    uint64_t nlo = 0ULL, nhi = 0ULL;
-    for (unsigned b = 0u; b < 8u; ++b) {
-        nlo |= static_cast<uint64_t>(out[b]) << (8u * b);
-        nhi |= static_cast<uint64_t>(out[8u + b]) << (8u * b);
-    }
-    io_lo = nlo;
-    io_hi = nhi;
-}
 
-static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {
-    for (unsigned off = 0u; off < 128u; off += 16u) {
-        vst1q_u8(dst + off, neon_xor128(vld1q_u8(dst + off), vld1q_u8(src + off)));
-    }
-}
+#define OCELOT_SYNC_ISA_NEON_V80 1
+#include "ocelot_sync_generic_impl.hpp"
+#undef OCELOT_SYNC_ISA_NEON_V80
 
-static inline void tu_v2_gf256_scale128(uint8_t* io_buf, uint8_t c) noexcept {
-    const uint8x16_t tlo = vld1q_u8(kV2Gf256.mul_lo[c]);
-    const uint8x16_t thi = vld1q_u8(kV2Gf256.mul_hi[c]);
-    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
-    for (unsigned off = 0u; off < 128u; off += 16u) {
-        const uint8x16_t v = vld1q_u8(io_buf + off);
-        const uint8x16_t p = neon_xor128(vqtbl1q_u8(tlo, vandq_u8(v, m0f)), vqtbl1q_u8(thi, vshrq_n_u8(v, 4)));
-        vst1q_u8(io_buf + off, p);
-    }
-}
-
-static inline void tu_v2_gf256_mul128_xor(uint8_t* io_dst, const uint8_t* src, uint8_t c) noexcept {
-    const uint8x16_t tlo = vld1q_u8(kV2Gf256.mul_lo[c]);
-    const uint8x16_t thi = vld1q_u8(kV2Gf256.mul_hi[c]);
-    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
-    for (unsigned off = 0u; off < 128u; off += 16u) {
-        const uint8x16_t v = vld1q_u8(src + off);
-        const uint8x16_t p = neon_xor128(vqtbl1q_u8(tlo, vandq_u8(v, m0f)), vqtbl1q_u8(thi, vshrq_n_u8(v, 4)));
-        vst1q_u8(io_dst + off, neon_xor128(vld1q_u8(io_dst + off), p));
-    }
-}
-
-static inline void tu_v2_gf256_mul128_dual_xor(uint8_t* io_a, uint8_t* io_b, const uint8_t* src, uint8_t c) noexcept {
-    const uint8x16_t tlo = vld1q_u8(kV2Gf256.mul_lo[c]);
-    const uint8x16_t thi = vld1q_u8(kV2Gf256.mul_hi[c]);
-    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
-    for (unsigned off = 0u; off < 128u; off += 16u) {
-        const uint8x16_t v = vld1q_u8(src + off);
-        const uint8x16_t p = neon_xor128(vqtbl1q_u8(tlo, vandq_u8(v, m0f)), vqtbl1q_u8(thi, vshrq_n_u8(v, 4)));
-        vst1q_u8(io_a + off, neon_xor128(vld1q_u8(io_a + off), p));
-        vst1q_u8(io_b + off, neon_xor128(vld1q_u8(io_b + off), p));
-    }
-}
-
-static inline void tu_v2_gf256_mul_xor_bytes(uint8_t c, const uint8_t* src, uint8_t* io_dst, size_t n) noexcept {
-    size_t i = 0u;
-    if (c == 1u) {
-        for (; i + 16u <= n; i += 16u) {
-            vst1q_u8(io_dst + i, neon_xor128(vld1q_u8(io_dst + i), vld1q_u8(src + i)));
-        }
-        for (; i < n; ++i) io_dst[i] ^= src[i];
-        return;
-    }
-    const uint8x16_t tlo = vld1q_u8(kV2Gf256.mul_lo[c]);
-    const uint8x16_t thi = vld1q_u8(kV2Gf256.mul_hi[c]);
-    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
-    for (; i + 16u <= n; i += 16u) {
-        const uint8x16_t v = vld1q_u8(src + i);
-        const uint8x16_t p = neon_xor128(vqtbl1q_u8(tlo, vandq_u8(v, m0f)), vqtbl1q_u8(thi, vshrq_n_u8(v, 4)));
-        vst1q_u8(io_dst + i, neon_xor128(vld1q_u8(io_dst + i), p));
-    }
-    for (; i < n; ++i) {
-        const uint8_t v = src[i];
-        io_dst[i] ^= static_cast<uint8_t>(kV2Gf256.mul_lo[c][v & 15u] ^ kV2Gf256.mul_hi[c][v >> 4u]);
-    }
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-static void neon_build_aff5_luts(const uint64_t aff_mat8x8[5], uint8_t* out_bytes160) noexcept {
-    for (unsigned j = 0u; j < 5u; ++j) {
-        uint64_t A = aff_mat8x8[j];
-        uint64_t cols = 0ULL;
-        for (unsigned in_b = 0u; in_b < 8u; ++in_b) {
-            uint64_t col = 0ULL;
-            for (unsigned out_b = 0u; out_b < 8u; ++out_b) {
-                uint64_t bit = (A >> (8u * (7u - out_b) + in_b)) & 1ULL;
-#if defined(__GNUC__) || defined(__clang__)
-                __asm__("" : "+r"(bit));
-#endif
-                col |= (bit << out_b);
-            }
-            cols |= (col << (8u * in_b));
-        }
-        for (unsigned half = 0u; half < 2u; ++half) {
-            const uint64_t c0 = (cols >> (32u * half +  0u)) & 0xFFULL;
-            const uint64_t c1 = (cols >> (32u * half +  8u)) & 0xFFULL;
-            const uint64_t c2 = (cols >> (32u * half + 16u)) & 0xFFULL;
-            const uint64_t c3 = (cols >> (32u * half + 24u)) & 0xFFULL;
-            uint64_t q0 = 0ULL;
-            for (unsigned nib = 0u; nib < 8u; ++nib) {
-                uint64_t v0 = ((nib & 1u) ? c0 : 0ULL) ^ ((nib & 2u) ? c1 : 0ULL) ^ ((nib & 4u) ? c2 : 0ULL);
-#if defined(__GNUC__) || defined(__clang__)
-                __asm__("" : "+r"(v0));
-#endif
-                q0 |= (v0 << (8u * nib));
-            }
-            const uint64_t q1 = q0 ^ (c3 * 0x0101010101010101ULL);
-            copy_bytes(out_bytes160 + (j * 4u + half * 2u + 0u) * 8u, &q0, 8u);
-            copy_bytes(out_bytes160 + (j * 4u + half * 2u + 1u) * 8u, &q1, 8u);
-        }
-    }
-}
-
-static inline uint32_t tu_v2_gf4_nullspace_scan_impl(
-    const uint8_t* w8_window,
-    const uint8_t stencil_offs[11],
-    const uint8_t* const h_in_planes[5],
-    const uint64_t aff_mat8x8[5],
-    uint32_t count,
-    uint16_t* out_hit_offsets,
-    uint32_t max_hits) noexcept {
-    alignas(16) uint8_t luts_raw[160];
-    uint8_t* luts = opaque_ptr(luts_raw);
-    neon_build_aff5_luts(aff_mat8x8, luts);
-    const uint8x16_t tlo0 = vld1q_u8(luts +   0), thi0 = vld1q_u8(luts +  16);
-    const uint8x16_t tlo1 = vld1q_u8(luts +  32), thi1 = vld1q_u8(luts +  48);
-    const uint8x16_t tlo2 = vld1q_u8(luts +  64), thi2 = vld1q_u8(luts +  80);
-    const uint8x16_t tlo3 = vld1q_u8(luts +  96), thi3 = vld1q_u8(luts + 112);
-    const uint8x16_t tlo4 = vld1q_u8(luts + 128), thi4 = vld1q_u8(luts + 144);
-    const uint8x16_t m0f   = vdupq_n_u8(0x0Fu);
-    const uint8x16_t vzero = vdupq_n_u8(0u);
-
-    uint32_t n_hits = 0u;
-    for (uint32_t r = 0u; r < count; r += 16u) {
-        uint8x16_t acc = vld1q_u8(w8_window + r + stencil_offs[0]);
-        for (unsigned k = 1u; k < 11u; ++k) {
-            acc = neon_xor128(acc, vld1q_u8(w8_window + r + stencil_offs[k]));
-        }
-        auto step_h = [&](uint8x16_t a, const uint8_t* hp, uint8x16_t vlo, uint8x16_t vhi) noexcept -> uint8x16_t {
-            const uint8x16_t hv = vld1q_u8(hp + r);
-            const uint8x16_t p  = neon_xor128(vqtbl1q_u8(vlo, vandq_u8(hv, m0f)), vqtbl1q_u8(vhi, vshrq_n_u8(hv, 4)));
-            return neon_xor128(a, p);
-        };
-        acc = step_h(acc, h_in_planes[0], tlo0, thi0);
-        acc = step_h(acc, h_in_planes[1], tlo1, thi1);
-        acc = step_h(acc, h_in_planes[2], tlo2, thi2);
-        acc = step_h(acc, h_in_planes[3], tlo3, thi3);
-        acc = step_h(acc, h_in_planes[4], tlo4, thi4);
-
-        const uint64x2_t eq = vreinterpretq_u64_u8(vceqq_u8(acc, vzero));
-        const uint64_t eq0 = vgetq_lane_u64(eq, 0);
-        const uint64_t eq1 = vgetq_lane_u64(eq, 1);
-        if ((eq0 | eq1) != 0ULL) {
-            for (unsigned b = 0u; b < 8u; ++b) {
-                if (((eq0 >> (8u * b)) & 0xFFULL) != 0ULL && (r + b) < count && n_hits < max_hits) {
-                    out_hit_offsets[n_hits++] = static_cast<uint16_t>(r + b);
-                }
-            }
-            for (unsigned b = 0u; b < 8u; ++b) {
-                if (((eq1 >> (8u * b)) & 0xFFULL) != 0ULL && (r + 8u + b) < count && n_hits < max_hits) {
-                    out_hit_offsets[n_hits++] = static_cast<uint16_t>(r + 8u + b);
-                }
-            }
-        }
-    }
-    return n_hits;
-}
-#include "ocelot_v2_generic_impl.hpp"
 
 static constexpr OcelotKernelTable kNeonV80Kernels = {
     OCELOT_ISA_NEON_V80,
@@ -1631,10 +1451,12 @@ static constexpr OcelotKernelTable kNeonV80Kernels = {
     &neon_v80_gf64_mul_scalar_xor_batch,
     &neon_v80_cells_combine_homomorphic,
     &tu_ingest_q24_stream,
-    &tu_v2_feistel_vtc_batch,
-    &tu_v2_sr_irs_encode_planes128,
-    &tu_v2_gf256_mul_xor_batch,
-    &tu_v2_gf4_nullspace_scan
+    &tu_sync_ingest_tile,
+    &tu_sync_locator_batch,
+    &tu_sync_bch3_batch,
+    &tu_sync_binary_factor,
+    &tu_sync_binary_backsub,
+    &tu_sync_recover_tile
 };
 
 } // namespace neon_v80_impl

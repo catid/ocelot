@@ -86,4 +86,55 @@ func main() {
 		log.Fatal(err)
 	}
 	fmt.Printf("  [1-RTT Packet-0] |A\\B|=%d, |B\\A|=%d in %d wire bytes\n", len(onlyA)/8, len(onlyB)/8, n)
+
+	// 2. One-way rateless OCSY 1.0 synchronization with reusable MTU frame & caller output slices
+	syncCfg := ocelot.NewSyncConfig(8, 0, 64)
+	syncCfg.MTUBytes = 1200
+	syncCfg.SessionID[0] = 0x77
+	sEnc, err := ocelot.NewSyncEncoder(syncCfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer sEnc.Close()
+	sDec, err := ocelot.NewSyncDecoder(syncCfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer sDec.Close()
+
+	if err := sEnc.IngestBatch(u64ToBytes(aIDs)); err != nil {
+		log.Fatal(err)
+	}
+	if err := sDec.IngestLocalBatch(u64ToBytes(bIDs)); err != nil {
+		log.Fatal(err)
+	}
+	mtuBuf := make([]byte, 1200)
+	syncBytes := 0
+	for {
+		fn, err := sEnc.EmitFrameInto(mtuBuf)
+		if err != nil {
+			log.Fatal(err)
+		}
+		syncBytes += fn
+		if err := sDec.IngestFrame(mtuBuf[:fn]); err != nil {
+			log.Fatal(err)
+		}
+		sProg, err := sDec.Decode(nil)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if sProg == ocelot.ProgressSolved {
+			break
+		}
+	}
+	rn, ln, err := sDec.DiffCounts()
+	if err != nil {
+		log.Fatal(err)
+	}
+	remBuf := make([]byte, rn*8)
+	locBuf := make([]byte, ln*8)
+	if err := sDec.ExtractDiffInto(remBuf, locBuf); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("  [Rateless OCSY 1.0] |A\\B|=%d, |B\\A|=%d in %d wire bytes\n", rn, ln, syncBytes)
 }

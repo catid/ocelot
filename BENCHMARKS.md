@@ -1,4 +1,4 @@
-# Ocelot Benchmark Report (`OCELOT_1.0`)
+# Ocelot Benchmark Report
 
 This report documents the set-reconciliation measurements supporting [`README.md`](README.md) and the four charts under `docs/charts/`. Every open-source shootout number is derived directly from validated `OCELOT01` JSONL records ([`results/ocelot_shootout_9980x.jsonl`](results/ocelot_shootout_9980x.jsonl), checked via `bench/scripts/validate_results.py`: `343` records, `0` validation errors, `100%` `verification == "exact_match"`, and `hot_allocations == 0` across all `215` Ocelot records), alongside the pinned C99 measurements for `ocelot_sync_*` and parallel stateless receiver ingestion.
 
@@ -7,7 +7,7 @@ This report documents the set-reconciliation measurements supporting [`README.md
 ## 1. Provenance, Methodology & Metric Definitions
 
 - **Measured Host:** `AMD Ryzen Threadripper 9980X (Zen 5, 64-Core)` (`host=work`, `architecture=x86_64`, Linux, pinned `taskset -c 16` for `1T` and single-CCD `taskset -c 16–23` for `8T`, GCC 13.3 `-O3 -DNDEBUG`, `PGO=OFF`, `-fno-lto`, Rust `--release -C target-cpu=native`, Go `GOAMD64=v4 CGO_ENABLED=0`).
-- **Certified Dataset & Provenance:** `run_id = ocelot_9980x_2d89e0cd` ([`results/ocelot_shootout_9980x.jsonl`](results/ocelot_shootout_9980x.jsonl)), alongside the companion `9980X` algebraic-sync (`ocelot_v2_c99_api_9980x.csv`) and 20,440-trial zero-oracle grid (`15,000` common keys plus per-side differences, `ocelot_v2_waveb_20k_9980x.csv`) artifacts. Measurements were captured at certification revision `2d89e0cd` (under the pre-rename split `OCELOT_1.0 + OCELOT_2.0` ABI) and are reported below using the unified `OCELOT_1.0` (`ocelot_stream_*` / `ocelot_sync_*`) API names; all `5 / 5` GCC-13 x86-64 SIMD kernel `.text` sections (`ocelot_k_ssse3`, `ocelot_k_avx2`, `ocelot_k_avx2_gfni`, `ocelot_k_avx512`, and `ocelot_k_avx512_gfni_vaes`) are byte-for-byte identical between `2d89e0cd` and the unified `OCELOT_1.0` build. On `profile_b_nostr` `32 B` `pair3_aes` `8T` (`grp_10`), an initial pass hit a `5.196 ms` scheduling transient; the certified JSONL (`trial = 44`, lines `164–168`, five clean pinned repetitions `4.039–4.053 ms` on the identical `2d89e0cd` binary) records the `4.045 ms` (`4.05 ms`) sender median.
+- **Certified Dataset & Provenance:** `run_id = ocelot_9980x_2d89e0cd` ([`results/ocelot_shootout_9980x.jsonl`](results/ocelot_shootout_9980x.jsonl)), alongside the companion `9980X` algebraic-sync (`ocelot_v2_c99_api_9980x.csv`) and 20,440-trial zero-oracle grid (`15,000` common keys plus per-side differences, `ocelot_v2_waveb_20k_9980x.csv`) artifacts. Measurements were captured at certification revision `2d89e0cd` (under the pre-rename split `OCELOT_1.0 + OCELOT_2.0` ABI) and are reported below using the unified (`ocelot_stream_*` / `ocelot_sync_*`) API names; all `5 / 5` GCC-13 x86-64 SIMD kernel `.text` sections (`ocelot_k_ssse3`, `ocelot_k_avx2`, `ocelot_k_avx2_gfni`, `ocelot_k_avx512`, and `ocelot_k_avx512_gfni_vaes`) are byte-for-byte identical between `2d89e0cd` and the unified build. On `profile_b_nostr` `32 B` `pair3_aes` `8T` (`grp_10`), an initial pass hit a `5.196 ms` scheduling transient; the certified JSONL (`trial = 44`, lines `164–168`, five clean pinned repetitions `4.039–4.053 ms` on the identical `2d89e0cd` binary) records the `4.045 ms` (`4.05 ms`) sender median.
 - **Timing Definitions (`steady_clock`):**
   - **Sender (`build_a + encode`):** Per-repetition median of `(build_a_ns + encode_ns)` on Peer A. For `8T` shootout entries, sender ingestion uses 8 threads (`ocelot_stream_encoder_ingest_batch_mt`) while receiver ingestion (`build_b`) runs single-threaded; Section 5 reports dedicated `8T` stateless receiver scaling via `ocelot_stream_decoder_ingest_local_batch_mt`.
   - **Receiver Build (`build_b`):** Cold local-set ingestion time on Peer B.
@@ -84,58 +84,112 @@ This report documents the set-reconciliation measurements supporting [`README.md
 
 ---
 
-## 4. Two-Flight Algebraic Sync (`ocelot_sync_*`, `N = 1,000,000`)
+## 4. One-Way Rateless Sync (`ocelot_sync_*`, `OCSY` `1.0`, `N = 1,000,000`)
 
-Measured through the public `ocelot_sync_*` C99 API (`OCELOT_SYNC_PROFILE_{SLPB8,INDEXED46,CYCLIC32,LOOKUP32}`) on `AMD Ryzen Threadripper 9980X` (`1T` pinned `taskset -c 16`, `8T` single-CCD `taskset -c 16–23`, `0` hot-path heap allocations, `100%` exact recovery across the `d = 0..10,000` `N = 1,000,000` table below). On the companion 196-cell zero-oracle evaluation grid (`15,000` common keys plus per-side differences — `16,000` keys per peer at balanced $`d = 2{,}000`$ — in `ocelot_v2_waveb_20k_9980x.csv`), `20,438 / 20,440` (`99.990%`) total trials solved exactly, including `120 / 120` across all `140` dense balanced cells and `100%` across both two-flight `SLPB8` grids (`T2_SLPB8_2FLIGHT` and `T2_SLPB8_2FLIGHT_JR_IRS`); the remaining two trials occurred in the progressive fixed-tier ladder `T2_SLPB8_FIXED_TIERS` cell at $`d = 2{,}000`$ (`5.00` avg RTT, `28 / 30` exact recoveries in the harness combined failure counter).
+![Ocelot One-Way Rateless Sync Wire Efficiency and 8-Core Decode Scaling](docs/charts/ocelot_sync_rateless.png)
 
-- **`OCELOT_SYNC_PROFILE_SLPB8` (`8 B` keys):** Flight 1 sends a `1,660 B` summary (`SR-IRS` or Cantor-basis transform + `GF(4)` Subspace-MUSIC estimator) that resolves $`0 \le d \le 24`$ directly in `1 RTT` without feedback (tabled below at $`d = 0`$ in `20.2 µs` and $`d = 16`$ in `71.7 µs`). Starting at $`d = 25`$, Peer B returns a `16 B` `OCSR` request sizing a banded `Ribbon` response (`7,946 B` = **`7.95 B/diff`** at $`d = 1{,}000`$, `7.00 ms` solve).
-- **`OCELOT_SYNC_PROFILE_INDEXED46` (`8 B` stateful indexed receiver, `max_keys > 0`):** Uses compact 46-bit Stage-A locators backed by an arena-allocated full-key receiver hash table (`V2LocalKeyHt`); requires `max_keys >= local_key_count` (ingesting local keys with `max_keys == 0` returns `OCELOT_CAPACITY`) and reaches `10,562 B` = **`10.56 B/diff`** at $`d = 1{,}000`$ (`7.31 ms` solve).
-- **`OCELOT_SYNC_PROFILE_CYCLIC32` & `OCELOT_SYNC_PROFILE_LOOKUP32` (`32 B` keys):** `CYCLIC32` reaches `33,202 B` = **`33.20 B/diff`** (`7.01 ms` solve) at $`d = 1{,}000`$ (`1,712 B` `1-RTT` confirmation at $`d = 0`$), while `LOOKUP32` resolves cold-database `32 B` inventories via `ocelot_sync_lookup_key_fn_t` callbacks at **`41.49 B/diff`** (`8.23 ms` solve).
+Measured through the public `22`-function `ocelot_sync_*` C99 API (`OCELOT_SYNC_PROFILE_GOLD`, `mtu_bytes = 1,408 B`, `0` feedback packets, `0` hot-path heap allocations, `100%` exact `DualVtc128`-verified recovery across every cell in [`results/ocelot_sync_9980x.jsonl`](results/ocelot_sync_9980x.jsonl)) on `AMD Ryzen Threadripper 9980X` (`1T` pinned single core, `8T` pinned single-CCD `8` physical Zen 5 cores, `GCC 13.3 -O3 -fno-exceptions -fno-rtti -fno-lto`):
 
-| True $`d`$ | `ocelot_sync_*` Profile | Key Width | RTT | Total Wire | `B/diff` | Build `1T` (`ms`) | Build `8T` (`ms`) | Rx Build `1T` (`ms`) | Solve |
-| ---: | :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `0` | `SLPB8` (`2-flight`) | `8 B` | 1 | `1,660 B` | — | 330.66 | 41.99 | 330.93 | `20.2 µs` |
-| `0` | `SLPB8` (`2-flight`, `SR-IRS`) | `8 B` | 1 | `1,660 B` | — | 330.73 | 41.95 | 330.71 | `20.6 µs` |
-| `0` | `SLPB8` (`1-RTT` fixed tier) | `8 B` | 1 | `7,858 B` | — | 155.88 | 19.59 | 155.89 | `20.7 µs` |
-| `0` | `INDEXED46` (`2-flight`, `SR-IRS`) | `8 B` | 1 | `1,728 B` | — | 447.61 | 56.65 | 521.66 | `22.0 µs` |
-| `0` | `CYCLIC32` (`2-flight`) | `32 B` | 1 | `1,712 B` | — | 479.05 | 60.70 | 481.66 | `22.2 µs` |
-| `0` | `CYCLIC32` (`2-flight`, `SR-IRS`) | `32 B` | 1 | `1,712 B` | — | 479.06 | 60.67 | 481.37 | `22.2 µs` |
-| `0` | `LOOKUP32` (`2-flight`, callback) | `32 B` | 1 | `1,808 B` | — | 3553.70 | 444.12 | 3560.83 | `21.6 µs` |
-| `16` | `SLPB8` (`2-flight`) | `8 B` | 1 | `1,660 B` | `103.75` | 330.77 | 41.96 | 331.12 | `71.7 µs` |
-| `16` | `SLPB8` (`2-flight`, `SR-IRS`) | `8 B` | 1 | `1,660 B` | `103.75` | 330.35 | 41.96 | 330.68 | `72.8 µs` |
-| `16` | `SLPB8` (`1-RTT` fixed tier) | `8 B` | 1 | `7,858 B` | `491.12` | 156.49 | 19.63 | 156.79 | `70.0 µs` |
-| `16` | `INDEXED46` (`2-flight`, `SR-IRS`) | `8 B` | 2 | `2,070 B` | `129.38` | 446.81 | 56.60 | 519.66 | `82.9 µs` |
-| `16` | `CYCLIC32` (`2-flight`) | `32 B` | 2 | `3,408 B` | `213.00` | 478.29 | 60.68 | 479.66 | `83.3 µs` |
-| `16` | `CYCLIC32` (`2-flight`, `SR-IRS`) | `32 B` | 2 | `3,408 B` | `213.00` | 479.05 | 60.69 | 480.18 | `82.7 µs` |
-| `16` | `LOOKUP32` (`2-flight`, callback) | `32 B` | 2 | `3,664 B` | `229.00` | 3558.98 | 443.88 | 3561.65 | `100.0 µs` |
-| `64` | `SLPB8` (`2-flight`) | `8 B` | 2 | `2,678 B` | `41.84` | 331.02 | 42.11 | 331.09 | `307.0 µs` |
-| `64` | `SLPB8` (`2-flight`, `SR-IRS`) | `8 B` | 2 | `2,678 B` | `41.84` | 330.60 | 41.98 | 330.74 | `308.3 µs` |
-| `64` | `SLPB8` (`1-RTT` fixed tier) | `8 B` | 1 | `7,858 B` | `122.78` | 155.58 | 19.64 | 156.57 | `1.90 ms` |
-| `64` | `INDEXED46` (`2-flight`, `SR-IRS`) | `8 B` | 2 | `3,164 B` | `49.44` | 447.30 | 56.69 | 521.96 | `192.5 µs` |
-| `64` | `CYCLIC32` (`2-flight`) | `32 B` | 2 | `5,962 B` | `93.16` | 479.07 | 60.76 | 480.83 | `194.2 µs` |
-| `64` | `CYCLIC32` (`2-flight`, `SR-IRS`) | `32 B` | 2 | `5,962 B` | `93.16` | 478.67 | 60.79 | 481.39 | `195.7 µs` |
-| `64` | `LOOKUP32` (`2-flight`, callback) | `32 B` | 2 | `6,538 B` | `102.16` | 3560.61 | 444.13 | 3563.01 | `246.0 µs` |
-| `256` | `SLPB8` (`2-flight`) | `8 B` | 2 | `4,334 B` | `16.93` | 330.71 | 42.01 | 330.98 | `497.3 µs` |
-| `256` | `SLPB8` (`2-flight`, `SR-IRS`) | `8 B` | 2 | `4,334 B` | `16.93` | 330.79 | 42.01 | 331.04 | `493.1 µs` |
-| `256` | `SLPB8` (`1-RTT` fixed tier) | `8 B` | 1 | `7,858 B` | `30.70` | 155.82 | 19.64 | 155.76 | `559.1 µs` |
-| `256` | `INDEXED46` (`2-flight`, `SR-IRS`) | `8 B` | 2 | `5,027 B` | `19.64` | 446.95 | 56.64 | 520.83 | `1.01 ms` |
-| `256` | `CYCLIC32` (`2-flight`) | `32 B` | 2 | `12,502 B` | `48.84` | 478.45 | 60.86 | 479.50 | `715.9 µs` |
-| `256` | `CYCLIC32` (`2-flight`, `SR-IRS`) | `32 B` | 2 | `12,502 B` | `48.84` | 478.25 | 60.76 | 479.68 | `713.7 µs` |
-| `256` | `LOOKUP32` (`2-flight`, callback) | `32 B` | 2 | `14,820 B` | `57.89` | 3567.09 | 444.05 | 3554.54 | `1.26 ms` |
-| `1,000` | `SLPB8` (`2-flight`) | `8 B` | 2 | `7,946 B` | `7.95` | 330.68 | 41.95 | 331.25 | `7.00 ms` |
-| `1,000` | `SLPB8` (`2-flight`, `SR-IRS`) | `8 B` | 2 | `7,946 B` | `7.95` | 331.36 | 42.03 | 331.67 | `7.02 ms` |
-| `1,000` | `SLPB8` (`1-RTT` fixed tier) | `8 B` | 1 | `84,175 B` | `84.17` | 330.54 | 42.01 | 331.11 | `2.11 ms` |
-| `1,000` | `INDEXED46` (`2-flight`, `SR-IRS`) | `8 B` | 2 | `10,562 B` | `10.56` | 447.15 | 56.63 | 520.66 | `7.31 ms` |
-| `1,000` | `CYCLIC32` (`2-flight`) | `32 B` | 2 | `33,202 B` | `33.20` | 478.19 | 60.71 | 480.03 | `7.01 ms` |
-| `1,000` | `CYCLIC32` (`2-flight`, `SR-IRS`) | `32 B` | 2 | `33,202 B` | `33.20` | 478.36 | 60.83 | 479.85 | `7.01 ms` |
-| `1,000` | `LOOKUP32` (`2-flight`, callback) | `32 B` | 2 | `41,490 B` | `41.49` | 3557.15 | 444.08 | 3559.91 | `8.23 ms` |
-| `10,000` | `SLPB8` (`2-flight`) | `8 B` | 2 | `85,851 B` | `8.59` | 331.35 | 42.17 | 331.60 | `84.09 ms` |
-| `10,000` | `SLPB8` (`2-flight`, `SR-IRS`) | `8 B` | 2 | `85,851 B` | `8.59` | 330.59 | 42.11 | 330.97 | `83.95 ms` |
-| `10,000` | `SLPB8` (`1-RTT` fixed tier) | `8 B` | 1 | `84,175 B` | `8.42` | 330.80 | 41.99 | 331.48 | `85.11 ms` |
-| `10,000` | `INDEXED46` (`2-flight`, `SR-IRS`) | `8 B` | 2 | `110,483 B` | `11.05` | 447.22 | 56.57 | 521.47 | `95.02 ms` |
-| `10,000` | `CYCLIC32` (`2-flight`) | `32 B` | 2 | `345,736 B` | `34.57` | 478.54 | 60.82 | 480.28 | `96.04 ms` |
-| `10,000` | `CYCLIC32` (`2-flight`, `SR-IRS`) | `32 B` | 2 | `345,736 B` | `34.57` | 479.22 | 60.69 | 480.46 | `95.19 ms` |
-| `10,000` | `LOOKUP32` (`2-flight`, callback) | `32 B` | 2 | `432,328 B` | `43.23` | 3560.25 | 443.90 | 3564.45 | `107.86 ms` |
+- **Separated Wire Accounting (`Datagram B` vs `Payload B`):** Every `OCSY` `1.0` frame carries a `16 B` header (`+ 16 B` `DualVtc128` on Frame 0). The tables below report **both** full transmitted UDP/QUIC datagram bytes (`frames * mtu_bytes` for full frames) and **consumed payload prefix bytes** (`payload_bytes`, excluding `16 B` per-frame headers and Frame 0's `16 B` `DualVtc128` verifier). All `0 <= d <= 100` `8 B` reconciliations complete inside **one `1,408 B` datagram** (`1,376 B` payload). At `d = 1,000 / 10,000 / 100,000`, `8 B` payload efficiency reaches **`9.728` / `9.046` / `8.992 B/diff`** (vs `8.000 B` raw key width), and `32 B` payload efficiency reaches **`34.784` / `33.824` / `33.742 B/diff`** (vs `32.000 B` raw key width).
+- **Separated Memory Accounting (`Engine + MT` vs `Owned Index`):** `Dec + 8T` reports the combined Plane-1/Plane-2 overlaid decoder engine arena (`dec_engine_bytes`) plus `8`-thread worker scratch (`dec_mt_scratch_bytes`), staying strictly below **`16 MiB`** across the entire `d = 0..100,000` range (`12.42 MiB` on `8 B` and `15.56 MiB` on `32 B` at `d = 100,000`). When `OCELOT_SYNC_FLAG_BORROW_SORTED` (`max_keys > 0`) or stateless mod-4 mode (`max_keys == 0`) is selected, internal key-index allocation is **`0.00 MiB`**; optional owned-index mode (`max_keys > 0` without `BORROW_SORTED`) reports its open-addressed full-key table separately under `Owned Index`.
+
+### 4.1 Single-CCD `8`-Thread Scaling Across $`d = 0 \dots 100{,}000`$ (`N = 1,000,000`, `MTU = 1,408 B`)
+
+| True $`d`$ | Key | Membership Mode | Frames | Datagram (`B/diff`) | Payload (`B/diff`) | Enc `8T` (`ms`) | Loc `8T` (`ms`) | Dec `8T` (`ms`) | `Dec + 8T` RAM |
+| ---: | :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0` | `8 B` | Borrowed sorted (`s=0`) | `1` | `1,408 B` (—) | `1,376 B` (—) | 34.82 | 24.02 | 8.04 | `4.89 MiB` |
+| `10` | `8 B` | Borrowed sorted (`s=0`) | `1` | `1,408 B` (`140.800`) | `1,376 B` (`137.600`) | 25.47 | 24.37 | 9.01 | `4.89 MiB` |
+| `24` | `8 B` | Borrowed sorted (`s=0`) | `1` | `1,408 B` (`58.667`) | `1,376 B` (`57.333`) | 35.82 | 24.49 | 8.14 | `4.89 MiB` |
+| `100` | `8 B` | Borrowed sorted (`s=0`) | `1` | `1,408 B` (`14.080`) | `1,376 B` (`13.760`) | 27.67 | 24.24 | 8.49 | `4.89 MiB` |
+| `350` | `8 B` | Borrowed sorted (`s=0`) | `3` | `4,224 B` (`12.069`) | `4,160 B` (`11.886`) | 25.44 | 24.23 | 8.43 | `4.89 MiB` |
+| `1,000` | `8 B` | Borrowed sorted (`s=0`) | `7` | `9,856 B` (`9.856`) | `9,728 B` (`9.728`) | 25.67 | 24.44 | 10.22 | `4.89 MiB` |
+| `2,048` | `8 B` | Borrowed sorted (`s=0`) | `14` | `19,712 B` (`9.625`) | `19,472 B` (`9.508`) | 29.07 | 24.45 | 18.09 | `4.90 MiB` |
+| `4,096` | `8 B` | Borrowed sorted (`s=0`) | `27` | `38,016 B` (`9.281`) | `37,568 B` (`9.172`) | 26.18 | 24.00 | 17.69 | `4.92 MiB` |
+| `10,000` | `8 B` | Borrowed sorted (`s=0`) | `65` | `91,520 B` (`9.152`) | `90,464 B` (`9.046`) | 27.70 | 24.99 | 24.24 | `4.99 MiB` |
+| `36,721` | `8 B` | Borrowed sorted (`s=0`) | `230` | `323,840 B` (`8.819`) | `320,144 B` (`8.718`) | 31.39 | 26.23 | 57.04 | `9.03 MiB` |
+| `50,000` | `8 B` | Borrowed sorted (`s=0`) | `323` | `454,784 B` (`9.096`) | `449,600 B` (`8.992`) | 32.03 | 25.78 | 67.32 | `9.62 MiB` |
+| `75,000` | `8 B` | Borrowed sorted (`s=0`) | `469` | `660,352 B` (`8.805`) | `652,832 B` (`8.704`) | 32.62 | 26.07 | 87.75 | `11.78 MiB` |
+| `100,000` | `8 B` | Borrowed sorted (`s=0`) | `646` | `909,568 B` (`9.096`) | `899,216 B` (`8.992`) | 33.82 | 26.01 | 119.49 | `12.42 MiB` |
+| `0` | `8 B` | Stateless mod-4 (`s=1`) | `1` | `1,408 B` (—) | `1,376 B` (—) | 25.57 | 18.92 | 6.56 | `5.26 MiB` |
+| `10` | `8 B` | Stateless mod-4 (`s=1`) | `1` | `1,408 B` (`140.800`) | `1,376 B` (`137.600`) | 25.60 | 18.75 | 6.60 | `5.26 MiB` |
+| `24` | `8 B` | Stateless mod-4 (`s=1`) | `1` | `1,408 B` (`58.667`) | `1,376 B` (`57.333`) | 25.61 | 18.79 | 6.62 | `5.26 MiB` |
+| `100` | `8 B` | Stateless mod-4 (`s=1`) | `1` | `1,408 B` (`14.080`) | `1,376 B` (`13.760`) | 25.61 | 18.71 | 6.68 | `5.26 MiB` |
+| `350` | `8 B` | Stateless mod-4 (`s=1`) | `3` | `4,224 B` (`12.069`) | `4,160 B` (`11.886`) | 25.48 | 18.73 | 6.96 | `5.26 MiB` |
+| `1,000` | `8 B` | Stateless mod-4 (`s=1`) | `7` | `9,856 B` (`9.856`) | `9,728 B` (`9.728`) | 25.69 | 18.80 | 7.70 | `5.26 MiB` |
+| `2,048` | `8 B` | Stateless mod-4 (`s=1`) | `14` | `19,712 B` (`9.625`) | `19,472 B` (`9.508`) | 30.85 | 18.72 | 14.81 | `5.28 MiB` |
+| `4,096` | `8 B` | Stateless mod-4 (`s=1`) | `27` | `38,016 B` (`9.281`) | `37,568 B` (`9.172`) | 31.21 | 18.91 | 16.52 | `5.30 MiB` |
+| `10,000` | `8 B` | Stateless mod-4 (`s=1`) | `65` | `91,520 B` (`9.152`) | `90,464 B` (`9.046`) | 32.61 | 18.89 | 23.46 | `5.37 MiB` |
+| `36,721` | `8 B` | Stateless mod-4 (`s=1`) | `238` | `335,104 B` (`9.126`) | `331,280 B` (`9.022`) | 36.20 | 18.86 | 55.16 | `9.12 MiB` |
+| `50,000` | `8 B` | Stateless mod-4 (`s=1`) | `323` | `454,784 B` (`9.096`) | `449,600 B` (`8.992`) | 36.62 | 18.84 | 66.85 | `9.74 MiB` |
+| `75,000` | `8 B` | Stateless mod-4 (`s=1`) | `484` | `681,472 B` (`9.086`) | `673,712 B` (`8.983`) | 37.88 | 18.90 | 83.07 | `11.87 MiB` |
+| `100,000` | `8 B` | Stateless mod-4 (`s=1`) | `646` | `909,568 B` (`9.096`) | `899,216 B` (`8.992`) | 38.56 | 19.01 | 115.57 | `12.51 MiB` |
+| `0` | `32 B` | Borrowed sorted (`s=0`) | `1` | `1,408 B` (—) | `1,376 B` (—) | 28.42 | 31.82 | 17.23 | `13.89 MiB` |
+| `10` | `32 B` | Borrowed sorted (`s=0`) | `1` | `1,408 B` (`140.800`) | `1,376 B` (`137.600`) | 28.36 | 31.61 | 17.06 | `13.89 MiB` |
+| `24` | `32 B` | Borrowed sorted (`s=0`) | `1` | `1,408 B` (`58.667`) | `1,376 B` (`57.333`) | 28.30 | 31.85 | 17.23 | `13.89 MiB` |
+| `100` | `32 B` | Borrowed sorted (`s=0`) | `3` | `4,224 B` (`42.240`) | `4,160 B` (`41.600`) | 28.41 | 31.37 | 16.82 | `13.89 MiB` |
+| `350` | `32 B` | Borrowed sorted (`s=0`) | `9` | `12,672 B` (`36.206`) | `12,512 B` (`35.749`) | 28.07 | 31.96 | 18.00 | `13.89 MiB` |
+| `1,000` | `32 B` | Borrowed sorted (`s=0`) | `25` | `35,200 B` (`35.200`) | `34,784 B` (`34.784`) | 28.04 | 31.26 | 23.44 | `13.89 MiB` |
+| `2,048` | `32 B` | Borrowed sorted (`s=0`) | `51` | `71,808 B` (`35.062`) | `70,976 B` (`34.656`) | 36.49 | 31.47 | 33.27 | `13.90 MiB` |
+| `4,096` | `32 B` | Borrowed sorted (`s=0`) | `101` | `142,208 B` (`34.719`) | `140,576 B` (`34.320`) | 37.07 | 31.18 | 34.99 | `13.92 MiB` |
+| `10,000` | `32 B` | Borrowed sorted (`s=0`) | `243` | `342,144 B` (`34.214`) | `338,240 B` (`33.824`) | 38.76 | 31.58 | 43.16 | `13.99 MiB` |
+| `36,721` | `32 B` | Borrowed sorted (`s=0`) | `890` | `1,253,120 B` (`34.125`) | `1,238,864 B` (`33.737`) | 44.73 | 32.10 | 81.07 | `14.29 MiB` |
+| `50,000` | `32 B` | Borrowed sorted (`s=0`) | `1212` | `1,706,496 B` (`34.130`) | `1,687,088 B` (`33.742`) | 46.82 | 32.09 | 91.48 | `14.44 MiB` |
+| `75,000` | `32 B` | Borrowed sorted (`s=0`) | `1818` | `2,559,744 B` (`34.130`) | `2,530,640 B` (`33.742`) | 49.96 | 32.72 | 118.07 | `15.07 MiB` |
+| `100,000` | `32 B` | Borrowed sorted (`s=0`) | `2424` | `3,412,992 B` (`34.130`) | `3,374,192 B` (`33.742`) | 53.49 | 32.72 | 149.93 | `15.56 MiB` |
+| `0` | `32 B` | Stateless mod-4 (`s=1`) | `1` | `1,408 B` (—) | `1,376 B` (—) | 33.21 | 19.25 | 13.44 | `14.26 MiB` |
+| `10` | `32 B` | Stateless mod-4 (`s=1`) | `1` | `1,408 B` (`140.800`) | `1,376 B` (`137.600`) | 32.82 | 19.24 | 13.37 | `14.26 MiB` |
+| `24` | `32 B` | Stateless mod-4 (`s=1`) | `1` | `1,408 B` (`58.667`) | `1,376 B` (`57.333`) | 33.03 | 19.34 | 13.48 | `14.26 MiB` |
+| `100` | `32 B` | Stateless mod-4 (`s=1`) | `3` | `4,224 B` (`42.240`) | `4,160 B` (`41.600`) | 33.00 | 19.24 | 13.55 | `14.26 MiB` |
+| `350` | `32 B` | Stateless mod-4 (`s=1`) | `9` | `12,672 B` (`36.206`) | `12,512 B` (`35.749`) | 32.98 | 19.24 | 13.81 | `14.26 MiB` |
+| `1,000` | `32 B` | Stateless mod-4 (`s=1`) | `25` | `35,200 B` (`35.200`) | `34,784 B` (`34.784`) | 32.71 | 19.26 | 14.71 | `14.26 MiB` |
+| `2,048` | `32 B` | Stateless mod-4 (`s=1`) | `51` | `71,808 B` (`35.062`) | `70,976 B` (`34.656`) | 41.87 | 19.27 | 25.24 | `14.28 MiB` |
+| `4,096` | `32 B` | Stateless mod-4 (`s=1`) | `101` | `142,208 B` (`34.719`) | `140,576 B` (`34.320`) | 42.35 | 19.27 | 27.03 | `14.30 MiB` |
+| `10,000` | `32 B` | Stateless mod-4 (`s=1`) | `243` | `342,144 B` (`34.214`) | `338,240 B` (`33.824`) | 44.27 | 19.25 | 35.56 | `14.37 MiB` |
+| `36,721` | `32 B` | Stateless mod-4 (`s=1`) | `890` | `1,253,120 B` (`34.125`) | `1,238,864 B` (`33.737`) | 51.01 | 19.35 | 72.84 | `14.67 MiB` |
+| `50,000` | `32 B` | Stateless mod-4 (`s=1`) | `1212` | `1,706,496 B` (`34.130`) | `1,687,088 B` (`33.742`) | 52.95 | 19.53 | 83.78 | `14.82 MiB` |
+| `75,000` | `32 B` | Stateless mod-4 (`s=1`) | `1818` | `2,559,744 B` (`34.130`) | `2,530,640 B` (`33.742`) | 56.09 | 19.36 | 109.62 | `15.53 MiB` |
+| `100,000` | `32 B` | Stateless mod-4 (`s=1`) | `2424` | `3,412,992 B` (`34.130`) | `3,374,192 B` (`33.742`) | 59.48 | 19.43 | 137.05 | `15.75 MiB` |
+
+### 4.2 Single-Thread (`1T`) Baseline & Membership Storage Breakdown (`N = 1,000,000`)
+
+| True $`d`$ | Key | Membership Mode | Payload | Payload `B/diff` | Enc `1T` (`ms`) | Loc `1T` (`ms`) | Dec `1T` (`ms`) | Engine Arena | Owned Index |
+| ---: | :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0` | `8 B` | Borrowed sorted (`s=0`) | `1,376 B` | — | 27.49 | 22.18 | 6.39 | `3.14 MiB` | `0.00 MiB` |
+| `100` | `8 B` | Borrowed sorted (`s=0`) | `1,376 B` | `13.760` | 27.59 | 22.22 | 6.53 | `3.14 MiB` | `0.00 MiB` |
+| `1,000` | `8 B` | Borrowed sorted (`s=0`) | `9,728 B` | `9.728` | 27.97 | 22.55 | 7.67 | `3.14 MiB` | `0.00 MiB` |
+| `10,000` | `8 B` | Borrowed sorted (`s=0`) | `90,464 B` | `9.046` | 34.32 | 23.05 | 27.62 | `3.24 MiB` | `0.00 MiB` |
+| `100,000` | `8 B` | Borrowed sorted (`s=0`) | `899,216 B` | `8.992` | 40.81 | 24.04 | 208.67 | `10.67 MiB` | `0.00 MiB` |
+| `0` | `8 B` | Stateless mod-4 (`s=1`) | `1,376 B` | — | 59.17 | 52.90 | 6.55 | `3.51 MiB` | `0.00 MiB` |
+| `100` | `8 B` | Stateless mod-4 (`s=1`) | `1,376 B` | `13.760` | 57.85 | 52.82 | 6.71 | `3.51 MiB` | `0.00 MiB` |
+| `1,000` | `8 B` | Stateless mod-4 (`s=1`) | `9,728 B` | `9.728` | 57.89 | 51.48 | 7.77 | `3.51 MiB` | `0.00 MiB` |
+| `10,000` | `8 B` | Stateless mod-4 (`s=1`) | `90,464 B` | `9.046` | 65.63 | 51.92 | 28.23 | `3.62 MiB` | `0.00 MiB` |
+| `100,000` | `8 B` | Stateless mod-4 (`s=1`) | `899,216 B` | `8.992` | 74.23 | 53.31 | 220.10 | `10.76 MiB` | `0.00 MiB` |
+| `0` | `8 B` | Owned hash index (`s=0`) | `1,376 B` | — | 30.16 | 60.56 | 5.60 | `3.14 MiB` | `18.00 MiB` |
+| `100` | `8 B` | Owned hash index (`s=0`) | `1,376 B` | `13.760` | 30.44 | 58.48 | 5.74 | `3.14 MiB` | `18.00 MiB` |
+| `1,000` | `8 B` | Owned hash index (`s=0`) | `9,728 B` | `9.728` | 30.32 | 59.79 | 6.88 | `3.14 MiB` | `18.00 MiB` |
+| `10,000` | `8 B` | Owned hash index (`s=0`) | `90,464 B` | `9.046` | 37.64 | 68.51 | 27.46 | `3.24 MiB` | `18.00 MiB` |
+| `100,000` | `8 B` | Owned hash index (`s=0`) | `899,216 B` | `8.992` | 45.76 | 69.43 | 223.84 | `10.67 MiB` | `18.00 MiB` |
+| `0` | `32 B` | Borrowed sorted (`s=0`) | `1,376 B` | — | 39.77 | 28.97 | 15.30 | `12.14 MiB` | `0.00 MiB` |
+| `100` | `32 B` | Borrowed sorted (`s=0`) | `4,160 B` | `41.600` | 42.01 | 30.60 | 15.32 | `12.14 MiB` | `0.00 MiB` |
+| `1,000` | `32 B` | Borrowed sorted (`s=0`) | `34,784 B` | `34.784` | 40.66 | 29.63 | 21.59 | `12.14 MiB` | `0.00 MiB` |
+| `10,000` | `32 B` | Borrowed sorted (`s=0`) | `338,240 B` | `33.824` | 50.91 | 30.09 | 47.15 | `12.24 MiB` | `0.00 MiB` |
+| `100,000` | `32 B` | Borrowed sorted (`s=0`) | `3,374,192 B` | `33.742` | 66.83 | 32.19 | 256.44 | `13.81 MiB` | `0.00 MiB` |
+| `0` | `32 B` | Stateless mod-4 (`s=1`) | `1,376 B` | — | 107.81 | 88.55 | 14.11 | `12.51 MiB` | `0.00 MiB` |
+| `100` | `32 B` | Stateless mod-4 (`s=1`) | `4,160 B` | `41.600` | 93.35 | 75.82 | 13.87 | `12.51 MiB` | `0.00 MiB` |
+| `1,000` | `32 B` | Stateless mod-4 (`s=1`) | `34,784 B` | `34.784` | 116.08 | 103.47 | 16.80 | `12.51 MiB` | `0.00 MiB` |
+| `10,000` | `32 B` | Stateless mod-4 (`s=1`) | `338,240 B` | `33.824` | 150.23 | 129.06 | 55.66 | `12.62 MiB` | `0.00 MiB` |
+| `100,000` | `32 B` | Stateless mod-4 (`s=1`) | `3,374,192 B` | `33.742` | 192.50 | 139.70 | 314.79 | `14.00 MiB` | `0.00 MiB` |
+
+### 4.3 `ocelot_sync_*` Runtime `SIMD` Scaling (`N = 1,000,000, d = 1,000`, `1T`, Borrowed Mode)
+
+| Runtime Tier (`OCELOT_ISA_*`) | `8 B` Enc (`ms`) | `8 B` Speedup | `8 B` Dec (`ms`) | `32 B` Enc (`ms`) | `32 B` Speedup | `32 B` Dec (`ms`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `SCALAR` | 286.20 | `1.0×` | 18.57 | 514.67 | `1.0×` | 32.67 |
+| `SSSE3` *(pure `-mssse3 -mno-pclmul -mno-aes`)* | 423.68 | `0.7×` | 13.94 | 392.79 | `1.3×` | 23.26 |
+| `AVX2` (`+PCLMUL +AES-NI`) | 90.51 | `3.2×` | 7.67 | 98.97 | `5.2×` | 23.11 |
+| `AVX2 + GFNI + VAES` | 85.96 | `3.3×` | 7.69 | 97.74 | `5.3×` | 21.17 |
+| `AVX-512` (`+VPCLMUL +AES-NI`) | 39.51 | `7.2×` | 7.98 | 45.11 | `11.4×` | 20.71 |
+| **`AVX-512 + GFNI + VAES`** | 27.97 | `10.2×` | 7.67 | 40.66 | `12.7×` | 21.59 |
 
 ---
 
@@ -206,7 +260,7 @@ When `config.max_keys == 0`, `ocelot_stream_decoder_ingest_local_batch_mt` folds
 | `AVX-512` (`+PCLMUL`) | 19.14 | `17.5×` | `294.6 µs` | 35.82 | `29.0×` | `411.6 µs` |
 | **`AVX-512 + GFNI + VAES`** | 18.47 | `18.1×` | `258.8 µs` | 32.37 | `32.1×` | `359.6 µs` |
 
-- **Bit-Exact Cross-ISA & Cross-Target Verification:** Native clean-HEAD `test_simd_kats` verifies byte-for-byte wire and diff equivalence across all `6` live x86-64 tiers (`SCALAR`, `SSSE3`, `AVX2`, `AVX2+GFNI+VAES`, `AVX-512`, `AVX-512+GFNI+VAES`), while `ARM64` (`ARMv8.0-A NEON` baseline with `0` Crypto/SVE leaks and runtime-gated `ARMv8-A NEON + Crypto` under `qemu-aarch64`, plus prior Apple M-series hardware intake) and `WASM SIMD128` (Node.js V8) are verified via cross-toolchain builds. `test_adversarial_fuzz` runs `100,000` trials per engine in default `ctest` (`--scale-div 10`) and `2,000,000` trials (`1,000,000` streaming + `1,000,000` algebraic sync, `0` silent false reconciliations, `0` hot-path allocations) at full `--scale-div 1`. Per-TU `scripts/audit_isa.py` checks enforce `0` loop-scoped `%zmm` (AVX-512) and `Q`-register (ARM64 NEON) spills and `<= 12,288 B` per-function `.su` stack frames, while `scripts/verify_perf_gates.py --check-source --build-dir` enforces `0` floating-point instructions across compiled objects.
+- **Bit-Exact Cross-ISA & Cross-Target Verification:** Native clean-HEAD `test_simd_kats` verifies byte-for-byte wire and diff equivalence across all `6` live x86-64 tiers (`SCALAR`, `SSSE3`, `AVX2`, `AVX2+GFNI+VAES`, `AVX-512`, `AVX-512+GFNI+VAES`), while `ARM64` (`ARMv8.0-A NEON` baseline with `0` Crypto/SVE leaks and runtime-gated `ARMv8-A NEON + Crypto` under `qemu-aarch64`, plus prior Apple M-series hardware intake) and `WASM SIMD128` (Node.js V8) are verified via cross-toolchain builds. `test_adversarial_fuzz` runs `100,000` trials per engine in default `ctest` (`--scale-div 10`) and `3,000,000` trials (`1,000,000` streaming + `2,000,000` one-way rateless sync, `0` silent false reconciliations, `0` hot-path allocations) at full `--scale-div 1`. Per-TU `scripts/audit_isa.py` checks enforce `0` loop-scoped `%zmm` (AVX-512) and `Q`-register (ARM64 NEON) spills and `<= 12,288 B` per-function `.su` stack frames, while `scripts/verify_perf_gates.py --check-source --build-dir` enforces `0` floating-point instructions across compiled objects.
 
 ---
 
@@ -222,4 +276,14 @@ python3 -B -W error::UserWarning bench/scripts/plot_ocelot_benchmarks.py \
     --input results/ocelot_shootout_9980x.jsonl \
     --out-dir docs/charts \
     --cpu-label "AMD Ryzen Threadripper 9980X (Zen 5, 64-Core)"
+```
+
+To validate [`results/ocelot_sync_9980x.jsonl`](results/ocelot_sync_9980x.jsonl) (`exact_match`, `dec_engine_bytes + dec_mt_scratch_bytes < 16 MiB`) and regenerate `docs/charts/ocelot_sync_rateless.png`:
+
+```bash
+python3 -B bench/scripts/validate_sync_results.py results/ocelot_sync_9980x.jsonl
+python3 -B -W error::UserWarning bench/scripts/plot_sync_benchmarks.py \
+    results/ocelot_sync_9980x.jsonl \
+    --out-png docs/charts/ocelot_sync_rateless.png \
+    --cpu-label "AMD Ryzen Threadripper 9980X (Zen 5, Single-CCD 8T)"
 ```

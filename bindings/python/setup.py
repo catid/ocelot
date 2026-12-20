@@ -1,4 +1,4 @@
-"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot and ocelot/_py_mt (exact 59 OCELOT_1.0 exports)."""
+"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot and ocelot/_py_mt (exact 61 OCELOT_1.0 exports)."""
 import os
 import pathlib
 import platform
@@ -29,6 +29,14 @@ X86_SIMD_TUS = [
         "OCELOT_HAS_KERNEL_SSSE3=1",
         ["-mssse3", "-mpclmul", "-mno-avx", "-mno-avx2", "-mno-avx512f",
          "-mno-aes", "-mno-gfni", "-mno-bmi", "-mno-bmi2"],
+        [],
+    ),
+    (
+        "src/kernels/ocelot_sync_ssse3.cpp",
+        "OCELOT_HAS_SYNC_SSSE3=1",
+        ["-mssse3", "-mno-pclmul", "-mno-aes", "-mno-sse4.1", "-mno-sse4.2",
+         "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni",
+         "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-popcnt"],
         [],
     ),
     (
@@ -79,9 +87,16 @@ CORE_SOURCES = [
     "src/core/ocelot_slab_builder.cpp",
     "src/core/ocelot_peel_decoder.cpp",
     "src/core/ocelot_pinsketch.cpp",
-    "src/core/ocelot_v2_sr_irs.cpp",
-    "src/core/ocelot_v2_slpb8.cpp",
-    "src/core/ocelot_v2_t3_t5.cpp",
+    "src/core/ocelot_sync_prp.cpp",
+    "src/core/ocelot_sync_arena.cpp",
+    "src/core/ocelot_sync_ingest.cpp",
+    "src/core/ocelot_sync_wire.cpp",
+    "src/core/ocelot_sync_bch.cpp",
+    "src/core/ocelot_sync_plane1.cpp",
+    "src/core/ocelot_sync_plane2.cpp",
+    "src/core/ocelot_sync_m4ri.cpp",
+    "src/core/ocelot_sync_commit.cpp",
+    "src/core/ocelot_sync_api.cpp",
     "src/kernels/ocelot_kernels_scalar.cpp",
 ]
 

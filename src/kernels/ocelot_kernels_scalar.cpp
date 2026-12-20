@@ -9,7 +9,7 @@
 
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
-#include "../internal/ocelot_v2_tables.hpp"
+#include "../internal/ocelot_sync_tables.hpp"
 #include <string.h>
 
 namespace ocelot {
@@ -583,124 +583,11 @@ static inline void tu_gf64_pinsketch_accum_d32(
 #  define OCELOT_SCALAR_NO_AUTOVEC
 #endif
 
-OCELOT_NOINLINE static void tu_v2_aesenc1_u64x2(
-    uint64_t& io_lo, uint64_t& io_hi, uint64_t rk_lo, uint64_t rk_hi) noexcept {
-    uint8_t s[16], rk[16], out[16], t[16];
-    for (unsigned b = 0u; b < 8u; ++b) {
-        s[b]       = static_cast<uint8_t>(io_lo >> (8u * b));
-        s[8u + b]  = static_cast<uint8_t>(io_hi >> (8u * b));
-        rk[b]      = static_cast<uint8_t>(rk_lo >> (8u * b));
-        rk[8u + b] = static_cast<uint8_t>(rk_hi >> (8u * b));
-    }
-    t[0]  = kAesSbox[s[0]];  t[1]  = kAesSbox[s[5]];  t[2]  = kAesSbox[s[10]]; t[3]  = kAesSbox[s[15]];
-    t[4]  = kAesSbox[s[4]];  t[5]  = kAesSbox[s[9]];  t[6]  = kAesSbox[s[14]]; t[7]  = kAesSbox[s[3]];
-    t[8]  = kAesSbox[s[8]];  t[9]  = kAesSbox[s[13]]; t[10] = kAesSbox[s[2]];  t[11] = kAesSbox[s[7]];
-    t[12] = kAesSbox[s[12]]; t[13] = kAesSbox[s[1]];  t[14] = kAesSbox[s[6]];  t[15] = kAesSbox[s[11]];
-    for (unsigned c = 0u; c < 16u; c += 4u) {
-        const uint8_t a0 = t[c], a1 = t[c + 1u], a2 = t[c + 2u], a3 = t[c + 3u];
-        const uint8_t xr = static_cast<uint8_t>(a0 ^ a1 ^ a2 ^ a3);
-        out[c + 0u] = static_cast<uint8_t>(a0 ^ xr ^ aes_xtime(static_cast<uint8_t>(a0 ^ a1)) ^ rk[c + 0u]);
-        out[c + 1u] = static_cast<uint8_t>(a1 ^ xr ^ aes_xtime(static_cast<uint8_t>(a1 ^ a2)) ^ rk[c + 1u]);
-        out[c + 2u] = static_cast<uint8_t>(a2 ^ xr ^ aes_xtime(static_cast<uint8_t>(a2 ^ a3)) ^ rk[c + 2u]);
-        out[c + 3u] = static_cast<uint8_t>(a3 ^ xr ^ aes_xtime(static_cast<uint8_t>(a3 ^ a0)) ^ rk[c + 3u]);
-    }
-    uint64_t nlo = 0ULL, nhi = 0ULL;
-    for (unsigned b = 0u; b < 8u; ++b) {
-        nlo |= static_cast<uint64_t>(out[b]) << (8u * b);
-        nhi |= static_cast<uint64_t>(out[8u + b]) << (8u * b);
-    }
-    io_lo = nlo;
-    io_hi = nhi;
-}
 
-static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {
-    OCELOT_SCALAR_NO_AUTOVEC
-    for (unsigned i = 0u; i < 128u; i += 8u) {
-        uint64_t a, b;
-        memcpy(&a, dst + i, 8u);
-        memcpy(&b, src + i, 8u);
-        a ^= b;
-        memcpy(dst + i, &a, 8u);
-    }
-}
+#define OCELOT_SYNC_ISA_SCALAR 1
+#include "ocelot_sync_generic_impl.hpp"
+#undef OCELOT_SYNC_ISA_SCALAR
 
-static inline void tu_v2_gf256_scale128(uint8_t* io_buf, uint8_t c) noexcept {
-    const uint8_t* lo = kV2Gf256.mul_lo[c];
-    const uint8_t* hi = kV2Gf256.mul_hi[c];
-    OCELOT_SCALAR_NO_AUTOVEC
-    for (unsigned i = 0u; i < 128u; ++i) {
-        const uint8_t v = io_buf[i];
-        io_buf[i] = static_cast<uint8_t>(lo[v & 15u] ^ hi[v >> 4u]);
-    }
-}
-
-static inline void tu_v2_gf256_mul128_xor(uint8_t* io_dst, const uint8_t* src, uint8_t c) noexcept {
-    const uint8_t* lo = kV2Gf256.mul_lo[c];
-    const uint8_t* hi = kV2Gf256.mul_hi[c];
-    OCELOT_SCALAR_NO_AUTOVEC
-    for (unsigned i = 0u; i < 128u; ++i) {
-        const uint8_t v = src[i];
-        io_dst[i] ^= static_cast<uint8_t>(lo[v & 15u] ^ hi[v >> 4u]);
-    }
-}
-
-static inline void tu_v2_gf256_mul128_dual_xor(uint8_t* io_a, uint8_t* io_b, const uint8_t* src, uint8_t c) noexcept {
-    const uint8_t* lo = kV2Gf256.mul_lo[c];
-    const uint8_t* hi = kV2Gf256.mul_hi[c];
-    OCELOT_SCALAR_NO_AUTOVEC
-    for (unsigned i = 0u; i < 128u; ++i) {
-        const uint8_t v = src[i];
-        const uint8_t p = static_cast<uint8_t>(lo[v & 15u] ^ hi[v >> 4u]);
-        io_a[i] ^= p;
-        io_b[i] ^= p;
-    }
-}
-
-static inline void tu_v2_gf256_mul_xor_bytes(uint8_t c, const uint8_t* src, uint8_t* io_dst, size_t n) noexcept {
-    if (c == 1u) {
-        OCELOT_SCALAR_NO_AUTOVEC
-        for (size_t i = 0u; i < n; ++i) io_dst[i] ^= src[i];
-        return;
-    }
-    const uint8_t* lo = kV2Gf256.mul_lo[c];
-    const uint8_t* hi = kV2Gf256.mul_hi[c];
-    OCELOT_SCALAR_NO_AUTOVEC
-    for (size_t i = 0u; i < n; ++i) {
-        const uint8_t v = src[i];
-        io_dst[i] ^= static_cast<uint8_t>(lo[v & 15u] ^ hi[v >> 4u]);
-    }
-}
-
-static inline void tu_v2_aff_qword_to_nibble_luts(uint64_t A, uint8_t out_lo[16], uint8_t out_hi[16]) noexcept;
-
-static inline uint32_t tu_v2_gf4_nullspace_scan_impl(
-    const uint8_t* w8_window,
-    const uint8_t stencil_offs[11],
-    const uint8_t* const h_in_planes[5],
-    const uint64_t aff_mat8x8[5],
-    uint32_t count,
-    uint16_t* out_hit_offsets,
-    uint32_t max_hits) noexcept {
-    uint8_t lo[5][16], hi[5][16];
-    for (unsigned p = 0u; p < 5u; ++p) {
-        tu_v2_aff_qword_to_nibble_luts(aff_mat8x8[p], lo[p], hi[p]);
-    }
-    uint32_t n_hits = 0u;
-    OCELOT_SCALAR_NO_AUTOVEC
-    for (uint32_t r = 0u; r < count; ++r) {
-        uint8_t acc = 0u;
-        for (unsigned k = 0u; k < 11u; ++k) acc ^= w8_window[r + stencil_offs[k]];
-        for (unsigned p = 0u; p < 5u; ++p) {
-            const uint8_t hv = h_in_planes[p][r];
-            acc ^= static_cast<uint8_t>(lo[p][hv & 15u] ^ hi[p][hv >> 4u]);
-        }
-        if (acc == 0u && n_hits < max_hits) {
-            out_hit_offsets[n_hits++] = static_cast<uint16_t>(r);
-        }
-    }
-    return n_hits;
-}
-#include "ocelot_v2_generic_impl.hpp"
 
 static constexpr OcelotKernelTable kScalarKernels = {
     OCELOT_ISA_SCALAR,
@@ -714,10 +601,12 @@ static constexpr OcelotKernelTable kScalarKernels = {
     &scalar_gf64_mul_scalar_xor_batch,
     &scalar_cells_combine_homomorphic,
     &tu_ingest_q24_stream,
-    &tu_v2_feistel_vtc_batch,
-    &tu_v2_sr_irs_encode_planes128,
-    &tu_v2_gf256_mul_xor_batch,
-    &tu_v2_gf4_nullspace_scan
+    &tu_sync_ingest_tile,
+    &tu_sync_locator_batch,
+    &tu_sync_bch3_batch,
+    &tu_sync_binary_factor,
+    &tu_sync_binary_backsub,
+    &tu_sync_recover_tile
 };
 
 } // namespace

@@ -49,3 +49,17 @@ OCELOT_COMPETITORS_DIR=/tmp/ocelot_competitors \
 2. **`ngerakines/riblt-rs` `src/sketch.rs` index-0 skip:** Upstream `Sketch::add_hashed_symbol` calls `mapping.next_index()` before updating `symbols[idx]`, leaving cell `0` unused (`d=1, m=1` fails while `m >= 2` succeeds at +1 cell overhead). Preserved faithfully in `checked_sketch` mode without modifying upstream.
 3. **`whitewum/self-sizing` `internal/plain` module scope:** Upstream exposes `Plain IBLT` under `internal/plain`; `fetch_and_build_competitors.sh` builds the Go adapter inside an isolated staging copy under `$OCELOT_COMPETITORS_DIR/build/go_self_sizing` using `-mod=vendor`, leaving `$OCELOT_COMPETITORS_DIR/vendor/self_sizing` clean.
 4. **Native field widths:** `minisketch` (`32`/`64`-bit), `bulksketch` (`64`-bit), and `xyz_sketch` (`30`-bit `GF(2^30)`) project wider keys via keyed `SipHash-2-4` with exact reverse-lookup + collision checks over `A union B` and explicitly record `short_id_bits` alongside `key_bytes`.
+
+
+## Rateless Synchronization Benchmark (`bench/sync/bench_ocelot_sync.cpp`)
+
+Build with `-DOCELOT_BUILD_SYNC_SHOOTOUT=ON` to measure `ocelot_sync_*` (`OCSY` 1.0) across the full difference grid (`d = 0 .. 100,000`), key widths (`8 B`, `16 B`, `32 B`), worker counts (`1 .. 8`), and orientation modes (`stateful_borrowed`, `stateful_owned`, `stateless`):
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOCELOT_BUILD_SYNC_SHOOTOUT=ON
+cmake --build build --target bench_ocelot_sync -j
+./build/bench_ocelot_sync --n 1000000 --key-bytes 8 --threads 8 --output /tmp/ocelot_sync.jsonl
+python3 -B bench/scripts/validate_sync_results.py /tmp/ocelot_sync.jsonl
+```
+
+Every `ocelot_sync_v1` JSONL record reports transmitted datagram bytes, consumed payload bytes, final-frame padding bits, and separated memory budgets (`dec_engine_bytes`, `dec_index_bytes`, `enc_workspace_bytes`, `enc_mt_scratch_bytes`, and `dec_mt_scratch_bytes`).

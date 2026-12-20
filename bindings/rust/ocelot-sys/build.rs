@@ -26,6 +26,15 @@ const X86_SIMD_TUS: &[SimdTu] = &[
         ],
     },
     SimdTu {
+        rel_path: "src/kernels/ocelot_sync_ssse3.cpp",
+        define: "OCELOT_HAS_SYNC_SSSE3=1",
+        flags: &[
+            "-mssse3", "-mno-pclmul", "-mno-aes", "-mno-sse4.1", "-mno-sse4.2",
+            "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni",
+            "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-popcnt",
+        ],
+    },
+    SimdTu {
         rel_path: "src/kernels/ocelot_kernels_avx2.cpp",
         define: "OCELOT_HAS_KERNEL_AVX2=1",
         flags: &[
@@ -184,11 +193,18 @@ fn main() {
         "src/core/ocelot_core_internal.hpp",
         "src/core/ocelot_gf64.hpp",
         "src/core/ocelot_sampler.hpp",
-        "src/internal/ocelot_v2_tables.hpp",
-        "src/kernels/ocelot_v2_generic_impl.hpp",
-        "src/kernels/ocelot_v2_avx512_bw_impl.hpp",
-        "src/kernels/ocelot_v2_avx512_gfni_impl.hpp",
-        "src/core/ocelot_v2_internal.hpp",
+        "src/internal/ocelot_sync_tables.hpp",
+        "src/internal/ocelot_sync_kernels.hpp",
+        "src/internal/ocelot_sync_prp.hpp",
+        "src/internal/ocelot_sync_arena.hpp",
+        "src/internal/ocelot_sync_wire.hpp",
+        "src/internal/ocelot_sync_plane1.hpp",
+        "src/internal/ocelot_sync_plane2.hpp",
+        "src/internal/ocelot_sync_internal.hpp",
+        "src/kernels/ocelot_sync_aes_impl.hpp",
+        "src/kernels/ocelot_sync_gf48_impl.hpp",
+        "src/kernels/ocelot_sync_m4ri_impl.hpp",
+        "src/kernels/ocelot_sync_generic_impl.hpp",
     ];
     for hdr in tracked_headers {
         println!("cargo:rerun-if-changed={}", repo_root.join(hdr).display());
@@ -239,9 +255,16 @@ fn main() {
         "src/core/ocelot_slab_builder.cpp",
         "src/core/ocelot_peel_decoder.cpp",
         "src/core/ocelot_pinsketch.cpp",
-        "src/core/ocelot_v2_sr_irs.cpp",
-        "src/core/ocelot_v2_slpb8.cpp",
-        "src/core/ocelot_v2_t3_t5.cpp",
+        "src/core/ocelot_sync_prp.cpp",
+        "src/core/ocelot_sync_arena.cpp",
+        "src/core/ocelot_sync_ingest.cpp",
+        "src/core/ocelot_sync_wire.cpp",
+        "src/core/ocelot_sync_bch.cpp",
+        "src/core/ocelot_sync_plane1.cpp",
+        "src/core/ocelot_sync_plane2.cpp",
+        "src/core/ocelot_sync_m4ri.cpp",
+        "src/core/ocelot_sync_commit.cpp",
+        "src/core/ocelot_sync_api.cpp",
         "src/kernels/ocelot_kernels_scalar.cpp",
     ];
 

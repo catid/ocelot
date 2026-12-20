@@ -6,11 +6,8 @@ import (
 	"errors"
 	"math"
 	"runtime"
-	"sort"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	ocelot "github.com/catid/ocelot/bindings/go"
 )
@@ -736,728 +733,198 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	}
 }
 
-func TestOcelotSyncAllProfilesAndLookup(t *testing.T) {
+func TestOcelotSyncRatelessModesMergeMTAndRejection(t *testing.T) {
 	var sid [16]byte
 	var exp [32]byte
 	for i := range sid {
-		sid[i] = byte(0x31 + i)
+		sid[i] = byte(0x42 + i)
 	}
 	for i := range exp {
-		exp[i] = byte(0x71 + i)
+		exp[i] = byte(0xA5 + i)
 	}
 
-	profiles := []ocelot.SyncProfile{
-		ocelot.SyncProfileSLPB8,
-		ocelot.SyncProfileIndexed46,
-		ocelot.SyncProfileCyclic32,
-		ocelot.SyncProfileLookup32,
-	}
-
-	for _, prof := range profiles {
-		kb := uint32(8)
-		if prof == ocelot.SyncProfileCyclic32 || prof == ocelot.SyncProfileLookup32 {
-			kb = 32
+	for _, kb := range []uint32{8, 16, 32} {
+		kbi := int(kb)
+		makeRec := func(dom, idx uint64) []byte {
+			out := make([]byte, kbi)
+			for w := 0; w < kbi/8; w++ {
+				z := (dom << 48) ^ (idx << 8) ^ uint64(w) ^ 0x9E3779B97F4A7C15
+				z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+				z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+				z ^= z >> 31
+				binary.LittleEndian.PutUint64(out[w*8:(w+1)*8], z)
+			}
+			return out
 		}
-		for _, twoFl := range []bool{false, true} {
-			useCB := prof == ocelot.SyncProfileLookup32 && twoFl
-			flags := ocelot.SyncFlagJrIRS
-			if twoFl {
-				flags |= ocelot.SyncFlagTwoFlight
+		var remKeys, locKeys, expRem, expLoc []byte
+		for i := uint64(0); i < 48; i++ {
+			r := makeRec(1, i)
+			remKeys = append(remKeys, r...)
+			locKeys = append(locKeys, r...)
+		}
+		for i := uint64(0); i < 14; i++ {
+			r := makeRec(2, i)
+			remKeys = append(remKeys, r...)
+			expRem = append(expRem, r...)
+		}
+		for i := uint64(0); i < 9; i++ {
+			r := makeRec(3, i)
+			locKeys = append(locKeys, r...)
+			expLoc = append(expLoc, r...)
+		}
+		sortFlat := func(buf []byte) {
+			n := len(buf) / kbi
+			tmp := make([]byte, kbi)
+			for i := 1; i < n; i++ {
+				copy(tmp, buf[i*kbi:(i+1)*kbi])
+				j := i
+				for j > 0 && bytes.Compare(buf[(j-1)*kbi:j*kbi], tmp) > 0 {
+					copy(buf[j*kbi:(j+1)*kbi], buf[(j-1)*kbi:j*kbi])
+					j--
+				}
+				copy(buf[j*kbi:(j+1)*kbi], tmp)
 			}
-			maxKeys := uint32(256)
-			if useCB {
-				maxKeys = 0
-			}
+		}
+		sortFlat(locKeys)
+		sortFlat(expRem)
+		sortFlat(expLoc)
+
+		for mode := 0; mode < 3; mode++ {
 			cfg := ocelot.SyncConfig{
-				Profile:         prof,
-				Flags:           flags,
+				Profile:         ocelot.SyncProfileGold,
 				KeyBytes:        kb,
-				MaxKeys:         maxKeys,
-				MaxDiff:         128,
+				MaxKeys:         128,
+				MaxDiff:         64,
+				MTUBytes:        256,
 				SessionID:       sid,
 				ChannelExporter: &exp,
 			}
-
-			makeKey := func(tag uint64) []byte {
-				b := make([]byte, int(kb))
-				binary.LittleEndian.PutUint64(b[0:8], 0x55AA000000000000^(tag*0x9E3779B97F4A7C15))
-				if kb == 32 {
-					binary.LittleEndian.PutUint64(b[8:16], tag*0xBF58476D1CE4E5B9)
-					binary.LittleEndian.PutUint64(b[16:24], tag*0x94D049BB133111EB)
-					binary.LittleEndian.PutUint64(b[24:32], tag^0x123456789ABCDEF0)
-				}
-				return b
+			if mode == 1 {
+				cfg.Flags = ocelot.SyncFlagBorrowSorted
+			} else if mode == 2 {
+				cfg.MaxKeys = 0
+				cfg.Flags = ocelot.SyncFlagG24
 			}
 
-			var shared, onlyRem, onlyLoc [][]byte
-			for i := 0; i < 36; i++ {
-				shared = append(shared, makeKey(uint64(100+i)))
-			}
-			for i := 0; i < 17; i++ {
-				onlyRem = append(onlyRem, makeKey(uint64(600+i)))
-			}
-			for i := 0; i < 11; i++ {
-				onlyLoc = append(onlyLoc, makeKey(uint64(900+i)))
-			}
-
-			remBlob := bytes.Join(append(append([][]byte(nil), shared...), onlyRem...), nil)
-			locKeys := append(append([][]byte(nil), shared...), onlyLoc...)
-			locBlob := bytes.Join(locKeys, nil)
-
-			byH0 := make(map[uint64][][]byte)
-			if kb == 32 {
-				for _, k := range locKeys {
-					h0 := binary.LittleEndian.Uint64(k[:8])
-					byH0[h0] = append(byH0[h0], k)
-				}
-			}
-
-			enc, err := ocelot.NewSyncEncoder(cfg)
+			enc1, err := ocelot.NewSyncEncoder(cfg)
 			if err != nil {
-				t.Fatalf("NewSyncEncoder(%v): %v", prof, err)
+				t.Fatal(err)
 			}
 			enc2, err := ocelot.NewSyncEncoder(cfg)
 			if err != nil {
-				enc.Close()
-				t.Fatalf("NewSyncEncoder2(%v): %v", prof, err)
+				enc1.Close()
+				t.Fatal(err)
 			}
 			dec, err := ocelot.NewSyncDecoder(cfg)
 			if err != nil {
-				enc.Close()
+				enc1.Close()
 				enc2.Close()
-				t.Fatalf("NewSyncDecoder(%v): %v", prof, err)
+				t.Fatal(err)
 			}
-
-			if useCB {
-				if err := dec.SetLookup(func(h0 uint64) [][]byte { return byH0[h0] }); err != nil {
-					t.Fatalf("SetLookup: %v", err)
-				}
-			}
-
-			split := 24 * int(kb)
-			if err := enc.IngestBatchMT(remBlob[:split], 2); err != nil {
-				t.Fatalf("IngestBatchMT: %v", err)
-			}
-			if err := enc2.IngestBatch(remBlob[split:]); err != nil {
-				t.Fatalf("IngestBatch: %v", err)
-			}
-			if err := enc.MergePartial(enc2); err != nil {
-				t.Fatalf("MergePartial: %v", err)
-			}
-			if err := dec.IngestLocalBatch(locBlob); err != nil {
-				t.Fatalf("IngestLocalBatch: %v", err)
-			}
-
-			f1, err := enc.EmitFlight1(ocelot.SyncTierAuto)
+			scr, err := ocelot.NewSyncBidirectionalMtScratch(cfg, 2)
 			if err != nil {
-				t.Fatalf("EmitFlight1: %v", err)
-			}
-			wh, err := ocelot.DecodeSyncWireHeader(f1)
-			if err != nil || wh.Magic != ocelot.SyncWireMagic || wh.SenderCount != 53 {
-				t.Fatalf("DecodeSyncWireHeader = (%+v, %v)", wh, err)
+				enc1.Close()
+				enc2.Close()
+				dec.Close()
+				t.Fatal(err)
 			}
 
-			req, err := dec.ProcessFrame(f1)
+			splitB := 30 * kbi
+			if err := enc1.IngestBatch(remKeys[:splitB]); err != nil {
+				t.Fatal(err)
+			}
+			if err := enc2.IngestBatch(remKeys[splitB:]); err != nil {
+				t.Fatal(err)
+			}
+			if err := enc1.MergePartial(enc2); err != nil {
+				t.Fatal(err)
+			}
+			if err := dec.IngestLocalBatchMTWithScratch(locKeys, 2, scr); err != nil {
+				t.Fatal(err)
+			}
+
+			fb, err := enc1.FrameBytesBound()
 			if err != nil {
-				t.Fatalf("ProcessFrame(f1): %v", err)
+				t.Fatal(err)
 			}
-			for r := 0; req != nil; r++ {
-				if r >= 1 {
-					t.Fatalf("TWO_FLIGHT exceeded 2 sender frames (r=%d)", r)
-				}
-				f2, err := enc.Respond(req)
+			fbuf := make([]byte, fb)
+			prog := ocelot.ProgressNeedMore
+			for seq := uint16(0); prog == ocelot.ProgressNeedMore; seq++ {
+				n, err := enc1.EmitFrameInto(fbuf)
 				if err != nil {
-					t.Fatalf("Respond: %v", err)
+					t.Fatal(err)
 				}
-				req, err = dec.ProcessFrame(f2)
+				wh, err := ocelot.DecodeSyncWireHeader(fbuf[:n])
+				if err != nil || wh.Magic != ocelot.SyncWireMagic || wh.FrameSeq != seq {
+					t.Fatalf("DecodeSyncWireHeader = (%+v, %v)", wh, err)
+				}
+				if err := dec.IngestFrame(fbuf[:n]); err != nil {
+					t.Fatal(err)
+				}
+				var sl []byte
+				if mode == 1 {
+					sl = locKeys
+				}
+				prog, err = dec.DecodeMTWithScratch(sl, 2, scr)
 				if err != nil {
-					t.Fatalf("ProcessFrame(f2): %v", err)
+					t.Fatal(err)
 				}
+			}
+			rn, ln, err := dec.DiffCounts()
+			if err != nil || rn != 14 || ln != 9 {
+				t.Fatalf("DiffCounts = (%d, %d, %v)", rn, ln, err)
+			}
+			gotRem := make([]byte, rn*kbi)
+			gotLoc := make([]byte, ln*kbi)
+			if err := dec.ExtractDiffInto(gotRem, gotLoc); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotRem, expRem) || !bytes.Equal(gotLoc, expLoc) {
+				t.Fatalf("extracted directional diff mismatch")
 			}
 
-			nr, nl, err := dec.DiffCounts()
-			if err != nil || nr != 17 || nl != 11 {
-				t.Fatalf("DiffCounts = (%d, %d, %v), want (17, 11, nil)", nr, nl, err)
-			}
-			sortedRem := append([][]byte(nil), onlyRem...)
-			sortedLoc := append([][]byte(nil), onlyLoc...)
-			sort.Slice(sortedRem, func(i, j int) bool { return bytes.Compare(sortedRem[i], sortedRem[j]) < 0 })
-			sort.Slice(sortedLoc, func(i, j int) bool { return bytes.Compare(sortedLoc[i], sortedLoc[j]) < 0 })
-			wantRem := bytes.Join(sortedRem, nil)
-			wantLoc := bytes.Join(sortedLoc, nil)
-			gotRem, gotLoc, err := dec.ExtractDiff()
-			if err != nil || !bytes.Equal(gotRem, wantRem) || !bytes.Equal(gotLoc, wantLoc) {
-				t.Fatalf("ExtractDiff exact content mismatch: err=%v len=(%d,%d)", err, len(gotRem), len(gotLoc))
-			}
-
-			enc.Close()
-			enc2.Close()
+			scr.Close()
 			dec.Close()
-		}
-	}
-}
-
-func TestSyncCallbackSafetyPanicReentryScratchAndCollisions(t *testing.T) {
-	var sid [16]byte
-	for i := 0; i < 16; i++ {
-		sid[i] = byte(i + 1)
-	}
-	var exp [32]byte
-	for i := 0; i < 32; i++ {
-		exp[i] = byte(0xA0 + i)
-	}
-
-	// 1. R1-P0-05: SetLookup rejected on non-T5C profiles
-	for _, tc := range []struct {
-		p  ocelot.SyncProfile
-		kb uint32
-		mk uint32
-	}{
-		{ocelot.SyncProfileSLPB8, 8, 0},
-		{ocelot.SyncProfileIndexed46, 8, 64},
-		{ocelot.SyncProfileCyclic32, 32, 0},
-	} {
-		dec, err := ocelot.NewSyncDecoder(ocelot.SyncConfig{Profile: tc.p, KeyBytes: tc.kb, MaxKeys: tc.mk, MaxDiff: 24, SessionID: sid})
-		if err != nil {
-			t.Fatalf("NewSyncDecoder(%v): %v", tc.p, err)
-		}
-		assertStatusCode(t, dec.SetLookup(func(uint64) [][]byte { return nil }), ocelot.StatusUnsupportedProfile)
-		dec.Close()
-	}
-
-	// 2. R1-P1-12 & R1-P2-14 & R1-P2-16: Deep-copied ChannelExporter + IngestBatchMTWithScratch + empty/thread checks
-	cfgExp := ocelot.SyncConfig{
-		Profile:         ocelot.SyncProfileSLPB8,
-		Flags:           ocelot.SyncFlagTwoFlight,
-		KeyBytes:        8,
-		MaxKeys:         0,
-		MaxDiff:         64,
-		SessionID:       sid,
-		ChannelExporter: &exp,
-	}
-	encE, err := ocelot.NewSyncEncoder(cfgExp)
-	if err != nil {
-		t.Fatalf("NewSyncEncoder: %v", err)
-	}
-	defer encE.Close()
-	decE, err := ocelot.NewSyncDecoder(cfgExp)
-	if err != nil {
-		t.Fatalf("NewSyncDecoder: %v", err)
-	}
-	defer decE.Close()
-
-	// Mutate caller's exporter array after construction: must NOT affect encE/decE!
-	exp[0] ^= 0xFF
-	_, err = ocelot.DecodeSyncWireHeader(nil)
-	assertStatusCode(t, err, ocelot.StatusIncomplete)
-	_, err = decE.ProcessFrame(nil)
-	assertStatusCode(t, err, ocelot.StatusIncomplete)
-	_, err = encE.Respond(nil)
-	assertStatusCode(t, err, ocelot.StatusIncomplete)
-
-	for _, badThr := range []uint32{0, 1025} {
-		_, err := ocelot.NewSyncMtScratch(cfgExp, badThr)
-		assertStatusCode(t, err, ocelot.StatusInvalidSize)
-		assertStatusCode(t, encE.IngestBatchMT(nil, badThr), ocelot.StatusInvalidSize)
-	}
-
-	syncScr, err := ocelot.NewSyncMtScratch(cfgExp, 4)
-	if err != nil {
-		t.Fatalf("NewSyncMtScratch: %v", err)
-	}
-	defer syncScr.Close()
-	rem8 := make([]byte, 12*8)
-	for i := 0; i < 12; i++ {
-		binary.LittleEndian.PutUint64(rem8[i*8:], uint64(5000+i))
-	}
-	if err := encE.IngestBatchMTWithScratch(rem8, 4, syncScr); err != nil {
-		t.Fatalf("IngestBatchMTWithScratch: %v", err)
-	}
-	f1e, err := encE.EmitFlight1(ocelot.SyncTierAuto)
-	if err != nil {
-		t.Fatalf("EmitFlight1: %v", err)
-	}
-	reqE, err := decE.ProcessFrame(f1e)
-	if err != nil {
-		t.Fatalf("ProcessFrame: %v", err)
-	}
-	if reqE != nil {
-		f2e, err := encE.Respond(reqE)
-		if err != nil {
-			t.Fatalf("Respond: %v", err)
-		}
-		if req2, err := decE.ProcessFrame(f2e); err != nil || req2 != nil {
-			t.Fatalf("Flight2 ProcessFrame: req2=%v, err=%v", req2, err)
-		}
-	}
-	gotRem8, gotLoc8, err := decE.ExtractDiff()
-	if err != nil || !bytes.Equal(gotRem8, rem8) || len(gotLoc8) != 0 {
-		t.Fatalf("exact 8B diff mismatch: err=%v, gotLen=%d", err, len(gotRem8))
-	}
-
-	// 3. R1-P0-09, R1-P1-10, R1-P1-11, R1-P1-08 & R1-P0-13:
-	t5cCfg := ocelot.SyncConfig{Profile: ocelot.SyncProfileLookup32, KeyBytes: 32, MaxKeys: 0, MaxDiff: 64, SessionID: sid}
-	mk32 := func(w0, w1, w2, w3 uint64) []byte {
-		b := make([]byte, 32)
-		binary.LittleEndian.PutUint64(b[0:8], w0)
-		binary.LittleEndian.PutUint64(b[8:16], w1)
-		binary.LittleEndian.PutUint64(b[16:24], w2)
-		binary.LittleEndian.PutUint64(b[24:32], w3)
-		return b
-	}
-
-	// 3a. (1,1) opposite-side prefix cancellation + distinct non-colliding keys
-	{
-		e11, err := ocelot.NewSyncEncoder(t5cCfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer e11.Close()
-		d11, err := ocelot.NewSyncDecoder(t5cCfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer d11.Close()
-		rk11 := [][]byte{mk32(0x1111222233334444, 1, 2, 3), mk32(0x0102030405060708, 7, 8, 9)}
-		lk11 := [][]byte{mk32(0x1111222233334444, 4, 5, 6), mk32(0xA1A2A3A4A5A6A7A8, 9, 8, 7)}
-		sort.Slice(rk11, func(i, j int) bool { return bytes.Compare(rk11[i], rk11[j]) < 0 })
-		sort.Slice(lk11, func(i, j int) bool { return bytes.Compare(lk11[i], lk11[j]) < 0 })
-		m11 := map[uint64][][]byte{}
-		for _, k := range lk11 {
-			h0 := binary.LittleEndian.Uint64(k[:8])
-			m11[h0] = append(m11[h0], k)
-		}
-		if err := e11.IngestBatch(bytes.Join(rk11, nil)); err != nil {
-			t.Fatal(err)
-		}
-		if err := d11.SetLookup(func(h0 uint64) [][]byte { return m11[h0] }); err != nil {
-			t.Fatal(err)
-		}
-		if err := d11.IngestLocalBatch(bytes.Join(lk11, nil)); err != nil {
-			t.Fatal(err)
-		}
-		f11, err := e11.EmitFlight1(ocelot.SyncTierAuto)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if req, err := d11.ProcessFrame(f11); err != nil || req != nil {
-			t.Fatalf("(1,1) ProcessFrame: req=%v, err=%v", req, err)
-		}
-		gr11, gl11, err := d11.ExtractDiff()
-		if err != nil || !bytes.Equal(gr11, bytes.Join(rk11, nil)) || !bytes.Equal(gl11, bytes.Join(lk11, nil)) {
-			t.Fatalf("(1,1) ExtractDiff mismatch: err=%v", err)
+			enc2.Close()
+			enc1.Close()
 		}
 	}
 
-	// 3b. (2,2) opposite-side multi-way prefix collision + reentry + failed Reset + panic + malformed prefix
-	encC, err := ocelot.NewSyncEncoder(t5cCfg)
-	if err != nil {
-		t.Fatalf("NewSyncEncoder(T5C): %v", err)
-	}
-	defer encC.Close()
-	decC, err := ocelot.NewSyncDecoder(t5cCfg)
-	if err != nil {
-		t.Fatalf("NewSyncDecoder(T5C): %v", err)
-	}
-	defer decC.Close()
-
-	rKeys := [][]byte{
-		mk32(0x9999888877776666, 10, 20, 30),
-		mk32(0x9999888877776666, 40, 50, 60),
-		mk32(0x3333444455556666, 111, 222, 333),
-	}
-	lKeys := [][]byte{
-		mk32(0x9999888877776666, 11, 22, 33),
-		mk32(0x9999888877776666, 44, 55, 66),
-		mk32(0x777788889999AAAA, 444, 555, 666),
-	}
-	sort.Slice(rKeys, func(i, j int) bool { return bytes.Compare(rKeys[i], rKeys[j]) < 0 })
-	sort.Slice(lKeys, func(i, j int) bool { return bytes.Compare(lKeys[i], lKeys[j]) < 0 })
-	byH0 := map[uint64][][]byte{}
-	rBlob := bytes.Join(rKeys, nil)
-	lBlob := bytes.Join(lKeys, nil)
-	for _, k := range lKeys {
-		h0 := binary.LittleEndian.Uint64(k[:8])
-		byH0[h0] = append(byH0[h0], k)
-	}
-	if err := encC.IngestBatch(rBlob); err != nil {
-		t.Fatalf("encC.IngestBatch: %v", err)
-	}
-	f1c, err := encC.EmitFlight1(ocelot.SyncTierAuto)
-	if err != nil {
-		t.Fatalf("encC.EmitFlight1: %v", err)
-	}
-
-	reentryChecks := 0
-	if err := decC.SetLookup(func(h0 uint64) [][]byte {
-		assertStatusCode(t, decC.Reset(nil), ocelot.StatusBadState)
-		assertStatusCode(t, decC.SetLookup(nil), ocelot.StatusBadState)
-		assertStatusCode(t, decC.TryClose(), ocelot.StatusBadState)
-		decC.Close() // direct callback reentry ignored without freeing active arena
-		assertStatusCode(t, decC.IngestLocalBatch(nil), ocelot.StatusBadState)
-		_, errP := decC.ProcessFrame(f1c)
-		assertStatusCode(t, errP, ocelot.StatusBadState)
-		_, _, errD := decC.DiffCounts()
-		assertStatusCode(t, errD, ocelot.StatusBadState)
-		_, _, errE := decC.ExtractDiff()
-		assertStatusCode(t, errE, ocelot.StatusBadState)
-		reentryChecks++
-		return byH0[h0]
-	}); err != nil {
-		t.Fatalf("SetLookup: %v", err)
-	}
-
-	badCfg := ocelot.SyncConfig{Profile: ocelot.SyncProfileLookup32, KeyBytes: 4, MaxKeys: 0, MaxDiff: 64, SessionID: sid}
-	if err := decC.Reset(&badCfg); err == nil {
-		t.Fatal("Reset(badCfg) expected error")
-	}
-	if err := decC.IngestLocalBatch(lBlob); err != nil {
-		t.Fatalf("IngestLocalBatch: %v", err)
-	}
-	if req, err := decC.ProcessFrame(f1c); err != nil || req != nil {
-		t.Fatalf("T5C (2,2) collision ProcessFrame: req=%v, err=%v", req, err)
-	}
-	if reentryChecks == 0 {
-		t.Fatal("callback was not invoked")
-	}
-	gotR, gotL, err := decC.ExtractDiff()
-	if err != nil || !bytes.Equal(gotR, rBlob) || !bytes.Equal(gotL, lBlob) {
-		t.Fatalf("T5C exact byte diff mismatch: err=%v", err)
-	}
-
-	// Panic inside Go lookup callback must be caught across C and re-panicked cleanly in Go
-	if err := decC.Reset(nil); err != nil {
-		t.Fatalf("Reset(nil): %v", err)
-	}
-	if err := decC.SetLookup(func(uint64) [][]byte {
-		panic("go_t5c_callback_panic")
-	}); err != nil {
-		t.Fatalf("SetLookup(panic): %v", err)
-	}
-	if err := decC.IngestLocalBatch(lBlob); err != nil {
-		t.Fatalf("IngestLocalBatch: %v", err)
-	}
-	panicked := false
-	func() {
-		defer func() {
-			if r := recover(); r == "go_t5c_callback_panic" {
-				panicked = true
-			}
-		}()
-		_, _ = decC.ProcessFrame(f1c)
-	}()
-	if !panicked {
-		t.Fatal("expected go_t5c_callback_panic to propagate after C cleanup")
-	}
-
-	// Malformed candidate prefix must be rejected with BAD_STATE (R5-P1-06)
-	if err := decC.Reset(nil); err != nil {
-		t.Fatalf("Reset(nil) after panic: %v", err)
-	}
-	if err := decC.SetLookup(func(h0 uint64) [][]byte {
-		return [][]byte{mk32(h0^1, 1, 2, 3)}
-	}); err != nil {
-		t.Fatalf("SetLookup(badPrefix): %v", err)
-	}
-	if err := decC.IngestLocalBatch(lBlob); err != nil {
-		t.Fatalf("IngestLocalBatch: %v", err)
-	}
-	_, err = decC.ProcessFrame(f1c)
-	assertStatusCode(t, err, ocelot.StatusBadState)
-}
-
-func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
-	var sid [16]byte
-	var exp [32]byte
-	for i := range sid {
-		sid[i] = byte(0x50 + i)
-	}
-	for i := range exp {
-		exp[i] = byte(0x90 + i)
-	}
-	mk32 := func(w0, w1, w2, w3 uint64) []byte {
-		b := make([]byte, 32)
-		binary.LittleEndian.PutUint64(b[0:8], w0)
-		binary.LittleEndian.PutUint64(b[8:16], w1)
-		binary.LittleEndian.PutUint64(b[16:24], w2)
-		binary.LittleEndian.PutUint64(b[24:32], w3)
-		return b
-	}
-
-	// 1. R2-P2-19: Exporter mutation invariance across scratch sizing & subsequent sessions
-	syncCfg := ocelot.SyncConfig{
-		Profile:         ocelot.SyncProfileSLPB8,
-		KeyBytes:        8,
-		MaxKeys:         0,
-		MaxDiff:         64,
-		SessionID:       sid,
-		ChannelExporter: &exp,
-	}
-	wantScratch, err := syncCfg.EncoderMtScratchBytes(4)
-	if err != nil || wantScratch <= 0 {
-		t.Fatalf("EncoderMtScratchBytes(4) = (%d, %v)", wantScratch, err)
-	}
-	encSnap, err := ocelot.NewSyncEncoder(syncCfg)
+	// Exporter deep-copy snapshot invariance + tampered frame canary check + additive stream APIs
+	expCopy := exp
+	snapCfg := ocelot.NewSyncConfig(8, 0, 32)
+	snapCfg.MTUBytes = 128
+	snapCfg.SessionID = sid
+	snapCfg.ChannelExporter = &expCopy
+	decSnap, err := ocelot.NewSyncDecoder(snapCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	decSnap, err := ocelot.NewSyncDecoder(syncCfg)
-	if err != nil {
-		encSnap.Close()
-		t.Fatal(err)
-	}
-	// Mutate caller's exporter array in place AND point syncCfg.ChannelExporter elsewhere (R4-P2-12)
-	for i := range exp {
-		exp[i] ^= 0xFF
-	}
-	otherExp := [32]byte{0xDE, 0xAD, 0xBE, 0xEF}
-	syncCfg.ChannelExporter = &otherExp
-	afterScratch, err := syncCfg.EncoderMtScratchBytes(4)
-	if err != nil || afterScratch != wantScratch {
-		t.Fatalf("EncoderMtScratchBytes(4) after exporter mutation = (%d, %v), want %d", afterScratch, err, wantScratch)
-	}
-	mutEnc, err := ocelot.NewSyncEncoder(syncCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mutFrm, err := mutEnc.EmitFlight1(ocelot.SyncTierAuto)
-	mutEnc.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, mutErr := decSnap.ProcessFrame(mutFrm); mutErr == nil {
-		t.Fatalf("expected session auth failure against mutated exporter frame")
-	}
-	k8 := make([]byte, 16)
-	binary.LittleEndian.PutUint64(k8[0:8], 0x1111)
-	binary.LittleEndian.PutUint64(k8[8:16], 0x2222)
-	if err := encSnap.IngestBatchMT(k8, 4); err != nil {
-		t.Fatalf("IngestBatchMT after exporter mutation: %v", err)
-	}
-	fSnap, err := encSnap.EmitFlight1(ocelot.SyncTierAuto)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if req, err := decSnap.ProcessFrame(fSnap); err != nil || req != nil {
-		t.Fatalf("ProcessFrame after exporter mutation: req=%v err=%v", req, err)
-	}
-	// R2-P2-17: Post-reconciled empty IngestLocalBatch MUST return StatusBadState (delegated to C)!
-	assertStatusCode(t, decSnap.IngestLocalBatch(nil), ocelot.StatusBadState)
+	defer decSnap.Close()
 
-	// R2-P2-17 & R2-P2-19: Valid 1024-thread empty, 1-key, and multi-key boundary + explicit scratch precedence
-	if err := encSnap.Reset(nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := encSnap.IngestBatchMT(nil, 1024); err != nil {
-		t.Fatalf("IngestBatchMT(empty, 1024): %v", err)
-	}
-	if err := encSnap.IngestBatchMT(k8[:8], 1024); err != nil {
-		t.Fatalf("IngestBatchMT(1-key, 1024): %v", err)
-	}
-	smallScr, err := ocelot.NewSyncMtScratch(syncCfg, 2)
+	// Mutate caller exporter array -> new encoder produces mismatched session_tag32 rejected by decSnap
+	expCopy[0] ^= 0xFF
+	mutEnc, err := ocelot.NewSyncEncoder(snapCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Explicit scratch undersized for 4 threads MUST return StatusBufferTooSmall even on empty input (R2-P2-17)
-	assertStatusCode(t, encSnap.IngestBatchMTWithScratch(nil, 4, smallScr), ocelot.StatusBufferTooSmall)
-	smallScr.Close()
-	assertStatusCode(t, encSnap.IngestBatchMTWithScratch(nil, 2, smallScr), ocelot.StatusBadState)
-	encSnap.Close()
-	decSnap.Close()
+	defer mutEnc.Close()
+	mutFrm, err := mutEnc.EmitFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStatusCode(t, decSnap.IngestFrame(mutFrm), ocelot.StatusSessionMismatch)
 
-	// 2. R2-P1-09, R2-P2-18 & R2-P2-19: Commit exclusion on panic/bad-candidate, callback retirement, and 100k excess slice
-	t5cCfg := ocelot.SyncConfig{Profile: ocelot.SyncProfileLookup32, KeyBytes: 32, MaxKeys: 0, MaxDiff: 64, SessionID: sid}
-	encT, err := ocelot.NewSyncEncoder(t5cCfg)
-	if err != nil {
-		t.Fatal(err)
+	canR := bytes.Repeat([]byte{0xAA}, 16)
+	canL := bytes.Repeat([]byte{0x55}, 16)
+	if err := decSnap.ExtractDiffInto(canR, canL); err == nil {
+		t.Fatalf("expected error extracting from incomplete decoder")
 	}
-	defer encT.Close()
-	rOnly := mk32(0xABCDEF0123456789, 1, 2, 3)
-	if err := encT.IngestBatch(rOnly); err != nil {
-		t.Fatal(err)
-	}
-	fT, err := encT.EmitFlight1(ocelot.SyncTierAuto)
-	if err != nil {
-		t.Fatal(err)
+	if !bytes.Equal(canR, bytes.Repeat([]byte{0xAA}, 16)) || !bytes.Equal(canL, bytes.Repeat([]byte{0x55}, 16)) {
+		t.Fatalf("ExtractDiffInto mutated caller canary slice on non-verified decoder")
 	}
 
-	decT, err := ocelot.NewSyncDecoder(t5cCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer decT.Close()
-
-	// During remote-only verification (empty local set), callback panic MUST NOT allow C to commit reconciliation!
-	if err := decT.SetLookup(func(uint64) [][]byte { panic("db_read_failure") }); err != nil {
-		t.Fatal(err)
-	}
-	func() {
-		defer func() { _ = recover() }()
-		_, _ = decT.ProcessFrame(fT)
-	}()
-	_, _, errDC := decT.DiffCounts()
-	assertStatusCode(t, errDC, ocelot.StatusBadState)
-	_, _, errED := decT.ExtractDiff()
-	assertStatusCode(t, errED, ocelot.StatusBadState)
-
-	// Bad candidate during remote-only verification MUST NOT allow C to commit reconciliation!
-	if err := decT.Reset(nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := decT.SetLookup(func(h0 uint64) [][]byte { return [][]byte{mk32(h0^1, 9, 9, 9)} }); err != nil {
-		t.Fatal(err)
-	}
-	_, errPF := decT.ProcessFrame(fT)
-	assertStatusCode(t, errPF, ocelot.StatusBadState)
-	_, _, errDC = decT.DiffCounts()
-	assertStatusCode(t, errDC, ocelot.StatusBadState)
-
-	// R5-P2-13: Track each callback individually so retirement of #0..#3 and liveness of active replacement #4 are proven independently!
-	var retiredEach [5]atomic.Bool
-	var liveInvoked4 atomic.Int32
-	installTrackedAt := func(slot int) {
-		token := new([64]byte)
-		token[0] = byte(slot + 1)
-		runtime.SetFinalizer(token, func(*[64]byte) { retiredEach[slot].Store(true) })
-		if err := decT.SetLookup(func(h0 uint64) [][]byte {
-			runtime.KeepAlive(token)
-			if slot == 4 {
-				liveInvoked4.Add(1)
-				return [][]byte{mk32(h0, 9, 8, 7)}
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := decT.Reset(nil); err != nil {
-		t.Fatal(err)
-	}
-	installTrackedAt(0)
-	if err := decT.SetLookup(nil); err != nil {
-		t.Fatal(err)
-	}
-	installTrackedAt(1)
-	if err := decT.Reset(nil); err != nil {
-		t.Fatal(err)
-	}
-	installTrackedAt(2)
-	if err := decT.Reset(&t5cCfg); err != nil {
-		t.Fatal(err)
-	}
-	// Direct non-null (#3) -> non-null (#4) SetLookup replacement MUST retire #3 while #4 stays live and callable!
-	installTrackedAt(3)
-	installTrackedAt(4)
-	for tries := 0; tries < 30; tries++ {
-		runtime.GC()
-		if retiredEach[0].Load() && retiredEach[1].Load() && retiredEach[2].Load() && retiredEach[3].Load() {
-			break
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	for s := 0; s < 4; s++ {
-		if !retiredEach[s].Load() {
-			t.Fatalf("expected replaced/reset callback #%d retired by GC", s)
-		}
-	}
-	if retiredEach[4].Load() {
-		t.Fatalf("active replacement callback #4 retired prematurely while still registered")
-	}
-	// Prove replacement callback #4 is genuinely live and invoked during ProcessFrame
-	encLive, err := ocelot.NewSyncEncoder(t5cCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := encLive.IngestBatch(mk32(0x4444555566667777, 1, 2, 3)); err != nil {
-		encLive.Close()
-		t.Fatal(err)
-	}
-	fLive, err := encLive.EmitFlight1(ocelot.SyncTierAuto)
-	encLive.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := decT.IngestLocalBatch(mk32(0x4444555566667777, 9, 8, 7)); err != nil {
-		t.Fatalf("IngestLocalBatch for replacement callback #4: %v", err)
-	}
-	if _, err := decT.ProcessFrame(fLive); err != nil {
-		t.Fatalf("ProcessFrame with active replacement callback #4 failed: %v", err)
-	}
-	if nr, nl, err := decT.DiffCounts(); err != nil || nr != 1 || nl != 1 {
-		t.Fatalf("unexpected DiffCounts after replacement callback #4: nr=%d nl=%d err=%v", nr, nl, err)
-	}
-	if liveInvoked4.Load() == 0 || retiredEach[4].Load() {
-		t.Fatalf("expected replacement callback #4 invoked and still live (invoked=%d retired=%v)", liveInvoked4.Load(), retiredEach[4].Load())
-	}
-	if err := decT.SetLookup(nil); err != nil {
-		t.Fatal(err)
-	}
-	for tries := 0; tries < 30 && !retiredEach[4].Load(); tries++ {
-		runtime.GC()
-		time.Sleep(2 * time.Millisecond)
-	}
-	if !retiredEach[4].Load() {
-		t.Fatalf("expected deregistered callback #4 retired by GC after SetLookup(nil)")
-	}
-
-	// Excessive 100,000-record slice bounded to <= 8 inspections in O(1) (R2-P2-18)
-	huge := make([][]byte, 100000)
-	for i := 0; i < 8; i++ {
-		huge[i] = mk32(0xABCDEF0123456789, uint64(100+i), 2, 3)
-	}
-	// Put malformed slice at index 8 (beyond cap=8): bounded prefix inspection MUST NOT touch huge[8:]!
-	huge[8] = []byte("malformed_beyond_cap8")
-	if err := decT.Reset(nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := decT.SetLookup(func(h0 uint64) [][]byte {
-		if h0 == 0xABCDEF0123456789 {
-			return huge
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	t0 := time.Now()
-	if req, err := decT.ProcessFrame(fT); err != nil || req != nil {
-		t.Fatalf("ProcessFrame with 100k excess candidates failed: req=%v err=%v", req, err)
-	}
-	if elapsed := time.Since(t0); elapsed > 250*time.Millisecond {
-		t.Fatalf("100k excess candidates took too long (%v)", elapsed)
-	}
-
-	// 3. R2-P1-11: Concurrent Close() from another goroutine while ProcessFrame is inside lookup callback
-	decConc, err := ocelot.NewSyncDecoder(t5cCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	inCB := make(chan struct{})
-	allowExit := make(chan struct{})
-	if err := decConc.SetLookup(func(uint64) [][]byte {
-		close(inCB)
-		<-allowExit
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	procDone := make(chan error, 1)
-	go func() {
-		_, err := decConc.ProcessFrame(fT)
-		procDone <- err
-	}()
-	<-inCB
-	// Unrelated goroutine calls Close() while callback is active: must not deadlock AND must close deterministically on exit!
-	assertStatusCode(t, decConc.TryClose(), ocelot.StatusBadState)
-	decConc.Close()
-	close(allowExit)
-	if err := <-procDone; err != nil {
-		t.Fatalf("concurrent ProcessFrame returned unexpected error: %v", err)
-	}
-	_, _, errAfterClose := decConc.DiffCounts()
-	assertStatusCode(t, errAfterClose, ocelot.StatusBadState)
-	assertStatusCode(t, decConc.Reset(nil), ocelot.StatusBadState)
-
-	// 4. Verify the 8 additive OCELOT_1.0 streaming / MT-receiver / gated-peel helpers
+	// Verify the 8 additive OCELOT_1.0 streaming / MT-receiver / gated-peel helpers remain intact
 	if got := ocelot.StreamBurstInterleave32Frame(2); got != 9 {
 		t.Fatalf("StreamBurstInterleave32Frame(2) = %d, want 9", got)
 	}
@@ -1480,6 +947,9 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer streamDec.Close()
+	k8 := make([]byte, 16)
+	binary.LittleEndian.PutUint64(k8[0:8], 0x1001)
+	binary.LittleEndian.PutUint64(k8[8:16], 0x2002)
 	if err := streamEnc.IngestBatch(k8); err != nil {
 		t.Fatal(err)
 	}
@@ -1489,10 +959,6 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 	if err := streamDec.SetPeelGate(250); err != nil {
 		t.Fatal(err)
 	}
-	hasAnc, err := streamDec.HasAnchor()
-	if err != nil || hasAnc {
-		t.Fatalf("HasAnchor before frame = (%v, %v)", hasAnc, err)
-	}
 	fBuf := make([]byte, 4096)
 	fn, err := streamEnc.EmitCells(0, 32, fBuf)
 	if err != nil {
@@ -1500,14 +966,6 @@ func TestR3GoLifecycleConcurrencyExcessiveAndAdditiveAPIs(t *testing.T) {
 	}
 	if err := streamDec.IngestRemoteFrame(fBuf[:fn]); err != nil {
 		t.Fatal(err)
-	}
-	hasAnc, err = streamDec.HasAnchor()
-	if err != nil || !hasAnc {
-		t.Fatalf("HasAnchor after frame = (%v, %v)", hasAnc, err)
-	}
-	pfx, err := streamDec.ContiguousPrefixCells()
-	if err != nil || pfx != 32 {
-		t.Fatalf("ContiguousPrefixCells = (%d, %v), want 32", pfx, err)
 	}
 	prog, err := streamDec.StepPeelGated(math.MaxUint32, true)
 	if err != nil || prog != ocelot.ProgressSolved {

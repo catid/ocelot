@@ -62,6 +62,8 @@ case "$ARCH" in
   x86_64|amd64)
     try_simd_tu src/kernels/ocelot_kernels_ssse3.cpp OCELOT_HAS_KERNEL_SSSE3 \
       -mssse3 -mpclmul -mno-avx -mno-avx2 -mno-avx512f -mno-aes -mno-gfni -mno-bmi -mno-bmi2
+    try_simd_tu src/kernels/ocelot_sync_ssse3.cpp OCELOT_HAS_SYNC_SSSE3 \
+      -mssse3 -mno-pclmul -mno-aes -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2 -mno-avx512f -mno-gfni -mno-bmi -mno-bmi2 -mno-lzcnt -mno-popcnt
     try_simd_tu src/kernels/ocelot_kernels_avx2.cpp OCELOT_HAS_KERNEL_AVX2 \
       -mavx2 -mpclmul -maes -mbmi -mbmi2 -mlzcnt -mpopcnt -mno-avx512f -mno-gfni -mno-vpclmulqdq -mno-vaes
     try_simd_tu src/kernels/ocelot_kernels_avx2_gfni.cpp OCELOT_HAS_KERNEL_AVX2_GFNI \
@@ -90,9 +92,16 @@ CORE_SOURCES=(
   src/core/ocelot_slab_builder.cpp
   src/core/ocelot_peel_decoder.cpp
   src/core/ocelot_pinsketch.cpp
-  src/core/ocelot_v2_sr_irs.cpp
-  src/core/ocelot_v2_slpb8.cpp
-  src/core/ocelot_v2_t3_t5.cpp
+  src/core/ocelot_sync_prp.cpp
+  src/core/ocelot_sync_arena.cpp
+  src/core/ocelot_sync_ingest.cpp
+  src/core/ocelot_sync_wire.cpp
+  src/core/ocelot_sync_bch.cpp
+  src/core/ocelot_sync_plane1.cpp
+  src/core/ocelot_sync_plane2.cpp
+  src/core/ocelot_sync_m4ri.cpp
+  src/core/ocelot_sync_commit.cpp
+  src/core/ocelot_sync_api.cpp
   src/kernels/ocelot_kernels_scalar.cpp
 )
 

@@ -11,7 +11,7 @@
 
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
-#include "../internal/ocelot_v2_tables.hpp"
+#include "../internal/ocelot_sync_tables.hpp"
 /* Stock GCC <= 12 <avx512fintrin.h>/<emmintrin.h> defines _mm512_undefined_epi32()
  * via self-init `__m512i __Y = __Y;` inside _mm512_rol_epi64 / _mm512_castsi512_si128.
  * Push/pop strictly around <immintrin.h> so 100% of application code remains warning-enforced on GCC <= 12 too (R4-P2-01). */
@@ -1091,7 +1091,9 @@ static inline void tu_gf64_pinsketch_accum_d32(
 #include "ocelot_avx512_ingest_impl.hpp"
 #undef OCELOT_A512_INGEST_INLINE
 
-#include "ocelot_v2_avx512_gfni_impl.hpp"
+#define OCELOT_SYNC_ISA_AVX512_GFNI_VAES 1
+#include "ocelot_sync_generic_impl.hpp"
+#undef OCELOT_SYNC_ISA_AVX512_GFNI_VAES
 
 static constexpr OcelotKernelTable kAvx512GfniVaesKernels = {
     OCELOT_ISA_AVX512_GFNI_VAES,
@@ -1105,10 +1107,12 @@ static constexpr OcelotKernelTable kAvx512GfniVaesKernels = {
     &avx512_gfni_vaes_gf64_mul_scalar_xor_batch,
     &avx512_gfni_vaes_cells_combine_homomorphic,
     &tu_ingest_q24_stream,
-    &avx512_gfni_vaes_v2_feistel_vtc_batch,
-    &avx512_gfni_vaes_v2_sr_irs_encode_planes128,
-    &avx512_gfni_vaes_v2_gf256_mul_xor_batch,
-    &avx512_gfni_vaes_v2_gf4_nullspace_scan
+    &tu_sync_ingest_tile,
+    &tu_sync_locator_batch,
+    &tu_sync_bch3_batch,
+    &tu_sync_binary_factor,
+    &tu_sync_binary_backsub,
+    &tu_sync_recover_tile
 };
 
 } // namespace avx512_gfni_impl

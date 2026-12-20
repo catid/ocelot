@@ -4,4 +4,6 @@ import OcelotBounds.Peeling
 import OcelotBounds.BchPairCell
 import OcelotBounds.PinSketch
 import OcelotBounds.Summary
-import OcelotBounds.V2SlpbSrIrs
+import OcelotBounds.SyncSplitParity
+import OcelotBounds.SyncGf48Poly0x2D
+import OcelotBounds.SyncMod4Orient

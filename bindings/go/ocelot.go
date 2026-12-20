@@ -261,30 +261,32 @@ ocelot_status_t ocelot_go_sync_ingest_batch_mt(
     );
 }
 
-extern uint32_t ocelotGoSyncLookupTrampoline(
-    uintptr_t handle_id,
-    uint64_t h0_header64,
-    void *out_keys32,
-    uint32_t max_matches
-);
-
-static uint32_t ocelot_go_sync_lookup_c_cb(
-    void *lookup_ctx,
-    uint64_t h0_header64,
-    void *out_keys32,
-    uint32_t max_matches
+ocelot_status_t ocelot_go_sync_dec_ingest_local_batch_mt(
+    ocelot_sync_decoder_t *dec,
+    const void *keys,
+    size_t key_count,
+    uint32_t num_threads,
+    ocelot_go_mt_pool_t *pool,
+    void *scratch,
+    size_t scratch_bytes
 ) {
-    return ocelotGoSyncLookupTrampoline((uintptr_t)lookup_ctx, h0_header64, out_keys32, max_matches);
+    return ocelot_sync_decoder_ingest_local_batch_mt(
+        dec, keys, key_count, num_threads, ocelot_go_pthread_runner, pool, scratch, scratch_bytes
+    );
 }
 
-ocelot_status_t ocelot_go_sync_set_lookup(
+ocelot_status_t ocelot_go_sync_decoder_decode_mt(
     ocelot_sync_decoder_t *dec,
-    uintptr_t handle_id
+    const void *sorted_local_keys,
+    size_t sorted_local_count,
+    uint32_t num_threads,
+    ocelot_go_mt_pool_t *pool,
+    void *scratch,
+    size_t scratch_bytes
 ) {
-    if (handle_id == 0u) {
-        return ocelot_sync_decoder_set_lookup(dec, NULL, NULL);
-    }
-    return ocelot_sync_decoder_set_lookup(dec, ocelot_go_sync_lookup_c_cb, (void *)handle_id);
+    return ocelot_sync_decoder_decode_mt(
+        dec, sorted_local_keys, sorted_local_count, num_threads, ocelot_go_pthread_runner, pool, scratch, scratch_bytes
+    );
 }
 
 uint64_t ocelot_go_current_os_tid(void) {

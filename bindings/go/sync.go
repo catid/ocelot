@@ -16,49 +16,65 @@ extern ocelot_status_t ocelot_go_sync_ingest_batch_mt(
     void *scratch,
     size_t scratch_bytes
 );
-extern ocelot_status_t ocelot_go_sync_set_lookup(
+extern ocelot_status_t ocelot_go_sync_dec_ingest_local_batch_mt(
     ocelot_sync_decoder_t *dec,
-    uintptr_t handle_id
+    const void *keys,
+    size_t key_count,
+    uint32_t num_threads,
+    ocelot_go_mt_pool_t *pool,
+    void *scratch,
+    size_t scratch_bytes
 );
-extern uint64_t ocelot_go_current_os_tid(void);
+extern ocelot_status_t ocelot_go_sync_decoder_decode_mt(
+    ocelot_sync_decoder_t *dec,
+    const void *sorted_local_keys,
+    size_t sorted_local_count,
+    uint32_t num_threads,
+    ocelot_go_mt_pool_t *pool,
+    void *scratch,
+    size_t scratch_bytes
+);
 */
 import "C"
 
 import (
 	"runtime"
-	"runtime/cgo"
 	"sync"
-	"sync/atomic"
 	"unsafe"
 )
 
 const (
 	SyncAPIVersionConst uint32 = C.OCELOT_API_VERSION
 	SyncWireMagic       uint32 = C.OCELOT_SYNC_WIRE_MAGIC
-	SyncWireReqMagic    uint32 = C.OCELOT_SYNC_WIRE_REQ_MAGIC
+	SyncWireMajor       uint8  = C.OCELOT_SYNC_WIRE_MAJOR
+	SyncWireMinor       uint8  = C.OCELOT_SYNC_WIRE_MINOR
 	SyncWireHeaderBytes int    = C.OCELOT_SYNC_WIRE_HEADER_BYTES
-	SyncWireReq16Bytes  int    = C.OCELOT_SYNC_WIRE_REQ16_BYTES
-	SyncWireReq32Bytes  int    = C.OCELOT_SYNC_WIRE_REQ32_BYTES
-	SyncMaxDiffSmall    uint32 = C.OCELOT_SYNC_MAX_DIFF_SMALL
-	SyncMaxDiff10K      uint32 = C.OCELOT_SYNC_MAX_DIFF_10K
-	SyncTierAuto        uint32 = C.OCELOT_SYNC_TIER_AUTO
-	SyncLookupError     uint32 = C.OCELOT_SYNC_LOOKUP_ERROR
+	SyncVTCBytes        int    = C.OCELOT_SYNC_VTC_BYTES
 
-	SyncFlagJrIRS     uint32 = C.OCELOT_SYNC_FLAG_JR_IRS
-	SyncFlagTwoFlight uint32 = C.OCELOT_SYNC_FLAG_TWO_FLIGHT
+	SyncMaxDiff    uint32 = C.OCELOT_SYNC_MAX_DIFF
+	SyncDefaultMTU uint32 = C.OCELOT_SYNC_DEFAULT_MTU
+	SyncMinMTU     uint32 = C.OCELOT_SYNC_MIN_MTU
+	SyncMaxMTU     uint32 = C.OCELOT_SYNC_MAX_MTU
+	SyncMaxThreads uint32 = C.OCELOT_SYNC_MAX_THREADS
+
+	SyncFlagG24          uint32 = C.OCELOT_SYNC_FLAG_G24
+	SyncFlagBorrowSorted uint32 = C.OCELOT_SYNC_FLAG_BORROW_SORTED
+
+	SyncWireStateless uint8 = C.OCELOT_SYNC_WIRE_STATELESS
+	SyncWireG24       uint8 = C.OCELOT_SYNC_WIRE_G24
 )
 
-// SyncProfile identifies an OCELOT_1.0 (`OCSY`/`OCSR`) coding profile.
+// SyncMtScratch aliases the reusable 64B-aligned MT scratch + persistent pthread pool.
+type SyncMtScratch = MtScratch
+
+// SyncProfile identifies a one-way rateless synchronization coding profile.
 type SyncProfile uint32
 
 const (
-	SyncProfileSLPB8       SyncProfile = C.OCELOT_SYNC_PROFILE_SLPB8
-	SyncProfileIndexed46 SyncProfile = C.OCELOT_SYNC_PROFILE_INDEXED46
-	SyncProfileCyclic32 SyncProfile = C.OCELOT_SYNC_PROFILE_CYCLIC32
-	SyncProfileLookup32 SyncProfile = C.OCELOT_SYNC_PROFILE_LOOKUP32
+	SyncProfileGold SyncProfile = C.OCELOT_SYNC_PROFILE_GOLD
 )
 
-// SyncConfig configures an OCELOT_1.0 encoder or decoder session.
+// SyncConfig configures a one-way rateless OCSY 1.0 encoder or decoder session.
 type SyncConfig struct {
 	Profile         SyncProfile
 	Flags           uint32
@@ -66,11 +82,22 @@ type SyncConfig struct {
 	KeyBytes        uint32
 	MaxKeys         uint32
 	MaxDiff         uint32
+	MTUBytes        uint32
 	SessionID       [16]byte
 	ChannelExporter *[32]byte
 }
 
-// syncFrozenConfig stores an immutable deep-copied snapshot of SyncConfig (R1-P1-12).
+// NewSyncConfig returns a default Gold rateless SyncConfig.
+func NewSyncConfig(keyBytes, maxKeys, maxDiff uint32) SyncConfig {
+	return SyncConfig{
+		Profile:  SyncProfileGold,
+		KeyBytes: keyBytes,
+		MaxKeys:  maxKeys,
+		MaxDiff:  maxDiff,
+		MTUBytes: SyncDefaultMTU,
+	}
+}
+
 type syncFrozenConfig struct {
 	profile     SyncProfile
 	flags       uint32
@@ -78,19 +105,29 @@ type syncFrozenConfig struct {
 	keyBytes    uint32
 	maxKeys     uint32
 	maxDiff     uint32
+	mtuBytes    uint32
 	sessionID   [16]byte
 	hasExporter bool
 	exporter    [32]byte
 }
 
 func (c SyncConfig) freeze() syncFrozenConfig {
+	prof := c.Profile
+	if prof == 0 {
+		prof = SyncProfileGold
+	}
+	mtu := c.MTUBytes
+	if mtu == 0 {
+		mtu = SyncDefaultMTU
+	}
 	f := syncFrozenConfig{
-		profile:     c.Profile,
+		profile:     prof,
 		flags:       c.Flags,
 		isaOverride: c.ISAOverride,
 		keyBytes:    c.KeyBytes,
 		maxKeys:     c.MaxKeys,
 		maxDiff:     c.MaxDiff,
+		mtuBytes:    mtu,
 		sessionID:   c.SessionID,
 	}
 	if c.ChannelExporter != nil {
@@ -100,10 +137,9 @@ func (c SyncConfig) freeze() syncFrozenConfig {
 	return f
 }
 
-func (f syncFrozenConfig) toC() (C.ocelot_sync_config_t, error) {
-	var raw C.ocelot_sync_config_t
-	if err := checkStatus(C.ocelot_sync_config_init(&raw, C.size_t(unsafe.Sizeof(raw)))); err != nil {
-		return raw, err
+func (f syncFrozenConfig) populateC(raw *C.ocelot_sync_config_t) error {
+	if err := checkStatus(C.ocelot_sync_config_init(raw, C.size_t(unsafe.Sizeof(*raw)))); err != nil {
+		return err
 	}
 	raw.profile = C.uint32_t(f.profile)
 	raw.flags = C.uint32_t(f.flags)
@@ -111,6 +147,7 @@ func (f syncFrozenConfig) toC() (C.ocelot_sync_config_t, error) {
 	raw.key_bytes = C.uint32_t(f.keyBytes)
 	raw.max_keys = C.uint32_t(f.maxKeys)
 	raw.max_diff = C.uint32_t(f.maxDiff)
+	raw.mtu_bytes = C.uint32_t(f.mtuBytes)
 	for i := 0; i < 16; i++ {
 		raw.session_id[i] = C.uint8_t(f.sessionID[i])
 	}
@@ -120,7 +157,13 @@ func (f syncFrozenConfig) toC() (C.ocelot_sync_config_t, error) {
 			raw.channel_exporter[i] = C.uint8_t(f.exporter[i])
 		}
 	}
-	return raw, nil
+	return nil
+}
+
+func (f syncFrozenConfig) toC() (C.ocelot_sync_config_t, error) {
+	var raw C.ocelot_sync_config_t
+	err := f.populateC(&raw)
+	return raw, err
 }
 
 func (c SyncConfig) toC() (C.ocelot_sync_config_t, error) {
@@ -140,7 +183,7 @@ func (c SyncConfig) EncoderWorkspaceBytes() (int, error) {
 }
 
 func (c SyncConfig) EncoderMtScratchBytes(numThreads uint32) (int, error) {
-	if numThreads == 0 || numThreads > 1024 {
+	if numThreads == 0 || numThreads > SyncMaxThreads {
 		return 0, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
 	raw, err := c.toC()
@@ -166,6 +209,21 @@ func (c SyncConfig) DecoderWorkspaceBytes() (int, error) {
 	return checkedSizeToInt(out)
 }
 
+func (c SyncConfig) DecoderMtScratchBytes(numThreads uint32) (int, error) {
+	if numThreads == 0 || numThreads > SyncMaxThreads {
+		return 0, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	raw, err := c.toC()
+	if err != nil {
+		return 0, err
+	}
+	var out C.size_t
+	if err := checkStatus(C.ocelot_sync_decoder_mt_scratch_bytes(&raw, C.uint32_t(numThreads), &out)); err != nil {
+		return 0, err
+	}
+	return checkedSizeToInt(out)
+}
+
 func (c SyncConfig) FrameBytesBound() (int, error) {
 	raw, err := c.toC()
 	if err != nil {
@@ -178,23 +236,19 @@ func (c SyncConfig) FrameBytesBound() (int, error) {
 	return checkedSizeToInt(out)
 }
 
-// SyncWireHeader represents a decoded 48-byte `OCSY` wire header.
+// SyncWireHeader represents a decoded 16-byte OCSY 1.0 wire header.
 type SyncWireHeader struct {
 	Magic        uint32
 	VersionMajor uint8
 	VersionMinor uint8
-	ProfileID    uint8
-	FlightFlags  uint8
-	ParamU32     uint32
-	PayloadBytes uint32
-	SenderCount  uint64
-	G32          uint32
+	KeyBytes     uint8
+	Flags        uint8
 	SessionTag32 uint32
-	VTCLo        uint64
-	VTCHi        uint64
+	FrameSeq     uint16
+	BitLen       uint16
 }
 
-// DecodeSyncWireHeader decodes a 48-byte `OCSY` wire header.
+// DecodeSyncWireHeader decodes a 16-byte OCSY 1.0 wire header.
 func DecodeSyncWireHeader(src []byte) (SyncWireHeader, error) {
 	var out SyncWireHeader
 	var raw C.ocelot_sync_wire_header_t
@@ -203,27 +257,25 @@ func DecodeSyncWireHeader(src []byte) (SyncWireHeader, error) {
 	if len(src) > 0 {
 		ptr = unsafe.Pointer(&src[0])
 	}
-	if err := checkStatus(C.ocelot_sync_wire_header_decode(ptr, C.size_t(len(src)), &raw)); err != nil {
+	rc := C.ocelot_sync_wire_header_decode(ptr, C.size_t(len(src)), &raw)
+	runtime.KeepAlive(src)
+	if err := checkStatus(rc); err != nil {
 		return out, err
 	}
 	out.Magic = uint32(raw.magic)
 	out.VersionMajor = uint8(raw.version_major)
 	out.VersionMinor = uint8(raw.version_minor)
-	out.ProfileID = uint8(raw.profile_id)
-	out.FlightFlags = uint8(raw.flight_flags)
-	out.ParamU32 = uint32(raw.param_u32)
-	out.PayloadBytes = uint32(raw.payload_bytes)
-	out.SenderCount = uint64(raw.sender_count)
-	out.G32 = uint32(raw.g32)
+	out.KeyBytes = uint8(raw.key_bytes)
+	out.Flags = uint8(raw.flags)
 	out.SessionTag32 = uint32(raw.session_tag32)
-	out.VTCLo = uint64(raw.vtc_lo)
-	out.VTCHi = uint64(raw.vtc_hi)
+	out.FrameSeq = uint16(raw.frame_seq)
+	out.BitLen = uint16(raw.bit_len)
 	return out, nil
 }
 
-// NewSyncMtScratch allocates a reusable MT scratch buffer and persistent pthread pool for SyncEncoder.
-func NewSyncMtScratch(cfg SyncConfig, maxThreads uint32) (*MtScratch, error) {
-	if maxThreads == 0 || maxThreads > 1024 {
+// NewSyncMtScratch allocates reusable MT scratch + persistent pthread pool for SyncEncoder.
+func NewSyncMtScratch(cfg SyncConfig, maxThreads uint32) (*SyncMtScratch, error) {
+	if maxThreads == 0 || maxThreads > SyncMaxThreads {
 		return nil, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
 	raw, err := cfg.toC()
@@ -240,6 +292,55 @@ func NewSyncMtScratch(cfg SyncConfig, maxThreads uint32) (*MtScratch, error) {
 	return newMtScratchFromBytes(total, maxThreads)
 }
 
+// NewSyncDecoderMtScratch allocates reusable MT scratch + persistent pthread pool for SyncDecoder.
+func NewSyncDecoderMtScratch(cfg SyncConfig, maxThreads uint32) (*SyncMtScratch, error) {
+	if maxThreads == 0 || maxThreads > SyncMaxThreads {
+		return nil, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	raw, err := cfg.toC()
+	if err != nil {
+		return nil, err
+	}
+	var total C.size_t
+	if err := checkStatus(C.ocelot_sync_decoder_mt_scratch_bytes(&raw, C.uint32_t(maxThreads), &total)); err != nil {
+		return nil, err
+	}
+	if _, err := checkedSizeToInt(total); err != nil {
+		return nil, err
+	}
+	return newMtScratchFromBytes(total, maxThreads)
+}
+
+// NewSyncBidirectionalMtScratch allocates reusable MT scratch sized for both SyncEncoder and SyncDecoder.
+func NewSyncBidirectionalMtScratch(cfg SyncConfig, maxThreads uint32) (*SyncMtScratch, error) {
+	if maxThreads == 0 || maxThreads > SyncMaxThreads {
+		return nil, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	raw, err := cfg.toC()
+	if err != nil {
+		return nil, err
+	}
+	var eBytes, dBytes C.size_t
+	if err := checkStatus(C.ocelot_sync_encoder_mt_scratch_bytes(&raw, C.uint32_t(maxThreads), &eBytes)); err != nil {
+		return nil, err
+	}
+	if err := checkStatus(C.ocelot_sync_decoder_mt_scratch_bytes(&raw, C.uint32_t(maxThreads), &dBytes)); err != nil {
+		return nil, err
+	}
+	total := eBytes
+	if dBytes > total {
+		total = dBytes
+	}
+	if _, err := checkedSizeToInt(total); err != nil {
+		return nil, err
+	}
+	return newMtScratchFromBytes(total, maxThreads)
+}
+
+// =========================================================================
+// SyncEncoder (Pointer-Backed Synchronized Native Owner, 0 Hot Allocations)
+// =========================================================================
+
 type syncEncoderState struct {
 	mu              sync.Mutex
 	handle          *C.ocelot_sync_encoder_t
@@ -251,7 +352,7 @@ type syncEncoderState struct {
 	wsBytes         C.size_t
 	frameBound      C.size_t
 	cfg             syncFrozenConfig
-	mtScratch       *MtScratch
+	mtScratch       *SyncMtScratch
 	closed          bool
 }
 
@@ -314,42 +415,11 @@ func (st *syncEncoderState) mtNeedLocked(numThreads uint32) (C.size_t, error) {
 	return need, nil
 }
 
-func (st *syncEncoderState) ensureMtScratchLocked(numThreads uint32) error {
-	need, err := st.mtNeedLocked(numThreads)
-	if err != nil {
-		return err
-	}
-	if st.mtScratch != nil && st.mtScratch.state != nil {
-		sst := st.mtScratch.state
-		sst.mu.Lock()
-		reusable := !sst.closed && sst.arena != nil && sst.pool != nil &&
-			sst.arenaBytes >= need && sst.maxThreads >= numThreads
-		sst.mu.Unlock()
-		runtime.KeepAlive(sst)
-		if reusable {
-			return nil
-		}
-		st.mtScratch.Close()
-		st.mtScratch = nil
-	}
-	ms, err := newMtScratchFromBytes(need, numThreads)
-	if err != nil {
-		return err
-	}
-	st.mtScratch = ms
-	return nil
-}
-
-// SyncEncoder owns a 64-byte-aligned OCELOT_1.0 encoder workspace.
-var syncDeregLookupHook = func(st *syncDecoderState) int32 {
-	return int32(C.ocelot_go_sync_set_lookup(st.handle, 0))
-}
-
+// SyncEncoder owns a 64-byte-aligned native rateless encoder workspace.
 type SyncEncoder struct {
 	state *syncEncoderState
 }
 
-// NewSyncEncoder initializes a 64-byte-aligned OCELOT_1.0 encoder.
 func NewSyncEncoder(cfg SyncConfig) (*SyncEncoder, error) {
 	frozen := cfg.freeze()
 	raw, err := frozen.toC()
@@ -363,34 +433,43 @@ func NewSyncEncoder(cfg SyncConfig) (*SyncEncoder, error) {
 	if err := checkStatus(C.ocelot_sync_frame_bytes_bound(&raw, &fb)); err != nil {
 		return nil, err
 	}
-	arena := C.ocelot_go_alloc_aligned(C.ocelot_workspace_alignment(), ws)
+	if _, err := checkedSizeToInt(ws); err != nil {
+		return nil, err
+	}
+	if _, err := checkedSizeToInt(fb); err != nil {
+		return nil, err
+	}
+
+	arena := C.ocelot_go_alloc_aligned(C.size_t(WorkspaceAlignment()), ws)
 	if arena == nil {
-		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
+		return nil, StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
 	}
-	cCfgPtr := (*C.ocelot_sync_config_t)(C.ocelot_go_alloc_aligned(64, C.size_t(unsafe.Sizeof(raw))))
-	if cCfgPtr == nil {
+	cCfg := (*C.ocelot_sync_config_t)(C.ocelot_go_alloc_aligned(64, C.size_t(unsafe.Sizeof(raw))))
+	cSizeOut := (*C.size_t)(C.ocelot_go_alloc_aligned(64, C.size_t(unsafe.Sizeof(ws))))
+	if cCfg == nil || cSizeOut == nil {
+		if cCfg != nil {
+			C.ocelot_go_free_aligned(unsafe.Pointer(cCfg))
+		}
+		if cSizeOut != nil {
+			C.ocelot_go_free_aligned(unsafe.Pointer(cSizeOut))
+		}
 		C.ocelot_go_free_aligned(arena)
-		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
+		return nil, StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
 	}
-	cOutPtr := (*C.size_t)(C.ocelot_go_alloc_aligned(64, C.size_t(unsafe.Sizeof(ws))))
-	if cOutPtr == nil {
-		C.ocelot_go_free_aligned(unsafe.Pointer(cCfgPtr))
-		C.ocelot_go_free_aligned(arena)
-		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
-	}
-	*cCfgPtr = raw
-	var enc *C.ocelot_sync_encoder_t
-	if err := checkStatus(C.ocelot_sync_encoder_init(cCfgPtr, arena, ws, &enc)); err != nil {
-		C.ocelot_go_free_aligned(unsafe.Pointer(cOutPtr))
-		C.ocelot_go_free_aligned(unsafe.Pointer(cCfgPtr))
+	*cCfg = raw
+
+	var handle *C.ocelot_sync_encoder_t
+	if err := checkStatus(C.ocelot_sync_encoder_init(cCfg, arena, ws, &handle)); err != nil {
+		C.ocelot_go_free_aligned(unsafe.Pointer(cSizeOut))
+		C.ocelot_go_free_aligned(unsafe.Pointer(cCfg))
 		C.ocelot_go_free_aligned(arena)
 		return nil, err
 	}
 	st := &syncEncoderState{
-		handle:     enc,
+		handle:     handle,
 		arena:      arena,
-		cCfg:       cCfgPtr,
-		cSizeOut:   cOutPtr,
+		cCfg:       cCfg,
+		cSizeOut:   cSizeOut,
 		wsBytes:    ws,
 		frameBound: fb,
 		cfg:        frozen,
@@ -405,6 +484,20 @@ func (e *SyncEncoder) Close() {
 	}
 }
 
+func (e *SyncEncoder) FrameBytesBound() (int, error) {
+	if e == nil || e.state == nil {
+		return 0, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	st := e.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	defer runtime.KeepAlive(st)
+	if err := st.ensureOpenLocked(); err != nil {
+		return 0, err
+	}
+	return int(st.frameBound), nil
+}
+
 func (e *SyncEncoder) Reset(cfg *SyncConfig) error {
 	if e == nil || e.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
@@ -417,21 +510,21 @@ func (e *SyncEncoder) Reset(cfg *SyncConfig) error {
 		return err
 	}
 	if cfg == nil {
-		return checkStatus(C.ocelot_sync_encoder_reset(st.handle, nil))
+		return checkStatus(C.ocelot_sync_encoder_reset(st.handle, st.cCfg))
 	}
 	frozen := cfg.freeze()
-	raw, err := frozen.toC()
-	if err != nil {
+	var tmpCfg C.ocelot_sync_config_t
+	if err := frozen.populateC(&tmpCfg); err != nil {
 		return err
 	}
 	var fb C.size_t
-	if err := checkStatus(C.ocelot_sync_frame_bytes_bound(&raw, &fb)); err != nil {
+	if err := checkStatus(C.ocelot_sync_frame_bytes_bound(&tmpCfg, &fb)); err != nil {
 		return err
 	}
-	if err := checkStatus(C.ocelot_sync_encoder_reset(st.handle, &raw)); err != nil {
+	if err := checkStatus(C.ocelot_sync_encoder_reset(st.handle, &tmpCfg)); err != nil {
 		return err
 	}
-	*st.cCfg = raw
+	*st.cCfg = tmpCfg
 	st.cfg = frozen
 	st.frameBound = fb
 	st.cachedMtThreads = 0
@@ -454,74 +547,17 @@ func (e *SyncEncoder) IngestBatch(keys []byte) error {
 	if kb <= 0 || len(keys)%kb != 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	cnt := len(keys) / kb
-	if cnt == 0 {
-		return nil
+	count := len(keys) / kb
+	var ptr unsafe.Pointer
+	if count > 0 {
+		ptr = unsafe.Pointer(&keys[0])
 	}
-	err := checkStatus(C.ocelot_sync_encoder_ingest_batch(st.handle, unsafe.Pointer(&keys[0]), C.size_t(cnt)))
+	rc := C.ocelot_sync_encoder_ingest_batch(st.handle, ptr, C.size_t(count))
 	runtime.KeepAlive(keys)
-	return err
+	return checkStatus(rc)
 }
 
-// IngestBatchMTWithScratch ingests keys across numThreads using caller-provided reusable MtScratch (R1-P2-14, R3-P0-05).
-func (e *SyncEncoder) IngestBatchMTWithScratch(keys []byte, numThreads uint32, scratch *MtScratch) error {
-	if e == nil || e.state == nil || scratch == nil || scratch.state == nil {
-		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
-	}
-	st := e.state
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	defer runtime.KeepAlive(st)
-	if err := st.ensureOpenLocked(); err != nil {
-		return err
-	}
-	sst := scratch.state
-	sst.mu.Lock()
-	defer sst.mu.Unlock()
-	defer runtime.KeepAlive(sst)
-	if sst.closed || (sst.arenaBytes > 0 && sst.arena == nil) || sst.pool == nil {
-		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
-	}
-	kb := int(st.cfg.keyBytes)
-	if kb <= 0 || len(keys)%kb != 0 || numThreads == 0 || numThreads > 1024 {
-		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
-	}
-	cnt := len(keys) / kb
-	reqThreads := numThreads
-	if cnt >= 2 && uint64(reqThreads) > uint64(cnt) {
-		reqThreads = uint32(cnt)
-	}
-	if numThreads > 1 {
-		need, err := st.mtNeedLocked(reqThreads)
-		if err != nil {
-			return err
-		}
-		if sst.arenaBytes < need || sst.maxThreads < reqThreads {
-			return StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
-		}
-	}
-	if cnt == 0 {
-		return nil
-	}
-	if numThreads == 1 || cnt <= 1 {
-		err := checkStatus(C.ocelot_sync_encoder_ingest_batch(st.handle, unsafe.Pointer(&keys[0]), C.size_t(cnt)))
-		runtime.KeepAlive(keys)
-		return err
-	}
-	err := checkStatus(C.ocelot_go_sync_ingest_batch_mt(
-		st.handle,
-		unsafe.Pointer(&keys[0]),
-		C.size_t(cnt),
-		C.uint32_t(reqThreads),
-		sst.pool,
-		sst.arena,
-		sst.arenaBytes,
-	))
-	runtime.KeepAlive(keys)
-	return err
-}
-
-func (e *SyncEncoder) IngestBatchMT(keys []byte, numThreads uint32) error {
+func (e *SyncEncoder) IngestBatchMTWithScratch(keys []byte, threads int, scratch *SyncMtScratch) error {
 	if e == nil || e.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
@@ -532,46 +568,135 @@ func (e *SyncEncoder) IngestBatchMT(keys []byte, numThreads uint32) error {
 	if err := st.ensureOpenLocked(); err != nil {
 		return err
 	}
-	kb := int(st.cfg.keyBytes)
-	if kb <= 0 || len(keys)%kb != 0 || numThreads == 0 || numThreads > 1024 {
+	if threads <= 0 || uint32(threads) > SyncMaxThreads {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	cnt := len(keys) / kb
-	if cnt == 0 {
-		return nil
+	if scratch == nil || scratch.state == nil {
+		return StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
 	}
-	if numThreads == 1 || cnt <= 1 {
-		err := checkStatus(C.ocelot_sync_encoder_ingest_batch(st.handle, unsafe.Pointer(&keys[0]), C.size_t(cnt)))
-		runtime.KeepAlive(keys)
+	kb := int(st.cfg.keyBytes)
+	if kb <= 0 || len(keys)%kb != 0 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	nt := uint32(threads)
+	count := len(keys) / kb
+	need, err := st.mtNeedLocked(nt)
+	if err != nil {
 		return err
 	}
-	effThreads := numThreads
-	if uint64(cnt) < uint64(effThreads) {
-		effThreads = uint32(cnt)
-	}
-	if err := st.ensureMtScratchLocked(effThreads); err != nil {
-		return err
-	}
-	sst := st.mtScratch.state
+
+	sst := scratch.state
 	sst.mu.Lock()
 	defer sst.mu.Unlock()
 	defer runtime.KeepAlive(sst)
-	err := checkStatus(C.ocelot_go_sync_ingest_batch_mt(
+	if sst.closed {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	if sst.arenaBytes < need || (nt > 1 && sst.maxThreads < nt) {
+		return StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
+	}
+	if count < 2048 || nt == 1 {
+		var ptr unsafe.Pointer
+		if count > 0 {
+			ptr = unsafe.Pointer(&keys[0])
+		}
+		rc := C.ocelot_sync_encoder_ingest_batch(st.handle, ptr, C.size_t(count))
+		runtime.KeepAlive(keys)
+		return checkStatus(rc)
+	}
+	if sst.pool == nil || sst.arena == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	rc := C.ocelot_go_sync_ingest_batch_mt(
 		st.handle,
 		unsafe.Pointer(&keys[0]),
-		C.size_t(cnt),
-		C.uint32_t(effThreads),
+		C.size_t(count),
+		C.uint32_t(nt),
 		sst.pool,
 		sst.arena,
 		sst.arenaBytes,
-	))
+	)
 	runtime.KeepAlive(keys)
-	return err
+	return checkStatus(rc)
+}
+
+func (e *SyncEncoder) IngestBatchMT(keys []byte, threads int) error {
+	if e == nil || e.state == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	st := e.state
+	st.mu.Lock()
+	defer runtime.KeepAlive(st)
+	if err := st.ensureOpenLocked(); err != nil {
+		st.mu.Unlock()
+		return err
+	}
+	if threads <= 0 || uint32(threads) > SyncMaxThreads {
+		st.mu.Unlock()
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	kb := int(st.cfg.keyBytes)
+	if kb <= 0 || len(keys)%kb != 0 {
+		st.mu.Unlock()
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	nt := uint32(threads)
+	count := len(keys) / kb
+	if count < 2048 || nt == 1 {
+		var ptr unsafe.Pointer
+		if count > 0 {
+			ptr = unsafe.Pointer(&keys[0])
+		}
+		rc := C.ocelot_sync_encoder_ingest_batch(st.handle, ptr, C.size_t(count))
+		runtime.KeepAlive(keys)
+		st.mu.Unlock()
+		return checkStatus(rc)
+	}
+	need, err := st.mtNeedLocked(nt)
+	if err != nil {
+		st.mu.Unlock()
+		return err
+	}
+	if st.mtScratch != nil && st.mtScratch.state != nil {
+		sstCheck := st.mtScratch.state
+		sstCheck.mu.Lock()
+		reusable := !sstCheck.closed && sstCheck.arena != nil && sstCheck.pool != nil &&
+			sstCheck.arenaBytes >= need && sstCheck.maxThreads >= nt
+		sstCheck.mu.Unlock()
+		runtime.KeepAlive(sstCheck)
+		if !reusable {
+			st.mtScratch.Close()
+			st.mtScratch = nil
+		}
+	}
+	if st.mtScratch == nil {
+		scr, err := newMtScratchFromBytes(need, nt)
+		if err != nil {
+			st.mu.Unlock()
+			return err
+		}
+		st.mtScratch = scr
+	}
+	sst := st.mtScratch.state
+	sst.mu.Lock()
+	rc := C.ocelot_go_sync_ingest_batch_mt(
+		st.handle,
+		unsafe.Pointer(&keys[0]),
+		C.size_t(count),
+		C.uint32_t(nt),
+		sst.pool,
+		sst.arena,
+		sst.arenaBytes,
+	)
+	runtime.KeepAlive(keys)
+	sst.mu.Unlock()
+	st.mu.Unlock()
+	return checkStatus(rc)
 }
 
 func (e *SyncEncoder) MergePartial(src *SyncEncoder) error {
 	if e == nil || e.state == nil || src == nil || src.state == nil {
-		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+		return StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
 	}
 	if e.state == src.state {
 		return StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
@@ -579,210 +704,147 @@ func (e *SyncEncoder) MergePartial(src *SyncEncoder) error {
 	a, b := e.state, src.state
 	if uintptr(unsafe.Pointer(a)) < uintptr(unsafe.Pointer(b)) {
 		a.mu.Lock()
-		defer a.mu.Unlock()
 		b.mu.Lock()
-		defer b.mu.Unlock()
 	} else {
 		b.mu.Lock()
-		defer b.mu.Unlock()
 		a.mu.Lock()
-		defer a.mu.Unlock()
 	}
+	defer a.mu.Unlock()
+	defer b.mu.Unlock()
 	defer runtime.KeepAlive(a)
 	defer runtime.KeepAlive(b)
-	if err := a.ensureOpenLocked(); err != nil {
+	if err := e.state.ensureOpenLocked(); err != nil {
 		return err
 	}
-	if err := b.ensureOpenLocked(); err != nil {
+	if err := src.state.ensureOpenLocked(); err != nil {
 		return err
 	}
-	return checkStatus(C.ocelot_sync_encoder_merge_partial(a.handle, b.handle))
+	return checkStatus(C.ocelot_sync_encoder_merge_partial(e.state.handle, src.state.handle))
 }
 
-func (e *SyncEncoder) EmitFlight1(tierHint uint32) ([]byte, error) {
+func (e *SyncEncoder) EmitFrameInto(dst []byte) (int, error) {
 	if e == nil || e.state == nil {
-		return nil, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+		return 0, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st := e.state
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	defer runtime.KeepAlive(st)
 	if err := st.ensureOpenLocked(); err != nil {
-		return nil, err
+		return 0, err
 	}
-	fb, err := checkedSizeToInt(st.frameBound)
+	if len(dst) == 0 {
+		return 0, StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
+	}
+	*st.cSizeOut = 0
+	rc := C.ocelot_sync_encoder_emit_frame(
+		st.handle,
+		unsafe.Pointer(&dst[0]),
+		C.size_t(len(dst)),
+		st.cSizeOut,
+	)
+	runtime.KeepAlive(dst)
+	if err := checkStatus(rc); err != nil {
+		return 0, err
+	}
+	return int(*st.cSizeOut), nil
+}
+
+func (e *SyncEncoder) EmitFrame() ([]byte, error) {
+	fb, err := e.FrameBytesBound()
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, max(fb, 1))
-	var written C.size_t
-	if err := checkStatus(C.ocelot_sync_encoder_emit_flight1(
-		st.handle, C.uint32_t(tierHint), unsafe.Pointer(&buf[0]), st.frameBound, &written,
-	)); err != nil {
-		return nil, err
-	}
-	return buf[:int(written)], nil
-}
-
-func (e *SyncEncoder) Respond(reqFrame []byte) ([]byte, error) {
-	if e == nil || e.state == nil {
-		return nil, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
-	}
-	st := e.state
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	defer runtime.KeepAlive(st)
-	if err := st.ensureOpenLocked(); err != nil {
-		return nil, err
-	}
-	fb, err := checkedSizeToInt(st.frameBound)
+	buf := make([]byte, fb)
+	n, err := e.EmitFrameInto(buf)
 	if err != nil {
 		return nil, err
 	}
-	buf := make([]byte, max(fb, 1))
-	var dummy byte
-	reqPtr := unsafe.Pointer(&dummy)
-	if len(reqFrame) > 0 {
-		reqPtr = unsafe.Pointer(&reqFrame[0])
-	}
-	var written C.size_t
-	if err := checkStatus(C.ocelot_sync_encoder_respond(
-		st.handle, reqPtr, C.size_t(len(reqFrame)),
-		unsafe.Pointer(&buf[0]), st.frameBound, &written,
-	)); err != nil {
-		return nil, err
-	}
-	return buf[:int(written)], nil
+	return buf[:n], nil
 }
 
-// syncCallbackHolder stores SyncLookupFunc OUTSIDE the finalized syncDecoderState so a closure
-// capturing *SyncDecoder / SyncDecoder never forms a GC finalizer cycle with syncDecoderState (R3-P2-19).
-type syncCallbackHolder struct {
-	mu sync.Mutex
-	fn SyncLookupFunc
-}
-
-func (h *syncCallbackHolder) set(fn SyncLookupFunc) {
-	if h == nil {
-		return
-	}
-	h.mu.Lock()
-	h.fn = fn
-	h.mu.Unlock()
-}
-
-func (h *syncCallbackHolder) get() SyncLookupFunc {
-	if h == nil {
-		return nil
-	}
-	h.mu.Lock()
-	fn := h.fn
-	h.mu.Unlock()
-	return fn
-}
+// =========================================================================
+// SyncDecoder (Pointer-Backed Synchronized Native Owner, 0 Hot Allocations)
+// =========================================================================
 
 type syncDecoderState struct {
-	inCallback      atomic.Bool
-	cbOsTid         atomic.Uint64
-	pendingClose    atomic.Bool
 	mu              sync.Mutex
 	handle          *C.ocelot_sync_decoder_t
 	arena           unsafe.Pointer
+	cCfg            *C.ocelot_sync_config_t
+	cCounts         *C.size_t // [2] C-owned size_t slots (0 Go heap escape on DiffCounts!)
+	cachedMtThreads uint32
+	cachedMtNeed    C.size_t
 	wsBytes         C.size_t
 	cfg             syncFrozenConfig
-	retainedHandles []cgo.Handle
-	testFinHook     func()
-	poisoned        bool
+	mtScratch       *SyncMtScratch
 	closed          bool
 }
 
-func (st *syncDecoderState) isDirectCallbackReentry() bool {
-	if st == nil || !st.inCallback.Load() {
-		return false
+func (st *syncDecoderState) closeImpl(asyncJoin bool) {
+	if st == nil {
+		return
 	}
-	cur := uint64(C.ocelot_go_current_os_tid())
-	return cur != 0 && cur == st.cbOsTid.Load()
-}
-
-func (st *syncDecoderState) closeLocked() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	defer runtime.KeepAlive(st)
 	if st.closed {
 		return
 	}
 	st.closed = true
-	st.pendingClose.Store(false)
+	if st.mtScratch != nil {
+		if asyncJoin && st.mtScratch.state != nil {
+			st.mtScratch.state.finalizeAsync()
+		} else {
+			st.mtScratch.Close()
+		}
+		st.mtScratch = nil
+	}
 	if st.arena != nil {
 		C.ocelot_go_free_aligned(st.arena)
 		st.arena = nil
 	}
+	if st.cCfg != nil {
+		C.ocelot_go_free_aligned(unsafe.Pointer(st.cCfg))
+		st.cCfg = nil
+	}
+	if st.cCounts != nil {
+		C.ocelot_go_free_aligned(unsafe.Pointer(st.cCounts))
+		st.cCounts = nil
+	}
 	st.handle = nil
-	for _, rh := range st.retainedHandles {
-		rh.Delete()
-	}
-	st.retainedHandles = nil
-	if st.testFinHook != nil {
-		hook := st.testFinHook
-		st.testFinHook = nil
-		hook()
-	}
+	st.cachedMtThreads = 0
+	st.cachedMtNeed = 0
 	runtime.SetFinalizer(st, nil)
 }
 
-func (st *syncDecoderState) tryClose() error {
-	if st == nil {
-		return nil
-	}
-	if st.inCallback.Load() || !st.mu.TryLock() {
-		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
-	}
-	defer st.mu.Unlock()
-	defer runtime.KeepAlive(st)
-	st.closeLocked()
-	return nil
-}
-
-func (st *syncDecoderState) close() error {
-	if st == nil {
-		return nil
-	}
-	if st.isDirectCallbackReentry() {
-		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
-	}
-	st.pendingClose.Store(true)
-	if st.mu.TryLock() {
-		defer st.mu.Unlock()
-		defer runtime.KeepAlive(st)
-		st.closeLocked()
-		return nil
-	}
-	if !st.inCallback.Load() {
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		defer runtime.KeepAlive(st)
-		st.closeLocked()
-		return nil
-	}
-	// Another goroutine is inside an active Go lookup callback; pendingClose is latched
-	// and ProcessFrame will deterministically free the arena on exit.
-	runtime.KeepAlive(st)
-	return nil
-}
-
-func (st *syncDecoderState) finalize() { _ = st.close() }
+func (st *syncDecoderState) finalizeAsync() { st.closeImpl(true) }
 
 func (st *syncDecoderState) ensureOpenLocked() error {
-	if st.closed || st.pendingClose.Load() || st.poisoned || st.handle == nil || st.arena == nil {
+	if st.closed || st.handle == nil || st.arena == nil || st.cCfg == nil || st.cCounts == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	return nil
 }
 
-// SyncDecoder owns a 64-byte-aligned OCELOT_1.0 decoder workspace and optional Go lookup hook.
-type SyncDecoder struct {
-	state *syncDecoderState
-	cb    *syncCallbackHolder
+func (st *syncDecoderState) mtNeedLocked(numThreads uint32) (C.size_t, error) {
+	if st.cachedMtThreads == numThreads && st.cachedMtThreads != 0 {
+		return st.cachedMtNeed, nil
+	}
+	if err := checkStatus(C.ocelot_sync_decoder_mt_scratch_bytes(st.cCfg, C.uint32_t(numThreads), st.cCounts)); err != nil {
+		return 0, err
+	}
+	need := *st.cCounts
+	st.cachedMtThreads = numThreads
+	st.cachedMtNeed = need
+	return need, nil
 }
 
-// NewSyncDecoder initializes a 64-byte-aligned OCELOT_1.0 decoder.
+// SyncDecoder owns a 64-byte-aligned native rateless decoder workspace.
+type SyncDecoder struct {
+	state *syncDecoderState
+}
+
 func NewSyncDecoder(cfg SyncConfig) (*SyncDecoder, error) {
 	frozen := cfg.freeze()
 	raw, err := frozen.toC()
@@ -793,71 +855,55 @@ func NewSyncDecoder(cfg SyncConfig) (*SyncDecoder, error) {
 	if err := checkStatus(C.ocelot_sync_decoder_workspace_bytes(&raw, &ws)); err != nil {
 		return nil, err
 	}
-	arena := C.ocelot_go_alloc_aligned(C.ocelot_workspace_alignment(), ws)
-	if arena == nil {
-		return nil, StatusError{Code: int32(C.OCELOT_CAPACITY)}
+	if _, err := checkedSizeToInt(ws); err != nil {
+		return nil, err
 	}
-	var dec *C.ocelot_sync_decoder_t
-	if err := checkStatus(C.ocelot_sync_decoder_init(&raw, arena, ws, &dec)); err != nil {
+
+	arena := C.ocelot_go_alloc_aligned(C.size_t(WorkspaceAlignment()), ws)
+	if arena == nil {
+		return nil, StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
+	}
+	cCfg := (*C.ocelot_sync_config_t)(C.ocelot_go_alloc_aligned(64, C.size_t(unsafe.Sizeof(raw))))
+	cCounts := (*C.size_t)(C.ocelot_go_alloc_aligned(64, 2*C.size_t(unsafe.Sizeof(ws))))
+	if cCfg == nil || cCounts == nil {
+		if cCfg != nil {
+			C.ocelot_go_free_aligned(unsafe.Pointer(cCfg))
+		}
+		if cCounts != nil {
+			C.ocelot_go_free_aligned(unsafe.Pointer(cCounts))
+		}
+		C.ocelot_go_free_aligned(arena)
+		return nil, StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
+	}
+	*cCfg = raw
+
+	var handle *C.ocelot_sync_decoder_t
+	if err := checkStatus(C.ocelot_sync_decoder_init(cCfg, arena, ws, &handle)); err != nil {
+		C.ocelot_go_free_aligned(unsafe.Pointer(cCounts))
+		C.ocelot_go_free_aligned(unsafe.Pointer(cCfg))
 		C.ocelot_go_free_aligned(arena)
 		return nil, err
 	}
-	st := &syncDecoderState{handle: dec, arena: arena, wsBytes: ws, cfg: frozen}
-	runtime.SetFinalizer(st, (*syncDecoderState).finalize)
-	return &SyncDecoder{state: st, cb: &syncCallbackHolder{}}, nil
+	st := &syncDecoderState{
+		handle:  handle,
+		arena:   arena,
+		cCfg:    cCfg,
+		cCounts: cCounts,
+		wsBytes: ws,
+		cfg:     frozen,
+	}
+	runtime.SetFinalizer(st, (*syncDecoderState).finalizeAsync)
+	return &SyncDecoder{state: st}, nil
 }
 
-// Close releases the native arena (ignored on direct callback reentry; if called concurrently during ProcessFrame,
-// schedules deterministic arena reclamation and callback retirement immediately upon callback exit).
 func (d *SyncDecoder) Close() {
 	if d != nil && d.state != nil {
-		if err := d.state.close(); err == nil && d.cb != nil {
-			d.cb.set(nil)
-		}
+		d.state.closeImpl(false)
 	}
 }
 
-// TryClose attempts non-blocking immediate closure, returning StatusBadState if ProcessFrame or a lookup callback is active.
-func (d *SyncDecoder) TryClose() error {
-	if d == nil || d.state == nil {
-		return nil
-	}
-	if err := d.state.tryClose(); err != nil {
-		return err
-	}
-	if d.cb != nil {
-		d.cb.set(nil)
-	}
-	return nil
-}
-
-// SetLookup installs (or clears when fn == nil) a cold-DB 32-byte key lookup callback strictly for T5C_LOOKUP32.
-func (d *SyncDecoder) SetLookup(fn SyncLookupFunc) error {
-	if d == nil || d.state == nil || d.state.inCallback.Load() {
-		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
-	}
-	st := d.state
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	defer runtime.KeepAlive(st)
-	if err := st.ensureOpenLocked(); err != nil {
-		return err
-	}
-	if st.cfg.profile != SyncProfileLookup32 {
-		return StatusError{Code: int32(C.OCELOT_UNSUPPORTED_PROFILE)}
-	}
-	if err := checkStatus(C.ocelot_go_sync_set_lookup(st.handle, 0)); err != nil {
-		return err
-	}
-	if d.cb != nil {
-		d.cb.set(fn)
-	}
-	return nil
-}
-
-// Reset resets the decoder, clearing any installed lookup callback on success and preserving it on failure.
 func (d *SyncDecoder) Reset(cfg *SyncConfig) error {
-	if d == nil || d.state == nil || d.state.inCallback.Load() {
+	if d == nil || d.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st := d.state
@@ -868,31 +914,25 @@ func (d *SyncDecoder) Reset(cfg *SyncConfig) error {
 		return err
 	}
 	if cfg == nil {
-		if err := checkStatus(C.ocelot_sync_decoder_reset(st.handle, nil)); err != nil {
-			return err
-		}
-		if d.cb != nil {
-			d.cb.set(nil)
-		}
-		return nil
+		return checkStatus(C.ocelot_sync_decoder_reset(st.handle, st.cCfg))
 	}
 	frozen := cfg.freeze()
-	raw, err := frozen.toC()
-	if err != nil {
+	var tmpCfg C.ocelot_sync_config_t
+	if err := frozen.populateC(&tmpCfg); err != nil {
 		return err
 	}
-	if err := checkStatus(C.ocelot_sync_decoder_reset(st.handle, &raw)); err != nil {
+	if err := checkStatus(C.ocelot_sync_decoder_reset(st.handle, &tmpCfg)); err != nil {
 		return err
 	}
+	*st.cCfg = tmpCfg
 	st.cfg = frozen
-	if d.cb != nil {
-		d.cb.set(nil)
-	}
+	st.cachedMtThreads = 0
+	st.cachedMtNeed = 0
 	return nil
 }
 
 func (d *SyncDecoder) IngestLocalBatch(keys []byte) error {
-	if d == nil || d.state == nil || d.state.inCallback.Load() {
+	if d == nil || d.state == nil {
 		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st := d.state
@@ -906,110 +946,353 @@ func (d *SyncDecoder) IngestLocalBatch(keys []byte) error {
 	if kb <= 0 || len(keys)%kb != 0 {
 		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	cnt := len(keys) / kb
+	count := len(keys) / kb
 	var ptr unsafe.Pointer
-	if cnt > 0 {
+	if count > 0 {
 		ptr = unsafe.Pointer(&keys[0])
 	}
-	err := checkStatus(C.ocelot_sync_decoder_ingest_local_batch(st.handle, ptr, C.size_t(cnt)))
+	rc := C.ocelot_sync_decoder_ingest_local_batch(st.handle, ptr, C.size_t(count))
 	runtime.KeepAlive(keys)
-	return err
+	return checkStatus(rc)
 }
 
-// ProcessFrame ingests an `OCSY` frame. It returns `(nil, nil)` when reconciled (`OCELOT_OK`),
-// or `(reqBytes, nil)` when a second flight is required (`OCELOT_NEED_MORE`).
-func (d *SyncDecoder) ProcessFrame(remoteFrame []byte) ([]byte, error) {
-	if d == nil || d.state == nil || d.state.inCallback.Load() {
-		return nil, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+func (d *SyncDecoder) IngestLocalBatchMTWithScratch(keys []byte, threads int, scratch *SyncMtScratch) error {
+	if d == nil || d.state == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	st := d.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	defer runtime.KeepAlive(st)
+	if err := st.ensureOpenLocked(); err != nil {
+		return err
+	}
+	if threads <= 0 || uint32(threads) > SyncMaxThreads {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	if scratch == nil || scratch.state == nil {
+		return StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
+	}
+	kb := int(st.cfg.keyBytes)
+	if kb <= 0 || len(keys)%kb != 0 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	nt := uint32(threads)
+	count := len(keys) / kb
+	need, err := st.mtNeedLocked(nt)
+	if err != nil {
+		return err
+	}
+
+	sst := scratch.state
+	sst.mu.Lock()
+	defer sst.mu.Unlock()
+	defer runtime.KeepAlive(sst)
+	if sst.closed {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	if sst.arenaBytes < need || (nt > 1 && sst.maxThreads < nt) {
+		return StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
+	}
+	if count < 2048 || nt == 1 || st.cfg.maxKeys > 0 {
+		var ptr unsafe.Pointer
+		if count > 0 {
+			ptr = unsafe.Pointer(&keys[0])
+		}
+		rc := C.ocelot_sync_decoder_ingest_local_batch(st.handle, ptr, C.size_t(count))
+		runtime.KeepAlive(keys)
+		return checkStatus(rc)
+	}
+	if sst.pool == nil || sst.arena == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	rc := C.ocelot_go_sync_dec_ingest_local_batch_mt(
+		st.handle,
+		unsafe.Pointer(&keys[0]),
+		C.size_t(count),
+		C.uint32_t(nt),
+		sst.pool,
+		sst.arena,
+		sst.arenaBytes,
+	)
+	runtime.KeepAlive(keys)
+	return checkStatus(rc)
+}
+
+func (d *SyncDecoder) IngestLocalBatchMT(keys []byte, threads int) error {
+	if d == nil || d.state == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st := d.state
 	st.mu.Lock()
 	defer runtime.KeepAlive(st)
-
 	if err := st.ensureOpenLocked(); err != nil {
 		st.mu.Unlock()
-		return nil, err
+		return err
 	}
-
-	var dummy byte
-	frmPtr := unsafe.Pointer(&dummy)
-	if len(remoteFrame) > 0 {
-		frmPtr = unsafe.Pointer(&remoteFrame[0])
+	if threads <= 0 || uint32(threads) > SyncMaxThreads {
+		st.mu.Unlock()
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-
-	var op *syncLookupOp
-	var h cgo.Handle
-	hasOp := false
-	var activeFn SyncLookupFunc
-	if d.cb != nil {
-		activeFn = d.cb.get()
+	kb := int(st.cfg.keyBytes)
+	if kb <= 0 || len(keys)%kb != 0 {
+		st.mu.Unlock()
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	if activeFn != nil && st.cfg.profile == SyncProfileLookup32 {
-		op = &syncLookupOp{st: st, fn: activeFn}
-		h = cgo.NewHandle(op)
-		if err := checkStatus(C.ocelot_go_sync_set_lookup(st.handle, C.uintptr_t(h))); err != nil {
-			h.Delete()
+	nt := uint32(threads)
+	count := len(keys) / kb
+	if count < 2048 || nt == 1 || st.cfg.maxKeys > 0 {
+		var ptr unsafe.Pointer
+		if count > 0 {
+			ptr = unsafe.Pointer(&keys[0])
+		}
+		rc := C.ocelot_sync_decoder_ingest_local_batch(st.handle, ptr, C.size_t(count))
+		runtime.KeepAlive(keys)
+		st.mu.Unlock()
+		return checkStatus(rc)
+	}
+	need, err := st.mtNeedLocked(nt)
+	if err != nil {
+		st.mu.Unlock()
+		return err
+	}
+	if st.mtScratch != nil && st.mtScratch.state != nil {
+		sstCheck := st.mtScratch.state
+		sstCheck.mu.Lock()
+		reusable := !sstCheck.closed && sstCheck.arena != nil && sstCheck.pool != nil &&
+			sstCheck.arenaBytes >= need && sstCheck.maxThreads >= nt
+		sstCheck.mu.Unlock()
+		runtime.KeepAlive(sstCheck)
+		if !reusable {
+			st.mtScratch.Close()
+			st.mtScratch = nil
+		}
+	}
+	if st.mtScratch == nil {
+		scr, err := newMtScratchFromBytes(need, nt)
+		if err != nil {
 			st.mu.Unlock()
-			return nil, err
+			return err
 		}
-		hasOp = true
+		st.mtScratch = scr
 	}
-
-	var reqBuf [64]byte
-	var reqWr C.size_t
-	rc := C.ocelot_sync_decoder_process_frame(
+	sst := st.mtScratch.state
+	sst.mu.Lock()
+	rc := C.ocelot_go_sync_dec_ingest_local_batch_mt(
 		st.handle,
-		frmPtr,
-		C.size_t(len(remoteFrame)),
-		unsafe.Pointer(&reqBuf[0]),
-		C.size_t(len(reqBuf)),
-		&reqWr,
+		unsafe.Pointer(&keys[0]),
+		C.size_t(count),
+		C.uint32_t(nt),
+		sst.pool,
+		sst.arena,
+		sst.arenaBytes,
 	)
-	runtime.KeepAlive(remoteFrame)
-
-	var deregErr error
-	if hasOp {
-		if err := checkStatus(C.ocelot_status_t(syncDeregLookupHook(st))); err != nil {
-			deregErr = err
-			op.fn = nil
-			op.st = nil
-			op.badCandErr = StatusError{Code: int32(C.OCELOT_BAD_STATE)}
-			st.poisoned = true
-			st.retainedHandles = append(st.retainedHandles, h)
-		} else {
-			h.Delete()
-		}
-	}
-	if st.pendingClose.Load() {
-		if d.cb != nil {
-			d.cb.set(nil)
-		}
-		st.closeLocked()
-	}
+	runtime.KeepAlive(keys)
+	sst.mu.Unlock()
 	st.mu.Unlock()
+	return checkStatus(rc)
+}
 
-	if op != nil && op.panicked {
-		panic(op.panicVal)
+func (d *SyncDecoder) IngestFrame(frame []byte) error {
+	if d == nil || d.state == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
-	if deregErr != nil {
-		return nil, deregErr
+	st := d.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	defer runtime.KeepAlive(st)
+	if err := st.ensureOpenLocked(); err != nil {
+		return err
 	}
-	if op != nil && op.badCandErr != nil {
-		return nil, op.badCandErr
+	ptr := unsafe.Pointer(st.cCounts)
+	if len(frame) > 0 {
+		ptr = unsafe.Pointer(&frame[0])
 	}
-	if rc == C.OCELOT_OK {
-		return nil, nil
+	rc := C.ocelot_sync_decoder_ingest_frame(st.handle, ptr, C.size_t(len(frame)))
+	runtime.KeepAlive(frame)
+	return checkStatus(rc)
+}
+
+func prepareSortedLocalArg(sortedLocal []byte, kb int, borrowMode bool) (unsafe.Pointer, C.size_t, error) {
+	if !borrowMode {
+		if len(sortedLocal) != 0 {
+			return nil, 0, StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
+		}
+		return nil, 0, nil
 	}
-	if rc == C.OCELOT_NEED_MORE {
-		out := make([]byte, int(reqWr))
-		copy(out, reqBuf[:int(reqWr)])
-		return out, nil
+	if kb <= 0 || len(sortedLocal)%kb != 0 {
+		return nil, 0, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	return nil, StatusError{Code: int32(rc)}
+	cnt := len(sortedLocal) / kb
+	if cnt == 0 {
+		return nil, 0, nil
+	}
+	return unsafe.Pointer(&sortedLocal[0]), C.size_t(cnt), nil
+}
+
+func translateSyncDecodeStatus(rc C.ocelot_status_t) (DecodeProgress, error) {
+	switch rc {
+	case C.OCELOT_OK:
+		return ProgressSolved, nil
+	case C.OCELOT_NEED_MORE:
+		return ProgressNeedMore, nil
+	default:
+		return ProgressNeedMore, checkStatus(rc)
+	}
+}
+
+func (d *SyncDecoder) Decode(sortedLocal []byte) (DecodeProgress, error) {
+	if d == nil || d.state == nil {
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	st := d.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	defer runtime.KeepAlive(st)
+	if err := st.ensureOpenLocked(); err != nil {
+		return ProgressNeedMore, err
+	}
+	borrow := st.cfg.maxKeys > 0 && (st.cfg.flags&SyncFlagBorrowSorted) != 0
+	ptr, cnt, err := prepareSortedLocalArg(sortedLocal, int(st.cfg.keyBytes), borrow)
+	if err != nil {
+		return ProgressNeedMore, err
+	}
+	rc := C.ocelot_sync_decoder_decode(st.handle, ptr, cnt)
+	runtime.KeepAlive(sortedLocal)
+	return translateSyncDecodeStatus(rc)
+}
+
+func (d *SyncDecoder) DecodeMTWithScratch(sortedLocal []byte, threads int, scratch *SyncMtScratch) (DecodeProgress, error) {
+	if d == nil || d.state == nil {
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	st := d.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	defer runtime.KeepAlive(st)
+	if err := st.ensureOpenLocked(); err != nil {
+		return ProgressNeedMore, err
+	}
+	if threads <= 0 || uint32(threads) > SyncMaxThreads {
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	if scratch == nil || scratch.state == nil {
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_INVALID_INPUT)}
+	}
+	nt := uint32(threads)
+	need, err := st.mtNeedLocked(nt)
+	if err != nil {
+		return ProgressNeedMore, err
+	}
+	borrow := st.cfg.maxKeys > 0 && (st.cfg.flags&SyncFlagBorrowSorted) != 0
+	ptr, cnt, err := prepareSortedLocalArg(sortedLocal, int(st.cfg.keyBytes), borrow)
+	if err != nil {
+		return ProgressNeedMore, err
+	}
+
+	sst := scratch.state
+	sst.mu.Lock()
+	defer sst.mu.Unlock()
+	defer runtime.KeepAlive(sst)
+	if sst.closed {
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	if sst.arenaBytes < need || (nt > 1 && sst.maxThreads < nt) {
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
+	}
+	if nt == 1 {
+		rc := C.ocelot_sync_decoder_decode(st.handle, ptr, cnt)
+		runtime.KeepAlive(sortedLocal)
+		return translateSyncDecodeStatus(rc)
+	}
+	if sst.pool == nil || sst.arena == nil {
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	rc := C.ocelot_go_sync_decoder_decode_mt(
+		st.handle,
+		ptr,
+		cnt,
+		C.uint32_t(nt),
+		sst.pool,
+		sst.arena,
+		sst.arenaBytes,
+	)
+	runtime.KeepAlive(sortedLocal)
+	return translateSyncDecodeStatus(rc)
+}
+
+func (d *SyncDecoder) DecodeMT(sortedLocal []byte, threads int) (DecodeProgress, error) {
+	if d == nil || d.state == nil {
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+	}
+	st := d.state
+	st.mu.Lock()
+	defer runtime.KeepAlive(st)
+	if err := st.ensureOpenLocked(); err != nil {
+		st.mu.Unlock()
+		return ProgressNeedMore, err
+	}
+	if threads <= 0 || uint32(threads) > SyncMaxThreads {
+		st.mu.Unlock()
+		return ProgressNeedMore, StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
+	}
+	nt := uint32(threads)
+	borrow := st.cfg.maxKeys > 0 && (st.cfg.flags&SyncFlagBorrowSorted) != 0
+	ptr, cnt, err := prepareSortedLocalArg(sortedLocal, int(st.cfg.keyBytes), borrow)
+	if err != nil {
+		st.mu.Unlock()
+		return ProgressNeedMore, err
+	}
+	if nt == 1 {
+		rc := C.ocelot_sync_decoder_decode(st.handle, ptr, cnt)
+		runtime.KeepAlive(sortedLocal)
+		st.mu.Unlock()
+		return translateSyncDecodeStatus(rc)
+	}
+	need, err := st.mtNeedLocked(nt)
+	if err != nil {
+		st.mu.Unlock()
+		return ProgressNeedMore, err
+	}
+	if st.mtScratch != nil && st.mtScratch.state != nil {
+		sstCheck := st.mtScratch.state
+		sstCheck.mu.Lock()
+		reusable := !sstCheck.closed && sstCheck.arena != nil && sstCheck.pool != nil &&
+			sstCheck.arenaBytes >= need && sstCheck.maxThreads >= nt
+		sstCheck.mu.Unlock()
+		runtime.KeepAlive(sstCheck)
+		if !reusable {
+			st.mtScratch.Close()
+			st.mtScratch = nil
+		}
+	}
+	if st.mtScratch == nil {
+		scr, err := newMtScratchFromBytes(need, nt)
+		if err != nil {
+			st.mu.Unlock()
+			return ProgressNeedMore, err
+		}
+		st.mtScratch = scr
+	}
+	sst := st.mtScratch.state
+	sst.mu.Lock()
+	rc := C.ocelot_go_sync_decoder_decode_mt(
+		st.handle,
+		ptr,
+		cnt,
+		C.uint32_t(nt),
+		sst.pool,
+		sst.arena,
+		sst.arenaBytes,
+	)
+	runtime.KeepAlive(sortedLocal)
+	sst.mu.Unlock()
+	st.mu.Unlock()
+	return translateSyncDecodeStatus(rc)
 }
 
 func (d *SyncDecoder) DiffCounts() (int, int, error) {
-	if d == nil || d.state == nil || d.state.inCallback.Load() {
+	if d == nil || d.state == nil {
 		return 0, 0, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st := d.state
@@ -1019,63 +1302,68 @@ func (d *SyncDecoder) DiffCounts() (int, int, error) {
 	if err := st.ensureOpenLocked(); err != nil {
 		return 0, 0, err
 	}
-	var nr, nl C.size_t
-	if err := checkStatus(C.ocelot_sync_decoder_diff_counts(st.handle, &nr, &nl)); err != nil {
+	c0 := st.cCounts
+	c1 := (*C.size_t)(unsafe.Add(unsafe.Pointer(st.cCounts), unsafe.Sizeof(*st.cCounts)))
+	if err := checkStatus(C.ocelot_sync_decoder_diff_counts(st.handle, c0, c1)); err != nil {
 		return 0, 0, err
 	}
-	nri, err := checkedSizeToInt(nr)
-	if err != nil {
-		return 0, 0, err
-	}
-	nli, err := checkedSizeToInt(nl)
-	if err != nil {
-		return 0, 0, err
-	}
-	return nri, nli, nil
+	return int(*c0), int(*c1), nil
 }
 
-func (d *SyncDecoder) ExtractDiff() ([]byte, []byte, error) {
-	if d == nil || d.state == nil || d.state.inCallback.Load() {
-		return nil, nil, StatusError{Code: int32(C.OCELOT_BAD_STATE)}
+func (d *SyncDecoder) ExtractDiffInto(remote, local []byte) error {
+	if d == nil || d.state == nil {
+		return StatusError{Code: int32(C.OCELOT_BAD_STATE)}
 	}
 	st := d.state
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	defer runtime.KeepAlive(st)
 	if err := st.ensureOpenLocked(); err != nil {
-		return nil, nil, err
+		return err
 	}
-	var nr, nl C.size_t
-	if err := checkStatus(C.ocelot_sync_decoder_diff_counts(st.handle, &nr, &nl)); err != nil {
-		return nil, nil, err
+	kb := int(st.cfg.keyBytes)
+	if kb <= 0 || len(remote)%kb != 0 || len(local)%kb != 0 {
+		return StatusError{Code: int32(C.OCELOT_INVALID_SIZE)}
 	}
-	rBytes, err := checkedMulSize(nr, st.cfg.keyBytes)
-	if err != nil {
-		return nil, nil, err
+	c0 := st.cCounts
+	c1 := (*C.size_t)(unsafe.Add(unsafe.Pointer(st.cCounts), unsafe.Sizeof(*st.cCounts)))
+	if err := checkStatus(C.ocelot_sync_decoder_diff_counts(st.handle, c0, c1)); err != nil {
+		return err
 	}
-	lBytes, err := checkedMulSize(nl, st.cfg.keyBytes)
-	if err != nil {
-		return nil, nil, err
+	remCap := len(remote) / kb
+	locCap := len(local) / kb
+	if remCap < int(*c0) || locCap < int(*c1) {
+		return StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
 	}
-	rLen, err := checkedSizeToInt(rBytes)
-	if err != nil {
-		return nil, nil, err
-	}
-	lLen, err := checkedSizeToInt(lBytes)
-	if err != nil {
-		return nil, nil, err
-	}
-	remOut := make([]byte, rLen)
-	locOut := make([]byte, lLen)
 	var rPtr, lPtr unsafe.Pointer
-	if rLen > 0 {
-		rPtr = unsafe.Pointer(&remOut[0])
+	if remCap > 0 {
+		rPtr = unsafe.Pointer(&remote[0])
 	}
-	if lLen > 0 {
-		lPtr = unsafe.Pointer(&locOut[0])
+	if locCap > 0 {
+		lPtr = unsafe.Pointer(&local[0])
 	}
-	if err := checkStatus(C.ocelot_sync_decoder_extract_diff(st.handle, rPtr, nr, lPtr, nl)); err != nil {
+	rc := C.ocelot_sync_decoder_extract_diff(
+		st.handle,
+		rPtr,
+		C.size_t(remCap),
+		lPtr,
+		C.size_t(locCap),
+	)
+	runtime.KeepAlive(remote)
+	runtime.KeepAlive(local)
+	return checkStatus(rc)
+}
+
+func (d *SyncDecoder) ExtractDiff() ([]byte, []byte, error) {
+	rn, ln, err := d.DiffCounts()
+	if err != nil {
 		return nil, nil, err
 	}
-	return remOut, locOut, nil
+	kb := int(d.state.cfg.keyBytes)
+	rem := make([]byte, rn*kb)
+	loc := make([]byte, ln*kb)
+	if err := d.ExtractDiffInto(rem, loc); err != nil {
+		return nil, nil, err
+	}
+	return rem, loc, nil
 }

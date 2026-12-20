@@ -5,7 +5,7 @@ project(ocelot
     LANGUAGES C CXX
 )
 
-option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 59-export OCELOT_1.0 version script" ON)
+option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 61-export OCELOT_1.0 version script" ON)
 option(OCELOT_BUILD_TESTS "Build C99 ABI & C++20 unit/differential test suite" ON)
 option(OCELOT_BUILD_SYNC_SHOOTOUT "Build algebraic sync benchmark harness" OFF)
 option(OCELOT_BUILD_BENCH "Build native OCELOT01 JSONL benchmark adapter (requires OpenSSL libcrypto)" OFF)
@@ -68,22 +68,22 @@ endif()
 set(OCELOT_CORE_SOURCES
     src/core/ocelot_dispatch.cpp
     src/core/ocelot_api.cpp
-    src/kernels/ocelot_kernels_scalar.cpp
-)
-
-foreach(_opt_core IN ITEMS
     src/core/ocelot_wire.cpp
     src/core/ocelot_slab_builder.cpp
     src/core/ocelot_peel_decoder.cpp
     src/core/ocelot_pinsketch.cpp
-    src/core/ocelot_v2_sr_irs.cpp
-    src/core/ocelot_v2_slpb8.cpp
-    src/core/ocelot_v2_t3_t5.cpp
+    src/core/ocelot_sync_prp.cpp
+    src/core/ocelot_sync_arena.cpp
+    src/core/ocelot_sync_ingest.cpp
+    src/core/ocelot_sync_wire.cpp
+    src/core/ocelot_sync_bch.cpp
+    src/core/ocelot_sync_plane1.cpp
+    src/core/ocelot_sync_plane2.cpp
+    src/core/ocelot_sync_m4ri.cpp
+    src/core/ocelot_sync_commit.cpp
+    src/core/ocelot_sync_api.cpp
+    src/kernels/ocelot_kernels_scalar.cpp
 )
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_opt_core}")
-        list(APPEND OCELOT_CORE_SOURCES "${_opt_core}")
-    endif()
-endforeach()
 
 add_library(ocelot_core_obj OBJECT ${OCELOT_CORE_SOURCES})
 target_include_directories(ocelot_core_obj PUBLIC
@@ -120,6 +120,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     ocelot_try_add_simd_tu(ocelot_k_ssse3
         src/kernels/ocelot_kernels_ssse3.cpp OCELOT_HAS_KERNEL_SSSE3
         -mssse3 -mpclmul -mno-avx -mno-avx2 -mno-avx512f -mno-aes -mno-gfni -mno-bmi -mno-bmi2)
+
+    ocelot_try_add_simd_tu(ocelot_k_sync_ssse3
+        src/kernels/ocelot_sync_ssse3.cpp OCELOT_HAS_KERNEL_SYNC_SSSE3
+        -mssse3 -mno-pclmul -mno-aes -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2 -mno-avx512f
+        -mno-gfni -mno-vaes -mno-vpclmulqdq -mno-bmi -mno-bmi2 -mno-lzcnt -mno-popcnt)
 
     ocelot_try_add_simd_tu(ocelot_k_avx2
         src/kernels/ocelot_kernels_avx2.cpp OCELOT_HAS_KERNEL_AVX2
@@ -180,7 +185,7 @@ elseif(OCELOT_NEEDS_POSIX_THREADS)
     target_link_libraries(ocelot PUBLIC Threads::Threads)
 endif()
 
-# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with unified 59-export OCELOT_1.0 map)
+# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with unified 61-export OCELOT_1.0 map)
 if(OCELOT_BUILD_SHARED)
     add_library(ocelot_shared SHARED ${OCELOT_OBJ_TARGETS})
     add_library(ocelot::ocelot_shared ALIAS ocelot_shared)
@@ -230,18 +235,20 @@ if(OCELOT_BUILD_TESTS)
     endif()
     add_test(NAME test_c99_abi COMMAND test_c99_abi)
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/reconcile_demo.c")
-        add_executable(reconcile_demo examples/reconcile_demo.c)
-        if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-            target_compile_options(reconcile_demo PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    foreach(_c_demo IN ITEMS reconcile_demo sync_rateless_demo)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/${_c_demo}.c")
+            add_executable(${_c_demo} "examples/${_c_demo}.c")
+            if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(${_c_demo} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+            endif()
+            if(TARGET ocelot_shared)
+                target_link_libraries(${_c_demo} PRIVATE ocelot::ocelot_shared)
+            else()
+                target_link_libraries(${_c_demo} PRIVATE ocelot::ocelot)
+            endif()
+            add_test(NAME ${_c_demo} COMMAND ${_c_demo})
         endif()
-        if(TARGET ocelot_shared)
-            target_link_libraries(reconcile_demo PRIVATE ocelot::ocelot_shared)
-        else()
-            target_link_libraries(reconcile_demo PRIVATE ocelot::ocelot)
-        endif()
-        add_test(NAME reconcile_demo COMMAND reconcile_demo)
-    endif()
+    endforeach()
 
     set(OCELOT_TEST_THREAD_LIBS "")
     if(OCELOT_NEEDS_POSIX_THREADS)
@@ -252,6 +259,12 @@ if(OCELOT_BUILD_TESTS)
         test_scalar_core
         test_simd_kats
         test_kit_experiments
+        test_sync_gf48
+        test_sync_wire
+        test_sync_haar
+        test_sync_grouped
+        test_sync_mt
+        test_sync_arena
     )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_cxx_test}.cpp")
             add_executable(${_cxx_test} "tests/${_cxx_test}.cpp")
@@ -266,7 +279,7 @@ if(OCELOT_BUILD_TESTS)
     endforeach()
 
     if(EMSCRIPTEN)
-        foreach(_c_test IN ITEMS test_c99_abi reconcile_demo)
+        foreach(_c_test IN ITEMS test_c99_abi reconcile_demo sync_rateless_demo)
             if(TARGET ${_c_test})
                 target_link_options(${_c_test} PRIVATE -sALLOW_MEMORY_GROWTH=1)
             endif()
@@ -295,21 +308,15 @@ if(OCELOT_BUILD_BENCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/adapters/ben
     target_link_libraries(ocelot-bench-ocelot PRIVATE ocelot::ocelot OpenSSL::Crypto Threads::Threads)
 endif()
 
-if(OCELOT_BUILD_SYNC_SHOOTOUT AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+if(OCELOT_BUILD_SYNC_SHOOTOUT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/sync/bench_ocelot_sync.cpp")
     find_package(Threads REQUIRED)
-    add_executable(ocelot_v2_shootout bench/v2_shootout/bench_ocelot_v2_shootout.cpp)
-    target_include_directories(ocelot_v2_shootout PRIVATE
+    add_executable(bench_ocelot_sync bench/sync/bench_ocelot_sync.cpp)
+    target_include_directories(bench_ocelot_sync PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src"
-        "${CMAKE_CURRENT_SOURCE_DIR}/bench/v2_shootout"
+        "${CMAKE_CURRENT_SOURCE_DIR}/bench/sync"
     )
-    target_compile_options(ocelot_v2_shootout PRIVATE
-        ${OCELOT_COMMON_CXX_FLAGS}
-        -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vbmi -mavx512vbmi2 -mavx512bitalg -mavx512vpopcntdq
-        -mpclmul -mvpclmulqdq -maes -mvaes -mgfni
-        -mbmi -mbmi2 -mlzcnt -mpopcnt
-    )
-    target_link_libraries(ocelot_v2_shootout PRIVATE ocelot::ocelot Threads::Threads)
+    target_compile_options(bench_ocelot_sync PRIVATE ${OCELOT_COMMON_CXX_FLAGS})
+    target_link_libraries(bench_ocelot_sync PRIVATE ocelot::ocelot Threads::Threads)
 endif()
 
 if(OCELOT_BUILD_FUZZERS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_ocelot_wire_and_api.cpp")
@@ -331,6 +338,19 @@ if(OCELOT_BUILD_FUZZERS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_ocelot
         target_link_libraries(fuzz_ocelot_wire_and_api PRIVATE bcrypt)
     elseif(OCELOT_NEEDS_POSIX_THREADS)
         target_link_libraries(fuzz_ocelot_wire_and_api PRIVATE Threads::Threads)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_ocelot_sync.cpp")
+        add_executable(fuzz_ocelot_sync fuzz/fuzz_ocelot_sync.cpp ${OCELOT_FUZZ_OBJ_TARGETS})
+        target_include_directories(fuzz_ocelot_sync PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_compile_definitions(fuzz_ocelot_sync PRIVATE OCELOT_STATIC)
+        target_compile_options(fuzz_ocelot_sync PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer)
+        target_link_options(fuzz_ocelot_sync PRIVATE -fsanitize=fuzzer)
+        if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
+            target_link_libraries(fuzz_ocelot_sync PRIVATE bcrypt)
+        elseif(OCELOT_NEEDS_POSIX_THREADS)
+            target_link_libraries(fuzz_ocelot_sync PRIVATE Threads::Threads)
+        endif()
     endif()
 endif()
 

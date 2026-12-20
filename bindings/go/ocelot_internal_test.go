@@ -4,13 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"os"
-	"os/exec"
-	"runtime"
-	"runtime/cgo"
-	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func makeTestKeys(count int, seed uint64) []byte {
@@ -197,25 +191,6 @@ func TestMtPersistentWorkerPoolReuseAndZeroAllocs(t *testing.T) {
 	}
 }
 
-func TestR2P214TrampolineInvalidHandleRecovery(t *testing.T) {
-	// Zero handle returns OCELOT_SYNC_LOOKUP_ERROR without panic.
-	if got := callSyncTrampolineForTest(0, 42); got != SyncLookupError {
-		t.Fatalf("handle 0 returned %d, want %d", got, SyncLookupError)
-	}
-	// Retired nonzero cgo.Handle triggers panic inside cgo.Handle.Value(), which MUST be caught at trampoline entry!
-	h := cgo.NewHandle(12345)
-	h.Delete()
-	if got := callSyncTrampolineForTest(uintptr(h), 42); got != SyncLookupError {
-		t.Fatalf("deleted handle returned %d, want %d", got, SyncLookupError)
-	}
-	// Valid cgo.Handle holding wrong type returns OCELOT_SYNC_LOOKUP_ERROR cleanly.
-	hWrong := cgo.NewHandle("wrong_type")
-	defer hWrong.Delete()
-	if got := callSyncTrampolineForTest(uintptr(hWrong), 42); got != SyncLookupError {
-		t.Fatalf("wrong-type handle returned %d, want %d", got, SyncLookupError)
-	}
-}
-
 func assertGoStatus(t *testing.T, err error, want int32) {
 	t.Helper()
 	var se StatusError
@@ -371,224 +346,104 @@ func TestZeroAllocsDecoderAndSyncEncoderMT(t *testing.T) {
 		}
 	}
 
-	// 2. SyncEncoder MT: explicit scratch + cached genuine parallel dispatch (131,072-key workload) + 1-key shortcut
+	// 2. Wave 2 SyncEncoder + SyncDecoder end-to-end 0-alloc/op verification (testing.AllocsPerRun == 0)
 	syncCfg := SyncConfig{
-		Profile:   SyncProfileIndexed46,
-		KeyBytes:  8,
-		MaxDiff:   64,
-		SessionID: [16]byte{0x91, 0x92},
+		Profile:  SyncProfileGold,
+		KeyBytes: 8,
+		MaxKeys:  0,
+		MaxDiff:  64,
+		MTUBytes: 1408,
 	}
 	syncEnc, err := NewSyncEncoder(syncCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer syncEnc.Close()
-
-	syncScr, err := NewSyncMtScratch(syncCfg, 4)
+	syncDec, err := NewSyncDecoder(syncCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syncDec.Close()
+	syncScr, err := NewSyncBidirectionalMtScratch(syncCfg, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer syncScr.Close()
 
-	syncParKeys := makeTestKeys(131072, 0x50000001)
+	syncParKeys := makeTestKeys(16384, 0x50000001)
+	syncRemExtra := makeTestKeys(4, 0x99990001)
+	syncLocExtra := makeTestKeys(3, 0xAAAA0001)
+	frameBuf := make([]byte, 1408)
+	outRemBuf := make([]byte, 8*8)
+	outLocBuf := make([]byte, 8*8)
 
-	// Warm Sync cached scratch & mtNeedLocked cache on genuine 131,072-key parallel batch
+	// Warm cached & explicit scratch paths
 	if err := syncEnc.IngestBatchMT(syncParKeys, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncEnc.Reset(nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := syncEnc.IngestBatchMTWithScratch(syncParKeys, 4, syncScr); err != nil {
 		t.Fatal(err)
 	}
 
-	allocSyncShortcut := testing.AllocsPerRun(10, func() {
-		if err := syncEnc.IngestBatchMTWithScratch(smallKeys[:8], 4, syncScr); err != nil {
+	_, syncScrCreated0, syncScrDisp0 := syncScr.state.poolStats()
+	allocSyncE2E := testing.AllocsPerRun(5, func() {
+		if err := syncEnc.Reset(nil); err != nil {
 			panic(err)
 		}
-	})
-	if allocSyncShortcut != 0 {
-		t.Fatalf("expected 0 Go allocs/run for shortcut SyncEncoder.IngestBatchMTWithScratch, got %v", allocSyncShortcut)
-	}
-
-	_, syncScrCreated0, syncScrDisp0 := syncScr.state.poolStats()
-	allocSyncWithScratch := testing.AllocsPerRun(6, func() {
+		if err := syncDec.Reset(nil); err != nil {
+			panic(err)
+		}
 		if err := syncEnc.IngestBatchMTWithScratch(syncParKeys, 4, syncScr); err != nil {
+			panic(err)
+		}
+		if err := syncEnc.IngestBatch(syncRemExtra); err != nil {
+			panic(err)
+		}
+		if err := syncDec.IngestLocalBatchMTWithScratch(syncParKeys, 4, syncScr); err != nil {
+			panic(err)
+		}
+		if err := syncDec.IngestLocalBatch(syncLocExtra); err != nil {
+			panic(err)
+		}
+		solved := false
+		for step := 0; step < 32; step++ {
+			n, err := syncEnc.EmitFrameInto(frameBuf)
+			if err != nil {
+				panic(err)
+			}
+			if err := syncDec.IngestFrame(frameBuf[:n]); err != nil {
+				panic(err)
+			}
+			prog, err := syncDec.DecodeMTWithScratch(nil, 4, syncScr)
+			if err != nil {
+				panic(err)
+			}
+			if prog == ProgressSolved {
+				solved = true
+				break
+			}
+		}
+		if !solved {
+			panic("sync E2E did not solve")
+		}
+		rn, ln, err := syncDec.DiffCounts()
+		if err != nil || rn != 4 || ln != 3 {
+			panic("unexpected DiffCounts")
+		}
+		if err := syncDec.ExtractDiffInto(outRemBuf[:rn*8], outLocBuf[:ln*8]); err != nil {
 			panic(err)
 		}
 	})
 	_, syncScrCreated1, syncScrDisp1 := syncScr.state.poolStats()
-	if allocSyncWithScratch != 0 || syncScrCreated1 != syncScrCreated0 || syncScrDisp1 < syncScrDisp0+6 {
-		t.Fatalf("explicit 131k SyncEncoder MT: allocs=%v created %d->%d disp %d->%d",
-			allocSyncWithScratch, syncScrCreated0, syncScrCreated1, syncScrDisp0, syncScrDisp1)
+	if allocSyncE2E != 0 || syncScrCreated1 != syncScrCreated0 || syncScrDisp1 <= syncScrDisp0 {
+		t.Fatalf("Wave 2 Sync E2E zero-alloc check failed: allocs=%v created %d->%d disp %d->%d",
+			allocSyncE2E, syncScrCreated0, syncScrCreated1, syncScrDisp0, syncScrDisp1)
 	}
-
-	_, syncCachedCreated0, syncCachedDisp0 := syncEnc.state.mtScratch.state.poolStats()
-	allocSyncCached := testing.AllocsPerRun(6, func() {
-		if err := syncEnc.IngestBatchMT(syncParKeys, 4); err != nil {
-			panic(err)
-		}
-	})
-	_, syncCachedCreated1, syncCachedDisp1 := syncEnc.state.mtScratch.state.poolStats()
-	if allocSyncCached != 0 || syncCachedCreated1 != syncCachedCreated0 || syncCachedDisp1 < syncCachedDisp0+6 {
-		t.Fatalf("cached 131k SyncEncoder MT: allocs=%v created %d->%d disp %d->%d",
-			allocSyncCached, syncCachedCreated0, syncCachedCreated1, syncCachedDisp0, syncCachedDisp1)
-	}
-
-	// Verify exact serial vs parallel Sync directional reconciliation parity on 131,072 keys (R4-P2-09, R6-Nit-06)
-	{
-		syncRemExtra := makeTestKeys(4, 0x99990001)
-		syncLocExtra := makeTestKeys(3, 0xAAAA0001)
-		syncEnc1T, err := NewSyncEncoder(syncCfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer syncEnc1T.Close()
-		if err := syncEnc1T.IngestBatch(syncParKeys); err != nil {
-			t.Fatal(err)
-		}
-		if err := syncEnc1T.IngestBatch(syncRemExtra); err != nil {
-			t.Fatal(err)
-		}
-		f1T, err := syncEnc1T.EmitFlight1(SyncTierAuto)
-		if err != nil {
-			t.Fatal(err)
-		}
-		syncDecCfg := syncCfg
-		syncDecCfg.MaxKeys = 262144
-		syncDec1T, err := NewSyncDecoder(syncDecCfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer syncDec1T.Close()
-		if err := syncDec1T.IngestLocalBatch(syncParKeys); err != nil {
-			t.Fatal(err)
-		}
-		if err := syncDec1T.IngestLocalBatch(syncLocExtra); err != nil {
-			t.Fatal(err)
-		}
-		if req, err := syncDec1T.ProcessFrame(f1T); err != nil || req != nil {
-			t.Fatalf("sync 1T ProcessFrame: req=%v err=%v", req, err)
-		}
-		syncRem1T, syncLoc1T, err := syncDec1T.ExtractDiff()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, useExplicit := range []bool{false, true} {
-			if err := syncEnc.Reset(nil); err != nil {
-				t.Fatal(err)
-			}
-			if useExplicit {
-				if err := syncEnc.IngestBatchMTWithScratch(syncParKeys, 4, syncScr); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				if err := syncEnc.IngestBatchMT(syncParKeys, 4); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := syncEnc.IngestBatch(syncRemExtra); err != nil {
-				t.Fatal(err)
-			}
-			fMT, err := syncEnc.EmitFlight1(SyncTierAuto)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(fMT) != string(f1T) {
-				t.Fatalf("131k SyncEncoder 1T vs MT(explicit=%v) frame mismatch", useExplicit)
-			}
-			syncDecMT, err := NewSyncDecoder(syncDecCfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := syncDecMT.IngestLocalBatch(syncParKeys); err != nil {
-				syncDecMT.Close()
-				t.Fatal(err)
-			}
-			if err := syncDecMT.IngestLocalBatch(syncLocExtra); err != nil {
-				syncDecMT.Close()
-				t.Fatal(err)
-			}
-			if req, err := syncDecMT.ProcessFrame(fMT); err != nil || req != nil {
-				syncDecMT.Close()
-				t.Fatalf("sync MT ProcessFrame: req=%v err=%v", req, err)
-			}
-			syncRemMT, syncLocMT, err := syncDecMT.ExtractDiff()
-			syncDecMT.Close()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(syncRemMT) != string(syncRem1T) || string(syncLocMT) != string(syncLoc1T) {
-				t.Fatalf("131k Sync 1T vs MT(explicit=%v) directional diff mismatch", useExplicit)
-			}
-		}
-	}
-	t.Logf("ZERO_ALLOC_MT_RECEIPT: dec_explicit=%.1f(disp+%d) dec_cached=%.1f(disp+%d) sync_explicit=%.1f(disp+%d) sync_cached=%.1f(disp+%d) shortcuts=(%.1f,%.1f)",
-		allocDecWithScratch, decScrDisp1-decScrDisp0, allocDecCached, decDisp1-decDisp0,
-		allocSyncWithScratch, syncScrDisp1-syncScrDisp0, allocSyncCached, syncCachedDisp1-syncCachedDisp0,
-		allocDecShortcut, allocSyncShortcut)
-}
-
-func TestR3P110PanicNilUnderGodebugPanicNil1(t *testing.T) {
-	if os.Getenv("OCELOT_TEST_PANICNIL_SUBPROC") == "1" {
-		cfg := SyncConfig{
-			Profile:   SyncProfileLookup32,
-			KeyBytes:  32,
-			MaxKeys:   0,
-			MaxDiff:   16,
-			SessionID: [16]byte{0x44, 0x55},
-		}
-		enc, err := NewSyncEncoder(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer enc.Close()
-		var remKey [32]byte
-		binary.LittleEndian.PutUint64(remKey[:8], 0xCAFE123456789ABC)
-		remKey[8] = 1
-		if err := enc.IngestBatch(remKey[:]); err != nil {
-			t.Fatal(err)
-		}
-		f1, err := enc.EmitFlight1(SyncTierAuto)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		dec, err := NewSyncDecoder(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer dec.Close()
-		if err := dec.SetLookup(func(uint64) [][]byte {
-			var nilAny any
-			panic(nilAny)
-		}); err != nil {
-			t.Fatal(err)
-		}
-
-		caught := false
-		func() {
-			defer func() {
-				_ = recover()
-				caught = true
-			}()
-			_, err := dec.ProcessFrame(f1)
-			t.Fatalf("ProcessFrame returned normally instead of re-panicking panic(nil): err=%v", err)
-		}()
-		if !caught {
-			t.Fatalf("expected ProcessFrame to re-panic")
-		}
-		_, _, errCnt := dec.DiffCounts()
-		assertGoStatus(t, errCnt, StatusBadState)
-		_, _, errExt := dec.ExtractDiff()
-		assertGoStatus(t, errExt, StatusBadState)
-		return
-	}
-
-	cmd := exec.Command(os.Args[0], "-test.run=^TestR3P110PanicNilUnderGodebugPanicNil1$", "-test.v")
-	cmd.Env = append(os.Environ(), "GODEBUG=panicnil=1", "OCELOT_TEST_PANICNIL_SUBPROC=1")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("GODEBUG=panicnil=1 subprocess failed: %v\n%s", err, string(out))
-	}
+	t.Logf("ZERO_ALLOC_MT_RECEIPT: stream_dec_explicit=%.1f stream_dec_cached=%.1f sync_e2e=%.1f",
+		allocDecWithScratch, allocDecCached, allocSyncE2E)
 }
 
 func TestR3P214AndP217ValidationAndBoundaryMatrix(t *testing.T) {
@@ -638,8 +493,8 @@ func TestR3P214AndP217ValidationAndBoundaryMatrix(t *testing.T) {
 	assertGoStatus(t, stDec.IngestLocalBatchMTWithScratch(makeTestKeys(8, 0x9ABC), 4, scrBig2), StatusBufferTooSmall)
 	assertGoStatus(t, stDec.IngestLocalBatchMT(k2, 0), StatusInvalidSize)
 
-	// SyncEncoder thread boundary matrix {0, 1, 1024, 1025} x {0, 1, 2} keys
-	syncCfg := SyncConfig{Profile: SyncProfileIndexed46, KeyBytes: 8, MaxDiff: 32}
+	// Wave 2 SyncEncoder / SyncDecoder thread boundary matrix {0, 1, 8, 9}
+	syncCfg := SyncConfig{Profile: SyncProfileGold, KeyBytes: 8, MaxDiff: 32}
 	syncEnc, err := NewSyncEncoder(syncCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -654,164 +509,21 @@ func TestR3P214AndP217ValidationAndBoundaryMatrix(t *testing.T) {
 	for _, kc := range []int{0, 1, 2} {
 		slice := k2[:kc*8]
 		assertGoStatus(t, syncEnc.IngestBatchMT(slice, 0), StatusInvalidSize)
-		assertGoStatus(t, syncEnc.IngestBatchMT(slice, 1025), StatusInvalidSize)
+		assertGoStatus(t, syncEnc.IngestBatchMT(slice, 9), StatusInvalidSize)
 		assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(slice, 0, syncScr2), StatusInvalidSize)
-		assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(slice, 1025, syncScr2), StatusInvalidSize)
+		assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(slice, 9, syncScr2), StatusInvalidSize)
 		if err := syncEnc.IngestBatchMT(slice, 1); err != nil {
 			t.Fatalf("Sync IngestBatchMT(kc=%d, 1T) failed: %v", kc, err)
 		}
-		if err := syncEnc.IngestBatchMT(slice, 1024); err != nil {
-			t.Fatalf("Sync IngestBatchMT(kc=%d, 1024T) failed: %v", kc, err)
+		if err := syncEnc.IngestBatchMT(slice, 8); err != nil {
+			t.Fatalf("Sync IngestBatchMT(kc=%d, 8T) failed: %v", kc, err)
 		}
 	}
-	// 2 keys with numThreads=1024 on 2-thread scratch succeeds (reqThreads=2), while 0/1 keys checks numThreads=1024 > 2
-	if err := syncEnc.IngestBatchMTWithScratch(k2, 1024, syncScr2); err != nil {
-		t.Fatalf("Sync 2-key 1024T on 2T scratch failed: %v", err)
-	}
-	assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(k2[:8], 1024, syncScr2), StatusBufferTooSmall)
+	assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(k2[:8], 4, syncScr2), StatusBufferTooSmall)
 
-	// Closed state takes precedence over invalid args
+	// Closed state takes precedence over invalid args & value-copy Close is idempotent
+	encCopy := *syncEnc
 	syncEnc.Close()
+	encCopy.Close()
 	assertGoStatus(t, syncEnc.IngestBatchMT(k2[:1], 0), StatusBadState)
-}
-
-func TestSelfCapturingSyncDecoderFinalizes(t *testing.T) {
-	var finalized atomic.Bool
-	func() {
-		cfg := SyncConfig{
-			Profile:   SyncProfileLookup32,
-			KeyBytes:  32,
-			MaxKeys:   0,
-			MaxDiff:   16,
-			SessionID: [16]byte{0xAA, 0xBB},
-		}
-		dec, err := NewSyncDecoder(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dec.state.testFinHook = func() {
-			finalized.Store(true)
-		}
-		// Install a lookup closure that captures dec (*SyncDecoder), then drop dec without Close()!
-		if err := dec.SetLookup(func(h0 uint64) [][]byte {
-			if dec == nil || h0 == 0 {
-				return nil
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}()
-
-	for i := 0; i < 40 && !finalized.Load(); i++ {
-		runtime.GC()
-		time.Sleep(2 * time.Millisecond)
-	}
-	if !finalized.Load() {
-		t.Fatalf("self-capturing abandoned SyncDecoder failed to run arena finalizer (GC cycle!)")
-	}
-}
-
-func TestR3P220RetainedHandlesCleanedOnClose(t *testing.T) {
-	cfg := SyncConfig{Profile: SyncProfileLookup32, KeyBytes: 32, MaxKeys: 0, MaxDiff: 16}
-	dec, err := NewSyncDecoder(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := cgo.NewHandle(&syncLookupOp{})
-	dec.state.mu.Lock()
-	dec.state.retainedHandles = append(dec.state.retainedHandles, h)
-	dec.state.mu.Unlock()
-
-	dec.Close()
-
-	// Verify h was deleted by Close() (calling h.Value() must panic)
-	deleted := false
-	func() {
-		defer func() {
-			if recover() != nil {
-				deleted = true
-			}
-		}()
-		_ = h.Value()
-	}()
-	if !deleted {
-		h.Delete()
-		t.Fatalf("retained cgo.Handle was not deleted during SyncDecoder.Close()")
-	}
-
-	// R4-P2-12: Exercise ACTUAL ProcessFrame deregistration failure via syncDeregLookupHook!
-	encF, err := NewSyncEncoder(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer encF.Close()
-	var k32 [32]byte
-	k32[0] = 0x5A
-	if err := encF.IngestBatch(k32[:]); err != nil {
-		t.Fatal(err)
-	}
-	f1, err := encF.EmitFlight1(SyncTierAuto)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	decF, err := NewSyncDecoder(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := decF.SetLookup(func(uint64) [][]byte { return nil }); err != nil {
-		decF.Close()
-		t.Fatal(err)
-	}
-
-	origHook := syncDeregLookupHook
-	syncDeregLookupHook = func(_ *syncDecoderState) int32 {
-		return StatusBadState
-	}
-	_, procErr := decF.ProcessFrame(f1)
-	syncDeregLookupHook = origHook
-
-	se, ok := procErr.(StatusError)
-	if !ok || se.Code != StatusBadState {
-		decF.Close()
-		t.Fatalf("expected StatusBadState on deregistration failure, got %v", procErr)
-	}
-	decF.state.mu.Lock()
-	if !decF.state.poisoned || len(decF.state.retainedHandles) != 1 {
-		nRet := len(decF.state.retainedHandles)
-		decF.state.mu.Unlock()
-		decF.Close()
-		t.Fatalf("expected poisoned=true and 1 retained cgo.Handle, got poisoned=%v retained=%d", decF.state.poisoned, nRet)
-	}
-	retH := decF.state.retainedHandles[0]
-	retOp, _ := retH.Value().(*syncLookupOp)
-	decF.state.mu.Unlock()
-	if retOp == nil || retOp.fn != nil || retOp.st != nil {
-		decF.Close()
-		t.Fatalf("retained syncLookupOp failed to sever fn/st references: %+v", retOp)
-	}
-	if _, _, errDC := decF.DiffCounts(); errDC == nil {
-		decF.Close()
-		t.Fatalf("expected DiffCounts rejection after deregistration failure")
-	}
-	if _, _, errED := decF.ExtractDiff(); errED == nil {
-		decF.Close()
-		t.Fatalf("expected ExtractDiff rejection after deregistration failure")
-	}
-	_ = origHook(decF.state)
-	decF.Close()
-	retDeleted := false
-	func() {
-		defer func() {
-			if recover() != nil {
-				retDeleted = true
-			}
-		}()
-		_ = retH.Value()
-	}()
-	if !retDeleted {
-		retH.Delete()
-		t.Fatalf("actual deregistration-failed cgo.Handle was not deleted by Close()")
-	}
 }

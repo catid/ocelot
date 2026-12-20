@@ -6,7 +6,7 @@
 
 #include "ocelot.h"
 #include "core/ocelot_core_internal.hpp"
-#include "core/ocelot_v2_internal.hpp"
+#include "internal/ocelot_sync_internal.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -516,84 +516,71 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
         CHECK(dec_ovf->gate_adj_energy_hi > 0ULL);
     }
 
-    /* Verify O3 PinSketch Newton fast path handles PS24 (cap=24), cap=1..2, and {0, 1} even-parity root 0! */
+    /* Verify Wave 2 GF(2^48) (0x2D) G12/G24 BCH head solver handles {0, 1}, {1}, {0, a, b}, and capacity boundaries! */
     {
-        const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(OCELOT_ISA_AUTO);
-        uint64_t syn32[32] = {};
-        const uint64_t roots_01[2] = {0ULL, 1ULL};
-        kt->gf64_pinsketch_accum_d32(roots_01, 2u, syn32);
-        uint64_t ps24_padded[32] = {};
-        std::memcpy(ps24_padded, syn32, 24u * sizeof(uint64_t));
+        auto accum_odd_moments = [](const uint64_t* roots, uint32_t n_roots, uint32_t m_odd, uint64_t* S_odd) {
+            std::memset(S_odd, 0, m_odd * sizeof(uint64_t));
+            for (uint32_t ri = 0u; ri < n_roots; ++ri) {
+                const uint64_t u = roots[ri] & ocelot::kSyncGf48Mask;
+                if (u == 0ULL) continue;
+                const uint64_t u2 = ocelot::sync_core_gf48_sqr(u);
+                uint64_t cur = u;
+                for (uint32_t k = 0u; k < m_odd; ++k) {
+                    S_odd[k] ^= cur;
+                    cur = ocelot::sync_core_gf48_mul(cur, u2);
+                }
+            }
+        };
 
+        uint64_t S24[24] = {};
         uint64_t out_roots[32] = {};
         uint32_t out_cnt = 0u;
-        /* {0, 1} with expected_parity = 0 (even) MUST return both {0, 1}! */
-        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, ps24_padded, 24u, 0, out_roots, out_cnt));
+
+        /* {0, 1} with parity = 0 (even) MUST return both {0, 1}! */
+        const uint64_t roots_01[2] = {0ULL, 1ULL};
+        accum_odd_moments(roots_01, 2u, 12u, S24);
+        CHECK(ocelot::sync_core_solve_bch_head(S24, 12u, 0u, 12u, out_roots, out_cnt));
+        std::sort(out_roots, out_roots + out_cnt);
         CHECK(out_cnt == 2u && out_roots[0] == 0ULL && out_roots[1] == 1ULL);
 
-        /* {1} with expected_parity = 1 (odd) and zero-padded PS24 MUST succeed via Newton d=1 fast path! */
-        const uint64_t single_nz = 0x123456789ABCDEF1ULL;
-        std::memset(syn32, 0, sizeof(syn32));
-        kt->gf64_pinsketch_accum_d32(&single_nz, 1u, syn32);
-        std::memset(ps24_padded, 0, sizeof(ps24_padded));
-        std::memcpy(ps24_padded, syn32, 24u * sizeof(uint64_t));
-        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, ps24_padded, 24u, 1, out_roots, out_cnt));
+        /* {single_nz} with parity = 1 (odd) */
+        const uint64_t single_nz = 0x123456789ABFULL;
+        accum_odd_moments(&single_nz, 1u, 12u, S24);
+        CHECK(ocelot::sync_core_solve_bch_head(S24, 12u, 1u, 12u, out_roots, out_cnt));
         CHECK(out_cnt == 1u && out_roots[0] == single_nz);
+        /* {0, single_nz} at max_t = 1 exceeds capacity -> must reject! */
+        CHECK(!ocelot::sync_core_solve_bch_head(S24, 1u, 0u, 1u, out_roots, out_cnt));
 
-        /* cap = 1 and cap = 2 boundary calls MUST NOT read past cap (R3-Nit-05) */
-        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, &single_nz, 1u, 1, out_roots, out_cnt));
-        CHECK(out_cnt == 1u && out_roots[0] == single_nz);
-        /* {0, single_nz} at cap = 1 exceeds capacity -> must reject! */
-        CHECK(!ocelot::ocelot_v2_pinsketch_solve_cap(kt, &single_nz, 1u, 0, out_roots, out_cnt));
+        /* 3-root {0, a, b} (parity = 1): rejected at max_t = 2, solved at G12 (max_t = 12) */
+        const uint64_t roots_0ab[3] = {0ULL, 0x13579BDF2468ULL, 0x0EDCBA987653ULL};
+        accum_odd_moments(roots_0ab, 3u, 12u, S24);
+        CHECK(!ocelot::sync_core_solve_bch_head(S24, 2u, 1u, 2u, out_roots, out_cnt));
+        CHECK(ocelot::sync_core_solve_bch_head(S24, 12u, 1u, 12u, out_roots, out_cnt));
+        std::sort(out_roots, out_roots + out_cnt);
+        CHECK(out_cnt == 3u && out_roots[0] == 0ULL && out_roots[1] == roots_0ab[2] && out_roots[2] == roots_0ab[1]);
 
-        /* Explicit cap = 2 tests: d=1, d=2 ({0,a} & {a,b}), and d=3 rejection on exact 2-word buffer */
-        uint64_t syn2_bad[2] = {single_nz, 0ULL};
-        CHECK(!ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2_bad, 2u, 1, out_roots, out_cnt));
-        uint64_t syn2[2] = {syn32[0], syn32[1]};
-        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2, 2u, 1, out_roots, out_cnt));
-        CHECK(out_cnt == 1u && out_roots[0] == single_nz);
-        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2, 2u, 0, out_roots, out_cnt));
-        CHECK(out_cnt == 2u && out_roots[0] == 0ULL && out_roots[1] == single_nz);
+        /* 15 distinct roots: exceeds G12 (max_t=12), succeeds at G24 (max_t=24) */
+        uint64_t roots_15[15];
+        for (uint32_t i = 0u; i < 15u; ++i) {
+            roots_15[i] = (static_cast<uint64_t>(i + 1u) * 0x01030507090BULL) & ocelot::kSyncGf48Mask;
+        }
+        accum_odd_moments(roots_15, 15u, 24u, S24);
+        CHECK(!ocelot::sync_core_solve_bch_head(S24, 12u, 1u, 12u, out_roots, out_cnt));
+        CHECK(ocelot::sync_core_solve_bch_head(S24, 24u, 1u, 24u, out_roots, out_cnt));
+        CHECK(out_cnt == 15u);
 
-        const uint64_t roots_ab[2] = {0x13579BDF2468ACE1ULL, 0xFEDCBA9876543213ULL};
-        std::memset(syn32, 0, sizeof(syn32));
-        kt->gf64_pinsketch_accum_d32(roots_ab, 2u, syn32);
-        syn2[0] = syn32[0];
-        syn2[1] = syn32[1];
-        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2, 2u, 0, out_roots, out_cnt));
-        CHECK(out_cnt == 2u && out_roots[0] == roots_ab[0] && out_roots[1] == roots_ab[1]);
-
-        /* 3-root {0, a, b} (expected_parity = 1): rejected at cap = 2, solved at cap = 24 via d=2 + 0-root Newton branch! */
-        CHECK(!ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2, 2u, 1, out_roots, out_cnt));
-        std::memset(ps24_padded, 0, sizeof(ps24_padded));
-        std::memcpy(ps24_padded, syn32, 24u * sizeof(uint64_t));
-        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(kt, ps24_padded, 24u, 1, out_roots, out_cnt));
-        CHECK(out_cnt == 3u && out_roots[0] == 0ULL && out_roots[1] == roots_ab[0] && out_roots[2] == roots_ab[1]);
-
-        const uint64_t roots_abc[3] = {0x1111ULL, 0x2222ULL, 0x4444ULL};
-        std::memset(syn32, 0, sizeof(syn32));
-        kt->gf64_pinsketch_accum_d32(roots_abc, 3u, syn32);
-        syn2[0] = syn32[0];
-        syn2[1] = syn32[1];
-        CHECK(!ocelot::ocelot_v2_pinsketch_solve_cap(kt, syn2, 2u, 1, out_roots, out_cnt));
-
-        /* Exhaustively verify Win #1 v2_gf48_mul_short18_batch_hw across all 48 x 18 = 864 basis pairs + boundary 2^17! */
-        std::vector<uint64_t> a_vec, b_vec, ref_out(864u), fast_out(864u);
-        a_vec.reserve(864u);
-        b_vec.reserve(864u);
+        /* Exhaustively verify GF(2^48) 0x2D multiplication & inversion across all 48 x 18 = 864 basis pairs */
         for (unsigned bi = 0u; bi < 48u; ++bi) {
+            const uint64_t a = 1ULL << bi;
+            const uint64_t a_inv = ocelot::sync_core_gf48_inv(a);
+            CHECK(ocelot::sync_core_gf48_mul(a, a_inv) == 1ULL);
             for (unsigned bj = 0u; bj < 18u; ++bj) {
-                a_vec.push_back(1ULL << bi);
-                b_vec.push_back(1ULL << bj);
+                const uint64_t b = 1ULL << bj;
+                const uint64_t ab = ocelot::sync_core_gf48_mul(a, b);
+                const uint64_t ba = ocelot::sync_core_gf48_mul(b, a);
+                CHECK(ab == ba && ab != 0ULL);
             }
         }
-        ocelot::v2_gf48_mul_batch_hw(kt, a_vec.data(), b_vec.data(), ref_out.data(), 864u);
-        /* Test both out-of-place and in-place (out == a) */
-        ocelot::v2_gf48_mul_short18_batch_hw(kt, a_vec.data(), b_vec.data(), fast_out.data(), 864u);
-        CHECK(fast_out == ref_out);
-        std::vector<uint64_t> inplace_a = a_vec;
-        ocelot::v2_gf48_mul_short18_batch_hw(kt, inplace_a.data(), b_vec.data(), inplace_a.data(), 864u);
-        CHECK(inplace_a == ref_out);
     }
 
     /* R3-Nit-04: Closed-form 64-bit RHS wrap discriminator on 100 * E <= 2 * T * (n - 65) * n:
@@ -744,78 +731,83 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
     }
 }
 
-struct NewtonSpyState {
+struct SyncBch3SpyState {
     const ocelot::OcelotKernelTable* base = nullptr;
-    uint32_t mul_calls = 0u;
-    uint32_t as_calls = 0u;
-    uint32_t bm_scalar_xor_calls = 0u;
+    uint32_t bch3_calls = 0u;
 };
 
-static NewtonSpyState g_newton_spy{};
+static SyncBch3SpyState g_bch3_spy{};
 
-static void spy_gf64_mul_batch(const uint64_t* a, const uint64_t* b, uint64_t* dst, size_t count) noexcept {
-    ++g_newton_spy.mul_calls;
-    g_newton_spy.base->gf64_mul_batch(a, b, dst, count);
-}
-
-static void spy_gf64_as_batch(const uint64_t* h, uint64_t* dst, uint8_t* ok, size_t count) noexcept {
-    ++g_newton_spy.as_calls;
-    g_newton_spy.base->gf64_artin_schreier_batch(h, dst, ok, count);
-}
-
-static void spy_gf64_mul_scalar_xor_batch(uint64_t c, const uint64_t* src, uint64_t* dst, size_t count) noexcept {
-    ++g_newton_spy.bm_scalar_xor_calls;
-    g_newton_spy.base->gf64_mul_scalar_xor_batch(c, src, dst, count);
+static void spy_sync_bch3_batch(
+    const ocelot::OcelotSyncBch3Input* input,
+    ocelot::OcelotSyncBch3Result* output,
+    uint32_t count,
+    ocelot::OcelotSyncKernelScratch* scratch) noexcept
+{
+    ++g_bch3_spy.bch3_calls;
+    g_bch3_spy.base->sync_bch3_batch(input, output, count, scratch);
 }
 
 static void test_r5_peel_gate_newton_and_mt_boundaries() {
-    const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(OCELOT_ISA_AUTO);
+    const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_sync_kernels(OCELOT_ISA_AUTO);
 
-    /* 1. R4-Nit-02: Behavioral execution proof for Newton d=1 & d=2 fastpaths vs BM64 fallback (d >= 3) */
+    /* 1. Behavioral execution proof for 4-way Montgomery sync_bch3_batch across d=1, d=2, d=3 & zero-root cells */
     {
         ocelot::OcelotKernelTable spy_kt = *kt;
-        g_newton_spy.base = kt;
-        spy_kt.gf64_mul_batch = &spy_gf64_mul_batch;
-        spy_kt.gf64_artin_schreier_batch = &spy_gf64_as_batch;
-        spy_kt.gf64_mul_scalar_xor_batch = &spy_gf64_mul_scalar_xor_batch;
+        g_bch3_spy.base = kt;
+        g_bch3_spy.bch3_calls = 0u;
+        spy_kt.sync_bch3_batch = &spy_sync_bch3_batch;
 
-        uint64_t syn32[32] = {};
-        uint64_t out_roots[32] = {};
-        uint32_t out_cnt = 0u;
+        alignas(64) static uint8_t gray_mat[45056];
+        alignas(64) static uint8_t gray_rhs[22528];
+        alignas(64) static uint64_t orig_w0[1024];
+        alignas(64) static uint64_t cur_w0[1024];
+        alignas(64) static uint64_t row_aux[3072];
+        alignas(64) static uint16_t nz_r[3072];
+        ocelot::OcelotSyncKernelScratch kscr{gray_mat, gray_rhs, orig_w0, cur_w0, row_aux, nz_r};
 
-        /* d = 1 ({r1}, parity = 1): executes commit_newton_d12 d=1 without entering BM64! */
-        const uint64_t r1 = 0x13579BDF2468ACE1ULL;
-        std::memset(syn32, 0, sizeof(syn32));
-        kt->gf64_pinsketch_accum_d32(&r1, 1u, syn32);
-        g_newton_spy.mul_calls = g_newton_spy.as_calls = g_newton_spy.bm_scalar_xor_calls = 0u;
-        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(&spy_kt, syn32, 24u, 1, out_roots, out_cnt));
-        CHECK(out_cnt == 1u && out_roots[0] == r1);
-        CHECK(g_newton_spy.bm_scalar_xor_calls == 0u && g_newton_spy.as_calls == 0u && g_newton_spy.mul_calls == 2u);
+        auto make_inp = [](const uint64_t* r, uint32_t n) {
+            ocelot::OcelotSyncBch3Input in{};
+            in.parity = static_cast<uint8_t>(n & 1u);
+            for (uint32_t i = 0u; i < n; ++i) {
+                const uint64_t u = r[i];
+                const uint64_t u2 = ocelot::sync_core_gf48_sqr(u);
+                const uint64_t u3 = ocelot::sync_core_gf48_mul(u2, u);
+                const uint64_t u5 = ocelot::sync_core_gf48_mul(u3, u2);
+                in.s1 ^= u;
+                in.s3 ^= u3;
+                in.s5 ^= u5;
+            }
+            return in;
+        };
 
-        /* d = 1 + root 0 ({0, r1}, parity = 0): executes commit_newton_d12 d=1 without entering BM64! */
-        g_newton_spy.mul_calls = g_newton_spy.as_calls = g_newton_spy.bm_scalar_xor_calls = 0u;
-        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(&spy_kt, syn32, 24u, 0, out_roots, out_cnt));
-        CHECK(out_cnt == 2u && out_roots[0] == 0ULL && out_roots[1] == r1);
-        CHECK(g_newton_spy.bm_scalar_xor_calls == 0u && g_newton_spy.as_calls == 0u && g_newton_spy.mul_calls == 2u);
-
-        /* d = 2 ({r1, r2}, parity = 0): executes commit_newton_d12 d=2 Artin-Schreier path without entering BM64! */
-        const uint64_t r12[2] = {0x13579BDF2468ACE1ULL, 0xFEDCBA9876543213ULL};
-        std::memset(syn32, 0, sizeof(syn32));
-        kt->gf64_pinsketch_accum_d32(r12, 2u, syn32);
-        g_newton_spy.mul_calls = g_newton_spy.as_calls = g_newton_spy.bm_scalar_xor_calls = 0u;
-        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(&spy_kt, syn32, 24u, 0, out_roots, out_cnt));
-        CHECK(out_cnt == 2u);
-        std::sort(out_roots, out_roots + 2u);
-        CHECK(out_roots[0] == r12[0] && out_roots[1] == r12[1]);
-        CHECK(g_newton_spy.bm_scalar_xor_calls == 0u && g_newton_spy.as_calls == 1u && g_newton_spy.mul_calls >= 13u);
-
-        /* d = 3 ({r1, r2, r3}, parity = 1): falls through to BM64 (bm_scalar_xor_calls > 0)! */
-        const uint64_t r123[3] = {0x13579BDF2468ACE1ULL, 0xFEDCBA9876543213ULL, 0x0102030405060709ULL};
-        std::memset(syn32, 0, sizeof(syn32));
-        kt->gf64_pinsketch_accum_d32(r123, 3u, syn32);
-        g_newton_spy.mul_calls = g_newton_spy.as_calls = g_newton_spy.bm_scalar_xor_calls = 0u;
-        CHECK(ocelot::ocelot_v2_pinsketch_solve_cap(&spy_kt, syn32, 24u, 1, out_roots, out_cnt));
-        CHECK(out_cnt == 3u && g_newton_spy.bm_scalar_xor_calls >= 64u);
+        const uint64_t c0[1] = {0x13579BDF2461ULL};
+        const uint64_t c1[2] = {0ULL, 0x13579BDF2461ULL};
+        const uint64_t c2[2] = {0x13579BDF2461ULL, 0x2468ACE01357ULL};
+        const uint64_t c3[3] = {0x111122223333ULL, 0x444455556666ULL, 0x777788889999ULL};
+        const uint64_t c4[3] = {0ULL, 0x111122223333ULL, 0x444455556666ULL};
+        ocelot::OcelotSyncBch3Input ins[5] = {
+            make_inp(c0, 1u), make_inp(c1, 2u), make_inp(c2, 2u), make_inp(c3, 3u), make_inp(c4, 3u)
+        };
+        ocelot::OcelotSyncBch3Result outs[5]{};
+        spy_kt.sync_bch3_batch(ins, outs, 5u, &kscr);
+        CHECK(g_bch3_spy.bch3_calls == 1u);
+        CHECK(outs[0].valid == 1u && outs[0].degree == 1u && outs[0].roots[0] == c0[0]);
+        CHECK(outs[1].valid == 1u && outs[1].degree == 2u);
+        CHECK(outs[2].valid == 1u && outs[2].degree == 2u);
+        CHECK(outs[3].valid == 1u && outs[3].degree == 3u);
+        CHECK(outs[4].valid == 1u && outs[4].degree == 3u);
+        for (uint32_t ci = 0u; ci < 5u; ++ci) {
+            uint64_t ref_r[3]{};
+            uint8_t ref_deg = 0u;
+            CHECK(ocelot::sync_core_solve_bch3_cell(ins[ci].parity, ins[ci].s1, ins[ci].s3, ins[ci].s5, ref_r, ref_deg));
+            CHECK(ref_deg == outs[ci].degree);
+            std::sort(ref_r, ref_r + ref_deg);
+            std::sort(outs[ci].roots, outs[ci].roots + outs[ci].degree);
+            for (uint8_t k = 0u; k < ref_deg; ++k) {
+                CHECK(ref_r[k] == outs[ci].roots[k]);
+            }
+        }
     }
 
     /* 2. R4-P1-05: Stateful (max_keys > 0) gated Packet-0 PinSketch failure MUST latch peel_started & reject set_peel_gate! */

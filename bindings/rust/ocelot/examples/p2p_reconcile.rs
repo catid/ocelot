@@ -2,6 +2,7 @@
 //! and streaming rateless `PAIR3_21B` continuation frames.
 
 use ocelot::{
+    SyncConfig, SyncDecoder, SyncEncoder,
     active_isa, api_version, stream_frame_bytes_bound, StreamConfig, DecodeProgress, StreamDecoder, StreamEncoder, Isa,
     StreamProfile, OCELOT_STREAM_FLAG_PINSKETCH_D32, OCELOT_STREAM_FLAG_PRF_AES128_MMO, OCELOT_STREAM_PACKET0_CELLS,
 };
@@ -92,6 +93,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         diff2.local_keys().count(),
         total_bytes,
         (total_bytes as f64) / ((diff2.remote_keys().count() + diff2.local_keys().count()) as f64)
+    );
+
+    // 3. One-way rateless OCSY 1.0 synchronization with reusable MTU frame & output slices
+    let sync_cfg = SyncConfig::gold(8, 0, 512)?
+        .with_mtu_bytes(1200)
+        .with_session_id([0x99; 16]);
+    let mut s_enc = SyncEncoder::new(sync_cfg)?;
+    let mut s_dec = SyncDecoder::new(sync_cfg)?;
+    s_enc.ingest_batch(&u64s_to_bytes(&peer_a))?;
+    s_dec.ingest_local_batch(&u64s_to_bytes(&peer_b))?;
+    let mut mtu_buf = vec![0u8; sync_cfg.frame_bytes_bound()?];
+    let mut sync_bytes = 0usize;
+    loop {
+        let n = s_enc.emit_frame_into(&mut mtu_buf)?;
+        sync_bytes += n;
+        s_dec.ingest_frame(&mtu_buf[..n])?;
+        if s_dec.decode(None)? == DecodeProgress::Solved {
+            break;
+        }
+    }
+    let (rn, ln) = s_dec.diff_counts()?;
+    println!(
+        "  [Rateless OCSY 1.0] |A\\B|={}, |B\\A|={} in {} wire bytes ({:.2} B/diff)",
+        rn,
+        ln,
+        sync_bytes,
+        (sync_bytes as f64) / ((rn + ln) as f64)
     );
     Ok(())
 }

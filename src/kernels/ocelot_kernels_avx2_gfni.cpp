@@ -10,7 +10,7 @@
 
 #include "../internal/ocelot_kernels.hpp"
 #include "../internal/ocelot_q24_tables.hpp"
-#include "../internal/ocelot_v2_tables.hpp"
+#include "../internal/ocelot_sync_tables.hpp"
 #if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wuninitialized"
@@ -199,7 +199,7 @@ static inline __attribute__((always_inline)) void aes128_enc_xor_8x_ymm(
  * ========================================================================== */
 
 template <int R>
-static inline __m256i rotl64_256(__m256i x) noexcept {
+static inline __attribute__((always_inline)) __m256i rotl64_256(__m256i x) noexcept {
     if constexpr (R == 32) {
         return _mm256_shuffle_epi32(x, 0xB1);
     } else {
@@ -207,7 +207,7 @@ static inline __m256i rotl64_256(__m256i x) noexcept {
     }
 }
 
-static inline void sipround_ymm(__m256i& v0, __m256i& v1, __m256i& v2, __m256i& v3) noexcept {
+static inline __attribute__((always_inline)) void sipround_ymm(__m256i& v0, __m256i& v1, __m256i& v2, __m256i& v3) noexcept {
     v0 = _mm256_add_epi64(v0, v1); v1 = rotl64_256<13>(v1); v1 = _mm256_xor_si256(v1, v0); v0 = rotl64_256<32>(v0);
     v2 = _mm256_add_epi64(v2, v3); v3 = rotl64_256<16>(v3); v3 = _mm256_xor_si256(v3, v2);
     v0 = _mm256_add_epi64(v0, v3); v3 = rotl64_256<21>(v3); v3 = _mm256_xor_si256(v3, v0);
@@ -220,7 +220,7 @@ static inline void sipround_ymm(__m256i& v0, __m256i& v1, __m256i& v2, __m256i& 
 #  define OCELOT_NOVEC_ATTR
 #endif
 
-static inline __m256i load_sip_word4_ymm(
+static inline __attribute__((always_inline)) __m256i load_sip_word4_ymm(
     const uint8_t* ptr, size_t base, size_t n, uint32_t kb, uint32_t word_off) noexcept {
     const uint64_t w0 = load_le64(ptr + (base + 0u) * kb + word_off);
     const uint64_t w1 = (n > 1u) ? load_le64(ptr + (base + 1u) * kb + word_off) : 0ULL;
@@ -230,7 +230,7 @@ static inline __m256i load_sip_word4_ymm(
                              static_cast<long long>(w1), static_cast<long long>(w0));
 }
 
-static inline __m256i load_sip_kb4_tail_ymm(const uint8_t* ptr, size_t base, size_t n) noexcept {
+static inline __attribute__((always_inline)) __m256i load_sip_kb4_tail_ymm(const uint8_t* ptr, size_t base, size_t n) noexcept {
     constexpr uint64_t kTag4 = 4ULL << 56;
     const uint64_t w0 = static_cast<uint64_t>(load_le32(ptr + (base + 0u) * 4u)) | kTag4;
     const uint64_t w1 = (n > 1u) ? (static_cast<uint64_t>(load_le32(ptr + (base + 1u) * 4u)) | kTag4) : kTag4;
@@ -450,41 +450,51 @@ static inline __attribute__((always_inline)) void emit_8x128_prng_vec_ymm(
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_tag32_odd + i), tags8);
 }
 
+static inline __attribute__((always_inline)) void accum_vtc_2x128_pos(
+    uint64_t& vlo, uint64_t& vhi, __m256i vv) noexcept {
+    const __m128i lo = _mm256_castsi256_si128(vv);
+    const __m128i hi = _mm256_extracti128_si256(vv, 1);
+    const uint64_t a0 = static_cast<uint64_t>(_mm_cvtsi128_si64(lo));
+    const uint64_t a1 = static_cast<uint64_t>(_mm_extract_epi64(lo, 1));
+    const uint64_t b0 = static_cast<uint64_t>(_mm_cvtsi128_si64(hi));
+    const uint64_t b1 = static_cast<uint64_t>(_mm_extract_epi64(hi, 1));
+    const uint64_t n0 = vlo + a0;
+    vhi += a1 + static_cast<uint64_t>(n0 < vlo);
+    const uint64_t n1 = n0 + b0;
+    vhi += b1 + static_cast<uint64_t>(n1 < n0);
+    vlo = n1;
+}
+
 static inline __attribute__((always_inline)) void accum_vtc_8x128_pos(
     uint64_t& vlo, uint64_t& vhi, __m256i v0, __m256i v1, __m256i v2, __m256i v3) noexcept {
-    auto add2 = [&](__m256i vv) noexcept {
-        const __m128i lo = _mm256_castsi256_si128(vv);
-        const __m128i hi = _mm256_extracti128_si256(vv, 1);
-        const uint64_t a0 = static_cast<uint64_t>(_mm_cvtsi128_si64(lo));
-        const uint64_t a1 = static_cast<uint64_t>(_mm_extract_epi64(lo, 1));
-        const uint64_t b0 = static_cast<uint64_t>(_mm_cvtsi128_si64(hi));
-        const uint64_t b1 = static_cast<uint64_t>(_mm_extract_epi64(hi, 1));
-        const uint64_t n0 = vlo + a0;
-        vhi += a1 + static_cast<uint64_t>(n0 < vlo);
-        const uint64_t n1 = n0 + b0;
-        vhi += b1 + static_cast<uint64_t>(n1 < n0);
-        vlo = n1;
-    };
-    add2(v0); add2(v1); add2(v2); add2(v3);
+    accum_vtc_2x128_pos(vlo, vhi, v0);
+    accum_vtc_2x128_pos(vlo, vhi, v1);
+    accum_vtc_2x128_pos(vlo, vhi, v2);
+    accum_vtc_2x128_pos(vlo, vhi, v3);
+}
+
+static inline __attribute__((always_inline)) void accum_vtc_2x128_neg(
+    uint64_t& vlo, uint64_t& vhi, __m256i vv) noexcept {
+    const __m128i lo = _mm256_castsi256_si128(vv);
+    const __m128i hi = _mm256_extracti128_si256(vv, 1);
+    const uint64_t a0 = static_cast<uint64_t>(_mm_cvtsi128_si64(lo));
+    const uint64_t a1 = static_cast<uint64_t>(_mm_extract_epi64(lo, 1));
+    const uint64_t b0 = static_cast<uint64_t>(_mm_cvtsi128_si64(hi));
+    const uint64_t b1 = static_cast<uint64_t>(_mm_extract_epi64(hi, 1));
+    const uint64_t brw0 = static_cast<uint64_t>(vlo < a0);
+    const uint64_t n0 = vlo - a0;
+    vhi -= a1 + brw0;
+    const uint64_t brw1 = static_cast<uint64_t>(n0 < b0);
+    vlo = n0 - b0;
+    vhi -= b1 + brw1;
 }
 
 static inline __attribute__((always_inline)) void accum_vtc_8x128_neg(
     uint64_t& vlo, uint64_t& vhi, __m256i v0, __m256i v1, __m256i v2, __m256i v3) noexcept {
-    auto sub2 = [&](__m256i vv) noexcept {
-        const __m128i lo = _mm256_castsi256_si128(vv);
-        const __m128i hi = _mm256_extracti128_si256(vv, 1);
-        const uint64_t a0 = static_cast<uint64_t>(_mm_cvtsi128_si64(lo));
-        const uint64_t a1 = static_cast<uint64_t>(_mm_extract_epi64(lo, 1));
-        const uint64_t b0 = static_cast<uint64_t>(_mm_cvtsi128_si64(hi));
-        const uint64_t b1 = static_cast<uint64_t>(_mm_extract_epi64(hi, 1));
-        const uint64_t brw0 = static_cast<uint64_t>(vlo < a0);
-        const uint64_t n0 = vlo - a0;
-        vhi -= a1 + brw0;
-        const uint64_t brw1 = static_cast<uint64_t>(n0 < b0);
-        vlo = n0 - b0;
-        vhi -= b1 + brw1;
-    };
-    sub2(v0); sub2(v1); sub2(v2); sub2(v3);
+    accum_vtc_2x128_neg(vlo, vhi, v0);
+    accum_vtc_2x128_neg(vlo, vhi, v1);
+    accum_vtc_2x128_neg(vlo, vhi, v2);
+    accum_vtc_2x128_neg(vlo, vhi, v3);
 }
 
 alignas(16) static constexpr uint64_t kVtcChainXor128_a2g[2] = {kVtcChainXorLo, kVtcChainXorHi};
@@ -1134,6 +1144,25 @@ static inline __attribute__((always_inline)) __m256i load_2_m0_kb_ymm(const uint
     }
 }
 
+static inline __attribute__((always_inline)) void emit_2x128_prng_partial_a2g(
+    size_t base_idx, __m256i hv,
+    uint64_t* out_prng_lo, uint64_t* out_prng_hi, uint32_t* out_tag32_odd) noexcept {
+    uint64_t tmp[4];
+    extract_ymm_u64x4(hv, tmp);
+    for (size_t k = 0; k < 2u; ++k) {
+        if (out_prng_lo) out_prng_lo[base_idx + k] = tmp[2u * k];
+        if (out_prng_hi) out_prng_hi[base_idx + k] = tmp[2u * k + 1u] | 1ULL;
+        if (out_tag32_odd) out_tag32_odd[base_idx + k] = static_cast<uint32_t>(tmp[2u * k + 1u] >> 32) | 1u;
+    }
+}
+
+static inline __attribute__((always_inline)) __m256i mk16_feistel_a2g(
+    const uint8_t* p, size_t off) noexcept {
+    return _mm256_set_epi64x(
+        static_cast<long long>(kFeistelPadConst), static_cast<long long>(load_le64(p + (off + 1u) * 16u + 8u)),
+        static_cast<long long>(kFeistelPadConst), static_cast<long long>(load_le64(p + (off + 0u) * 16u + 8u)));
+}
+
 /* Compile-Time KB-Specialized 1-Pass 8-Block VAES General Path (`<= 9` live %ymm, 0 phi-join spills!) */
 template <uint32_t KB>
 OCELOT_NOINLINE static size_t prf_vaes_general_8x_kb_a2g(
@@ -1177,16 +1206,10 @@ OCELOT_NOINLINE static size_t prf_vaes_general_8x_kb_a2g(
             if (out_prng_lo && out_prng_hi && out_tag32_odd) {
                 emit_8x128_prng_vec_ymm(i, h0, h1, h2, h3, out_prng_lo, out_prng_hi, out_tag32_odd);
             } else {
-                auto emit2 = [&](size_t off, __m256i hv) noexcept {
-                    uint64_t tmp[4];
-                    extract_ymm_u64x4(hv, tmp);
-                    for (size_t k = 0; k < 2u; ++k) {
-                        if (out_prng_lo) out_prng_lo[i + off + k] = tmp[2u * k];
-                        if (out_prng_hi) out_prng_hi[i + off + k] = tmp[2u * k + 1u] | 1ULL;
-                        if (out_tag32_odd) out_tag32_odd[i + off + k] = static_cast<uint32_t>(tmp[2u * k + 1u] >> 32) | 1u;
-                    }
-                };
-                emit2(0u, h0); emit2(2u, h1); emit2(4u, h2); emit2(6u, h3);
+                emit_2x128_prng_partial_a2g(i + 0u, h0, out_prng_lo, out_prng_hi, out_tag32_odd);
+                emit_2x128_prng_partial_a2g(i + 2u, h1, out_prng_lo, out_prng_hi, out_tag32_odd);
+                emit_2x128_prng_partial_a2g(i + 4u, h2, out_prng_lo, out_prng_hi, out_tag32_odd);
+                emit_2x128_prng_partial_a2g(i + 6u, h3, out_prng_lo, out_prng_hi, out_tag32_odd);
             }
         }
 
@@ -1202,12 +1225,8 @@ OCELOT_NOINLINE static size_t prf_vaes_general_8x_kb_a2g(
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_whitened_x0 + i + 4u),
                                     _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32u)));
             } else if constexpr (KB == 16u) {
-                auto mk16 = [&](size_t off) noexcept -> __m256i {
-                    return _mm256_set_epi64x(
-                        static_cast<long long>(kFeistelPadConst), static_cast<long long>(load_le64(p + (off + 1u) * 16u + 8u)),
-                        static_cast<long long>(kFeistelPadConst), static_cast<long long>(load_le64(p + (off + 0u) * 16u + 8u)));
-                };
-                const __m256i b0 = mk16(0u), b1 = mk16(2u), b2 = mk16(4u), b3 = mk16(6u);
+                const __m256i b0 = mk16_feistel_a2g(p, 0u), b1 = mk16_feistel_a2g(p, 2u),
+                              b2 = mk16_feistel_a2g(p, 4u), b3 = mk16_feistel_a2g(p, 6u);
                 __m256i w0, w1, w2, w3;
                 aes128_enc_xor_8x_ymm(c->aes_rk_vtc, b0, b1, b2, b3, b0, b1, b2, b3, w0, w1, w2, w3);
                 const __m256i msk0 = _mm256_permute4x64_epi64(_mm256_unpacklo_epi64(w0, w1), 0xD8);
@@ -2218,143 +2237,11 @@ OCELOT_NOINLINE void tu_ingest_q24_stream(
 #undef OCELOT_A2G_NO_AUTOVEC
 
 
-/* OCELOT_2.0 (`OC20`) AVX2 + GFNI + VAES Kernels (`Slots 10..13`, 256b VEX GFNI, 0 EVEX) */
-static inline void tu_v2_aesenc1_u64x2(
-    uint64_t& io_lo, uint64_t& io_hi, uint64_t rk_lo, uint64_t rk_hi) noexcept {
-    const __m128i vs  = _mm_set_epi64x(static_cast<long long>(io_hi), static_cast<long long>(io_lo));
-    const __m128i vrk = _mm_set_epi64x(static_cast<long long>(rk_hi), static_cast<long long>(rk_lo));
-    const __m128i vo  = _mm_aesenc_si128(vs, vrk);
-    io_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(vo));
-    io_hi = static_cast<uint64_t>(_mm_extract_epi64(vo, 1));
-}
 
-#if defined(__clang__)
-#  define OCELOT_A2G_NOUNROLL _Pragma("clang loop unroll(disable)")
-#elif defined(__GNUC__)
-#  define OCELOT_A2G_NOUNROLL _Pragma("GCC unroll 1")
-#else
-#  define OCELOT_A2G_NOUNROLL
-#endif
+#define OCELOT_SYNC_ISA_AVX2_GFNI 1
+#include "ocelot_sync_generic_impl.hpp"
+#undef OCELOT_SYNC_ISA_AVX2_GFNI
 
-static inline void tu_v2_xor128(uint8_t* dst, const uint8_t* src) noexcept {
-    OCELOT_A2G_NOUNROLL
-    for (unsigned off = 0u; off < 128u; off += 32u) {
-        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + off));
-        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off), _mm256_xor_si256(a, b));
-    }
-}
-
-static inline void tu_v2_gf256_scale128(uint8_t* io_buf, uint8_t c) noexcept {
-    const __m256i vc = _mm256_set1_epi8(static_cast<char>(c));
-    OCELOT_A2G_NOUNROLL
-    for (unsigned off = 0u; off < 128u; off += 32u) {
-        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_buf + off));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_buf + off), _mm256_gf2p8mul_epi8(v, vc));
-    }
-}
-
-static inline void tu_v2_gf256_mul128_xor(uint8_t* io_dst, const uint8_t* src, uint8_t c) noexcept {
-    const __m256i vc = _mm256_set1_epi8(static_cast<char>(c));
-    OCELOT_A2G_NOUNROLL
-    for (unsigned off = 0u; off < 128u; off += 32u) {
-        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off));
-        const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_dst + off));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_dst + off), _mm256_xor_si256(d, _mm256_gf2p8mul_epi8(v, vc)));
-    }
-}
-
-static inline void tu_v2_gf256_mul128_dual_xor(uint8_t* io_a, uint8_t* io_b, const uint8_t* src, uint8_t c) noexcept {
-    const __m256i vc = _mm256_set1_epi8(static_cast<char>(c));
-    OCELOT_A2G_NOUNROLL
-    for (unsigned off = 0u; off < 128u; off += 32u) {
-        const __m256i p = _mm256_gf2p8mul_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off)), vc);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_a + off), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_a + off)), p));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_b + off), _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_b + off)), p));
-    }
-}
-
-static inline void tu_v2_gf256_mul_xor_bytes(uint8_t c, const uint8_t* src, uint8_t* io_dst, size_t n) noexcept {
-    size_t i = 0u;
-    if (c == 1u) {
-        for (; i + 32u <= n; i += 32u) {
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_dst + i),
-                _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_dst + i)),
-                                 _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i))));
-        }
-        for (; i < n; ++i) io_dst[i] ^= src[i];
-        return;
-    }
-    const __m256i vc = _mm256_set1_epi8(static_cast<char>(c));
-    for (; i + 32u <= n; i += 32u) {
-        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
-        const __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io_dst + i));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(io_dst + i), _mm256_xor_si256(d, _mm256_gf2p8mul_epi8(v, vc)));
-    }
-    for (; i < n; ++i) {
-        const uint8_t v = src[i];
-        io_dst[i] ^= static_cast<uint8_t>(kV2Gf256.mul_lo[c][v & 15u] ^ kV2Gf256.mul_hi[c][v >> 4u]);
-    }
-}
-
-static inline uint32_t tu_v2_gf4_nullspace_scan_impl(
-    const uint8_t* w8_window,
-    const uint8_t stencil_offs[11],
-    const uint8_t* const h_in_planes[5],
-    const uint64_t aff_mat8x8[5],
-    uint32_t count,
-    uint16_t* out_hit_offsets,
-    uint32_t max_hits) noexcept {
-    const __m256i a0 = _mm256_set1_epi64x(static_cast<long long>(aff_mat8x8[0]));
-    const __m256i a1 = _mm256_set1_epi64x(static_cast<long long>(aff_mat8x8[1]));
-    const __m256i a2 = _mm256_set1_epi64x(static_cast<long long>(aff_mat8x8[2]));
-    const __m256i a3 = _mm256_set1_epi64x(static_cast<long long>(aff_mat8x8[3]));
-    const __m256i a4 = _mm256_set1_epi64x(static_cast<long long>(aff_mat8x8[4]));
-    const uint8_t* const p0 = h_in_planes[0];
-    const uint8_t* const p1 = h_in_planes[1];
-    const uint8_t* const p2 = h_in_planes[2];
-    const uint8_t* const p3 = h_in_planes[3];
-    const uint8_t* const p4 = h_in_planes[4];
-    uint32_t n_hits = 0u;
-    OCELOT_A2G_NOUNROLL
-    for (uint32_t r = 0u; r < count; r += 32u) {
-        const uint8_t* const wbase = w8_window + r;
-        __m256i acc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wbase + stencil_offs[0]));
-        OCELOT_A2G_NOUNROLL
-        for (unsigned k = 1u; k < 11u; ++k) {
-            acc = _mm256_xor_si256(acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wbase + stencil_offs[k])));
-        }
-#if defined(__GNUC__) || defined(__clang__)
-        __asm__("" : "+x"(acc));
-#endif
-        acc = _mm256_xor_si256(acc, _mm256_gf2p8affine_epi64_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p0 + r)), a0, 0));
-#if defined(__GNUC__) || defined(__clang__)
-        __asm__("" : "+x"(acc));
-#endif
-        acc = _mm256_xor_si256(acc, _mm256_gf2p8affine_epi64_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p1 + r)), a1, 0));
-#if defined(__GNUC__) || defined(__clang__)
-        __asm__("" : "+x"(acc));
-#endif
-        acc = _mm256_xor_si256(acc, _mm256_gf2p8affine_epi64_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p2 + r)), a2, 0));
-#if defined(__GNUC__) || defined(__clang__)
-        __asm__("" : "+x"(acc));
-#endif
-        acc = _mm256_xor_si256(acc, _mm256_gf2p8affine_epi64_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p3 + r)), a3, 0));
-#if defined(__GNUC__) || defined(__clang__)
-        __asm__("" : "+x"(acc));
-#endif
-        acc = _mm256_xor_si256(acc, _mm256_gf2p8affine_epi64_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p4 + r)), a4, 0));
-        uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(acc, _mm256_setzero_si256())));
-        if (r + 32u > count) mask &= (1u << (count - r)) - 1u;
-        while (mask != 0u) {
-            const unsigned b = static_cast<unsigned>(__builtin_ctz(mask));
-            mask &= mask - 1u;
-            if (n_hits < max_hits) out_hit_offsets[n_hits++] = static_cast<uint16_t>(r + b);
-        }
-    }
-    return n_hits;
-}
-#include "ocelot_v2_generic_impl.hpp"
 
 static constexpr OcelotKernelTable kAvx2GfniKernels = {
     OCELOT_ISA_AVX2_GFNI,
@@ -2368,10 +2255,12 @@ static constexpr OcelotKernelTable kAvx2GfniKernels = {
     &avx2_gfni_gf64_mul_scalar_xor_batch,
     &avx2_gfni_cells_combine_homomorphic,
     &tu_ingest_q24_stream,
-    &tu_v2_feistel_vtc_batch,
-    &tu_v2_sr_irs_encode_planes128,
-    &tu_v2_gf256_mul_xor_batch,
-    &tu_v2_gf4_nullspace_scan
+    &tu_sync_ingest_tile,
+    &tu_sync_locator_batch,
+    &tu_sync_bch3_batch,
+    &tu_sync_binary_factor,
+    &tu_sync_binary_backsub,
+    &tu_sync_recover_tile
 };
 
 } // namespace avx2_gfni_impl

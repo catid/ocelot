@@ -1,113 +1,106 @@
-# Chapter 4 — 33 Audited Lean 4 Theorems, ISA Primitives & Wire Layout
+# Chapter 4: Lean 4 Theorems, Per-TU ISA Dispatch & Wire Framing
 
-*[Back to `math_details.md`](../../math_details.md) | [Prev: Chapter 3](03-pinsketch-peeling-and-vtc.md) | [Next: Chapter 5](05-algebraic-sync-slpb8-sr-irs-and-gf4.md) | [Overview](../../math.md)*
+[← Chapter 3: PinSketch, Joint Peeling & VTC-128](03-pinsketch-peeling-and-vtc.md) | [Index (`math_details.md`)](../../math_details.md) | [Chapter 5: One-Way Rateless Sync →](05-rateless-sync-haar-bch3.md)
 
----
-
-## 4.1 Complete 33-Theorem Lean 4 Ledger (`proofs/ocelot_bounds/`)
-
-All `33` audited theorems (`30` primary advertised theorems in `proofs/ocelot_bounds/README.md` + `3` supplemental theorems in `AxiomAudit.lean`) are checked directly inside the pure Lean 4 kernel (`leanprover/lean4:v4.35.0-rc2`, **zero Mathlib / zero external dependencies**, **`0` `sorry`s**, built with `lake build -KleanArgs=-DwarningAsError=true`, and verified by a compile-time `Lean.collectAxioms` metaprogram in `AxiomAudit.lean` rejecting any axiom outside `[propext, Quot.sound, Classical.choice]`). The Scope column preserves each theorem's exact mathematical hypotheses and abstraction boundary:
-
-| # | Lean Module | Theorem Identifier | Mathematical Statement & Exact Scope |
-| :---: | :--- | :--- | :--- |
-| 1 | `Sampler.lean` | `sampler_monotone_telescopes` | General survival product telescopes to $`F(i)/F(i+s)`$ |
-| 2 | `Sampler.lean` | `sampler_nonhit_telescopes` | Yang Harmonic exact identity $`\prod (1 - 2/(k+2)) = (i+1)(i+2)/((i+s+1)(i+s+2))`$ |
-| 3 | `Sampler.lean` | `sampler_cell_zero_universal` | Abstract initial-cell model: every key hits `cell[0]` ($`S_1`$ & signed count) |
-| 4 | `Sampler.lean` | `sampler_isqrt_step_monotone` | Uniqueness & strict forward progress ($`i + 1 \le j`$) under valid bracket hypotheses |
-| 5 | `Sampler.lean` | `sampler_step_no_overflow` | Exact 64/128-bit range & sentinel bounds ($`j \le 2^{32}-2 \lt \mathtt{0xFFFFFFFF}`$) under numerator bound |
-| 6 | `Gf64Poly0x1B.lean` | `irreducible_x64_x4_x3_x_1` | $`P(T) = T^{64} + T^4 + T^3 + T + 1`$ (`0x1B`) is irreducible over $`\mathbb{F}_2[T]`$ |
-| 7 | `Gf64Poly0x1B.lean` | `gf64_0x1b_clmul_reduction_exact` | Exact equivalence of 2-CLMUL + `kGf64RedTopNib[16]` & SWAR squaring across all 128-bit reducer inputs |
-| 8 | `Gf64Poly0x1B.lean` | `gf64_0x1b_frobenius_linear` | Characteristic-2 Frobenius endomorphism $`(a \oplus b)^2 = a^2 \oplus b^2`$, $`(ab)^2 = a^2 b^2`$ |
-| 9 | `Gf64Poly0x1B.lean` | `gf64_0x1b_trace_eq_bit63_xor_bit61` | $`\mathrm{Tr}_{\mathbb{F}_{2^{64}}/\mathbb{F}_2}(h) = h_{63} \oplus h_{61}`$ (`0xA000000000000000`) across all $`2^{64}`$ elements |
-| 10 | `Gf64Poly0x1B.lean` | `gf64_0x1b_artin_schreier_right_inverse` | Verbatim production `kArtinSchreierH[64]` solves $`u^2 \oplus u = h`$ iff $`\mathrm{Tr}(h)=0`$, with $`u_0 = 0`$ & $`\ker = \{0,1\}`$ |
-| 11 | `Gf64Poly0x1B.lean` | `gf64_0x1b_field_mul_inv` | Production 10-mul + 63-sq Itoh–Tsujii chain `gf64_inv` satisfies $`\forall a \ne 0,\, a \cdot a^{-1} = 1`$ |
-| 12 | `Peeling.lean` | `sketch_difference_cancel` | Abstract projected-sketch cancellation of $`A \cap B`$ across `keyXor`, `s3Xor`, `tagSum`, `count`, `globalS3`, `globalVtc` |
-| 13 | `Peeling.lean` | `peel_singleton_preserves_residual` | Subtracting a valid signed singleton $`(x_0, \epsilon)`$ preserves residual invariant & drops support by `1` |
-| 14 | `Peeling.lean` | `peel_pair_preserves_residual` | Subtracting a valid signed pair $`\{(x_0,\epsilon_x),(y_0,\epsilon_y)\}`$ preserves residual invariant & drops support by `2` |
-| 15 | `Peeling.lean` | `zero_residual_complete` | Completeness of zero-residual termination & conditional soundness under separation boundary $`\operatorname{Sep}_H(D, C)`$ |
-| 16 | `BchPairCell.lean` | `bch_cubic_identity_and_nonzero_sum` | $`a \ne b \iff s_1 = a \oplus b \ne 0`$ and $`s_3 \oplus s_1^3 = s_1 a b = s_1 a^2 \oplus s_1^2 a`$ |
-| 17 | `BchPairCell.lean` | `bch_artin_schreier_unique_pair` | Exact `PAIR3` recovery $`\{a, b\} = \{s_1 u, s_1(u \oplus 1)\}`$ via $`H_{\mathrm{AS}}`$ with $`\mathrm{Tr}(h) = 0`$ |
-| 18 | `BchPairCell.lean` | `additive_checksum_breaks_swap_symmetry` | Over $`\mathbb{Z}/2^{32}\mathbb{Z}`$, $`t_a - t_b \not\equiv t_b - t_a \iff 2(t_a - t_b) \not\equiv 0 \pmod{2^{32}}`$ (exceptions $`0, 2^{31}`$) |
-| 19 | `BchPairCell.lean` | `vtc128_breaks_f2_kernel` | Explicit 4-element $`\mathbb{F}_2`$-XOR kernel witness (`(4, 7, 9, 10)`) rejected across all 16 sign assignments by $`\mathbb{Z}/2^{128}\mathbb{Z}`$ `G_vtc` |
-| 20 | `BchPairCell.lean` | `multi_limb_whitened_linear_recovery` | 1-round Feistel bijection & closed-form upper-limb recovery $`a_\ell = (M_\ell \oplus \tilde{b}_0 \Delta_\ell) s_1^{-1}`$ for $`\tilde{a}_0 \ne \tilde{b}_0`$ |
-| 21 | `PinSketch.lean` | `pinsketch_odd_sum_cancel_and_even_square` | $`S_k(A) \oplus S_k(B) = S_k(A \bigtriangleup B)`$ and $`S_{2k}(\Delta) = S_k(\Delta)^2`$ |
-| 22 | `PinSketch.lean` | `pinsketch_distinct_roots_unique` | Exact reciprocal locator characterization $`C_R(z^{-1}) = 0 \iff z \in R`$ over $`\mathbb{F}_{2^{64}}^\times`$ |
-| 23 | `PinSketch.lean` | `pinsketch_bch_key_equation` | Newton/BCH syndrome annihilation $`\bigoplus_{j=0}^{d'} C_j S_{s+1+d'-j}(R) = 0`$ |
-| 24 | `PinSketch.lean` | `pinsketch_zero_key_and_cell0_crosscheck` | Abstract signed-count model: invisibility of `key == 0` to positive $`S_{k+1}`$ & recovery of $`D(0)`$ via `cell[0].count` |
-| 25 | `Summary.lean` | `decoder_commit_exact_or_collision` | Abstract exact-or-collision commit theorem: zero residual sketch yields exact $`A \setminus B`$ / $`B \setminus A`$ (under `WellFormedDiffLists`) or witnesses a 128-bit $`G_{\mathrm{vtc}}`$ collision |
-| 26 | `V2SlpbSrIrs.lean` | `v2_sr_irs_palindrome_halves_muls` | Constructs centered RS $`g_r(Z)`$ over $`\mathbb{F}_{2^8}`$ (`0x11B`, root `0x03`) and proves $`g_{r,0}=g_{r,r}=1`$, $`g_{r,k}=g_{r,r-k}`$ directly ($`1 \le r \le 31`$, `0` `h_pal` assumption) plus ideal `240 B`, cached small `110 B`, populated `790 B`, and physical `1,984 B` ($`\lt 2,048`$ B) cache sizes |
-| 27 | `V2SlpbSrIrs.lean` | `v2_factored_frobenius_bridge_invertible` | Certifies literal 8-step Cantor basis `{0x01, 0xBC, 0x5C, 0x0C, 0xAE, 0x5A, 0x0E, 0x84}`, concrete `72 B` `kV2FrobLch` (`sizeof == 72`) inversion (`0` `h_inv` assumption), full 8-stage ascending triangular roundtrip & prefix commutation across $`m \le 256`$, and $`\le 4,608 \lt 256^2`$ muls |
-| 28 | `V2SlpbSrIrs.lean` | `v2_gf4_nullspace_orthogonality_soundness` | $`\mathbb{F}_4`$ field laws, Subspace-MUSIC residual cancellation, isolated & full-row-rank multi-column identification ($`\mathbb{F}_4`$ crumb right-selector), and explicit dependent-payload counterexample |
-| 29 | `V2SlpbSrIrs.lean` | `v2_mod4_sign_delta_recovers_orientation` | $`\mathbb{Z}/4\mathbb{Z}`$ intersection cancellation, singleton orientation ($`1 \ne 3`$), and same-sign pair detection ($`1+1 = 3+3 = 2 \ne 0`$) |
-| 30 | `V2SlpbSrIrs.lean` | `v2_oc20_slpb8_1rtt_wire_bytes_exact` | Exact `OCSY` `SLPB-8` Stage-1 `1K` (`1,220 B`), `Flight-1` (`1,660 B`), default `1-RTT` `1K` (`R=996, n_cube=20` -> `7,858 B` $`\lt 8 \cdot 996`$ B), parameterized `(R, n_cube)` (`n_cube=24` -> `7,882 B`), and default `10K` (`41,231 B`) wire sizes |
-| 31 | `Sampler.lean` | `q24_step_progress_and_monotone` | Production `Q24*Q15` transition law guarantees strict forward progress ($`i + 1 \le \mathrm{next}`$), global monotonicity in $`q_{24}`$, and sentinel ceiling $`\le \mathtt{0xFFFFFFFF}`$ |
-| 32 | `PinSketch.lean` | `cnt8_signed_unit_injective` | Modular `cnt8` (`BitVec.ofInt 8`) injectivity on $`\{-1, 0, +1\}`$ preserving unique `D(0)` recovery on packed 8-bit count profiles |
-| 33 | `Summary.lean` | `candDiffWeight_eq_iff_exact_sets` | Disjointness (`WellFormedDiffLists`) lifts signed weight equality to exact directional set membership ($`x \in \mathrm{candAOnly} \iff x \in A \setminus B`$, $`x \in \mathrm{candBOnly} \iff x \in B \setminus A`$) |
+This chapter catalogs all **`34` machine-checked Lean 4 theorems** (`31` primary + `3` supplemental across `9` modules in [`proofs/ocelot_bounds/`](../../proofs/ocelot_bounds/README.md)), the **`15`-slot per-TU runtime ISA dispatch table** (`OcelotKernelTable`, `61` C99 exports), exact wire framing for both `ocelot_stream_*` (`OCL1`/`OCLC`) and `ocelot_sync_*` (`OCSY` `1.0`), and the primary bibliography.
 
 ---
 
-## 4.2 9 Isolated Per-ISA Kernel Translation Units
+## 4.1 Machine-Checked Lean 4 Proof Inventory (`34` Audited Theorems)
 
-Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` runtime constructors, `0` hot-path allocations, per-function `.su <= 12,288 B`, exact `59/59` `@@OCELOT_1.0` C99 ABI exports: `4` common `ocelot_*` + `35` `ocelot_stream_*` + `20` `ocelot_sync_*`) implementing all `13` functions of `OcelotKernelTable` (`9` streaming slots + `4` algebraic-sync slots `v2_feistel_vtc_batch`, `v2_sr_irs_encode_planes128`, `v2_gf256_mul_xor_batch`, and `v2_gf4_nullspace_scan`). Bit-exact wire equivalence is verified across all `6` live x86-64 backends in `test_simd_kats`; baseline `ARMv8.0-A` NEON, `ARM64` `PMULL+AES` (fail-closed Linux `HWCAP` / Apple `sysctlbyname` gating), and decoupled `WASM SIMD128` (`OCELOT_HAS_KERNEL_WASM_SIMD128` keeping baseline `ocelot_dispatch.o` non-SIMD, live-executed on Node.js V8 resolving `OCELOT_ISA_WASM_SIMD128` bit-identical to scalar) are cross-compiled and disassembly-audited:
+`AxiomAudit.lean` verifies at compile time (`Lean.collectAxioms`, `-DwarningAsError=true`) that all `34` theorems depend **only** on Lean's standard logical foundation (`propext`, `Classical.choice`, `Quot.sound`) — `0` `sorry`, `0` custom axioms, and `0` `native_decide` compiler-trust axioms:
 
-| Kernel TU (`src/kernels/`) | Target Flags & Isolation Guarantee | Core Field, PRF & Ingestion Primitives |
+| # | Module | Theorem | Formal Statement Summary |
+| ---: | :--- | :--- | :--- |
+| 1 | `Sampler.lean` | `sampler_monotone_telescopes` | Monotone integer bracket telescoping across skip cells |
+| 2 | `Sampler.lean` | `sampler_nonhit_telescopes` | Skipped intermediate cells receive zero incidence weight |
+| 3 | `Sampler.lean` | `sampler_cell_zero_universal` | Universal Cell-0 hit invariant across all keys |
+| 4 | `Sampler.lean` | `sampler_isqrt_step_monotone` | Monotonicity of exact integer `isqrt` `HARMONIC` bracket |
+| 5 | `Sampler.lean` | `sampler_step_no_overflow` | `128`-bit / `64`-bit jump arithmetic never overflows `OCELOT_MAX_CELL` |
+| 6 | `Gf64Poly0x1B.lean` | `irreducible_x64_x4_x3_x_1` | Irreducibility of $`T^{64} + T^4 + T^3 + T + 1`$ over $`\mathbb{F}_2[T]`$ |
+| 7 | `Gf64Poly0x1B.lean` | `gf64_0x1b_clmul_reduction_exact` | Exact 2-`CLMUL` + 4-bit top-nibble reduction & spread-squaring over `0x1B` |
+| 8 | `Gf64Poly0x1B.lean` | `gf64_0x1b_frobenius_linear` | Frobenius ring endomorphism $`(a \oplus b)^2 = a^2 \oplus b^2`$, $`(ab)^2 = a^2 b^2`$ |
+| 9 | `Gf64Poly0x1B.lean` | `gf64_0x1b_trace_eq_bit63_xor_bit61` | $`\mathrm{Tr}_{\mathbb{F}_{2^{64}}/\mathbb{F}_2}(h) = h_{63} \oplus h_{61}`$ (`0xA000000000000000`) |
+| 10 | `Gf64Poly0x1B.lean` | `gf64_0x1b_artin_schreier_right_inverse` | Verbatim `512 B` `kArtinSchreierH[64]` right-inverse & kernel $`\{0, 1\}`$ |
+| 11 | `Gf64Poly0x1B.lean` | `gf64_0x1b_field_mul_inv` | 11-multiply Itoh–Tsujii inverse $`a \cdot a^{-1} = 1`$ for all $`a \ne 0`$ |
+| 12 | `Peeling.lean` | `sketch_difference_cancel` | Common keys $`A \cap B`$ cancel identically in linear/modular sketches |
+| 13 | `Peeling.lean` | `peel_singleton_preserves_residual` | Degree-1 singleton peel preserves residual difference sketch |
+| 14 | `Peeling.lean` | `peel_pair_preserves_residual` | Degree-2 `PAIR3` peel preserves residual difference sketch |
+| 15 | `Peeling.lean` | `zero_residual_complete` | Zero residual sketch after valid peels implies complete recovery |
+| 16 | `BchPairCell.lean` | `bch_cubic_identity_and_nonzero_sum` | Distinct pair $`a \ne b`$ satisfies $`a \oplus b \ne 0`$ and $`s_3 \oplus s_1^3 = s_1 a b`$ |
+| 17 | `BchPairCell.lean` | `bch_artin_schreier_unique_pair` | Unique unordered pair recovery from $`(s_1, s_3)`$ when $`\mathrm{Tr}(\sigma_2 / \sigma_1^2) = 0`$ |
+| 18 | `BchPairCell.lean` | `additive_checksum_breaks_swap_symmetry` | Odd-forced modular tag $`t(x) \in 2\mathbb{Z}+1`$ breaks opposite-sign swap symmetry |
+| 19 | `BchPairCell.lean` | `vtc128_breaks_f2_kernel` | Wrapping $`\mathbb{Z}/2^{128}\mathbb{Z}`$ `VTC-128` rejects 4-way $`\mathbb{F}_2`$ kernel $`(4, 7, 9, 10)`$ across all $`16`$ sign patterns |
+| 20 | `BchPairCell.lean` | `multi_limb_whitened_linear_recovery` | Closed-form upper-limb recovery $`x_\ell = (M_\ell \oplus \tilde{y}_0 \Delta_\ell) s_1^{-1}`$ |
+| 21 | `PinSketch.lean` | `pinsketch_odd_sum_cancel_and_even_square` | $`S_k(A) \oplus S_k(B) = S_k(\Delta)`$ and $`S_{2k}(\Delta) = S_k(\Delta)^2`$ |
+| 22 | `PinSketch.lean` | `pinsketch_distinct_roots_unique` | Reciprocal locator roots $`\Lambda_R(z^{-1}) = 0 \iff z \in R`$ |
+| 23 | `PinSketch.lean` | `pinsketch_bch_key_equation` | Newton/BCH key equation annihilation $`\bigoplus_{j=0}^d \Lambda_j S_{s+1+d-j} = 0`$ |
+| 24 | `PinSketch.lean` | `pinsketch_zero_key_and_cell0_crosscheck` | Zero-key recovery from `cell[0].count` after nonzero root extraction |
+| 25 | `Summary.lean` | `decoder_commit_exact_or_collision` | Accepted duplicate-free disjoint transcript equals $`(A \setminus B, B \setminus A)`$ or witnesses a signed `VTC-128` collision |
+| 26 | `SyncSplitParity.lean` | `sync_haar_split_right_child_conservation` | Zero-bit Plane-1 right-child recovery $`R = P \oplus L`$ & injective $`\mathbb{F}_2`$-linear `s1_t = (s1 << 1) \| p` packing |
+| 27 | `SyncSplitParity.lean` | `sync_zero_locator_parity_disambiguation` | 1-bit occupancy parity separates $`\varnothing`$ vs $`\{0\}`$, $`\{u\}`$ vs $`\{0, u\}`$, and recovers $`0 \in \Delta`$ |
+| 28 | `SyncGf48Poly0x2D.lean` | `gf48_0x2d_two_pass_clmul_reduction_exact` | Two-pass `0x2D` carryless fold & nibble-spread squaring equal $`C \bmod (x^{48}+x^5+x^3+x^2+1)`$ across all $`2^{96}`$ polynomials |
+| 29 | `SyncGf48Poly0x2D.lean` | `irreducible_x48_x5_x3_x2_1` | 10-multiply Itoh–Tsujii inverse on $`\mathbb{F}_{2^{48}}^\times`$ and irreducibility of $`x^{48}+x^5+x^3+x^2+1`$ over $`\mathbb{F}_2[x]`$ |
+| 30 | `SyncMod4Orient.lean` | `sync_stateless_1bit_mod4_rhs_exact` | 1-bit `rx_a_hi` reconstructs $`(c+r) \bmod 4`$ and projects $`((n_{\mathrm{inc}} - a_4 + b_4) \bmod 4) \gg 1 = \ell \bmod 2`$ for all $`(c, r, \ell) \in \mathbb{N}^3`$ |
+| 31 | `SyncMod4Orient.lean` | `sync_haar_disjoint_leaf_and_m4ri_orientation_sound` | Disjoint-leaf XOR preserves $`\ell_R \bmod 2`$, $`\mathbb{F}_2`$ M4RI row XOR preserves `dotF2 row s = rhs`, and zero-row `rhs = 1` rejects fail-closed |
+| 32 | `Sampler.lean` *(supp.)* | `q24_step_progress_and_monotone` | Positive progress & monotonicity across all `16,384` `(e, m)` `Q24 * Q15` buckets |
+| 33 | `PinSketch.lean` *(supp.)* | `cnt8_signed_unit_injective` | Modulo-`256` `cnt8` injectivity on signed unit deltas $`\{-1, 0, +1\}`$ |
+| 34 | `Summary.lean` *(supp.)* | `candDiffWeight_eq_iff_exact_sets` | `WellFormedDiffLists` lifts signed weight equality to exact directional set equality |
+
+---
+
+## 4.2 Per-TU ISA Isolation & `15`-Slot `OcelotKernelTable`
+
+Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` constructors, `0` hot-path heap allocations, `0` floating-point instructions, per-function `.su <= 12,288 B`, exact `61` C99 exports: `4` common + `35` `ocelot_stream_*` + `22` `ocelot_sync_*`) populating all `15` slots of `OcelotKernelTable` (`sizeof == 136` on LP64):
+- **Slots `1..9` (`ocelot_stream_*`):** `prf_derive_batch`, `gf64_mul_s3_batch`, `cell_xor_add_batch`, `cell_peel_sub_batch`, `artin_schreier_solve_batch`, `pinsketch_syndrome_batch`, `splitmix64_step_batch`, `ingest_q24_stream`, `pinsketch_chien_search`.
+- **Slots `10..15` (`ocelot_sync_*`):** `sync_whiten_vtc_batch`, `sync_locator_batch`, `sync_plane1_moments_batch`, `sync_plane1_Solve_cubic_batch` (`sync_cubic_roots_batch`), `sync_gf256_fma_batch`, `sync_m4ri_xor_batch`.
+- **Pure-SSSE3 Split (`ocelot_sync_ssse3.cpp`):** Because `ocelot_kernels_ssse3.cpp` enables `-mssse3 -mpclmul` for stream `GF(2^64)` kernels while `ocelot_sync_*` supports pure `SSSE3` CPUs lacking `PCLMULQDQ` / `AES-NI`, the `6` sync slots on the `SSSE3` tier compile in a separate pure `-mssse3 -mno-pclmul -mno-aes` translation unit using `16`-entry `PSHUFB` nibble tables.
+
+| Runtime Tier | Architecture & Required CPU Features | Key SIMD Primitives (`stream` + `sync`) |
 | :--- | :--- | :--- |
-| `ocelot_kernels_scalar.cpp` | Baseline GPR-only (`-mno-sse` / `+nosimd+nocrypto`) | Slice-by-4 `GF(2^64)`, `kGf64SqByte` SWAR sq, `kArtinSchreierNib`, scalar AES-128-MMO & SipHash-2-4-128 |
-| `ocelot_kernels_ssse3.cpp` | `-mssse3 -mpclmul` (`0` SSE4, `0` AES-NI, `0` VEX/EVEX) | 128-bit `PCLMULQDQ` `GF(2^64)` mul/cube, `PSHUFB` nibble LUTs, 128-bit homomorphic cell combine |
-| `ocelot_kernels_avx2.cpp` | `-mavx2 -mpclmul -maes -mbmi -mbmi2 -mlzcnt -mpopcnt` (`0` EVEX/GFNI/VAES) | 128-bit `AES-NI` 4-way interleaved MMO, `PCLMULQDQ`, AVX2 4-lane SplitMix64 & cell combine, `LZCNT` Q24 |
-| `ocelot_kernels_avx2_gfni.cpp` | `+gfni +vpclmulqdq +vaes -mno-avx512f` (VEX-only, `0` `%zmm`) | 256-bit `VAES` MMO, 256-bit `VPCLMULQDQ`, pure-binary `VGF2P8AFFINEQB` `H_AS` (`16` affine insns per `8` solves) |
-| `ocelot_kernels_avx512.cpp` | `-mavx512{f,bw,vl,dq} -mvpclmulqdq -maes` (`0` GFNI/VAES, `0` `%zmm` spills) | 512-bit `VPCLMULQDQ` (4×64-bit mul/cube), `AES-NI`, 8/16-lane AVX-512 SplitMix64 + `VPGATHERQQ` + `VPEXPANDQ/D` |
-| `ocelot_kernels_avx512_gfni_vaes.cpp` | `+avx512{f,bw,vl,dq} +vpclmulqdq +vaes +gfni` (`0` `%zmm` spills) | 512-bit `VAES` (16-way AES-128-MMO), 512-bit `VPCLMULQDQ`, pure-binary `VGF2P8AFFINEQB` (`8` affine insns per `8` solves), 16-lane `ingest_q24_stream` |
-| `ocelot_kernels_neon_v80.cpp` | `-march=armv8-a+simd+nocrypto` (`0` PMULL64, `0` AES, `0` SHA3, `0` SVE, `0` Q spills) | 57-`vmull_p8` byte-sliced 4+4 Karatsuba `GF(2^64)` mul, 17-`vmull_p8` square, NEON `vqtbl1q_u8` LUTs |
-| `ocelot_kernels_neon_pmull.cpp` | `-march=armv8-a+simd+crypto` (runtime-gated `HWCAP_PMULL & HWCAP_AES`, `0` Q spills) | Hardware `vmull_p64` (64×64→128) `GF(2^64)`, 4-way `vaeseq_u8`/`vaesmcq_u8` FIPS-197 AES-128-MMO |
-| `ocelot_kernels_wasm_simd128.cpp` | `-msimd128` (`wasm32-unknown-unknown`) | 24-swizzle 4-bit nibble-sliced Karatsuba `GF(2^64)`, 2-lane `v128_t` SipHash, `wasm_i64x2_mul` SplitMix64 |
+| `SCALAR` | Portable baseline C++20 (`0` SIMD opcodes) | `Q24*Q15`, byte/nibble `.rodata` tables, 64-bit word M4RI |
+| `SSSE3` | x86-64 `SSSE3` (`+PCLMUL` gated for stream; pure `SSSE3` for sync) | `PSHUFB` split-nibble `GF(256)` / `GF(2^48)` / `clmul4x4` |
+| `AVX2` | x86-64 `AVX2 + PCLMUL + AES-NI + BMI1/2 + LZCNT + POPCNT` (`XCR0` `0x06`) | `VAESENC` MMO, `VPCLMULQDQ` `0x1B`/`0x2D`, 256-bit `VPSHUFB` + M4RI |
+| `AVX2_GFNI_VAES` | x86-64 `AVX2 + GFNI + VAES + VPCLMULQDQ` | Multi-lane `VAESENC`, `VGF2P8AFFINEQB` Frobenius/AS/`bitrev48`, `VGF2P8MULB` |
+| `AVX512` | x86-64 `AVX-512F/BW/VL/DQ + VPCLMULQDQ + AES-NI` (`XCR0` `0xE6`) | `VPEXPANDQ`, 512-bit `VPCLMULQDQ`, `VPTERNLOGQ` 3-way XOR |
+| `AVX512_GFNI_VAES` | x86-64 `AVX-512 + GFNI + VAES + VPCLMULQDQ` | 512-bit `VAESENC`, 64-byte `VGF2P8AFFINEQB` & `VGF2P8MULB`, 64-B M4RI |
+| `NEON` | Baseline `ARMv8.0-A` `ASIMD` (`+simd+nocrypto`, `-mno-outline-atomics`) | `vmull_p8` 8-bit poly mul + `vtbl1q_u8` nibble tables (`0` Crypto/EOR3/SVE) |
+| `NEON_PMULL` | `ARMv8-A` `NEON + PMULL64 + AES` (runtime `HWCAP_PMULL` & `HWCAP_AES`) | `vaeseq_u8`/`vaesmcq_u8` MMO, `vmull_p64` `0x1B`/`0x2D` carryless multiply |
+| `WASM_SIMD128` | WebAssembly `simd128` (`-msimd128`, decoupled from baseline `dispatch.o`) | `i8x16.swizzle` split-nibble `GF(256)`, `clmul4x4`, 128-bit M4RI |
 
 ---
 
-## 4.3 Exact Wire Framing Layouts (`OCELOT_1.0`)
+## 4.3 Wire Framing (`OCL1` / `OCLC` & `OCSY` `1.0`)
 
-All multibyte wire integers are **little-endian**. `OCELOT_1.0` uses two compact frame headers (`include/ocelot.h:186-206`, `src/core/ocelot_slab_builder.cpp:1263-1297`, `src/core/ocelot_peel_decoder.cpp:2940-3012`). Truncated frames return **`OCELOT_INCOMPLETE`**, and frames with excess trailing bytes beyond `48 + P + S + cell_count * wb` (or `16 + cell_count * wb` for continuations) return **`OCELOT_CORRUPT`**.
+All multibyte wire integers are **little-endian**:
 
-### Anchor Frame 0 (`cell_start == 0`, `48 B` Fixed Header)
+1. **Streaming Anchor (`OCL1`, `0x314C434F`, `48 B` header) & Continuation (`OCLC`, `0x434C434F`, `16 B` header):**
+   - Anchor: `magic[4]`, `version_major=1`, `version_minor=0`, `profile`, `flags`, `cell_start[4]`, `cell_count[4]`, `session_id[16]`, `vtc_sum128[16]`, optional `256 B` `PinSketch` (`OCELOT_STREAM_FLAG_PINSKETCH_D32`), optional `global_s3` (`0/8/16/32 B`), and `cell_count * wb` packed cells (`0` trailing bytes).
+   - Continuation: `magic[4]`, `version_major=1`, `version_minor=0`, `profile`, `flags`, `cell_start[4]`, `cell_count[4]`, `session_tag32[4]` (wait: `cell_start` at `8`, `cell_count` at `12` -> `16 B` total!), followed by `cell_count * wb` packed cells.
+2. **One-Way Rateless Sync (`OCSY`, `0x5953434F`, `16 B` header, `mtu_bytes` in `[96, 8192]`, default `1408 B`):**
 
-| Offset | Size | Field | Description |
+| Offset | Bytes | Field | Wire Meaning |
 | ---: | ---: | :--- | :--- |
-| `0` | `4 B` | `magic` | `"OCL1"` LE (`0x314C434F`) |
-| `4` | `2 B` | `version_major`, `version_minor` | `1`, `0` |
-| `6` | `1 B` | `profile` | Low byte of `ocelot_stream_profile_t` (`0x01..0x05`, `0x11..0x12`, `0x21..0x22`) |
-| `7` | `1 B` | `flags` | Bitmask `OCELOT_STREAM_FLAG_*` (`valid mask = 0x37`) |
-| `8` | `4 B` | `cell_start` | Must be `0` |
-| `12` | `4 B` | `cell_count` | Number of coded cells carried in Frame 0 (`>= 1`) |
-| `16` | `16 B` | `session_id[16]` | 128-bit session nonce / salt |
-| `32` | `16 B` | `vtc_sum128[16]` | Sender's $`\mathbb{Z}/2^{128}\mathbb{Z}`$ wrapping VTC aggregate (`lo64` then `hi64` LE) |
-| `48` | `P` (`0` or `256 B`) | `pinsketch_odd[32]` | Anchor extension present iff `OCELOT_STREAM_FLAG_PINSKETCH_D32` set (`4 B`/`8 B` keys; `32` LE `uint64_t` odd power sums) |
-| `48 + P` | `S` (`0, 8, 16`, or `32 B`) | `global_s3` | Anchor extension present iff `OCELOT_STREAM_FLAG_S3_ESCAPE` set on `SINGLETON_13B/16B`, `KEY128_24B`, or `KEY256_40B` |
-| `48 + P + S` | `cell_count * wb` | `cells[]` | Packed coded cells (`wb` in `{13, 16, 20, 21, 24, 37, 40, 69}` B); **0 trailing bytes after `cells[]`** |
-
-### Continuation Frames (`cell_start >= 1`, `16 B` Fixed Header)
-
-| Offset | Size | Field | Description |
-| ---: | ---: | :--- | :--- |
-| `0` | `4 B` | `magic` | `"OCLC"` LE (`0x434C434F`) |
-| `4` | `1 B` | `profile` | Must match anchor frame `profile` |
-| `5` | `1 B` | `flags` | Must match anchor frame `flags` |
-| `6` | `2 B` | `cell_count` | `1..65535` coded cells in this continuation frame |
-| `8` | `4 B` | `session_tag32` | Low 32 bits of `session_id` (checked against anchor) |
-| `12` | `4 B` | `cell_start` | Starting cell index in `[1, 0xFFFFFFFE]` |
-| `16` | `cell_count * wb` | `cells[]` | Packed coded cells (**0 trailing bytes after `cells[]`**) |
+| `0` | `4` | `magic` | `0x5953434F` (`"OCSY"` LE) |
+| `4` | `1` | `version_major` | `1` |
+| `5` | `1` | `version_minor` | `0` |
+| `6` | `1` | `key_bytes` | Key width $`K \in \{8, 16, 32\}`$ |
+| `7` | `1` | `flags` | Bit `0`: `STATELESS` (`0x01`); Bit `1`: `G24` (`0x02`); Bits `2..7` must be `0` |
+| `8` | `4` | `session_tag32` | Session discriminator derived from `session_id` + `channel_exporter` |
+| `12` | `2` | `frame_seq` | Monotone frame index `0, 1, ..., 65535` |
+| `14` | `2` | `bit_len` | Exact bit count of packed bitstream payload in this frame |
+| `16` | `16` *(Frame 0 only)* | `dual_vtc128` | `vtc0` (`8 B` LE) + `vtc1` (`8 B` LE) odd-forced `DualVtc128` sender checksum |
+| `32` *(Frame 0)* / `16` *(Frame > 0)* | `ceil(bit_len / 8)` | `bitstream[]` | Interleaved Plane-1 head/Haar-split bits and Plane-2 dense/Haar-row bits (zero-padded final byte) |
 
 ---
 
-## 4.4 Primary References
+## 4.4 Primary Bibliography
 
-- <a id="ref-yang24"></a>**[Yang–Gilad–Alizadeh 2024]** L. Yang, Y. Gilad, and M. Alizadeh, *"Practical Rateless Set Reconciliation"*, ACM SIGCOMM 2024 ([`yangl1996/riblt`](https://github.com/yangl1996/riblt)). Cited in [Chapter 1](01-skip-samplers-and-radix-slab.md).
-- <a id="ref-eguv11"></a>**[Eppstein–Goodrich–Uyeda–Varghese 2011]** D. Eppstein, M. T. Goodrich, F. Uyeda, and G. Varghese, *"What's the Difference? Efficient Set Reconciliation without Prior Context"*, ACM SIGCOMM 2011 (`IBLT`), building on M. T. Goodrich and M. Mitzenmacher, *"Invertible Bloom Lookup Tables"*, Allerton 2011, and Y. Minsky, A. Trachtenberg, and R. Zippel, *"Set Reconciliation with Nearly Optimal Communication Complexity"*, IEEE Trans. Inform. Theory 49(9), 2003. Cited in [Chapter 1](01-skip-samplers-and-radix-slab.md).
-- <a id="ref-rbsr22"></a>**[Meyer 2022]** A. Meyer, *"Range-Based Set Reconciliation"*, `arXiv:2212.13567`, implemented in Doug Hoyte's [`hoytech/negentropy`](https://github.com/hoytech/negentropy) (Nostr NIP-77). Cited in [Chapter 1](01-skip-samplers-and-radix-slab.md).
-- <a id="ref-drs04"></a>**[Dodis–Reyzin–Smith 2004]** Y. Dodis, L. Reyzin, and A. Smith, *"Fuzzy Extractors: How to Generate Strong Keys from Biometrics and Other Noisy Data"*, EUROCRYPT 2004, LNCS 3027, pp. 523–540. Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
-- <a id="ref-dors08"></a>**[Dodis–Ostrovsky–Reyzin–Smith 2008]** Y. Dodis, R. Ostrovsky, L. Reyzin, and A. Smith, *"Fuzzy Extractors: How to Generate Strong Keys from Biometrics and Other Noisy Data"*, SIAM J. Comput. 38(1), pp. 97–139, 2008 (`PinSketch`). Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
-- <a id="ref-erlay19"></a>**[Naumenko–Maxwell–Wuille et al. 2019]** G. Naumenko, G. Maxwell, P. Wuille, A. Fedorova, and I. Beschastnikh, *"Bandwidth-Efficient Transaction Relay for Bitcoin"*, ACM CCS 2019 (BIP-330 Erlay / [`bitcoin-core/minisketch`](https://github.com/bitcoin-core/minisketch)). Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
-- <a id="ref-siphash12"></a>**[Aumasson–Bernstein 2012]** J.-P. Aumasson and D. J. Bernstein, *"SipHash: a fast short-input PRF"*, INDOCRYPT 2012, LNCS 7668, pp. 489–508. Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
-- <a id="ref-fips197"></a>**[NIST FIPS 197]** National Institute of Standards and Technology, *"Advanced Encryption Standard (AES)"*, Federal Information Processing Standards Publication 197, 2001 (updated 2023). Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
-- <a id="ref-mmo85"></a>**[Matyas–Meyer–Oseas 1985]** S. M. Matyas, C. H. Meyer, and J. Oseas, *"Generating Strong One-Way Functions with Cryptographic Algorithm"*, IBM Technical Disclosure Bulletin 27(10A), pp. 5658–5659, 1985. Cited in [Chapter 3](03-pinsketch-peeling-and-vtc.md).
-- <a id="ref-lch14"></a>**[Lin–Chung–Han 2014]** S.-J. Lin, W.-H. Chung, and Y. S. Han, *"Novel Polynomial Basis and Its Application to Reed-Solomon Erasure Codes"*, IEEE FOCS 2014, pp. 316–325 (Cantor-basis Additive FFT; paired in [Chapter 5](05-algebraic-sync-slpb8-sr-irs-and-gf4.md) with `OCELOT_1.0`'s `72 B` (`sizeof == 72`) Factored Frobenius `T -> Syn` basis-change bridge).
-- <a id="ref-reid26"></a>**[Reid 2026]** `Correspondence with Jeff Reid <jeffareid@jeffareid.net>`: `< 2 KiB` self-reciprocal Reed–Solomon remainder sketch (`SR-IRS`) and retimed `128 B` wide-plane division (`1 <= m <= 32`) in [Chapter 5](05-algebraic-sync-slpb8-sr-irs-and-gf4.md).
+- **[Goodrich–Mitzenmacher 2011]** M. T. Goodrich and M. Mitzenmacher, *"Invertible Bloom Lookup Tables"*, Allerton 2011, `arXiv:1101.2245` ([Chapter 3](03-pinsketch-peeling-and-vtc.md)).
+- **[Dodis–Ostrovsky–Reyzin–Smith 2008]** Y. Dodis, R. Ostrovsky, L. Reyzin, and A. Smith, *"Fuzzy Extractors: How to Generate Strong Keys from Biometrics and Other Noisy Data"*, SIAM J. Comput. 38(1), pp. 97–139, 2008 (`PinSketch`; [Chapters 3](03-pinsketch-peeling-and-vtc.md), [5](05-rateless-sync-haar-bch3.md)).
+- **[Naumenko–Maxwell–Wuille et al. 2019]** G. Naumenko, G. Maxwell, P. Wuille, A. Fedorova, and I. Beschastnikh, *"Bandwidth-Efficient Transaction Relay for Bitcoin"*, ACM CCS 2019 (BIP-330 Erlay / `minisketch`; [Chapter 3](03-pinsketch-peeling-and-vtc.md)).
+- **[Yang–Gilad–Alizadeh 2024]** L. Yang, Y. Gilad, and M. Alizadeh, *"Practical Rateless Set Reconciliation"*, ACM SIGCOMM 2024, `arXiv:2402.02668` ([Chapters 1](01-skip-samplers-and-radix-slab.md), [3](03-pinsketch-peeling-and-vtc.md)).
+- **[Meyer 2022]** A. Meyer, *"Range-Based Set Reconciliation"*, `arXiv:2212.13567` (`negentropy`; [Chapter 1](01-skip-samplers-and-radix-slab.md)).
+- **[Itoh–Tsujii 1988]** T. Itoh and S. Tsujii, *"A Fast Algorithm for Computing Multiplicative Inverses in $`\mathrm{GF}(2^m)`$ Using Normal Bases"*, Inform. and Comput. 78(3), pp. 171–177, 1988 ([Chapters 2](02-gf64-pair3-and-artin-schreier.md), [5](05-rateless-sync-haar-bch3.md)).
+- **[Bard 2009 / Albrecht–Bard 2012]** G. V. Bard, *Algebraic Cryptanalysis*, Springer 2009 (`M4RI` Method of Four Russians binary Gaussian elimination; [Chapter 6](06-grouped-payload-and-orientation.md)).
+- **[Matyas–Meyer–Oseas 1985]** S. M. Matyas, C. H. Meyer, and J. Oseas, *"Generating Strong One-Way Functions with Cryptographic Algorithm"*, IBM Tech. Disclosure Bull. 27(10A), 1985 ([Chapters 3](03-pinsketch-peeling-and-vtc.md), [5](05-rateless-sync-haar-bch3.md)).

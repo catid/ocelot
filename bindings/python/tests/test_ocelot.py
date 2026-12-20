@@ -21,8 +21,8 @@ def _pack_u64s(vals):
     return b"".join(struct.pack("<Q", v) for v in vals)
 
 
-def test_exact_59_ocelot_exports_in_shared_library():
-    """P1-27 / C8 / R2-Nit-01: Assert exact 59 (59 @@OCELOT_1.0) exports (versioned on ELF, _ocelot_* on Mach-O)."""
+def test_exact_61_ocelot_exports_in_shared_library():
+    """Assert exact 61 (61 @@OCELOT_1.0) exports (versioned on ELF, _ocelot_* on Mach-O)."""
     macho = sys.platform == "darwin"
     out = subprocess.check_output(
         ["nm", *(["-gU"] if macho else ["-D", "--defined-only"]), str(ocelot.LIB_PATH)], text=True
@@ -34,12 +34,12 @@ def test_exact_59_ocelot_exports_in_shared_library():
             assert parts[1] == "T", line
             exported.add(parts[2])
     if macho:
-        expected = {f"_{sym}" for sym in ocelot.EXPORTS_59}
+        expected = {f"_{sym}" for sym in ocelot.EXPORTS_61}
     else:
-        expected = {f"{sym}@@OCELOT_1.0" for sym in ocelot.EXPORTS_59}
-    assert len(ocelot.EXPORTS_59) == 59
+        expected = {f"{sym}@@OCELOT_1.0" for sym in ocelot.EXPORTS_61}
+    assert len(ocelot.EXPORTS_61) == 61
     assert exported == expected, f"mismatch: {exported ^ expected}"
-    assert len(exported) == 59
+    assert len(exported) == 61
 
 
 def test_diagnostics_defaults_and_wire_header():
@@ -3291,895 +3291,6 @@ def test_r7_p1_02_p2_01_reentrant_abort_reset_ownership_and_enclosing_retry():
         obj.close()
 
 
-def test_ocelot_sync_all_profiles_and_lookup_callback():
-    sid = b"\x11" * 16
-    exporter = b"\x22" * 32
-
-    for prof in (
-        ocelot.SyncProfile.SLPB8,
-        ocelot.SyncProfile.INDEXED46,
-        ocelot.SyncProfile.CYCLIC32,
-        ocelot.SyncProfile.LOOKUP32,
-    ):
-        kb = 32 if prof in (ocelot.SyncProfile.CYCLIC32, ocelot.SyncProfile.LOOKUP32) else 8
-        for two_fl in (False, True):
-            use_cb = (prof == ocelot.SyncProfile.LOOKUP32 and two_fl)
-            flags = (ocelot.OCELOT_SYNC_FLAG_TWO_FLIGHT if two_fl else 0) | ocelot.OCELOT_SYNC_FLAG_JR_IRS
-            cfg = ocelot.SyncConfig(
-                profile=prof,
-                key_bytes=kb,
-                max_keys=0 if use_cb else 256,
-                max_diff=128,
-                flags=flags,
-                session_id=sid,
-                channel_exporter=exporter,
-            )
-            assert cfg.encoder_workspace_bytes() > 0
-            assert cfg.decoder_workspace_bytes() > 0
-            assert cfg.frame_bytes_bound() > 0
-
-            def make_k(tag: int) -> bytes:
-                if kb == 8:
-                    return struct.pack("<Q", 0x1234000000000000 ^ (tag * 0x9E3779B97F4A7C15 & 0xFFFFFFFFFFFFFFFF))
-                return struct.pack(
-                    "<4Q",
-                    (tag * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF,
-                    (tag * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF,
-                    (tag * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF,
-                    (tag ^ 0xA5A5A5A55A5A5A5A) & 0xFFFFFFFFFFFFFFFF,
-                )
-
-            shared = [make_k(100 + i) for i in range(40)]
-            only_rem = sorted(make_k(500 + i) for i in range(19))
-            only_loc = sorted(make_k(900 + i) for i in range(14))
-            rem_blob = b"".join(shared + only_rem)
-            loc_list = shared + only_loc
-            loc_blob = b"".join(loc_list)
-
-            by_h0 = {}
-            if kb == 32:
-                for k in loc_list:
-                    h0 = struct.unpack_from("<Q", k, 0)[0]
-                    by_h0.setdefault(h0, []).append(k)
-
-            with ocelot.SyncEncoder(cfg) as enc, ocelot.SyncEncoder(cfg) as enc2, ocelot.SyncDecoder(cfg) as dec:
-                if use_cb:
-                    dec.set_lookup(lambda h0: by_h0.get(h0, ()))
-                enc.ingest_batch_mt(rem_blob[: 30 * kb], num_threads=2)
-                enc2.ingest_batch(rem_blob[30 * kb :])
-                enc.merge_partial(enc2)
-                dec.ingest_local_batch(loc_blob)
-
-                f1 = enc.emit_flight1()
-                wh = ocelot.SyncWireHeader.decode(f1)
-                assert wh.magic == ocelot.OCELOT_SYNC_WIRE_MAGIC
-                assert wh.sender_count == 59
-
-                req = dec.process_frame(f1)
-                rounds = 0
-                while req is not None:
-                    assert len(req) == 16
-                    f2 = enc.respond(req)
-                    req = dec.process_frame(f2)
-                    rounds += 1
-                    assert rounds <= 1
-
-                assert dec.diff_counts() == (19, 14)
-                diff = dec.extract_diff()
-                assert diff.remote_keys() == only_rem
-                assert diff.local_keys() == only_loc
-
-                # Header tamper must raise OcelotError(OCELOT_SESSION_MISMATCH)
-                dec.reset()
-                if use_cb:
-                    dec.set_lookup(lambda h0: by_h0.get(h0, ()))
-                dec.ingest_local_batch(loc_blob)
-                bad = bytearray(f1)
-                bad[32] ^= 0x01
-                with pytest.raises(ocelot.OcelotError) as ei:
-                    dec.process_frame(bad)
-                assert ei.value.code == ocelot._ffi.OCELOT_SESSION_MISMATCH
-
-    # Verify Python exception inside T5C lookup callback propagates safely without crashing C++
-    cb_cfg = ocelot.SyncConfig(
-        profile=ocelot.SyncProfile.LOOKUP32,
-        key_bytes=32,
-        max_keys=0,
-        max_diff=64,
-        session_id=sid,
-    )
-    k_rem = b"".join(struct.pack("<4Q", 10 + i, i, i, i) for i in range(30))
-    k_loc = b"".join(struct.pack("<4Q", 10 + i, i, i, i) for i in range(40))
-    with ocelot.SyncEncoder(cb_cfg) as enc, ocelot.SyncDecoder(cb_cfg) as dec:
-        def boom(_h0: int):
-            raise RuntimeError("cold_db_io_error")
-
-        dec.set_lookup(boom)
-        enc.ingest_batch(k_rem)
-        dec.ingest_local_batch(k_loc)
-        f1 = enc.emit_flight1()
-        with pytest.raises(RuntimeError, match="cold_db_io_error"):
-            dec.process_frame(f1)
-
-
-def test_sync_r2_callback_reset_reentry_copy_scratch_and_collision_hardening():
-    sid = bytes(range(1, 17))
-    # 1. R1-P0-05: set_lookup rejected on non-T5C profiles
-    for bad_prof, kb, mk in (
-        (ocelot.SyncProfile.SLPB8, 8, 0),
-        (ocelot.SyncProfile.INDEXED46, 8, 64),
-        (ocelot.SyncProfile.CYCLIC32, 32, 0),
-    ):
-        cfg_bad = ocelot.SyncConfig(profile=bad_prof, key_bytes=kb, max_keys=mk, max_diff=24, session_id=sid)
-        with ocelot.SyncDecoder(cfg_bad) as dec:
-            with pytest.raises(ocelot.OcelotError) as ei:
-                dec.set_lookup(lambda _h0: ())
-            assert ei.value.code == ocelot._ffi.OCELOT_UNSUPPORTED_PROFILE
-
-    # 2. R1-P1-09: SyncMtScratch, SyncEncoder, SyncDecoder forbid copy / deepcopy
-    t5c_cfg = ocelot.SyncConfig(
-        profile=ocelot.SyncProfile.LOOKUP32,
-        key_bytes=32,
-        max_keys=0,
-        max_diff=64,
-        session_id=sid,
-    )
-    with ocelot.SyncMtScratch(t5c_cfg, 2) as scr, ocelot.SyncEncoder(t5c_cfg) as enc, ocelot.SyncDecoder(t5c_cfg) as dec:
-        for obj in (scr, enc, dec):
-            with pytest.raises(TypeError):
-                copy.copy(obj)
-            with pytest.raises(TypeError):
-                copy.deepcopy(obj)
-
-    # 3. R1-P2-13 & R1-P2-16: Exact native MT scratch sizing & 0/1025 thread rejection
-    for thr in (2, 3, 4, 8):
-        with ocelot.SyncMtScratch(t5c_cfg, thr) as scr:
-            assert scr.byte_len == t5c_cfg.encoder_mt_scratch_bytes(thr)
-    for bad_thr in (0, 1025):
-        with pytest.raises(ocelot.OcelotError) as ei:
-            ocelot.SyncMtScratch(t5c_cfg, bad_thr)
-        assert ei.value.code == ocelot._ffi.OCELOT_INVALID_SIZE
-        with ocelot.SyncEncoder(t5c_cfg) as enc:
-            with pytest.raises(ocelot.OcelotError) as ei2:
-                enc.ingest_batch_mt(b"", num_threads=bad_thr)
-            assert ei2.value.code == ocelot._ffi.OCELOT_INVALID_SIZE
-
-    # 4. R1-P2-16: Uniform empty-input statuses (OCELOT_INCOMPLETE)
-    tf_cfg = ocelot.SyncConfig(
-        profile=ocelot.SyncProfile.SLPB8,
-        key_bytes=8,
-        max_keys=0,
-        max_diff=64,
-        flags=ocelot.OCELOT_SYNC_FLAG_TWO_FLIGHT,
-        session_id=sid,
-    )
-    with pytest.raises(ocelot.OcelotError) as ei_h:
-        ocelot.SyncWireHeader.decode(b"")
-    assert ei_h.value.code == ocelot._ffi.OCELOT_INCOMPLETE
-    with ocelot.SyncEncoder(tf_cfg) as enc, ocelot.SyncDecoder(tf_cfg) as dec:
-        with pytest.raises(ocelot.OcelotError) as ei_p:
-            dec.process_frame(b"")
-        assert ei_p.value.code == ocelot._ffi.OCELOT_INCOMPLETE
-        with pytest.raises(ocelot.OcelotError) as ei_r:
-            enc.respond(b"")
-        assert ei_r.value.code == ocelot._ffi.OCELOT_INCOMPLETE
-
-    # 5. R1-P0-06, R1-P0-07, R1-P1-08 & R1-P0-13:
-    #    - Failed reset preserves callback; successful reset(None)/reset(cfg) clears callback
-    #    - Reentrant calls inside callback raise BAD_STATE
-    #    - Malformed candidates (wrong len, wrong prefix, duplicate) rejected cleanly
-    #    - T5C opposite-side (1,1) & (2,2) prefix collisions recover 100%
-    # First test (2,2) opposite-side collision + distinct non-colliding keys, then (1,1) opposite-side collision
-    rem_keys_11 = [
-        struct.pack("<4Q", 0xCAFE_BABE_1234_5678, 0x1111, 0x2222, 0x3333),
-        struct.pack("<4Q", 0x0102_0304_0506_0708, 0x7777, 0x8888, 0x9999),
-    ]
-    loc_keys_11 = [
-        struct.pack("<4Q", 0xCAFE_BABE_1234_5678, 0x4444, 0x5555, 0x6666),
-        struct.pack("<4Q", 0x1122_3344_5566_7788, 0x1357, 0x2468, 0xACE0),
-    ]
-    by_h0_11 = {}
-    for k in loc_keys_11:
-        by_h0_11.setdefault(struct.unpack_from("<Q", k, 0)[0], []).append(k)
-    with ocelot.SyncEncoder(t5c_cfg) as enc11, ocelot.SyncDecoder(t5c_cfg) as dec11:
-        enc11.ingest_batch(b"".join(rem_keys_11))
-        dec11.set_lookup(lambda h0: by_h0_11.get(h0, ()))
-        dec11.ingest_local_batch(b"".join(loc_keys_11))
-        assert dec11.process_frame(enc11.emit_flight1()) is None
-        d11 = dec11.extract_diff()
-        assert d11.only_remote == b"".join(sorted(rem_keys_11))
-        assert d11.only_local == b"".join(sorted(loc_keys_11))
-
-    rem_keys = [
-        struct.pack("<4Q", 0xDEAD_BEEF_9999_0001, 0xAAAA, 0xBBBB, 0xCCCC),
-        struct.pack("<4Q", 0xDEAD_BEEF_9999_0001, 0xDDDD, 0xEEEE, 0xFFFF),
-        struct.pack("<4Q", 0x5555_6666_7777_8888, 0x1010, 0x2020, 0x3030),
-    ]
-    loc_keys = [
-        struct.pack("<4Q", 0xDEAD_BEEF_9999_0001, 0x1234, 0x5678, 0x9ABC),
-        struct.pack("<4Q", 0xDEAD_BEEF_9999_0001, 0x9876, 0x5432, 0x10FE),
-        struct.pack("<4Q", 0xAAAA_BBBB_CCCC_DDDD, 0x4040, 0x5050, 0x6060),
-    ]
-    by_h0 = {}
-    for k in loc_keys:
-        by_h0.setdefault(struct.unpack_from("<Q", k, 0)[0], []).append(k)
-
-    with ocelot.SyncEncoder(t5c_cfg) as enc, ocelot.SyncDecoder(t5c_cfg) as dec:
-        enc.ingest_batch(b"".join(rem_keys))
-        f1 = enc.emit_flight1()
-
-        reentry_per_invocation = []
-        def good_cb(h0: int):
-            inv_outcomes = {}
-            for op_name, fn in (
-                ("reset", lambda: dec.reset()),
-                ("set_lookup", lambda: dec.set_lookup(None)),
-                ("close", lambda: dec.close()),
-                ("ingest_local_batch", lambda: dec.ingest_local_batch(b"")),
-                ("process_frame", lambda: dec.process_frame(f1)),
-                ("diff_counts", lambda: dec.diff_counts()),
-                ("extract_diff", lambda: dec.extract_diff()),
-            ):
-                try:
-                    fn()
-                    inv_outcomes[op_name] = "UNEXPECTED_OK"
-                except ocelot.OcelotError as e:
-                    inv_outcomes[op_name] = e.code
-            reentry_per_invocation.append(inv_outcomes)
-            return by_h0.get(h0, ())
-
-        dec.set_lookup(good_cb)
-        # Failed reset (invalid key_bytes=4 for T5C) MUST preserve good_cb!
-        bad_reset_cfg = ocelot.SyncConfig(
-            profile=ocelot.SyncProfile.LOOKUP32, key_bytes=4, max_keys=0, max_diff=64, session_id=sid
-        )
-        with pytest.raises(ocelot.OcelotError):
-            dec.reset(bad_reset_cfg)
-
-        dec.ingest_local_batch(b"".join(loc_keys))
-        assert dec.process_frame(f1) is None
-        expected_reentry = {
-            k: ocelot._ffi.OCELOT_BAD_STATE
-            for k in ("reset", "set_lookup", "close", "ingest_local_batch", "process_frame", "diff_counts", "extract_diff")
-        }
-        assert len(reentry_per_invocation) >= 1
-        assert all(inv == expected_reentry for inv in reentry_per_invocation)
-        diff = dec.extract_diff()
-        assert diff.only_remote == b"".join(sorted(rem_keys))
-        assert diff.only_local == b"".join(sorted(loc_keys))
-
-        # Successful reset(None) MUST clear callback (missing local key -> MISSING_KEY / STALLED instead of calling old cb)
-        calls = []
-        dec.set_lookup(lambda h0: (calls.append(h0), by_h0.get(h0, ()))[1])
-        dec.reset(None)
-        dec.ingest_local_batch(b"".join(loc_keys))
-        with pytest.raises(ocelot.OcelotError):
-            dec.process_frame(f1)
-        assert calls == []
-
-        # R6-P1-06: Malformed candidate length, prefix, and duplicate must map uniformly to OcelotError(OCELOT_BAD_STATE)
-        # with exactly 1 callback invocation, 0 output commit, and preserved genuine user exceptions!
-        for bad_cb_fn in (
-            lambda h0: [b"short"],
-            lambda h0: [struct.pack("<4Q", h0 ^ 1, 1, 2, 3)],
-            lambda h0: [struct.pack("<4Q", h0, 1, 2, 3), struct.pack("<4Q", h0, 1, 2, 3)],
-        ):
-            cb_calls = []
-            dec.reset(t5c_cfg)
-            dec.set_lookup(lambda h0, fn=bad_cb_fn: (cb_calls.append(h0), fn(h0))[1])
-            dec.ingest_local_batch(b"".join(loc_keys))
-            with pytest.raises(ocelot.OcelotError) as ei_mc:
-                dec.process_frame(f1)
-            assert ei_mc.value.code == ocelot._ffi.OCELOT_BAD_STATE
-            assert len(cb_calls) == 1
-            with pytest.raises(ocelot.OcelotError) as ei_dc_mc:
-                dec.diff_counts()
-            assert ei_dc_mc.value.code == ocelot._ffi.OCELOT_BAD_STATE
-            with pytest.raises(ocelot.OcelotError) as ei_ed_mc:
-                dec.extract_diff()
-            assert ei_ed_mc.value.code == ocelot._ffi.OCELOT_BAD_STATE
-
-        # Genuine user callback ValueError / KeyError (including inside generator) and bytes-subclass KeyboardInterrupt propagate untouched!
-        def user_val_err(_h0: int):
-            raise ValueError("genuine_user_db_value_error")
-
-        def user_gen_err(h0: int):
-            yield struct.pack("<4Q", h0, 1, 2, 3)
-            raise KeyError("genuine_user_generator_key_error")
-
-        for u_fn, u_exc, u_pat in (
-            (user_val_err, ValueError, "genuine_user_db_value_error"),
-            (user_gen_err, KeyError, "genuine_user_generator_key_error"),
-        ):
-            dec.reset(t5c_cfg)
-            dec.set_lookup(u_fn)
-            dec.ingest_local_batch(b"".join(loc_keys))
-            with pytest.raises(u_exc, match=u_pat):
-                dec.process_frame(f1)
-            with pytest.raises(ocelot.OcelotError) as ei_u_dc:
-                dec.diff_counts()
-            assert ei_u_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
-
-        # R8-P2-04: User-defined __bytes__ exceptions (KeyboardInterrupt, custom RuntimeError/ValueError
-        # subclasses, user-raised TypeError and BufferError) MUST propagate the exact original exception
-        # object (`ei.value is exc_instance`) with zero committed diff under both normal Python and `-O`!
-        class _CustomBytesRuntimeError(RuntimeError):
-            pass
-
-        class _CustomBytesValueError(ValueError):
-            pass
-
-        for exc_instance in (
-            KeyboardInterrupt("user_bytes_subclass_keyboard_interrupt"),
-            _CustomBytesRuntimeError("user_bytes_subclass_custom_runtime_error"),
-            _CustomBytesValueError("user_bytes_subclass_custom_value_error"),
-            TypeError("user_bytes_subclass_type_error"),
-            BufferError("user_bytes_subclass_buffer_error"),
-        ):
-            for base_cls in (bytes, bytearray):
-                class _RaisingBufSub(base_cls):
-                    def __bytes__(self):
-                        raise exc_instance
-
-                def user_sub_lookup(h0: int, _cls=_RaisingBufSub):
-                    return [_cls(struct.pack("<4Q", h0, 1, 2, 3))]
-
-                dec.reset(t5c_cfg)
-                dec.set_lookup(user_sub_lookup)
-                dec.ingest_local_batch(b"".join(loc_keys))
-                with pytest.raises(type(exc_instance)) as ei_sub:
-                    dec.process_frame(f1)
-                assert ei_sub.value is exc_instance
-                n_rem_c = ocelot.ctypes.c_size_t(0)
-                n_loc_c = ocelot.ctypes.c_size_t(0)
-                out_rem_c = (ocelot.ctypes.c_uint8 * 64)()
-                out_loc_c = (ocelot.ctypes.c_uint8 * 64)()
-                assert ocelot._ffi.lib.ocelot_sync_decoder_diff_counts(
-                    dec._handle,
-                    ocelot.ctypes.byref(n_rem_c),
-                    ocelot.ctypes.byref(n_loc_c),
-                ) == ocelot._ffi.OCELOT_BAD_STATE
-                assert ocelot._ffi.lib.ocelot_sync_decoder_extract_diff(
-                    dec._handle,
-                    out_rem_c,
-                    2,
-                    out_loc_c,
-                    2,
-                ) == ocelot._ffi.OCELOT_BAD_STATE
-                assert n_rem_c.value == 0 and n_loc_c.value == 0
-                assert bytes(out_rem_c) == b"\x00" * 64 and bytes(out_loc_c) == b"\x00" * 64
-                with pytest.raises(ocelot.OcelotError) as ei_sub_dc:
-                    dec.diff_counts()
-                assert ei_sub_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
-                with pytest.raises(ocelot.OcelotError) as ei_sub_ed:
-                    dec.extract_diff()
-                assert ei_sub_ed.value.code == ocelot._ffi.OCELOT_BAD_STATE
-
-        # R9-P2-03: Malformed subclass conversion results (where the user hook returns normally
-        # rather than raising — e.g. `bytes` subclass `__bytes__` returning `bytearray(self)`, or
-        # `bytearray` subclass `__buffer__` returning a released `memoryview`) MUST map to
-        # `OCELOT_BAD_STATE` with exactly 1 callback invocation, 0 committed diff, and untouched
-        # output sentinels under both normal Python and `-O`!
-        class _BytesReturningBytearray(bytes):
-            def __bytes__(self):
-                return bytearray(self)
-
-        class _BytearrayReturningReleasedView(bytearray):
-            def __buffer__(self, _flags: int):
-                mv_rel = memoryview(bytearray(32))
-                mv_rel.release()
-                return mv_rel
-
-        for mal_sub_cls in (_BytesReturningBytearray, _BytearrayReturningReleasedView):
-            mal_calls = []
-
-            def mal_sub_lookup(h0: int, _cls=mal_sub_cls):
-                mal_calls.append(h0)
-                return [_cls(struct.pack("<4Q", h0, 1, 2, 3))]
-
-            dec.reset(t5c_cfg)
-            dec.set_lookup(mal_sub_lookup)
-            dec.ingest_local_batch(b"".join(loc_keys))
-            with pytest.raises(ocelot.OcelotError) as ei_mal_sub:
-                dec.process_frame(f1)
-            assert ei_mal_sub.value.code == ocelot._ffi.OCELOT_BAD_STATE
-            assert len(mal_calls) == 1
-            n_rem_ms = ocelot.ctypes.c_size_t(0xA5A5)
-            n_loc_ms = ocelot.ctypes.c_size_t(0x5A5A)
-            out_rem_ms = (ocelot.ctypes.c_uint8 * 64)(*([0xCC] * 64))
-            out_loc_ms = (ocelot.ctypes.c_uint8 * 64)(*([0xDD] * 64))
-            assert ocelot._ffi.lib.ocelot_sync_decoder_diff_counts(
-                dec._handle,
-                ocelot.ctypes.byref(n_rem_ms),
-                ocelot.ctypes.byref(n_loc_ms),
-            ) == ocelot._ffi.OCELOT_BAD_STATE
-            assert n_rem_ms.value == 0xA5A5 and n_loc_ms.value == 0x5A5A
-            assert ocelot._ffi.lib.ocelot_sync_decoder_extract_diff(
-                dec._handle,
-                out_rem_ms,
-                2,
-                out_loc_ms,
-                2,
-            ) == ocelot._ffi.OCELOT_BAD_STATE
-            assert bytes(out_rem_ms) == b"\xcc" * 64 and bytes(out_loc_ms) == b"\xdd" * 64
-            with pytest.raises(ocelot.OcelotError) as ei_ms_dc:
-                dec.diff_counts()
-            assert ei_ms_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
-            with pytest.raises(ocelot.OcelotError) as ei_ms_ed:
-                dec.extract_diff()
-            assert ei_ms_ed.value.code == ocelot._ffi.OCELOT_BAD_STATE
-
-        # R10-P2-04, R10-P2-05 & R10-P2-06:
-        # (1) Forged `__class__ = bytes` on `__bytes__` return value (or candidate item itself)
-        #     maps cleanly to `OCELOT_BAD_STATE` without leaking a descriptor `TypeError`;
-        # (2) `@staticmethod` and `@classmethod` `__bytes__` / `__buffer__` / `__release_buffer__`
-        #     hooks work and preserve exact raised exception identity (`ei.value is exc_instance`);
-        # (3) Stateful PEP 688 exporters receive standard `PyBUF_FULL_RO` (284) flags and always
-        #     execute `__release_buffer__` across repeated conversions!
-        class _ForgedBytesReturnObj:
-            __class__ = bytes
-
-        class _BytesReturningForgedClass(bytes):
-            def __bytes__(self):
-                return _ForgedBytesReturnObj()
-
-        class _ForgedCandidateObj:
-            __class__ = bytes
-
-        for forged_factory in (
-            lambda h0: _BytesReturningForgedClass(struct.pack("<4Q", h0, 1, 2, 3)),
-            lambda _h0: _ForgedCandidateObj(),
-        ):
-            forged_calls = []
-            dec.reset(t5c_cfg)
-            dec.set_lookup(lambda h0, _ff=forged_factory: (forged_calls.append(h0), [_ff(h0)])[1])
-            dec.ingest_local_batch(b"".join(loc_keys))
-            with pytest.raises(ocelot.OcelotError) as ei_fg:
-                dec.process_frame(f1)
-            assert ei_fg.value.code == ocelot._ffi.OCELOT_BAD_STATE
-            assert len(forged_calls) == 1
-            n_rem_fg = ocelot.ctypes.c_size_t(0x1111)
-            n_loc_fg = ocelot.ctypes.c_size_t(0x2222)
-            out_rem_fg = (ocelot.ctypes.c_uint8 * 64)(*([0xEE] * 64))
-            out_loc_fg = (ocelot.ctypes.c_uint8 * 64)(*([0xFF] * 64))
-            assert ocelot._ffi.lib.ocelot_sync_decoder_diff_counts(
-                dec._handle,
-                ocelot.ctypes.byref(n_rem_fg),
-                ocelot.ctypes.byref(n_loc_fg),
-            ) == ocelot._ffi.OCELOT_BAD_STATE
-            assert n_rem_fg.value == 0x1111 and n_loc_fg.value == 0x2222
-            assert ocelot._ffi.lib.ocelot_sync_decoder_extract_diff(
-                dec._handle, out_rem_fg, 2, out_loc_fg, 2
-            ) == ocelot._ffi.OCELOT_BAD_STATE
-            assert bytes(out_rem_fg) == b"\xee" * 64 and bytes(out_loc_fg) == b"\xff" * 64
-
-        for exc_static in (
-            KeyboardInterrupt("static_hook_keyboard_interrupt"),
-            _CustomBytesRuntimeError("static_hook_custom_runtime_error"),
-            _CustomBytesValueError("static_hook_custom_value_error"),
-            TypeError("static_hook_type_error"),
-            BufferError("static_hook_buffer_error"),
-        ):
-            class _StaticBytesRaise(bytes):
-                @staticmethod
-                def __bytes__():
-                    raise exc_static
-
-            class _StaticBufferRaise(bytearray):
-                @staticmethod
-                def __buffer__(flags: int):
-                    if flags != 284:
-                        raise RuntimeError(f"unexpected buffer flags {flags}")
-                    raise exc_static
-
-            class _ClassBytesRaise(bytes):
-                @classmethod
-                def __bytes__(cls):
-                    raise exc_static
-
-            class _ClassBufferRaise(bytearray):
-                @classmethod
-                def __buffer__(cls, flags: int):
-                    if flags != 284:
-                        raise RuntimeError(f"unexpected buffer flags {flags}")
-                    raise exc_static
-
-            class _InstanceBufferRaise(bytearray):
-                def __buffer__(self, flags: int):
-                    if flags != 284:
-                        raise RuntimeError(f"unexpected buffer flags {flags}")
-                    raise exc_static
-
-            for hook_cls in (_StaticBytesRaise, _ClassBytesRaise, _StaticBufferRaise, _ClassBufferRaise, _InstanceBufferRaise):
-                dec.reset(t5c_cfg)
-                dec.set_lookup(lambda h0, _hc=hook_cls: [_hc(struct.pack("<4Q", h0, 1, 2, 3))])
-                dec.ingest_local_batch(b"".join(loc_keys))
-                with pytest.raises(type(exc_static)) as ei_st:
-                    dec.process_frame(f1)
-                assert ei_st.value is exc_static
-                with pytest.raises(ocelot.OcelotError) as ei_st_dc:
-                    dec.diff_counts()
-                assert ei_st_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
-
-        class _StaticBytesValid(bytes):
-            _payload = b""
-
-            @staticmethod
-            def __bytes__():
-                return _StaticBytesValid._payload
-
-        dec.reset(t5c_cfg)
-
-        def static_valid_lookup(h0: int):
-            for k in by_h0.get(h0, ()):
-                _StaticBytesValid._payload = k
-                yield _StaticBytesValid(b"ignored")
-
-        # Validate stateful PEP 688 exporter (`PyBUF_FULL_RO == 284` + `__release_buffer__` unlock)
-        class _StatefulPep688Exporter(bytearray):
-            def __init__(self, raw_b: bytes) -> None:
-                super().__init__(raw_b)
-                self.acquires = 0
-                self.releases = 0
-                self.active = 0
-                self.flags_seen = []
-
-            def __buffer__(self, flags: int) -> memoryview:
-                if flags != 284:
-                    raise BufferError(f"expected PyBUF_FULL_RO (284), got {flags}")
-                if self.active != 0:
-                    raise BufferError("PEP 688 exporter lock leaked across conversion")
-                self.acquires += 1
-                self.active += 1
-                self.flags_seen.append(flags)
-                return super().__buffer__(flags)
-
-            def __release_buffer__(self, _mv: memoryview) -> None:
-                if self.active != 1:
-                    raise BufferError(f"invalid active export count {self.active}")
-                self.active -= 1
-                self.releases += 1
-
-        pep688_by_h0 = {
-            h0: [_StatefulPep688Exporter(k) for k in ks]
-            for h0, ks in by_h0.items()
-        }
-        for _pass_idx in range(2):
-            dec.reset(t5c_cfg)
-            dec.set_lookup(lambda h0: pep688_by_h0.get(h0, ()))
-            dec.ingest_local_batch(b"".join(loc_keys))
-            assert dec.process_frame(f1) is None
-            d_pep = dec.extract_diff()
-            assert d_pep.only_remote == b"".join(sorted(rem_keys))
-        all_exporters = [ex for ex_list in pep688_by_h0.values() for ex in ex_list]
-        assert sum(ex.acquires for ex in all_exporters) >= 2 * len(rem_keys)
-        for ex in all_exporters:
-            assert ex.active == 0
-            assert ex.acquires == ex.releases
-            assert all(fl == 284 for fl in ex.flags_seen)
-
-        # Also verify `@staticmethod __bytes__` positive reconciliation path unconditionally
-        dec.reset(t5c_cfg)
-        dec.set_lookup(static_valid_lookup)
-        dec.ingest_local_batch(b"".join(loc_keys))
-        assert dec.process_frame(f1) is None
-        assert dec.extract_diff().only_remote == b"".join(sorted(rem_keys))
-
-        # R7-P1-07: Per-item snapshot & validation BEFORE advancing generator:
-        # (a) Reusing one mutable bytearray across distinct valid keys reconciles exactly;
-        # (b) Releasing each yielded memoryview upon generator resumption reconciles exactly;
-        # (c) Enforcing the 8-item bound stops without pulling item 9;
-        # (d) Post-yield prefix repair, post-yield empty-buffer expansion, and pre-released memoryview
-        #     all terminate immediately with BAD_STATE, 0 committed diff, and empty resumed_after_bad markers!
-        def gen_reuse_single_bytearray(h0: int):
-            shared_ba = bytearray(32)
-            for k in by_h0.get(h0, ()):
-                shared_ba[:] = k
-                yield shared_ba
-            shared_ba[:] = b"\x00" * 32
-
-        def gen_release_memoryview_on_resume(h0: int):
-            for k in by_h0.get(h0, ()):
-                backing = bytearray(k)
-                mv = memoryview(backing)
-                try:
-                    yield mv
-                finally:
-                    mv.release()
-
-        for valid_gen in (gen_reuse_single_bytearray, gen_release_memoryview_on_resume):
-            dec.reset(t5c_cfg)
-            dec.set_lookup(valid_gen)
-            dec.ingest_local_batch(b"".join(loc_keys))
-            assert dec.process_frame(f1) is None
-            d_ok = dec.extract_diff()
-            assert d_ok.only_remote == b"".join(sorted(rem_keys))
-            assert d_ok.only_local == b"".join(sorted(loc_keys))
-
-        pulled_9th = []
-        def gen_eight_bound(h0: int):
-            matches_h0 = list(by_h0.get(h0, ()))
-            for idx_8 in range(8):
-                if idx_8 < len(matches_h0):
-                    yield matches_h0[idx_8]
-                else:
-                    yield struct.pack("<4Q", h0, 0x7000 + idx_8, 0x8000 + idx_8, 0x9000 + idx_8)
-            pulled_9th.append(True)
-            raise RuntimeError("must_not_pull_9th_candidate")
-
-        dec.reset(t5c_cfg)
-        dec.set_lookup(gen_eight_bound)
-        dec.ingest_local_batch(b"".join(loc_keys))
-        assert dec.process_frame(f1) is None
-        assert pulled_9th == []
-
-        resumed_after_bad = []
-        def gen_late_prefix_repair(h0: int):
-            first = by_h0.get(h0, ())[0]
-            ba = bytearray(first)
-            ba[:8] = struct.pack("<Q", h0 ^ 0xFF)
-            yield ba
-            resumed_after_bad.append("prefix")
-            ba[:8] = struct.pack("<Q", h0)
-            for rest in by_h0.get(h0, ())[1:]:
-                yield rest
-
-        def gen_late_empty_expand(h0: int):
-            first = by_h0.get(h0, ())[0]
-            ba = bytearray()
-            yield ba
-            resumed_after_bad.append("expand")
-            ba[:] = first
-            for rest in by_h0.get(h0, ())[1:]:
-                yield rest
-
-        def gen_pre_released_mv(_h0: int):
-            mv = memoryview(bytearray(32))
-            mv.release()
-            yield mv
-            resumed_after_bad.append("released_mv")
-
-        for bad_gen in (gen_late_prefix_repair, gen_late_empty_expand, gen_pre_released_mv):
-            dec.reset(t5c_cfg)
-            dec.set_lookup(bad_gen)
-            dec.ingest_local_batch(b"".join(loc_keys))
-            with pytest.raises(ocelot.OcelotError) as ei_bg:
-                dec.process_frame(f1)
-            assert ei_bg.value.code == ocelot._ffi.OCELOT_BAD_STATE
-            with pytest.raises(ocelot.OcelotError) as ei_bg_dc:
-                dec.diff_counts()
-            assert ei_bg_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
-            with pytest.raises(ocelot.OcelotError) as ei_bg_ed:
-                dec.extract_diff()
-            assert ei_bg_ed.value.code == ocelot._ffi.OCELOT_BAD_STATE
-        assert resumed_after_bad == []
-
-
-
-def test_sync_r3_reset_transaction_crossthread_reentry_zero_alloc_excessive_and_additive_apis():
-    sid = b"\x73" * 16
-    cfg_small = ocelot.SyncConfig(
-        profile=ocelot.SyncProfile.LOOKUP32,
-        key_bytes=32,
-        max_keys=0,
-        max_diff=64,
-        session_id=sid,
-    )
-    cfg_smaller = ocelot.SyncConfig(
-        profile=ocelot.SyncProfile.SLPB8,
-        key_bytes=8,
-        max_keys=0,
-        max_diff=32,
-        session_id=b"\x74" * 16,
-    )
-
-    class _InterruptCommitProxy:
-        def __init__(self, real_native):
-            self._real = real_native
-
-        def __getattr__(self, name):
-            return getattr(self._real, name)
-
-        def __enter__(self):
-            return self._real.__enter__()
-
-        def __exit__(self, *args):
-            return self._real.__exit__(*args)
-
-        def commit_reset(self, _epoch):
-            raise KeyboardInterrupt("injected post-exec_sync_reset interrupt")
-
-    # 1. R2-P0-05: Interrupted SyncEncoder.reset & SyncDecoder.reset must never publish stale metadata
-    for is_dec in (False, True):
-        obj = ocelot.SyncDecoder(cfg_small) if is_dec else ocelot.SyncEncoder(cfg_small)
-        if is_dec:
-            obj.set_lookup(lambda _h0: ())
-        real_native = obj._native
-        obj._native = _InterruptCommitProxy(real_native)
-        try:
-            with pytest.raises(KeyboardInterrupt):
-                obj.reset(cfg_smaller)
-        finally:
-            obj._native = real_native
-        assert obj._cfg is None and obj._native.is_poisoned and not obj._native.is_open
-        if is_dec:
-            assert obj._lookup_fn is None
-            with pytest.raises(ocelot.OcelotError) as ei_p:
-                obj.ingest_local_batch(b"")
-            assert ei_p.value.code == ocelot._ffi.OCELOT_BAD_STATE
-        else:
-            with pytest.raises(ocelot.OcelotError) as ei_p:
-                obj.ingest_batch(b"")
-            assert ei_p.value.code == ocelot._ffi.OCELOT_BAD_STATE
-        # reset(None) on poisoned handle must fail closed; reset(cfg_smaller) recovers cleanly!
-        with pytest.raises(ocelot.OcelotError) as ei_none:
-            obj.reset(None)
-        assert ei_none.value.code == ocelot._ffi.OCELOT_BAD_STATE
-        obj.reset(cfg_smaller)
-        assert obj._cfg == cfg_smaller._freeze() and obj._native.is_open and not obj._native.is_poisoned
-        obj.close()
-
-    # 2. R2-P1-09 & R2-P1-10: Commit exclusion on callback failure + cross-thread callback reentry without deadlock
-    r_only = struct.pack("<4Q", 0xABCD_EF01_2345_6789, 1, 2, 3)
-    with ocelot.SyncEncoder(cfg_small) as enc:
-        enc.ingest_batch(r_only)
-        f1 = enc.emit_flight1()
-
-    with ocelot.SyncDecoder(cfg_small) as dec:
-        # Cross-thread reentry from inside callback MUST fail fast with BAD_STATE (0 deadlock!)
-        xt_results = {}
-
-        def crossthread_cb(_h0: int):
-            def worker():
-                for name, fn in (
-                    ("reset", lambda: dec.reset()),
-                    ("set_lookup", lambda: dec.set_lookup(None)),
-                    ("close", lambda: dec.close()),
-                    ("ingest_local_batch", lambda: dec.ingest_local_batch(b"")),
-                    ("process_frame", lambda: dec.process_frame(f1)),
-                    ("diff_counts", lambda: dec.diff_counts()),
-                    ("extract_diff", lambda: dec.extract_diff()),
-                ):
-                    try:
-                        fn()
-                        xt_results[name] = "UNEXPECTED_OK"
-                    except ocelot.OcelotError as exc:
-                        xt_results[name] = exc.code
-
-            t = threading.Thread(target=worker)
-            t.start()
-            t.join(timeout=3.0)
-            assert not t.is_alive(), "cross-thread SyncDecoder callback reentry deadlocked!"
-            return ()
-
-        dec.set_lookup(crossthread_cb)
-        assert dec.process_frame(f1) is None
-        assert xt_results == {
-            k: ocelot._ffi.OCELOT_BAD_STATE
-            for k in ("reset", "set_lookup", "close", "ingest_local_batch", "process_frame", "diff_counts", "extract_diff")
-        }
-        # R2-P2-17: Post-reconciled empty ingest_local_batch MUST raise OCELOT_BAD_STATE
-        with pytest.raises(ocelot.OcelotError) as ei_empty:
-            dec.ingest_local_batch(b"")
-        assert ei_empty.value.code == ocelot._ffi.OCELOT_BAD_STATE
-
-        # R2-P1-09: Exception & non-bytes int candidate during remote-only verification MUST NOT commit!
-        dec.reset(None)
-        dec.set_lookup(lambda _h0: (_ for _ in ()).throw(RuntimeError("backend_down")))
-        with pytest.raises(RuntimeError, match="backend_down"):
-            dec.process_frame(f1)
-        with pytest.raises(ocelot.OcelotError) as ei_dc:
-            dec.diff_counts()
-        assert ei_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
-
-        # R2-P2-18 & R6-P1-06: Integer / list / str record rejected before bytes(32) coercion with OcelotError(OCELOT_BAD_STATE) and 1 call!
-        for bad_item in (32, [0] * 32, "a" * 32):
-            bad_calls = []
-            dec.reset(None)
-            dec.set_lookup(lambda h0, it=bad_item: (bad_calls.append(h0), [it])[1])
-            with pytest.raises(ocelot.OcelotError) as ei_bi:
-                dec.process_frame(f1)
-            assert ei_bi.value.code == ocelot._ffi.OCELOT_BAD_STATE
-            assert len(bad_calls) == 1
-            with pytest.raises(ocelot.OcelotError) as ei_dc2:
-                dec.diff_counts()
-            assert ei_dc2.value.code == ocelot._ffi.OCELOT_BAD_STATE
-
-        # R2-P2-18: Infinite / huge generator bounded to <= 8 items (item #9 raises ZeroDivisionError if touched!)
-        def bounded_gen(h0: int):
-            for idx in range(8):
-                yield struct.pack("<4Q", h0, 100 + idx, 2, 3)
-            _ = 1 // 0  # MUST NEVER BE REACHED!
-
-        dec.reset(None)
-        dec.set_lookup(bounded_gen)
-        assert dec.process_frame(f1) is None
-        assert dec.extract_diff().only_remote == r_only
-
-        # R2-P2-19: Callback owner retirement across replacement, set_lookup(None), reset(None), reset(cfg)
-        class _TrackedCb:
-            def __call__(self, _h0: int):
-                return ()
-
-        dec.reset(None)
-        c1 = _TrackedCb()
-        r1 = weakref.ref(c1)
-        dec.set_lookup(c1)
-        del c1
-        c2 = _TrackedCb()
-        r2 = weakref.ref(c2)
-        dec.set_lookup(c2)
-        del c2
-        gc.collect()
-        assert r1() is None
-        dec.set_lookup(None)
-        gc.collect()
-        assert r2() is None
-        c3 = _TrackedCb()
-        r3 = weakref.ref(c3)
-        dec.set_lookup(c3)
-        del c3
-        dec.reset(None)
-        gc.collect()
-        assert r3() is None
-        c4 = _TrackedCb()
-        r4 = weakref.ref(c4)
-        dec.set_lookup(c4)
-        del c4
-        dec.reset(cfg_small)
-        gc.collect()
-        assert r4() is None
-
-    # 3. R2-P2-16, R2-P2-17 & R2-P2-19: Sync MT zero-alloc tracemalloc, 10K->64 shrink, 1024-thread boundary & scratch precedence
-    cfg_10k = ocelot.SyncConfig(profile=ocelot.SyncProfile.SLPB8, key_bytes=8, max_keys=0, max_diff=10000, session_id=sid)
-    cfg_64 = ocelot.SyncConfig(profile=ocelot.SyncProfile.SLPB8, key_bytes=8, max_keys=0, max_diff=64, session_id=sid)
-    ro_keys = memoryview(_pack_u64s([i + 1 for i in range(256)]))
-    with ocelot.SyncEncoder(cfg_10k) as synce, ocelot.SyncMtScratch(cfg_64, 4) as scr64, ocelot.SyncMtScratch(cfg_64, 2) as scr2:
-        synce.reset(cfg_64)
-        synce.ingest_batch_mt(b"", 1024)
-        synce.ingest_batch_mt(ro_keys[:8], 1024)
-        with pytest.raises(ocelot.OcelotError) as ei_bts:
-            synce.ingest_batch_mt_with_scratch(b"", 4, scr2)
-        assert ei_bts.value.code == ocelot._ffi.OCELOT_BUFFER_TOO_SMALL
-
-        # Warm PEP 659 bytecode specialization, then assert 0 B tracemalloc on warmed sync MT calls!
-        for _ in range(6):
-            synce.reset(None)
-            synce.ingest_batch_mt(ro_keys, 4)
-            synce.reset(None)
-            synce.ingest_batch_mt_with_scratch(ro_keys, 4, scr64)
-        synce.reset(None)
-        gc.collect()
-        tracemalloc.start()
-        synce.ingest_batch_mt(ro_keys, 4)
-        cur1, peak1 = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-        assert cur1 == 0 and peak1 == 0, f"sync default 4T alloc: cur={cur1} peak={peak1}"
-
-        synce.reset(None)
-        gc.collect()
-        tracemalloc.start()
-        synce.ingest_batch_mt_with_scratch(ro_keys, 4, scr64)
-        cur2, peak2 = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-        assert cur2 == 0 and peak2 == 0, f"sync explicit 4T alloc: cur={cur2} peak={peak2}"
-
-    # 4. Verify 8 additive OCELOT_1.0 streaming / MT-receiver / gated-peel helpers
-    assert ocelot.stream_burst_interleave32_frame(2) == 9
-    assert ocelot.stream_schedule_tx_frame(4, 4, True) == 0
-    stream_cfg = ocelot.StreamConfig(profile=ocelot.StreamProfile.PAIR3_21B, key_bytes=8, max_keys=0, max_cells=256, max_diff=64)
-    with ocelot.StreamEncoder(stream_cfg) as e1, ocelot.StreamDecoder(stream_cfg) as d1, ocelot.StreamMtScratch.for_decoder(stream_cfg, 2) as dscr:
-        e1.ingest_batch(ro_keys[:32])
-        d1.ingest_local_batch_mt_with_scratch(ro_keys[:16], 2, dscr)
-        d1.set_peel_gate(250)
-        assert not d1.has_anchor()
-        d1.ingest_remote_frame(e1.emit_cells(0, 32))
-        assert d1.has_anchor()
-        assert d1.contiguous_prefix_cells() == 32
-        assert d1.step_peel_gated(force_final_peel=True) == ocelot.DecodeProgress.SOLVED
-
-
-
 def test_r4_decoder_mt_atomic_sizing_zero_alloc_and_validation() -> None:
     """R3-P1-09, R3-P2-13, R3-P2-14, R3-P2-17: Atomic StreamDecoder MT, 0B tracemalloc, & validation precedence."""
     from ocelot import _py_mt
@@ -4272,94 +3383,6 @@ def test_r4_decoder_mt_atomic_sizing_zero_alloc_and_validation() -> None:
     assert _py_mt.live_worker_count() == base_workers
 
 
-def test_r4_sync_retained_dereg_cb_and_fork_mid_sync_callback(monkeypatch) -> None:
-    """R3-P2-15, R3-P2-16, R3-P2-18: _retained_dereg_cb lifecycle, fork() mid-callback repair, & setup.py clang-cl ARM64."""
-    # 1. R3-P2-18: verify setup.py passes -clang:-mno-outline-atomics on Windows ARM64 clang-cl
-    setup_src = (pathlib.Path(__file__).resolve().parents[1] / "setup.py").read_text(encoding="utf-8")
-    assert setup_src.count("-clang:-mno-outline-atomics") >= 2
-
-    # 2. R3-P2-15: deregistration exception retains c_cb until close(), then close() clears _retained_dereg_cb
-    t5c_cfg = ocelot.SyncConfig(profile=ocelot.SyncProfile.LOOKUP32, key_bytes=32, max_keys=0, max_diff=16)
-    with ocelot.SyncEncoder(t5c_cfg) as enc:
-        enc.ingest_batch(b"\x01" * 32)
-        f1 = enc.emit_flight1()
-
-    dec = ocelot.SyncDecoder(t5c_cfg)
-    dec.set_lookup(lambda _h0: [])
-    real_set_lookup = ocelot._ffi.lib.ocelot_sync_decoder_set_lookup
-    calls = {"n": 0}
-
-    def _boom_on_dereg(handle, fn_ptr, ctx):
-        calls["n"] += 1
-        if calls["n"] == 2:
-            raise RuntimeError("simulated deregistration exception")
-        return real_set_lookup(handle, fn_ptr, ctx)
-
-    monkeypatch.setattr(ocelot._ffi.lib, "ocelot_sync_decoder_set_lookup", _boom_on_dereg)
-    with pytest.raises(RuntimeError, match="simulated deregistration exception"):
-        dec.process_frame(f1)
-    monkeypatch.setattr(ocelot._ffi.lib, "ocelot_sync_decoder_set_lookup", real_set_lookup)
-
-    assert dec._poisoned_dereg is True
-    assert dec._retained_dereg_cb is not None
-    with pytest.raises(ocelot.OcelotError) as ei_bad:
-        dec.diff_counts()
-    assert ei_bad.value.code == ocelot._ffi.OCELOT_BAD_STATE
-    dec.close()
-    assert dec._retained_dereg_cb is None
-
-    # 3. R3-P2-16: os.fork() on another thread while SyncDecoder is inside lookup callback
-    if hasattr(os, "fork"):
-        dec_fk = ocelot.SyncDecoder(t5c_cfg)
-        in_cb = threading.Event()
-        release_cb = threading.Event()
-
-        def _slow_lookup(_h0: int):
-            in_cb.set()
-            release_cb.wait(timeout=5.0)
-            return []
-
-        dec_fk.set_lookup(_slow_lookup)
-        t_proc = threading.Thread(target=lambda: dec_fk.process_frame(f1))
-        t_proc.start()
-        assert in_cb.wait(timeout=5.0)
-        try:
-            pid = os.fork()
-            if pid == 0:
-                code = 0
-                try:
-                    # Child process: parent callback thread is dead; sync_busy MUST repair to False,
-                    # allowing reset(t5c_cfg) AND close() cleanly!
-                    if dec_fk._native.sync_busy:
-                        code = 10
-                    else:
-                        dec_fk.reset(t5c_cfg)
-                        dec_fk.close()
-                except BaseException:
-                    code = 20
-                os._exit(code)
-            deadline = time.monotonic() + 5.0
-            got_pid = 0
-            status = 0
-            while time.monotonic() < deadline:
-                got_pid, status = os.waitpid(pid, os.WNOHANG)
-                if got_pid == pid:
-                    break
-                time.sleep(0.005)
-            if got_pid != pid:
-                try:
-                    os.kill(pid, 9)
-                finally:
-                    os.waitpid(pid, 0)
-                pytest.fail("forked child timed out (> 5.0s)")
-            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child failed: status={status}"
-        finally:
-            release_cb.set()
-            t_proc.join(timeout=5.0)
-            assert not t_proc.is_alive()
-            dec_fk.close()
-
-
 
 def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> None:
     """R4-P1-09, R4-P2-09, R4-P2-10, R4-P2-11, R4-P2-12: Full R5 Python binding verification."""
@@ -4370,7 +3393,6 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
     base_workers = _py_mt.live_worker_count()
 
     st_cfg = ocelot.StreamConfig(profile=ocelot.StreamProfile.PAIR3_21B, key_bytes=8, max_keys=0, max_cells=256, max_diff=64)
-    sync_cfg = ocelot.SyncConfig(profile=ocelot.SyncProfile.INDEXED46, key_bytes=8, max_keys=0, max_diff=64)
 
     # ------------------------------------------------------------------
     # 1. R4-P1-09, R5-P1-08 & R6-P2-05: Deterministic whitebox verification of BOTH post-ctor AND
@@ -4590,190 +3612,325 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
         diff_expl = dec_mt.extract_diff()
         assert diff_expl.only_remote == diff_1t.only_remote and diff_expl.only_local == diff_1t.only_local
 
+    gc.collect()
+    assert _py_mt.live_worker_count() == base_workers
+    assert _py_mt.live_arena_bytes() == base_bytes
+
+
+def test_stream_additive_helpers_and_gated_peel() -> None:
+    ro_keys = memoryview(_pack_u64s([i + 1 for i in range(64)]))
+    assert ocelot.stream_burst_interleave32_frame(2) == 9
+    assert ocelot.stream_schedule_tx_frame(4, 4, True) == 0
+    stream_cfg = ocelot.StreamConfig(
+        profile=ocelot.StreamProfile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=0,
+        max_cells=256,
+        max_diff=64,
+    )
     with (
-        ocelot.SyncEncoder(sync_cfg) as sync_1t,
-        ocelot.SyncEncoder(sync_cfg) as sync_mt,
-        ocelot.SyncMtScratch(sync_cfg, 4) as sync_scr4,
+        ocelot.StreamEncoder(stream_cfg) as e1,
+        ocelot.StreamDecoder(stream_cfg) as d1,
+        ocelot.StreamMtScratch.for_decoder(stream_cfg, 2) as dscr,
     ):
-        sync_1t.ingest_batch(sync_par_keys)
-        sync_1t.ingest_batch(rem_extra)
-        sync_f1_1t = sync_1t.emit_flight1()
+        e1.ingest_batch(ro_keys[:32])
+        d1.ingest_local_batch_mt_with_scratch(ro_keys[:16], 2, dscr)
+        d1.set_peel_gate(250)
+        assert not d1.has_anchor()
+        d1.ingest_remote_frame(e1.emit_cells(0, 32))
+        assert d1.has_anchor()
+        assert d1.contiguous_prefix_cells() == 32
+        assert d1.step_peel_gated(force_final_peel=True) == ocelot.DecodeProgress.SOLVED
 
-        for _ in range(4):
-            sync_mt.reset(None)
-            sync_mt.ingest_batch_mt(sync_par_keys, 4)
-            sync_mt.reset(None)
-            sync_mt.ingest_batch_mt_with_scratch(sync_par_keys, 4, sync_scr4)
 
-        sync_mt.reset(None)
-        gc.collect()
-        vd0 = _py_mt.total_mt_dispatches()
-        tracemalloc.start()
-        sync_mt.ingest_batch_mt(sync_par_keys, 4)
-        vcur_c, vpeak_c = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-        vd1 = _py_mt.total_mt_dispatches()
-        assert vcur_c == 0 and vpeak_c == 0 and vd1 == vd0 + exp_disp
-        sync_mt.ingest_batch(rem_extra)
-        assert sync_mt.emit_flight1() == sync_f1_1t
+def test_sync_abi_offsets_and_setup_arm64_outline_atomics() -> None:
+    import ctypes
+    from ocelot import _ffi
 
-        sync_mt.reset(None)
-        gc.collect()
-        vd2 = _py_mt.total_mt_dispatches()
-        tracemalloc.start()
-        sync_mt.ingest_batch_mt_with_scratch(sync_par_keys, 4, sync_scr4)
-        vcur_e, vpeak_e = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-        vd3 = _py_mt.total_mt_dispatches()
-        assert vcur_e == 0 and vpeak_e == 0 and vd3 == vd2 + exp_disp
-        sync_mt.ingest_batch(rem_extra)
-        sync_f1_mt = sync_mt.emit_flight1()
-        assert sync_f1_mt == sync_f1_1t
-        sync_dec_cfg = ocelot.SyncConfig(profile=ocelot.SyncProfile.INDEXED46, key_bytes=8, max_keys=262144, max_diff=64)
-        with ocelot.SyncDecoder(sync_dec_cfg) as sync_dec:
-            sync_dec.ingest_local_batch(sync_par_keys)
-            sync_dec.ingest_local_batch(loc_extra)
-            assert sync_dec.process_frame(sync_f1_mt) is None
-            vdiff = sync_dec.extract_diff()
-            assert vdiff.only_remote == rem_extra and vdiff.only_local == loc_extra
+    assert ctypes.sizeof(_ffi.OcelotSyncConfigC) == 128
+    assert _ffi.OcelotSyncConfigC.mtu_bytes.offset == 36
+    assert _ffi.OcelotSyncConfigC.session_id.offset == 40
+    assert _ffi.OcelotSyncConfigC.channel_exporter.offset == 56
+    assert _ffi.OcelotSyncConfigC.reserved.offset == 88
 
-    print(
-        f"ZERO_ALLOC_MT_RECEIPT: dec_explicit={cur_de}/{peak_de}B(disp+{d3 - d2}) "
-        f"dec_cached={cur_dc}/{peak_dc}B(disp+{d1 - d0}) "
-        f"sync_explicit={vcur_e}/{vpeak_e}B(disp+{vd3 - vd2}) "
-        f"sync_cached={vcur_c}/{vpeak_c}B(disp+{vd1 - vd0})"
+    assert ctypes.sizeof(_ffi.OcelotSyncWireHeaderC) == 16
+    assert _ffi.OcelotSyncWireHeaderC.magic.offset == 0
+    assert _ffi.OcelotSyncWireHeaderC.session_tag32.offset == 8
+    assert _ffi.OcelotSyncWireHeaderC.frame_seq.offset == 12
+    assert _ffi.OcelotSyncWireHeaderC.bit_len.offset == 14
+
+    setup_src = (pathlib.Path(__file__).resolve().parents[1] / "setup.py").read_text(encoding="utf-8")
+    assert setup_src.count("-clang:-mno-outline-atomics") >= 2
+
+
+def test_ocelot_sync_rateless_modes_g24_merge_and_malformed_wire() -> None:
+    sid = b"\x11" * 16
+    exporter = b"\x22" * 32
+
+    def make_key(kb: int, tag: int) -> bytes:
+        u0 = (0x517CC1B727220A95 ^ (tag * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
+        if kb == 8:
+            return struct.pack("<Q", u0)
+        if kb == 16:
+            return struct.pack("<2Q", u0, (u0 ^ 0xA5A5A5A5A5A5A5A5) & 0xFFFFFFFFFFFFFFFF)
+        return struct.pack(
+            "<4Q",
+            u0,
+            (u0 ^ 0x1111222233334444) & 0xFFFFFFFFFFFFFFFF,
+            ((u0 + 0x9999AAAABBBBCCCC) & 0xFFFFFFFFFFFFFFFF),
+            ((u0 * 3 + 7) & 0xFFFFFFFFFFFFFFFF),
+        )
+
+    for kb in (8, 16, 32):
+        shared_list = [make_key(kb, 1 + i) for i in range(180)]
+        only_rem_list = sorted(make_key(kb, 10_000 + i) for i in range(9))
+        only_loc_list = sorted(make_key(kb, 20_000 + i) for i in range(7))
+        rem_blob = b"".join(shared_list[:90])
+        rem_blob_part2 = b"".join(shared_list[90:] + only_rem_list)
+        loc_list = shared_list + only_loc_list
+        loc_blob = b"".join(loc_list)
+        sorted_loc_blob = b"".join(sorted(loc_list))
+
+        for mode in ("owned", "borrowed", "stateless"):
+            for g24 in (False, True):
+                flags = ocelot.OCELOT_SYNC_FLAG_G24 if g24 else 0
+                max_keys = 512
+                if mode == "borrowed":
+                    flags |= ocelot.OCELOT_SYNC_FLAG_BORROW_SORTED
+                elif mode == "stateless":
+                    max_keys = 0
+
+                cfg = ocelot.SyncConfig(
+                    key_bytes=kb,
+                    max_keys=max_keys,
+                    max_diff=64,
+                    mtu_bytes=512,
+                    flags=flags,
+                    session_id=sid,
+                    channel_exporter=exporter,
+                )
+                assert cfg.encoder_workspace_bytes() > 0
+                assert cfg.decoder_workspace_bytes() > 0
+                assert cfg.frame_bytes_bound() == 512
+
+                frame_buf = bytearray(cfg.frame_bytes_bound())
+                with (
+                    ocelot.SyncEncoder(cfg) as enc_a,
+                    ocelot.SyncEncoder(cfg) as enc_b,
+                    ocelot.SyncDecoder(cfg) as dec,
+                ):
+                    enc_a.ingest_batch(rem_blob)
+                    enc_b.ingest_batch(rem_blob_part2)
+                    enc_a.merge_partial(enc_b)
+                    dec.ingest_local_batch(loc_blob)
+
+                    # Pre-verify extraction must reject with OCELOT_INCOMPLETE without mutating sentinels!
+                    rem_guard = bytearray(b"\xEE" * (16 * kb))
+                    loc_guard = bytearray(b"\xDD" * (16 * kb))
+                    with pytest.raises(ocelot.OcelotError) as ei_pre:
+                        dec.diff_counts()
+                    assert ei_pre.value.code == ocelot._ffi.OCELOT_INCOMPLETE
+                    assert rem_guard == b"\xEE" * (16 * kb)
+
+                    solved = False
+                    for seq in range(64):
+                        n = enc_a.emit_frame_into(frame_buf)
+                        hdr = ocelot.SyncWireHeader.decode(memoryview(frame_buf)[:n])
+                        assert hdr.magic == ocelot.OCELOT_SYNC_WIRE_MAGIC
+                        assert hdr.version_major == 1 and hdr.version_minor == 0
+                        assert hdr.key_bytes == kb
+                        assert hdr.frame_seq == seq
+                        if mode == "stateless":
+                            assert (hdr.flags & ocelot.OCELOT_SYNC_WIRE_STATELESS) != 0
+                        if g24:
+                            assert (hdr.flags & ocelot.OCELOT_SYNC_WIRE_G24) != 0
+
+                        dec.ingest_frame(memoryview(frame_buf)[:n])
+                        if seq == 0:
+                            with pytest.raises(ocelot.OcelotError) as ei_inc:
+                                dec.extract_diff_into(rem_guard, loc_guard)
+                            assert ei_inc.value.code == ocelot._ffi.OCELOT_INCOMPLETE
+                            assert rem_guard == b"\xEE" * (16 * kb)
+                            assert loc_guard == b"\xDD" * (16 * kb)
+
+                        prog = dec.decode(sorted_loc_blob if mode == "borrowed" else None)
+                        if prog == ocelot.DecodeProgress.SOLVED:
+                            solved = True
+                            break
+                    assert solved, f"failed to solve mode={mode} kb={kb} g24={g24}"
+
+                    rn, ln = dec.diff_counts()
+                    assert rn == len(only_rem_list) and ln == len(only_loc_list)
+
+                    # Overlapping writable buffers must be rejected without corrupting buffer!
+                    shared_rw = bytearray(32 * kb)
+                    with pytest.raises(ocelot.OcelotError) as ei_ov:
+                        dec.extract_diff_into(
+                            memoryview(shared_rw)[: 16 * kb],
+                            memoryview(shared_rw)[8 * kb : 24 * kb],
+                        )
+                    assert ei_ov.value.code == ocelot._ffi.OCELOT_INVALID_INPUT
+
+                    # Read-only bytes buffer must raise BufferError on *_into!
+                    with pytest.raises(BufferError):
+                        dec.extract_diff_into(bytes(rn * kb), bytearray(ln * kb))
+                    with pytest.raises(BufferError):
+                        enc_a.emit_frame_into(bytes(512))
+
+                    rem_out = bytearray(rn * kb)
+                    loc_out = bytearray(ln * kb)
+                    dec.extract_diff_into(rem_out, loc_out)
+                    assert [bytes(rem_out[i * kb : (i + 1) * kb]) for i in range(rn)] == only_rem_list
+                    assert [bytes(loc_out[i * kb : (i + 1) * kb]) for i in range(ln)] == only_loc_list
+
+                    diff_conv = dec.extract_diff()
+                    assert diff_conv.remote_keys() == only_rem_list
+                    assert diff_conv.local_keys() == only_loc_list
+
+    # Malformed wire frames & self-merge rejection
+    cfg8 = ocelot.SyncConfig(key_bytes=8, max_keys=128, max_diff=16, mtu_bytes=256, session_id=sid)
+    with pytest.raises(ocelot.OcelotError) as ei_trunc:
+        ocelot.SyncWireHeader.decode(b"short")
+    assert ei_trunc.value.code == ocelot._ffi.OCELOT_TRUNCATED_WIRE if hasattr(ocelot._ffi, "OCELOT_TRUNCATED_WIRE") else ei_trunc.value.code in (
+        ocelot._ffi.OCELOT_INVALID_SIZE,
+        ocelot._ffi.OCELOT_CORRUPT,
+        ocelot._ffi.OCELOT_INCOMPLETE,
     )
 
-    # ------------------------------------------------------------------
-    # 3. R4-P2-10 & R5-P2-12: Cross-language worker-capacity & thread-cap parity + {0, 1, 1024, 1025} x {0, 1, 2, 8} matrix
-    # ------------------------------------------------------------------
-    big_cell_cfg = ocelot.StreamConfig(profile=ocelot.StreamProfile.PAIR3_21B, key_bytes=8, max_keys=0, max_cells=2048, max_diff=64)
+    with ocelot.SyncEncoder(cfg8) as enc, ocelot.SyncDecoder(cfg8) as dec:
+        # Copy / pickle forbidden
+        for obj in (enc, dec, ocelot.SyncMtScratch(cfg8, 2)):
+            with pytest.raises(TypeError):
+                copy.copy(obj)
+            with pytest.raises(TypeError):
+                copy.deepcopy(obj)
+            if isinstance(obj, ocelot.SyncMtScratch):
+                obj.close()
+
+        with pytest.raises(ocelot.OcelotError) as ei_self:
+            enc.merge_partial(enc)
+        assert ei_self.value.code == ocelot._ffi.OCELOT_INVALID_INPUT
+
+        enc.ingest_batch(_pack_u64s([1, 2, 3]))
+        good_f0 = bytearray(enc.emit_frame())
+        bad_magic = bytearray(good_f0)
+        bad_magic[0] ^= 0xFF
+        with pytest.raises(ocelot.OcelotError):
+            dec.ingest_frame(bad_magic)
+
+
+def test_sync_mt_zero_alloc_reset_interruption_and_fork_isolation() -> None:
+    gc.collect()
+    base_bytes = _py_mt.live_arena_bytes()
+    base_workers = _py_mt.live_worker_count()
+    exp_disp = 0 if sys.platform == "win32" else 1
+
+    cfg = ocelot.SyncConfig(
+        key_bytes=8,
+        max_keys=0,
+        max_diff=64,
+        mtu_bytes=1408,
+        session_id=b"\x77" * 16,
+    )
+
+    # Thread bounds: 1..8 valid, 0 or 9 rejected with OCELOT_INVALID_INPUT
+    for bad_thr in (0, 9, 1024):
+        with pytest.raises(ocelot.OcelotError) as ei_bt:
+            ocelot.SyncMtScratch(cfg, bad_thr)
+        assert ei_bt.value.code == ocelot._ffi.OCELOT_INVALID_INPUT
+
+    big_keys = memoryview(_pack_u64s([((i + 1) * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF for i in range(16384)]))
+    rem_extra = _pack_u64s([0xDEAD1001, 0xDEAD1002, 0xDEAD1003])
+    loc_extra = _pack_u64s([0xBEEF2001, 0xBEEF2002])
+    frame_buf = bytearray(cfg.frame_bytes_bound())
+    rem_out = bytearray(8 * 8)
+    loc_out = bytearray(8 * 8)
+
     with (
-        ocelot.StreamDecoder(st_cfg) as dec_p,
-        ocelot.StreamMtScratch.for_decoder(st_cfg, 2) as scr_sm2,
-        ocelot.StreamMtScratch.for_decoder(big_cell_cfg, 2) as scr_big2,
+        ocelot.SyncEncoder(cfg) as enc_1t,
+        ocelot.SyncEncoder(cfg) as enc_mt,
+        ocelot.SyncDecoder(cfg) as dec_mt,
+        ocelot.SyncMtScratch.for_bidirectional(cfg, 4) as scr4,
     ):
-        # R5-P2-12: Explicit receiver WithScratch enforces worker-thread capacity consistently across Rust/Go/Python!
-        assert scr_big2.max_threads == 2 and scr_big2.byte_len >= st_cfg.decoder_mt_scratch_bytes(4)
-        with pytest.raises(ocelot.OcelotError) as ei_wcap:
-            dec_p.ingest_local_batch_mt_with_scratch(big_keys[:64], 4, scr_big2)
-        assert ei_wcap.value.code == ocelot._ffi.OCELOT_BUFFER_TOO_SMALL
+        # Byte-for-byte 1T vs 4T frame identity
+        enc_1t.ingest_batch(big_keys)
+        enc_1t.ingest_batch(rem_extra)
+        enc_mt.ingest_batch_mt_with_scratch(big_keys, 4, scr4)
+        enc_mt.ingest_batch(rem_extra)
+        assert enc_1t.emit_frame() == enc_mt.emit_frame()
 
-        # Start peeling -> empty serial AND MT ingests MUST return OCELOT_BAD_STATE (even with undersized scratch or 0 threads!)
-        dec_p.step_peel(0)
-        for bad_call in (
-            lambda: dec_p.ingest_local_batch(b""),
-            lambda: dec_p.ingest_local_batch_mt(b"", 4),
-            lambda: dec_p.ingest_local_batch_mt(b"", 0),
-            lambda: dec_p.ingest_local_batch_mt_with_scratch(b"", 4, scr_sm2),
-            lambda: dec_p.ingest_local_batch_mt_with_scratch(big_keys[:32], 4, scr_sm2),
-        ):
-            with pytest.raises(ocelot.OcelotError) as ei_bs:
-                bad_call()
-            assert ei_bs.value.code == ocelot._ffi.OCELOT_BAD_STATE
+        # Warm PEP 659 bytecode specialization on reusable hot-path buffers
+        for _ in range(4):
+            enc_mt.reset(None)
+            dec_mt.reset(None)
+            enc_mt.ingest_batch_mt_with_scratch(big_keys, 4, scr4)
+            enc_mt.ingest_batch(rem_extra)
+            dec_mt.ingest_local_batch_mt_with_scratch(big_keys, 4, scr4)
+            dec_mt.ingest_local_batch(loc_extra)
+            for _step in range(32):
+                n = enc_mt.emit_frame_into(frame_buf)
+                dec_mt.ingest_frame(memoryview(frame_buf)[:n])
+                if dec_mt.decode_mt_with_scratch(4, scr4) == ocelot.DecodeProgress.SOLVED:
+                    break
+            dec_mt.extract_diff_into(rem_out[:24], loc_out[:16])
 
-    with ocelot.SyncEncoder(sync_cfg) as sync_b, ocelot.SyncMtScratch(sync_cfg, 2) as sync_scr2, ocelot.SyncMtScratch(sync_cfg, 1024) as sync_scr1024:
-        # Sync multi-key effective thread cap: 2 keys with 1024 requested threads succeeds on 2-thread scratch!
-        sync_b.ingest_batch_mt_with_scratch(big_keys[:16], 1024, sync_scr2)
-        for kc in (0, 1, 2, 8):
-            sl = big_keys[:kc * 8]
-            for bad_nt in (0, 1025):
-                with pytest.raises(ocelot.OcelotError) as ei_m1:
-                    sync_b.ingest_batch_mt(sl, bad_nt)
-                assert ei_m1.value.code == ocelot._ffi.OCELOT_INVALID_SIZE
-                with pytest.raises(ocelot.OcelotError) as ei_m2:
-                    sync_b.ingest_batch_mt_with_scratch(sl, bad_nt, sync_scr1024)
-                assert ei_m2.value.code == ocelot._ffi.OCELOT_INVALID_SIZE
-            for ok_nt in (1, 1024):
-                sync_b.reset(None)
-                sync_b.ingest_batch_mt(sl, ok_nt)
-                sync_b.reset(None)
-                sync_b.ingest_batch_mt_with_scratch(sl, ok_nt, sync_scr1024)
+        # Verify native parallel dispatch count increases across MT ingest
+        enc_mt.reset(None)
+        dec_mt.reset(None)
+        d0 = _py_mt.total_mt_dispatches()
+        enc_mt.ingest_batch_mt_with_scratch(big_keys, 4, scr4)
+        dec_mt.ingest_local_batch_mt_with_scratch(big_keys, 4, scr4)
+        d1 = _py_mt.total_mt_dispatches()
+        assert d1 >= d0 + 2 * exp_disp
 
-    # ------------------------------------------------------------------
-    # 4. R4-P2-11 & R4-P2-12: All 4 callback interruption points + immediate post-error extraction + reset interrupts
-    # ------------------------------------------------------------------
-    t5c_cfg = ocelot.SyncConfig(profile=ocelot.SyncProfile.LOOKUP32, key_bytes=32, max_keys=0, max_diff=16)
-    with ocelot.SyncEncoder(t5c_cfg) as enc_t5c:
-        enc_t5c.ingest_batch(b"" * 32)
-        f1_t5c = enc_t5c.emit_flight1()
+        # Exact 0 B tracemalloc measurement on warmed PEP 659 call sites (MT ingest + extract_diff_into)!
+        def _hot_mt_ingest() -> None:
+            enc_mt.ingest_batch_mt_with_scratch(big_keys, 4, scr4)
+            dec_mt.ingest_local_batch_mt_with_scratch(big_keys, 4, scr4)
 
-    # Immediate diff_counts() & extract_diff() rejection right after callback backend failure (R4-P2-12)
-    with ocelot.SyncDecoder(t5c_cfg) as dec_err:
-        dec_err.set_lookup(lambda _h0: (_ for _ in ()).throw(KeyError("db offline")))
-        with pytest.raises(KeyError, match="db offline"):
-            dec_err.process_frame(f1_t5c)
-        for post_op in (dec_err.diff_counts, dec_err.extract_diff):
-            with pytest.raises(ocelot.OcelotError) as ei_post:
-                post_op()
-            assert ei_post.value.code == ocelot._ffi.OCELOT_BAD_STATE
+        for _ in range(6):
+            enc_mt.reset(None)
+            dec_mt.reset(None)
+            _hot_mt_ingest()
+        enc_mt.reset(None)
+        dec_mt.reset(None)
+        gc.collect()
+        tracemalloc.start()
+        _hot_mt_ingest()
+        cur_hot, peak_hot = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert cur_hot == 0 and peak_hot == 0, f"sync hot-path MT ingest alloc: cur={cur_hot} peak={peak_hot}"
 
-    # (a) Interruption BEFORE reg_attempted assignment (during SYNC_LOOKUP_FN_TYPE construction) -> NO UnboundLocalError!
-    real_cb_type = ocelot._ffi.SYNC_LOOKUP_FN_TYPE
-    with ocelot.SyncDecoder(t5c_cfg) as dec_i1:
-        dec_i1.set_lookup(lambda _h0: [])
-        monkeypatch.setattr(
-            ocelot._ffi, "SYNC_LOOKUP_FN_TYPE", lambda _fn: (_ for _ in ()).throw(KeyboardInterrupt("pre-reg-trampoline"))
-        )
-        with pytest.raises(KeyboardInterrupt, match="pre-reg-trampoline"):
-            dec_i1.process_frame(f1_t5c)
-        monkeypatch.setattr(ocelot._ffi, "SYNC_LOOKUP_FN_TYPE", real_cb_type)
-        assert not dec_i1._poisoned_dereg and dec_i1._retained_dereg_cb is None
+        enc_mt.reset(None)
+        dec_mt.reset(None)
+        enc_mt.ingest_batch_mt(big_keys, 4)
+        enc_mt.ingest_batch(rem_extra)
+        dec_mt.ingest_local_batch_mt(big_keys, 4)
+        dec_mt.ingest_local_batch(loc_extra)
+        solved = False
+        for _ in range(32):
+            n = enc_mt.emit_frame_into(frame_buf)
+            dec_mt.ingest_frame(memoryview(frame_buf)[:n])
+            if dec_mt.decode_mt(4) == ocelot.DecodeProgress.SOLVED:
+                solved = True
+                break
+        assert solved
+        mv_rem24 = memoryview(rem_out)[:24]
+        mv_loc16 = memoryview(loc_out)[:16]
 
-    # (b) Interruption AFTER native registration (before process_frame) -> clean deregistration, NOT poisoned!
-    real_set_lookup = ocelot._ffi.lib.ocelot_sync_decoder_set_lookup
-    real_proc_frame = ocelot._ffi.lib.ocelot_sync_decoder_process_frame
-    with ocelot.SyncDecoder(t5c_cfg) as dec_i2:
-        dec_i2.set_lookup(lambda _h0: [])
-        monkeypatch.setattr(
-            ocelot._ffi.lib,
-            "ocelot_sync_decoder_process_frame",
-            lambda *_a: (_ for _ in ()).throw(KeyboardInterrupt("post-reg-pre-process")),
-        )
-        with pytest.raises(KeyboardInterrupt, match="post-reg-pre-process"):
-            dec_i2.process_frame(f1_t5c)
-        monkeypatch.setattr(ocelot._ffi.lib, "ocelot_sync_decoder_process_frame", real_proc_frame)
-        assert not dec_i2._poisoned_dereg and dec_i2._retained_dereg_cb is None
+        def _hot_extract() -> None:
+            dec_mt.extract_diff_into(mv_rem24, mv_loc16)
 
-    # (c) Interruption BEFORE native deregistration completes -> callback retained & decoder poisoned until close()!
-    dec_i3 = ocelot.SyncDecoder(t5c_cfg)
-    dec_i3.set_lookup(lambda _h0: [])
-    c3_calls = {"n": 0}
+        for _ in range(6):
+            _hot_extract()
+        gc.collect()
+        tracemalloc.start()
+        _hot_extract()
+        cur_ex, peak_ex = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert cur_ex == 0 and peak_ex == 0, f"extract_diff_into alloc: cur={cur_ex} peak={peak_ex}"
 
-    def _int_pre_dereg(h, fn_p, ctx):
-        c3_calls["n"] += 1
-        if c3_calls["n"] == 2:
-            raise KeyboardInterrupt("pre-dereg")
-        return real_set_lookup(h, fn_p, ctx)
-
-    monkeypatch.setattr(ocelot._ffi.lib, "ocelot_sync_decoder_set_lookup", _int_pre_dereg)
-    with pytest.raises(KeyboardInterrupt, match="pre-dereg"):
-        dec_i3.process_frame(f1_t5c)
-    monkeypatch.setattr(ocelot._ffi.lib, "ocelot_sync_decoder_set_lookup", real_set_lookup)
-    assert dec_i3._poisoned_dereg and dec_i3._retained_dereg_cb is not None
-    real_set_lookup(dec_i3._handle, ocelot._ffi.NULL_SYNC_LOOKUP_FN, None)
-    dec_i3.close()
-    assert dec_i3._retained_dereg_cb is None
-
-    # (d) Interruption AFTER native deregistration already cleared C pointer -> callback released!
-    with ocelot.SyncDecoder(t5c_cfg) as dec_i4:
-        dec_i4.set_lookup(lambda _h0: [])
-        c4_calls = {"n": 0}
-
-        def _int_post_dereg(h, fn_p, ctx):
-            c4_calls["n"] += 1
-            rc = real_set_lookup(h, fn_p, ctx)
-            if c4_calls["n"] == 2:
-                raise KeyboardInterrupt("post-dereg")
-            return rc
-
-        monkeypatch.setattr(ocelot._ffi.lib, "ocelot_sync_decoder_set_lookup", _int_post_dereg)
-        with pytest.raises(KeyboardInterrupt, match="post-dereg"):
-            dec_i4.process_frame(f1_t5c)
-        monkeypatch.setattr(ocelot._ffi.lib, "ocelot_sync_decoder_set_lookup", real_set_lookup)
-    assert dec_i4._retained_dereg_cb is None
-
-    # Immediate post-native exec_sync_reset interruption AND interrupted SyncDecoder.reset(None) (R4-P2-12)
+    # Interrupted post-native exec_sync_reset leaves handle poisoned & uncorrupted
     class _InterruptPostNativeResetProxy:
         def __init__(self, real_nat):
             self._real = real_nat
@@ -4793,10 +3950,8 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
             self.captured = (st, nh, ep)
             raise KeyboardInterrupt("immediate-post-native-exec_sync_reset")
 
-    for rst_arg in (None, t5c_cfg):
-        dec_rst = ocelot.SyncDecoder(t5c_cfg)
-        dec_rst.set_lookup(lambda _h0: [])
-        assert dec_rst._lookup_fn is not None and not dec_rst._native.is_poisoned
+    for rst_arg in (None, cfg):
+        dec_rst = ocelot.SyncDecoder(cfg)
         rn = dec_rst._native
         proxy = _InterruptPostNativeResetProxy(rn)
         dec_rst._native = proxy
@@ -4805,16 +3960,37 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
                 dec_rst.reset(rst_arg)
         finally:
             dec_rst._native = rn
-        # R5-P2-13: Prove native reset succeeded (status == OK, epoch > 0), arena poisoned, and Python cfg/callback cleared!
         assert proxy.captured is not None
         cap_st, _cap_nh, cap_ep = proxy.captured
         assert cap_st == ocelot._ffi.OCELOT_OK and cap_ep > 0
         assert rn.is_poisoned is True
-        assert dec_rst._cfg is None and dec_rst._lookup_fn is None and dec_rst._lookup_exc is None
+        assert dec_rst._cfg is None
         with pytest.raises(ocelot.OcelotError) as ei_poison:
             dec_rst.diff_counts()
         assert ei_poison.value.code == ocelot._ffi.OCELOT_BAD_STATE
         dec_rst.close()
+
+    # POSIX fork() isolation with active SyncMtScratch pool
+    if hasattr(os, "fork"):
+        parent_enc = ocelot.SyncEncoder(cfg)
+        parent_enc.reserve_mt_scratch(4)
+        parent_enc.ingest_batch_mt(big_keys, 4)
+        pid = os.fork()
+        if pid == 0:
+            code = 0
+            try:
+                child_enc = ocelot.SyncEncoder(cfg)
+                child_enc.ingest_batch_mt(big_keys[:1024], 2)
+                _ = child_enc.emit_frame()
+                child_enc.close()
+                parent_enc.reset(cfg)
+                parent_enc.close()
+            except BaseException:
+                code = 17
+            os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        parent_enc.close()
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
 
     gc.collect()
     assert _py_mt.live_worker_count() == base_workers

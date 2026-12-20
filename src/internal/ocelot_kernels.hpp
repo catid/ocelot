@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "ocelot.h"
+#include "ocelot_sync_kernels.hpp"
 
 #if defined(__GNUC__) || defined(__clang__)
 #  define OCELOT_NOINLINE __attribute__((noinline))
@@ -253,24 +254,6 @@ void ocelot_prf_ctx_init(
  * -------------------------------------------------------------------------- */
 
 
-/* --------------------------------------------------------------------------
- * OCELOT_2.0 (`OC20`) 4-Round AES-Feistel PRP & DualVtc Context (128 B POD)
- * -------------------------------------------------------------------------- */
-
-enum OcelotV2PrpOp : uint32_t {
-    OCELOT_V2_PRP_FWD8_VTC      = 0u, /* 8B key -> 64b y + signed DualVtc */
-    OCELOT_V2_PRP_INV8_VTC      = 1u, /* 64b y -> 8B key + signed DualVtc */
-    OCELOT_V2_PRP_KEY32_WHITEN  = 2u, /* 32B key -> whitened h0 + 128b primary + 32b dependent guard DualVtc */
-    OCELOT_V2_PRP_KEY32_RAW_H0  = 3u, /* 32B key -> raw LE h0 + 128b primary + 32b dependent guard DualVtc */
-    OCELOT_V2_PRP_AES2_MAC16    = 4u  /* Single 16B block 2-round AES chain (in_buf=16B, count=rk_pair_code, out_buf=16B) */
-};
-
-struct alignas(64) OcelotV2PrpCtx {
-    uint8_t  rk[6][16];           /* 6 128-bit round keys derived from session_id (+ optional channel_exporter) */
-    uint64_t kseed;               /* 64-bit auxiliary domain-separated Sign / T3 / Subcase-B salt */
-    uint64_t pad_reserved[3];
-};
-
 struct OcelotKernelTable {
     ocelot_isa_t isa_id;
     const char*  isa_name;
@@ -347,37 +330,44 @@ struct OcelotKernelTable {
         uint64_t* io_global_s3,
         uint64_t* io_pinsketch_odd) noexcept;
 
-    void (*v2_feistel_vtc_batch)(
-        const OcelotV2PrpCtx* prp,
-        const void* in_buf,
-        size_t count,
-        uint32_t op_mode,
-        void* out_buf,
-        uint64_t* io_vtc_lo,
-        uint64_t* io_vtc_hi,
-        uint32_t* io_vtc_g32,
-        int32_t vtc_sign) noexcept;
-
-    void (*v2_sr_irs_encode_planes128)(
-        const uint8_t* planes_256x128,
-        uint32_t m_checks,
-        uint8_t* out_rem_256x128,
-        uint8_t* scratch_44k) noexcept;
-
-    void (*v2_gf256_mul_xor_batch)(
-        uint8_t coeff_gf256,
-        const uint8_t* src,
-        uint8_t* io_dst,
-        size_t byte_count) noexcept;
-
-    uint32_t (*v2_gf4_nullspace_scan)(
-        const uint8_t* w8_window,
-        const uint8_t stencil_offs[11],
-        const uint8_t* const h_in_planes[5],
-        const uint64_t aff_mat8x8[5],
+    void (*sync_ingest_tile)(
+        const OcelotSyncPrpCtx* prp,
+        const uint8_t* keys,
         uint32_t count,
-        uint16_t* out_hit_offsets,
-        uint32_t max_hits) noexcept;
+        OcelotSyncIngestTile* tile,
+        OcelotSyncAccumulators* accum) noexcept;
+
+    void (*sync_locator_batch)(
+        const OcelotSyncPrpCtx* prp,
+        const uint64_t* locators,
+        uint32_t count,
+        uint64_t* coords,
+        uint8_t* coeff11) noexcept;
+
+    void (*sync_bch3_batch)(
+        const OcelotSyncBch3Input* input,
+        OcelotSyncBch3Result* output,
+        uint32_t count,
+        OcelotSyncKernelScratch* scratch) noexcept;
+
+    uint32_t (*sync_binary_factor)(
+        OcelotSyncBinarySystem* system,
+        OcelotSyncKernelScratch* scratch) noexcept;
+
+    void (*sync_binary_backsub)(
+        const OcelotSyncBinarySystem* system,
+        OcelotSyncBinarySolution* solution,
+        OcelotSyncKernelScratch* scratch) noexcept;
+
+    void (*sync_recover_tile)(
+        const OcelotSyncPrpCtx* prp,
+        const uint64_t* locators,
+        const uint8_t* payload,
+        uint32_t payload_stride,
+        uint32_t count,
+        uint8_t* raw_keys,
+        uint64_t* hash0,
+        uint64_t* hash1) noexcept;
 };
 
 /* Per-TU immutable `.rodata` kernel-table getters (one per isolated translation unit) */
@@ -392,7 +382,13 @@ const OcelotKernelTable* ocelot_get_kernels_neon_pmull() noexcept;
 const OcelotKernelTable* ocelot_get_kernels_wasm_simd128() noexcept;
 
 
+/* Pure-SSSE3 (`-mssse3 -mno-pclmul -mno-aes`) synchronization kernel getter (`src/kernels/ocelot_sync_ssse3.cpp`) */
+const OcelotKernelTable* ocelot_get_sync_kernels_ssse3_pure() noexcept;
+
 /* Runtime dispatcher (`src/core/ocelot_dispatch.cpp`) */
+const OcelotKernelTable* ocelot_resolve_sync_kernels(
+    ocelot_isa_t isa_override,
+    ocelot_status_t* status_out = nullptr) noexcept;
 const OcelotKernelTable* ocelot_resolve_kernels(
     ocelot_isa_t isa_override,
     ocelot_status_t* status_out = nullptr) noexcept;

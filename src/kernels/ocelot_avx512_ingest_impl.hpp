@@ -499,7 +499,13 @@ OCELOT_NOINLINE void stage_prf_wide_avx512(
     if (want_pinsketch && io_pinsketch_odd) {
         tu_gf64_pinsketch_accum_d32(wx, ch, io_pinsketch_odd);
     }
+#if defined(__clang__)
+    #pragma clang loop vectorize(disable) interleave(disable)
+#endif
     for (uint32_t l = 0; l < upper_limbs; ++l) {
+#if defined(__clang__)
+        #pragma clang loop vectorize(disable) interleave(disable)
+#endif
         for (size_t i = 0; i < ch; ++i) {
             uv[l][i] = load_le64(cptr + i * kb + 8u * (1u + l));
         }
@@ -507,11 +513,17 @@ OCELOT_NOINLINE void stage_prf_wide_avx512(
             tu_gf64_mul_batch(wx, uv[l], um[l], ch);
             if (want_global_s3 && io_global_s3) {
                 uint64_t acc = io_global_s3[1u + l];
+#if defined(__clang__)
+                #pragma clang loop vectorize(disable) interleave(disable)
+#endif
                 for (size_t i = 0; i < ch; ++i) acc ^= um[l][i];
                 io_global_s3[1u + l] = acc;
             }
         }
     }
+#if defined(__clang__)
+    #pragma clang loop vectorize(disable) interleave(disable)
+#endif
     for (size_t i = 0; i < ch; ++i) {
         uint64_t* dst = s->q_words[base + i];
         dst[0] = wx[i];

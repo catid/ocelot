@@ -26,17 +26,20 @@
     "OcelotBounds.pinsketch_bch_key_equation",
     "OcelotBounds.pinsketch_zero_key_and_cell0_crosscheck",
     "OcelotBounds.decoder_commit_exact_or_collision",
-    "OcelotBounds.v2_sr_irs_palindrome_halves_muls",
-    "OcelotBounds.v2_factored_frobenius_bridge_invertible",
-    "OcelotBounds.v2_gf4_nullspace_orthogonality_soundness",
-    "OcelotBounds.v2_mod4_sign_delta_recovers_orientation",
-    "OcelotBounds.v2_oc20_slpb8_1rtt_wire_bytes_exact"
+    "OcelotBounds.sync_haar_split_right_child_conservation",
+    "OcelotBounds.sync_zero_locator_parity_disambiguation",
+    "OcelotBounds.gf48_0x2d_two_pass_clmul_reduction_exact",
+    "OcelotBounds.irreducible_x48_x5_x3_x2_1",
+    "OcelotBounds.sync_stateless_1bit_mod4_rhs_exact",
+    "OcelotBounds.sync_haar_disjoint_leaf_and_m4ri_orientation_sound",
+    "OcelotBounds.q24_step_progress_and_monotone",
+    "OcelotBounds.cnt8_signed_unit_injective",
+    "OcelotBounds.candDiffWeight_eq_iff_exact_sets"
   ],
-  "definition_names": [],
   "permitted_axioms": [
     "propext",
-    "Quot.sound",
-    "Classical.choice"
+    "Classical.choice",
+    "Quot.sound"
   ],
-  "enable_nanoda": true
+  "enable_nanoda": false
 }

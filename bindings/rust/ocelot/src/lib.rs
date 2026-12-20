@@ -1,4 +1,4 @@
-//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0`, all 59 exports).
+//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0`, all 61 exports).
 //!
 //! All workspaces are 64-byte aligned, owned by RAII [`StreamEncoder`] / [`StreamDecoder`] / [`MtScratch`]
 //! handles, and freed deterministically on [`Drop`]. All handle types implement [`Send`] and
@@ -674,13 +674,36 @@ impl MtScratch {
 
     /// Allocates reusable 64-byte-aligned MT scratch + worker pool for [`SyncEncoder::ingest_batch_mt_with_scratch`].
     pub fn new_sync(config: SyncConfig, max_threads: u32) -> Result<Self> {
-        if max_threads == 0 || max_threads > 1024 {
+        if max_threads == 0 || max_threads > sys::OCELOT_SYNC_MAX_THREADS {
             return Err(Error {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
         let total = config.encoder_mt_scratch_bytes(max_threads)?;
         Self::from_bytes(total, max_threads)
+    }
+
+    /// Allocates reusable 64-byte-aligned MT scratch + worker pool for [`SyncDecoder`] MT ingestion and decoding.
+    pub fn new_sync_decoder(config: SyncConfig, max_threads: u32) -> Result<Self> {
+        if max_threads == 0 || max_threads > sys::OCELOT_SYNC_MAX_THREADS {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        let total = config.decoder_mt_scratch_bytes(max_threads)?;
+        Self::from_bytes(total, max_threads)
+    }
+
+    /// Allocates reusable 64-byte-aligned MT scratch + worker pool sized for both [`SyncEncoder`] and [`SyncDecoder`].
+    pub fn new_sync_bidirectional(config: SyncConfig, max_threads: u32) -> Result<Self> {
+        if max_threads == 0 || max_threads > sys::OCELOT_SYNC_MAX_THREADS {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        let enc_b = config.encoder_mt_scratch_bytes(max_threads)?;
+        let dec_b = config.decoder_mt_scratch_bytes(max_threads)?;
+        Self::from_bytes(enc_b.max(dec_b), max_threads)
     }
 
     fn from_bytes(total: usize, max_threads: u32) -> Result<Self> {
@@ -1299,28 +1322,26 @@ impl StreamDecoder {
 
 
 // =========================================================================
-// Safe OCELOT_1.0 (`OCSY` / `OCSR`) Algebraic & 2-Flight Wrappers
+// Safe One-Way Rateless Sync (`ocelot_sync_*`, `OCSY` 1.0) Wrappers
 // =========================================================================
 
 pub use sys::{
-    OCELOT_SYNC_FLAG_JR_IRS, OCELOT_SYNC_FLAG_TWO_FLIGHT,
-    OCELOT_SYNC_LOOKUP_ERROR, OCELOT_SYNC_MAX_DIFF_10K, OCELOT_SYNC_MAX_DIFF_SMALL, OCELOT_SYNC_TIER_AUTO,
-    OCELOT_SYNC_WIRE_HEADER_BYTES, OCELOT_SYNC_WIRE_MAGIC, OCELOT_SYNC_WIRE_MAJOR, OCELOT_SYNC_WIRE_MINOR, OCELOT_SYNC_WIRE_REQ16_BYTES,
-    OCELOT_SYNC_WIRE_REQ32_BYTES, OCELOT_SYNC_WIRE_REQ_MAGIC,
+    OCELOT_SYNC_DEFAULT_MTU, OCELOT_SYNC_FLAG_BORROW_SORTED, OCELOT_SYNC_FLAG_G24,
+    OCELOT_SYNC_MAX_DIFF, OCELOT_SYNC_MAX_MTU, OCELOT_SYNC_MAX_THREADS, OCELOT_SYNC_MIN_MTU,
+    OCELOT_SYNC_VTC_BYTES, OCELOT_SYNC_WIRE_G24, OCELOT_SYNC_WIRE_HEADER_BYTES,
+    OCELOT_SYNC_WIRE_MAGIC, OCELOT_SYNC_WIRE_MAJOR, OCELOT_SYNC_WIRE_MINOR,
+    OCELOT_SYNC_WIRE_STATELESS,
 };
 
-/// `OCELOT_1.0` (`OCSY` / `OCSR`) coding profile.
+/// Type alias for reusable `ocelot_sync_*` multi-threaded scratch + persistent worker pool.
+pub type SyncMtScratch = MtScratch;
+
+/// One-way rateless synchronization coding profile.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SyncProfile {
-    /// 8-byte keys: Short-Label Pooled-Band (`SLPB-8`).
-    Slpb8 = sys::OCELOT_SYNC_PROFILE_SLPB8,
-    /// 8-byte keys: 46-bit locator + 18-bit directional band + 16-byte `GF(2^64)` healer.
-    Indexed46 = sys::OCELOT_SYNC_PROFILE_INDEXED46,
-    /// 32-byte keys: Feistel-whitened Stage-A `SLPB-8` + cyclic 24-byte payload band.
-    Cyclic32 = sys::OCELOT_SYNC_PROFILE_CYCLIC32,
-    /// 32-byte keys: Stage-A `SLPB-8` + cold-DB full-key lookup + directional `A \ B` band.
-    Lookup32 = sys::OCELOT_SYNC_PROFILE_LOOKUP32,
+    /// Coupled Split-Haar BCH3 (`G12`, optional `G24`) + 128-group M4RI + 11-row GF(256) completion.
+    Gold = sys::OCELOT_SYNC_PROFILE_GOLD,
 }
 
 /// Session configuration wrapping the exact 128-byte `ocelot_sync_config_t`.
@@ -1330,8 +1351,13 @@ pub struct SyncConfig {
 }
 
 impl SyncConfig {
-    /// Initializes a valid `OCELOT_1.0` configuration via `ocelot_sync_config_init`.
-    pub fn new(profile: SyncProfile, key_bytes: u32, max_keys: u32, max_diff: u32) -> Result<Self> {
+    /// Initializes a valid configuration via `ocelot_sync_config_init`.
+    pub fn new(
+        profile: SyncProfile,
+        key_bytes: u32,
+        max_keys: u32,
+        max_diff: u32,
+    ) -> Result<Self> {
         let mut raw = sys::ocelot_sync_config_t {
             struct_bytes: 0,
             api_version: 0,
@@ -1342,10 +1368,10 @@ impl SyncConfig {
             max_keys: 0,
             max_diff: 0,
             exporter_bytes: 0,
-            reserved0: 0,
-            session_id: [0u8; 16],
-            channel_exporter: [0u8; 32],
-            reserved_pad: [0u8; 40],
+            mtu_bytes: 0,
+            session_id: [0; 16],
+            channel_exporter: [0; 32],
+            reserved: [0; 40],
         };
         check(unsafe {
             sys::ocelot_sync_config_init(&mut raw, core::mem::size_of::<sys::ocelot_sync_config_t>())
@@ -1354,52 +1380,85 @@ impl SyncConfig {
         raw.key_bytes = key_bytes;
         raw.max_keys = max_keys;
         raw.max_diff = max_diff;
-        Ok(Self { raw })
+        let cfg = Self { raw };
+        let _ = cfg.encoder_workspace_bytes()?;
+        Ok(cfg)
     }
 
-    /// Sets `OCELOT_SYNC_FLAG_*` bitmask.
-    pub const fn with_flags(mut self, flags: u32) -> Self {
+    /// Convenience constructor for the default `SyncProfile::Gold` profile.
+    pub fn gold(key_bytes: u32, max_keys: u32, max_diff: u32) -> Result<Self> {
+        Self::new(SyncProfile::Gold, key_bytes, max_keys, max_diff)
+    }
+
+    /// Sets `OCELOT_SYNC_FLAG_*` bitmask (`OCELOT_SYNC_FLAG_G24`, `OCELOT_SYNC_FLAG_BORROW_SORTED`).
+    pub fn with_flags(mut self, flags: u32) -> Self {
         self.raw.flags = flags;
         self
     }
 
-    /// Overrides the runtime SIMD ISA tier.
-    pub const fn with_isa(mut self, isa: Isa) -> Self {
+    /// Sets maximum wire frame MTU in `[96, 8192]`.
+    pub fn with_mtu_bytes(mut self, mtu_bytes: u32) -> Self {
+        self.raw.mtu_bytes = mtu_bytes;
+        self
+    }
+
+    /// Sets explicit ISA override.
+    pub fn with_isa(mut self, isa: Isa) -> Self {
         self.raw.isa_override = isa as u32;
         self
     }
 
-    /// Sets the 16-byte session nonce / salt ID.
-    pub const fn with_session_id(mut self, session_id: [u8; 16]) -> Self {
+    /// Sets the 128-bit session nonce / salt ID.
+    pub fn with_session_id(mut self, session_id: [u8; 16]) -> Self {
         self.raw.session_id = session_id;
         self
     }
 
-    /// Binds a 32-byte authenticated channel exporter secret.
-    pub const fn with_channel_exporter(mut self, exporter: [u8; 32]) -> Self {
+    /// Binds a 256-bit TLS / Noise / QUIC channel exporter secret.
+    pub fn with_channel_exporter(mut self, exporter: [u8; 32]) -> Self {
         self.raw.exporter_bytes = 32;
         self.raw.channel_exporter = exporter;
         self
     }
 
-    /// Configured key width in bytes (`8` or `32`).
+    /// Key width in bytes (`8`, `16`, or `32`).
     pub const fn key_bytes(&self) -> usize {
         self.raw.key_bytes as usize
     }
 
-    /// Underlying C configuration struct reference.
+    /// Configured flags bitmask.
+    pub const fn flags(&self) -> u32 {
+        self.raw.flags
+    }
+
+    /// Configured MTU in bytes.
+    pub const fn mtu_bytes(&self) -> u32 {
+        self.raw.mtu_bytes
+    }
+
+    /// Configured `max_keys` (`0` = stateless mod-4 orientation).
+    pub const fn max_keys(&self) -> u32 {
+        self.raw.max_keys
+    }
+
+    /// Configured `max_diff`.
+    pub const fn max_diff(&self) -> u32 {
+        self.raw.max_diff
+    }
+
+    /// Borrows the raw C configuration struct.
     pub const fn as_raw(&self) -> &sys::ocelot_sync_config_t {
         &self.raw
     }
 
-    /// Queries the required encoder workspace size in bytes.
+    /// Queries the required 64-byte-aligned encoder workspace size in bytes.
     pub fn encoder_workspace_bytes(&self) -> Result<usize> {
         let mut out = 0usize;
         check(unsafe { sys::ocelot_sync_encoder_workspace_bytes(&self.raw, &mut out) })?;
         Ok(out)
     }
 
-    /// Queries the required MT scratch size in bytes for `num_threads`.
+    /// Queries the required encoder MT scratch size in bytes for `num_threads`.
     pub fn encoder_mt_scratch_bytes(&self, num_threads: u32) -> Result<usize> {
         let mut out = 0usize;
         check(unsafe {
@@ -1408,14 +1467,23 @@ impl SyncConfig {
         Ok(out)
     }
 
-    /// Queries the required decoder workspace size in bytes.
+    /// Queries the required 64-byte-aligned decoder workspace size in bytes.
     pub fn decoder_workspace_bytes(&self) -> Result<usize> {
         let mut out = 0usize;
         check(unsafe { sys::ocelot_sync_decoder_workspace_bytes(&self.raw, &mut out) })?;
         Ok(out)
     }
 
-    /// Queries the upper bound in bytes for any `OCSY` frame under this configuration.
+    /// Queries the required decoder MT scratch size in bytes for `num_threads`.
+    pub fn decoder_mt_scratch_bytes(&self, num_threads: u32) -> Result<usize> {
+        let mut out = 0usize;
+        check(unsafe {
+            sys::ocelot_sync_decoder_mt_scratch_bytes(&self.raw, num_threads, &mut out)
+        })?;
+        Ok(out)
+    }
+
+    /// Queries the upper bound in bytes for any emitted `OCSY` frame under this configuration.
     pub fn frame_bytes_bound(&self) -> Result<usize> {
         let mut out = 0usize;
         check(unsafe { sys::ocelot_sync_frame_bytes_bound(&self.raw, &mut out) })?;
@@ -1423,42 +1491,65 @@ impl SyncConfig {
     }
 }
 
-/// Decoded 48-byte `OCSY` wire header.
+/// Decoded 16-byte `OCSY` 1.0 wire frame header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncWireHeader {
-    /// Underlying C 48-byte `ocelot_sync_wire_header_t` representation.
+    /// Underlying C 16-byte `ocelot_sync_wire_header_t` representation.
     pub raw: sys::ocelot_sync_wire_header_t,
 }
 
 impl SyncWireHeader {
-    /// Decodes a 48-byte `OCSY` wire frame header.
-    pub fn decode(src: &[u8]) -> Result<Self> {
+    /// Validates and decodes an `OCSY` wire frame header.
+    pub fn decode(frame: &[u8]) -> Result<Self> {
         let mut raw = sys::ocelot_sync_wire_header_t {
             magic: 0,
             version_major: 0,
             version_minor: 0,
-            profile_id: 0,
-            flight_flags: 0,
-            param_u32: 0,
-            payload_bytes: 0,
-            sender_count: 0,
-            g32: 0,
+            key_bytes: 0,
+            flags: 0,
             session_tag32: 0,
-            vtc_lo: 0,
-            vtc_hi: 0,
+            frame_seq: 0,
+            bit_len: 0,
         };
         let dummy = [0u8; 1];
-        let ptr = if src.is_empty() {
+        let ptr = if frame.is_empty() {
             dummy.as_ptr().cast::<c_void>()
         } else {
-            src.as_ptr().cast::<c_void>()
+            frame.as_ptr().cast::<c_void>()
         };
-        check(unsafe { sys::ocelot_sync_wire_header_decode(ptr, src.len(), &mut raw) })?;
+        check(unsafe { sys::ocelot_sync_wire_header_decode(ptr, frame.len(), &mut raw) })?;
         Ok(Self { raw })
     }
 }
 
-/// Owned, 64-byte-aligned `OCELOT_1.0` encoder session.
+/// Verified directional set differences extracted from a reconciled [`SyncDecoder`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncVerifiedDiff {
+    key_bytes: usize,
+    /// Sorted ascending keys present on remote sender `A` and absent locally (`A \ B`).
+    pub only_remote: Vec<u8>,
+    /// Sorted ascending keys present locally on `B` and absent on remote sender (`B \ A`).
+    pub only_local: Vec<u8>,
+}
+
+impl SyncVerifiedDiff {
+    /// Key width in bytes (`8`, `16`, or `32`).
+    pub const fn key_bytes(&self) -> usize {
+        self.key_bytes
+    }
+
+    /// Iterator over remote-only (`A \ B`) fixed-width key slices.
+    pub fn remote_keys(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.only_remote.chunks_exact(self.key_bytes)
+    }
+
+    /// Iterator over local-only (`B \ A`) fixed-width key slices.
+    pub fn local_keys(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.only_local.chunks_exact(self.key_bytes)
+    }
+}
+
+/// Owned, 64-byte-aligned rateless `OCSY` 1.0 encoder session (`Send`, `!Sync`).
 pub struct SyncEncoder {
     handle: NonNull<sys::ocelot_sync_encoder_t>,
     _arena: AlignedArena,
@@ -1477,7 +1568,12 @@ impl SyncEncoder {
         let mut arena = AlignedArena::new(ws, workspace_alignment())?;
         let mut raw_ptr: *mut sys::ocelot_sync_encoder_t = core::ptr::null_mut();
         check(unsafe {
-            sys::ocelot_sync_encoder_init(config.as_raw(), arena.as_mut_ptr(), arena.len(), &mut raw_ptr)
+            sys::ocelot_sync_encoder_init(
+                config.as_raw(),
+                arena.as_mut_ptr(),
+                arena.len(),
+                &mut raw_ptr,
+            )
         })?;
         let handle = NonNull::new(raw_ptr).ok_or(Error {
             code: sys::OCELOT_BAD_STATE,
@@ -1491,16 +1587,28 @@ impl SyncEncoder {
         })
     }
 
+    /// Active session configuration snapshot.
+    pub const fn config(&self) -> &SyncConfig {
+        &self.config
+    }
+
+    /// Maximum emitted frame size in bytes for the active configuration.
+    pub const fn frame_bytes_bound(&self) -> usize {
+        self.frame_bound
+    }
+
     /// Resets the encoder (optionally reconfiguring within the existing workspace).
-    pub fn reset(&mut self, config: Option<SyncConfig>) -> Result<()> {
+    pub fn reset(&mut self, config: Option<&SyncConfig>) -> Result<()> {
         match config {
             None => check(unsafe {
-                sys::ocelot_sync_encoder_reset(self.handle.as_ptr(), core::ptr::null())
+                sys::ocelot_sync_encoder_reset(self.handle.as_ptr(), self.config.as_raw())
             }),
             Some(cfg) => {
                 let fb = cfg.frame_bytes_bound()?;
-                check(unsafe { sys::ocelot_sync_encoder_reset(self.handle.as_ptr(), cfg.as_raw()) })?;
-                self.config = cfg;
+                check(unsafe {
+                    sys::ocelot_sync_encoder_reset(self.handle.as_ptr(), cfg.as_raw())
+                })?;
+                self.config = *cfg;
                 self.frame_bound = fb;
                 Ok(())
             }
@@ -1524,60 +1632,54 @@ impl SyncEncoder {
         check(unsafe { sys::ocelot_sync_encoder_ingest_batch(self.handle.as_ptr(), ptr, count) })
     }
 
-    /// Multi-threaded batch ingestion using a caller-owned reusable [`MtScratch`].
+    /// Multi-threaded batch ingestion using a caller-owned reusable [`SyncMtScratch`] (`0` allocations).
     pub fn ingest_batch_mt_with_scratch(
         &mut self,
         keys: &[u8],
-        num_threads: u32,
-        scratch: &mut MtScratch,
+        threads: u32,
+        scratch: &mut SyncMtScratch,
     ) -> Result<()> {
-        if num_threads == 0 || num_threads > 1024 {
-            return Err(Error {
-                code: sys::OCELOT_INVALID_SIZE,
-            });
-        }
         let kb = self.config.key_bytes();
         if kb == 0 || !keys.len().is_multiple_of(kb) {
             return Err(Error {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
+        if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
         let count = keys.len() / kb;
-        let req_threads = if count >= 2 {
-            num_threads.min(u32::try_from(count).unwrap_or(u32::MAX))
-        } else {
-            num_threads
-        };
-        let need = self.config.encoder_mt_scratch_bytes(req_threads)?;
-        if num_threads > 1 && (scratch.arena.len() < need || scratch.max_threads < req_threads) {
+        let needed = self.config.encoder_mt_scratch_bytes(threads)?;
+        if scratch.arena.len() < needed || (threads > 1 && scratch.max_threads < threads) {
             return Err(Error {
                 code: sys::OCELOT_BUFFER_TOO_SMALL,
             });
         }
-        if count == 0 {
-            return Ok(());
-        }
-        if num_threads == 1 || count <= 1 {
+        if count < 2048 || threads == 1 {
             return self.ingest_batch(keys);
         }
-        let pool_ptr = (&scratch.pool as *const PersistentWorkerPool) as *mut c_void;
+        let pool_ctx = (&scratch.pool as *const PersistentWorkerPool)
+            .cast_mut()
+            .cast::<c_void>();
         check(unsafe {
             sys::ocelot_sync_encoder_ingest_batch_mt(
                 self.handle.as_ptr(),
                 keys.as_ptr().cast::<c_void>(),
                 count,
-                req_threads,
+                threads,
                 Some(persistent_pool_runner),
-                pool_ptr,
+                pool_ctx,
                 scratch.arena.as_mut_ptr(),
                 scratch.arena.len(),
             )
         })
     }
 
-    /// Multi-threaded batch ingestion via persistent worker pool (`0` hot thread spawns).
-    pub fn ingest_batch_mt(&mut self, keys: &[u8], num_threads: u32) -> Result<()> {
-        if num_threads == 0 || num_threads > 1024 {
+    /// Multi-threaded batch ingestion caching an internal [`SyncMtScratch`] inside the encoder.
+    pub fn ingest_batch_mt(&mut self, keys: &[u8], threads: u32) -> Result<()> {
+        if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
             return Err(Error {
                 code: sys::OCELOT_INVALID_SIZE,
             });
@@ -1588,180 +1690,64 @@ impl SyncEncoder {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
-        let count = keys.len() / kb;
-        if count == 0 {
-            return Ok(());
-        }
-        if num_threads == 1 || count <= 1 {
+        if keys.len() / kb < 2048 || threads == 1 {
             return self.ingest_batch(keys);
         }
-        let eff_threads = num_threads.min(u32::try_from(count).unwrap_or(u32::MAX));
-        let need = self.config.encoder_mt_scratch_bytes(eff_threads)?;
-        let enough = self
-            .mt_scratch
-            .as_ref()
-            .is_some_and(|s| s.arena.len() >= need && s.max_threads >= eff_threads);
-        if !enough {
-            self.mt_scratch = Some(MtScratch::from_bytes(need, eff_threads)?);
+        let needed = self.config.encoder_mt_scratch_bytes(threads)?;
+        let rebuild = match &self.mt_scratch {
+            None => true,
+            Some(s) => s.max_threads < threads || s.arena.len() < needed,
+        };
+        if rebuild {
+            self.mt_scratch = Some(MtScratch::new_sync(self.config, threads)?);
         }
-        let scr = self.mt_scratch.as_mut().unwrap();
-        let pool_ptr = (&scr.pool as *const PersistentWorkerPool) as *mut c_void;
-        check(unsafe {
-            sys::ocelot_sync_encoder_ingest_batch_mt(
-                self.handle.as_ptr(),
-                keys.as_ptr().cast::<c_void>(),
-                count,
-                eff_threads,
-                Some(persistent_pool_runner),
-                pool_ptr,
-                scr.arena.as_mut_ptr(),
-                scr.arena.len(),
-            )
-        })
+        let mut scr = self.mt_scratch.take().unwrap();
+        let res = self.ingest_batch_mt_with_scratch(keys, threads, &mut scr);
+        self.mt_scratch = Some(scr);
+        res
     }
 
-    /// Homomorphically merges `src` into `self`.
-    pub fn merge_partial(&mut self, src: &SyncEncoder) -> Result<()> {
+    /// Merges an independently ingested shard `src` into `self` (`0` allocations).
+    pub fn merge_partial(&mut self, src: &Self) -> Result<()> {
         check(unsafe {
             sys::ocelot_sync_encoder_merge_partial(self.handle.as_ptr(), src.handle.as_ptr())
         })
     }
 
-    /// Emits Flight-1 (or 1-RTT) `OCSY` wire frame (`tier_hint = OCELOT_SYNC_TIER_AUTO` for automatic sizing).
-    pub fn emit_flight1(&mut self, tier_hint: u32) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; self.frame_bound];
+    /// Emits the next rateless `OCSY` wire frame directly into caller buffer `dst` (`0` allocations).
+    pub fn emit_frame_into(&mut self, dst: &mut [u8]) -> Result<usize> {
+        if dst.is_empty() {
+            return Err(Error {
+                code: sys::OCELOT_BUFFER_TOO_SMALL,
+            });
+        }
         let mut written = 0usize;
         check(unsafe {
-            sys::ocelot_sync_encoder_emit_flight1(
+            sys::ocelot_sync_encoder_emit_frame(
                 self.handle.as_ptr(),
-                tier_hint,
-                out.as_mut_ptr().cast::<c_void>(),
-                out.len(),
+                dst.as_mut_ptr().cast::<c_void>(),
+                dst.len(),
                 &mut written,
             )
         })?;
-        out.truncate(written);
-        Ok(out)
+        Ok(written)
     }
 
-    /// Responds to an `OCSR` feedback request frame with a Flight-2 `OCSY` wire frame.
-    pub fn respond(&mut self, req_frame: &[u8]) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; self.frame_bound];
-        let mut written = 0usize;
-        let dummy = [0u8; 1];
-        let req_ptr = if req_frame.is_empty() {
-            dummy.as_ptr().cast::<c_void>()
-        } else {
-            req_frame.as_ptr().cast::<c_void>()
-        };
-        check(unsafe {
-            sys::ocelot_sync_encoder_respond(
-                self.handle.as_ptr(),
-                req_ptr,
-                req_frame.len(),
-                out.as_mut_ptr().cast::<c_void>(),
-                out.len(),
-                &mut written,
-            )
-        })?;
-        out.truncate(written);
-        Ok(out)
+    /// Convenience wrapper allocating and returning the next rateless `OCSY` wire frame.
+    pub fn emit_frame(&mut self) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; self.frame_bound];
+        let n = self.emit_frame_into(&mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
     }
 }
 
-type SyncLookupBox = Box<dyn FnMut(u64) -> Vec<[u8; 32]> + Send>;
-
-struct SyncLookupOp<'a> {
-    cb: &'a mut SyncLookupBox,
-    panic_payload: Option<Box<dyn core::any::Any + Send>>,
-    bad_candidate: bool,
-}
-
-struct SyncScopedNativeLookup<'a> {
-    dec: *mut sys::ocelot_sync_decoder_t,
-    dereg_status: &'a mut sys::ocelot_status_t,
-}
-
-impl Drop for SyncScopedNativeLookup<'_> {
-    fn drop(&mut self) {
-        *self.dereg_status =
-            unsafe { sys::ocelot_sync_decoder_set_lookup(self.dec, None, core::ptr::null_mut()) };
-    }
-}
-
-unsafe extern "C" fn sync_rust_lookup_trampoline(
-    lookup_ctx: *mut c_void,
-    h0_header64: u64,
-    out_keys32: *mut c_void,
-    max_matches: u32,
-) -> u32 {
-    if lookup_ctx.is_null() {
-        return sys::OCELOT_SYNC_LOOKUP_ERROR;
-    }
-    // SAFETY: `lookup_ctx` points to a stack-pinned `UnsafeCell<SyncLookupOp>` in `process_frame`,
-    // invoked synchronously and non-reentrantly by C before `SyncScopedNativeLookup` drops.
-    let op = unsafe { &mut *(lookup_ctx as *mut SyncLookupOp<'_>) };
-    if op.panic_payload.is_some() || op.bad_candidate {
-        return sys::OCELOT_SYNC_LOOKUP_ERROR;
-    }
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        let matches = (op.cb)(h0_header64);
-        if matches.is_empty() || out_keys32.is_null() || max_matches == 0 {
-            return 0u32;
-        }
-        let cap = max_matches as usize;
-        let dst = out_keys32 as *mut u8;
-        unsafe {
-            core::ptr::write_bytes(dst, 0, cap * 32);
-        }
-        let limit = cap.min(8);
-        let mut seen = [[0u8; 32]; 8];
-        let mut written = 0usize;
-        for k in matches.iter().take(limit) {
-            let mut pfx = [0u8; 8];
-            pfx.copy_from_slice(&k[0..8]);
-            if u64::from_le_bytes(pfx) != h0_header64 || seen[..written].contains(k) {
-                unsafe {
-                    core::ptr::write_bytes(dst, 0, cap * 32);
-                }
-                op.bad_candidate = true;
-                return sys::OCELOT_SYNC_LOOKUP_ERROR;
-            }
-            seen[written] = *k;
-            unsafe {
-                core::ptr::copy_nonoverlapping(k.as_ptr(), dst.add(written * 32), 32);
-            }
-            written += 1;
-        }
-        written as u32
-    }));
-    match res {
-        Ok(cnt) => cnt,
-        Err(p) => {
-            op.panic_payload = Some(p);
-            sys::OCELOT_SYNC_LOOKUP_ERROR
-        }
-    }
-}
-
-/// Outcome of [`SyncDecoder::process_frame`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SyncProcessOutcome {
-    /// Reconciliation completed and verified (`OCELOT_OK`).
-    Solved,
-    /// Second flight required (`OCELOT_NEED_MORE`); send this `16 B` `OCSR` request frame to [`SyncEncoder::respond`].
-    NeedMore(Vec<u8>),
-}
-
-/// Owned, 64-byte-aligned `OCELOT_1.0` decoder session.
-///
-/// Implements [`Send`] and intentionally does **not** implement [`Sync`].
+/// Owned, 64-byte-aligned rateless `OCSY` 1.0 decoder session (`Send`, `!Sync`).
 pub struct SyncDecoder {
     handle: NonNull<sys::ocelot_sync_decoder_t>,
     _arena: AlignedArena,
     config: SyncConfig,
-    lookup: Option<SyncLookupBox>,
-    poisoned: bool,
+    mt_scratch: Option<MtScratch>,
 }
 
 unsafe impl Send for SyncDecoder {}
@@ -1787,77 +1773,33 @@ impl SyncDecoder {
             handle,
             _arena: arena,
             config,
-            lookup: None,
-            poisoned: false,
+            mt_scratch: None,
         })
     }
 
-    #[inline]
-    fn ensure_not_poisoned(&self) -> Result<()> {
-        if self.poisoned {
-            return Err(Error {
-                code: sys::OCELOT_BAD_STATE,
-            });
-        }
-        Ok(())
+    /// Active session configuration snapshot.
+    pub const fn config(&self) -> &SyncConfig {
+        &self.config
     }
 
-    /// Installs a panic-safe cold-DB 32-byte key lookup callback strictly for `SyncProfile::Lookup32`.
-    pub fn set_lookup<F>(&mut self, lookup_fn: F) -> Result<()>
-    where
-        F: FnMut(u64) -> Vec<[u8; 32]> + Send + 'static,
-    {
-        self.ensure_not_poisoned()?;
-        if self.config.raw.profile != SyncProfile::Lookup32 as u32 {
-            return Err(Error {
-                code: sys::OCELOT_UNSUPPORTED_PROFILE,
-            });
-        }
-        check(unsafe {
-            sys::ocelot_sync_decoder_set_lookup(self.handle.as_ptr(), None, core::ptr::null_mut())
-        })?;
-        self.lookup = Some(Box::new(lookup_fn));
-        Ok(())
-    }
-
-    /// Clears any installed cold-DB lookup callback (strictly for `SyncProfile::Lookup32`).
-    pub fn clear_lookup(&mut self) -> Result<()> {
-        self.ensure_not_poisoned()?;
-        if self.config.raw.profile != SyncProfile::Lookup32 as u32 {
-            return Err(Error {
-                code: sys::OCELOT_UNSUPPORTED_PROFILE,
-            });
-        }
-        check(unsafe {
-            sys::ocelot_sync_decoder_set_lookup(self.handle.as_ptr(), None, core::ptr::null_mut())
-        })?;
-        self.lookup = None;
-        Ok(())
-    }
-
-    /// Resets the decoder (clearing any installed lookup callback on success and preserving it on failure).
-    pub fn reset(&mut self, config: Option<SyncConfig>) -> Result<()> {
-        self.ensure_not_poisoned()?;
+    /// Resets the decoder (optionally reconfiguring within the existing workspace).
+    pub fn reset(&mut self, config: Option<&SyncConfig>) -> Result<()> {
         match config {
-            None => {
-                check(unsafe {
-                    sys::ocelot_sync_decoder_reset(self.handle.as_ptr(), core::ptr::null())
-                })?;
-                self.lookup = None;
-                Ok(())
-            }
+            None => check(unsafe {
+                sys::ocelot_sync_decoder_reset(self.handle.as_ptr(), self.config.as_raw())
+            }),
             Some(cfg) => {
-                check(unsafe { sys::ocelot_sync_decoder_reset(self.handle.as_ptr(), cfg.as_raw()) })?;
-                self.config = cfg;
-                self.lookup = None;
+                check(unsafe {
+                    sys::ocelot_sync_decoder_reset(self.handle.as_ptr(), cfg.as_raw())
+                })?;
+                self.config = *cfg;
                 Ok(())
             }
         }
     }
 
-    /// Ingests local keys into the decoder (`keys.len() % key_bytes == 0`).
+    /// Ingests local fixed-width keys (`keys.len() % key_bytes == 0`).
     pub fn ingest_local_batch(&mut self, keys: &[u8]) -> Result<()> {
-        self.ensure_not_poisoned()?;
         let kb = self.config.key_bytes();
         if kb == 0 || !keys.len().is_multiple_of(kb) {
             return Err(Error {
@@ -1875,127 +1817,271 @@ impl SyncDecoder {
         })
     }
 
-    /// Processes an incoming `OCSY` frame (`Flight-1`, `1-RTT`, or `Flight-2`).
-    pub fn process_frame(&mut self, remote_frame: &[u8]) -> Result<SyncProcessOutcome> {
-        self.ensure_not_poisoned()?;
-        let mut req_buf = [0u8; 64];
-        let mut req_written = 0usize;
+    /// Multi-threaded local key ingestion using a caller-owned reusable [`SyncMtScratch`] (`0` allocations).
+    pub fn ingest_local_batch_mt_with_scratch(
+        &mut self,
+        keys: &[u8],
+        threads: u32,
+        scratch: &mut SyncMtScratch,
+    ) -> Result<()> {
+        let kb = self.config.key_bytes();
+        if kb == 0 || !keys.len().is_multiple_of(kb) {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        let count = keys.len() / kb;
+        let needed = self.config.decoder_mt_scratch_bytes(threads)?;
+        if scratch.arena.len() < needed || (threads > 1 && scratch.max_threads < threads) {
+            return Err(Error {
+                code: sys::OCELOT_BUFFER_TOO_SMALL,
+            });
+        }
+        if count < 2048 || threads == 1 || self.config.max_keys() > 0 {
+            return self.ingest_local_batch(keys);
+        }
+        let pool_ctx = (&scratch.pool as *const PersistentWorkerPool)
+            .cast_mut()
+            .cast::<c_void>();
+        check(unsafe {
+            sys::ocelot_sync_decoder_ingest_local_batch_mt(
+                self.handle.as_ptr(),
+                keys.as_ptr().cast::<c_void>(),
+                count,
+                threads,
+                Some(persistent_pool_runner),
+                pool_ctx,
+                scratch.arena.as_mut_ptr(),
+                scratch.arena.len(),
+            )
+        })
+    }
+
+    /// Multi-threaded local key ingestion caching an internal [`SyncMtScratch`].
+    pub fn ingest_local_batch_mt(&mut self, keys: &[u8], threads: u32) -> Result<()> {
+        if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        let kb = self.config.key_bytes();
+        if kb == 0 || !keys.len().is_multiple_of(kb) {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        if keys.len() / kb < 2048 || threads == 1 || self.config.max_keys() > 0 {
+            return self.ingest_local_batch(keys);
+        }
+        let needed = self.config.decoder_mt_scratch_bytes(threads)?;
+        let rebuild = match &self.mt_scratch {
+            None => true,
+            Some(s) => s.max_threads < threads || s.arena.len() < needed,
+        };
+        if rebuild {
+            self.mt_scratch = Some(MtScratch::new_sync_decoder(self.config, threads)?);
+        }
+        let mut scr = self.mt_scratch.take().unwrap();
+        let res = self.ingest_local_batch_mt_with_scratch(keys, threads, &mut scr);
+        self.mt_scratch = Some(scr);
+        res
+    }
+
+    /// Ingests the next sequential `OCSY` wire frame (`0` allocations).
+    pub fn ingest_frame(&mut self, frame: &[u8]) -> Result<()> {
         let dummy = [0u8; 1];
-        let frm_ptr = if remote_frame.is_empty() {
+        let ptr = if frame.is_empty() {
             dummy.as_ptr().cast::<c_void>()
         } else {
-            remote_frame.as_ptr().cast::<c_void>()
+            frame.as_ptr().cast::<c_void>()
         };
+        check(unsafe {
+            sys::ocelot_sync_decoder_ingest_frame(self.handle.as_ptr(), ptr, frame.len())
+        })
+    }
 
-        let dec_ptr = self.handle.as_ptr();
-        let mut dereg_status: sys::ocelot_status_t = sys::OCELOT_OK;
-        let (st, panic_opt, bad_cand) = if let Some(cb) = self.lookup.as_mut() {
-            let op_cell = core::cell::UnsafeCell::new(SyncLookupOp {
-                cb,
-                panic_payload: None,
-                bad_candidate: false,
-            });
-            check(unsafe {
-                sys::ocelot_sync_decoder_set_lookup(
-                    dec_ptr,
-                    Some(sync_rust_lookup_trampoline),
-                    op_cell.get().cast::<c_void>(),
-                )
-            })?;
-            let guard = SyncScopedNativeLookup {
-                dec: dec_ptr,
-                dereg_status: &mut dereg_status,
-            };
-            let st_inner = unsafe {
-                sys::ocelot_sync_decoder_process_frame(
-                    dec_ptr,
-                    frm_ptr,
-                    remote_frame.len(),
-                    req_buf.as_mut_ptr().cast::<c_void>(),
-                    req_buf.len(),
-                    &mut req_written,
-                )
-            };
-            drop(guard);
-            let op_res = op_cell.into_inner();
-            (st_inner, op_res.panic_payload, op_res.bad_candidate)
-        } else {
-            let st_inner = unsafe {
-                sys::ocelot_sync_decoder_process_frame(
-                    dec_ptr,
-                    frm_ptr,
-                    remote_frame.len(),
-                    req_buf.as_mut_ptr().cast::<c_void>(),
-                    req_buf.len(),
-                    &mut req_written,
-                )
-            };
-            (st_inner, None, false)
-        };
-
-        if dereg_status != sys::OCELOT_OK {
-            self.poisoned = true;
-        }
-        if let Some(p) = panic_opt {
-            std::panic::resume_unwind(p);
-        }
-        if dereg_status != sys::OCELOT_OK {
-            return Err(Error { code: dereg_status });
-        }
-        if bad_cand {
-            return Err(Error {
-                code: sys::OCELOT_BAD_STATE,
-            });
-        }
-        match st {
-            sys::OCELOT_OK => Ok(SyncProcessOutcome::Solved),
-            sys::OCELOT_NEED_MORE => {
-                Ok(SyncProcessOutcome::NeedMore(req_buf[..req_written].to_vec()))
+    /// Attempts single-threaded reconciliation (`sorted_local` required only for `OCELOT_SYNC_FLAG_BORROW_SORTED`).
+    pub fn decode(&mut self, sorted_local: Option<&[u8]>) -> Result<DecodeProgress> {
+        let kb = self.config.key_bytes();
+        let (ptr, cnt) = match sorted_local {
+            None => (core::ptr::null(), 0usize),
+            Some(sl) => {
+                if kb == 0 || !sl.len().is_multiple_of(kb) {
+                    return Err(Error {
+                        code: sys::OCELOT_INVALID_SIZE,
+                    });
+                }
+                let n = sl.len() / kb;
+                let p = if n == 0 {
+                    [0u8; 1].as_ptr().cast::<c_void>()
+                } else {
+                    sl.as_ptr().cast::<c_void>()
+                };
+                (p, n)
             }
+        };
+        let st = unsafe { sys::ocelot_sync_decoder_decode(self.handle.as_ptr(), ptr, cnt) };
+        match st {
+            sys::OCELOT_OK => Ok(DecodeProgress::Solved),
+            sys::OCELOT_NEED_MORE => Ok(DecodeProgress::NeedMore),
             _ => Err(Error { code: st }),
         }
     }
 
-    /// Returns verified `(only_remote_count, only_local_count)` once reconciled.
-    pub fn diff_counts(&self) -> Result<(usize, usize)> {
-        self.ensure_not_poisoned()?;
-        let (mut nr, mut nl) = (0usize, 0usize);
-        check(unsafe {
-            sys::ocelot_sync_decoder_diff_counts(self.handle.as_ptr(), &mut nr, &mut nl)
-        })?;
-        Ok((nr, nl))
+    /// Multi-threaded reconciliation using a caller-owned reusable [`SyncMtScratch`] (`0` allocations).
+    pub fn decode_mt_with_scratch(
+        &mut self,
+        sorted_local: Option<&[u8]>,
+        threads: u32,
+        scratch: &mut SyncMtScratch,
+    ) -> Result<DecodeProgress> {
+        if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        let needed = self.config.decoder_mt_scratch_bytes(threads)?;
+        if scratch.arena.len() < needed || (threads > 1 && scratch.max_threads < threads) {
+            return Err(Error {
+                code: sys::OCELOT_BUFFER_TOO_SMALL,
+            });
+        }
+        if threads == 1 {
+            return self.decode(sorted_local);
+        }
+        let kb = self.config.key_bytes();
+        let dummy = [0u8; 1];
+        let (ptr, cnt) = match sorted_local {
+            None => (core::ptr::null(), 0usize),
+            Some(sl) => {
+                if kb == 0 || !sl.len().is_multiple_of(kb) {
+                    return Err(Error {
+                        code: sys::OCELOT_INVALID_SIZE,
+                    });
+                }
+                let n = sl.len() / kb;
+                let p = if n == 0 {
+                    dummy.as_ptr().cast::<c_void>()
+                } else {
+                    sl.as_ptr().cast::<c_void>()
+                };
+                (p, n)
+            }
+        };
+        let pool_ctx = (&scratch.pool as *const PersistentWorkerPool)
+            .cast_mut()
+            .cast::<c_void>();
+        let st = unsafe {
+            sys::ocelot_sync_decoder_decode_mt(
+                self.handle.as_ptr(),
+                ptr,
+                cnt,
+                threads,
+                Some(persistent_pool_runner),
+                pool_ctx,
+                scratch.arena.as_mut_ptr(),
+                scratch.arena.len(),
+            )
+        };
+        match st {
+            sys::OCELOT_OK => Ok(DecodeProgress::Solved),
+            sys::OCELOT_NEED_MORE => Ok(DecodeProgress::NeedMore),
+            _ => Err(Error { code: st }),
+        }
     }
 
-    /// Extracts sorted verified directional differences `(A \ B, B \ A)`.
-    pub fn extract_diff(&self) -> Result<ReconcileDiff> {
-        self.ensure_not_poisoned()?;
-        let (nr, nl) = self.diff_counts()?;
-        let kb = self.config.key_bytes();
-        let rem_bytes = nr.checked_mul(kb).ok_or(Error {
-            code: sys::OCELOT_INVALID_SIZE,
-        })?;
-        let loc_bytes = nl.checked_mul(kb).ok_or(Error {
-            code: sys::OCELOT_INVALID_SIZE,
-        })?;
-        let mut only_remote = vec![0u8; rem_bytes];
-        let mut only_local = vec![0u8; loc_bytes];
-        let r_ptr = if nr == 0 {
-            core::ptr::null_mut()
-        } else {
-            only_remote.as_mut_ptr().cast::<c_void>()
+    /// Multi-threaded reconciliation caching an internal [`SyncMtScratch`].
+    pub fn decode_mt(
+        &mut self,
+        sorted_local: Option<&[u8]>,
+        threads: u32,
+    ) -> Result<DecodeProgress> {
+        if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        if threads == 1 {
+            return self.decode(sorted_local);
+        }
+        let needed = self.config.decoder_mt_scratch_bytes(threads)?;
+        let rebuild = match &self.mt_scratch {
+            None => true,
+            Some(s) => s.max_threads < threads || s.arena.len() < needed,
         };
-        let l_ptr = if nl == 0 {
+        if rebuild {
+            self.mt_scratch = Some(MtScratch::new_sync_decoder(self.config, threads)?);
+        }
+        let mut scr = self.mt_scratch.take().unwrap();
+        let res = self.decode_mt_with_scratch(sorted_local, threads, &mut scr);
+        self.mt_scratch = Some(scr);
+        res
+    }
+
+    /// Returns `(remote_only_count, local_only_count)` once `DualVtc128`-verified (`0` allocations).
+    pub fn diff_counts(&self) -> Result<(usize, usize)> {
+        let mut rem_n = 0usize;
+        let mut loc_n = 0usize;
+        check(unsafe {
+            sys::ocelot_sync_decoder_diff_counts(self.handle.as_ptr(), &mut rem_n, &mut loc_n)
+        })?;
+        Ok((rem_n, loc_n))
+    }
+
+    /// Copies verified sorted remote-only and local-only keys into caller slices (`0` allocations).
+    pub fn extract_diff_into(&self, remote: &mut [u8], local: &mut [u8]) -> Result<(usize, usize)> {
+        let kb = self.config.key_bytes();
+        if kb == 0 || !remote.len().is_multiple_of(kb) || !local.len().is_multiple_of(kb) {
+            return Err(Error {
+                code: sys::OCELOT_INVALID_SIZE,
+            });
+        }
+        let (rem_n, loc_n) = self.diff_counts()?;
+        let rem_cap = remote.len() / kb;
+        let loc_cap = local.len() / kb;
+        if rem_cap < rem_n || loc_cap < loc_n {
+            return Err(Error {
+                code: sys::OCELOT_BUFFER_TOO_SMALL,
+            });
+        }
+        let r_ptr = if rem_cap == 0 {
             core::ptr::null_mut()
         } else {
-            only_local.as_mut_ptr().cast::<c_void>()
+            remote.as_mut_ptr().cast::<c_void>()
+        };
+        let l_ptr = if loc_cap == 0 {
+            core::ptr::null_mut()
+        } else {
+            local.as_mut_ptr().cast::<c_void>()
         };
         check(unsafe {
-            sys::ocelot_sync_decoder_extract_diff(self.handle.as_ptr(), r_ptr, nr, l_ptr, nl)
+            sys::ocelot_sync_decoder_extract_diff(
+                self.handle.as_ptr(),
+                r_ptr,
+                rem_cap,
+                l_ptr,
+                loc_cap,
+            )
         })?;
-        Ok(ReconcileDiff {
+        Ok((rem_n, loc_n))
+    }
+
+    /// Convenience wrapper allocating and returning [`SyncVerifiedDiff`].
+    pub fn extract_diff(&self) -> Result<SyncVerifiedDiff> {
+        let kb = self.config.key_bytes();
+        let (rem_n, loc_n) = self.diff_counts()?;
+        let mut only_remote = vec![0u8; rem_n * kb];
+        let mut only_local = vec![0u8; loc_n * kb];
+        let _ = self.extract_diff_into(&mut only_remote, &mut only_local)?;
+        Ok(SyncVerifiedDiff {
+            key_bytes: kb,
             only_remote,
             only_local,
-            key_bytes: kb,
         })
     }
 }

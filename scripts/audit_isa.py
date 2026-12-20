@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Strict Per-TU 7-ISA Isolation, Pure-Binary GFNI, ARM64 NEON/PMULL, WASM SIMD128,
-.su Stack Ceiling, -fno-lto, Hooks-OFF, Linked-ELF & Frozen 59-Symbol OCELOT_1.0 ABI Auditor."""
+.su Stack Ceiling, -fno-lto, Hooks-OFF, Linked-ELF & Frozen 61-Symbol OCELOT_1.0 ABI Auditor."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 # ============================================================================
-# 1. Unified 59-Symbol OCELOT_1.0 C99 ABI Manifest
+# 1. Unified 61-Symbol OCELOT_1.0 C99 ABI Manifest
 # ============================================================================
 
 EXPECTED_ELF_VERSION_NODE = "OCELOT_1.0"
@@ -65,22 +65,24 @@ FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = frozenset({
     "ocelot_stream_wire_header_decode",
     "ocelot_stream_wire_header_encode",
     "ocelot_sync_config_init",
+    "ocelot_sync_decoder_decode",
+    "ocelot_sync_decoder_decode_mt",
     "ocelot_sync_decoder_diff_counts",
     "ocelot_sync_decoder_extract_diff",
+    "ocelot_sync_decoder_ingest_frame",
     "ocelot_sync_decoder_ingest_local_batch",
+    "ocelot_sync_decoder_ingest_local_batch_mt",
     "ocelot_sync_decoder_init",
-    "ocelot_sync_decoder_process_frame",
+    "ocelot_sync_decoder_mt_scratch_bytes",
     "ocelot_sync_decoder_reset",
-    "ocelot_sync_decoder_set_lookup",
     "ocelot_sync_decoder_workspace_bytes",
-    "ocelot_sync_encoder_emit_flight1",
+    "ocelot_sync_encoder_emit_frame",
     "ocelot_sync_encoder_ingest_batch",
     "ocelot_sync_encoder_ingest_batch_mt",
     "ocelot_sync_encoder_init",
     "ocelot_sync_encoder_merge_partial",
     "ocelot_sync_encoder_mt_scratch_bytes",
     "ocelot_sync_encoder_reset",
-    "ocelot_sync_encoder_respond",
     "ocelot_sync_encoder_workspace_bytes",
     "ocelot_sync_frame_bytes_bound",
     "ocelot_sync_wire_header_decode",
@@ -92,7 +94,7 @@ EXPECTED_SYMBOL_VERSIONS: Dict[str, str] = {
     s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_1_0_EXPORTS
 }
 
-if len(FROZEN_OCELOT_1_0_EXPORTS) != 59 or len(FROZEN_ALL_OCELOT_EXPORTS) != 59:
+if len(FROZEN_OCELOT_1_0_EXPORTS) != 61 or len(FROZEN_ALL_OCELOT_EXPORTS) != 61:
     raise RuntimeError(f"Corrupted FROZEN_OCELOT_1_0_EXPORTS count: {len(FROZEN_OCELOT_1_0_EXPORTS)}")
 
 # ============================================================================
@@ -148,6 +150,7 @@ FORBIDDEN_SSSE3_EXTRA_MNEM = re.compile(
     r"kshift[lr][bwdq]|kadd[bwdq]|ktest[bwdq]|kortest[bwdq]|kunpck(?:bw|wd|dq))$"
 )
 
+FORBIDDEN_PCLMUL_ANY_MNEM = re.compile(r"^v?pclmul[a-z0-9]*$")
 FORBIDDEN_GFNI_MNEMONIC = re.compile(r"^v?gf2p8[a-z0-9]*$")
 # GFNI tiers allow v?gf2p8affineqb (GF(2) 8x8 bit-panels) and v?gf2p8mulb (OCELOT_2.0 GF(2^8) 0x11B); inverse S-box v?gf2p8affineinvqb is forbidden everywhere.
 FORBIDDEN_GF8_GFNI_MNEMONIC = re.compile(r"^v?gf2p8affineinvqb$")
@@ -307,8 +310,10 @@ def classify_tu_tier(tu_name: str) -> str:
         return "AVX2_GFNI"
     if "avx2" in low:
         return "AVX2"
+    if "sync_ssse3" in low or "ssse3_pure" in low:
+        return "SSSE3_PURE"
     if "ssse3" in low:
-        return "SSSE3"
+        return "SSSE3_PCLMUL"
     if "kernels_scalar" in low or "_scalar." in low:
         return "SCALAR"
     return "BASELINE"
@@ -1768,7 +1773,8 @@ def scan_avx512_hot_loop_zmm_spills(
     return spills
 
 
-YMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa|dqu|ap[sd]|up[sd]|ntdq[a]?)$")
+YMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa(?:32|64)?|dqu(?:8|16|32|64)?|ap[sd]|up[sd]|ntdq[a]?)$")
+XMM_MOVE_MNEM_RE = re.compile(r"^v?mov(?:dqa(?:32|64)?|dqu(?:8|16|32|64)?|ap[sd]|up[sd]|ntdq[a]?)$")
 
 
 def scan_avx2_hot_loop_ymm_spills(
@@ -1856,6 +1862,89 @@ def scan_avx2_hot_loop_ymm_spills(
 
 
 scan_avx2_v2_hot_loop_ymm_spills = scan_avx2_hot_loop_ymm_spills
+
+def scan_sync_hot_loop_xmm_spills(
+    func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
+    jtab_targets_by_fn_idx: Optional[Dict[int, Dict[int, Set[int]]]] = None,
+) -> List[Tuple[str, str]]:
+    """Detect 16-byte %xmm register-allocator stack spills and folded reloads inside
+    synchronization natural loops across x86 SIMD TUs."""
+    spills: List[Tuple[str, str]] = []
+    loop_callees = _collect_x86_loop_called_intra_tu_fns(func_insns, jtab_targets_by_fn_idx)
+    for fi, (fn_name, insns) in enumerate(func_insns):
+        if not insns or "sync" not in fn_name:
+            continue
+        has_rbp_frame = any(
+            bool(re.match(r"^(?:movq?\s+%rsp\s*,\s*%rbp|leaq?\s+[^,]*\(%rsp\)[^,]*,\s*%rbp)$", ins[2]))
+            for ins in insns[:24]
+        )
+        exact_ind = jtab_targets_by_fn_idx.get(fi) if jtab_targets_by_fn_idx is not None else None
+        aliases_at = _compute_x86_stack_alias_at_insns(insns, has_rbp_frame, exact_ind)
+        natural_loops = _find_natural_loops(insns, exact_ind)
+        is_loop_callee = fn_name in loop_callees
+        if not natural_loops and not is_loop_callee:
+            continue
+
+        xmm_store_slots: Set[str] = set()
+        gpr_touched_slots: Set[str] = set()
+        for idx, ins in enumerate(insns):
+            mnem, code = ins[1], ins[2]
+            if "%xmm" in code and XMM_MOVE_MNEM_RE.match(mnem):
+                parts = [p.strip() for p in code.split(",")]
+                if len(parts) >= 2 and "%xmm" in parts[0]:
+                    sk = _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx])
+                    if sk is not None:
+                        xmm_store_slots.add(sk)
+            elif "%xmm" not in code and "%ymm" not in code and "%zmm" not in code:
+                sk = _extract_stack_slot_key(code, has_rbp_frame, aliases_at[idx])
+                if sk is not None:
+                    gpr_touched_slots.add(sk)
+        pure_xmm_slots = xmm_store_slots - gpr_touched_slots
+        if not pure_xmm_slots:
+            continue
+
+        regions: List[FrozenSet[int]] = list(natural_loops)
+        if is_loop_callee:
+            regions.append(frozenset(range(len(insns))))
+
+        seen_addrs: Set[int] = set()
+        for lp in regions:
+            body_idxs = sorted(lp)
+            if not any("%xmm" in insns[idx][2] and not XMM_MOVE_MNEM_RE.match(insns[idx][1]) for idx in body_idxs):
+                continue
+            body_loads: Set[str] = set()
+            body_stores: Set[str] = set()
+            for idx in body_idxs:
+                mnem, code = insns[idx][1], insns[idx][2]
+                if "%xmm" not in code:
+                    continue
+                sk = _extract_stack_slot_key(code, has_rbp_frame, aliases_at[idx])
+                if sk is None or sk not in pure_xmm_slots:
+                    continue
+                parts = [p.strip() for p in code.split(",")]
+                is_pure_store = (
+                    bool(XMM_MOVE_MNEM_RE.match(mnem))
+                    and len(parts) >= 2
+                    and "%xmm" in parts[0]
+                    and _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx]) == sk
+                )
+                if is_pure_store:
+                    body_stores.add(sk)
+                else:
+                    body_loads.add(sk)
+            active_loads = body_loads if (lp in natural_loops) else (body_loads & body_stores)
+            if not active_loads:
+                continue
+            for idx in body_idxs:
+                addr, _mnem, code, _raw_code, orig = insns[idx][0], insns[idx][1], insns[idx][2], insns[idx][3], insns[idx][4]
+                if addr in seen_addrs or "%xmm" not in code:
+                    continue
+                sk = _extract_stack_slot_key(code, has_rbp_frame, aliases_at[idx])
+                if sk is not None and sk in active_loads:
+                    seen_addrs.add(addr)
+                    spills.append((fn_name, orig))
+    return spills
+
 
 
 def audit_pure_binary_gfni(label: str, fn_mnemonics: Dict[str, List[str]]) -> List[str]:
@@ -1965,13 +2054,24 @@ def check_x86_single_insn(
             return f"AES-NI/VAES leak '{ml}' without -maes in AVX2 TU"
         return None
 
-    if tier == "SSSE3":
+    if tier == "SSSE3_PURE":
+        if FORBIDDEN_PCLMUL_ANY_MNEM.match(ml):
+            return f"PCLMUL instruction '{ml}' forbidden in pure-SSSE3 sync TU"
         if FORBIDDEN_SSSE3_EXTRA_MNEM.match(ml):
-            return f"non-SSSE3/PCLMUL instruction '{ml}' in SSSE3 TU"
+            return f"non-SSSE3 instruction '{ml}' in SSSE3_PURE TU"
         if "%ymm" in code or "%zmm" in code or AVX512_OPMASK_RE.search(code):
-            return f"AVX/AVX-512 register/opmask leak '{code}' in SSSE3 TU"
+            return f"AVX/AVX-512 register/opmask leak '{code}' in SSSE3_PURE TU"
         if has_vex or has_evex:
-            return f"VEX/EVEX instruction leak '{code}' ({hex_bytes}) in SSSE3 TU"
+            return f"VEX/EVEX instruction leak '{code}' ({hex_bytes}) in SSSE3_PURE TU"
+        return None
+
+    if tier in ("SSSE3", "SSSE3_PCLMUL"):
+        if FORBIDDEN_SSSE3_EXTRA_MNEM.match(ml):
+            return f"non-SSSE3/PCLMUL instruction '{ml}' in {tier} TU"
+        if "%ymm" in code or "%zmm" in code or AVX512_OPMASK_RE.search(code):
+            return f"AVX/AVX-512 register/opmask leak '{code}' in {tier} TU"
+        if has_vex or has_evex:
+            return f"VEX/EVEX instruction leak '{code}' ({hex_bytes}) in {tier} TU"
         return None
 
     if tier == "HOST_BASELINE":
@@ -2037,9 +2137,12 @@ def check_x86_tu_isa_rules(
         if check_zmm_spills and tier in ("AVX512", "AVX512_GFNI"):
             for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parsed_funcs, jtab_targets_by_fn_idx):
                 errors.append(f"{label}: hot-loop ZMM stack spill in '{fn_sp}': '{ln_sp}'")
-        if check_zmm_spills and tier in ("AVX2", "AVX2_GFNI"):
+        if check_zmm_spills and tier in ("AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI"):
             for fn_sp, ln_sp in scan_avx2_hot_loop_ymm_spills(parsed_funcs, jtab_targets_by_fn_idx):
-                errors.append(f"{label}: hot-loop AVX2 YMM stack spill in '{fn_sp}': '{ln_sp}'")
+                errors.append(f"{label}: hot-loop YMM stack spill in '{fn_sp}': '{ln_sp}'")
+        if check_zmm_spills and tier in ("SSSE3_PURE", "SSSE3", "SSSE3_PCLMUL", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI"):
+            for fn_sp, ln_sp in scan_sync_hot_loop_xmm_spills(parsed_funcs, jtab_targets_by_fn_idx):
+                errors.append(f"{label}: hot-loop sync XMM stack spill in '{fn_sp}': '{ln_sp}'")
     else:
         for line in asm.splitlines():
             toks = line.split()
@@ -2894,6 +2997,10 @@ def audit_compile_commands(build_dir: Path, *, expected_opt_flag: Optional[str] 
             errors.append(f"{f}: forbidden host-dependent flag {native_flags} (breaks per-TU ISA isolation)")
 
         tier = classify_tu_tier(Path(f).name)
+        if tier == "SSSE3_PURE":
+            bad_pure = [t for t in tokens if t in ("-mpclmul", "-mvpclmulqdq", "-maes", "-mvaes") or t.startswith(("-mavx", "-msse4", "-mgfni"))]
+            if bad_pure:
+                errors.append(f"{f}: forbidden PCLMUL/AES/SSE4/AVX compiler flags on SSSE3_PURE TU: {bad_pure}")
         if tier in ("BASELINE", "SCALAR"):
             bad_isa_flags = [
                 t for t in tokens
@@ -2933,7 +3040,7 @@ def audit_hooks_off_symbols(artifacts: Iterable[Path]) -> Tuple[int, List[str]]:
 
 
 # ============================================================================
-# 6. Unified 59-Symbol OCELOT_1.0 Shared-Library & Header/Map ABI Verification
+# 6. Unified 61-Symbol OCELOT_1.0 Shared-Library & Header/Map ABI Verification
 # ============================================================================
 
 def _strip_version_map_comments(text: str) -> str:
@@ -3218,7 +3325,7 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     if by_ver.get(EXPECTED_ELF_VERSION_NODE) != FROZEN_OCELOT_1_0_EXPORTS:
         got1 = by_ver.get(EXPECTED_ELF_VERSION_NODE, set())
         errors.append(
-            f"{map_path}: OCELOT_1.0 manifest drift vs frozen 31-symbol ABI! "
+            f"{map_path}: OCELOT_1.0 manifest drift vs frozen 61-symbol ABI! "
             f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - got1)}, "
             f"extra={sorted(got1 - FROZEN_OCELOT_1_0_EXPORTS)}"
         )
@@ -3226,7 +3333,7 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     hdr_syms = parse_header_c_exports(hdr_path)
     if hdr_syms != FROZEN_ALL_OCELOT_EXPORTS:
         errors.append(
-            f"{hdr_path}: header drift vs frozen 59-symbol (59 OCELOT_1.0) ABI! "
+            f"{hdr_path}: header drift vs frozen 61-symbol (61 OCELOT_1.0) ABI! "
             f"missing={sorted(FROZEN_ALL_OCELOT_EXPORTS - hdr_syms)}, "
             f"extra={sorted(hdr_syms - FROZEN_ALL_OCELOT_EXPORTS)}"
         )
@@ -3399,7 +3506,7 @@ def _parse_version_map_manifest(map_path: Path) -> Tuple[Dict[str, str], List[st
 
 
 def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
-    """Enforce exact normalized 59-symbol OCELOT_1.0 import set
+    """Enforce exact normalized 61-symbol OCELOT_1.0 import set
     and linked ELF symbol versions on test_c99_abi."""
     errs: List[str] = []
     map_manifest, map_errs = _parse_version_map_manifest(source_dir / "cmake" / "ocelot.map")
@@ -4208,6 +4315,14 @@ def run_selftest() -> None:
            "SCALAR missed popcntq")
     expect(check_x86_single_insn("SCALAR", "movq", "movq %rax, %rbx", "48 89 c3") is None,
            "SCALAR falsely rejected movq")
+    expect(check_x86_single_insn("SSSE3_PCLMUL", "pclmulqdq", "pclmulqdq $0x0, %xmm1, %xmm0", "66 0f 3a 44 c1 00") is None,
+           "SSSE3_PCLMUL falsely rejected 128b pclmulqdq")
+    expect(check_x86_single_insn("SSSE3_PURE", "pclmulqdq", "pclmulqdq $0x0, %xmm1, %xmm0", "66 0f 3a 44 c1 00") is not None,
+           "SSSE3_PURE missed forbidden pclmulqdq")
+    expect(check_x86_single_insn("SSSE3_PURE", "aesenc", "aesenc %xmm1, %xmm0", "66 0f 38 dc c1") is not None,
+           "SSSE3_PURE missed forbidden aesenc")
+    expect(classify_tu_tier("ocelot_sync_ssse3.cpp") == "SSSE3_PURE", "ocelot_sync_ssse3.cpp not classified as SSSE3_PURE")
+    expect(classify_tu_tier("ocelot_kernels_ssse3.cpp") == "SSSE3_PCLMUL", "ocelot_kernels_ssse3.cpp not classified as SSSE3_PCLMUL")
     expect(check_x86_single_insn("SSSE3", "pclmulqdq", "pclmulqdq $0x0, %xmm1, %xmm0", "66 0f 3a 44 c1 00") is None,
            "SSSE3 falsely rejected 128b pclmulqdq")
     expect(check_x86_single_insn("SSSE3", "blendps", "blendps $0x5, %xmm1, %xmm0", "66 0f 3a 0c c1 05") is not None,
@@ -4339,7 +4454,7 @@ def run_selftest() -> None:
     expect(bool(parse_su_text("dyn_unb.su", "src/a.cpp:10:1:void f()\t128\tdynamic,unbounded\n", 12288)), "dynamic,unbounded .su not caught")
     expect(bool(parse_su_text("empty.su", "   \n\n", 12288)), "empty .su not caught")
 
-    # 6. Unified 59-export @@OCELOT_1.0 ELF readelf + Mach-O + ocelot.map fixtures
+    # 6. Unified 61-export @@OCELOT_1.0 ELF readelf + Mach-O + ocelot.map fixtures
     sorted_59 = sorted(FROZEN_ALL_OCELOT_EXPORTS)
     dynsym_lines = ["   0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND "]
     versym_entries = ["0 (*local*)"]
@@ -4347,7 +4462,7 @@ def run_selftest() -> None:
         dynsym_lines.append(f"   {idx}: 0000000000001000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_1.0")
         versym_entries.append("2 (OCELOT_1.0)")
     ver_lines = [
-        "Version symbols section '.gnu.version' contains 60 entries:",
+        f"Version symbols section '.gnu.version' contains {len(versym_entries)} entries:",
         " Addr: 0x0000000000000500  Offset: 0x000500  Link: 4 (.dynsym)",
     ]
     for off in range(0, len(versym_entries), 4):
@@ -4359,11 +4474,11 @@ def run_selftest() -> None:
     ])
     got, non_oc, bad_u, ok_vd, v_errs = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(ver_lines))
     expect(got == FROZEN_ALL_OCELOT_EXPORTS and not non_oc and not bad_u and ok_vd and not v_errs,
-           f"valid 59-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
+           f"valid 61-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
 
     # Wrong version symbol tag (@@OCELOT_2.0 on OCELOT_1.0 symbol) must fail
     wrong_ver_dynsym = list(dynsym_lines)
-    wrong_ver_dynsym[-1] = f"   59: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {sorted_59[-1]}@@OCELOT_2.0"
+    wrong_ver_dynsym[-1] = f"   {len(sorted_59)}: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {sorted_59[-1]}@@OCELOT_2.0"
     _, non_oc_wv, _, _, _ = parse_shared_readelf("\n".join(wrong_ver_dynsym), "\n".join(ver_lines))
     expect(bool(non_oc_wv), "wrong @@OCELOT_2.0 tag on OCELOT_1.0 symbol was not rejected")
 
@@ -4398,6 +4513,14 @@ def run_selftest() -> None:
     )
     expect(len(scan_avx2_v2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(avx2_outer_ymm))) == 1,
            "missed outer-loop folded vpand YMM spill in tu_v2_sr_irs_encode_planes128")
+    sync_xmm_spill_asm = (
+        "0000000000000000 <tu_sync_ingest_tile>:\n"
+        "       0:\t66 0f 7f 44 24 30\tmovdqa %xmm0,0x30(%rsp)\n"
+        "      10:\t66 0f ef 4c 24 30\tpxor 0x30(%rsp),%xmm1\n"
+        "      16:\t75 f8\tjne 10 <tu_sync_ingest_tile+0x10>\n"
+    )
+    expect(len(scan_sync_hot_loop_xmm_spills(parse_x86_disassembly_funcs(sync_xmm_spill_asm))) == 1,
+           "missed sync XMM hot-loop folded spill in tu_sync_ingest_tile")
 
     # Missing verdef must fail
     _, _, _, ok_vd_no, v_errs_no = parse_shared_readelf("\n".join(dynsym_lines), "")
@@ -4405,8 +4528,8 @@ def run_selftest() -> None:
 
     # Hidden @OCELOT_1.0 + forbidden __cxa_throw must fail
     bad_dynsym = "\n".join(dynsym_lines) + (
-        "\n  60: 0000000000002000    16 FUNC    GLOBAL DEFAULT   12 ocelot_extra@OCELOT_1.0"
-        "\n  61: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND __cxa_throw"
+        "\n  62: 0000000000002000    16 FUNC    GLOBAL DEFAULT   12 ocelot_extra@OCELOT_1.0"
+        "\n  63: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND __cxa_throw"
     )
     _, non_oc_b, bad_u_b, _, _ = parse_shared_readelf(bad_dynsym, "\n".join(ver_lines))
     expect(bool(non_oc_b) and "__cxa_throw" in bad_u_b, "hidden export / __cxa_throw not rejected")
@@ -6393,7 +6516,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_selftest()
 
     ap = argparse.ArgumentParser(
-        description="Audit Ocelot 7-ISA per-TU isolation, .su stack ceiling, Hooks-OFF, linked ELFs & 59-symbol OCELOT_1.0/2.0 ABI."
+        description="Audit Ocelot 7-ISA per-TU isolation, .su stack ceiling, Hooks-OFF, linked ELFs & 61-symbol OCELOT_1.0 ABI."
     )
     ap.add_argument("build_dir_pos", nargs="?", type=Path, help="Optional positional CMake build directory.")
     ap.add_argument("--build-dir", default=None, type=Path, help="CMake build directory (default: build).")
@@ -6407,7 +6530,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--require-shared", action="store_true", help="Fail if shared library is missing.")
     ap.add_argument("--hooks-off", action="store_true", help="Fail if any test-hook symbol exists in library artifacts.")
     ap.add_argument("--check-linked-elfs", action="store_true", help="Audit linked x86-64/AArch64 ELF or arm64 Mach-O library and tests per symbol tier.")
-    ap.add_argument("--check-consumer-imports", action="store_true", help="Audit exact 59-symbol OCELOT_1.0 consumer object & linked-ELF imports on test_c99_abi.")
+    ap.add_argument("--check-consumer-imports", action="store_true", help="Audit exact 61-symbol OCELOT_1.0 consumer object & linked-ELF imports on test_c99_abi.")
     ap.add_argument("--linked-elf", action="append", default=[], type=Path, help="Extra linked ELF to audit (implies --check-linked-elfs).")
     ap.add_argument("--arm64-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A NEON .o to audit.")
     ap.add_argument("--arm64-baseline-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A core/scalar .o to audit.")
@@ -6429,7 +6552,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             "PASS: audit_isa.py 7-ISA (x86-64/ARMv8.0-A/ARM64-PMULL/WASM-SIMD128), EVEX/VEX/opmask, "
             "ZMM/Q-spill, GFNI isolation, .su stack ceiling, linked-ELF, @rsp/-march=native & "
-            "frozen 59-export (59 OCELOT_1.0) ELF/Mach-O ABI self-tests passed."
+            "frozen 61-export (61 OCELOT_1.0) ELF/Mach-O ABI self-tests passed."
         )
         return 0
 

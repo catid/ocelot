@@ -1,6 +1,20 @@
 # Ocelot Language Bindings (`bindings/{rust,go,python}/`)
 
-Self-contained repository-local bindings for **`catid/ocelot` (`OCELOT_1.0`, exact `59/59` `@@OCELOT_1.0` C99 ABI exports across `ocelot_stream_*` and `ocelot_sync_*`, `13` kernel dispatch slots)** with **zero** Rust/Go/Python manifests in the repository root and strict per-TU baseline ISA isolation (`-fno-exceptions -fno-rtti -fno-lto -fstack-usage -Werror`, `-mno-outline-atomics` across all non-Apple ARM64 TUs, `-mno-mmx -mno-sse -mno-sse2 ...` on core/scalar TUs, and automatic per-TU SIMD compilation of `src/kernels/ocelot_kernels_*.cpp`).
+Self-contained repository-local bindings for **`catid/ocelot` (`61/61` C99 ABI exports across `ocelot_stream_*` and `ocelot_sync_*`, `15` kernel dispatch slots)** with **zero** Rust/Go/Python manifests in the repository root and strict per-TU baseline ISA isolation (`-fno-exceptions -fno-rtti -fno-lto -fstack-usage -Werror`, `-mno-outline-atomics` across all non-Apple ARM64 TUs, `-mno-mmx -mno-sse -mno-sse2 ...` on core/scalar TUs, and automatic per-TU SIMD compilation of `src/kernels/ocelot_kernels_*.cpp` and `src/kernels/ocelot_sync_ssse3.cpp`).
+
+## Shared Binding Architecture & Zero-Allocation Contract
+
+All three bindings expose both engines with identical session validation, bit-for-bit wire compatibility, and zero-allocation steady-state hot paths:
+
+1. **Interactive / Streaming Peeling IBLT (`StreamConfig`, `StreamEncoder`, `StreamDecoder`, `StreamMtScratch`):**
+   - 1-RTT `Packet-0` (`PinSketch` algebraic fastpath + rateless peeling cells), dynamic `add_key` / `remove_key` live deltas, and multi-threaded ingestion.
+2. **One-Way Rateless Reconciliation (`SyncConfig`, `SyncEncoder`, `SyncDecoder`, `SyncMtScratch`, `SyncWireHeader`):**
+   - Single-flight rateless `OCSY` 1.0 framing (`mtu_bytes` in `[96, 8192]`, default `1408 B`) over `8 B`, `16 B`, and `32 B` keys (`SyncProfile::GOLD`, optional `G24` flag for dense regimes).
+   - **Three local membership modes:**
+     - **Owned local index (`max_keys > 0`, default flags):** Receiver stores an open-addressed local hash index inside its pre-sized workspace (`decode()` / `decode_mt()` take no external slice).
+     - **Borrowed sorted slice (`max_keys > 0` with `BORROW_SORTED`):** Receiver omits internal key storage and borrows the caller's strictly sorted unique local key buffer during `decode(sorted_local)` / `decode_mt(..., sorted_local)`.
+     - **Stateless mod-4 orientation (`max_keys == 0`):** Receiver resolves directional differences without retaining local keys (`s = 1` mod-4 counter plane).
+   - **Steady-state zero-allocation contract:** Caller-owned pre-sized buffers (`emit_frame_into`, `extract_diff_into`) and reusable `SyncMtScratch` (`1..8` threads) perform **zero** steady-state heap allocations, **zero** per-call thread creation, and **zero** speculative mutation of caller output slices prior to cryptographic `DualVtc128` verification.
 
 ## Distribution & Standalone Packaging
 
@@ -12,7 +26,7 @@ Self-contained repository-local bindings for **`catid/ocelot` (`OCELOT_1.0`, exa
 
 ## Rust (`bindings/rust/`)
 
-Zero external crates.io dependencies (`ocelot-sys` + safe `ocelot` crate exposing `StreamConfig` / `StreamEncoder` / `StreamDecoder` and `SyncConfig` / `SyncEncoder` / `SyncDecoder`):
+Zero external crates.io dependencies (`ocelot-sys` + safe `ocelot` crate exposing `StreamConfig` / `StreamEncoder` / `StreamDecoder` / `MtScratch` and `SyncConfig` / `SyncEncoder` / `SyncDecoder` / `SyncMtScratch`, verified `0` hot-path heap allocations under a global counting allocator):
 
 ```bash
 cd bindings/rust
@@ -23,7 +37,7 @@ cargo run --release --example p2p_reconcile
 
 ## Go (`bindings/go/`)
 
-CGo wrapper with `64`-byte-aligned native arenas, operation-scoped `cgo.Handle` `LOOKUP32` callbacks with top-of-entry panic containment, OS-thread-aware reentry/close protection, and pthread lock-free multi-threaded ingestion:
+CGo wrapper with `64`-byte-aligned native arenas, persistent pthread worker pools (`MtScratch` / `SyncMtScratch`), caller-slice `EmitFrameInto` & `ExtractDiffInto` (`0.0 allocs/op` verified by `testing.AllocsPerRun`), and `GOEXPERIMENT=cgocheck2 -race` safety:
 
 ```bash
 cd bindings/go
@@ -35,7 +49,7 @@ go run ./cmd/demo
 
 ## Python (`bindings/python/`)
 
-Self-contained `setuptools` shared extension (`-fvisibility=hidden -Wl,--version-script=cmake/ocelot.map`, exact `59/59` `@@OCELOT_1.0` exports) + C-level atomic two-phase `NativeArena` lifecycle + `ctypes` safe wrapper (`Stream*` and `Sync*`, compatible with `python3 -O`):
+Self-contained `setuptools` shared extension (`-fvisibility=hidden -Wl,--version-script=cmake/ocelot.map`, exact `61/61` C99 exports) + C-level fork-safe `NativeArena` / `NativeScratch` (`ocelot._py_mt`, `0 B` `tracemalloc` PEP 3118 `METH_FASTCALL` hot paths, compatible with `python3 -O`):
 
 ```bash
 cd bindings/python

@@ -14,28 +14,7 @@ except ImportError as _exc:
         "`python3 setup.py build_ext --inplace`"
     ) from _exc
 from ._ffi import (
-    EXPORTS_59,
     OCELOT_API_VERSION,
-    OCELOT_SYNC_FLAG_JR_IRS,
-    OCELOT_SYNC_FLAG_TWO_FLIGHT,
-    OCELOT_SYNC_FLIGHT_1,
-    OCELOT_SYNC_FLIGHT_1RTT,
-    OCELOT_SYNC_FLIGHT_2,
-    OCELOT_SYNC_FLIGHT_MASK,
-    OCELOT_SYNC_FLIGHT_STAGE_B,
-    OCELOT_SYNC_MAX_DIFF_10K,
-    OCELOT_SYNC_MAX_DIFF_SMALL,
-    OCELOT_SYNC_LOOKUP_ERROR,
-    OCELOT_SYNC_TIER_AUTO,
-    OCELOT_SYNC_WIRE_FLAG_ANCHOR_ONLY,
-    OCELOT_SYNC_WIRE_FLAG_JR_IRS,
-    OCELOT_SYNC_WIRE_FLAG_MODE_10K,
-    OCELOT_SYNC_WIRE_FLAG_PS24_ONLY,
-    OCELOT_SYNC_WIRE_HEADER_BYTES,
-    OCELOT_SYNC_WIRE_MAGIC,
-    OCELOT_SYNC_WIRE_REQ16_BYTES,
-    OCELOT_SYNC_WIRE_REQ32_BYTES,
-    OCELOT_SYNC_WIRE_REQ_MAGIC,
     LIB_PATH,
     OCELOT_STREAM_FLAG_PINSKETCH_D32,
     OCELOT_STREAM_FLAG_PRF_AES128_MMO,
@@ -1194,21 +1173,42 @@ class StreamDecoder:
 
 
 
+
+OCELOT_SYNC_WIRE_MAGIC = _ffi.OCELOT_SYNC_WIRE_MAGIC
+OCELOT_SYNC_WIRE_HEADER_BYTES = _ffi.OCELOT_SYNC_WIRE_HEADER_BYTES
+OCELOT_SYNC_DEFAULT_MTU_BYTES = _ffi.OCELOT_SYNC_DEFAULT_MTU_BYTES
+OCELOT_SYNC_MIN_MTU_BYTES = _ffi.OCELOT_SYNC_MIN_MTU_BYTES
+OCELOT_SYNC_MAX_MTU_BYTES = _ffi.OCELOT_SYNC_MAX_MTU_BYTES
+OCELOT_SYNC_MAX_THREADS = _ffi.OCELOT_SYNC_MAX_THREADS
+OCELOT_SYNC_PROFILE_GOLD = _ffi.OCELOT_SYNC_PROFILE_GOLD
+OCELOT_SYNC_FLAG_G24 = _ffi.OCELOT_SYNC_FLAG_G24
+OCELOT_SYNC_FLAG_BORROW_SORTED = _ffi.OCELOT_SYNC_FLAG_BORROW_SORTED
+OCELOT_SYNC_WIRE_STATELESS = _ffi.OCELOT_SYNC_WIRE_STATELESS
+OCELOT_SYNC_WIRE_G24 = _ffi.OCELOT_SYNC_WIRE_G24
+EXPORTS_61 = _ffi.EXPORTS_61
+
 _FN_SYNC_ENC_INIT: int = _fn_addr(_ffi.lib.ocelot_sync_encoder_init)
 _FN_SYNC_ENC_RESET: int = _fn_addr(_ffi.lib.ocelot_sync_encoder_reset)
 _FN_SYNC_ENC_MT_BYTES: int = _fn_addr(_ffi.lib.ocelot_sync_encoder_mt_scratch_bytes)
-_FN_SYNC_DEC_INIT: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_init)
-_FN_SYNC_DEC_RESET: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_reset)
 _FN_SYNC_ENC_INGEST_ST: int = _fn_addr(_ffi.lib.ocelot_sync_encoder_ingest_batch)
 _FN_SYNC_ENC_INGEST_MT: int = _fn_addr(_ffi.lib.ocelot_sync_encoder_ingest_batch_mt)
-_FN_SYNC_DEC_INGEST_LOCAL: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_ingest_local_batch)
+_FN_SYNC_ENC_MERGE: int = _fn_addr(_ffi.lib.ocelot_sync_encoder_merge_partial)
+_FN_SYNC_ENC_EMIT: int = _fn_addr(_ffi.lib.ocelot_sync_encoder_emit_frame)
+
+_FN_SYNC_DEC_INIT: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_init)
+_FN_SYNC_DEC_RESET: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_reset)
+_FN_SYNC_DEC_MT_BYTES: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_mt_scratch_bytes)
+_FN_SYNC_DEC_INGEST_LOCAL_ST: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_ingest_local_batch)
+_FN_SYNC_DEC_INGEST_LOCAL_MT: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_ingest_local_batch_mt)
+_FN_SYNC_DEC_INGEST_FRAME: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_ingest_frame)
+_FN_SYNC_DEC_DECODE_ST: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_decode)
+_FN_SYNC_DEC_DECODE_MT: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_decode_mt)
+_FN_SYNC_DEC_DIFF_COUNTS: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_diff_counts)
+_FN_SYNC_DEC_EXTRACT_DIFF: int = _fn_addr(_ffi.lib.ocelot_sync_decoder_extract_diff)
 
 
 class SyncProfile(IntEnum):
-    SLPB8 = 0x03
-    INDEXED46 = 0x04
-    CYCLIC32 = 0x05
-    LOOKUP32 = 0x07
+    GOLD = 0x01
 
 
 @dataclass(frozen=True)
@@ -1217,6 +1217,7 @@ class _FrozenSyncConfig:
     key_bytes: int
     max_keys: int
     max_diff: int
+    mtu_bytes: int
     flags: int
     isa_override: Isa
     session_id: bytes
@@ -1231,6 +1232,7 @@ class _FrozenSyncConfig:
         raw.key_bytes = _u32(self.key_bytes, "key_bytes")
         raw.max_keys = _u32(self.max_keys, "max_keys")
         raw.max_diff = _u32(self.max_diff, "max_diff")
+        raw.mtu_bytes = _u32(self.mtu_bytes, "mtu_bytes")
         if len(self.session_id) != 16:
             raise ValueError("session_id must be 16 bytes")
         ctypes.memmove(raw.session_id, self.session_id, 16)
@@ -1241,15 +1243,29 @@ class _FrozenSyncConfig:
             ctypes.memmove(raw.channel_exporter, self.channel_exporter, 32)
         return raw
 
+    def to_sync_config(self) -> "SyncConfig":
+        return SyncConfig(
+            profile=self.profile,
+            key_bytes=self.key_bytes,
+            max_keys=self.max_keys,
+            max_diff=self.max_diff,
+            mtu_bytes=self.mtu_bytes,
+            flags=self.flags,
+            isa_override=self.isa_override,
+            session_id=self.session_id,
+            channel_exporter=self.channel_exporter,
+        )
+
 
 @dataclass
 class SyncConfig:
-    """OCELOT_1.0 (`OCSY`/`OCSR`) session configuration mirroring `ocelot_sync_config_t`."""
+    """One-way rateless reconciliation (`OCSY` 1.0) session configuration mirroring `ocelot_sync_config_t`."""
 
-    profile: SyncProfile
-    key_bytes: int
-    max_keys: int
-    max_diff: int
+    key_bytes: int = 32
+    max_keys: int = 0
+    max_diff: int = 64
+    mtu_bytes: int = OCELOT_SYNC_DEFAULT_MTU_BYTES
+    profile: SyncProfile = SyncProfile.GOLD
     flags: int = 0
     isa_override: Isa = Isa.AUTO
     session_id: bytes = b"\x00" * 16
@@ -1262,11 +1278,14 @@ class SyncConfig:
         exp = None if self.channel_exporter is None else bytes(self.channel_exporter)
         if exp is not None and len(exp) != 32:
             raise ValueError("channel_exporter must be 32 bytes")
+        mtu_raw = _u32(self.mtu_bytes, "mtu_bytes")
+        eff_mtu = OCELOT_SYNC_DEFAULT_MTU_BYTES if mtu_raw == 0 else mtu_raw
         return _FrozenSyncConfig(
             profile=SyncProfile(_u32(int(self.profile), "profile")),
             key_bytes=_u32(self.key_bytes, "key_bytes"),
             max_keys=_u32(self.max_keys, "max_keys"),
             max_diff=_u32(self.max_diff, "max_diff"),
+            mtu_bytes=eff_mtu,
             flags=_u32(self.flags, "flags"),
             isa_override=Isa(_u32(int(self.isa_override), "isa_override")),
             session_id=sid,
@@ -1295,6 +1314,13 @@ class SyncConfig:
         _check(_ffi.lib.ocelot_sync_decoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(out)))
         return int(out.value)
 
+    def decoder_mt_scratch_bytes(self, num_threads: int) -> int:
+        n_thr = _u32(num_threads, "num_threads")
+        raw = self._to_c()
+        out = ctypes.c_size_t(0)
+        _check(_ffi.lib.ocelot_sync_decoder_mt_scratch_bytes(ctypes.byref(raw), n_thr, ctypes.byref(out)))
+        return int(out.value)
+
     def frame_bytes_bound(self) -> int:
         raw = self._to_c()
         out = ctypes.c_size_t(0)
@@ -1302,20 +1328,16 @@ class SyncConfig:
         return int(out.value)
 
 
-@dataclass
+@dataclass(frozen=True)
 class SyncWireHeader:
     magic: int
     version_major: int
     version_minor: int
-    profile_id: int
-    flight_flags: int
-    param_u32: int
-    payload_bytes: int
-    sender_count: int
-    g32: int
+    key_bytes: int
+    flags: int
     session_tag32: int
-    vtc_lo: int
-    vtc_hi: int
+    frame_seq: int
+    bit_len: int
 
     @classmethod
     def decode(cls, frame) -> "SyncWireHeader":
@@ -1331,27 +1353,44 @@ class SyncWireHeader:
             magic=int(raw.magic),
             version_major=int(raw.version_major),
             version_minor=int(raw.version_minor),
-            profile_id=int(raw.profile_id),
-            flight_flags=int(raw.flight_flags),
-            param_u32=int(raw.param_u32),
-            payload_bytes=int(raw.payload_bytes),
-            sender_count=int(raw.sender_count),
-            g32=int(raw.g32),
+            key_bytes=int(raw.key_bytes),
+            flags=int(raw.flags),
             session_tag32=int(raw.session_tag32),
-            vtc_lo=int(raw.vtc_lo),
-            vtc_hi=int(raw.vtc_hi),
+            frame_seq=int(raw.frame_seq),
+            bit_len=int(raw.bit_len),
         )
 
 
 class SyncMtScratch:
-    """Reusable 64-byte-aligned MT scratch buffer + persistent C pthread pool for `SyncEncoder`."""
+    """Reusable 64-byte-aligned MT scratch buffer + persistent C pthread pool for `SyncEncoder` / `SyncDecoder`."""
 
-    def __init__(self, config: SyncConfig, max_threads: int) -> None:
+    def __init__(self, config: SyncConfig, max_threads: int, *, _total_override: Optional[int] = None) -> None:
         n_thr = _u32(max_threads, "max_threads")
-        if n_thr < 1 or n_thr > 1024:
-            raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
-        total = config.encoder_mt_scratch_bytes(n_thr)
+        if n_thr < 1 or n_thr > OCELOT_SYNC_MAX_THREADS:
+            raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
+        total = config.encoder_mt_scratch_bytes(n_thr) if _total_override is None else int(_total_override)
         self._native = _py_mt.NativeScratch(total, workspace_alignment(), n_thr, -1)
+
+    @classmethod
+    def for_encoder(cls, config: SyncConfig, max_threads: int) -> "SyncMtScratch":
+        return cls(config, max_threads)
+
+    @classmethod
+    def for_decoder(cls, config: SyncConfig, max_threads: int) -> "SyncMtScratch":
+        n_thr = _u32(max_threads, "max_threads")
+        if n_thr < 1 or n_thr > OCELOT_SYNC_MAX_THREADS:
+            raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
+        total = config.decoder_mt_scratch_bytes(n_thr)
+        return cls(config, n_thr, _total_override=total)
+
+    @classmethod
+    def for_bidirectional(cls, config: SyncConfig, max_threads: int) -> "SyncMtScratch":
+        n_thr = _u32(max_threads, "max_threads")
+        if n_thr < 1 or n_thr > OCELOT_SYNC_MAX_THREADS:
+            raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
+        e_total = config.encoder_mt_scratch_bytes(n_thr)
+        d_total = config.decoder_mt_scratch_bytes(n_thr)
+        return cls(config, n_thr, _total_override=max(e_total, d_total))
 
     @property
     def max_threads(self) -> int:
@@ -1391,31 +1430,35 @@ class SyncMtScratch:
 
 
 class SyncEncoder:
+    """One-way rateless sender (`OCSY` 1.0) owning a 64-byte-aligned native workspace."""
+
     def __init__(self, config: SyncConfig) -> None:
         self._native = None
-        self._arena: Optional[ctypes.c_void_p] = None
-        self._handle: Optional[ctypes.c_void_p] = None
-        self._handle_addr: int = 0
-        self._mt_scratch: Optional[SyncMtScratch] = None
-        self._ws_bytes: int = 0
-        self._mt_unit_bytes: int = 0
-        self._frame_bound: int = 0
+        self._arena = None
+        self._handle = None
+        self._handle_addr = 0
         self._cfg: Optional[_FrozenSyncConfig] = None
+        self._mt_scratch: Optional[SyncMtScratch] = None
+        self._ws_bytes = 0
+        self._frame_bound = 0
+        self._mt_unit_bytes = 0
 
         frozen = config._freeze()
         raw = frozen.to_c()
         ws = ctypes.c_size_t(0)
-        mt_unit = ctypes.c_size_t(0)
         fb = ctypes.c_size_t(0)
+        mt_u = ctypes.c_size_t(0)
         _check(_ffi.lib.ocelot_sync_encoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
-        _check(_ffi.lib.ocelot_sync_encoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_unit)))
         _check(_ffi.lib.ocelot_sync_frame_bytes_bound(ctypes.byref(raw), ctypes.byref(fb)))
+        _check(_ffi.lib.ocelot_sync_encoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_u)))
+
         self._ws_bytes = int(ws.value)
-        self._mt_unit_bytes = int(mt_unit.value)
         self._frame_bound = int(fb.value)
+        self._mt_unit_bytes = int(mt_u.value)
+
         native = _py_mt.NativeArena(self._ws_bytes, workspace_alignment())
         self._native = native
-        arena_ptr = ctypes.c_void_p(native.addr)
+        arena_ptr = ctypes.c_void_p(int(native.raw_addr))
         self._arena = arena_ptr
         handle = ctypes.c_void_p(0)
         try:
@@ -1429,6 +1472,10 @@ class SyncEncoder:
         except BaseException:
             self.close()
             raise
+
+    @property
+    def frame_bytes_bound(self) -> int:
+        return int(self._frame_bound)
 
     def __copy__(self):
         raise TypeError("SyncEncoder cannot be copied")
@@ -1499,8 +1546,8 @@ class SyncEncoder:
 
     def reserve_mt_scratch(self, max_threads: int) -> None:
         n_thr = _u32(max_threads, "max_threads")
-        if n_thr < 1 or n_thr > 1024:
-            raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
+        if n_thr < 1 or n_thr > OCELOT_SYNC_MAX_THREADS:
+            raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
         native = self._native
         if native is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
@@ -1515,24 +1562,12 @@ class SyncEncoder:
                 ms = self._mt_scratch
                 if ms is not None and ms.byte_len >= need and ms.max_threads >= n_thr:
                     return
-                tmp_cfg = SyncConfig(
-                    profile=cfg.profile,
-                    key_bytes=cfg.key_bytes,
-                    max_keys=cfg.max_keys,
-                    max_diff=cfg.max_diff,
-                    flags=cfg.flags,
-                    isa_override=cfg.isa_override,
-                    session_id=cfg.session_id,
-                    channel_exporter=cfg.channel_exporter,
-                )
-                new_ms = SyncMtScratch(tmp_cfg, n_thr)
+                new_ms = SyncMtScratch.for_encoder(cfg.to_sync_config(), n_thr)
                 if self._ensure_open_locked() is not cfg:
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 cur_ms = self._mt_scratch
                 if cur_ms is not None and cur_ms.byte_len >= need and cur_ms.max_threads >= n_thr:
                     return
-                if self._ensure_open_locked() is not cfg:
-                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 self._mt_scratch = new_ms
                 published = True
                 if cur_ms is not None:
@@ -1616,7 +1651,10 @@ class SyncEncoder:
                         native.release_reset(rst_epoch)
 
     def ingest_batch(self, keys) -> None:
-        st = _py_mt.sync_enc_ingest_batch_fast(_FN_SYNC_ENC_INGEST_ST, self._native, keys)
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        st = _py_mt.sync_enc_ingest_batch_fast(_FN_SYNC_ENC_INGEST_ST, native, keys)
         if st != 0:
             raise OcelotError(st)
 
@@ -1624,8 +1662,8 @@ class SyncEncoder:
         if not isinstance(scratch, SyncMtScratch):
             raise TypeError("scratch must be a SyncMtScratch instance")
         n_thr = _u32(num_threads, "num_threads")
-        if n_thr < 1 or n_thr > 1024:
-            raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
+        if n_thr < 1 or n_thr > OCELOT_SYNC_MAX_THREADS:
+            raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
         native = self._native
         if native is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
@@ -1642,205 +1680,110 @@ class SyncEncoder:
         if st != 0:
             raise OcelotError(st)
 
-    def ingest_batch_mt(self, keys, num_threads: int = 4) -> None:
+    def ingest_batch_mt(self, keys, num_threads: int) -> None:
         n_thr = _u32(num_threads, "num_threads")
-        if n_thr < 1 or n_thr > 1024:
-            raise OcelotError(_ffi.OCELOT_INVALID_SIZE)
-        native = self._native
-        if native is None:
-            raise OcelotError(_ffi.OCELOT_BAD_STATE)
-        retries = 0
-        while True:
-            scratch = self._mt_scratch
-            st = _py_mt.sync_enc_ingest_batch_mt_fast(
-                _FN_SYNC_ENC_INGEST_ST,
-                _FN_SYNC_ENC_INGEST_MT,
-                _FN_SYNC_ENC_MT_BYTES,
-                native,
-                keys,
-                n_thr,
-                scratch._native if scratch is not None else None,
-                1,
-            )
-            if st >= 0:
-                if st != 0:
-                    raise OcelotError(st)
-                return
-            if retries >= 4:
-                raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL)
-            retries += 1
-            self.reserve_mt_scratch(-st)
-
-    def merge_partial(self, src: "SyncEncoder") -> None:
-        if not isinstance(src, SyncEncoder):
-            raise TypeError("src must be a SyncEncoder instance")
-        if src is self:
+        if n_thr < 1 or n_thr > OCELOT_SYNC_MAX_THREADS:
             raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
-        n_dst = self._native
-        n_src = src._native
-        if n_dst is None or n_src is None:
-            raise OcelotError(_ffi.OCELOT_BAD_STATE)
-        first, second = (n_dst, n_src) if n_dst.addr < n_src.addr else (n_src, n_dst)
-        with first:
-            with second:
-                self._ensure_open_locked()
-                src._ensure_open_locked()
-                if not n_dst.begin_mutation():
-                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
-                try:
-                    _check(_ffi.lib.ocelot_sync_encoder_merge_partial(self._handle, src._handle))
-                finally:
-                    n_dst.end_mutation()
-
-    def emit_flight1(self, tier_hint: int = OCELOT_SYNC_TIER_AUTO) -> bytes:
-        th = _u32(tier_hint, "tier_hint")
         native = self._native
         if native is None:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
-        with native:
-            self._ensure_open_locked()
-            buf = (ctypes.c_uint8 * max(self._frame_bound, 1))()
-            written = ctypes.c_size_t(0)
-            if not native.begin_mutation():
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            try:
-                _check(
-                    _ffi.lib.ocelot_sync_encoder_emit_flight1(
-                        self._handle, th, buf, self._frame_bound, ctypes.byref(written)
-                    )
-                )
-            finally:
-                native.end_mutation()
-            return _slice_c_u8_array(buf, int(written.value))
-
-    def respond(self, req_frame) -> bytes:
-        req_bytes = bytes(memoryview(req_frame))
-        native = self._native
-        if native is None:
-            raise OcelotError(_ffi.OCELOT_BAD_STATE)
-        with native:
-            self._ensure_open_locked()
-            req_buf = (ctypes.c_uint8 * max(len(req_bytes), 1)).from_buffer_copy(req_bytes or b"\x00")
-            out_buf = (ctypes.c_uint8 * max(self._frame_bound, 1))()
-            written = ctypes.c_size_t(0)
-            if not native.begin_mutation():
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            try:
-                _check(
-                    _ffi.lib.ocelot_sync_encoder_respond(
-                        self._handle,
-                        req_buf,
-                        len(req_bytes),
-                        out_buf,
-                        self._frame_bound,
-                        ctypes.byref(written),
-                    )
-                )
-            finally:
-                native.end_mutation()
-            return _slice_c_u8_array(out_buf, int(written.value))
-
-
-def _snapshot_sync_lookup_candidate_bytes(item: object) -> Optional[bytes]:
-    """Snapshot a Sync LOOKUP32 lookup candidate into an exact `bytes` object.
-
-    Separates user-defined `__bytes__` / `__buffer__` hook invocation (whose explicitly
-    raised exceptions propagate unchanged by object identity) from post-hook conversion
-    validation and buffer acquisition (where malformed return values such as `__bytes__`
-    returning `bytearray(self)` or `__buffer__` returning a released `memoryview` return
-    `None` -> `OCELOT_BAD_STATE`, R8-P2-04 & R9-P2-03).
-    """
-    cls = type(item)
-    if cls is bytes:
-        return item  # type: ignore[return-value]
-    if cls is bytearray:
-        return bytes(item)  # type: ignore[arg-type]
-    if cls is memoryview:
-        try:
-            return item.tobytes()  # type: ignore[attr-defined]
-        except (BufferError, TypeError, ValueError):
-            return None
-    if not issubclass(cls, (bytes, bytearray, memoryview)):
-        return None
-
-    raw_bytes_attr = None
-    for base in cls.__mro__:
-        if "__bytes__" in base.__dict__:
-            raw_bytes_attr = base.__dict__["__bytes__"]
-            break
-    if raw_bytes_attr is bytes.__bytes__:
-        return bytes.__bytes__(item)  # type: ignore[arg-type]
-    if raw_bytes_attr is not None:
-        bound_bytes = (
-            raw_bytes_attr.__get__(item, cls)
-            if hasattr(raw_bytes_attr, "__get__")
-            else raw_bytes_attr
+        ms = self._mt_scratch
+        st = _py_mt.sync_enc_ingest_batch_mt_fast(
+            _FN_SYNC_ENC_INGEST_ST,
+            _FN_SYNC_ENC_INGEST_MT,
+            _FN_SYNC_ENC_MT_BYTES,
+            native,
+            keys,
+            n_thr,
+            None if ms is None else ms._native,
+            1,
         )
-        if not callable(bound_bytes):
-            return None
-        try:
-            res = bound_bytes()
-        except TypeError as exc:
-            tb = exc.__traceback__
-            if tb is not None and tb.tb_next is not None:
-                raise
-            return None
-        if type(res) is bytes:
-            return res
-        if not issubclass(type(res), bytes):
-            return None
-        return bytes.__bytes__(res)
+        if st == 0:
+            return
+        if st > 0:
+            raise OcelotError(st)
+        need_thr = int(-st)
+        self.reserve_mt_scratch(max(n_thr, need_thr))
+        ms2 = self._mt_scratch
+        st2 = _py_mt.sync_enc_ingest_batch_mt_fast(
+            _FN_SYNC_ENC_INGEST_ST,
+            _FN_SYNC_ENC_INGEST_MT,
+            _FN_SYNC_ENC_MT_BYTES,
+            native,
+            keys,
+            n_thr,
+            None if ms2 is None else ms2._native,
+            0,
+        )
+        if st2 != 0:
+            raise OcelotError(st2)
 
-    try:
-        mv = memoryview(item)
-    except (BufferError, TypeError, ValueError) as exc:
-        tb = exc.__traceback__
-        if tb is not None and tb.tb_next is not None:
-            raise
-        return None
+    def merge_partial(self, other: "SyncEncoder") -> None:
+        if not isinstance(other, SyncEncoder):
+            raise TypeError("other must be a SyncEncoder instance")
+        if self is other:
+            raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
+        dst_nat = self._native
+        src_nat = other._native
+        if dst_nat is None or src_nat is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        st = _py_mt.sync_enc_merge_partial_fast(_FN_SYNC_ENC_MERGE, dst_nat, src_nat)
+        if st != 0:
+            raise OcelotError(st)
 
-    try:
-        try:
-            data = mv.tobytes()
-        except (BufferError, TypeError, ValueError):
-            return None
-    finally:
-        try:
-            mv.release()
-        except (BufferError, TypeError, ValueError) as exc:
-            tb = exc.__traceback__
-            if tb is not None and tb.tb_next is not None:
-                raise
-    return data
+    def emit_frame_into(self, frame_buffer) -> int:
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        res = _py_mt.sync_enc_emit_frame_into_fast(_FN_SYNC_ENC_EMIT, native, frame_buffer)
+        if res < 0:
+            raise OcelotError(-int(res))
+        return int(res)
+
+    def emit_frame(self) -> bytes:
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        with native:
+            self._ensure_open_locked()
+            cap = max(self._frame_bound, OCELOT_SYNC_WIRE_HEADER_BYTES)
+            buf = bytearray(cap)
+            n = self.emit_frame_into(buf)
+            return bytes(memoryview(buf)[:n])
 
 
 class SyncDecoder:
+    """One-way rateless receiver (`OCSY` 1.0) owning a 64-byte-aligned native workspace."""
+
     def __init__(self, config: SyncConfig) -> None:
         self._native = None
-        self._arena: Optional[ctypes.c_void_p] = None
-        self._handle: Optional[ctypes.c_void_p] = None
-        self._handle_addr: int = 0
-        self._ws_bytes: int = 0
+        self._arena = None
+        self._handle = None
+        self._handle_addr = 0
         self._cfg: Optional[_FrozenSyncConfig] = None
-        self._lookup_fn: Optional[Callable[[int], Sequence[bytes]]] = None
-        self._lookup_exc: Optional[BaseException] = None
-        self._poisoned_dereg: bool = False
-        self._retained_dereg_cb = None
+        self._mt_scratch: Optional[SyncMtScratch] = None
+        self._ws_bytes = 0
+        self._mt_unit_bytes = 0
 
         frozen = config._freeze()
         raw = frozen.to_c()
         ws = ctypes.c_size_t(0)
+        mt_u = ctypes.c_size_t(0)
         _check(_ffi.lib.ocelot_sync_decoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
+        _check(_ffi.lib.ocelot_sync_decoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_u)))
+
         self._ws_bytes = int(ws.value)
+        self._mt_unit_bytes = int(mt_u.value)
+
         native = _py_mt.NativeArena(self._ws_bytes, workspace_alignment())
         self._native = native
-        arena_ptr = ctypes.c_void_p(native.addr)
+        arena_ptr = ctypes.c_void_p(int(native.raw_addr))
         self._arena = arena_ptr
         handle = ctypes.c_void_p(0)
         try:
             _check(_ffi.lib.ocelot_sync_decoder_init(ctypes.byref(raw), arena_ptr, self._ws_bytes, ctypes.byref(handle)))
             handle_addr = int(handle.value)
-            native.set_state(handle_addr, frozen.key_bytes, self._ws_bytes)
+            native.set_state(handle_addr, frozen.key_bytes, self._mt_unit_bytes)
             native.set_sync_config(memoryview(raw).cast("B"))
             self._handle = handle
             self._handle_addr = handle_addr
@@ -1861,28 +1804,23 @@ class SyncDecoder:
     def __reduce_ex__(self, _protocol):
         raise TypeError("SyncDecoder cannot be pickled")
 
-    def _reject_if_busy_nonblocking(self):
-        native = getattr(self, "_native", None)
-        if native is None or native.sync_busy or getattr(self, "_poisoned_dereg", False):
-            raise OcelotError(_ffi.OCELOT_BAD_STATE)
-        return native
-
     def close(self) -> None:
         native = getattr(self, "_native", None)
         if native is None:
             return
-        if native.sync_busy:
-            raise OcelotError(_ffi.OCELOT_BAD_STATE)
         try:
             native.close()
         finally:
             if native.is_closed:
-                self._arena = None
-                self._handle = None
-                self._handle_addr = 0
-                self._lookup_fn = None
-                self._lookup_exc = None
-                self._retained_dereg_cb = None
+                ms = getattr(self, "_mt_scratch", None)
+                self._mt_scratch = None
+                try:
+                    if ms is not None:
+                        ms.close()
+                finally:
+                    self._arena = None
+                    self._handle = None
+                    self._handle_addr = 0
 
     def __enter__(self) -> "SyncDecoder":
         return self
@@ -1891,21 +1829,22 @@ class SyncDecoder:
         self.close()
 
     def __del__(self) -> None:
+        ms = getattr(self, "_mt_scratch", None)
+        self._mt_scratch = None
+        if ms is not None:
+            ms_nat = getattr(ms, "_native", None)
+            if ms_nat is not None:
+                ms_nat.finalize()
         native = getattr(self, "_native", None)
         if native is not None:
             native.finalize()
-            if native.is_closed:
-                self._retained_dereg_cb = None
         self._arena = None
         self._handle = None
         self._handle_addr = 0
-        self._lookup_fn = None
 
     def _ensure_open_locked(self) -> _FrozenSyncConfig:
         if (
             self._native is None
-            or self._native.sync_busy
-            or self._poisoned_dereg
             or not self._native.is_open
             or self._handle is None
             or self._handle_addr == 0
@@ -1914,27 +1853,50 @@ class SyncDecoder:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
         return self._cfg
 
-    def set_lookup(self, lookup_fn: Optional[Callable[[int], Sequence[bytes]]]) -> None:
-        if lookup_fn is not None and not callable(lookup_fn):
-            raise TypeError("lookup_fn must be callable or None")
-        native = self._reject_if_busy_nonblocking()
+    def _exact_mt_scratch_bytes_locked(self, cfg: _FrozenSyncConfig, n_thr: int) -> int:
+        raw = cfg.to_c()
+        out = ctypes.c_size_t(0)
+        _check(_ffi.lib.ocelot_sync_decoder_mt_scratch_bytes(ctypes.byref(raw), n_thr, ctypes.byref(out)))
+        return int(out.value)
+
+    def reserve_mt_scratch(self, max_threads: int) -> None:
+        n_thr = _u32(max_threads, "max_threads")
+        if n_thr < 1 or n_thr > OCELOT_SYNC_MAX_THREADS:
+            raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
             cfg = self._ensure_open_locked()
-            if cfg.profile != SyncProfile.LOOKUP32:
-                raise OcelotError(_ffi.OCELOT_UNSUPPORTED_PROFILE)
             if not native.begin_mutation():
                 raise OcelotError(_ffi.OCELOT_BAD_STATE)
+            new_ms = None
+            published = False
             try:
-                _check(_ffi.lib.ocelot_sync_decoder_set_lookup(self._handle, _ffi.NULL_SYNC_LOOKUP_FN, None))
-                self._lookup_fn = lookup_fn
+                need = self._exact_mt_scratch_bytes_locked(cfg, n_thr)
+                ms = self._mt_scratch
+                if ms is not None and ms.byte_len >= need and ms.max_threads >= n_thr:
+                    return
+                new_ms = SyncMtScratch.for_decoder(cfg.to_sync_config(), n_thr)
+                if self._ensure_open_locked() is not cfg:
+                    raise OcelotError(_ffi.OCELOT_BAD_STATE)
+                cur_ms = self._mt_scratch
+                if cur_ms is not None and cur_ms.byte_len >= need and cur_ms.max_threads >= n_thr:
+                    return
+                self._mt_scratch = new_ms
+                published = True
+                if cur_ms is not None:
+                    cur_ms.close()
             finally:
+                if not published and new_ms is not None:
+                    new_ms.close()
                 native.end_mutation()
 
     def reset(self, config: Optional[SyncConfig] = None) -> None:
-        native = self._reject_if_busy_nonblocking()
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
-            if native.sync_busy or self._poisoned_dereg:
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
             rst_epoch = 0
             committed = False
             try:
@@ -1951,18 +1913,22 @@ class SyncDecoder:
                 if config is None:
                     raw_arg = None
                     frozen = self._cfg
+                    new_mt_u = self._mt_unit_bytes
                     raw_addr = 0
                 else:
                     frozen = config._freeze()
                     raw = frozen.to_c()
                     ws = ctypes.c_size_t(0)
+                    mt_u = ctypes.c_size_t(0)
                     _check(_ffi.lib.ocelot_sync_decoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
+                    _check(_ffi.lib.ocelot_sync_decoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_u)))
                     if reinit:
                         raw_addr = native.raw_addr
                         if raw_addr == 0 or int(ws.value) > self._ws_bytes:
                             raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
                     else:
                         raw_addr = 0
+                    new_mt_u = int(mt_u.value)
                     raw_arg = memoryview(raw).cast("B")
 
                 st, new_handle_addr, exec_epoch = native.exec_sync_reset(
@@ -1971,7 +1937,7 @@ class SyncDecoder:
                     _FN_SYNC_DEC_INIT if reinit else _FN_SYNC_DEC_RESET,
                     raw_arg,
                     frozen.key_bytes if frozen is not None else 0,
-                    self._ws_bytes,
+                    new_mt_u,
                 )
                 if exec_epoch != 0:
                     rst_epoch = exec_epoch
@@ -1982,8 +1948,7 @@ class SyncDecoder:
                     self._handle = ctypes.c_void_p(new_handle_addr)
                     self._handle_addr = int(new_handle_addr)
                 self._cfg = frozen
-                self._lookup_fn = None
-                self._lookup_exc = None
+                self._mt_unit_bytes = new_mt_u
                 if not native.commit_reset(rst_epoch):
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 committed = True
@@ -1992,192 +1957,216 @@ class SyncDecoder:
                     try:
                         if native.abort_reset(rst_epoch):
                             self._cfg = None
-                            self._lookup_fn = None
-                            self._lookup_exc = None
                     finally:
                         native.release_reset(rst_epoch)
 
     def ingest_local_batch(self, keys) -> None:
-        native = self._reject_if_busy_nonblocking()
-        st = _py_mt.sync_dec_ingest_local_batch_fast(_FN_SYNC_DEC_INGEST_LOCAL, native, keys)
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        st = _py_mt.sync_dec_ingest_local_batch_fast(_FN_SYNC_DEC_INGEST_LOCAL_ST, native, keys)
         if st != 0:
             raise OcelotError(st)
 
-    def process_frame(self, remote_frame) -> Optional[bytes]:
-        """Processes an `OCSY` frame.
-
-        Returns `None` when reconciliation succeeds (`OCELOT_OK`), or the `16 B`
-        `OCSR` feedback request `bytes` when a second flight is required (`OCELOT_NEED_MORE`).
-        """
-        native = self._reject_if_busy_nonblocking()
-        frm_bytes = bytes(memoryview(remote_frame))
-        with native:
-            cfg = self._ensure_open_locked()
-            frm_buf = (ctypes.c_uint8 * max(len(frm_bytes), 1)).from_buffer_copy(frm_bytes or b"\x00")
-            req_buf = (ctypes.c_uint8 * 64)()
-            req_written = ctypes.c_size_t(0)
-            self._lookup_exc = None
-            lookup_bad_cand = False
-            active_fn = self._lookup_fn
-            c_cb = None
-            reg_attempted = False
-            dereg_st = _ffi.OCELOT_OK
-            if not native.begin_mutation():
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            try:
-                native.set_sync_busy(True)
-                try:
-                    if active_fn is not None and cfg.profile == SyncProfile.LOOKUP32:
-                        def _trampoline(_ctx, h0_u64, out_keys32, max_matches) -> int:
-                            nonlocal lookup_bad_cand
-                            if self._lookup_exc is not None or lookup_bad_cand:
-                                return _ffi.OCELOT_SYNC_LOOKUP_ERROR
-                            target_h0 = int(h0_u64)
-                            cap = int(max_matches)
-                            base_addr = int(out_keys32) if out_keys32 else 0
-                            try:
-                                matches = active_fn(target_h0)
-                                if matches is None or not base_addr or cap <= 0:
-                                    return 0
-                                limit = min(cap, 8)
-                                it = iter(matches)
-                                validated = []
-                                while len(validated) < limit:
-                                    try:
-                                        item = next(it)
-                                    except StopIteration:
-                                        break
-                                    b = _snapshot_sync_lookup_candidate_bytes(item)
-                                    if b is None:
-                                        ctypes.memset(base_addr, 0, cap * 32)
-                                        lookup_bad_cand = True
-                                        return _ffi.OCELOT_SYNC_LOOKUP_ERROR
-                                    if len(b) != 32 or int.from_bytes(b[:8], "little") != target_h0 or b in validated:
-                                        ctypes.memset(base_addr, 0, cap * 32)
-                                        lookup_bad_cand = True
-                                        return _ffi.OCELOT_SYNC_LOOKUP_ERROR
-                                    validated.append(b)
-                            except BaseException as exc:
-                                if base_addr and cap > 0:
-                                    ctypes.memset(base_addr, 0, cap * 32)
-                                self._lookup_exc = exc
-                                return _ffi.OCELOT_SYNC_LOOKUP_ERROR
-                            ctypes.memset(base_addr, 0, cap * 32)
-                            for idx_b, rec in enumerate(validated):
-                                ctypes.memmove(base_addr + idx_b * 32, rec, 32)
-                            return len(validated)
-
-                        c_cb = _ffi.SYNC_LOOKUP_FN_TYPE(_trampoline)
-                        self._retained_dereg_cb = c_cb
-                        reg_attempted = True
-                        _check(_ffi.lib.ocelot_sync_decoder_set_lookup(self._handle, c_cb, None))
-
-                    st = _ffi.lib.ocelot_sync_decoder_process_frame(
-                        self._handle,
-                        frm_buf,
-                        len(frm_bytes),
-                        req_buf,
-                        64,
-                        ctypes.byref(req_written),
-                    )
-                finally:
-                    try:
-                        if reg_attempted:
-                            dereg_st = _ffi.OCELOT_BAD_STATE
-                            try:
-                                dereg_st = _ffi.lib.ocelot_sync_decoder_set_lookup(
-                                    self._handle, _ffi.NULL_SYNC_LOOKUP_FN, None
-                                )
-                            finally:
-                                if dereg_st == _ffi.OCELOT_OK:
-                                    self._retained_dereg_cb = None
-                                else:
-                                    self._poisoned_dereg = True
-                                    self._retained_dereg_cb = c_cb
-                                    native.set_poisoned(True)
-                        else:
-                            self._retained_dereg_cb = None
-                    finally:
-                        native.set_sync_busy(False)
-            finally:
-                native.end_mutation()
-
-            if self._lookup_exc is not None:
-                exc = self._lookup_exc
-                self._lookup_exc = None
-                raise exc
-            if dereg_st != _ffi.OCELOT_OK:
-                raise OcelotError(dereg_st)
-            if lookup_bad_cand:
-                raise OcelotError(_ffi.OCELOT_BAD_STATE)
-            if st == _ffi.OCELOT_OK:
-                return None
-            if st == _ffi.OCELOT_NEED_MORE:
-                return _slice_c_u8_array(req_buf, int(req_written.value))
+    def ingest_local_batch_mt_with_scratch(self, keys, num_threads: int, scratch: SyncMtScratch) -> None:
+        if not isinstance(scratch, SyncMtScratch):
+            raise TypeError("scratch must be a SyncMtScratch instance")
+        n_thr = _u32(num_threads, "num_threads")
+        if n_thr < 1 or n_thr > OCELOT_SYNC_MAX_THREADS:
+            raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        st = _py_mt.sync_dec_ingest_local_batch_mt_fast(
+            _FN_SYNC_DEC_INGEST_LOCAL_ST,
+            _FN_SYNC_DEC_INGEST_LOCAL_MT,
+            _FN_SYNC_DEC_MT_BYTES,
+            native,
+            keys,
+            n_thr,
+            scratch._native,
+            0,
+        )
+        if st != 0:
             raise OcelotError(st)
 
-    def diff_counts(self) -> Tuple[int, int]:
-        native = self._reject_if_busy_nonblocking()
-        with native:
-            self._ensure_open_locked()
-            n_rem = ctypes.c_size_t(0)
-            n_loc = ctypes.c_size_t(0)
-            _check(_ffi.lib.ocelot_sync_decoder_diff_counts(self._handle, ctypes.byref(n_rem), ctypes.byref(n_loc)))
-            return int(n_rem.value), int(n_loc.value)
+    def ingest_local_batch_mt(self, keys, num_threads: int) -> None:
+        n_thr = _u32(num_threads, "num_threads")
+        if n_thr < 1 or n_thr > OCELOT_SYNC_MAX_THREADS:
+            raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        ms = self._mt_scratch
+        st = _py_mt.sync_dec_ingest_local_batch_mt_fast(
+            _FN_SYNC_DEC_INGEST_LOCAL_ST,
+            _FN_SYNC_DEC_INGEST_LOCAL_MT,
+            _FN_SYNC_DEC_MT_BYTES,
+            native,
+            keys,
+            n_thr,
+            None if ms is None else ms._native,
+            1,
+        )
+        if st == 0:
+            return
+        if st > 0:
+            raise OcelotError(st)
+        need_thr = int(-st)
+        self.reserve_mt_scratch(max(n_thr, need_thr))
+        ms2 = self._mt_scratch
+        st2 = _py_mt.sync_dec_ingest_local_batch_mt_fast(
+            _FN_SYNC_DEC_INGEST_LOCAL_ST,
+            _FN_SYNC_DEC_INGEST_LOCAL_MT,
+            _FN_SYNC_DEC_MT_BYTES,
+            native,
+            keys,
+            n_thr,
+            None if ms2 is None else ms2._native,
+            0,
+        )
+        if st2 != 0:
+            raise OcelotError(st2)
+
+    def ingest_frame(self, frame) -> None:
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        st = _py_mt.sync_dec_ingest_frame_fast(_FN_SYNC_DEC_INGEST_FRAME, native, frame)
+        if st != 0:
+            raise OcelotError(st)
+
+    @staticmethod
+    def _translate_decode_status(st: int) -> DecodeProgress:
+        if st == _ffi.OCELOT_OK:
+            return DecodeProgress.SOLVED
+        if st == _ffi.OCELOT_NEED_MORE:
+            return DecodeProgress.NEED_MORE
+        raise OcelotError(st)
+
+    def decode(self, sorted_local=None) -> DecodeProgress:
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        st = _py_mt.sync_dec_decode_fast(_FN_SYNC_DEC_DECODE_ST, native, sorted_local)
+        return self._translate_decode_status(int(st))
+
+    def decode_mt_with_scratch(
+        self,
+        num_threads: int,
+        scratch: SyncMtScratch,
+        sorted_local=None,
+    ) -> DecodeProgress:
+        if not isinstance(scratch, SyncMtScratch):
+            raise TypeError("scratch must be a SyncMtScratch instance")
+        n_thr = _u32(num_threads, "num_threads")
+        if n_thr < 1 or n_thr > OCELOT_SYNC_MAX_THREADS:
+            raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        st = _py_mt.sync_dec_decode_mt_fast(
+            _FN_SYNC_DEC_DECODE_ST,
+            _FN_SYNC_DEC_DECODE_MT,
+            _FN_SYNC_DEC_MT_BYTES,
+            native,
+            sorted_local,
+            n_thr,
+            scratch._native,
+            0,
+        )
+        return self._translate_decode_status(int(st))
+
+    def decode_mt(self, num_threads: int, sorted_local=None) -> DecodeProgress:
+        n_thr = _u32(num_threads, "num_threads")
+        if n_thr < 1 or n_thr > OCELOT_SYNC_MAX_THREADS:
+            raise OcelotError(_ffi.OCELOT_INVALID_INPUT)
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        ms = self._mt_scratch
+        st = _py_mt.sync_dec_decode_mt_fast(
+            _FN_SYNC_DEC_DECODE_ST,
+            _FN_SYNC_DEC_DECODE_MT,
+            _FN_SYNC_DEC_MT_BYTES,
+            native,
+            sorted_local,
+            n_thr,
+            None if ms is None else ms._native,
+            1,
+        )
+        if st >= 0:
+            return self._translate_decode_status(int(st))
+        need_thr = int(-st - 1000)
+        self.reserve_mt_scratch(max(n_thr, need_thr))
+        ms2 = self._mt_scratch
+        st2 = _py_mt.sync_dec_decode_mt_fast(
+            _FN_SYNC_DEC_DECODE_ST,
+            _FN_SYNC_DEC_DECODE_MT,
+            _FN_SYNC_DEC_MT_BYTES,
+            native,
+            sorted_local,
+            n_thr,
+            None if ms2 is None else ms2._native,
+            0,
+        )
+        return self._translate_decode_status(int(st2))
+
+    def diff_counts(self) -> tuple[int, int]:
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        st, rem, loc = _py_mt.sync_dec_diff_counts_fast(_FN_SYNC_DEC_DIFF_COUNTS, native)
+        if st != 0:
+            raise OcelotError(int(st))
+        return int(rem), int(loc)
+
+    def extract_diff_into(self, remote_buffer, local_buffer) -> None:
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        st = _py_mt.sync_dec_extract_diff_into_fast(
+            _FN_SYNC_DEC_DIFF_COUNTS,
+            _FN_SYNC_DEC_EXTRACT_DIFF,
+            native,
+            remote_buffer,
+            local_buffer,
+        )
+        if st != 0:
+            raise OcelotError(int(st))
 
     def extract_diff(self) -> ReconcileDiff:
-        native = self._reject_if_busy_nonblocking()
+        native = self._native
+        if native is None:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
         with native:
             cfg = self._ensure_open_locked()
-            n_rem = ctypes.c_size_t(0)
-            n_loc = ctypes.c_size_t(0)
-            _check(_ffi.lib.ocelot_sync_decoder_diff_counts(self._handle, ctypes.byref(n_rem), ctypes.byref(n_loc)))
+            rem_n, loc_n = self.diff_counts()
             kb = cfg.key_bytes
-            rem_count = int(n_rem.value)
-            loc_count = int(n_loc.value)
-            rem_bytes = _size_mul(rem_count, kb, "only_remote_bytes")
-            loc_bytes = _size_mul(loc_count, kb, "only_local_bytes")
-            rem_buf = (ctypes.c_uint8 * max(rem_bytes, 1))()
-            loc_buf = (ctypes.c_uint8 * max(loc_bytes, 1))()
-            _check(
-                _ffi.lib.ocelot_sync_decoder_extract_diff(
-                    self._handle,
-                    rem_buf if rem_bytes else None,
-                    rem_count,
-                    loc_buf if loc_bytes else None,
-                    loc_count,
-                )
-            )
+            rem_buf = bytearray(rem_n * kb)
+            loc_buf = bytearray(loc_n * kb)
+            self.extract_diff_into(rem_buf, loc_buf)
             return ReconcileDiff(
-                only_remote=_slice_c_u8_array(rem_buf, rem_bytes),
-                only_local=_slice_c_u8_array(loc_buf, loc_bytes),
                 key_bytes=kb,
+                only_remote=bytes(rem_buf),
+                only_local=bytes(loc_buf),
             )
 
 
 __all__ = [
     "OCELOT_API_VERSION",
     "OCELOT_SYNC_WIRE_MAGIC",
-    "OCELOT_SYNC_WIRE_REQ_MAGIC",
     "OCELOT_SYNC_WIRE_HEADER_BYTES",
-    "OCELOT_SYNC_WIRE_REQ16_BYTES",
-    "OCELOT_SYNC_WIRE_REQ32_BYTES",
-    "OCELOT_SYNC_MAX_DIFF_SMALL",
-    "OCELOT_SYNC_MAX_DIFF_10K",
-    "OCELOT_SYNC_TIER_AUTO",
-    "OCELOT_SYNC_LOOKUP_ERROR",
-    "OCELOT_SYNC_FLAG_JR_IRS",
-    "OCELOT_SYNC_FLAG_TWO_FLIGHT",
-    "OCELOT_SYNC_FLIGHT_MASK",
-    "OCELOT_SYNC_FLIGHT_1RTT",
-    "OCELOT_SYNC_FLIGHT_1",
-    "OCELOT_SYNC_FLIGHT_2",
-    "OCELOT_SYNC_FLIGHT_STAGE_B",
-    "OCELOT_SYNC_WIRE_FLAG_MODE_10K",
-    "OCELOT_SYNC_WIRE_FLAG_JR_IRS",
-    "OCELOT_SYNC_WIRE_FLAG_PS24_ONLY",
-    "OCELOT_SYNC_WIRE_FLAG_ANCHOR_ONLY",
-    "EXPORTS_59",
+    "OCELOT_SYNC_DEFAULT_MTU_BYTES",
+    "OCELOT_SYNC_MIN_MTU_BYTES",
+    "OCELOT_SYNC_MAX_MTU_BYTES",
+    "OCELOT_SYNC_MAX_THREADS",
+    "OCELOT_SYNC_PROFILE_GOLD",
+    "OCELOT_SYNC_FLAG_G24",
+    "OCELOT_SYNC_FLAG_BORROW_SORTED",
+    "OCELOT_SYNC_WIRE_STATELESS",
+    "OCELOT_SYNC_WIRE_G24",
+    "EXPORTS_61",
     "SyncProfile",
     "SyncConfig",
     "SyncWireHeader",

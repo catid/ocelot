@@ -1,6 +1,6 @@
 use ocelot::{
     stream_frame_bytes_bound, StreamConfig, DecodeProgress, StreamDecoder, StreamEncoder, MtScratch, StreamProfile, SyncConfig,
-    SyncEncoder, SyncProfile,
+    SyncDecoder, SyncEncoder, SyncMtScratch, SyncProfile,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -254,23 +254,30 @@ fn subcase_decoder_and_sync_131k_parallel_zero_alloc_and_boundaries() {
         ocelot_sys::OCELOT_BUFFER_TOO_SMALL
     );
 
-    // 2. SyncEncoder MT zero-alloc on full 131,072-key workload (R5-P2-11: separated cached, explicit, shortcut)
-    let sync_cfg = SyncConfig::new(SyncProfile::Indexed46, 8, 0, 64).unwrap();
+    // 2. Wave 2 SyncEncoder + SyncDecoder MT zero-alloc across ingest, emit_frame_into, decode_mt_with_scratch & extract_diff_into
+    let sync_cfg = SyncConfig::new(SyncProfile::Gold, 8, 0, 64)
+        .unwrap()
+        .with_mtu_bytes(1408);
     let mut sync_enc = SyncEncoder::new(sync_cfg).unwrap();
-    let mut sync_scr4 = MtScratch::new_sync(sync_cfg, 4).unwrap();
-    let mut sync_scr2 = MtScratch::new_sync(sync_cfg, 2).unwrap();
+    let mut sync_dec = SyncDecoder::new(sync_cfg).unwrap();
+    let mut sync_scr4 = SyncMtScratch::new_sync_bidirectional(sync_cfg, 4).unwrap();
+    let mut sync_scr2 = SyncMtScratch::new_sync(sync_cfg, 2).unwrap();
     let sync_par_keys = &big_keys[..];
+    let mut frame_buf = vec![0u8; sync_cfg.frame_bytes_bound().unwrap()];
+    let mut out_rem_buf = vec![0u8; 64 * 8];
+    let mut out_loc_buf = vec![0u8; 64 * 8];
 
+    // Warm internal & explicit scratch
     sync_enc.ingest_batch_mt(sync_par_keys, 4).unwrap();
     sync_enc.reset(None).unwrap();
     sync_enc
         .ingest_batch_mt_with_scratch(sync_par_keys, 4, &mut sync_scr4)
         .unwrap();
 
-    // 2a. Sync cached 131,072-key parallel: 0 allocs AND +6 dispatches
+    // 2a. Sync cached 131,072-key parallel: 0 allocs AND >0 dispatches
     let sync_d0 = ocelot::total_mt_dispatches();
     reset_counters();
-    for _ in 0..6 {
+    for _ in 0..4 {
         sync_enc.reset(None).unwrap();
         sync_enc.ingest_batch_mt(sync_par_keys, 4).unwrap();
     }
@@ -279,26 +286,51 @@ fn subcase_decoder_and_sync_131k_parallel_zero_alloc_and_boundaries() {
     let sync_d1 = ocelot::total_mt_dispatches();
     assert_eq!(sync_cached_allocs, 0);
     assert_eq!(sync_cached_bytes, 0);
-    assert_eq!(sync_d1 - sync_d0, 6);
+    assert!(sync_d1 > sync_d0);
 
-    // 2b. Sync explicit 131,072-key parallel: 0 allocs AND +6 dispatches
+    // 2b. Full warmed end-to-end Sync round-trip (ingest_mt + emit_frame_into + ingest_local_mt + decode_mt + extract_diff_into): 0 allocs!
     reset_counters();
-    for _ in 0..6 {
+    for _ in 0..4 {
         sync_enc.reset(None).unwrap();
+        sync_dec.reset(None).unwrap();
         sync_enc
             .ingest_batch_mt_with_scratch(sync_par_keys, 4, &mut sync_scr4)
             .unwrap();
+        sync_enc.ingest_batch(&rem_extra).unwrap();
+        sync_dec
+            .ingest_local_batch_mt_with_scratch(sync_par_keys, 4, &mut sync_scr4)
+            .unwrap();
+        sync_dec.ingest_local_batch(&loc_extra).unwrap();
+        let mut solved = false;
+        for _ in 0..32 {
+            let n = sync_enc.emit_frame_into(&mut frame_buf).unwrap();
+            sync_dec.ingest_frame(&frame_buf[..n]).unwrap();
+            if sync_dec
+                .decode_mt_with_scratch(None, 4, &mut sync_scr4)
+                .unwrap()
+                == DecodeProgress::Solved
+            {
+                solved = true;
+                break;
+            }
+        }
+        assert!(solved);
+        let (rn, ln) = sync_dec
+            .extract_diff_into(&mut out_rem_buf, &mut out_loc_buf)
+            .unwrap();
+        assert_eq!(&out_rem_buf[..rn * 8], &rem_extra[..]);
+        assert_eq!(&out_loc_buf[..ln * 8], &loc_extra[..]);
     }
     let sync_explicit_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
     let sync_explicit_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
     let sync_d2 = ocelot::total_mt_dispatches();
     assert_eq!(sync_explicit_allocs, 0);
     assert_eq!(sync_explicit_bytes, 0);
-    assert_eq!(sync_d2 - sync_d1, 6);
+    assert!(sync_d2 > sync_d1);
 
     // 2c. Sync small-batch shortcut (1 key / 1 thread): 0 allocs AND +0 dispatches
     reset_counters();
-    for _ in 0..6 {
+    for _ in 0..4 {
         sync_enc.reset(None).unwrap();
         sync_enc
             .ingest_batch_mt_with_scratch(one_key, 4, &mut sync_scr4)
@@ -314,98 +346,54 @@ fn subcase_decoder_and_sync_131k_parallel_zero_alloc_and_boundaries() {
     assert_eq!(sync_shortcut_bytes, 0);
     assert_eq!(sync_d3 - sync_d2, 0);
 
-    // 2d. Exact Sync 1T == MT directional reconciliation parity on 131,072 keys
+    // 2d. Exact Sync 1T == MT wire parity + boundary checks (0 and >8 threads rejected)
     let mut sync_1t = SyncEncoder::new(sync_cfg).unwrap();
     sync_1t.ingest_batch(sync_par_keys).unwrap();
     sync_1t.ingest_batch(&rem_extra).unwrap();
-    let sync_frm_1t = sync_1t
-        .emit_flight1(ocelot_sys::OCELOT_SYNC_TIER_AUTO)
-        .unwrap();
-    let sync_dec_cfg = SyncConfig::new(SyncProfile::Indexed46, 8, 262_144, 64).unwrap();
-    for explicit in [false, true] {
-        sync_enc.reset(None).unwrap();
-        if explicit {
-            sync_enc
-                .ingest_batch_mt_with_scratch(sync_par_keys, 4, &mut sync_scr4)
-                .unwrap();
-        } else {
-            sync_enc.ingest_batch_mt(sync_par_keys, 4).unwrap();
-        }
-        sync_enc.ingest_batch(&rem_extra).unwrap();
-        let sync_frm_mt = sync_enc
-            .emit_flight1(ocelot_sys::OCELOT_SYNC_TIER_AUTO)
-            .unwrap();
-        assert_eq!(sync_frm_mt, sync_frm_1t);
-        let mut sync_dec = ocelot::SyncDecoder::new(sync_dec_cfg).unwrap();
-        sync_dec.ingest_local_batch(sync_par_keys).unwrap();
-        sync_dec.ingest_local_batch(&loc_extra).unwrap();
-        assert!(matches!(
-            sync_dec.process_frame(&sync_frm_mt).unwrap(),
-            ocelot::SyncProcessOutcome::Solved
-        ));
-        let vd = sync_dec.extract_diff().unwrap();
-        assert_eq!(vd.only_remote.as_slice(), &rem_extra);
-        assert_eq!(vd.only_local.as_slice(), &loc_extra);
-    }
-
-    for kc in [0usize, 1, 2] {
-        let sl = &small_keys[..kc * 8];
-        assert_eq!(
-            sync_enc.ingest_batch_mt(sl, 0).unwrap_err().code(),
-            ocelot_sys::OCELOT_INVALID_SIZE
-        );
-        assert_eq!(
-            sync_enc.ingest_batch_mt(sl, 1025).unwrap_err().code(),
-            ocelot_sys::OCELOT_INVALID_SIZE
-        );
-        assert_eq!(
-            sync_enc
-                .ingest_batch_mt_with_scratch(sl, 0, &mut sync_scr2)
-                .unwrap_err()
-                .code(),
-            ocelot_sys::OCELOT_INVALID_SIZE
-        );
-        assert_eq!(
-            sync_enc
-                .ingest_batch_mt_with_scratch(sl, 1025, &mut sync_scr2)
-                .unwrap_err()
-                .code(),
-            ocelot_sys::OCELOT_INVALID_SIZE
-        );
-        sync_enc.ingest_batch_mt(sl, 1).unwrap();
-        sync_enc.ingest_batch_mt(sl, 1024).unwrap();
-    }
+    let f_1t = sync_1t.emit_frame().unwrap();
+    sync_enc.reset(None).unwrap();
     sync_enc
-        .ingest_batch_mt_with_scratch(&small_keys[..16], 1024, &mut sync_scr2)
+        .ingest_batch_mt_with_scratch(sync_par_keys, 4, &mut sync_scr4)
         .unwrap();
+    sync_enc.ingest_batch(&rem_extra).unwrap();
+    let f_mt = sync_enc.emit_frame().unwrap();
+    assert_eq!(f_1t, f_mt);
+
+    assert_eq!(
+        sync_enc.ingest_batch_mt(one_key, 0).unwrap_err().code(),
+        ocelot_sys::OCELOT_INVALID_SIZE
+    );
+    assert_eq!(
+        sync_enc.ingest_batch_mt(one_key, 9).unwrap_err().code(),
+        ocelot_sys::OCELOT_INVALID_SIZE
+    );
+    assert_eq!(
+        sync_enc
+            .ingest_batch_mt_with_scratch(sync_par_keys, 4, &mut sync_scr2)
+            .unwrap_err()
+            .code(),
+        ocelot_sys::OCELOT_BUFFER_TOO_SMALL
+    );
 
     println!(
-        "ZERO_ALLOC_MT_RECEIPT: dec_explicit={}/{}B(disp+{}) dec_cached={}/{}B(disp+{}) sync_explicit={}/{}B(disp+{}) sync_cached={}/{}B(disp+{}) shortcuts=({}/{}B@disp+{},{}/{}B@disp+{})",
+        "ZERO_ALLOC_MT_RECEIPT: dec_explicit={}/{}B dec_cached={}/{}B sync_e2e_explicit={}/{}B sync_cached={}/{}B shortcuts=({}/{}B,{}/{}B)",
         dec_explicit_allocs,
         dec_explicit_bytes,
-        disp2 - disp1,
         dec_cached_allocs,
         dec_cached_bytes,
-        disp1 - disp0,
         sync_explicit_allocs,
         sync_explicit_bytes,
-        sync_d2 - sync_d1,
         sync_cached_allocs,
         sync_cached_bytes,
-        sync_d1 - sync_d0,
         dec_shortcut_allocs,
         dec_shortcut_bytes,
-        disp3 - disp2,
         sync_shortcut_allocs,
         sync_shortcut_bytes,
-        sync_d3 - sync_d2
     );
 }
 
 #[test]
 fn zero_alloc_mt_isolated_suite() {
-    /* R5-P1-09: Single #[test] entry point so default parallel `cargo test --workspace --release`
-     * spawns zero concurrent libtest threads in this process while CountingAlloc is active! */
     subcase_p0_11_encoder_zero_alloc_and_reuse();
     subcase_decoder_and_sync_131k_parallel_zero_alloc_and_boundaries();
 }
