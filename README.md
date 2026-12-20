@@ -97,7 +97,9 @@ done:
 }
 ```
 
-> **Production notes:** Reuse one 64-byte-aligned workspace per worker thread for zero hot-path allocations (each compiled function frame stays within `<= 12 KiB` of stack). On untrusted networks, populate `channel_exporter` with 32 secret bytes from your TLS, QUIC, or Noise session and set `exporter_bytes = 32` (the default `0` leaves `channel_exporter` unused; see [`ocelot.h`](include/ocelot.h)) to key session hashes and `VTC` verification against active payload tampering (16-byte streaming continuation headers carry only an unauthenticated 32-bit session tag for demultiplexing, so transport AEAD remains recommended when active header spoofing is in scope).
+> **Production tips:**
+> - **Reuse one workspace per thread:** Allocate a scratch buffer once per worker thread so Ocelot never calls `malloc` while encoding or decoding.
+> - **Untrusted networks:** Run Ocelot over an encrypted transport (TLS, QUIC, or Noise) and pass a `32`-byte session secret via `channel_exporter` (see [`ocelot.h`](include/ocelot.h)) to protect sync hashes and verification against active tampering.
 
 - **[BENCHMARKS.md](BENCHMARKS.md)** — `9980X` 7-stage shootout tables, `ocelot_sync_*` two-flight profiles, parallel stateless receiver scaling, and `SIMD` charts.
 - **[bindings/README.md](bindings/README.md)** — Zero-allocation **[Rust](bindings/rust)** (`ocelot` / `ocelot-sys`), **[Go](bindings/go)** (`cgo`), and **[Python](bindings/python)** bindings for `ocelot_stream_*` and `ocelot_sync_*`.
