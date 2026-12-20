@@ -77,9 +77,9 @@ func TestDiagnosticsAndWireHeader(t *testing.T) {
 	hdr.VTCSum128[0] = 0x99
 
 	buf := make([]byte, 64)
-	n, err := ocelot.EncodeWireHeader(hdr, buf)
+	n, err := ocelot.EncodeStreamWireHeader(hdr, buf)
 	if err != nil || n != 48 {
-		t.Fatalf("EncodeWireHeader = (%d, %v)", n, err)
+		t.Fatalf("EncodeStreamWireHeader = (%d, %v)", n, err)
 	}
 	dec, consumed, err := ocelot.DecodeStreamWireHeader(buf[:n])
 	if err != nil || consumed != 48 || dec != hdr {
@@ -701,9 +701,9 @@ func TestR4TerminalStatusesBoundedResumptionAndStatusExports(t *testing.T) {
 	for i := range contBuf {
 		contBuf[i] = 0xFF
 	}
-	cn, err := ocelot.EncodeWireHeader(contIn, contBuf)
+	cn, err := ocelot.EncodeStreamWireHeader(contIn, contBuf)
 	if err != nil || cn != ocelot.StreamWireContHeaderBytes {
-		t.Fatalf("EncodeWireHeader(CONT) = (%d, %v)", cn, err)
+		t.Fatalf("EncodeStreamWireHeader(CONT) = (%d, %v)", cn, err)
 	}
 	contOut, cConsumed, err := ocelot.DecodeStreamWireHeader(contBuf[:cn])
 	if err != nil || cConsumed != ocelot.StreamWireContHeaderBytes {

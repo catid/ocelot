@@ -1,5 +1,5 @@
 /*
- * Ocelot (OCELOT_1.0 & OCELOT_1.0) — Zero-Allocation SIMD Algebraic & Rateless Set Reconciliation
+ * Ocelot (OCELOT_1.0) — Zero-Allocation SIMD Algebraic & Rateless Set Reconciliation
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -188,7 +188,7 @@ typedef struct ocelot_stream_wire_header_t {
     uint8_t  version_major;           /* 1 */
     uint8_t  version_minor;           /* 0 */
     uint8_t  profile;                 /* Serialized ocelot_stream_profile_t low byte */
-    uint8_t  flags;                   /* Serialized OCELOT_FLAG_* low byte */
+    uint8_t  flags;                   /* Serialized OCELOT_STREAM_FLAG_* low byte */
     uint32_t cell_start;              /* 0 for anchor frame; >= 1 for continuation frame */
     uint32_t cell_count;              /* Number of coded cells carried in this frame (>= 1) */
     uint8_t  session_id[16];          /* Full 128-bit session_id (low 32b echoed in cont frames) */
@@ -199,7 +199,7 @@ typedef struct ocelot_stream_wire_header_t {
 typedef struct ocelot_stream_wire_cont_header_t {
     uint32_t magic;                   /* OCELOT_STREAM_WIRE_MAGIC_CONT ("OCLC" LE) */
     uint8_t  profile;                 /* Serialized ocelot_stream_profile_t */
-    uint8_t  flags;                   /* Serialized OCELOT_FLAG_* */
+    uint8_t  flags;                   /* Serialized OCELOT_STREAM_FLAG_* */
     uint16_t cell_count;              /* 1..65535 coded cells in this continuation frame */
     uint32_t session_tag32;           /* Low 32 bits of session_id (LE) */
     uint32_t cell_start;              /* First coded-cell index in [1, OCELOT_MAX_CELL] */
@@ -422,8 +422,8 @@ OCELOT_API ocelot_status_t ocelot_stream_frame_bytes_bound(
 
 
 /* ==========================================================================
- * 6. OCELOT_1.0 (`OCSY` / `OCSR`) Algebraic & Zero-Oracle 2-Flight C99 API
- *    (20 additive exports under `OCELOT_1.0`; all 31 `OCELOT_1.0` exports frozen)
+ * 6. Two-Flight Algebraic & Zero-Oracle Sync C99 API (`ocelot_sync_*`, `OCSY` / `OCSR`)
+ *    (20 sync exports within the unified 59-symbol `OCELOT_1.0` ABI)
  *
  *    Stage-1 < 2 KiB self-reciprocal RS remainder sketch & 128 B wide-plane
  *    retiming (`OCELOT_SYNC_FLAG_JR_IRS`):

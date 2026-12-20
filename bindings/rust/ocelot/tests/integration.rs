@@ -313,7 +313,7 @@ fn ocelot_sync_all_profiles_and_lookup_callback() {
     use ocelot::{
         SyncConfig, SyncDecoder, SyncEncoder, SyncProcessOutcome, SyncProfile, SyncWireHeader,
         OCELOT_SYNC_FLAG_JR_IRS, OCELOT_SYNC_FLAG_TWO_FLIGHT, OCELOT_SYNC_TIER_AUTO,
-        OCELOT_SYNC_WIRE_MAGIC,
+        OCELOT_SYNC_WIRE_MAGIC, OCELOT_SYNC_WIRE_MAJOR, OCELOT_SYNC_WIRE_MINOR,
     };
     use std::collections::HashMap;
 
@@ -388,6 +388,9 @@ fn ocelot_sync_all_profiles_and_lookup_callback() {
             let f1 = enc.emit_flight1(OCELOT_SYNC_TIER_AUTO).unwrap();
             let wh = SyncWireHeader::decode(&f1).unwrap();
             assert_eq!(wh.raw.magic, OCELOT_SYNC_WIRE_MAGIC);
+            assert_eq!(wh.raw.version_major, OCELOT_SYNC_WIRE_MAJOR);
+            assert_eq!(wh.raw.version_major, 1);
+            assert_eq!(wh.raw.version_minor, OCELOT_SYNC_WIRE_MINOR);
             assert_eq!(wh.raw.sender_count, 54);
 
             let mut outcome = dec.process_frame(&f1).unwrap();
@@ -453,9 +456,25 @@ fn sync_version_callback_reset_empty_and_collision_hardening() {
     assert_eq!(ocelot_sys::OCELOT_VERSION_MINOR, 0);
     assert_eq!(ocelot_sys::OCELOT_VERSION_PATCH, 0);
     assert_eq!(ocelot_sys::OCELOT_API_VERSION, 1);
-    assert_eq!(ocelot_sys::OCELOT_API_VERSION, 1);
+    assert_eq!(ocelot_sys::OCELOT_SYNC_WIRE_MAJOR, 1);
+    assert_eq!(ocelot_sys::OCELOT_SYNC_WIRE_MINOR, 0);
+    assert_eq!(OCELOT_SYNC_WIRE_MAJOR, 1);
 
     let sid = [7u8; 16];
+
+    // 0. Verify OCSY 01 00 is accepted and OCSY 02 00 is rejected with OCELOT_UNSUPPORTED_VERSION
+    {
+        let v_cfg = SyncConfig::new(SyncProfile::Slpb8, 8, 0, 16).unwrap().with_session_id(sid);
+        let mut v_enc = SyncEncoder::new(v_cfg).unwrap();
+        let mut v_dec = SyncDecoder::new(v_cfg).unwrap();
+        let mut f1 = v_enc.emit_flight1(OCELOT_SYNC_TIER_AUTO).unwrap();
+        assert_eq!(&f1[0..6], &[b'O', b'C', b'S', b'Y', 1, 0]);
+        let wh_ok = SyncWireHeader::decode(&f1).unwrap();
+        assert_eq!(wh_ok.raw.version_major, 1);
+        f1[4] = 2;
+        assert_eq!(SyncWireHeader::decode(&f1).unwrap_err().code(), ocelot_sys::OCELOT_UNSUPPORTED_VERSION);
+        assert_eq!(v_dec.process_frame(&f1).unwrap_err().code(), ocelot_sys::OCELOT_UNSUPPORTED_VERSION);
+    }
 
     // 1. set_lookup rejected on non-T5C profiles (R1-P0-05)
     for (prof, kb, mk) in [

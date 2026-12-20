@@ -885,12 +885,14 @@ def strip_dead_runtime_if_blocks(code: str) -> Tuple[str, bool]:
 
 def parse_version_map_symbols(map_text: str) -> Tuple[List[str], List[str]]:
     errors: List[str] = []
-    clean = strip_comments_and_strings(map_text)
+    clean = "\n".join(ln.split("#", 1)[0] for ln in strip_comments_and_strings(map_text).splitlines())
     if re.search(r"\bOCELOT_2\.0\b", clean):
         errors.append("cmake/ocelot.map: forbidden legacy OCELOT_2.0 block (single OCELOT_1.0 ABI required)")
-    m1 = re.search(r"OCELOT_1\.0\s*\{(.*?)\}\s*;", clean, re.DOTALL)
+    if clean.count("{") != 1 or clean.count("}") != 1:
+        return [], [f"cmake/ocelot.map: expected strictly 1 version block (OCELOT_1.0), found {clean.count('{')} block(s)"]
+    m1 = re.fullmatch(r"\s*OCELOT_1\.0\s*\{([^}]*)\}\s*;\s*", clean, re.DOTALL)
     if not m1:
-        return [], ["cmake/ocelot.map: missing OCELOT_1.0 { ... }; block"]
+        return [], ["cmake/ocelot.map: must contain strictly one standalone OCELOT_1.0 { ... }; block with no extra version nodes"]
     body1 = m1.group(1)
     gm1 = re.search(r"global\s*:(.*?)local\s*:(.*)", body1, re.DOTALL)
     if not gm1:
@@ -3893,7 +3895,7 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
                     "S1: AGENTS.md '### Repo Spec Anchor' block diverges from protected canonical specification"
                 )
 
-    # S2: 59-symbol OCELOT_1.0 + OCELOT_2.0 ABI parity, frozen C99 struct field offsets & 59 typed prototypes
+    # S2: 59-symbol OCELOT_1.0 ABI parity, frozen C99 struct field offsets & 59 typed prototypes
     if not fs.exists("cmake/ocelot.map"):
         errors.append("S2: missing cmake/ocelot.map")
         map_syms: List[str] = []
@@ -3926,12 +3928,12 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
 
     if sorted(map_syms) != list(EXPECTED_59_SYMBOLS):
         errors.append(
-            f"S2: cmake/ocelot.map symbols ({len(map_syms)}) != expected {len(EXPECTED_59_SYMBOLS)} OCELOT_1.0+OCELOT_2.0 exports "
+            f"S2: cmake/ocelot.map symbols ({len(map_syms)}) != expected {len(EXPECTED_59_SYMBOLS)} OCELOT_1.0 exports "
             f"(diff={sorted(set(map_syms) ^ set(EXPECTED_59_SYMBOLS))})"
         )
     if sorted(hdr_syms) != list(EXPECTED_59_SYMBOLS):
         errors.append(
-            f"S2: include/ocelot.h OCELOT_API symbols ({len(hdr_syms)}) != expected {len(EXPECTED_59_SYMBOLS)} OCELOT_1.0+OCELOT_2.0 exports "
+            f"S2: include/ocelot.h OCELOT_API symbols ({len(hdr_syms)}) != expected {len(EXPECTED_59_SYMBOLS)} OCELOT_1.0 exports "
             f"(diff={sorted(set(hdr_syms) ^ set(EXPECTED_59_SYMBOLS))})"
         )
 
@@ -5170,7 +5172,11 @@ def run_self_tests() -> int:
 
     mfs = clean.clone()
     mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"].replace("ocelot_sync_config_init;\n", "")
-    expect(any("S2:" in e for e in audit_source_tree(mfs)), "missing OCELOT_2.0 symbol in ocelot.map not caught")
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "missing OCELOT_1.0 sync symbol in ocelot.map not caught")
+
+    mfs = clean.clone()
+    mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"] + "\nOCELOT_1.1 { } OCELOT_1.0;\n"
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "appended OCELOT_1.1 { } OCELOT_1.0; block in ocelot.map not caught")
 
     # 26b..26h. [R1-P1-16 & R1-P2-06] Hybrid threshold (33 -> 257), disabled AFFT branch, unreachable switch(r) case,
     # and real C99 struct-field reordering (preserving sizeof) + 59-prototype type-drift negative self-tests!

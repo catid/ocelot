@@ -618,8 +618,8 @@ type StreamWireHeader struct {
 	VTCSum128    [16]byte
 }
 
-// EncodeWireHeader serializes h into dst, returning bytes written.
-func EncodeWireHeader(h StreamWireHeader, dst []byte) (int, error) {
+// EncodeStreamWireHeader serializes h into dst, returning bytes written.
+func EncodeStreamWireHeader(h StreamWireHeader, dst []byte) (int, error) {
 	if len(dst) == 0 {
 		return 0, StatusError{Code: int32(C.OCELOT_BUFFER_TOO_SMALL)}
 	}

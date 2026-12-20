@@ -48,7 +48,7 @@ All `33` audited theorems (`30` primary advertised theorems in `proofs/ocelot_bo
 
 ## 4.2 9 Isolated Per-ISA Kernel Translation Units
 
-Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` runtime constructors, `0` hot-path allocations, per-function `.su <= 12,288 B`, exact `51/51` C99 ABI exports: `31 @@OCELOT_1.0 + 20 @@OCELOT_1.0`) implementing all `13` functions of `OcelotKernelTable` (`9` `OCELOT_1.0` slots + `4` `OCELOT_1.0` slots `v2_feistel_vtc_batch`, `v2_sr_irs_encode_planes128`, `v2_gf256_mul_xor_batch`, and `v2_gf4_nullspace_scan`). Bit-exact wire equivalence is verified across `384` configurations × `6` live x86-64 backends in `test_simd_kats`; baseline `ARMv8.0-A` NEON, `ARM64` `PMULL+AES` (fail-closed Linux `HWCAP` / Apple `sysctlbyname` gating), and decoupled `WASM SIMD128` (`OCELOT_HAS_KERNEL_WASM_SIMD128` keeping baseline `ocelot_dispatch.o` non-SIMD, live-executed on Node.js V8 resolving `OCELOT_ISA_WASM_SIMD128` bit-identical to scalar) are cross-compiled and disassembly-audited:
+Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` runtime constructors, `0` hot-path allocations, per-function `.su <= 12,288 B`, exact `59/59` `@@OCELOT_1.0` C99 ABI exports: `4` common `ocelot_*` + `35` `ocelot_stream_*` + `20` `ocelot_sync_*`) implementing all `13` functions of `OcelotKernelTable` (`9` streaming slots + `4` algebraic-sync slots `v2_feistel_vtc_batch`, `v2_sr_irs_encode_planes128`, `v2_gf256_mul_xor_batch`, and `v2_gf4_nullspace_scan`). Bit-exact wire equivalence is verified across all `6` live x86-64 backends in `test_simd_kats`; baseline `ARMv8.0-A` NEON, `ARM64` `PMULL+AES` (fail-closed Linux `HWCAP` / Apple `sysctlbyname` gating), and decoupled `WASM SIMD128` (`OCELOT_HAS_KERNEL_WASM_SIMD128` keeping baseline `ocelot_dispatch.o` non-SIMD, live-executed on Node.js V8 resolving `OCELOT_ISA_WASM_SIMD128` bit-identical to scalar) are cross-compiled and disassembly-audited:
 
 | Kernel TU (`src/kernels/`) | Target Flags & Isolation Guarantee | Core Field, PRF & Ingestion Primitives |
 | :--- | :--- | :--- |
@@ -66,7 +66,7 @@ Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rt
 
 ## 4.3 Exact Wire Framing Layouts (`OCELOT_1.0`)
 
-All multibyte wire integers are **little-endian**. `OCELOT_1.0` uses two compact frame headers (`include/ocelot.h:176-197`, `src/core/ocelot_slab_builder.cpp:1004-1029`, `src/core/ocelot_peel_decoder.cpp:1145-1197`). Truncated frames return **`OCELOT_INCOMPLETE`**, and frames with excess trailing bytes beyond `48 + P + S + cell_count * wb` (or `16 + cell_count * wb` for continuations) return **`OCELOT_CORRUPT`**.
+All multibyte wire integers are **little-endian**. `OCELOT_1.0` uses two compact frame headers (`include/ocelot.h:186-206`, `src/core/ocelot_slab_builder.cpp:1263-1297`, `src/core/ocelot_peel_decoder.cpp:2940-3012`). Truncated frames return **`OCELOT_INCOMPLETE`**, and frames with excess trailing bytes beyond `48 + P + S + cell_count * wb` (or `16 + cell_count * wb` for continuations) return **`OCELOT_CORRUPT`**.
 
 ### Anchor Frame 0 (`cell_start == 0`, `48 B` Fixed Header)
 
@@ -75,7 +75,7 @@ All multibyte wire integers are **little-endian**. `OCELOT_1.0` uses two compact
 | `0` | `4 B` | `magic` | `"OCL1"` LE (`0x314C434F`) |
 | `4` | `2 B` | `version_major`, `version_minor` | `1`, `0` |
 | `6` | `1 B` | `profile` | Low byte of `ocelot_stream_profile_t` (`0x01..0x05`, `0x11..0x12`, `0x21..0x22`) |
-| `7` | `1 B` | `flags` | Bitmask `OCELOT_FLAG_*` (`valid mask = 0x37`) |
+| `7` | `1 B` | `flags` | Bitmask `OCELOT_STREAM_FLAG_*` (`valid mask = 0x37`) |
 | `8` | `4 B` | `cell_start` | Must be `0` |
 | `12` | `4 B` | `cell_count` | Number of coded cells carried in Frame 0 (`>= 1`) |
 | `16` | `16 B` | `session_id[16]` | 128-bit session nonce / salt |

@@ -7,12 +7,12 @@ This report documents the set-reconciliation measurements supporting [`README.md
 ## 1. Provenance, Methodology & Metric Definitions
 
 - **Measured Host:** `AMD Ryzen Threadripper 9980X (Zen 5, 64-Core)` (`host=work`, `architecture=x86_64`, Linux, pinned `taskset -c 16` for `1T` and single-CCD `taskset -c 16–23` for `8T`, GCC 13.3 `-O3 -DNDEBUG`, `PGO=OFF`, `-fno-lto`, Rust `--release -C target-cpu=native`, Go `GOAMD64=v4 CGO_ENABLED=0`).
-- **Certified Dataset:** `run_id = ocelot_9980x_2d89e0cd` ([`results/ocelot_shootout_9980x.jsonl`](results/ocelot_shootout_9980x.jsonl)).
+- **Certified Dataset & Provenance:** `run_id = ocelot_9980x_2d89e0cd` ([`results/ocelot_shootout_9980x.jsonl`](results/ocelot_shootout_9980x.jsonl)), alongside the companion `9980X` algebraic-sync (`ocelot_v2_c99_api_9980x.csv`) and `N = 20,000` zero-oracle grid (`ocelot_v2_waveb_20k_9980x.csv`) artifacts. Measurements were captured at certification revision `2d89e0cd` (under the pre-rename split `OCELOT_1.0 + OCELOT_2.0` ABI) and are reported below using the unified `OCELOT_1.0` (`ocelot_stream_*` / `ocelot_sync_*`) API names; all `5 / 5` GCC-13 x86-64 SIMD kernel `.text` sections (`ocelot_k_ssse3`, `ocelot_k_avx2`, `ocelot_k_avx2_gfni`, `ocelot_k_avx512`, and `ocelot_k_avx512_gfni_vaes`) are byte-for-byte identical between `2d89e0cd` and the unified `OCELOT_1.0` build. On `profile_b_nostr` `32 B` `pair3_aes` `8T` (`grp_10`), an initial pass hit a `5.196 ms` scheduling transient; the certified JSONL (`trial = 44`, lines `164–168`, five clean pinned repetitions `4.039–4.053 ms` on the identical `2d89e0cd` binary) records the `4.045 ms` (`4.05 ms`) sender median.
 - **Timing Definitions (`steady_clock`):**
   - **Sender (`build_a + encode`):** Per-repetition median of `(build_a_ns + encode_ns)` on Peer A. For `8T` shootout entries, sender ingestion uses 8 threads (`ocelot_stream_encoder_ingest_batch_mt`) while receiver ingestion (`build_b`) runs single-threaded; Section 5 reports dedicated `8T` stateless receiver scaling via `ocelot_stream_decoder_ingest_local_batch_mt`.
   - **Receiver Build (`build_b`):** Cold local-set ingestion time on Peer B.
-  - **Decode (`decode`):** Peeling or algebraic solve time on Peer B, including Verify-Then-Commit (`VTC`) integrity checking and result extraction.
-  - **3-Stage Elapsed Subtotal (`sub3`):** Per-repetition median of `(build_a_ns + encode_ns + decode_ns)` — plotted in `docs/charts/ocelot_cpu_speed.png` and `docs/charts/ocelot_profiles.png` (Panel D). Because each column is an independent median across repetitions, `median(build_a + encode) + median(decode)` can differ by `~0.01–0.05 ms` from `median(build_a + encode + decode)`.
+  - **Decode (`decode`) & Extraction (`verify`):** `decode` measures peeling or algebraic solve plus Verify-Then-Commit (`VTC`) integrity checking on Peer B, while the benchmark adapter charges `ocelot_stream_decoder_extract_diff` output copying (`0.3–1.4 µs` at `d = 1,000`) to `verify_ns` inside `total7`.
+  - **3-Stage Elapsed Subtotal (`sub3`):** Per-repetition median of `(build_a_ns + encode_ns + decode_ns)` — plotted in `docs/charts/ocelot_cpu_speed.png` and `docs/charts/ocelot_profiles.png` (Panel D). Because each column is an independent median across repetitions, `median(build_a + encode) + median(decode)` can differ from `median(build_a + encode + decode)` (typically `<= 0.05 ms` on sub-`50 ms` rows, and up to `0.782 ms` on multi-hundred-millisecond competitors such as `32 B` `riblt_rust / block` at `832.18 ms` vs `832.97 ms`).
   - **7-Stage Total (`total7`):** Per-repetition median of all seven recorded stages (`build_a + build_b + encode + serialize + deserialize + decode + verify`), capturing total sequential CPU work across both peers.
 - **Sizing Policies:**
   - **Streaming (unknown $`d`$):** Initial frame size does not read true $`d = \lvert A \triangle B \rvert`$.
@@ -22,13 +22,15 @@ This report documents the set-reconciliation measurements supporting [`README.md
 
 ![Ocelot Wire Efficiency vs. Open-Source Set-Reconciliation Competitors](docs/charts/ocelot_wire_efficiency.png)
 
+*Chart note:* `XYZ-Sketch` is evaluated in Section 6 at its target Erlay operating points (`N = 210` and `N = 4,096`); the chart's `N = 1M` `GF(2^30)` birthday-collision footnote reflects its `30`-bit field width design parameter rather than a separate `N = 1M` JSONL run.
+
 ![Ocelot CPU Speed vs. Open-Source Set-Reconciliation Competitors](docs/charts/ocelot_cpu_speed.png)
 
 ---
 
 ## 2. `N = 1,000,000, d = 1,000` Uniform Shootout (`8 B` Keys)
 
-`profile_c_mempool`, `distribution=uniform`, `key_bytes=8`, `n_a=1,000,000`, `d=1,000` (raw information floor `8,000 B` = `8.00 B/diff`).
+`profile_c_mempool`, `distribution=uniform`, `key_bytes=8`, `n_a=1,000,000`, `d=1,000` (`8,000 B` = `8.00 B/diff` raw key-width reference; Ocelot streaming wire totals include Peer A `->` B frames plus an `8 B` Peer B `->` A stop acknowledgment, while finite-universe algebraic sketches can compress slightly below `8.00 B/diff`, e.g. `7,946 B` on `SLPB8`).
 
 | Implementation | Sizing Policy | Threads | Reps | Wire (`B/diff`) | RTT | Sender (`ms`) | Rx Build (`ms`) | Decode (`ms`) | 3-Stage (`ms`) | 7-Stage (`ms`) |
 | :--- | :--- | :---: | :---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
@@ -62,7 +64,7 @@ This report documents the set-reconciliation measurements supporting [`README.md
 
 ## 3. `N = 1,000,000, d = 1,000` Uniform Shootout (`32 B` Keys)
 
-`profile_b_nostr`, `distribution=uniform`, `key_bytes=32`, `n_a=1,000,000`, `d=1,000` (raw information floor `32,000 B` = `32.00 B/diff`).
+`profile_b_nostr`, `distribution=uniform`, `key_bytes=32`, `n_a=1,000,000`, `d=1,000` (`32,000 B` = `32.00 B/diff` raw key-width reference; Ocelot streaming wire totals include Peer A `->` B frames plus an `8 B` Peer B `->` A stop acknowledgment).
 
 | Implementation | Sizing Policy | Threads | Reps | Wire (`B/diff`) | RTT | Sender (`ms`) | Rx Build (`ms`) | Decode (`ms`) | 3-Stage (`ms`) | 7-Stage (`ms`) |
 | :--- | :--- | :---: | :---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
@@ -84,10 +86,10 @@ This report documents the set-reconciliation measurements supporting [`README.md
 
 ## 4. Two-Flight Algebraic Sync (`ocelot_sync_*`, `N = 1,000,000`)
 
-Measured through the public `ocelot_sync_*` C99 API (`OCELOT_SYNC_PROFILE_{SLPB8,INDEXED46,CYCLIC32,LOOKUP32}`) on `AMD Ryzen Threadripper 9980X` (`1T` pinned `taskset -c 16`, `8T` single-CCD `taskset -c 16–23`, `0` hot-path heap allocations, `100%` exact recovery across `d = 0..10,000`, plus `120/120` exact trials per grid cell on the dense `N = 20,000` sweep).
+Measured through the public `ocelot_sync_*` C99 API (`OCELOT_SYNC_PROFILE_{SLPB8,INDEXED46,CYCLIC32,LOOKUP32}`) on `AMD Ryzen Threadripper 9980X` (`1T` pinned `taskset -c 16`, `8T` single-CCD `taskset -c 16–23`, `0` hot-path heap allocations, `100%` exact recovery across the `d = 0..10,000` `N = 1,000,000` table below). On the companion 196-cell `N = 20,000` zero-oracle evaluation grid (`ocelot_v2_waveb_20k_9980x.csv`), `20,438 / 20,440` (`99.990%`) total trials solved exactly, including `120 / 120` across all `140` dense balanced cells and `100%` across both two-flight `SLPB8` grids (`T2_SLPB8_2FLIGHT` and `T2_SLPB8_2FLIGHT_JR_IRS`); the remaining two trials occurred in the 1-RTT fixed-tier `T2_SLPB8_FIXED_TIERS` cell at $`d = 2{,}000`$ (`28 / 30` solved, clean decode non-convergence with `0` silent false reconciliations).
 
-- **`OCELOT_SYNC_PROFILE_SLPB8` (`8 B` keys):** Flight 1 sends a `1,660 B` summary (`SR-IRS` or Cantor-basis transform + `GF(4)` Subspace-MUSIC estimator) that resolves $`0 \le d \le 16`$ directly in `1 RTT` (`20.2 µs` at $`d = 0`$, `71.7 µs` at $`d = 16`$). For larger $`d`$, Peer B returns a `16 B` `OCSR` request sizing a banded `Ribbon` response (`7,946 B` = **`7.95 B/diff`** at $`d = 1{,}000`$, `7.00 ms` solve).
-- **`OCELOT_SYNC_PROFILE_INDEXED46` (`8 B` stateless / cold-index):** Eliminates full key-table retention in the decoder arena (`10,562 B` = **`10.56 B/diff`** at $`d = 1{,}000`$, `7.31 ms` solve).
+- **`OCELOT_SYNC_PROFILE_SLPB8` (`8 B` keys):** Flight 1 sends a `1,660 B` summary (`SR-IRS` or Cantor-basis transform + `GF(4)` Subspace-MUSIC estimator) that resolves $`0 \le d \le 24`$ directly in `1 RTT` without feedback (tabled below at $`d = 0`$ in `20.2 µs` and $`d = 16`$ in `71.7 µs`). Starting at $`d = 25`$, Peer B returns a `16 B` `OCSR` request sizing a banded `Ribbon` response (`7,946 B` = **`7.95 B/diff`** at $`d = 1{,}000`$, `7.00 ms` solve).
+- **`OCELOT_SYNC_PROFILE_INDEXED46` (`8 B` stateful indexed receiver, `max_keys > 0`):** Uses compact 46-bit Stage-A locators backed by an arena-allocated full-key receiver hash table (`V2LocalKeyHt`); requires `max_keys >= local_key_count` (ingesting local keys with `max_keys == 0` returns `OCELOT_CAPACITY`) and reaches `10,562 B` = **`10.56 B/diff`** at $`d = 1{,}000`$ (`7.31 ms` solve).
 - **`OCELOT_SYNC_PROFILE_CYCLIC32` & `OCELOT_SYNC_PROFILE_LOOKUP32` (`32 B` keys):** `CYCLIC32` reaches `33,202 B` = **`33.20 B/diff`** (`7.01 ms` solve) at $`d = 1{,}000`$ (`1,712 B` `1-RTT` confirmation at $`d = 0`$), while `LOOKUP32` resolves cold-database `32 B` inventories via `ocelot_sync_lookup_key_fn_t` callbacks at **`41.49 B/diff`** (`8.23 ms` solve).
 
 | True $`d`$ | `ocelot_sync_*` Profile | Key Width | RTT | Total Wire | `B/diff` | Build `1T` (`ms`) | Build `8T` (`ms`) | Rx Build `1T` (`ms`) | Solve |
@@ -204,7 +206,7 @@ When `config.max_keys == 0`, `ocelot_stream_decoder_ingest_local_batch_mt` folds
 | `AVX-512` (`+PCLMUL`) | 19.14 | `17.5×` | `294.6 µs` | 35.82 | `29.0×` | `411.6 µs` |
 | **`AVX-512 + GFNI + VAES`** | 18.47 | `18.1×` | `258.8 µs` | 32.37 | `32.1×` | `359.6 µs` |
 
-- **Bit-Exact Cross-ISA & ARM64 Equivalence:** Wire frames and extracted symmetric differences are byte-for-byte identical across all x86-64 tiers (`SCALAR`, `SSSE3`, `AVX2`, `AVX2+GFNI+VAES`, `AVX-512`, `AVX-512+GFNI+VAES`), `ARM64` (`ARMv8.0-A NEON` baseline with `0` Crypto/SVE instruction leaks and `ARMv8-A NEON + Crypto` runtime dispatch), and `WASM SIMD128`, verified across `test_simd_kats`, `2,000,000` adversarial fuzz trials (`1,000,000` streaming + `1,000,000` algebraic sync, `0` silent false reconciliations, `0` hot-path allocations), and per-TU `scripts/audit_isa.py` inspection (`0` vector register spills, `0` floating-point instructions, `<= 12,288 B` stack frames).
+- **Bit-Exact Cross-ISA & Cross-Target Verification:** Native clean-HEAD `test_simd_kats` verifies byte-for-byte wire and diff equivalence across all `6` live x86-64 tiers (`SCALAR`, `SSSE3`, `AVX2`, `AVX2+GFNI+VAES`, `AVX-512`, `AVX-512+GFNI+VAES`), while `ARM64` (`ARMv8.0-A NEON` baseline with `0` Crypto/SVE leaks and runtime-gated `ARMv8-A NEON + Crypto` under `qemu-aarch64`, plus prior Apple M-series hardware intake) and `WASM SIMD128` (Node.js V8) are verified via cross-toolchain builds. `test_adversarial_fuzz` runs `100,000` trials per engine in default `ctest` (`--scale-div 10`) and `2,000,000` trials (`1,000,000` streaming + `1,000,000` algebraic sync, `0` silent false reconciliations, `0` hot-path allocations) at full `--scale-div 1`. Per-TU `scripts/audit_isa.py` checks enforce `0` `%zmm` (AVX-512) and `Q`-register (ARM64 NEON) spills, `0` floating-point instructions, and `<= 12,288 B` per-function `.su` stack frames.
 
 ---
 

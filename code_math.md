@@ -8,14 +8,14 @@ This reference links every mathematical object, `.rodata` lookup table, wire byt
 
 | Mathematical / Wire Concept | Source Symbol (`include/ocelot.h`) | Value / Layout |
 | :--- | :--- | :--- |
-| Public ABI surface | `cmake/ocelot.map` (`OCELOT_1.0`) | Exact `59` C99 exports (`31 @@OCELOT_1.0` frozen + `28 @@OCELOT_1.0`: `20` `OCSY`/`OCSR` + `8` streaming/MT-receiver/gated-peel helpers; `sizeof(ocelot_stream_config_t) == sizeof(ocelot_sync_config_t) == 128`) |
+| Public ABI surface | `cmake/ocelot.map` (`OCELOT_1.0`) | Exact `59` `@@OCELOT_1.0` C99 exports (`4` common `ocelot_*` + `35` `ocelot_stream_*` + `20` `ocelot_sync_*`; `sizeof(ocelot_stream_config_t) == sizeof(ocelot_sync_config_t) == 128`) |
 | `OCELOT_1.0` wire & feedback headers | `OCELOT_SYNC_WIRE_MAGIC`, `OCELOT_SYNC_WIRE_REQ_MAGIC` | `0x5953434F` (`"OCSY"` LE, `48 B` header) and `0x5253434F` (`"OCSR"` LE, exact `16 B` on wire; decoded into `32 B` `ocelot_sync_wire_req_t` with reserved zeroed `r_e[8]`, `sizeof(ocelot_sync_wire_req_t) == 32`) |
 | Arena alignment | `OCELOT_WORKSPACE_ALIGNMENT` | `64` bytes (`ArenaSlicer` in `src/core/ocelot_core_internal.hpp`) |
 | Anchor frame magic & size | `OCELOT_STREAM_WIRE_MAGIC_ANCHOR`, `OCELOT_STREAM_WIRE_HEADER_BYTES` | `0x314C434F` (`"OCL1"` LE), `48 B` fixed header |
 | Continuation frame magic & size | `OCELOT_STREAM_WIRE_MAGIC_CONT`, `OCELOT_STREAM_WIRE_CONT_HEADER_BYTES` | `0x434C434F` (`"OCLC"` LE), `16 B` fixed header |
 | Cell index ceiling & exhaustion sentinel | `OCELOT_MAX_CELL`, `OCELOT_CELL_END` | `0xFFFFFFFE`, `0xFFFFFFFF` |
 | Packet-0 cell prefix & PinSketch size | `OCELOT_STREAM_PACKET0_CELLS`, `OCELOT_STREAM_PINSKETCH_BYTES` | `16` cells, `256 B` (`32 × 8 B` odd syndromes) |
-| Configuration defaults | `ocelot_stream_config_init()` (`src/core/ocelot_api.cpp:69-82`) | `PAIR3_21B`, `key_bytes=8`, `flags=OCELOT_STREAM_FLAG_S3_ESCAPE` (`SipHash-2-4-128`), `max_keys=1024`, `max_cells=2048`, `max_diff=1024` |
+| Configuration defaults | `ocelot_stream_config_init()` (`src/core/ocelot_api.cpp:71-84`) | `PAIR3_21B`, `key_bytes=8`, `flags=OCELOT_STREAM_FLAG_S3_ESCAPE` (`SipHash-2-4-128`), `max_keys=1024`, `max_cells=2048`, `max_diff=1024` |
 
 ---
 
@@ -52,13 +52,13 @@ This reference links every mathematical object, `.rodata` lookup table, wire byt
 
 | Mathematical / Protocol Layer | Source File & Symbol | Exact Structure / Constants |
 | :--- | :--- | :--- |
-| Frame-0 wire order | `src/core/ocelot_slab_builder.cpp:1004-1029`, `src/core/ocelot_peel_decoder.cpp:1145-1197` | `0..47`: `OCL1` header; `48..48+P-1`: `pinsketch_odd[32]` (`P in {0,256}`); `48+P..48+P+S-1`: `global_s3` (`S in {0,8,16,32}`); `48+P+S..end`: `cells[]` (short -> `OCELOT_INCOMPLETE`, excess -> `OCELOT_CORRUPT`) |
+| Frame-0 wire order | `src/core/ocelot_slab_builder.cpp:1263-1297`, `src/core/ocelot_peel_decoder.cpp:2940-3012` | `0..47`: `OCL1` header; `48..48+P-1`: `pinsketch_odd[32]` (`P in {0,256}`); `48+P..48+P+S-1`: `global_s3` (`S in {0,8,16,32}`); `48+P+S..end`: `cells[]` (short -> `OCELOT_INCOMPLETE`, excess -> `OCELOT_CORRUPT`) |
 | Cell pack / unpack (9 profiles) | `src/core/ocelot_wire.cpp:34-120` | XOR words LE first, trailing `tag24`/`tag32` + `cnt8`/`cnt32` (`cnt8` wraps mod `256`) |
 | Packet-0 `PinSketch` solver | `src/core/ocelot_pinsketch.cpp:283-460` (`commit_newton_d12`, `ocelot_pinsketch_solve_d32`) | Capacity-aware pre-BM64 Newton $`d \in \{1,2\}`$ fastpath (`commit_newton_d12`, `cap >= 3` enabling `PS24` + `expected_parity` `{0,1}` check, full syndrome verify), `S_{2k}=S_k^2`, `64`-step inversion-free BM (`1` terminal `gf64_inv`), fused `64`-step Frobenius chain (`x^(2^64)==x mod Lambda` + `8` batch trace polys `b=0..7`, `8..63` fallback), bounded `.su <= 12,288 B` frames |
-| Priority peel queues & `S_3` escape | `src/core/ocelot_peel_decoder.cpp:664-1511` | `peel_queue` (Priority 0 singletons) -> `pair_queue` (Priority 1, 24-way `try_peel_pair3_batch`) -> `ocelot_stream_decoder_try_s3_escape` |
-| 6-step zero-mutation VTC barrier | `src/core/ocelot_peel_decoder.cpp:255-320` (`try_vtc_and_commit`) | Anchor -> rx cells zero -> `diff_s3 == 0` -> `diff_pinsketch_odd == 0` -> `diff_vtc == (0,0)` -> optional `remote_commitment[32]` |
+| Priority peel queues & `S_3` escape | `src/core/ocelot_peel_decoder.cpp:2250-3545` | `peel_queue` (Priority 0 singletons) -> `pair_queue` (Priority 1, 24-way `try_peel_pair3_batch`) -> `ocelot_stream_decoder_try_s3_escape` |
+| 6-step zero-mutation VTC barrier | `src/core/ocelot_peel_decoder.cpp:467-501` (`try_vtc_and_commit`) | Anchor -> rx cells zero -> `diff_s3 == 0` -> `diff_pinsketch_odd == 0` -> `diff_vtc == (0,0)` -> optional `remote_commitment[32]` |
 | Wrapping 128-bit $`\mathbb{Z}/2^{128}\mathbb{Z}`$ VTC accum | `src/core/ocelot_gf64.hpp:48-64` (`core_vtc128_accum`) | Unsigned carry/borrow wrapping add/sub |
-| Session KDF & domain tags | `src/kernels/ocelot_kernels_scalar.cpp:558-605` (`ocelot_prf_ctx_init`) | Master key `session_id ^ ("OCELOT01" \|\| "V1_KDF_0")`; input `session_id[16] \|\| exporter[0 or 32] \|\| le32(key_bytes) \|\| le32(tag)`; tags `"ITM1"`, `"ITM2"`, `"VTC1"`, `"MIX1"`; `kVtcChainXorLo/Hi = 0x6A09E667F3BCC908 / 0xBB67AE8584CAA73B`; `kFeistelPadConst = 0x9E3779B97F4A7C15` |
+| Session KDF & domain tags | `src/kernels/ocelot_kernels_scalar.cpp:725-764` (`ocelot_prf_ctx_init`) | Master key `session_id ^ ("OCELOT01" \|\| "V1_KDF_0")`; input `session_id[16] \|\| exporter[0 or 32] \|\| le32(key_bytes) \|\| le32(tag)`; tags `"ITM1"`, `"ITM2"`, `"VTC1"`, `"MIX1"`; `kVtcChainXorLo/Hi = 0x6A09E667F3BCC908 / 0xBB67AE8584CAA73B`; `kFeistelPadConst = 0x9E3779B97F4A7C15` |
 | 256-bit set commitment | `src/core/ocelot_slab_builder.cpp:63-81` (`ocelot_commitment_accum_batch`) | Two independent wrapping 128-bit `SipHash-2-4-128` sums (`OCELOTC0`/`256BGUAR`, `OCELOTC1`/`WHOLESET`) |
 
 ---

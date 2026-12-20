@@ -1,4 +1,4 @@
-"""Low-level ctypes bindings for all 59 OCELOT_1.0 + OCELOT_1.0 C99 exports."""
+"""Low-level ctypes bindings for all 59 OCELOT_1.0 C99 exports."""
 import ctypes
 import ctypes.util
 import os

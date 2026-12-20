@@ -324,7 +324,7 @@ extern "C" {
 
 pub const OCELOT_SYNC_WIRE_MAGIC: u32 = 0x5953_434F;
 pub const OCELOT_SYNC_WIRE_REQ_MAGIC: u32 = 0x5253_434F;
-pub const OCELOT_SYNC_WIRE_MAJOR: u8 = 2;
+pub const OCELOT_SYNC_WIRE_MAJOR: u8 = 1;
 pub const OCELOT_SYNC_WIRE_MINOR: u8 = 0;
 pub const OCELOT_SYNC_WIRE_HEADER_BYTES: usize = 48;
 pub const OCELOT_SYNC_WIRE_REQ16_BYTES: usize = 16;

@@ -1,4 +1,4 @@
-//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0` + `OCELOT_1.0`, all 59 exports).
+//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0`, all 59 exports).
 //!
 //! All workspaces are 64-byte aligned, owned by RAII [`StreamEncoder`] / [`StreamDecoder`] / [`MtScratch`]
 //! handles, and freed deterministically on [`Drop`]. All handle types implement [`Send`] and
@@ -236,7 +236,7 @@ impl StreamConfig {
         Ok(Self { raw })
     }
 
-    /// Sets wire feature and schedule flags (`OCELOT_FLAG_*` / `OCELOT_SCHED_*`).
+    /// Sets wire feature and schedule flags (`OCELOT_STREAM_FLAG_*` / `OCELOT_STREAM_SCHED_*`).
     pub fn with_flags(mut self, flags: u32) -> Self {
         self.raw.flags = flags;
         self
@@ -1305,7 +1305,7 @@ impl StreamDecoder {
 pub use sys::{
     OCELOT_SYNC_FLAG_JR_IRS, OCELOT_SYNC_FLAG_TWO_FLIGHT,
     OCELOT_SYNC_LOOKUP_ERROR, OCELOT_SYNC_MAX_DIFF_10K, OCELOT_SYNC_MAX_DIFF_SMALL, OCELOT_SYNC_TIER_AUTO,
-    OCELOT_SYNC_WIRE_HEADER_BYTES, OCELOT_SYNC_WIRE_MAGIC, OCELOT_SYNC_WIRE_REQ16_BYTES,
+    OCELOT_SYNC_WIRE_HEADER_BYTES, OCELOT_SYNC_WIRE_MAGIC, OCELOT_SYNC_WIRE_MAJOR, OCELOT_SYNC_WIRE_MINOR, OCELOT_SYNC_WIRE_REQ16_BYTES,
     OCELOT_SYNC_WIRE_REQ32_BYTES, OCELOT_SYNC_WIRE_REQ_MAGIC,
 };
 

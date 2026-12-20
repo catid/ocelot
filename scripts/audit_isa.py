@@ -2933,26 +2933,45 @@ def audit_hooks_off_symbols(artifacts: Iterable[Path]) -> Tuple[int, List[str]]:
 
 
 # ============================================================================
-# 6. Frozen 31-Symbol OCELOT_1.0 Shared-Library & Header/Map ABI Verification
+# 6. Unified 59-Symbol OCELOT_1.0 Shared-Library & Header/Map ABI Verification
 # ============================================================================
+
+def _strip_version_map_comments(text: str) -> str:
+    no_c = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return "\n".join(ln.split("#", 1)[0] for ln in no_c.splitlines())
+
 
 def parse_expected_map_versioned_symbols(map_path: Path) -> Tuple[Dict[str, Set[str]], List[str]]:
     errors: List[str] = []
-    text = map_path.read_text(encoding="utf-8")
+    raw_text = map_path.read_text(encoding="utf-8")
+    clean = _strip_version_map_comments(raw_text)
     by_ver: Dict[str, Set[str]] = {}
-    if re.search(r"\bOCELOT_2\.0\b", text):
+    if re.search(r"\bOCELOT_2\.0\b", clean):
         errors.append(f"{map_path}: forbidden legacy OCELOT_2.0 block (single OCELOT_1.0 ABI required)")
-    for vnode, tail_re in (
-        (EXPECTED_ELF_VERSION_NODE, r"OCELOT_1\.0\s*\{([^}]*)\}\s*;"),
-    ):
-        blk_m = re.search(tail_re, text, re.S)
+    if clean.count("{") != 1 or clean.count("}") != 1:
+        errors.append(f"{map_path}: expected strictly 1 version block ({EXPECTED_ELF_VERSION_NODE}), found {clean.count('{')} block(s)")
+    all_blks = list(re.finditer(r"([A-Za-z0-9_.]*)\s*\{([^}]*)\}\s*([^;]*);", clean, re.S))
+    if len(all_blks) != 1:
+        errors.append(f"{map_path}: expected strictly 1 standalone {EXPECTED_ELF_VERSION_NODE} version block")
+    else:
+        hdr_name, parent_dep = all_blks[0].group(1).strip(), all_blks[0].group(3).strip()
+        if hdr_name != EXPECTED_ELF_VERSION_NODE:
+            errors.append(f"{map_path}: expected version node '{EXPECTED_ELF_VERSION_NODE}', found '{hdr_name}'")
+        if parent_dep:
+            errors.append(f"{map_path}: unexpected version dependency '{parent_dep}' on {EXPECTED_ELF_VERSION_NODE}")
+        outside = (clean[:all_blks[0].start()] + clean[all_blks[0].end():]).strip()
+        if outside:
+            errors.append(f"{map_path}: unexpected tokens outside {EXPECTED_ELF_VERSION_NODE} block: {outside!r}")
+    for vnode in (EXPECTED_ELF_VERSION_NODE,):
+        blk_m = all_blks[0] if (len(all_blks) == 1 and all_blks[0].group(1).strip() == vnode and not all_blks[0].group(3).strip()) else None
         if not blk_m:
-            errors.append(f"{map_path}: missing or malformed {vnode} version block")
+            if not errors:
+                errors.append(f"{map_path}: missing or malformed {vnode} version block")
             by_ver[vnode] = set()
             continue
         syms: Set[str] = set()
         in_global = False
-        for raw in blk_m.group(1).splitlines():
+        for raw in blk_m.group(2).splitlines():
             s = raw.split("#", 1)[0].strip()
             if not s:
                 continue
@@ -3355,10 +3374,15 @@ def _parse_version_map_manifest(map_path: Path) -> Tuple[Dict[str, str], List[st
     """Parse independent `cmake/ocelot.map` symbol->version manifest for R5-P2-02 cross-verification."""
     if not map_path.is_file():
         return {}, [f"missing version script {map_path}"]
-    txt = re.sub(r"/\*.*?\*/", "", map_path.read_text(encoding="utf-8"), flags=re.S)
+    txt = _strip_version_map_comments(map_path.read_text(encoding="utf-8"))
     manifest: Dict[str, str] = {}
     errs: List[str] = []
-    for m_blk in re.finditer(r"\b(OCELOT_[0-9]+\.[0-9]+)\s*\{([^}]*)\}", txt, re.S):
+    all_blks = list(re.finditer(r"([A-Za-z0-9_.]*)\s*\{([^}]*)\}\s*([^;]*);", txt, re.S))
+    if txt.count("{") != 1 or txt.count("}") != 1 or len(all_blks) != 1 or all_blks[0].group(1).strip() != EXPECTED_ELF_VERSION_NODE or all_blks[0].group(3).strip():
+        errs.append(f"{map_path}: version script must contain strictly one standalone {EXPECTED_ELF_VERSION_NODE} block")
+    elif (txt[:all_blks[0].start()] + txt[all_blks[0].end():]).strip():
+        errs.append(f"{map_path}: unexpected tokens outside {EXPECTED_ELF_VERSION_NODE} block")
+    for m_blk in all_blks:
         vnode, body = m_blk.group(1), m_blk.group(2)
         g_sec = body.split("local:", 1)[0]
         if "global:" in g_sec:
@@ -3375,8 +3399,8 @@ def _parse_version_map_manifest(map_path: Path) -> Tuple[Dict[str, str], List[st
 
 
 def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
-    """Enforce exact normalized 31-symbol OCELOT_1.0 and 59-symbol OCELOT_1.0+2.0 import sets
-    and linked ELF symbol versions on test_frozen_v1_consumer and test_c99_abi (R5-P2-02)."""
+    """Enforce exact normalized 59-symbol OCELOT_1.0 import set
+    and linked ELF symbol versions on test_c99_abi."""
     errs: List[str] = []
     map_manifest, map_errs = _parse_version_map_manifest(source_dir / "cmake" / "ocelot.map")
     errs.extend(map_errs)
@@ -4403,6 +4427,19 @@ def run_selftest() -> None:
         wild_map.write_text("OCELOT_1.0 {\n  global:\n    ocelot_*;\n  local:\n    *;\n};\n", encoding="utf-8")
         _, w_errs = parse_expected_map_symbols(wild_map)
         expect(bool(w_errs), "wildcard in ocelot.map global: was not rejected")
+
+        real_map = Path(__file__).resolve().parent.parent / "cmake" / "ocelot.map"
+        if real_map.is_file():
+            _, ok_errs = parse_expected_map_symbols(real_map)
+            expect(not ok_errs, f"valid single-node ocelot.map rejected: {ok_errs}")
+            _, ok_m_errs = _parse_version_map_manifest(real_map)
+            expect(not ok_m_errs, f"valid single-node ocelot.map manifest rejected: {ok_m_errs}")
+            extra_map = td_p / "extra_v11.map"
+            extra_map.write_text(real_map.read_text(encoding="utf-8") + "\nOCELOT_1.1 { } OCELOT_1.0;\n", encoding="utf-8")
+            _, ex_errs = parse_expected_map_symbols(extra_map)
+            expect(bool(ex_errs), "appended OCELOT_1.1 { } OCELOT_1.0; block was not rejected by parse_expected_map_symbols")
+            _, ex_m_errs = _parse_version_map_manifest(extra_map)
+            expect(bool(ex_m_errs), "appended OCELOT_1.1 { } OCELOT_1.0; block was not rejected by _parse_version_map_manifest")
 
         rsp_f = td_p / "flags.rsp"
         rsp_f.write_text("-std=c++20 -fno-exceptions -fno-rtti -fno-lto -march=native\n", encoding="utf-8")
@@ -6370,7 +6407,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--require-shared", action="store_true", help="Fail if shared library is missing.")
     ap.add_argument("--hooks-off", action="store_true", help="Fail if any test-hook symbol exists in library artifacts.")
     ap.add_argument("--check-linked-elfs", action="store_true", help="Audit linked x86-64/AArch64 ELF or arm64 Mach-O library and tests per symbol tier.")
-    ap.add_argument("--check-consumer-imports", action="store_true", help="Audit exact 31-symbol OCELOT_1.0 and 59-symbol OCELOT_1.0+2.0 consumer object & linked-ELF imports (R5-P2-02).")
+    ap.add_argument("--check-consumer-imports", action="store_true", help="Audit exact 59-symbol OCELOT_1.0 consumer object & linked-ELF imports on test_c99_abi.")
     ap.add_argument("--linked-elf", action="append", default=[], type=Path, help="Extra linked ELF to audit (implies --check-linked-elfs).")
     ap.add_argument("--arm64-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A NEON .o to audit.")
     ap.add_argument("--arm64-baseline-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A core/scalar .o to audit.")
