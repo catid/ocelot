@@ -3714,7 +3714,163 @@ def test_v2_r2_callback_reset_reentry_copy_scratch_and_collision_hardening():
                 dec.extract_diff()
             assert ei_ms_ed.value.code == ocelot._ffi.OCELOT_BAD_STATE
 
-                # R7-P1-07: Per-item snapshot & validation BEFORE advancing generator:
+        # R10-P2-04, R10-P2-05 & R10-P2-06:
+        # (1) Forged `__class__ = bytes` on `__bytes__` return value (or candidate item itself)
+        #     maps cleanly to `OCELOT_BAD_STATE` without leaking a descriptor `TypeError`;
+        # (2) `@staticmethod` and `@classmethod` `__bytes__` / `__buffer__` / `__release_buffer__`
+        #     hooks work and preserve exact raised exception identity (`ei.value is exc_instance`);
+        # (3) Stateful PEP 688 exporters receive standard `PyBUF_FULL_RO` (284) flags and always
+        #     execute `__release_buffer__` across repeated conversions!
+        class _ForgedBytesReturnObj:
+            __class__ = bytes
+
+        class _BytesReturningForgedClass(bytes):
+            def __bytes__(self):
+                return _ForgedBytesReturnObj()
+
+        class _ForgedCandidateObj:
+            __class__ = bytes
+
+        for forged_factory in (
+            lambda h0: _BytesReturningForgedClass(struct.pack("<4Q", h0, 1, 2, 3)),
+            lambda _h0: _ForgedCandidateObj(),
+        ):
+            forged_calls = []
+            dec.reset(t5c_cfg)
+            dec.set_lookup(lambda h0, _ff=forged_factory: (forged_calls.append(h0), [_ff(h0)])[1])
+            dec.ingest_local_batch(b"".join(loc_keys))
+            with pytest.raises(ocelot.OcelotError) as ei_fg:
+                dec.process_frame(f1)
+            assert ei_fg.value.code == ocelot._ffi.OCELOT_BAD_STATE
+            assert len(forged_calls) == 1
+            n_rem_fg = ocelot.ctypes.c_size_t(0x1111)
+            n_loc_fg = ocelot.ctypes.c_size_t(0x2222)
+            out_rem_fg = (ocelot.ctypes.c_uint8 * 64)(*([0xEE] * 64))
+            out_loc_fg = (ocelot.ctypes.c_uint8 * 64)(*([0xFF] * 64))
+            assert ocelot._ffi.lib.ocelot_v2_decoder_diff_counts(
+                dec._handle,
+                ocelot.ctypes.byref(n_rem_fg),
+                ocelot.ctypes.byref(n_loc_fg),
+            ) == ocelot._ffi.OCELOT_BAD_STATE
+            assert n_rem_fg.value == 0x1111 and n_loc_fg.value == 0x2222
+            assert ocelot._ffi.lib.ocelot_v2_decoder_extract_diff(
+                dec._handle, out_rem_fg, 2, out_loc_fg, 2
+            ) == ocelot._ffi.OCELOT_BAD_STATE
+            assert bytes(out_rem_fg) == b"\xee" * 64 and bytes(out_loc_fg) == b"\xff" * 64
+
+        for exc_static in (
+            KeyboardInterrupt("static_hook_keyboard_interrupt"),
+            _CustomBytesRuntimeError("static_hook_custom_runtime_error"),
+            _CustomBytesValueError("static_hook_custom_value_error"),
+            TypeError("static_hook_type_error"),
+            BufferError("static_hook_buffer_error"),
+        ):
+            class _StaticBytesRaise(bytes):
+                @staticmethod
+                def __bytes__():
+                    raise exc_static
+
+            class _StaticBufferRaise(bytearray):
+                @staticmethod
+                def __buffer__(flags: int):
+                    if flags != 284:
+                        raise RuntimeError(f"unexpected buffer flags {flags}")
+                    raise exc_static
+
+            class _ClassBytesRaise(bytes):
+                @classmethod
+                def __bytes__(cls):
+                    raise exc_static
+
+            class _ClassBufferRaise(bytearray):
+                @classmethod
+                def __buffer__(cls, flags: int):
+                    if flags != 284:
+                        raise RuntimeError(f"unexpected buffer flags {flags}")
+                    raise exc_static
+
+            class _InstanceBufferRaise(bytearray):
+                def __buffer__(self, flags: int):
+                    if flags != 284:
+                        raise RuntimeError(f"unexpected buffer flags {flags}")
+                    raise exc_static
+
+            for hook_cls in (_StaticBytesRaise, _ClassBytesRaise, _StaticBufferRaise, _ClassBufferRaise, _InstanceBufferRaise):
+                dec.reset(t5c_cfg)
+                dec.set_lookup(lambda h0, _hc=hook_cls: [_hc(struct.pack("<4Q", h0, 1, 2, 3))])
+                dec.ingest_local_batch(b"".join(loc_keys))
+                with pytest.raises(type(exc_static)) as ei_st:
+                    dec.process_frame(f1)
+                assert ei_st.value is exc_static
+                with pytest.raises(ocelot.OcelotError) as ei_st_dc:
+                    dec.diff_counts()
+                assert ei_st_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
+
+        class _StaticBytesValid(bytes):
+            _payload = b""
+
+            @staticmethod
+            def __bytes__():
+                return _StaticBytesValid._payload
+
+        dec.reset(t5c_cfg)
+
+        def static_valid_lookup(h0: int):
+            for k in by_h0.get(h0, ()):
+                _StaticBytesValid._payload = k
+                yield _StaticBytesValid(b"ignored")
+
+        # Validate stateful PEP 688 exporter (`PyBUF_FULL_RO == 284` + `__release_buffer__` unlock)
+        class _StatefulPep688Exporter(bytearray):
+            def __init__(self, raw_b: bytes) -> None:
+                super().__init__(raw_b)
+                self.acquires = 0
+                self.releases = 0
+                self.active = 0
+                self.flags_seen = []
+
+            def __buffer__(self, flags: int) -> memoryview:
+                if flags != 284:
+                    raise BufferError(f"expected PyBUF_FULL_RO (284), got {flags}")
+                if self.active != 0:
+                    raise BufferError("PEP 688 exporter lock leaked across conversion")
+                self.acquires += 1
+                self.active += 1
+                self.flags_seen.append(flags)
+                return super().__buffer__(flags)
+
+            def __release_buffer__(self, _mv: memoryview) -> None:
+                if self.active != 1:
+                    raise BufferError(f"invalid active export count {self.active}")
+                self.active -= 1
+                self.releases += 1
+
+        pep688_by_h0 = {
+            h0: [_StatefulPep688Exporter(k) for k in ks]
+            for h0, ks in by_h0.items()
+        }
+        for _pass_idx in range(2):
+            dec.reset(t5c_cfg)
+            dec.set_lookup(lambda h0: pep688_by_h0.get(h0, ()))
+            dec.ingest_local_batch(b"".join(loc_keys))
+            assert dec.process_frame(f1) is None
+            d_pep = dec.extract_diff()
+            assert d_pep.only_remote == b"".join(sorted(rem_keys))
+        all_exporters = [ex for ex_list in pep688_by_h0.values() for ex in ex_list]
+        assert sum(ex.acquires for ex in all_exporters) >= 2 * len(rem_keys)
+        for ex in all_exporters:
+            assert ex.active == 0
+            assert ex.acquires == ex.releases
+            assert all(fl == 284 for fl in ex.flags_seen)
+
+        # Also verify `@staticmethod __bytes__` positive reconciliation path unconditionally
+        dec.reset(t5c_cfg)
+        dec.set_lookup(static_valid_lookup)
+        dec.ingest_local_batch(b"".join(loc_keys))
+        assert dec.process_frame(f1) is None
+        assert dec.extract_diff().only_remote == b"".join(sorted(rem_keys))
+
+        # R7-P1-07: Per-item snapshot & validation BEFORE advancing generator:
         # (a) Reusing one mutable bytearray across distinct valid keys reconciles exactly;
         # (b) Releasing each yielded memoryview upon generator resumption reconciles exactly;
         # (c) Enforcing the 8-item bound stops without pulling item 9;

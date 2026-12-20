@@ -462,7 +462,20 @@ X86_ANY_GPR_TO_64: Dict[str, str] = {
     },
 }
 
+X86_GPR_BYTE_WIDTH: Dict[str, int] = {
+    "%rsp": 8, "%rbp": 8, "%rax": 8, "%rbx": 8, "%rcx": 8, "%rdx": 8, "%rsi": 8, "%rdi": 8,
+    **{f"%r{i}": 8 for i in range(8, 16)},
+    "%esp": 4, "%ebp": 4, "%eax": 4, "%ebx": 4, "%ecx": 4, "%edx": 4, "%esi": 4, "%edi": 4,
+    **{f"%r{i}d": 4 for i in range(8, 16)},
+    "%sp": 2, "%bp": 2, "%ax": 2, "%bx": 2, "%cx": 2, "%dx": 2, "%si": 2, "%di": 2,
+    **{f"%r{i}w": 2 for i in range(8, 16)},
+    "%spl": 1, "%bpl": 1, "%sil": 1, "%dil": 1,
+    "%al": 1, "%ah": 1, "%bl": 1, "%bh": 1, "%cl": 1, "%ch": 1, "%dl": 1, "%dh": 1,
+    **{f"%r{i}b": 1 for i in range(8, 16)},
+}
+
 X86_GPR_TOKEN_RE = re.compile(r"%[a-z0-9]+")
+X86_RIP_MEM_OP_RE = re.compile(r"^\*?(-?(?:0x[0-9a-fA-F]+|\d+)?)\(%rip\)$", re.I)
 
 
 def _extract_gprs_in_expr(expr: str) -> Set[str]:
@@ -474,14 +487,43 @@ def _extract_gprs_in_expr(expr: str) -> Set[str]:
     return out
 
 
+def _select_x86_mem_table_base_tags(
+    expr: str,
+    pin: Dict[str, FrozenSet[Tuple[object, ...]]],
+) -> FrozenSet[Tuple[object, ...]]:
+    """For a memory operand `disp(base, index, scale)`, extract provenance from the unscaled
+    table-base register without letting the integer array index register pollute table provenance,
+    while preserving `('UNK',)` if the table-base register itself has mixed/unknown provenance."""
+    lpar = expr.find("(")
+    rpar = expr.find(")", lpar + 1) if lpar != -1 else -1
+    if lpar == -1 or rpar == -1:
+        return frozenset({("UNK",)})
+    inner = [p.strip().lower() for p in expr[lpar + 1 : rpar].split(",")]
+    cand_gprs: List[str] = []
+    if inner and inner[0]:
+        g0 = X86_ANY_GPR_TO_64.get(inner[0])
+        if g0 is not None:
+            cand_gprs.append(g0)
+    if len(inner) >= 2 and inner[1] and (len(inner) < 3 or inner[2] in ("", "1")):
+        g1 = X86_ANY_GPR_TO_64.get(inner[1])
+        if g1 is not None and g1 not in cand_gprs:
+            cand_gprs.append(g1)
+    for cg in cand_gprs:
+        ctags = pin.get(cg, frozenset({("UNK",)}))
+        if any(t[0] == "TBL" for t in ctags):
+            return frozenset(t if t[0] == "TBL" else ("UNK",) for t in ctags)
+    return frozenset({("UNK",)})
+
+
 def _extract_x86_elf_per_jmp_targets_by_fn_idx(
     obj_path: Path,
     sec_funcs: Sequence[Tuple[str, str, Sequence[Tuple[int, str, str, str, str, str]]]],
 ) -> Dict[int, Dict[int, Set[int]]]:
-    """Parse ELF64 ET_REL (.o) relocations and attribute jump-table target sets and external
+    """Parse ELF64 ET_REL (.o) relocations and attribute jump-table target sets, inline `.text`
+    pointer slots, local RIP-relative code pointers, nested PIC dispatches, and proven external
     GOT/PLT tail-call transfers to each INDIVIDUAL indirect `jmp` instruction index `u`
-    (`fi -> {u: Set[target_addr]}`), preserving `u not in out[fi]` fallback for any
-    genuinely unresolved indirect dispatch (R8-P1-02, R8-P1-03, R9-P1-01, R9-P1-02, R9-P2-01)."""
+    (`fi -> {u: Set[target_addr]}`), preserving `u not in out[fi]` fallback whenever any
+    incoming path carries unresolved `('UNK',)` provenance (R8-P1-02..R10-P2-01)."""
     if not obj_path.is_file() or not sec_funcs:
         return {}
     raw = obj_path.read_bytes()
@@ -559,6 +601,9 @@ def _extract_x86_elf_per_jmp_targets_by_fn_idx(
         funcs_by_sec.setdefault(sname, []).append((fi, insns[0][0], insns[-1][0] + last_len, insns))
 
     ins_data_refs: Dict[int, Dict[int, Set[Tuple[int, int]]]] = {}
+    ins_code_refs: Dict[int, Dict[int, Set[Tuple[str, int]]]] = {}
+    ins_exec_slot_refs: Dict[int, Dict[int, Set[Tuple[str, int]]]] = {}
+    exec_slot_code_relocs: Dict[Tuple[str, int], Set[Tuple[str, int]]] = {}
     ext_reloc_insns: Dict[int, Set[int]] = {}
     all_ro_tbs: Dict[int, Set[int]] = {}
 
@@ -567,11 +612,12 @@ def _extract_x86_elf_per_jmp_targets_by_fn_idx(
             continue
         if (shdrs[sh_info][2] & 0x4) == 0:
             continue
-        cand_fns = funcs_by_sec.get(sec_names[sh_info], ())
-        if not cand_fns or sh_off + sh_sz > len(raw):
+        sec_nm = sec_names[sh_info]
+        if sh_off + sh_sz > len(raw):
             continue
         syms = _get_syms(sh_link)
         entsz = sh_entsz if sh_entsz >= 24 else 24
+        cand_fns = funcs_by_sec.get(sec_nm, ())
         for pos in range(sh_off, sh_off + sh_sz - entsz + 1, entsz):
             r_offset, r_info, r_addend = struct.unpack_from("<QQq", raw, pos)
             sym_i = r_info >> 32
@@ -579,6 +625,13 @@ def _extract_x86_elf_per_jmp_targets_by_fn_idx(
             if sym_i >= len(syms):
                 continue
             st_shndx, st_val = syms[sym_i]
+            # Record executable-target pointer slots emitted inline inside `.text*` (R10-P1-01)
+            if 0 < st_shndx < len(shdrs) and (shdrs[st_shndx][2] & 0x4) != 0 and r_type in (1, 2, 10, 11):
+                slot_tgt = st_val + r_addend
+                if slot_tgt >= 0:
+                    exec_slot_code_relocs.setdefault((sec_nm, r_offset), set()).add((sec_names[st_shndx], slot_tgt))
+            if not cand_fns:
+                continue
             for fi, f_lo, f_hi, insns in cand_fns:
                 if not (f_lo <= r_offset < f_hi):
                     continue
@@ -596,6 +649,17 @@ def _extract_x86_elf_per_jmp_targets_by_fn_idx(
                 if st_shndx == 0:  # SHN_UNDEF external symbol (e.g. external@GOTPCREL / PLT)
                     ext_reloc_insns.setdefault(fi, set()).add(matched_idx)
                     break
+                if 0 < st_shndx < len(shdrs) and (shdrs[st_shndx][2] & 0x4) != 0:
+                    if r_type in (2, 4, 9, 41, 42):
+                        ctb = st_val + r_addend + rip_delta
+                    elif r_type in (1, 10, 11):
+                        ctb = st_val + r_addend
+                    else:
+                        break
+                    if ctb >= 0:
+                        ins_code_refs.setdefault(fi, {}).setdefault(matched_idx, set()).add((sec_names[st_shndx], ctb))
+                        ins_exec_slot_refs.setdefault(fi, {}).setdefault(matched_idx, set()).add((sec_names[st_shndx], ctb))
+                    break
                 if not _is_data_sec(st_shndx):
                     break
                 if r_type in (2, 4, 9, 41, 42):  # PC32 / PLT32 / GOTPCREL*
@@ -608,9 +672,6 @@ def _extract_x86_elf_per_jmp_targets_by_fn_idx(
                     ins_data_refs.setdefault(fi, {}).setdefault(matched_idx, set()).add((st_shndx, tb))
                     all_ro_tbs.setdefault(st_shndx, set()).add(tb)
                 break
-
-    if not ins_data_refs and not ext_reloc_insns:
-        return {}
 
     # 1-hop pointer dereference (e.g. `.data.rel.ro` pointer `.quad .Ljtab` -> `.rodata` jump table -> `.text`, R9-P1-02)
     ptr_forward: Dict[Tuple[int, int], Set[Tuple[int, int]]] = {}
@@ -682,14 +743,19 @@ def _extract_x86_elf_per_jmp_targets_by_fn_idx(
     # Only data symbols that actually resolve to >= 1 executable target are code jump tables (R9-P1-02)!
     resolved_code_tables = frozenset(k for k, v in targets_of_table.items() if v)
 
+    unk_tag_set: FrozenSet[Tuple[object, ...]] = frozenset({("UNK",)})
+    entry_prov: Dict[str, FrozenSet[Tuple[object, ...]]] = {
+        reg_nm: unk_tag_set for reg_nm in X86_GPR64_SET if reg_nm != "%rsp"
+    }
+
     out_per_fn: Dict[int, Dict[int, Set[int]]] = {}
-    affected_fis = sorted(set(ins_data_refs) | set(ext_reloc_insns))
-    for fi in affected_fis:
-        f_sec, _f_nm, insns = sec_funcs[fi]
+    for fi, (f_sec, _f_nm, insns) in enumerate(sec_funcs):
         n_ins = len(insns)
         if n_ins == 0:
             continue
-        f_lo, f_hi = insns[0][0], insns[-1][0]
+        f_lo = insns[0][0]
+        f_hi_end = insns[-1][0] + max(1, len(insns[-1][5].split()))
+        f_hi = insns[-1][0]
         addr_to_idx = {ins[0]: idx for idx, ins in enumerate(insns)}
         direct_succs: List[List[int]] = [[] for _ in range(n_ins)]
         ind_jmps: List[int] = []
@@ -716,17 +782,16 @@ def _extract_x86_elf_per_jmp_targets_by_fn_idx(
             continue
 
         f_drefs = ins_data_refs.get(fi, {})
+        f_crefs = ins_code_refs.get(fi, {})
+        f_eslots = ins_exec_slot_refs.get(fi, {})
         f_ext = ext_reloc_insns.get(fi, set())
 
-        # Forward GPR provenance tracking: Tag = ("TBL", ro_shndx, tb) | ("EXT",)
-        prov_in: List[Optional[Dict[str, FrozenSet[Tuple[object, ...]]]]] = [None] * n_ins
-        prov_in[0] = {}
-        wl: List[int] = [0]
-        while wl:
-            u = wl.pop()
-            pin = prov_in[u]
-            if pin is None:
-                continue
+        def _next_rip_of(u_idx: int) -> int:
+            if (u_idx + 1) < n_ins:
+                return insns[u_idx + 1][0]
+            return f_hi_end
+
+        def _step_prov(u: int, pin: Dict[str, FrozenSet[Tuple[object, ...]]]) -> Dict[str, FrozenSet[Tuple[object, ...]]]:
             pout = dict(pin)
             ins_u = insns[u]
             mn_u = ins_u[1].lower()
@@ -741,93 +806,199 @@ def _extract_x86_elf_per_jmp_targets_by_fn_idx(
                 for (rs, tb) in f_drefs.get(u, ())
                 if (rs, tb) in resolved_code_tables
             }
+            u_code_tags: Set[Tuple[object, ...]] = {
+                ("CODE", csec, caddr)
+                for (csec, caddr) in f_crefs.get(u, ())
+                if csec == f_sec and caddr in addr_to_idx
+            }
             u_is_ext = u in f_ext
 
             if mn_u in ("call", "callq"):
                 for cs_r in ("%rax", "%rcx", "%rdx", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"):
-                    pout.pop(cs_r, None)
+                    pout[cs_r] = unk_tag_set
             elif "," in code_u and not mn_u.startswith(("cmp", "test")):
+                if mn_u.startswith("xchg") and not _is_x86_alignment_padding_insn(ins_u):
+                    lr_u = code_u.split(None, 1)[1] if len(code_u.split(None, 1)) > 1 else ""
+                    for xt in lr_u.split(","):
+                        xg = X86_ANY_GPR_TO_64.get(xt.strip().lower())
+                        if xg is not None and xg != "%rsp":
+                            pout[xg] = unk_tag_set
+                    return pout
                 src_part, dst_part = code_u.rsplit(",", 1)
                 dst_g = X86_ANY_GPR_TO_64.get(dst_part.strip().lower())
                 if dst_g is not None and dst_g != "%rsp":
-                    if u_tbl_tags:
+                    src_expr = src_part.split(None, 1)[1].strip() if len(src_part.split(None, 1)) > 1 else ""
+                    has_mem_deref = "(" in src_expr and not mn_u.startswith("lea")
+                    if u_tbl_tags and mn_u.startswith(("mov", "lea")):
                         pout[dst_g] = frozenset(u_tbl_tags)
                     elif u_is_ext and mn_u.startswith(("mov", "lea")):
                         pout[dst_g] = frozenset({("EXT",)})
-                    elif mn_u.startswith(("mov", "lea", "add")):
-                        src_expr = src_part.split(None, 1)[1] if len(src_part.split(None, 1)) > 1 else ""
-                        src_regs = _extract_gprs_in_expr(src_expr)
-                        if mn_u.startswith("add"):
-                            src_regs.add(dst_g)
-                        acc_tags: Set[Tuple[object, ...]] = set()
-                        has_mem_deref = "(" in src_expr and not mn_u.startswith("lea")
-                        for sr in src_regs:
-                            for tg in pin.get(sr, ()):
-                                if tg[0] == "EXT" and (has_mem_deref or mn_u.startswith("add")):
-                                    continue
-                                acc_tags.add(tg)
-                        if acc_tags:
-                            pout[dst_g] = frozenset(acc_tags)
+                    elif u_code_tags and mn_u.startswith("lea") and not f_drefs.get(u):
+                        pout[dst_g] = frozenset(u_code_tags)
+                    elif u_code_tags and mn_u.startswith("mov") and not has_mem_deref and not f_drefs.get(u):
+                        pout[dst_g] = frozenset(u_code_tags)
+                    elif mn_u.startswith("lea"):
+                        m_rip = X86_RIP_MEM_OP_RE.match(src_expr)
+                        if m_rip and not f_drefs.get(u) and not u_is_ext:
+                            disp_s = m_rip.group(1)
+                            disp_v = int(disp_s, 0) if disp_s not in ("", "-", None) else 0
+                            cand_addr = _next_rip_of(u) + disp_v
+                            if cand_addr in addr_to_idx:
+                                pout[dst_g] = frozenset({("CODE", f_sec, cand_addr)})
+                            else:
+                                pout[dst_g] = unk_tag_set
                         else:
-                            pout.pop(dst_g, None)
+                            pout[dst_g] = unk_tag_set
+                    elif mn_u.startswith("mov"):
+                        if has_mem_deref:
+                            m_rip_m = X86_RIP_MEM_OP_RE.match(src_expr)
+                            if m_rip_m and not f_drefs.get(u) and not u_is_ext:
+                                disp_s = m_rip_m.group(1)
+                                disp_v = int(disp_s, 0) if disp_s not in ("", "-", None) else 0
+                                slot_off = _next_rip_of(u) + disp_v
+                                slot_tgts = {
+                                    ("CODE", s_sec, s_addr)
+                                    for (s_sec, s_addr) in exec_slot_code_relocs.get((f_sec, slot_off), ())
+                                    if s_sec == f_sec and s_addr in addr_to_idx
+                                }
+                                pout[dst_g] = frozenset(slot_tgts) if slot_tgts else unk_tag_set
+                            else:
+                                pout[dst_g] = _select_x86_mem_table_base_tags(src_expr, pin)
+                        else:
+                            s_g = X86_ANY_GPR_TO_64.get(src_expr.lower())
+                            if s_g is not None and s_g != "%rsp" and src_expr.lower() == s_g:
+                                pout[dst_g] = pin.get(s_g, unk_tag_set)
+                            else:
+                                pout[dst_g] = unk_tag_set
+                    elif mn_u.startswith("add"):
+                        s_g = X86_ANY_GPR_TO_64.get(src_expr.lower())
+                        if s_g is not None and s_g != "%rsp" and "(" not in src_expr:
+                            s_tags = pin.get(s_g, unk_tag_set)
+                            d_tags = pin.get(dst_g, unk_tag_set)
+                            if (
+                                s_tags
+                                and d_tags
+                                and all(t[0] == "TBL" for t in s_tags)
+                                and all(t[0] == "TBL" for t in d_tags)
+                            ):
+                                pout[dst_g] = s_tags | d_tags
+                            else:
+                                pout[dst_g] = unk_tag_set
+                        elif src_expr.startswith("$") and all(t[0] == "TBL" for t in pin.get(dst_g, unk_tag_set)):
+                            pout[dst_g] = pin.get(dst_g, unk_tag_set)
+                        else:
+                            pout[dst_g] = unk_tag_set
                     else:
-                        pout.pop(dst_g, None)
-            elif mn_u in ("pop", "popq"):
+                        pout[dst_g] = unk_tag_set
+            elif mn_u in ("pop", "popq", "inc", "incq", "dec", "decq", "neg", "negq", "not", "notq"):
                 op_p = code_u.split(None, 1)[1].strip().lower() if len(code_u.split(None, 1)) > 1 else ""
                 dg = X86_ANY_GPR_TO_64.get(op_p)
-                if dg is not None:
-                    pout.pop(dg, None)
+                if dg is not None and dg != "%rsp":
+                    pout[dg] = unk_tag_set
+            return pout
 
-            for v in direct_succs[u]:
-                pv = prov_in[v]
-                if pv is None:
-                    prov_in[v] = dict(pout)
-                    wl.append(v)
-                else:
-                    all_ks = set(pv) | set(pout)
-                    m_pv: Dict[str, FrozenSet[Tuple[object, ...]]] = {}
-                    for rk in all_ks:
-                        u_set = pv.get(rk, frozenset()) | pout.get(rk, frozenset())
-                        if u_set:
-                            m_pv[rk] = u_set
-                    if m_pv != pv:
-                        prov_in[v] = m_pv
-                        wl.append(v)
-
+        # Joint CFG-provenance fixed point (R10-P1-01, R10-P1-02, R10-P2-01):
+        # Resolve indirect jump tables/slots and feed confirmed table edges into `cfg_succs`
+        # so nested PIC dispatch blocks reached only via an outer jump table receive exact provenance!
+        cfg_succs: List[List[int]] = [list(s) for s in direct_succs]
         fn_jmp_map: Dict[int, Set[int]] = {}
-        for u in ind_jmps:
-            if u in f_ext:
-                fn_jmp_map[u] = set()
-                continue
-            direct_tbls = [
-                (rs, tb) for (rs, tb) in f_drefs.get(u, ()) if (rs, tb) in resolved_code_tables
-            ]
-            if direct_tbls:
-                fn_jmp_map[u] = {
-                    addr
-                    for key in direct_tbls
-                    for (t_sec, addr) in targets_of_table.get(key, ())
-                    if t_sec == f_sec and f_lo <= addr <= f_hi
-                }
-                continue
-            u_pin = prov_in[u] or {}
-            eff_u = re.sub(r"^(?:notrack|bnd)\s+", "", insns[u][2].strip(), flags=re.I)
-            jmp_op = eff_u.split(None, 1)[1].strip() if len(eff_u.split(None, 1)) > 1 else ""
-            u_regs = _extract_gprs_in_expr(jmp_op)
-            reg_tags: Set[Tuple[object, ...]] = set()
-            for ur in u_regs:
-                reg_tags.update(u_pin.get(ur, ()))
-            tbl_from_regs = [(int(t[1]), int(t[2])) for t in reg_tags if t[0] == "TBL"]  # type: ignore[arg-type]
-            if tbl_from_regs:
-                fn_jmp_map[u] = {
-                    addr
-                    for key in tbl_from_regs
-                    for (t_sec, addr) in targets_of_table.get(key, ())
-                    if t_sec == f_sec and f_lo <= addr <= f_hi
-                }
-            elif ("EXT",) in reg_tags and "(" not in jmp_op:
-                fn_jmp_map[u] = set()
-            # Otherwise leave `u` unmapped so per-dispatch fallback remains active (R9-P1-02)!
+        for _outer_round in range(len(ind_jmps) + 1):
+            prov_in: List[Optional[Dict[str, FrozenSet[Tuple[object, ...]]]]] = [None] * n_ins
+            prov_in[0] = dict(entry_prov)
+            wl: List[int] = [0]
+            while wl:
+                u = wl.pop()
+                pin = prov_in[u]
+                if pin is None:
+                    continue
+                pout = _step_prov(u, pin)
+                for v in cfg_succs[u]:
+                    pv = prov_in[v]
+                    if pv is None:
+                        prov_in[v] = dict(pout)
+                        wl.append(v)
+                    else:
+                        m_pv: Dict[str, FrozenSet[Tuple[object, ...]]] = {
+                            rk: pv.get(rk, unk_tag_set) | pout.get(rk, unk_tag_set)
+                            for rk in entry_prov
+                        }
+                        if m_pv != pv:
+                            prov_in[v] = m_pv
+                            wl.append(v)
+
+            new_jmp_map: Dict[int, Set[int]] = {}
+            added_cfg_edge = False
+            for u in ind_jmps:
+                if u in f_ext:
+                    new_jmp_map[u] = set()
+                    continue
+                direct_tbls = [
+                    (rs, tb) for (rs, tb) in f_drefs.get(u, ()) if (rs, tb) in resolved_code_tables
+                ]
+                if direct_tbls:
+                    new_jmp_map[u] = {
+                        addr
+                        for key in direct_tbls
+                        for (t_sec, addr) in targets_of_table.get(key, ())
+                        if t_sec == f_sec and f_lo <= addr <= f_hi
+                    }
+                else:
+                    eff_u = re.sub(r"^(?:notrack|bnd)\s+", "", insns[u][2].strip(), flags=re.I)
+                    jmp_op = eff_u.split(None, 1)[1].strip() if len(eff_u.split(None, 1)) > 1 else ""
+                    m_rip_j = X86_RIP_MEM_OP_RE.match(jmp_op)
+                    if m_rip_j and not f_drefs.get(u):
+                        slot_candidates: Set[Tuple[str, int]] = set(f_eslots.get(u, ()))
+                        if not slot_candidates:
+                            disp_s = m_rip_j.group(1)
+                            disp_v = int(disp_s, 0) if disp_s not in ("", "-", None) else 0
+                            slot_candidates.add((f_sec, _next_rip_of(u) + disp_v))
+                        slot_addrs: Set[int] = set()
+                        all_slots_resolved = True
+                        for s_sec, s_off in slot_candidates:
+                            rel_tgts = exec_slot_code_relocs.get((s_sec, s_off))
+                            if not rel_tgts:
+                                all_slots_resolved = False
+                                break
+                            for t_sec, t_addr in rel_tgts:
+                                if t_sec == f_sec and t_addr in addr_to_idx:
+                                    slot_addrs.add(t_addr)
+                        if all_slots_resolved and slot_addrs:
+                            new_jmp_map[u] = slot_addrs
+                    elif prov_in[u] is not None:
+                        u_pin = prov_in[u]
+                        if u_pin is not None:
+                            if "(" in jmp_op:
+                                reg_tags = set(_select_x86_mem_table_base_tags(jmp_op, u_pin))
+                            else:
+                                u_regs = _extract_gprs_in_expr(jmp_op)
+                                reg_tags = set()
+                                for ur in u_regs:
+                                    reg_tags.update(u_pin.get(ur, unk_tag_set))
+                            if reg_tags and ("UNK",) not in reg_tags:
+                                resolved_addrs: Set[int] = set()
+                                for tg in reg_tags:
+                                    if tg[0] == "TBL":
+                                        t_key = (int(tg[1]), int(tg[2]))  # type: ignore[arg-type]
+                                        for t_sec, addr in targets_of_table.get(t_key, ()):
+                                            if t_sec == f_sec and f_lo <= addr <= f_hi:
+                                                resolved_addrs.add(addr)
+                                    elif tg[0] == "CODE":
+                                        if tg[1] == f_sec and int(tg[2]) in addr_to_idx:  # type: ignore[arg-type]
+                                            resolved_addrs.add(int(tg[2]))  # type: ignore[arg-type]
+                                if resolved_addrs:
+                                    new_jmp_map[u] = resolved_addrs
+                                elif reg_tags == {("EXT",)} and "(" not in jmp_op:
+                                    new_jmp_map[u] = set()
+                for tgt_a in sorted(new_jmp_map.get(u, ())):
+                    t_idx = addr_to_idx.get(tgt_a)
+                    if t_idx is not None and t_idx != u and t_idx not in cfg_succs[u]:
+                        cfg_succs[u].append(t_idx)
+                        added_cfg_edge = True
+
+            fn_jmp_map = new_jmp_map
+            if not added_cfg_edge:
+                break
+
         if fn_jmp_map:
             out_per_fn[fi] = fn_jmp_map
     return out_per_fn
@@ -939,7 +1110,41 @@ X86_MOV_REG_TO_MEM_RE = re.compile(
 X86_MOV_MEM_TO_REG_RE = re.compile(
     r"^movq?\s+(-?(?:0x[0-9a-fA-F]+|\d+)?\(%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5])\))\s*,\s*(%r(?:bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))$"
 )
-X86_FIXED_RIP_JMP_OP_RE = re.compile(r"^\*[^,()]*\(%rip\)", re.I)
+X86_SHIFT_ROT_MNEM_RE = re.compile(r"^(?:shl|shr|sal|sar|rol|ror|rcl|rcr)([bwlq])?$")
+X86_MAX_TRACKED_SAVED_MEM_SLOTS = 4096
+
+
+def _x86_mem_store_width(mnem: str, code: str, operands: Sequence[str] = ()) -> int:
+    if "%zmm" in code:
+        return 64
+    if "%ymm" in code:
+        return 32
+    if "%xmm" in code:
+        return 16
+    if re.search(r"%mm[0-7]\b", code):
+        return 8
+    ml = mnem.lower()
+    if ml.startswith("set"):
+        return 1
+    m_sr = X86_SHIFT_ROT_MNEM_RE.match(ml)
+    if m_sr:
+        sfx = m_sr.group(1) or "q"
+        return {"b": 1, "w": 2, "l": 4, "q": 8}[sfx]
+    for op in operands:
+        op_clean = op.strip().lower()
+        if "(" not in op_clean and op_clean in X86_GPR_BYTE_WIDTH:
+            return X86_GPR_BYTE_WIDTH[op_clean]
+    if ml in ("fstpt", "fbstp"):
+        return 10
+    if ml in ("fstps", "fsts", "fistps", "fistl", "fisttps", "fisttpl"):
+        return 4
+    if ml.endswith("b") and ml not in ("sub", "sbb"):
+        return 1
+    if ml.endswith("w"):
+        return 2
+    if ml.endswith("l") and ml not in ("mul", "imul", "call"):
+        return 4
+    return 8
 
 
 def _invalidate_x86_saved_mem_range(
@@ -1011,7 +1216,7 @@ def _step_x86_stack_alias_insn(
         sk = _extract_stack_slot_key(dst_mem, has_rbp_frame, cur)
         if sk is not None:
             _invalidate_x86_saved_mem_range(cur, sk, 8)
-            if src_r in cur and sum(1 for k in cur if k.startswith("@mem:")) < 16:
+            if src_r in cur and sum(1 for k in cur if k.startswith("@mem:")) < X86_MAX_TRACKED_SAVED_MEM_SLOTS:
                 cur[f"@mem:{sk}"] = cur[src_r]
         return cur
     m_m2r = X86_MOV_MEM_TO_REG_RE.match(code)
@@ -1041,7 +1246,7 @@ def _step_x86_stack_alias_insn(
             new_off = boff - 8
             cur["%rsp"] = (rtag, new_off)
             _invalidate_x86_saved_mem_range(cur, f"{rtag}:{new_off}", 8)
-            if saved_val is not None and sum(1 for k in cur if k.startswith("@mem:")) < 16:
+            if saved_val is not None and sum(1 for k in cur if k.startswith("@mem:")) < X86_MAX_TRACKED_SAVED_MEM_SLOTS:
                 cur[f"@mem:{rtag}:{new_off}"] = saved_val
         return cur
     if mnem in ("call", "callq"):
@@ -1064,8 +1269,14 @@ def _step_x86_stack_alias_insn(
             else:
                 cur.pop(dst_g64, None)
         return cur
-    if mnem in ("inc", "incq", "dec", "decq"):
-        op_part = code.split(None, 1)[1].strip().lower() if len(code.split(None, 1)) > 1 else ""
+    if mnem.startswith(("inc", "dec")):
+        op_raw_id = code.split(None, 1)[1].strip() if len(code.split(None, 1)) > 1 else ""
+        op_part = op_raw_id.lower()
+        if "(" in op_raw_id:
+            sk_id = _extract_stack_slot_key(op_raw_id, has_rbp_frame, cur)
+            if sk_id is not None:
+                _invalidate_x86_saved_mem_range(cur, sk_id, _x86_mem_store_width(mnem, code, (op_raw_id,)))
+            return cur
         delta = 1 if mnem.startswith("inc") else -1
         g64 = X86_ANY_GPR_TO_64.get(op_part)
         if g64 == "%rsp":
@@ -1092,18 +1303,28 @@ def _step_x86_stack_alias_insn(
     if "," in code and not mnem.startswith(("cmp", "test")):
         if mnem.startswith("xchg") and not _is_x86_alignment_padding_insn(ins):
             lhs_rhs = code.split(None, 1)[1] if len(code.split(None, 1)) > 1 else ""
-            for op_tok in (t.strip().lower() for t in lhs_rhs.split(",")):
+            x_ops = [t.strip() for t in lhs_rhs.split(",")]
+            x_w = _x86_mem_store_width(mnem, code, x_ops)
+            for op_raw in x_ops:
+                if "(" in op_raw:
+                    sk_x = _extract_stack_slot_key(op_raw, has_rbp_frame, cur)
+                    if sk_x is not None:
+                        _invalidate_x86_saved_mem_range(cur, sk_x, x_w)
+            for op_raw in x_ops:
+                op_tok = op_raw.lower()
                 g64 = X86_ANY_GPR_TO_64.get(op_tok)
                 if g64 == "%rsp":
                     cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
                 elif g64 is not None:
                     cur.pop(g64, None)
             return cur
-        dst_op = code.rsplit(",", 1)[-1].strip()
+        src_lhs, dst_rhs = code.rsplit(",", 1)
+        src_op = src_lhs.split(None, 1)[1].strip() if len(src_lhs.split(None, 1)) > 1 else ""
+        dst_op = dst_rhs.strip()
         if "(" in dst_op:
             sk_d = _extract_stack_slot_key(dst_op, has_rbp_frame, cur)
             if sk_d is not None:
-                w_b = 64 if "%zmm" in code else (32 if "%ymm" in code else (16 if "%xmm" in code else 8))
+                w_b = _x86_mem_store_width(mnem, code, (src_op, dst_op))
                 _invalidate_x86_saved_mem_range(cur, sk_d, w_b)
             return cur
         dst_g64 = X86_ANY_GPR_TO_64.get(dst_op.lower())
@@ -1112,6 +1333,12 @@ def _step_x86_stack_alias_insn(
             return cur
         if dst_g64 is not None:
             cur.pop(dst_g64, None)
+        return cur
+    if "(" in code and (mnem.startswith(("neg", "not", "set")) or bool(X86_SHIFT_ROT_MNEM_RE.match(mnem))):
+        op_u = code.split(None, 1)[1].strip() if len(code.split(None, 1)) > 1 else ""
+        sk_u = _extract_stack_slot_key(op_u, has_rbp_frame, cur)
+        if sk_u is not None:
+            _invalidate_x86_saved_mem_range(cur, sk_u, _x86_mem_store_width(mnem, code, (op_u,)))
     return cur
 
 
@@ -1130,17 +1357,15 @@ def _is_x86_raw_external_tail_jmp(
     insns: Sequence[Tuple[int, str, str, str, str, str]],
     u: int,
 ) -> bool:
-    """Detect proven external / single-slot RIP-relative indirect tail transfers in raw disassembly
-    (`jmp *sym@GOTPCREL(%rip)`, `jmp *0x0(%rip)`, `@plt`, or `mov sym@GOTPCREL(%rip), %reg; jmp *%reg`)
-    so acyclic tail calls never fabricate speculative local backedges (R9-P2-01)."""
+    """Detect proven external GOT/PLT indirect tail transfers in raw disassembly ONLY when
+    positive external relocation/symbol evidence (`@plt`, `@gotpcrel`, `@got`, `_global_offset_table_`)
+    is present — never classifying bare `*disp(%rip)` local slots as external (R9-P2-01, R10-P1-01)."""
     eff_raw = re.sub(r"^(?:notrack|bnd)\s+", "", insns[u][3].strip(), flags=re.I)
     low_raw = eff_raw.lower()
-    if any(tok in low_raw for tok in ("@plt", "@gotpcrel", "@got")):
+    if any(tok in low_raw for tok in ("@plt", "@gotpcrel", "@got", "_global_offset_table_")):
         return True
     eff_code = re.sub(r"^(?:notrack|bnd)\s+", "", insns[u][2].strip(), flags=re.I)
     jmp_op = eff_code.split(None, 1)[1].strip() if len(eff_code.split(None, 1)) > 1 else ""
-    if X86_FIXED_RIP_JMP_OP_RE.match(jmp_op):
-        return True
     if jmp_op.startswith("*%") and "(" not in jmp_op:
         treg = X86_ANY_GPR_TO_64.get(jmp_op[1:].strip().lower())
         if treg is not None:
@@ -1152,7 +1377,7 @@ def _is_x86_raw_external_tail_jmp(
                 if "," in k_code:
                     d_op = X86_ANY_GPR_TO_64.get(k_code.rsplit(",", 1)[-1].strip().lower())
                     if d_op == treg:
-                        return any(tok in k_raw for tok in ("@gotpcrel", "@got", "@plt"))
+                        return any(tok in k_raw for tok in ("@gotpcrel", "@got", "@plt", "_global_offset_table_"))
     return False
 
 
@@ -3430,16 +3655,18 @@ def build_symbol_tier_map(
     norm_to_tier: Dict[str, str] = {}
     nm_bin = pick_tool("nm", "llvm-nm-20", "llvm-nm", "aarch64-linux-gnu-nm")
     llvm_nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "aarch64-linux-gnu-nm", "nm")
+    macho_nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm")
     for tier, objs in objs_by_tier.items():
         if tier == "WASM_SIMD128":
             continue
         for obj in objs:
             hdr20 = obj.read_bytes()[:20] if obj.is_file() else b""
-            use_nm = (
-                llvm_nm_bin
-                if (len(hdr20) >= 20 and hdr20[:4] == b"\x7fELF" and struct.unpack_from("<H", hdr20, 18)[0] == 183)
-                else nm_bin
-            )
+            if macho or is_any_macho(obj):
+                use_nm = macho_nm_bin
+            elif len(hdr20) >= 20 and hdr20[:4] == b"\x7fELF" and struct.unpack_from("<H", hdr20, 18)[0] == 183:
+                use_nm = llvm_nm_bin
+            else:
+                use_nm = nm_bin
             nm_opts = ["-U"] if macho else ["-C", "--defined-only"]
             nm_out = subprocess.run([use_nm, *nm_opts, str(obj)], check=True, capture_output=True, text=True).stdout
             for line in nm_out.splitlines():
@@ -4516,20 +4743,22 @@ def run_selftest() -> None:
 
     # 10i. R4-P1-02: Aligned-loop YMM & ZMM stack-alias spills following unconditional jmp + unreachable NOP padding
     #      MUST produce 2 detections each in both unpadded and padded forms (GNU + LLVM objdump syntax)!
-    for pad_tag, pad_ins_gnu, pad_ins_llvm, loop_off in (
-        ("unpadded", "", "", "7"),
-        ("padded", "       7:\t66 90\txchg %ax,%ax\n", "       7: 66 90\tnop\n", "9"),
+    for pad_tag, pad_ins_gnu, pad_ins_llvm, loop_off, y_offs, z_offs in (
+        ("unpadded", "", "", "7", ("b", "f", "13", "15"), ("d", "13", "19", "1b")),
+        ("padded", "       7:\t66 90\txchg %ax,%ax\n", "       7: 66 90\tnop\n", "9", ("d", "11", "15", "17"), ("f", "15", "1b", "1d")),
     ):
+        y_xor, y_ld, y_jne, y_ret = y_offs
+        z_xor, z_ld, z_jne, z_ret = z_offs
         ymm_gnu = (
             f"0000000000000000 <avx2_loop_{pad_tag}>:\n"
             f"       0:\t48 8d 44 24 20\tleaq 0x20(%rsp),%rax\n"
             f"       5:\teb {'00' if pad_tag == 'unpadded' else '02'}\tjmp {loop_off} <avx2_loop_{pad_tag}+0x{loop_off}>\n"
             f"{pad_ins_gnu}"
             f"       {loop_off}:\tc5 fd 7f 00\tvmovdqa %ymm0,(%rax)\n"
-            f"       d:\tc5 f5 ef c1\tvpxor %ymm1,%ymm0,%ymm0\n"
-            f"      11:\tc5 fd 6f 10\tvmovdqa (%rax),%ymm2\n"
-            f"      15:\t75 {'f0' if pad_tag == 'unpadded' else 'f2'}\tjne {loop_off} <avx2_loop_{pad_tag}+0x{loop_off}>\n"
-            f"      17:\tc3\tretq\n"
+            f"       {y_xor}:\tc5 f5 ef c1\tvpxor %ymm1,%ymm0,%ymm0\n"
+            f"      {y_ld:>2}:\tc5 fd 6f 10\tvmovdqa (%rax),%ymm2\n"
+            f"      {y_jne}:\t75 f2\tjne {loop_off} <avx2_loop_{pad_tag}+0x{loop_off}>\n"
+            f"      {y_ret}:\tc3\tretq\n"
         )
         ymm_llvm = (
             f"0000000000000000 <avx2_loop_llvm_{pad_tag}>:\n"
@@ -4537,10 +4766,10 @@ def run_selftest() -> None:
             f"       5: eb {'00' if pad_tag == 'unpadded' else '02'}\tjmp\t0x{loop_off} <avx2_loop_llvm_{pad_tag}+0x{loop_off}>\n"
             f"{pad_ins_llvm}"
             f"       {loop_off}: c5 fd 7f 00\tvmovdqa\t%ymm0, (%rax)\n"
-            f"       d: c5 f5 ef c1\tvpxor\t%ymm1, %ymm0, %ymm0\n"
-            f"      11: c5 fd 6f 10\tvmovdqa\t(%rax), %ymm2\n"
-            f"      15: 75 {'f0' if pad_tag == 'unpadded' else 'f2'}\tjne\t0x{loop_off} <avx2_loop_llvm_{pad_tag}+0x{loop_off}>\n"
-            f"      17: c3\tretq\n"
+            f"       {y_xor}: c5 f5 ef c1\tvpxor\t%ymm1, %ymm0, %ymm0\n"
+            f"      {y_ld:>2}: c5 fd 6f 10\tvmovdqa\t(%rax), %ymm2\n"
+            f"      {y_jne}: 75 f2\tjne\t0x{loop_off} <avx2_loop_llvm_{pad_tag}+0x{loop_off}>\n"
+            f"      {y_ret}: c3\tretq\n"
         )
         expect(len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(ymm_gnu))) == 2,
                f"R4-P1-02: GNU YMM {pad_tag} aligned-loop spill detection count != 2")
@@ -4553,10 +4782,10 @@ def run_selftest() -> None:
             f"       5:\teb {'00' if pad_tag == 'unpadded' else '02'}\tjmp {loop_off} <avx512_loop_{pad_tag}+0x{loop_off}>\n"
             f"{pad_ins_gnu}"
             f"       {loop_off}:\t62 f1 7d 48 7f 00\tvmovdqa64 %zmm0,(%rax)\n"
-            f"       f:\t62 f1 7d 48 ef c1\tvpxord %zmm1,%zmm0,%zmm0\n"
-            f"      15:\t62 f1 7d 48 6f 10\tvmovdqa64 (%rax),%zmm2\n"
-            f"      1b:\t75 {'ea' if pad_tag == 'unpadded' else 'ec'}\tjne {loop_off} <avx512_loop_{pad_tag}+0x{loop_off}>\n"
-            f"      1d:\tc3\tretq\n"
+            f"       {z_xor}:\t62 f1 7d 48 ef c1\tvpxord %zmm1,%zmm0,%zmm0\n"
+            f"      {z_ld}:\t62 f1 7d 48 6f 10\tvmovdqa64 (%rax),%zmm2\n"
+            f"      {z_jne}:\t75 ec\tjne {loop_off} <avx512_loop_{pad_tag}+0x{loop_off}>\n"
+            f"      {z_ret}:\tc3\tretq\n"
         )
         zmm_llvm = (
             f"0000000000000000 <avx512_loop_llvm_{pad_tag}>:\n"
@@ -4564,10 +4793,10 @@ def run_selftest() -> None:
             f"       5: eb {'00' if pad_tag == 'unpadded' else '02'}\tjmp\t0x{loop_off} <avx512_loop_llvm_{pad_tag}+0x{loop_off}>\n"
             f"{pad_ins_llvm}"
             f"       {loop_off}: 62 f1 7d 48 7f 00\tvmovdqa64\t%zmm0, (%rax)\n"
-            f"       f: 62 f1 7d 48 ef c1\tvpxord\t%zmm1, %zmm0, %zmm0\n"
-            f"      15: 62 f1 7d 48 6f 10\tvmovdqa64\t(%rax), %zmm2\n"
-            f"      1b: 75 {'ea' if pad_tag == 'unpadded' else 'ec'}\tjne\t0x{loop_off} <avx512_loop_llvm_{pad_tag}+0x{loop_off}>\n"
-            f"      1d: c3\tretq\n"
+            f"       {z_xor}: 62 f1 7d 48 ef c1\tvpxord\t%zmm1, %zmm0, %zmm0\n"
+            f"      {z_ld}: 62 f1 7d 48 6f 10\tvmovdqa64\t(%rax), %zmm2\n"
+            f"      {z_jne}: 75 ec\tjne\t0x{loop_off} <avx512_loop_llvm_{pad_tag}+0x{loop_off}>\n"
+            f"      {z_ret}: c3\tretq\n"
         )
         expect(len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(zmm_gnu))) == 2,
                f"R4-P1-02: GNU ZMM {pad_tag} aligned-loop spill detection count != 2")
@@ -5053,6 +5282,15 @@ def run_selftest() -> None:
                     )
                 mo_live_errs = audit_consumer_abi_imports(trm, Path(__file__).resolve().parent.parent)
                 expect(not mo_live_errs, f"R7-P2-01: live ARM64 Mach-O 31/31 + 59/59 consumer check failed: {mo_live_errs}")
+                mo_alias_exe = trm / "test_scalar_core"
+                mo_alias_exe.symlink_to(lib_dylib)
+                mo_two_role_errs: List[str] = []
+                _audit_linked_targets([(lib_dylib, True), (mo_alias_exe, False)], {"BASELINE": [lib_o]}, {}, mo_two_role_errs)
+                expect(
+                    any("test_scalar_core:" in e and "expected Mach-O MH_EXECUTE (2) for executable" in e for e in mo_two_role_errs)
+                    and not any("libocelot.dylib:" in e for e in mo_two_role_errs),
+                    f"R10-P2-03: live two-role ARM64 Mach-O _audit_linked_targets failed library=OK + symlinked executable=REJECT: {mo_two_role_errs}",
+                )
 
     cc_host = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if cc_host:
@@ -5475,7 +5713,7 @@ def run_selftest() -> None:
         "   c:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
         "  12:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
         "  18:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
-        "  1e:\tff 25 00 00 00 00    \tjmp    *0x0(%rip)        # 24 <r9_p2_01_z+0x24>\n"
+        "  1e:\tff 25 00 00 00 00    \tjmp    *0x0(%rip)        # 24 <ext_callee@GOTPCREL>\n"
     )
     r9_p2_01_y_txt = (
         "0000000000000000 <r9_p2_01_y>:\n"
@@ -5486,7 +5724,7 @@ def run_selftest() -> None:
         "   c:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
         "  11:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
         "  15:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
-        "  1a:\tff 25 00 00 00 00    \tjmp    *0x0(%rip)        # 20 <r9_p2_01_y+0x20>\n"
+        "  1a:\tff 25 00 00 00 00    \tjmp    *0x0(%rip)        # 20 <ext_callee@GOTPCREL>\n"
     )
     expect(
         len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r9_p2_01_z_txt))) == 0,
@@ -5495,6 +5733,170 @@ def run_selftest() -> None:
     expect(
         len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r9_p2_01_y_txt))) == 0,
         "R9-P2-01 (YMM acyclic shared je + external GOTPCREL tail jump): expected 0 spills",
+    )
+
+    # R10-P1-01 (raw text): Local RIP-relative indirect jump `*0x1(%rip)` without external symbol MUST NOT suppress fallback!
+    r10_p1_01_z_txt = (
+        "0000000000000000 <r10_p1_01_z>:\n"
+        "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
+        "   5:\t85 ff                \ttest   %edi,%edi\n"
+        "   7:\t74 03                \tje     c <r10_p1_01_z+0xc>\n"
+        "   9:\t48 ff c1             \tinc    %rcx\n"
+        "   c:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+        "  13:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+        "  19:\t62 d1 fe 48 6f 0c 24 \tvmovdqu64 (%r12),%zmm1\n"
+        "  20:\t48 ff c9             \tdec    %rcx\n"
+        "  23:\t74 06                \tje     2b <r10_p1_01_z+0x2b>\n"
+        "  25:\tff 25 01 00 00 00    \tjmp    *0x1(%rip)        # 2c <r10_p1_01_z+0x2c>\n"
+        "  2b:\tc3                   \tret\n"
+    )
+    r10_p1_01_y_txt = (
+        "0000000000000000 <r10_p1_01_y>:\n"
+        "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
+        "   5:\t85 ff                \ttest   %edi,%edi\n"
+        "   7:\t74 03                \tje     c <r10_p1_01_y+0xc>\n"
+        "   9:\t48 ff c1             \tinc    %rcx\n"
+        "   c:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+        "  12:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+        "  16:\tc4 c1 7e 6f 0c 24    \tvmovdqu (%r12),%ymm1\n"
+        "  1c:\t48 ff c9             \tdec    %rcx\n"
+        "  1f:\t74 06                \tje     27 <r10_p1_01_y+0x27>\n"
+        "  21:\tff 25 01 00 00 00    \tjmp    *0x1(%rip)        # 28 <r10_p1_01_y+0x28>\n"
+        "  27:\tc3                   \tret\n"
+    )
+    expect(
+        len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r10_p1_01_z_txt))) == 2,
+        "R10-P1-01 (ZMM raw local *disp(%rip) loop): expected 2 spills",
+    )
+    expect(
+        len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r10_p1_01_y_txt))) == 2,
+        "R10-P1-01 (YMM raw local *disp(%rip) loop): expected 2 spills",
+    )
+
+    # R10-P1-03 (raw text, GNU `mov %edi,-0x4(%rsp)` & LLVM `movl %edi, -4(%rsp)`):
+    # Disjoint 4-byte store below saved 8-byte `%r12` slot MUST NOT invalidate `@mem:cfa:-8`!
+    for mov32_mnem in ("mov", "movl"):
+        r10_p1_03_z_txt = (
+            "0000000000000000 <r10_p1_03_z>:\n"
+            "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
+            "   5:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+            "   c:\t41 54                \tpush   %r12\n"
+            "   e:\t45 31 e4             \txor    %r12d,%r12d\n"
+            f"  11:\t89 7c 24 fc          \t{mov32_mnem}   %edi,-0x4(%rsp)\n"
+            "  15:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  1b:\t41 5c                \tpop    %r12\n"
+            "  1d:\t62 d1 fe 48 6f 0c 24 \tvmovdqu64 (%r12),%zmm1\n"
+            "  24:\t48 ff c9             \tdec    %rcx\n"
+            "  27:\t75 dc                \tjne    5 <r10_p1_03_z+0x5>\n"
+            "  29:\tc3                   \tret\n"
+        )
+        r10_p1_03_y_txt = (
+            "0000000000000000 <r10_p1_03_y>:\n"
+            "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
+            "   5:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+            "   b:\t41 54                \tpush   %r12\n"
+            "   d:\t45 31 e4             \txor    %r12d,%r12d\n"
+            f"  10:\t89 7c 24 fc          \t{mov32_mnem}   %edi,-0x4(%rsp)\n"
+            "  14:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  18:\t41 5c                \tpop    %r12\n"
+            "  1a:\tc4 c1 7e 6f 0c 24    \tvmovdqu (%r12),%ymm1\n"
+            "  20:\t48 ff c9             \tdec    %rcx\n"
+            "  23:\t75 e0                \tjne    5 <r10_p1_03_y+0x5>\n"
+            "  25:\tc3                   \tret\n"
+        )
+        expect(
+            len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r10_p1_03_z_txt))) == 2,
+            f"R10-P1-03 (ZMM disjoint 4B {mov32_mnem} below saved %r12): expected 2 spills",
+        )
+        expect(
+            len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r10_p1_03_y_txt))) == 2,
+            f"R10-P1-03 (YMM disjoint 4B {mov32_mnem} below saved %r12): expected 2 spills",
+        )
+
+    # R10-P1-04 (raw text): 20 saved stack slots before `push %r12` / `pop %r12` MUST preserve `%r12`!
+    r10_04_hdr = "   0:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+    r10_04_off = 5
+    for slot_k in range(1, 21):
+        disp_b = 8 * slot_k
+        if disp_b < 0x80:
+            r10_04_hdr += f"  {r10_04_off:2x}:\t4c 89 5c 24 {disp_b:02x}       \tmov    %r11,0x{disp_b:x}(%rsp)\n"
+            r10_04_off += 5
+        else:
+            b0, b1 = disp_b & 0xFF, (disp_b >> 8) & 0xFF
+            r10_04_hdr += f"  {r10_04_off:2x}:\t4c 89 9c 24 {b0:02x} {b1:02x} 00 00 \tmov    %r11,0x{disp_b:x}(%rsp)\n"
+            r10_04_off += 8
+    r10_04_z_lp = r10_04_off + 5
+    r10_p1_04_z_txt = (
+        "0000000000000000 <r10_p1_04_z>:\n"
+        + r10_04_hdr
+        + f"  {r10_04_off:2x}:\t4c 8d 64 24 20       \tlea    0x20(%rsp),%r12\n"
+        + f"  {r10_04_z_lp:2x}:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+        + f"  {r10_04_z_lp + 7:2x}:\t41 54                \tpush   %r12\n"
+        + f"  {r10_04_z_lp + 9:2x}:\t45 31 e4             \txor    %r12d,%r12d\n"
+        + f"  {r10_04_z_lp + 12:2x}:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+        + f"  {r10_04_z_lp + 18:2x}:\t41 5c                \tpop    %r12\n"
+        + f"  {r10_04_z_lp + 20:2x}:\t62 d1 fe 48 6f 0c 24 \tvmovdqu64 (%r12),%zmm1\n"
+        + f"  {r10_04_z_lp + 27:2x}:\t48 ff c9             \tdec    %rcx\n"
+        + f"  {r10_04_z_lp + 30:2x}:\t75 e0                \tjne    {r10_04_z_lp:x} <r10_p1_04_z+0x{r10_04_z_lp:x}>\n"
+        + f"  {r10_04_z_lp + 32:2x}:\tc3                   \tret\n"
+    )
+    r10_p1_04_y_txt = (
+        "0000000000000000 <r10_p1_04_y>:\n"
+        + r10_04_hdr
+        + f"  {r10_04_off:2x}:\t4c 8d 64 24 20       \tlea    0x20(%rsp),%r12\n"
+        + f"  {r10_04_z_lp:2x}:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+        + f"  {r10_04_z_lp + 6:2x}:\t41 54                \tpush   %r12\n"
+        + f"  {r10_04_z_lp + 8:2x}:\t45 31 e4             \txor    %r12d,%r12d\n"
+        + f"  {r10_04_z_lp + 11:2x}:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+        + f"  {r10_04_z_lp + 15:2x}:\t41 5c                \tpop    %r12\n"
+        + f"  {r10_04_z_lp + 17:2x}:\tc4 c1 7e 6f 0c 24    \tvmovdqu (%r12),%ymm1\n"
+        + f"  {r10_04_z_lp + 23:2x}:\t48 ff c9             \tdec    %rcx\n"
+        + f"  {r10_04_z_lp + 26:2x}:\t75 e4                \tjne    {r10_04_z_lp:x} <r10_p1_04_y+0x{r10_04_z_lp:x}>\n"
+        + f"  {r10_04_z_lp + 28:2x}:\tc3                   \tret\n"
+    )
+    expect(
+        len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r10_p1_04_z_txt))) == 2,
+        "R10-P1-04 (ZMM 20+ saved @mem: slots): expected 2 spills",
+    )
+    expect(
+        len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r10_p1_04_y_txt))) == 2,
+        "R10-P1-04 (YMM 20+ saved @mem: slots): expected 2 spills",
+    )
+
+    # R10-P2-02 (raw text): `xchg %rdi,(%rsp)` overwriting saved `%r12` slot MUST invalidate `@mem:cfa:-8`!
+    r10_p2_02_z_txt = (
+        "0000000000000000 <r10_p2_02_z>:\n"
+        "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
+        "   5:\t41 54                \tpush   %r12\n"
+        "   7:\t48 87 3c 24          \txchg   %rdi,(%rsp)\n"
+        "   b:\t41 5c                \tpop    %r12\n"
+        "   d:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+        "  14:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+        "  1a:\t62 d1 fe 48 6f 0c 24 \tvmovdqu64 (%r12),%zmm1\n"
+        "  21:\t48 ff c9             \tdec    %rcx\n"
+        "  24:\t75 e7                \tjne    d <r10_p2_02_z+0xd>\n"
+        "  26:\tc3                   \tret\n"
+    )
+    r10_p2_02_y_txt = (
+        "0000000000000000 <r10_p2_02_y>:\n"
+        "   0:\t4c 8d 64 24 40       \tlea    0x40(%rsp),%r12\n"
+        "   5:\t41 54                \tpush   %r12\n"
+        "   7:\t48 87 3c 24          \txchg   %rdi,(%rsp)\n"
+        "   b:\t41 5c                \tpop    %r12\n"
+        "   d:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+        "  13:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+        "  17:\tc4 c1 7e 6f 0c 24    \tvmovdqu (%r12),%ymm1\n"
+        "  1d:\t48 ff c9             \tdec    %rcx\n"
+        "  20:\t75 eb                \tjne    d <r10_p2_02_y+0xd>\n"
+        "  22:\tc3                   \tret\n"
+    )
+    expect(
+        len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r10_p2_02_z_txt))) == 0,
+        "R10-P2-02 (ZMM xchg stack slot invalidation): expected 0 spills",
+    )
+    expect(
+        len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r10_p2_02_y_txt))) == 0,
+        "R10-P2-02 (YMM xchg stack slot invalidation): expected 0 spills",
     )
 
     # 10r-3. R9-P1-05: Target-gated x86-64 ELF assembled probes (`check_x86_tu_isa_rules` / `audit_objects`)
@@ -5753,6 +6155,125 @@ def run_selftest() -> None:
                     0, f"R9-P2-01 assembled external GOTPCREL tail jump ({tier_tag})",
                 )
 
+                # R10-P1-01: Local RIP-relative indirect dispatch `jmpq *.Lslot(%rip)` with inline `.text` `.quad .Lbody`
+                # (including `.Lbody` reached solely by fall-through without any prior direct branch or barrier!)
+                _run_x86_asm_probe(
+                    f"r10_p101_ft_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r10_p101\n.type probe_r10_p101,@function\nprobe_r10_p101:\n"
+                    "  leaq 64(%rsp), %r12\n"
+                    ".Lbody:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  decq %rcx\n  je .Ldone\n"
+                    "  jmpq *.Lslot(%rip)\n"
+                    ".Ldone:\n  retq\n"
+                    ".p2align 3\n.Lslot:\n  .quad .Lbody\n",
+                    2, f"R10-P1-01 assembled inline .text *disp(%rip) loop ({tier_tag})",
+                )
+
+                # R10-P1-02: Mixed local (`leaq .Lbody(%rip), %rax` AND unknown `%rdi`) + external (`ext@GOTPCREL`) into shared `jmpq *%rax`
+                _run_x86_asm_probe(
+                    f"r10_p102_lea_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r10_p102\n.type probe_r10_p102,@function\nprobe_r10_p102:\n"
+                    "  leaq 64(%rsp), %r12\n"
+                    ".Lbody:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  decq %rcx\n  je .Lext\n"
+                    "  leaq .Lbody(%rip), %rax\n  jmp .Ltail\n"
+                    ".Lext:\n  movq ext_callee@GOTPCREL(%rip), %rax\n"
+                    ".Ltail:\n  jmpq *%rax\n",
+                    2, f"R10-P1-02 assembled mixed leaq+GOTPCREL shared jmp *%rax ({tier_tag})",
+                )
+                _run_x86_asm_probe(
+                    f"r10_p102_unk_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r10_p102u\n.type probe_r10_p102u,@function\nprobe_r10_p102u:\n"
+                    "  leaq 64(%rsp), %r12\n  testl %esi, %esi\n  je .Lbodyu\n  incq %rcx\n"
+                    ".Lbodyu:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  decq %rcx\n  je .Lextu\n"
+                    "  movq %rdi, %rax\n  jmp .Ltailu\n"
+                    ".Lextu:\n  movq ext_callee@GOTPCREL(%rip), %rax\n"
+                    ".Ltailu:\n  jmpq *%rax\n",
+                    2, f"R10-P1-02 assembled mixed UNK+GOTPCREL shared jmp *%rax ({tier_tag})",
+                )
+
+                # R10-P1-03: Disjoint 4-byte `movl %edi, -4(%rsp)` below saved `%r12`
+                _run_x86_asm_probe(
+                    f"r10_p103_disj_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r10_p103\n.type probe_r10_p103,@function\nprobe_r10_p103:\n"
+                    "  leaq 64(%rsp), %r12\n"
+                    ".Llp103:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    "  pushq %r12\n  xorl %r12d, %r12d\n  movl %edi, -4(%rsp)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    "  popq %r12\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  decq %rcx\n  jne .Llp103\n  retq\n",
+                    2, f"R10-P1-03 assembled disjoint movl -4(%rsp) ({tier_tag})",
+                )
+
+                # R10-P1-04: >= 20 saved stack slots before hot-loop `pushq %r12` / `popq %r12`
+                pre_saves_20 = "".join(f"  movq %r11, {8 * k}(%rsp)\n" for k in range(1, 21))
+                _run_x86_asm_probe(
+                    f"r10_p104_20slots_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r10_p104\n.type probe_r10_p104,@function\nprobe_r10_p104:\n"
+                    "  leaq 256(%rsp), %r11\n"
+                    + pre_saves_20
+                    + "  leaq 320(%rsp), %r12\n"
+                    ".Llp104:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    "  pushq %r12\n  xorl %r12d, %r12d\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    "  popq %r12\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  decq %rcx\n  jne .Llp104\n  retq\n",
+                    2, f"R10-P1-04 assembled 20+ saved @mem: slots ({tier_tag})",
+                )
+
+                # R10-P2-01: Acyclic nested PIC dispatch B reached EXCLUSIVELY via outer PIC Table A
+                _run_x86_asm_probe(
+                    f"r10_p201_nested_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r10_p201\n.type probe_r10_p201,@function\nprobe_r10_p201:\n"
+                    "  leaq 64(%rsp), %r12\n  testl %edi, %edi\n  je .Lafter_p201\n  incq %rcx\n"
+                    ".Lafter_p201:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  leaq .LtblA_p201(%rip), %r11\n"
+                    "  movslq (%r11,%rsi,4), %rax\n"
+                    "  addq %r11, %rax\n  jmpq *%rax\n"
+                    ".La0_p201:\n  retq\n"
+                    ".La1_p201:\n"
+                    "  leaq .LtblB_p201(%rip), %r10\n"
+                    "  movslq (%r10,%rdx,4), %rcx\n"
+                    "  addq %r10, %rcx\n  jmpq *%rcx\n"
+                    ".Lb0_p201:\n  xorl %eax, %eax\n  retq\n"
+                    ".Lb1_p201:\n  movl $1, %eax\n  retq\n"
+                    ".section .rodata\n.p2align 2\n.LtblA_p201:\n"
+                    "  .long .La0_p201 - .LtblA_p201\n  .long .La1_p201 - .LtblA_p201\n"
+                    ".LtblB_p201:\n"
+                    "  .long .Lb0_p201 - .LtblB_p201\n  .long .Lb1_p201 - .LtblB_p201\n",
+                    0, f"R10-P2-01 assembled nested PIC Table A -> Table B ({tier_tag})",
+                )
+
+                # R10-P2-02: `xchgq %rdi, (%rsp)` overwriting saved stack slot MUST invalidate `@mem:` provenance
+                _run_x86_asm_probe(
+                    f"r10_p202_xchg_{tier_tag}", tu_nm,
+                    ".text\n.globl probe_r10_p202\n.type probe_r10_p202,@function\nprobe_r10_p202:\n"
+                    "  leaq 64(%rsp), %r12\n  pushq %r12\n  xchgq %rdi, (%rsp)\n  popq %r12\n"
+                    ".Llp202:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  decq %rcx\n  jne .Llp202\n  retq\n",
+                    0, f"R10-P2-02 assembled xchgq (%rsp) slot invalidation ({tier_tag})",
+                )
+
     # 10s. R8-P2-01..03 & R9-P1-05: Mach-O canonical underscore & `@alt` rejection, static PIE (`DF_1_PIE`) recognition,
     # and architecture- & format-aware `(resolved_path, is_so)` deduplication on BOTH ELF and Mach-O!
     for exp_syms in (FROZEN_OCELOT_1_0_EXPORTS, FROZEN_ALL_OCELOT_EXPORTS):
@@ -5821,45 +6342,55 @@ def run_selftest() -> None:
             f"R8-P2-03/R9-P1-05 (Mach-O executable role check): unexpected diagnostics: {mo_dedup_errs}",
         )
 
-        host_cc_dedup = shutil.which("cc") or shutil.which("clang-20") or shutil.which("clang") or shutil.which("gcc-13") or shutil.which("gcc")
+        host_cc_dedup = (
+            shutil.which("cc")
+            or shutil.which("clang-20")
+            or shutil.which("clang")
+            or shutil.which("gcc-13")
+            or shutil.which("gcc")
+            or shutil.which("aarch64-linux-gnu-gcc-13")
+            or shutil.which("aarch64-linux-gnu-gcc")
+            or shutil.which("x86_64-linux-gnu-gcc-13")
+            or shutil.which("x86_64-linux-gnu-gcc")
+        )
         if host_cc_dedup:
             real_so_c = tr8 / "stub_so.c"
             probe_o = tr8 / "probe_arch.c.o"
             real_so_c.write_text("int ocelot_api_version(void) { return 2; }\n")
-            if subprocess.run([host_cc_dedup, "-O2", "-fPIC", "-c", str(real_so_c), "-o", str(probe_o)], capture_output=True).returncode == 0 and probe_o.is_file():
-                p_bytes = probe_o.read_bytes()
-                obj_is_mo = is_any_macho(probe_o)
-                elf_mach = struct.unpack_from("<H", p_bytes, 18)[0] if (len(p_bytes) >= 20 and p_bytes[:4] == b"\x7fELF") else 0
-                extra_cflags: List[str] = []
-                if not obj_is_mo and elf_mach == 62:
-                    extra_cflags = ["-mno-mmx", "-mno-sse", "-mno-sse2"]
-                elif elf_mach == 183 or obj_is_mo:
-                    extra_cflags = ["-mgeneral-regs-only"]
-                real_so_o = tr8 / "stub_so.c.o"
-                c_res = subprocess.run([host_cc_dedup, "-O2", "-fPIC", *extra_cflags, "-c", str(real_so_c), "-o", str(real_so_o)], capture_output=True)
-                if c_res.returncode != 0:
-                    subprocess.run([host_cc_dedup, "-O2", "-fPIC", "-c", str(real_so_c), "-o", str(real_so_o)], check=True)
-                lib_ext = ".dylib" if obj_is_mo else ".so"
-                link_flag = "-dynamiclib" if obj_is_mo else "-shared"
-                real_so_p = tr8 / f"libocelot_real{lib_ext}"
-                if subprocess.run([host_cc_dedup, link_flag, str(real_so_o), "-o", str(real_so_p)], capture_output=True).returncode == 0:
-                    alias_exe = tr8 / "test_scalar_core"
-                    alias_exe.symlink_to(real_so_p)
-                    dedup_errs: List[str] = []
-                    _audit_linked_targets([(real_so_p, True), (alias_exe, False)], {"BASELINE": [real_so_o]}, {}, dedup_errs)
-                    expect(
-                        any(
-                            "test_scalar_core:" in e
-                            and (
-                                "shared library ET_DYN" in e
-                                or "zero-entry" in e
-                                or "expected Mach-O MH_EXECUTE (2) for executable" in e
-                            )
-                            for e in dedup_errs
-                        )
-                        and not any(f"libocelot_real{lib_ext}:" in e for e in dedup_errs),
-                        f"R8-P2-03/R9-P1-05: _audit_linked_targets failed library=OK + symlinked executable=REJECT: {dedup_errs}",
+            subprocess.run([host_cc_dedup, "-O2", "-fPIC", "-c", str(real_so_c), "-o", str(probe_o)], check=True)
+            p_bytes = probe_o.read_bytes()
+            obj_is_mo = is_any_macho(probe_o)
+            elf_mach = struct.unpack_from("<H", p_bytes, 18)[0] if (len(p_bytes) >= 20 and p_bytes[:4] == b"\x7fELF") else 0
+            extra_cflags: List[str] = []
+            if not obj_is_mo and elf_mach == 62:
+                extra_cflags = ["-mno-mmx", "-mno-sse", "-mno-sse2"]
+            elif elf_mach == 183 or obj_is_mo:
+                extra_cflags = ["-mgeneral-regs-only"]
+            real_so_o = tr8 / "stub_so.c.o"
+            c_res = subprocess.run([host_cc_dedup, "-O2", "-fPIC", *extra_cflags, "-c", str(real_so_c), "-o", str(real_so_o)], capture_output=True)
+            if c_res.returncode != 0:
+                subprocess.run([host_cc_dedup, "-O2", "-fPIC", "-c", str(real_so_c), "-o", str(real_so_o)], check=True)
+            lib_ext = ".dylib" if obj_is_mo else ".so"
+            link_flag = "-dynamiclib" if obj_is_mo else "-shared"
+            real_so_p = tr8 / f"libocelot_real{lib_ext}"
+            subprocess.run([host_cc_dedup, link_flag, str(real_so_o), "-o", str(real_so_p)], check=True)
+            alias_exe = tr8 / "test_scalar_core"
+            alias_exe.symlink_to(real_so_p)
+            dedup_errs: List[str] = []
+            _audit_linked_targets([(real_so_p, True), (alias_exe, False)], {"BASELINE": [real_so_o]}, {}, dedup_errs)
+            expect(
+                any(
+                    "test_scalar_core:" in e
+                    and (
+                        "shared library ET_DYN" in e
+                        or "zero-entry" in e
+                        or "expected Mach-O MH_EXECUTE (2) for executable" in e
                     )
+                    for e in dedup_errs
+                )
+                and not any(f"libocelot_real{lib_ext}:" in e for e in dedup_errs),
+                f"R8-P2-03/R10-P2-03: _audit_linked_targets failed library=OK + symlinked executable=REJECT: {dedup_errs}",
+            )
 
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))

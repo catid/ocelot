@@ -1766,47 +1766,58 @@ def _snapshot_v2_lookup_candidate_bytes(item: object) -> Optional[bytes]:
             return item.tobytes()  # type: ignore[attr-defined]
         except (BufferError, TypeError, ValueError):
             return None
-    if not isinstance(item, (bytes, bytearray, memoryview)):
+    if not issubclass(cls, (bytes, bytearray, memoryview)):
         return None
 
-    bytes_hook = getattr(cls, "__bytes__", None)
-    if bytes_hook is bytes.__bytes__:
+    raw_bytes_attr = None
+    for base in cls.__mro__:
+        if "__bytes__" in base.__dict__:
+            raw_bytes_attr = base.__dict__["__bytes__"]
+            break
+    if raw_bytes_attr is bytes.__bytes__:
         return bytes.__bytes__(item)  # type: ignore[arg-type]
-    if bytes_hook is not None:
-        if not callable(bytes_hook):
+    if raw_bytes_attr is not None:
+        bound_bytes = (
+            raw_bytes_attr.__get__(item, cls)
+            if hasattr(raw_bytes_attr, "__get__")
+            else raw_bytes_attr
+        )
+        if not callable(bound_bytes):
             return None
-        res = bytes_hook(item)
+        try:
+            res = bound_bytes()
+        except TypeError as exc:
+            tb = exc.__traceback__
+            if tb is not None and tb.tb_next is not None:
+                raise
+            return None
         if type(res) is bytes:
             return res
-        if not isinstance(res, bytes):
+        if not issubclass(type(res), bytes):
             return None
         return bytes.__bytes__(res)
 
-    buf_hook = getattr(cls, "__buffer__", None)
-    if buf_hook is not None and buf_hook not in (
-        getattr(bytes, "__buffer__", None),
-        getattr(bytearray, "__buffer__", None),
-    ):
-        if not callable(buf_hook):
-            return None
-        mv_obj = buf_hook(item, 0)
-        if type(mv_obj) is not memoryview:
-            return None
-        try:
-            data = mv_obj.tobytes()
-        except (BufferError, TypeError, ValueError):
-            return None
-        try:
-            mv_obj.release()
-        except (BufferError, TypeError, ValueError):
-            pass
-        return data
+    try:
+        mv = memoryview(item)
+    except (BufferError, TypeError, ValueError) as exc:
+        tb = exc.__traceback__
+        if tb is not None and tb.tb_next is not None:
+            raise
+        return None
 
     try:
-        with memoryview(item) as mv:
-            return mv.tobytes()
-    except (BufferError, TypeError, ValueError):
-        return None
+        try:
+            data = mv.tobytes()
+        except (BufferError, TypeError, ValueError):
+            return None
+    finally:
+        try:
+            mv.release()
+        except (BufferError, TypeError, ValueError) as exc:
+            tb = exc.__traceback__
+            if tb is not None and tb.tb_next is not None:
+                raise
+    return data
 
 
 class V2Decoder:
