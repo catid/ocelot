@@ -3560,17 +3560,48 @@ def test_v2_r2_callback_reset_reentry_copy_scratch_and_collision_hardening():
             dec.process_frame(f1)
         assert calls == []
 
-        # Malformed candidate prefix & duplicate candidate must raise ValueError cleanly
-        for bad_cb in (
+        # R6-P1-06: Malformed candidate length, prefix, and duplicate must map uniformly to OcelotError(OCELOT_BAD_STATE)
+        # with exactly 1 callback invocation, 0 output commit, and preserved genuine user exceptions!
+        for bad_cb_fn in (
             lambda h0: [b"short"],
             lambda h0: [struct.pack("<4Q", h0 ^ 1, 1, 2, 3)],
             lambda h0: [struct.pack("<4Q", h0, 1, 2, 3), struct.pack("<4Q", h0, 1, 2, 3)],
         ):
+            cb_calls = []
             dec.reset(t5c_cfg)
-            dec.set_lookup(bad_cb)
+            dec.set_lookup(lambda h0, fn=bad_cb_fn: (cb_calls.append(h0), fn(h0))[1])
             dec.ingest_local_batch(b"".join(loc_keys))
-            with pytest.raises(ValueError):
+            with pytest.raises(ocelot.OcelotError) as ei_mc:
                 dec.process_frame(f1)
+            assert ei_mc.value.code == ocelot._ffi.OCELOT_BAD_STATE
+            assert len(cb_calls) == 1
+            with pytest.raises(ocelot.OcelotError) as ei_dc_mc:
+                dec.diff_counts()
+            assert ei_dc_mc.value.code == ocelot._ffi.OCELOT_BAD_STATE
+            with pytest.raises(ocelot.OcelotError) as ei_ed_mc:
+                dec.extract_diff()
+            assert ei_ed_mc.value.code == ocelot._ffi.OCELOT_BAD_STATE
+
+        # Genuine user callback ValueError / ZeroDivisionError (including inside generator) still propagates untouched!
+        def user_val_err(_h0: int):
+            raise ValueError("genuine_user_db_value_error")
+
+        def user_gen_err(h0: int):
+            yield struct.pack("<4Q", h0, 1, 2, 3)
+            raise KeyError("genuine_user_generator_key_error")
+
+        for u_fn, u_exc, u_pat in (
+            (user_val_err, ValueError, "genuine_user_db_value_error"),
+            (user_gen_err, KeyError, "genuine_user_generator_key_error"),
+        ):
+            dec.reset(t5c_cfg)
+            dec.set_lookup(u_fn)
+            dec.ingest_local_batch(b"".join(loc_keys))
+            with pytest.raises(u_exc, match=u_pat):
+                dec.process_frame(f1)
+            with pytest.raises(ocelot.OcelotError) as ei_u_dc:
+                dec.diff_counts()
+            assert ei_u_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
 
 
 
@@ -3690,12 +3721,15 @@ def test_v2_r3_reset_transaction_crossthread_reentry_zero_alloc_excessive_and_ad
             dec.diff_counts()
         assert ei_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
 
-        # R2-P2-18: Integer / list record rejected with TypeError before coercion (bytes(32) trap!)
+        # R2-P2-18 & R6-P1-06: Integer / list / str record rejected before bytes(32) coercion with OcelotError(OCELOT_BAD_STATE) and 1 call!
         for bad_item in (32, [0] * 32, "a" * 32):
+            bad_calls = []
             dec.reset(None)
-            dec.set_lookup(lambda _h0, it=bad_item: [it])
-            with pytest.raises(TypeError):
+            dec.set_lookup(lambda h0, it=bad_item: (bad_calls.append(h0), [it])[1])
+            with pytest.raises(ocelot.OcelotError) as ei_bi:
                 dec.process_frame(f1)
+            assert ei_bi.value.code == ocelot._ffi.OCELOT_BAD_STATE
+            assert len(bad_calls) == 1
             with pytest.raises(ocelot.OcelotError) as ei_dc2:
                 dec.diff_counts()
             assert ei_dc2.value.code == ocelot._ffi.OCELOT_BAD_STATE
@@ -3988,93 +4022,158 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
     v2_cfg = ocelot.V2Config(profile=ocelot.V2Profile.T3_INDEXED46, key_bytes=8, max_keys=0, max_diff=64)
 
     # ------------------------------------------------------------------
-    # 1. R4-P1-09 & R5-P1-08: Both post-ctor AND earlier pre-begin_mutation interleavings of
-    #    delayed (> 90 ms > 50 ms) reserve_mt_scratch replacement vs concurrent close()!
-    #    Inspect live_worker_count() and live_arena_bytes() BEFORE any second close()!
+    # 1. R4-P1-09, R5-P1-08 & R6-P2-05: Deterministic whitebox verification of BOTH post-ctor AND
+    #    earlier pre-begin_mutation close() interleavings (0 sleep-timing races!):
+    #    Synchronizes directly on native wait entry (`active_wait_entered` / `timedwait_entered`)
+    #    AND post-50ms-timeout recheck (`post_timedwait_active_wait`), proving close remains
+    #    strictly uncommitted (`closed == 0`) while `active_ops > 0`!
     # ------------------------------------------------------------------
-    real_for_dec = ocelot.MtScratch.for_decoder
-    in_ctor = threading.Event()
+    def _run_deterministic_close_races_wb():
+        wb_base_workers = _py_mt.live_worker_count()
+        wb_base_bytes = _py_mt.live_arena_bytes()
+        real_for_dec = ocelot.MtScratch.for_decoder
+        in_ctor = threading.Event()
+        release_ctor = threading.Event()
 
-    def _delayed_for_decoder(cls_cfg, n_thr):
-        in_ctor.set()
-        time.sleep(0.10)
-        return real_for_dec(cls_cfg, n_thr)
+        def _gated_for_decoder(cls_cfg, n_thr):
+            in_ctor.set()
+            assert release_ctor.wait(timeout=5.0)
+            return real_for_dec(cls_cfg, n_thr)
 
-    monkeypatch.setattr(ocelot.MtScratch, "for_decoder", staticmethod(_delayed_for_decoder))
-    try:
-        # (a) Close starts after constructor entry while active_ops == 1
-        dec_race = ocelot.Decoder(st_cfg)
-        res_errs = []
+        def _poll_until(pred, timeout_s=5.0):
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                val = pred()
+                if val:
+                    return val
+                time.sleep(0.0005)
+            raise AssertionError("timed out waiting for native close-wait observation")
 
-        def _reserve_worker():
-            try:
-                dec_race.reserve_mt_scratch(4)
-            except ocelot.OcelotError as e:
-                if e.code != ocelot._ffi.OCELOT_BAD_STATE:
-                    res_errs.append(e)
+        monkeypatch.setattr(ocelot.MtScratch, "for_decoder", staticmethod(_gated_for_decoder))
+        try:
+            # (a) Close starts after constructor entry while active_ops == 1:
+            dec_race = ocelot.Decoder(st_cfg)
+            _py_mt._close_wait_stats(dec_race._native, True)
+            res_errs = []
 
-        t_res = threading.Thread(target=_reserve_worker)
-        t_cls = threading.Thread(target=dec_race.close)
-        t_res.start()
-        assert in_ctor.wait(timeout=5.0)
-        t_cls.start()
-        t_res.join(timeout=5.0)
-        t_cls.join(timeout=5.0)
-        assert not t_res.is_alive() and not t_cls.is_alive()
-        assert not res_errs, f"unexpected reserve_mt_scratch errors: {res_errs}"
-        assert dec_race._dec_mt_scratch is None
-        assert _py_mt.live_worker_count() == base_workers
-        assert _py_mt.live_arena_bytes() == base_bytes
+            def _reserve_worker():
+                try:
+                    dec_race.reserve_mt_scratch(4)
+                except BaseException as exc:
+                    res_errs.append(exc)
 
-        # (b) R5-P1-08 earlier interleaving:
-        #     1. Pre-populate cur_ms (2 threads) so replacement later reads old cur_ms.byte_len (releasing GIL).
-        #     2. Reservation acquires `with native:` monitor BEFORE `active_ops` increments.
-        #     3. Close enters `NativeArena.close()`, sees `active_ops == 0, lock_depth == 1`, and enters 50 ms timed wait.
-        #     4. Reservation calls `begin_mutation()` (`active_ops = 1`) and spends 100 ms (> 50 ms) constructing replacement.
-        #     5. Close MUST recheck `active_ops` after timed wait and retire ALL scratch resources cleanly!
-        monkeypatch.setattr(ocelot.MtScratch, "for_decoder", real_for_dec)
-        dec_early = ocelot.Decoder(st_cfg)
-        dec_early.reserve_mt_scratch(2)
-        assert dec_early._dec_mt_scratch is not None
-        monkeypatch.setattr(ocelot.MtScratch, "for_decoder", staticmethod(_delayed_for_decoder))
+            t_res = threading.Thread(target=_reserve_worker)
+            t_cls = threading.Thread(target=dec_race.close)
+            t_res.start()
+            assert in_ctor.wait(timeout=5.0)
+            t_cls.start()
+            # Deterministic native observation: t_cls entered `while (active_ops > 0)` wait AND close is uncommitted!
+            aw, _tw, _ptw, closed_flag = _poll_until(
+                lambda: (lambda s: s if s[0] >= 1 else None)(_py_mt._close_wait_stats(dec_race._native, False))
+            )
+            _, _, ao_now = _py_mt._arena_mut_counters(dec_race._native)
+            assert aw >= 1 and ao_now == 1 and closed_flag == 0 and t_cls.is_alive()
+            release_ctor.set()
+            t_res.join(timeout=5.0)
+            t_cls.join(timeout=5.0)
+            assert not t_res.is_alive() and not t_cls.is_alive()
+            assert not res_errs, f"unexpected reserve_mt_scratch error while close uncommitted: {res_errs}"
+            assert _py_mt._close_wait_stats(dec_race._native, False)[3] == 1
+            assert dec_race._dec_mt_scratch is None
+            assert _py_mt.live_worker_count() == wb_base_workers
+            assert _py_mt.live_arena_bytes() == wb_base_bytes
 
-        orig_ensure = dec_early._ensure_open_locked
-        entered_pre_mut = threading.Event()
-        first_call = {"arm": True}
+            # (b) Earlier pre-begin_mutation interleaving across the 50 ms timedwait boundary:
+            monkeypatch.setattr(ocelot.MtScratch, "for_decoder", real_for_dec)
+            dec_early = ocelot.Decoder(st_cfg)
+            dec_early.reserve_mt_scratch(2)
+            assert dec_early._dec_mt_scratch is not None
 
-        def _hooked_ensure_open():
-            cfg_res = orig_ensure()
-            if first_call["arm"]:
-                first_call["arm"] = False
-                entered_pre_mut.set()
-                time.sleep(0.015)  # Let t_cls2 enter NativeArena.close() 50 ms timedwait while active_ops == 0
-            return cfg_res
+            in_ctor.clear()
+            release_ctor.clear()
+            monkeypatch.setattr(ocelot.MtScratch, "for_decoder", staticmethod(_gated_for_decoder))
+            orig_ensure = dec_early._ensure_open_locked
+            entered_pre_mut = threading.Event()
+            allow_begin_mut = threading.Event()
+            first_call = {"arm": True}
 
-        dec_early._ensure_open_locked = _hooked_ensure_open
-        early_errs = []
+            def _hooked_ensure_open():
+                cfg_res = orig_ensure()
+                if first_call["arm"]:
+                    first_call["arm"] = False
+                    entered_pre_mut.set()
+                    assert allow_begin_mut.wait(timeout=5.0)
+                return cfg_res
 
-        def _reserve_early():
-            try:
-                dec_early.reserve_mt_scratch(4)
-            except ocelot.OcelotError as e:
-                if e.code != ocelot._ffi.OCELOT_BAD_STATE:
-                    early_errs.append(e)
+            dec_early._ensure_open_locked = _hooked_ensure_open
+            _py_mt._close_wait_stats(dec_early._native, True)
+            early_errs = []
 
-        t_res2 = threading.Thread(target=_reserve_early)
-        t_cls2 = threading.Thread(target=dec_early.close)
-        t_res2.start()
-        assert entered_pre_mut.wait(timeout=5.0)
-        t_cls2.start()
-        t_res2.join(timeout=5.0)
-        t_cls2.join(timeout=5.0)
-        assert not t_res2.is_alive() and not t_cls2.is_alive()
-        assert not early_errs, f"unexpected earlier-interleaving errors: {early_errs}"
-        # CRITICAL (R5-P1-08): Verify 0 leaked scratch/workers/bytes BEFORE any second close()!
-        assert dec_early._dec_mt_scratch is None
-        assert _py_mt.live_worker_count() == base_workers
-        assert _py_mt.live_arena_bytes() == base_bytes
-    finally:
-        monkeypatch.setattr(ocelot.MtScratch, "for_decoder", real_for_dec)
+            def _reserve_early():
+                try:
+                    dec_early.reserve_mt_scratch(4)
+                except BaseException as exc:
+                    early_errs.append(exc)
+
+            t_res2 = threading.Thread(target=_reserve_early)
+            t_cls2 = threading.Thread(target=dec_early.close)
+            t_res2.start()
+            assert entered_pre_mut.wait(timeout=5.0)
+            t_cls2.start()
+            # 1) Deterministically observe t_cls2 entering 50 ms timedwait while active_ops == 0 and closed == 0!
+            _aw2, tw2, _ptw2, closed_pre = _poll_until(
+                lambda: (lambda s: s if s[1] >= 1 else None)(_py_mt._close_wait_stats(dec_early._native, False))
+            )
+            assert tw2 >= 1 and closed_pre == 0 and t_cls2.is_alive()
+            # 2) Release t_res2 into begin_mutation() (`active_ops == 1`) + _gated_for_decoder BEFORE releasing ctor!
+            allow_begin_mut.set()
+            assert in_ctor.wait(timeout=5.0)
+            # 3) Deterministically observe 50 ms timedwait expiry -> post-timeout `while (active_ops > 0)` wait entry!
+            _aw3, _tw3, ptw3, closed_post_to = _poll_until(
+                lambda: (lambda s: s if s[2] >= 1 else None)(_py_mt._close_wait_stats(dec_early._native, False))
+            )
+            _, _, ao_post = _py_mt._arena_mut_counters(dec_early._native)
+            assert ptw3 >= 1 and ao_post == 1 and closed_post_to == 0 and t_cls2.is_alive()
+            # 4) Release constructor -> mutation succeeds with 0 BAD_STATE, close commits and retires all scratch/workers!
+            release_ctor.set()
+            t_res2.join(timeout=5.0)
+            t_cls2.join(timeout=5.0)
+            assert not t_res2.is_alive() and not t_cls2.is_alive()
+            assert not early_errs, f"unexpected earlier-interleaving error while close uncommitted: {early_errs}"
+            assert _py_mt._close_wait_stats(dec_early._native, False)[3] == 1
+            assert dec_early._dec_mt_scratch is None
+            assert _py_mt.live_worker_count() == wb_base_workers
+            assert _py_mt.live_arena_bytes() == wb_base_bytes
+        finally:
+            monkeypatch.setattr(ocelot.MtScratch, "for_decoder", real_for_dec)
+
+    if hasattr(_py_mt, "_close_wait_stats"):
+        _run_deterministic_close_races_wb()
+    else:
+        wb_root = _ensure_whitebox_hook_pkg_root()
+        wb_env = os.environ.copy()
+        wb_env["OCELOT_PY_ENABLE_TEST_HOOKS"] = "1"
+        wb_env["OCELOT_WHITEBOX_CHILD"] = "1"
+        wb_env["OCELOT_ONLY_WB_CLOSE_RACE"] = "1"
+        wb_env["PYTHONPATH"] = wb_root + (os.pathsep + wb_env["PYTHONPATH"] if wb_env.get("PYTHONPATH") else "")
+        wb_boot = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "import ocelot, ocelot._py_mt as m; "
+            "assert hasattr(m, '_close_wait_stats'); "
+            "import pytest; raise SystemExit(pytest.main(['-q', '-o', 'addopts=', sys.argv[2]]))"
+        )
+        wb_opt = ["-O"] if not __debug__ else []
+        wb_cmd = [
+            sys.executable, *wb_opt, "-B", "-c", wb_boot, wb_root,
+            f"{pathlib.Path(__file__).resolve()}::test_r5_binding_close_race_dispatch_parity_and_lifecycle",
+        ]
+        wb_res = subprocess.run(wb_cmd, env=wb_env, capture_output=True, text=True, timeout=60)
+        assert wb_res.returncode == 0, (
+            f"whitebox close-race subprocess failed (rc={wb_res.returncode}):\n"
+            f"STDOUT:\n{wb_res.stdout}\nSTDERR:\n{wb_res.stderr}"
+        )
+    if os.environ.get("OCELOT_ONLY_WB_CLOSE_RACE") == "1":
+        return
 
     # ------------------------------------------------------------------
     # 2. R4-P2-09 & R5-P2-11: Full 131,072-key parallel dispatch (Decoder & V2) + 0 B tracemalloc + Windows sync support + receipt

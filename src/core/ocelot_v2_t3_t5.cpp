@@ -2505,7 +2505,8 @@ static void v2_t3_peel_one_pay18(
 }
 
 
-/* R4-P0-04: T3 18-bit payload solver with F_2 bit-expanded heavy fallback when 24 < ribbon_nullity <= 80 */
+/* R4-P0-04 & R6-Nit-05: T3 18-bit payload solver over n_r <= 1024 remaining post-local-peel remote locators,
+ * with F_2 bit-expanded heavy fallback when 0 < ribbon_nullity <= 80 following scalar solver failure (0 < R_send <= 10800) */
 static bool v2_t3_solve_band_pay18(
     const OcelotKernelTable* kt,
     const uint64_t* locs,

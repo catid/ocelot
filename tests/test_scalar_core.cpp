@@ -7307,10 +7307,9 @@ static void test_ocelot_v2_r5_closure_regressions() {
                 r5_sort_lex(exp_r.data(), gm.n_ext + sh.nr, 32u);
                 r5_sort_lex(exp_l.data(), sh.nl, 32u);
 
-                /* Iterate all live_isas across every small geometry AND on shape 0 of 980-extra geometries (plus AUTO on shapes 1..3 of 980)! */
+                /* R6-P2-04: Iterate ALL live_isas across ALL geometries (including max_diff = 1000) and ALL 4 shapes! */
                 for (size_t ii = 0u; ii < live_isas.size(); ++ii) {
-                    if (gm.n_ext == 980u && si > 0u && ii > 0u) continue;
-                    const ocelot_isa_t isa = (gm.n_ext == 980u && si > 0u) ? OCELOT_ISA_AUTO : live_isas[ii];
+                    const ocelot_isa_t isa = live_isas[ii];
                     for (uint32_t two_fl : {0u, 1u}) {
                         if (two_fl && !gm.allow_2flight) continue;
                         for (uint32_t use_cb : {0u, 1u}) {
@@ -7987,16 +7986,17 @@ static void test_ocelot_v2_r5_closure_regressions() {
             TCHECK(std::memcmp(gl.data(), loc_k.data(), 8u) == 0);
         }
 
-        /* Outside-envelope witness at R = 92 (max_diff = 64): nr == 47 with 13 <= wt(u) <= 34 fails closed with 0 mutation
-         * and recovers OCELOT_OK on a fresh session_id! */
+        /* Outside-envelope witness at R = 92 (max_diff = 64): 36 <= nb <= 38 independent s_row == 0 visible basis columns
+         * with 13 <= wt(u) <= nb - 13 fails closed with 0 mutation and recovers OCELOT_OK on a fresh session_id! */
         {
             std::vector<std::vector<uint64_t>> basis_cols;
             std::vector<uint64_t> basis_locs;
             uint64_t out_hid = 0ULL;
             uint64_t dep_mask = 0ULL;
 
-            /* R5-Nit-04: At R = 92, every s_row == 0 column spans at most 1 + 9*3 + 10 = 38 rows (rows 0..37, dim <= 38),
-             * so ~4,500 candidates build a full 38-column basis and immediately yield a dependent column with wt >= 13 and nb - wt >= 13! */
+            /* R6-Nit-03: At R = 92, every s_row == 0 stencil support lies in rows 0..47 (1 leading row + nine 4-element choice
+             * blocks + one 11-element final tap block -> subspace dimension ceiling 1 + 9*3 + 10 = 38), yielding nb <= 38
+             * independent columns and a dependent column with wt >= 13 and nb - wt >= 13! */
             for (uint64_t cand = 1ULL; ; ++cand) {
                 const uint64_t loc = ((ocelot::v2_mix64(cand * 0xBF58476D1CE4E5B9ULL) & ((1ULL << 45u) - 1ULL)) << 1u) | 1ULL;
                 uint32_t s_row = 1u; uint8_t offs[11] = {}, bins4[4] = {};
@@ -8141,10 +8141,11 @@ static void test_ocelot_v2_r5_closure_regressions() {
             }
         }
 
-        /* (7c) R5-P0-03 Part A: 10K expanded-rank witness (156 locators with ribbon s_row < 5 at R_full = 10,800 ->
-         *      ribbon rank <= 131, 25 <= nu <= 80, uniquely recoverable via 18-bit binary heavy expansion up to R_send = 10,800!)
-         *      in BOTH full 10K 1-RTT (max_diff = 10,000 -> R_send = 10,800, AND max_diff = 1,200 -> R_send = 1,344)
-         *      AND 2-Flight NEED_10K escalation across all live ISAs! */
+        /* (7c) R5-P0-03 Part A & R6-Nit-04: 10K expanded-rank witness (156 locators with ribbon s_row < 5 at R_full = 10,800 ->
+         *      ribbon rank <= 131, 25 <= nu <= 80, uniquely recoverable via 18-bit binary heavy expansion at R_send = 10,800!)
+         *      in BOTH 10K 1-RTT configs (max_diff = 1,200 fixed 65,795 B = 41,231 B Stage-A sketch + 72 B framing +
+         *      192 B heavy rows + 24,300 B packed 18-bit band -> R_send = 10,800 payload rows, AND max_diff = 10,000 ->
+         *      R_send = 10,800 payload rows) AND 2-Flight NEED_10K escalation across all live ISAs! */
         {
             std::vector<uint64_t> locs156;
             std::vector<std::vector<uint64_t>> cols156;
@@ -8186,11 +8187,23 @@ static void test_ocelot_v2_r5_closure_regressions() {
                     }
                     std::vector<uint64_t> exp_r = rk;
                     r5_sort_lex(reinterpret_cast<uint8_t*>(exp_r.data()), exp_r.size(), 8u);
-                    std::vector<uint8_t> gr, gl;
+                    std::vector<uint8_t> gr, gl, f1_10k_raw;
                     size_t rn = 0u, ln = 0u;
                     TCHECK(r5_run_v2_exchange(
                         cfg10k, reinterpret_cast<const uint8_t*>(rk.data()), rk.size(),
-                        nullptr, 0u, nullptr, gr, rn, gl, ln) == OCELOT_OK);
+                        nullptr, 0u, nullptr, gr, rn, gl, ln, nullptr, nullptr, &f1_10k_raw) == OCELOT_OK);
+                    ocelot_v2_wire_header_t wh10k{};
+                    TCHECK(ocelot_v2_wire_header_decode(f1_10k_raw.data(), f1_10k_raw.size(), &wh10k) == OCELOT_OK);
+                    uint32_t sa_wire = 0u, r_pay_wire = 0u;
+                    TCHECK(f1_10k_raw.size() > 72u);
+                    std::memcpy(&sa_wire, f1_10k_raw.data() + 64u, 4u);
+                    TCHECK(f1_10k_raw.size() == 72u + static_cast<size_t>(sa_wire) + 24300u + 192u);
+                    std::memcpy(&r_pay_wire, f1_10k_raw.data() + 68u + sa_wire, 4u);
+                    TCHECK((48u + wh10k.payload_bytes) == f1_10k_raw.size() && wh10k.sender_count == 156u);
+                    TCHECK(wh10k.param_u32 == 10800u && r_pay_wire == 10800u);
+                    if (md10k == 1200u) {
+                        TCHECK(sa_wire == 41231u && f1_10k_raw.size() == 65795u);
+                    }
                     TCHECK(rn == 156u && ln == 0u && std::memcmp(gr.data(), exp_r.data(), 156u * 8u) == 0);
                 }
 

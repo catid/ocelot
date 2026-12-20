@@ -273,12 +273,18 @@ jobs:
         working-directory: bindings/go
         run: |
           ./build_native.sh
-          # R5-P2-01: Permanent negative probes verifying GCC-12 pragma pop restores -Werror=-W(maybe-)uninitialized in both AVX-512 TUs
-          { awk '/^namespace /{exit} {print}' ../../src/kernels/ocelot_kernels_avx512.cpp; printf '\nint ocelot_ci_uninit_probe(int c){int u; if(c>99) u=7; return u;}\n'; } > /tmp/probe_avx512.cpp
-          ! c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mbmi -mbmi2 -mlzcnt -mpopcnt -mno-gfni -mno-vaes -I../../include -I../../src/kernels -c /tmp/probe_avx512.cpp -o /dev/null
-          { awk '/^namespace /{exit} {print}' ../../src/kernels/ocelot_kernels_avx512_gfni_vaes.cpp; printf '\nint ocelot_ci_uninit_probe(int c){int u; if(c>99) u=7; return u;}\n'; } > /tmp/probe_avx512_gfni.cpp
-          ! c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mvaes -mgfni -mbmi -mbmi2 -mlzcnt -mpopcnt -I../../include -I../../src/kernels -c /tmp/probe_avx512_gfni.cpp -o /dev/null
-          rm -f /tmp/probe_avx512.cpp /tmp/probe_avx512_gfni.cpp
+          # R5-P2-01 & R6-P2-01: Deterministic positive controls + fail-closed negative uninitialized-variable diagnostic probes for both AVX-512 TUs
+          for tu_spec in "../../src/kernels/ocelot_kernels_avx512.cpp:-mno-gfni -mno-vaes" "../../src/kernels/ocelot_kernels_avx512_gfni_vaes.cpp:-mvaes -mgfni"; do
+            tu_src="${tu_spec%%:*}"; tu_fl="${tu_spec#*:}"
+            { awk '/^namespace /{exit} {print}' "${tu_src}"; printf '\nextern int ocelot_ci_ext(void);\nint ocelot_ci_pos_probe(int c){int u = 0; if(c == 42) u = ocelot_ci_ext(); return u;}\n'; } > /tmp/probe_pos.cpp
+            c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mbmi -mbmi2 -mlzcnt -mpopcnt ${tu_fl} -I../../include -I../../src/kernels -c /tmp/probe_pos.cpp -o /dev/null
+            { awk '/^namespace /{exit} {print}' "${tu_src}"; printf '\nextern int ocelot_ci_ext(void);\nint ocelot_ci_uninit_probe(int c){int u; if(c == 42) u = ocelot_ci_ext(); return u;}\n'; } > /tmp/probe_neg.cpp
+            if c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mbmi -mbmi2 -mlzcnt -mpopcnt ${tu_fl} -I../../include -I../../src/kernels -c /tmp/probe_neg.cpp -o /dev/null 2>/tmp/probe_err.txt; then
+              echo "ERROR: ${tu_src} uninitialized probe unexpectedly succeeded" >&2; exit 1
+            fi
+            grep -E "Werror=(maybe-)?uninitialized" /tmp/probe_err.txt
+          done
+          rm -f /tmp/probe_pos.cpp /tmp/probe_neg.cpp /tmp/probe_err.txt
           for o in native/obj/*.o; do python3 -B ../../scripts/audit_isa.py --plain-obj "${o}"; done
           go vet ./...
           GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
@@ -306,12 +312,18 @@ jobs:
         working-directory: bindings/go
         run: |
           ./build_native.sh
-          # R5-P2-01: Permanent negative probes verifying GCC-12 pragma pop restores -Werror=-W(maybe-)uninitialized in both AVX-512 TUs
-          { awk '/^namespace /{exit} {print}' ../../src/kernels/ocelot_kernels_avx512.cpp; printf '\nint ocelot_ci_uninit_probe(int c){int u; if(c>99) u=7; return u;}\n'; } > /tmp/probe_avx512.cpp
-          ! c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mbmi -mbmi2 -mlzcnt -mpopcnt -mno-gfni -mno-vaes -I../../include -I../../src/kernels -c /tmp/probe_avx512.cpp -o /dev/null
-          { awk '/^namespace /{exit} {print}' ../../src/kernels/ocelot_kernels_avx512_gfni_vaes.cpp; printf '\nint ocelot_ci_uninit_probe(int c){int u; if(c>99) u=7; return u;}\n'; } > /tmp/probe_avx512_gfni.cpp
-          ! c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mvaes -mgfni -mbmi -mbmi2 -mlzcnt -mpopcnt -I../../include -I../../src/kernels -c /tmp/probe_avx512_gfni.cpp -o /dev/null
-          rm -f /tmp/probe_avx512.cpp /tmp/probe_avx512_gfni.cpp
+          # R5-P2-01 & R6-P2-01: Deterministic positive controls + fail-closed negative uninitialized-variable diagnostic probes for both AVX-512 TUs
+          for tu_spec in "../../src/kernels/ocelot_kernels_avx512.cpp:-mno-gfni -mno-vaes" "../../src/kernels/ocelot_kernels_avx512_gfni_vaes.cpp:-mvaes -mgfni"; do
+            tu_src="${tu_spec%%:*}"; tu_fl="${tu_spec#*:}"
+            { awk '/^namespace /{exit} {print}' "${tu_src}"; printf '\nextern int ocelot_ci_ext(void);\nint ocelot_ci_pos_probe(int c){int u = 0; if(c == 42) u = ocelot_ci_ext(); return u;}\n'; } > /tmp/probe_pos.cpp
+            c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mbmi -mbmi2 -mlzcnt -mpopcnt ${tu_fl} -I../../include -I../../src/kernels -c /tmp/probe_pos.cpp -o /dev/null
+            { awk '/^namespace /{exit} {print}' "${tu_src}"; printf '\nextern int ocelot_ci_ext(void);\nint ocelot_ci_uninit_probe(int c){int u; if(c == 42) u = ocelot_ci_ext(); return u;}\n'; } > /tmp/probe_neg.cpp
+            if c++ -std=c++20 -O3 -Wall -Wextra -Werror -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mbmi -mbmi2 -mlzcnt -mpopcnt ${tu_fl} -I../../include -I../../src/kernels -c /tmp/probe_neg.cpp -o /dev/null 2>/tmp/probe_err.txt; then
+              echo "ERROR: ${tu_src} uninitialized probe unexpectedly succeeded" >&2; exit 1
+            fi
+            grep -E "Werror=(maybe-)?uninitialized" /tmp/probe_err.txt
+          done
+          rm -f /tmp/probe_pos.cpp /tmp/probe_neg.cpp /tmp/probe_err.txt
           for o in native/obj/*.o; do python3 -B ../../scripts/audit_isa.py --plain-obj "${o}"; done
           go vet ./...
           GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...

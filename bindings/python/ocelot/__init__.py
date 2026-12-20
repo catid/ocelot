@@ -1951,6 +1951,7 @@ class V2Decoder:
             req_buf = (ctypes.c_uint8 * 64)()
             req_written = ctypes.c_size_t(0)
             self._lookup_exc = None
+            lookup_bad_cand = False
             active_fn = self._lookup_fn
             c_cb = None
             reg_attempted = False
@@ -1962,37 +1963,44 @@ class V2Decoder:
                 try:
                     if active_fn is not None and cfg.profile == V2Profile.T5C_LOOKUP32:
                         def _trampoline(_ctx, h0_u64, out_keys32, max_matches) -> int:
-                            if self._lookup_exc is not None:
+                            nonlocal lookup_bad_cand
+                            if self._lookup_exc is not None or lookup_bad_cand:
                                 return _ffi.OCELOT_V2_LOOKUP_ERROR
+                            target_h0 = int(h0_u64)
+                            cap = int(max_matches)
+                            base_addr = int(out_keys32) if out_keys32 else 0
                             try:
-                                target_h0 = int(h0_u64)
                                 matches = active_fn(target_h0)
-                                if matches is None or not out_keys32 or max_matches <= 0:
+                                if matches is None or not base_addr or cap <= 0:
                                     return 0
-                                cap = int(max_matches)
                                 limit = min(cap, 8)
-                                validated = []
-                                for item in itertools.islice(matches, limit):
-                                    if not isinstance(item, (bytes, bytearray, memoryview)):
-                                        raise TypeError(
-                                            "T5C lookup callback must yield bytes, bytearray, or memoryview records"
-                                        )
-                                    b = bytes(item)
-                                    if len(b) != 32:
-                                        raise ValueError("T5C lookup callback must yield exact 32-byte keys")
-                                    if int.from_bytes(b[:8], "little") != target_h0:
-                                        raise ValueError("T5C lookup candidate 64-bit LE prefix does not match h0")
-                                    if b in validated:
-                                        raise ValueError("T5C lookup callback yielded duplicate 32-byte candidate")
-                                    validated.append(b)
-                                base_addr = int(out_keys32)
-                                ctypes.memset(base_addr, 0, cap * 32)
-                                for idx_b, rec in enumerate(validated):
-                                    ctypes.memmove(base_addr + idx_b * 32, rec, 32)
-                                return len(validated)
+                                raw_items = list(itertools.islice(matches, limit))
                             except BaseException as exc:
+                                if base_addr and cap > 0:
+                                    ctypes.memset(base_addr, 0, cap * 32)
                                 self._lookup_exc = exc
                                 return _ffi.OCELOT_V2_LOOKUP_ERROR
+                            validated = []
+                            for item in raw_items:
+                                if not isinstance(item, (bytes, bytearray, memoryview)):
+                                    ctypes.memset(base_addr, 0, cap * 32)
+                                    lookup_bad_cand = True
+                                    return _ffi.OCELOT_V2_LOOKUP_ERROR
+                                try:
+                                    b = bytes(item)
+                                except BaseException:
+                                    ctypes.memset(base_addr, 0, cap * 32)
+                                    lookup_bad_cand = True
+                                    return _ffi.OCELOT_V2_LOOKUP_ERROR
+                                if len(b) != 32 or int.from_bytes(b[:8], "little") != target_h0 or b in validated:
+                                    ctypes.memset(base_addr, 0, cap * 32)
+                                    lookup_bad_cand = True
+                                    return _ffi.OCELOT_V2_LOOKUP_ERROR
+                                validated.append(b)
+                            ctypes.memset(base_addr, 0, cap * 32)
+                            for idx_b, rec in enumerate(validated):
+                                ctypes.memmove(base_addr + idx_b * 32, rec, 32)
+                            return len(validated)
 
                         c_cb = _ffi.V2_LOOKUP_FN_TYPE(_trampoline)
                         self._retained_dereg_cb = c_cb
@@ -2035,6 +2043,8 @@ class V2Decoder:
                 raise exc
             if dereg_st != _ffi.OCELOT_OK:
                 raise OcelotError(dereg_st)
+            if lookup_bad_cand:
+                raise OcelotError(_ffi.OCELOT_BAD_STATE)
             if st == _ffi.OCELOT_OK:
                 return None
             if st == _ffi.OCELOT_NEED_MORE:

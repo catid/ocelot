@@ -371,7 +371,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 		}
 	}
 
-	// 2. V2Encoder MT: explicit scratch + cached genuine parallel dispatch (>= 8,192 keys) + 512-key shortcut
+	// 2. V2Encoder MT: explicit scratch + cached genuine parallel dispatch (131,072-key workload) + 1-key shortcut
 	v2Cfg := V2Config{
 		Profile:   V2ProfileT3Indexed46,
 		KeyBytes:  8,
@@ -392,7 +392,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 
 	v2ParKeys := makeTestKeys(131072, 0x50000001)
 
-	// Warm V2 cached scratch & mtNeedLocked cache on genuine 8,192-key parallel batch
+	// Warm V2 cached scratch & mtNeedLocked cache on genuine 131,072-key parallel batch
 	if err := v2Enc.IngestBatchMT(v2ParKeys, 4); err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +417,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 	})
 	_, v2ScrCreated1, v2ScrDisp1 := v2Scr.state.poolStats()
 	if allocV2WithScratch != 0 || v2ScrCreated1 != v2ScrCreated0 || v2ScrDisp1 < v2ScrDisp0+6 {
-		t.Fatalf("explicit 8k V2Encoder MT: allocs=%v created %d->%d disp %d->%d",
+		t.Fatalf("explicit 131k V2Encoder MT: allocs=%v created %d->%d disp %d->%d",
 			allocV2WithScratch, v2ScrCreated0, v2ScrCreated1, v2ScrDisp0, v2ScrDisp1)
 	}
 
@@ -429,11 +429,11 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 	})
 	_, v2CachedCreated1, v2CachedDisp1 := v2Enc.state.mtScratch.state.poolStats()
 	if allocV2Cached != 0 || v2CachedCreated1 != v2CachedCreated0 || v2CachedDisp1 < v2CachedDisp0+6 {
-		t.Fatalf("cached 8k V2Encoder MT: allocs=%v created %d->%d disp %d->%d",
+		t.Fatalf("cached 131k V2Encoder MT: allocs=%v created %d->%d disp %d->%d",
 			allocV2Cached, v2CachedCreated0, v2CachedCreated1, v2CachedDisp0, v2CachedDisp1)
 	}
 
-	// Verify exact serial vs parallel V2 directional reconciliation parity on 8,192 keys (R4-P2-09)
+	// Verify exact serial vs parallel V2 directional reconciliation parity on 131,072 keys (R4-P2-09, R6-Nit-06)
 	{
 		v2RemExtra := makeTestKeys(4, 0x99990001)
 		v2LocExtra := makeTestKeys(3, 0xAAAA0001)
@@ -493,7 +493,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 				t.Fatal(err)
 			}
 			if string(fMT) != string(f1T) {
-				t.Fatalf("8k V2Encoder 1T vs MT(explicit=%v) frame mismatch", useExplicit)
+				t.Fatalf("131k V2Encoder 1T vs MT(explicit=%v) frame mismatch", useExplicit)
 			}
 			v2DecMT, err := NewV2Decoder(v2DecCfg)
 			if err != nil {
@@ -517,7 +517,7 @@ func TestR3P005ZeroAllocsDecoderAndV2EncoderMT(t *testing.T) {
 				t.Fatal(err)
 			}
 			if string(v2RemMT) != string(v2Rem1T) || string(v2LocMT) != string(v2Loc1T) {
-				t.Fatalf("8k V2 1T vs MT(explicit=%v) directional diff mismatch", useExplicit)
+				t.Fatalf("131k V2 1T vs MT(explicit=%v) directional diff mismatch", useExplicit)
 			}
 		}
 	}

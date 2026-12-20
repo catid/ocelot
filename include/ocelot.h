@@ -446,8 +446,9 @@ typedef enum ocelot_v2_profile_t OCELOT_ENUM_U32 {
     /* 8B keys: Short-Label Pooled-Band (GF(2^8) Stage-1 RS + GF(2)/GF(4) band + GF(2^48) cubic + Mod-4 Sign + DualVtc) */
     OCELOT_V2_PROFILE_SLPB8        = 0x03,
     /* 8B keys: 46b locator + 18b directional payload + 16B GF(2^64) (S_1, S_3) cancelled-pair healer
-     * (conditional on ribbon nullity nu <= 24 with rank(V*N) == nu, or expanded 18-bit F_2 rank 18*nu for
-     * d <= 1024, 0 < R_send <= 10800, 0 < nu <= 80; wide n_r > 23 span-dependent cancelled pairs require
+     * (for n_r remaining remote locators after local peeling and ribbon nullity nu = n_r - rank_F2(B), conditional on
+     * nu <= 24 with rank(V*N) == nu, or expanded 18-bit F_2 rank 18*nu following scalar failure for
+     * n_r <= 1024, 0 < R_send <= 10800, 0 < nu <= 80; wide n_r > 23 span-dependent cancelled pairs require
      * H_send == 24, 0 < R_send <= 10800, n_r <= 1024, visible ribbon nullity k <= 11, full 12x(k+1) Frobenius
      * column rank, exhaustive 2^k cosets at k <= 8 or base + k basis toggles at k = 9..11 for direct/complement
      * weight <= 11, and first-min(64, n_r) 1-flip weight-12/(n_r-12) probing on cosets < 16; fails closed outside). */

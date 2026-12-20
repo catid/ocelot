@@ -304,6 +304,9 @@ static _Atomic int g_test_pause_hit = 0;
 static _Atomic int g_test_pause_release = 0;
 static _Atomic uint64_t g_test_pause_gen = 0;
 static _Atomic int g_test_fail_next_sync_new = 0;
+static _Atomic uint64_t g_test_close_active_wait_entered = 0;
+static _Atomic uint64_t g_test_close_timedwait_entered = 0;
+static _Atomic uint64_t g_test_close_post_timedwait_active_wait = 0;
 static _Thread_local int tls_test_force_null_tid = 0;
 static _Thread_local uint64_t tls_test_override_exec_id = 0ULL;
 static _Thread_local uint64_t tls_test_override_os_tid = 0ULL;
@@ -1614,12 +1617,18 @@ static PyObject *NativeArena_close(NativeArenaObject *self, PyObject *Py_UNUSED(
                     same_os_err = 1;
                     break;
                 }
+#if OCELOT_PY_ENABLE_TEST_HOOKS
+                atomic_fetch_add_explicit(&g_test_close_active_wait_entered, 1u, memory_order_release);
+#endif
                 py_mt_os_wait(s);
             }
             if (!same_os_err && in->lock_depth > 0u) {
                 if (in->owner_os_tid != 0ULL && in->owner_os_tid == cur_os_tid) {
                     same_os_err = 1;
                 } else {
+#if OCELOT_PY_ENABLE_TEST_HOOKS
+                    atomic_fetch_add_explicit(&g_test_close_timedwait_entered, 1u, memory_order_release);
+#endif
                     (void)py_mt_os_timedwait_ms(s, 50u);
                     /* R5-P1-08: Recheck active_ops under native mutex after timed wait in case
                      * an owner holding lock_depth began mutation while close() waited! */
@@ -1628,6 +1637,9 @@ static PyObject *NativeArena_close(NativeArenaObject *self, PyObject *Py_UNUSED(
                             same_os_err = 1;
                             break;
                         }
+#if OCELOT_PY_ENABLE_TEST_HOOKS
+                        atomic_fetch_add_explicit(&g_test_close_post_timedwait_active_wait, 1u, memory_order_release);
+#endif
                         py_mt_os_wait(s);
                     }
                 }
@@ -4755,6 +4767,33 @@ static PyObject *py_arena_mut_counters(PyObject *self, PyObject *const *args, Py
     Py_END_ALLOW_THREADS
     return Py_BuildValue("(III)", (unsigned int)pm, (unsigned int)ifm, (unsigned int)ao);
 }
+
+static PyObject *py_close_wait_stats(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs != 2 || !PyObject_TypeCheck(args[0], &NativeArenaType)) {
+        PyErr_SetString(PyExc_TypeError, "_close_wait_stats(native_arena, reset_bool) expects (NativeArena, bool)");
+        return NULL;
+    }
+    int do_reset = PyObject_IsTrue(args[1]);
+    if (do_reset < 0) {
+        return NULL;
+    }
+    if (do_reset) {
+        atomic_store_explicit(&g_test_close_active_wait_entered, 0u, memory_order_release);
+        atomic_store_explicit(&g_test_close_timedwait_entered, 0u, memory_order_release);
+        atomic_store_explicit(&g_test_close_post_timedwait_active_wait, 0u, memory_order_release);
+    }
+    NativeArenaInner *in = ((NativeArenaObject *)args[0])->inner;
+    int closed_flag = (!in) ? 1 : atomic_load_explicit(&in->closed, memory_order_acquire);
+    uint64_t aw = atomic_load_explicit(&g_test_close_active_wait_entered, memory_order_acquire);
+    uint64_t tw = atomic_load_explicit(&g_test_close_timedwait_entered, memory_order_acquire);
+    uint64_t ptw = atomic_load_explicit(&g_test_close_post_timedwait_active_wait, memory_order_acquire);
+    return Py_BuildValue("(KKKi)",
+                         (unsigned long long)aw,
+                         (unsigned long long)tw,
+                         (unsigned long long)ptw,
+                         closed_flag);
+}
 #endif /* OCELOT_PY_ENABLE_TEST_HOOKS */
 
 static PyObject *py_current_exec_id(PyObject *self, PyObject *Py_UNUSED(ignored)) {
@@ -4840,6 +4879,8 @@ static PyMethodDef g_py_mt_methods[] = {
      "Internal test helper: simulate FLS 0ULL failure or same-OS-thread sibling-fiber contention."},
     {"_arena_mut_counters", (PyCFunction)(void (*)(void))py_arena_mut_counters, METH_FASTCALL,
      "Internal test helper: return (py_mut_depth, in_flight_mut, active_ops) for a NativeArena."},
+    {"_close_wait_stats", (PyCFunction)(void (*)(void))py_close_wait_stats, METH_FASTCALL,
+     "Internal test helper: return (active_wait_entered, timedwait_entered, post_timedwait_active_wait, closed_flag)."},
 #endif
     {NULL, NULL, 0, NULL},
 };

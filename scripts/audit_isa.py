@@ -472,7 +472,7 @@ def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[st
 
 STACK_SLOT_DISP_RE = re.compile(r"(-?(?:0x[0-9a-fA-F]+|\d+)?)\(%r([sb])p(?:,([^)]*))?\)")
 X86_LEA_STACK_ALIAS_RE = re.compile(
-    r"^leaq?\s+(-?(?:0x[0-9a-fA-F]+|\d+)?)\(%r([sb])p\)\s*,\s*(%r(?:ax|bx|cx|dx|si|di|bp|8|9|1[0-5]))$"
+    r"^leaq?\s+(-?(?:0x[0-9a-fA-F]+|\d+)?)\((%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))\)\s*,\s*(%r(?:ax|bx|cx|dx|si|di|bp|8|9|1[0-5]))$"
 )
 X86_MOV_STACK_ALIAS_RE = re.compile(
     r"^movq?\s+(%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))\s*,\s*(%r(?:ax|bx|cx|dx|si|di|bp|8|9|1[0-5]))$"
@@ -524,12 +524,19 @@ def _step_x86_stack_alias_insn(
     mnem, code = ins[1].lower(), ins[2]
     ml = X86_LEA_STACK_ALIAS_RE.match(code)
     if ml:
-        disp_raw, base_ch, dst = ml.groups()
-        if base_ch == "b" and not has_rbp_frame:
-            cur.pop(dst, None)
+        disp_raw, base_reg, dst = ml.groups()
+        disp = int(disp_raw, 0) if disp_raw not in ("", "-", None) else 0
+        if base_reg == "%rsp":
+            if dst == "%rbp" and has_rbp_frame:
+                return cur
+            cur[dst] = ("rsp", disp)
+        elif base_reg == "%rbp" and has_rbp_frame:
+            cur[dst] = ("rbp", disp)
+        elif base_reg in cur:
+            rtag, boff = cur[base_reg]
+            cur[dst] = (rtag, boff + disp)
         else:
-            disp = int(disp_raw, 0) if disp_raw not in ("", "-", None) else 0
-            cur[dst] = (f"r{base_ch}p", disp)
+            cur.pop(dst, None)
         return cur
     mm = X86_MOV_STACK_ALIAS_RE.match(code)
     if mm:
@@ -584,17 +591,15 @@ def _is_x86_alignment_padding_insn(ins: Tuple[int, str, str, str, str, str]) -> 
     return False
 
 
-def _compute_x86_stack_alias_at_insns(
-    insns: Sequence[Tuple[int, str, str, str, str, str]],
-    has_rbp_frame: bool,
-) -> List[Dict[str, Tuple[str, int]]]:
-    """CFG-aware monotone dataflow tracker for fixed-offset stack-derived GPR aliases (%rsp/%rbp -> %rN).
-    Never leaks dead aliases across unconditional jmp/ret/ud2 non-fallthrough boundaries (R3-P2-02),
-    skips unreachable alignment padding (R4-P1-02), and connects unresolved intra-function indirect
-    jumps to post-barrier non-padding indirect target blocks (R5-P1-02)."""
+def _build_x86_cfg(
+    insns: Sequence[Tuple[int, str, str, str, str, str]]
+) -> Tuple[List[List[int]], List[List[int]]]:
+    """Build shared intra-function x86-64 CFG (succs, preds) honoring non-fallthrough barriers
+    (jmp/ret/ud2/hlt), alignment-padding skipping, and intra-function indirect jump-table targets
+    (R3-P2-02, R4-P1-02, R5-P1-02, R6-P1-02)."""
     n_ins = len(insns)
     if n_ins == 0:
-        return []
+        return [], []
     addr_to_idx = {ins[0]: idx for idx, ins in enumerate(insns)}
     succs: List[List[int]] = [[] for _ in range(n_ins)]
     preds: List[List[int]] = [[] for _ in range(n_ins)]
@@ -623,9 +628,6 @@ def _compute_x86_stack_alias_at_insns(
             preds[i + 1].append(i)
 
     if indirect_jmp_idxs:
-        # R5-P1-02: Identify blocks unreachable via direct branches alone (ignoring fall-through from
-        # unreachable NOP sleds!) and connect intra-function indirect jumps to every post-barrier
-        # non-padding indirect target leader!
         direct_reach: Set[int] = {0}
         dq: List[int] = [0]
         while dq:
@@ -647,6 +649,19 @@ def _compute_x86_stack_alias_at_insns(
                 if k != u and k not in succs[u]:
                     succs[u].append(k)
                     preds[k].append(u)
+
+    return succs, preds
+
+
+def _compute_x86_stack_alias_at_insns(
+    insns: Sequence[Tuple[int, str, str, str, str, str]],
+    has_rbp_frame: bool,
+) -> List[Dict[str, Tuple[str, int]]]:
+    """CFG-aware monotone dataflow tracker for fixed-offset stack-derived GPR aliases (%rsp/%rbp -> %rN)."""
+    n_ins = len(insns)
+    if n_ins == 0:
+        return []
+    succs, _preds = _build_x86_cfg(insns)
 
     # R4-P1-02: Seed strictly from function entry (idx 0) so unreachable alignment padding
     # following an unconditional jmp never participates in loop-header alias merges!
@@ -678,34 +693,37 @@ def _find_natural_loops(
     insns: Sequence[Tuple[int, str, str, str, str, str]]
 ) -> List[FrozenSet[int]]:
     """Construct exact intra-function CFG natural-loop instruction-index sets
-    L(h, t) = {v in B(h, t) : h ->* v inside B(h, t)}, excluding one-shot prologues
-    and ret/exit epilogues while capturing out-of-line cold loop blocks."""
+    L(h, t) = {v in B(h, t) : h ->* v inside B(h, t)} over the shared indirect-target-aware
+    CFG (R6-P1-02), excluding one-shot prologues and ret/exit epilogues."""
     n_ins = len(insns)
     if n_ins == 0:
         return []
-    addr_to_idx = {ins[0]: idx for idx, ins in enumerate(insns)}
-    succs: List[List[int]] = [[] for _ in range(n_ins)]
-    preds: List[List[int]] = [[] for _ in range(n_ins)]
-    back_edges: List[Tuple[int, int]] = []
+    succs, preds = _build_x86_cfg(insns)
+    back_edges_set: Set[Tuple[int, int]] = set()
+    for u in range(n_ins):
+        for v in succs[u]:
+            if v <= u:
+                back_edges_set.add((v, u))
 
-    for i, ins in enumerate(insns):
-        mnem, raw_code = ins[1].lower(), ins[3]
-        resolved_uncond_jmp = False
-        if mnem.startswith("j"):
-            mb = X86_BRANCH_TARGET_RE.match(raw_code)
-            if mb:
-                tgt_idx = addr_to_idx.get(int(mb.group(1), 16))
-                if tgt_idx is not None:
-                    succs[i].append(tgt_idx)
-                    preds[tgt_idx].append(i)
-                    if mnem in ("jmp", "jmpq"):
-                        resolved_uncond_jmp = True
-                    if tgt_idx <= i:
-                        back_edges.append((tgt_idx, i))
-        if mnem not in ("ret", "retq", "ud2", "hlt") and not resolved_uncond_jmp and (i + 1) < n_ins:
-            succs[i].append(i + 1)
-            preds[i + 1].append(i)
+    # Also capture DFS back-edges from entry 0 in case a loop header sits at a higher address than its latch
+    color = [0] * n_ins
+    dfs_stack: List[Tuple[int, int]] = [(0, 0)]
+    color[0] = 1
+    while dfs_stack:
+        u, ei = dfs_stack[-1]
+        if ei < len(succs[u]):
+            dfs_stack[-1] = (u, ei + 1)
+            v = succs[u][ei]
+            if color[v] == 0:
+                color[v] = 1
+                dfs_stack.append((v, 0))
+            elif color[v] == 1:
+                back_edges_set.add((v, u))
+        else:
+            color[u] = 2
+            dfs_stack.pop()
 
+    back_edges = sorted(back_edges_set)
     if not back_edges:
         return []
 
@@ -1374,14 +1392,28 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
             if len(dregs) >= 2:
                 return _arm64_scalar_reg_width(dregs[0]) + _arm64_scalar_reg_width(dregs[1])
             return 8
+        if mn0 in ("ld1r", "ld2r", "ld3r", "ld4r"):
+            # R6-P1-04: Replicate loads transfer 1 scalar element per structure register (elem_bytes * struct_count)!
+            arrs = re.findall(r"\bv[0-9]+\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d)\b", pre_mem)
+            elem_bytes = {"b": 1, "h": 2, "s": 4, "d": 8, "q": 16}
+            eb = elem_bytes[arrs[0][-1]] if arrs else 4
+            return int(mn0[2]) * eb
         if mn0.startswith(("ld1", "st1", "ld2", "st2", "ld3", "st3", "ld4", "st4")):
+            arr_bytes = {
+                "16b": 16, "8h": 16, "4s": 16, "2d": 16, "1q": 16,
+                "8b": 8, "4h": 8, "2s": 8, "1d": 8, "d": 8,
+                "s": 4, "h": 2, "b": 1,
+            }
+            m_rng = re.search(
+                r"\bv([0-9]+)\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d)\s*-\s*v([0-9]+)\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d)\b",
+                pre_mem,
+            )
+            if m_rng:
+                r_lo, spec, r_hi = int(m_rng.group(1)), m_rng.group(2), int(m_rng.group(3))
+                cnt = ((r_hi - r_lo) % 32) + 1
+                return cnt * arr_bytes[spec]
             arrs = re.findall(r"\bv[0-9]+\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d)\b", pre_mem)
             if arrs:
-                arr_bytes = {
-                    "16b": 16, "8h": 16, "4s": 16, "2d": 16, "1q": 16,
-                    "8b": 8, "4h": 8, "2s": 8, "1d": 8, "d": 8,
-                    "s": 4, "h": 2, "b": 1,
-                }
                 return sum(arr_bytes[a] for a in arrs)
             return 16
         if mn0 in ("ldrb", "ldrsb", "ldarb", "ldurb", "ldursb", "ldtrb", "ldtrsb", "strb", "stlrb", "sturb", "sttrb"):
@@ -2447,10 +2479,21 @@ def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
                     f"missing={sorted(exp_set - got_obj)}, extra={sorted(got_obj - exp_set)}"
                 )
 
+        obj_is_macho = (len(obj_cands) == 1 and obj_cands[0].is_file() and is_any_macho(obj_cands[0]))
+        obj_is_elf = (len(obj_cands) == 1 and obj_cands[0].is_file() and obj_cands[0].read_bytes()[:4] == b"\x7fELF")
+        build_has_dylib = bool(list(build_dir.glob("libocelot*.dylib")))
+        build_has_so = bool(list(build_dir.glob("libocelot.so*")))
+        expect_macho = obj_is_macho or (not obj_is_elf and build_has_dylib and not build_has_so)
+
         if not exe_path.is_file():
             errs.append(f"{exe_path}: consumer executable missing")
-        elif exe_path.read_bytes()[:4] == b"\x7fELF":
-            if not readelf_bin:
+        elif not expect_macho:
+            hdr4 = exe_path.read_bytes()[:4]
+            if hdr4 != b"\x7fELF":
+                errs.append(
+                    f"{exe_path}: expected linked ELF consumer executable on ELF build (got non-ELF header {hdr4!r})"
+                )
+            elif not readelf_bin:
                 errs.append(f"{exe_path}: 'readelf' tool not found for ELF consumer version check")
             else:
                 dyn_out = subprocess.run([readelf_bin, "--dyn-syms", "-W", str(exe_path)], check=True, capture_output=True, text=True).stdout
@@ -2468,6 +2511,21 @@ def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
                     errs.append(
                         f"{exe_path}: linked ELF consumer import/version mismatch: "
                         f"missing={missing_k}, extra={extra_k}, wrong_version={wrong_v}"
+                    )
+        else:
+            if not is_any_macho(exe_path):
+                errs.append(
+                    f"{exe_path}: expected linked Mach-O consumer executable on Mach-O build (got header {exe_path.read_bytes()[:4]!r})"
+                )
+            else:
+                exe_nm = subprocess.run([nm_bin, "-u", str(exe_path)], check=True, capture_output=True, text=True).stdout
+                got_exe, bad_exe = parse_consumer_obj_nm_undef(exe_nm)
+                if bad_exe:
+                    errs.append(f"{exe_path}: forbidden weak/non-standard Mach-O ocelot imports: {bad_exe}")
+                if got_exe != exp_set:
+                    errs.append(
+                        f"{exe_path}: linked Mach-O consumer import set mismatch: "
+                        f"missing={sorted(exp_set - got_exe)}, extra={sorted(got_exe - exp_set)}"
                     )
     return errs
 
@@ -3784,6 +3842,112 @@ def run_selftest() -> None:
     got_d2, bad_d2 = parse_consumer_elf_dynsym_imports(mut_59_dyn)
     expect(bool(bad_d2) and got_d2 != EXPECTED_SYMBOL_VERSIONS, "R5-P2-02: 58+WEAK ocelot_optional not caught on linked ELF dynsyms")
 
+    # 10n. R6-P1-02: Indirect jump-table dispatch with intervening return & backedge to dispatch -> 2/2 YMM & 2/2 ZMM spills!
+    jtab_zmm_dump = (
+        "0000000000000000 <jtab_zmm_fn>:\n"
+        "   0:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+        "   5:\t41 ff 24 c0          \tjmpq   *(%r8,%rax,8)\n"
+        "   9:\tc3                   \tretq\n"
+        "   a:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
+        "  10:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+        "  16:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
+        "  1c:\teb e7                \tjmp    5 <jtab_zmm_fn+0x5>\n"
+    )
+    jtab_zmm_fns = parse_x86_disassembly_funcs(jtab_zmm_dump)
+    sp_jtab_z = scan_avx512_hot_loop_zmm_spills(jtab_zmm_fns)
+    expect(len(sp_jtab_z) == 2, f"R6-P1-02 (ZMM jump-table loop): expected 2 spills, got {len(sp_jtab_z)}: {sp_jtab_z}")
+
+    jtab_ymm_dump = (
+        "0000000000000000 <jtab_ymm_fn>:\n"
+        "   0:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+        "   5:\t41 ff 24 c0          \tjmpq   *(%r8,%rax,8)\n"
+        "   9:\tc3                   \tretq\n"
+        "   a:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
+        "   f:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+        "  13:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
+        "  18:\teb eb                \tjmp    5 <jtab_ymm_fn+0x5>\n"
+    )
+    jtab_ymm_fns = parse_x86_disassembly_funcs(jtab_ymm_dump)
+    sp_jtab_y = scan_avx2_hot_loop_ymm_spills(jtab_ymm_fns)
+    expect(len(sp_jtab_y) == 2, f"R6-P1-02 (YMM jump-table loop): expected 2 spills, got {len(sp_jtab_y)}: {sp_jtab_y}")
+
+    # 10o. R6-P1-03: Chained LEA stack provenance (`leaq 32(%rsp), %r11; leaq 32(%r11), %r12`) -> 2/2 ZMM & 2/2 YMM spills!
+    chain_zmm_dump = (
+        "0000000000000000 <chain_lea_zmm_fn>:\n"
+        "   0:\t4c 8d 5c 24 20       \tleaq   0x20(%rsp),%r11\n"
+        "   5:\t4d 8d 63 20          \tleaq   0x20(%r11),%r12\n"
+        "   9:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+        "  10:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+        "  16:\t62 d1 fe 48 6f 0c 24 \tvmovdqu64 (%r12),%zmm1\n"
+        "  1d:\t48 ff c9             \tdec    %rcx\n"
+        "  20:\t75 e7                \tjne    9 <chain_lea_zmm_fn+0x9>\n"
+        "  22:\tc3                   \tretq\n"
+    )
+    chain_zmm_fns = parse_x86_disassembly_funcs(chain_zmm_dump)
+    sp_chain_z = scan_avx512_hot_loop_zmm_spills(chain_zmm_fns)
+    expect(len(sp_chain_z) == 2, f"R6-P1-03 (ZMM chained LEA): expected 2 spills, got {len(sp_chain_z)}: {sp_chain_z}")
+
+    chain_ymm_dump = (
+        "0000000000000000 <chain_lea_ymm_fn>:\n"
+        "   0:\t4c 8d 5c 24 20       \tleaq   0x20(%rsp),%r11\n"
+        "   5:\t4d 8d 63 20          \tleaq   0x20(%r11),%r12\n"
+        "   9:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+        "   f:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+        "  13:\tc4 c1 7e 6f 0c 24    \tvmovdqu (%r12),%ymm1\n"
+        "  19:\t48 ff c9             \tdec    %rcx\n"
+        "  1c:\t75 eb                \tjne    9 <chain_lea_ymm_fn+0x9>\n"
+        "  1e:\tc3                   \tretq\n"
+    )
+    chain_ymm_fns = parse_x86_disassembly_funcs(chain_ymm_dump)
+    sp_chain_y = scan_avx2_hot_loop_ymm_spills(chain_ymm_fns)
+    expect(len(sp_chain_y) == 2, f"R6-P1-03 (YMM chained LEA): expected 2 spills, got {len(sp_chain_y)}: {sp_chain_y}")
+
+    # 10p. R6-P1-04: ARM64 replicate load (`ld1r {v4.4s}, [x9], #4` at x19+0xfc -> 4 B, NOT 16 B!) preserves adjacent Q spill at x19+0x100!
+    for rep_tag, rep_mid in (
+        ("ld1r_4s_0xfc", "       c:\t9103f269\tadd\tx9, x19, #0xfc\n      10:\t4ddfc124\tld1r\t{v4.4s}, [x9], #4\n"),
+        ("ld2r_4s_0xf8", "       c:\t9103e269\tadd\tx9, x19, #0xf8\n      10:\t4ddfc924\tld2r\t{v4.4s, v5.4s}, [x9], #8\n"),
+    ):
+        arm_rep_neg = (
+            f"0000000000000000 <neon_rep_{rep_tag}>:\n"
+            "       0:\t910103f3\tadd\tx19, sp, #0x40\n"
+            "       4:\t3d800260\tstr\tq0, [x19]\n"
+            "       8:\t3d804261\tstr\tq1, [x19, #0x100]\n"
+            f"{rep_mid}"
+            "      14:\t4e218400\teor\tv0.16b, v0.16b, v1.16b\n"
+            "      18:\t3dc00262\tldr\tq2, [x19]\n"
+            "      1c:\t3dc04263\tldr\tq3, [x19, #0x100]\n"
+            f"      20:\t54ffff21\tb.ne\t4 <neon_rep_{rep_tag}+0x4>\n"
+            "      24:\td65f03c0\tret\n"
+        )
+        sp_rep, _ = scan_arm64_stack_alias_q_spills(arm_rep_neg)
+        expect(len(sp_rep) == 4, f"R6-P1-04 ({rep_tag}): expected 4 Q-spills (2/2 on x19+0x100), got {len(sp_rep)}: {sp_rep}")
+
+    # 10q. R6-P2-02: Substituted non-ELF consumer executable (`#!/bin/sh`) MUST fail closed on ELF builds!
+    cc_host = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if cc_host:
+        with tempfile.TemporaryDirectory() as td_cons:
+            td_cp = Path(td_cons)
+            for cname, syms in (
+                ("test_frozen_v1_consumer", sorted(FROZEN_OCELOT_1_0_EXPORTS)),
+                ("test_c99_abi", sorted(FROZEN_ALL_OCELOT_EXPORTS)),
+            ):
+                odir = td_cp / f"CMakeFiles/{cname}.dir/tests"
+                odir.mkdir(parents=True, exist_ok=True)
+                csrc = td_cp / f"{cname}.c"
+                decls = "\n".join(f"extern void {s}(void);" for s in syms)
+                uses = "\n".join(f"    {s}();" for s in syms)
+                csrc.write_text(f"{decls}\nint call_all(void) {{\n{uses}\n    return 0;\n}}\n")
+                subprocess.run([cc_host, "-c", str(csrc), "-o", str(odir / f"{cname}.c.o")], check=True)
+                sh_exe = td_cp / cname
+                sh_exe.write_text("#!/bin/sh\nexit 0\n")
+                sh_exe.chmod(0o755)
+            cons_errs = audit_consumer_abi_imports(td_cp, Path(__file__).resolve().parent.parent)
+            expect(
+                any("test_frozen_v1_consumer" in e and "non-ELF" in e for e in cons_errs)
+                and any("test_c99_abi" in e and "non-ELF" in e for e in cons_errs),
+                f"R6-P2-02: shell-substituted consumer executables not both rejected: {cons_errs}",
+            )
+
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))
 
@@ -3917,8 +4081,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             linked_targets.append((so_path, True))
         if build_dir is not None:
             for cand in sorted(build_dir.glob("test_*")):
-                if cand.is_file() and cand.stat().st_mode & 0o111 and (is_any_macho(cand) or cand.read_bytes()[:4] == b"\x7fELF"):
-                    linked_targets.append((cand, False))
+                if cand.is_file() and cand.stat().st_mode & 0o111:
+                    if is_any_macho(cand) or cand.read_bytes()[:4] == b"\x7fELF":
+                        linked_targets.append((cand, False))
+                    elif cand.suffix == "":
+                        errs.append(
+                            f"{cand}: executable test_* file in build_dir has unexpected non-ELF/non-Mach-O header {cand.read_bytes()[:4]!r}"
+                        )
         for extra in args.linked_elf:
             is_extra_so = extra.suffix in (".so", ".dylib") or ".so." in extra.name
             linked_targets.append((extra, is_extra_so))
