@@ -1729,7 +1729,7 @@ template <uint32_t NumWords, uint32_t Stride>
 static inline __attribute__((always_inline)) void accum_cell_a2g(
     uint8_t* __restrict__ cells, uint32_t idx, const uint64_t* __restrict__ words,
     uint32_t stag, uint32_t scnt) noexcept {
-    uint8_t* __restrict__ c = cells + static_cast<size_t>(idx) * Stride;
+    uint8_t* c = cells + static_cast<size_t>(idx) * Stride;
     if constexpr (NumWords == 1u) {
         uint64_t v0;
         memcpy(&v0, c, sizeof(v0));
