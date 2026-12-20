@@ -2,6 +2,8 @@
 
 **Ocelot is a clean-room, zero-allocation C99/C++20 set-reconciliation library (with Rust, Go, and Python bindings) that synchronizes large sets of fixed-width IDs without sending both inventories.** It offers two modes in one library: **one-way rateless streaming (`ocelot_stream_*`)** for unknown-difference unidirectional sync (`13.8 B/diff` on 8B keys, `2.34 ms` 8T on `1M` keys) and **two-flight algebraic sync (`ocelot_sync_*`)** for near-minimum bandwidth (`7.95 B/diff` on 8B keys, `33.20 B/diff` on 32B keys).
 
+![Ocelot set reconciliation animation: Node A sends one tiny algebraic sketch across the wire so matching items cancel and only the 3 differences sync](docs/charts/ocelot_sync_demo.gif)
+
 ## How It Works
 
 Both peers summarize their IDs in the same way. Subtracting the two summaries cancels every ID they share, leaving only the missing IDs on each side to recover and verify — without exchanging full ID lists or walking deep Merkle trees over multiple round trips.
