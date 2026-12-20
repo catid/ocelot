@@ -1998,6 +1998,10 @@ static void test_wave_a_101_hardening_regressions() {
             TCHECK(ocelot_encoder_emit_cells(enc, 64u, 32u, fr.data(), fr.size(), &w) == OCELOT_OK);
             TCHECK(ocelot_decoder_ingest_remote_frame(dec, fr.data(), w) == OCELOT_OK);
             TCHECK(ocelot_decoder_step_peel(dec, UINT32_MAX) == OCELOT_STALLED);
+            /* R7-P2-03: Zero-budget repetitions on 96-of-128-cell stall witness MUST preserve OCELOT_STALLED! */
+            TCHECK(ocelot_decoder_step_peel(dec, 0u) == OCELOT_STALLED);
+            TCHECK(ocelot_decoder_step_peel_gated(dec, 0u, 0u) == OCELOT_STALLED);
+            TCHECK(ocelot_decoder_step_peel_gated(dec, 0u, 1u) == OCELOT_STALLED);
         }
     }
 
@@ -3147,9 +3151,15 @@ static void test_r3_613_and_fable_regressions() {
             bad_vtc[32] ^= 0x01u;
             TCHECK(ocelot_decoder_ingest_remote_frame(dec, bad_vtc.data(), w0) == OCELOT_OK);
             TCHECK(ocelot_decoder_step_peel(dec, UINT32_MAX) == OCELOT_CORRUPT);
+            /* R7-P1-06: With 1 of 4 cells received, ordinary & gated zero-budget repetitions MUST preserve OCELOT_CORRUPT! */
+            TCHECK(ocelot_decoder_step_peel(dec, 0u) == OCELOT_CORRUPT);
+            TCHECK(ocelot_decoder_step_peel_gated(dec, 0u, 0u) == OCELOT_CORRUPT);
+            TCHECK(ocelot_decoder_step_peel_gated(dec, 0u, 1u) == OCELOT_CORRUPT);
             TCHECK(ocelot_decoder_reset(dec, &cfg, 0) == OCELOT_OK);
             TCHECK(ocelot_decoder_ingest_remote_frame(dec, bad_vtc.data(), w0) == OCELOT_OK);
             TCHECK(ocelot_decoder_step_peel(dec, UINT32_MAX) == OCELOT_CORRUPT);
+            TCHECK(ocelot_decoder_step_peel(dec, 0u) == OCELOT_CORRUPT);
+            TCHECK(ocelot_decoder_step_peel_gated(dec, 0u, 0u) == OCELOT_CORRUPT);
             TCHECK(ocelot_decoder_step_peel(dec, UINT32_MAX) == OCELOT_CORRUPT);
 
             /* 3b. Paused recovery (pop_budget = 1) cancelled by incoming [1, 4) -> preserves OCELOT_CORRUPT! */
@@ -3183,6 +3193,9 @@ static void test_r3_613_and_fable_regressions() {
                 TCHECK(ocelot_decoder_reset(dec, &cfg, 0) == OCELOT_OK);
                 TCHECK(ocelot_decoder_ingest_remote_frame(dec, f0.data(), w0) == OCELOT_OK);
                 TCHECK(ocelot_decoder_step_peel(dec, UINT32_MAX) == OCELOT_CORRUPT);
+                TCHECK(ocelot_decoder_step_peel(dec, 0u) == OCELOT_CORRUPT);
+                TCHECK(ocelot_decoder_step_peel_gated(dec, 0u, 0u) == OCELOT_CORRUPT);
+                TCHECK(ocelot_decoder_step_peel_gated(dec, 0u, 1u) == OCELOT_CORRUPT);
                 TCHECK(ocelot_decoder_step_peel(dec, UINT32_MAX) == OCELOT_CORRUPT);
             }
         }
@@ -4706,6 +4719,10 @@ static void test_r5_613_closure_regressions() {
                 }
                 const ocelot_status_t expected_term = (full_cells >= 80u) ? OCELOT_STALLED : OCELOT_EXHAUSTED;
                 TCHECK(fst == expected_term);
+                /* R7-P2-03: Zero-budget repetitions on full 16-cell (EXHAUSTED) and full 88-cell (STALLED) witnesses MUST match! */
+                TCHECK(ocelot_decoder_step_peel(fdec, 0u) == expected_term);
+                TCHECK(ocelot_decoder_step_peel_gated(fdec, 0u, 0u) == expected_term);
+                TCHECK(ocelot_decoder_step_peel_gated(fdec, 0u, 1u) == expected_term);
                 TCHECK(fdec->recovery_saw_capacity);
                 TCHECK(!fdec->capacity_exceeded);
                 TCHECK(fdec->peeled_set.num_keys == 2u);

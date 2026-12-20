@@ -1974,29 +1974,33 @@ class V2Decoder:
                                 if matches is None or not base_addr or cap <= 0:
                                     return 0
                                 limit = min(cap, 8)
-                                raw_items = list(itertools.islice(matches, limit))
+                                it = iter(matches)
+                                validated = []
+                                while len(validated) < limit:
+                                    try:
+                                        item = next(it)
+                                    except StopIteration:
+                                        break
+                                    if not isinstance(item, (bytes, bytearray, memoryview)):
+                                        ctypes.memset(base_addr, 0, cap * 32)
+                                        lookup_bad_cand = True
+                                        return _ffi.OCELOT_V2_LOOKUP_ERROR
+                                    try:
+                                        b = bytes(item)
+                                    except (BufferError, TypeError, ValueError):
+                                        ctypes.memset(base_addr, 0, cap * 32)
+                                        lookup_bad_cand = True
+                                        return _ffi.OCELOT_V2_LOOKUP_ERROR
+                                    if len(b) != 32 or int.from_bytes(b[:8], "little") != target_h0 or b in validated:
+                                        ctypes.memset(base_addr, 0, cap * 32)
+                                        lookup_bad_cand = True
+                                        return _ffi.OCELOT_V2_LOOKUP_ERROR
+                                    validated.append(b)
                             except BaseException as exc:
                                 if base_addr and cap > 0:
                                     ctypes.memset(base_addr, 0, cap * 32)
                                 self._lookup_exc = exc
                                 return _ffi.OCELOT_V2_LOOKUP_ERROR
-                            validated = []
-                            for item in raw_items:
-                                if not isinstance(item, (bytes, bytearray, memoryview)):
-                                    ctypes.memset(base_addr, 0, cap * 32)
-                                    lookup_bad_cand = True
-                                    return _ffi.OCELOT_V2_LOOKUP_ERROR
-                                try:
-                                    b = bytes(item)
-                                except BaseException:
-                                    ctypes.memset(base_addr, 0, cap * 32)
-                                    lookup_bad_cand = True
-                                    return _ffi.OCELOT_V2_LOOKUP_ERROR
-                                if len(b) != 32 or int.from_bytes(b[:8], "little") != target_h0 or b in validated:
-                                    ctypes.memset(base_addr, 0, cap * 32)
-                                    lookup_bad_cand = True
-                                    return _ffi.OCELOT_V2_LOOKUP_ERROR
-                                validated.append(b)
                             ctypes.memset(base_addr, 0, cap * 32)
                             for idx_b, rec in enumerate(validated):
                                 ctypes.memmove(base_addr + idx_b * 32, rec, 32)

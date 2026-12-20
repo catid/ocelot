@@ -1193,26 +1193,47 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
                 }
 
                 const ocelot_status_t st_inf = ocelot_decoder_step_peel_gated(dec_inf, UINT32_MAX, 0u);
+                /* R7-P2-04: Require quiescent unbounded reference status and empty queues! */
+                CHECK(st_inf != OCELOT_MORE_WORK);
+                CHECK(st_inf == OCELOT_OK || st_inf == OCELOT_NEED_MORE);
+                CHECK(dec_inf->q_head == dec_inf->q_tail && dec_inf->pq_head == dec_inf->pq_tail && dec_inf->recovery_phase == 0u);
                 CHECK(dec_inf->peeled_set.num_keys == 8u);
 
-                /* Step 1 (`pop_budget == 1`): 4 PinSketch keys inserted + AT MOST 1 residual queue pop (`num_keys == 5`)! */
+                /* Step 1 (`pop_budget == 1`): 4 PinSketch keys inserted (0 queue pops) + AT MOST 1 residual queue pop (`q_head` advances by 1)! */
+                const uint32_t q_mask = dec_fin->q_cap - 1u;
+                const uint32_t pre_qh1 = dec_fin->q_head;
                 const ocelot_status_t st_step1 = ocelot_decoder_step_peel_gated(dec_fin, 1u, 0u);
+                const uint32_t qh_adv1 = (dec_fin->q_head - pre_qh1) & q_mask;
                 CHECK(st_step1 == OCELOT_MORE_WORK);
+                CHECK(qh_adv1 == 1u);
                 CHECK(dec_fin->peeled_set.num_keys == 5u && dec_fin->q_head != dec_fin->q_tail);
 
-                /* Subsequent `pop_budget == 1` steps consume 1 queue pop per call (`<= 1` new key per step,
-                 * hitting intermediate `num_keys == 6` and `7` under `OCELOT_MORE_WORK`) and converge to `8`! */
-                bool saw_nk6 = false, saw_nk7 = false;
+                /* Inject a stale (already-zeroed cell 1) entry at the tail of `peel_queue` so budget-1 stepping
+                 * also directly verifies `q_head` modular advance `<= 1` across stale entries (0 new keys, 1 pop)! */
+                dec_fin->in_queue_bitmap[0] |= static_cast<uint8_t>(1u << 1u);
+                dec_fin->peel_queue[dec_fin->q_tail] = 1u;
+                dec_fin->q_tail = (dec_fin->q_tail + 1u) & q_mask;
+
+                /* Subsequent `pop_budget == 1` steps advance modular `q_head` by AT MOST 1 per call (including stale entries),
+                 * hitting intermediate `num_keys == 6` and `7` under `OCELOT_MORE_WORK` and converging to quiescent `st_inf`! */
+                bool saw_nk6 = false, saw_nk7 = false, saw_stale_pop = false;
                 ocelot_status_t st_cur = st_step1;
-                for (uint32_t guard = 0u; guard < 12u && st_cur == OCELOT_MORE_WORK; ++guard) {
+                for (uint32_t guard = 0u; guard < 16u && st_cur == OCELOT_MORE_WORK; ++guard) {
                     const uint32_t prev_nk = dec_fin->peeled_set.num_keys;
+                    const uint32_t prev_qh = dec_fin->q_head;
+                    const bool had_queued = (dec_fin->q_head != dec_fin->q_tail);
                     st_cur = ocelot_decoder_step_peel_gated(dec_fin, 1u, 0u);
+                    const uint32_t qh_adv = (dec_fin->q_head - prev_qh) & q_mask;
+                    CHECK(qh_adv <= 1u);
+                    if (had_queued) CHECK(qh_adv == 1u);
                     CHECK(dec_fin->peeled_set.num_keys >= prev_nk && dec_fin->peeled_set.num_keys <= prev_nk + 1u);
+                    if (qh_adv == 1u && dec_fin->peeled_set.num_keys == prev_nk) saw_stale_pop = true;
                     if (st_cur == OCELOT_MORE_WORK && dec_fin->peeled_set.num_keys == 6u) saw_nk6 = true;
                     if (st_cur == OCELOT_MORE_WORK && dec_fin->peeled_set.num_keys == 7u) saw_nk7 = true;
                 }
-                CHECK(saw_nk6 && saw_nk7);
+                CHECK(saw_nk6 && saw_nk7 && saw_stale_pop);
                 CHECK(st_cur == st_inf);
+                CHECK(dec_fin->q_head == dec_fin->q_tail && dec_fin->pq_head == dec_fin->pq_tail);
                 CHECK(dec_fin->peeled_set.num_keys == 8u);
                 CHECK(dec_fin->diff_vtc_lo == dec_inf->diff_vtc_lo && dec_fin->diff_vtc_hi == dec_inf->diff_vtc_hi);
                 for (uint32_t ki = 0u; ki < 8u; ++ki) {

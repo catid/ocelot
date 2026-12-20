@@ -3592,13 +3592,16 @@ def verify_c99_abi_header_layout_and_prototypes(hdr_txt: str, *, allow_synthetic
     return list(errs)
 
 
-def _extract_named_cpp_fn_body(clean_txt: str, fn_name: str) -> Optional[str]:
-    """Extract the brace-balanced body of a named C++ function definition from comment-stripped source."""
+def _extract_named_cpp_fn_defs(clean_txt: str, fn_name: str) -> List[Tuple[str, str, str]]:
+    """Extract (ret_prefix, params_str, body_str) for every `{...}` definition of `fn_name`
+    (ignoring `;`-terminated forward declarations so parameter provenance is strictly bound
+    to the exact definition whose body is audited — R7-P1-01)."""
+    defs: List[Tuple[str, str, str]] = []
+    n = len(clean_txt)
     for m in re.finditer(rf"\b{re.escape(fn_name)}\s*\(", clean_txt):
-        # Advance past parameter list ')'
-        pos = m.end()
+        param_start = m.end()
+        pos = param_start
         pdepth = 1
-        n = len(clean_txt)
         while pos < n and pdepth > 0:
             ch = clean_txt[pos]
             if ch == "(":
@@ -3608,7 +3611,7 @@ def _extract_named_cpp_fn_body(clean_txt: str, fn_name: str) -> Optional[str]:
             pos += 1
         if pdepth != 0:
             continue
-        # Skip qualifiers like noexcept / const / attributes before '{' or ';'
+        params_str = clean_txt[param_start : pos - 1]
         brace_pos = pos
         while brace_pos < n and clean_txt[brace_pos] not in "{;":
             brace_pos += 1
@@ -3624,8 +3627,16 @@ def _extract_named_cpp_fn_body(clean_txt: str, fn_name: str) -> Optional[str]:
                 bdepth -= 1
             cur += 1
         if bdepth == 0:
-            return clean_txt[brace_pos + 1 : cur - 1]
-    return None
+            prefix_start = max(0, m.start() - 64)
+            ret_prefix = clean_txt[prefix_start : m.start()]
+            defs.append((ret_prefix, params_str, clean_txt[brace_pos + 1 : cur - 1]))
+    return defs
+
+
+def _extract_named_cpp_fn_body(clean_txt: str, fn_name: str) -> Optional[str]:
+    """Extract the brace-balanced body of a named C++ function definition from comment-stripped source."""
+    defs = _extract_named_cpp_fn_defs(clean_txt, fn_name)
+    return defs[0][2] if defs else None
 
 
 def audit_v2_hybrid_and_specialization_reachability(fs: FSView) -> List[str]:
@@ -3729,18 +3740,17 @@ def audit_v2_hybrid_and_specialization_reachability(fs: FSView) -> List[str]:
                         "S7-HYBRID: no active SLPB-8 layer in [65, 255] exercises >= 64 B Slot-12 v2_gf256_mul_xor_batch"
                     )
 
-        # R4-P1-01, R5-P1-01 & R6-P1-01: Enforce exact canonical two-statement structure and unmodified
-        # parameter provenance in ocelot_v2_hybrid_encode_wide_planes -> kt->v2_sr_irs_encode_planes128!
-        m_wp_hdr = re.search(
-            r"\bvoid\s+ocelot_v2_hybrid_encode_wide_planes\s*\(([^)]*)\)",
-            sr_clean,
-            re.S,
-        )
-        wp_body = _extract_named_cpp_fn_body(sr_clean, "ocelot_v2_hybrid_encode_wide_planes")
-        if not m_wp_hdr or wp_body is None:
-            errs.append("S7-HYBRID: src/core/ocelot_v2_sr_irs.cpp missing ocelot_v2_hybrid_encode_wide_planes definition")
+        # R4-P1-01..R7-P1-01: Enforce exact canonical two-statement structure and unmodified
+        # parameter provenance bound strictly to the exact definition of ocelot_v2_hybrid_encode_wide_planes!
+        wp_defs = _extract_named_cpp_fn_defs(sr_clean, "ocelot_v2_hybrid_encode_wide_planes")
+        if len(wp_defs) != 1 or not re.search(r"\bvoid\s+$", wp_defs[0][0]):
+            errs.append(
+                "S7-HYBRID: src/core/ocelot_v2_sr_irs.cpp must contain exactly one void definition of "
+                "ocelot_v2_hybrid_encode_wide_planes forwarding to v2_sr_irs_encode_planes128"
+            )
         else:
-            wp_params = [p.strip() for p in m_wp_hdr.group(1).split(",") if p.strip()]
+            _wp_ret, wp_params_raw, wp_body = wp_defs[0]
+            wp_params = [p.strip() for p in wp_params_raw.split(",") if p.strip()]
             p_names: List[str] = []
             for p_decl in wp_params:
                 mp_id = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", p_decl)
@@ -5315,6 +5325,24 @@ def run_self_tests() -> int:
         expect(
             any("S7-HYBRID:" in e and "v2_sr_irs_encode_planes128" in e for e in audit_source_tree(mfs)),
             f"R6-P1-01({r6_tag}): wide-plane forwarding bypass not rejected",
+        )
+
+    # (4i..4j) R7-P1-01: Swapped output/scratch definition parameter names MUST be rejected both
+    # without AND with a preceding matching forward declaration!
+    orig_wp_hdr = "void ocelot_v2_hybrid_encode_wide_planes(const OcelotKernelTable* kt, const uint8_t* pl, uint32_t m, uint8_t* o, uint8_t* sc) noexcept"
+    swapped_wp_hdr = "void ocelot_v2_hybrid_encode_wide_planes(const OcelotKernelTable* kt, const uint8_t* pl, uint32_t m, uint8_t* sc, uint8_t* o) noexcept"
+    expect(orig_wp_hdr in clean.files["src/core/ocelot_v2_sr_irs.cpp"], "R7-P1-01 VirtualFS fixture signature missing")
+    for r7_tag, r7_hdr_rep in (
+        ("4i-swapped-def-no-fwd", swapped_wp_hdr),
+        ("4j-fwd-decl-swapped-def", orig_wp_hdr + ";\n" + swapped_wp_hdr),
+    ):
+        mfs = clean.clone()
+        mfs.files["src/core/ocelot_v2_sr_irs.cpp"] = mfs.files["src/core/ocelot_v2_sr_irs.cpp"].replace(
+            orig_wp_hdr, r7_hdr_rep, 1
+        )
+        expect(
+            any("S7-HYBRID:" in e and "v2_sr_irs_encode_planes128" in e for e in audit_source_tree(mfs)),
+            f"R7-P1-01({r7_tag}): swapped definition parameters not rejected",
         )
 
     # (5) Disabling O3 PinSketch Newton fastpath (`cap >= 3u` -> `cap >= 99u`)

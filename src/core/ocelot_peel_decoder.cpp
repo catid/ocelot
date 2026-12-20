@@ -3337,6 +3337,33 @@ ocelot_status_t ocelot_decoder_try_s3_escape(ocelot_decoder_t *decoder) {
 
 namespace ocelot {
 namespace {
+static ocelot_status_t classify_noncommitting_quiescent_status(
+    const ocelot_decoder_t *decoder) noexcept {
+    /* Never downgrade sticky definitive corruption / unverified completed-candidate vanish [R2-P1-03, R7-P1-06] */
+    if (decoder->last_vtc_commit_mismatch || decoder->saw_unverified_vanish) {
+        return OCELOT_CORRUPT;
+    }
+    if (decoder->anchor_received) {
+        const uint64_t eff_max_d = (decoder->cfg.max_diff > 8u)
+                                       ? static_cast<uint64_t>(decoder->cfg.max_diff)
+                                       : 8ULL;
+        const uint64_t stall_cells =
+            (decoder->spec.is_pair3 ? (2ULL * eff_max_d) : (3ULL * eff_max_d)) + 64ULL;
+        const uint64_t rx_c = static_cast<uint64_t>(decoder->rx_cell_count);
+        const bool at_stall_boundary =
+            (rx_c >= stall_cells) &&
+            (decoder->frames_since_progress >= 2u || rx_c >= 4ULL * eff_max_d + 64ULL);
+        /* Preserve live OCELOT_STALLED vs OCELOT_EXHAUSTED classification on non-committing calls [C3, R7-P2-03] */
+        if (at_stall_boundary && decoder->rx_cell_count < decoder->cfg.max_cells) {
+            return OCELOT_STALLED;
+        }
+        if (decoder->rx_cell_count >= decoder->cfg.max_cells) {
+            return (rx_c >= stall_cells) ? OCELOT_STALLED : OCELOT_EXHAUSTED;
+        }
+    }
+    return OCELOT_NEED_MORE;
+}
+
 static ocelot_status_t step_peel_bounded_impl(
     ocelot_decoder_t *decoder,
     uint32_t pop_budget,
@@ -3429,7 +3456,8 @@ static ocelot_status_t step_peel_bounded_impl(
         }
     }
 
-    /* R6-P1-05: Zero-budget calls must never commit reconciliation or close subsequent remote ingestion! */
+    /* R6-P1-05, R7-P1-06 & R7-P2-03: Zero-budget calls must never commit reconciliation or close
+     * subsequent remote ingestion, while preserving sticky definitive OCELOT_CORRUPT and OCELOT_STALLED! */
     if (pop_budget == 0u) {
         bool commit_mismatch = false;
         const ocelot_status_t vst0 = ocelot::check_vtc_barrier_no_commit(decoder, &commit_mismatch);
@@ -3442,15 +3470,13 @@ static ocelot_status_t step_peel_bounded_impl(
                 decoder->saw_unverified_vanish = true;
                 return OCELOT_CORRUPT;
             }
-            if (!ocelot::is_vanish_tentative_phantom(decoder)) {
+            if (decoder->saw_unverified_vanish || !ocelot::is_vanish_tentative_phantom(decoder)) {
                 decoder->saw_unverified_vanish = true;
                 return OCELOT_CORRUPT;
             }
             return OCELOT_MORE_WORK;
         }
-        return (decoder->rx_cell_count >= decoder->cfg.max_cells)
-                   ? (decoder->saw_unverified_vanish ? OCELOT_CORRUPT : OCELOT_EXHAUSTED)
-                   : OCELOT_NEED_MORE;
+        return ocelot::classify_noncommitting_quiescent_status(decoder);
     }
 
     /* Queue drained: check 6-step VTC barrier; never unwind a definitive remote_commitment mismatch [P1-03]! */
@@ -3945,7 +3971,12 @@ ocelot_status_t ocelot_decoder_step_peel_gated(
 
     uint32_t rem_budget = pop_budget;
     auto check_zero_budget_no_commit = [&]() noexcept -> ocelot_status_t {
-        /* R6-P1-05: Non-committing zero-budget check across sleeping, awake, forced, and energy-woken paths! */
+        /* R6-P1-05, R7-P1-06 & R7-P2-03: Non-committing zero-budget check across sleeping, awake, forced,
+         * and energy-woken paths, preserving sticky definitive OCELOT_CORRUPT and OCELOT_STALLED! */
+        if (decoder->last_vtc_commit_mismatch || decoder->saw_unverified_vanish) {
+            decoder->gate_awake = true;
+            return OCELOT_CORRUPT;
+        }
         bool commit_mismatch = false;
         const ocelot_status_t vst0 =
             ocelot::check_vtc_barrier_no_commit(decoder, &commit_mismatch);
@@ -3960,6 +3991,7 @@ ocelot_status_t ocelot_decoder_step_peel_gated(
             return OCELOT_NEED_MORE;
         }
         if (vst0 == OCELOT_OK ||
+            vst0 == OCELOT_CORRUPT ||
             decoder->q_head != decoder->q_tail ||
             decoder->pq_head != decoder->pq_tail ||
             decoder->recovery_phase != 0u ||
@@ -3968,9 +4000,7 @@ ocelot_status_t ocelot_decoder_step_peel_gated(
              decoder->rx_cell_count <= OCELOT_PACKET0_CELLS)) {
             return OCELOT_MORE_WORK;
         }
-        return (decoder->rx_cell_count >= decoder->cfg.max_cells)
-                   ? (decoder->saw_unverified_vanish ? OCELOT_CORRUPT : OCELOT_EXHAUSTED)
-                   : OCELOT_NEED_MORE;
+        return ocelot::classify_noncommitting_quiescent_status(decoder);
     };
     auto try_packet0_algebraic_only = [&](bool sleeping_suppress_more_work) noexcept -> ocelot_status_t {
         /* R4-P1-06: Always run 0-pop definitive VTC/vanish check (even when diff_vtc != 0 & PinSketch is off) */
@@ -4088,10 +4118,10 @@ ocelot_status_t ocelot_decoder_step_peel_gated(
 
     const uint32_t n = decoder->rx_cell_count;
     if (n <= 65u) {
+        if (pop_budget == 0u) {
+            return check_zero_budget_no_commit();
+        }
         if (!decoder->peel_started && n <= OCELOT_PACKET0_CELLS) {
-            if (pop_budget == 0u) {
-                return check_zero_budget_no_commit();
-            }
             const ocelot_status_t p0_st = try_packet0_algebraic_only(/*sleeping_suppress_more_work=*/false);
             if (p0_st != OCELOT_NEED_MORE) {
                 return p0_st;

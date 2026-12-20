@@ -306,6 +306,7 @@ static _Atomic uint64_t g_test_pause_gen = 0;
 static _Atomic int g_test_fail_next_sync_new = 0;
 static _Atomic uint64_t g_test_close_active_wait_entered = 0;
 static _Atomic uint64_t g_test_close_timedwait_entered = 0;
+static _Atomic uint64_t g_test_close_timedwait_expired = 0;
 static _Atomic uint64_t g_test_close_post_timedwait_active_wait = 0;
 static _Thread_local int tls_test_force_null_tid = 0;
 static _Thread_local uint64_t tls_test_override_exec_id = 0ULL;
@@ -1629,16 +1630,25 @@ static PyObject *NativeArena_close(NativeArenaObject *self, PyObject *Py_UNUSED(
 #if OCELOT_PY_ENABLE_TEST_HOOKS
                     atomic_fetch_add_explicit(&g_test_close_timedwait_entered, 1u, memory_order_release);
 #endif
-                    (void)py_mt_os_timedwait_ms(s, 50u);
-                    /* R5-P1-08: Recheck active_ops under native mutex after timed wait in case
-                     * an owner holding lock_depth began mutation while close() waited! */
+                    int timed_out = py_mt_os_timedwait_ms(s, 50u);
+#if OCELOT_PY_ENABLE_TEST_HOOKS
+                    if (timed_out) {
+                        atomic_fetch_add_explicit(&g_test_close_timedwait_expired, 1u, memory_order_release);
+                    }
+#else
+                    (void)timed_out;
+#endif
+                    /* R5-P1-08 & R7-P2-06: Recheck active_ops under native mutex after timed wait; record
+                     * post-timeout active wait strictly when the 50 ms wait actually expired! */
                     while (in->active_ops > 0u) {
                         if (in->owner_os_tid != 0ULL && in->owner_os_tid == cur_os_tid) {
                             same_os_err = 1;
                             break;
                         }
 #if OCELOT_PY_ENABLE_TEST_HOOKS
-                        atomic_fetch_add_explicit(&g_test_close_post_timedwait_active_wait, 1u, memory_order_release);
+                        if (timed_out) {
+                            atomic_fetch_add_explicit(&g_test_close_post_timedwait_active_wait, 1u, memory_order_release);
+                        }
 #endif
                         py_mt_os_wait(s);
                     }
@@ -4781,16 +4791,19 @@ static PyObject *py_close_wait_stats(PyObject *self, PyObject *const *args, Py_s
     if (do_reset) {
         atomic_store_explicit(&g_test_close_active_wait_entered, 0u, memory_order_release);
         atomic_store_explicit(&g_test_close_timedwait_entered, 0u, memory_order_release);
+        atomic_store_explicit(&g_test_close_timedwait_expired, 0u, memory_order_release);
         atomic_store_explicit(&g_test_close_post_timedwait_active_wait, 0u, memory_order_release);
     }
     NativeArenaInner *in = ((NativeArenaObject *)args[0])->inner;
     int closed_flag = (!in) ? 1 : atomic_load_explicit(&in->closed, memory_order_acquire);
     uint64_t aw = atomic_load_explicit(&g_test_close_active_wait_entered, memory_order_acquire);
     uint64_t tw = atomic_load_explicit(&g_test_close_timedwait_entered, memory_order_acquire);
+    uint64_t twe = atomic_load_explicit(&g_test_close_timedwait_expired, memory_order_acquire);
     uint64_t ptw = atomic_load_explicit(&g_test_close_post_timedwait_active_wait, memory_order_acquire);
-    return Py_BuildValue("(KKKi)",
+    return Py_BuildValue("(KKKKi)",
                          (unsigned long long)aw,
                          (unsigned long long)tw,
+                         (unsigned long long)twe,
                          (unsigned long long)ptw,
                          closed_flag);
 }

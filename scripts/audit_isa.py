@@ -478,7 +478,7 @@ X86_MOV_STACK_ALIAS_RE = re.compile(
     r"^movq?\s+(%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))\s*,\s*(%r(?:ax|bx|cx|dx|si|di|bp|8|9|1[0-5]))$"
 )
 X86_ADD_IMM_GPR_RE = re.compile(
-    r"^(add|sub)q?\s+\$(-?(?:0x[0-9a-fA-F]+|\d+))\s*,\s*(%r(?:ax|bx|cx|dx|si|di|bp|8|9|1[0-5]))$"
+    r"^(add|sub)q?\s+\$(-?(?:0x[0-9a-fA-F]+|\d+))\s*,\s*(%r(?:sp|ax|bx|cx|dx|si|di|bp|8|9|1[0-5]))$"
 )
 X86_MEM_GPR_BASE_RE = re.compile(
     r"(-?(?:0x[0-9a-fA-F]+|\d+)?)\((%r(?:ax|bx|cx|dx|si|di|bp|8|9|1[0-5]))(?:,([^)]*))?\)"
@@ -497,13 +497,17 @@ def _extract_stack_slot_key(
 ) -> Optional[str]:
     for m in STACK_SLOT_DISP_RE.finditer(code):
         disp_raw, base_ch, idx_part = m.group(1), m.group(2), m.group(3)
-        if base_ch == "b" and not has_rbp_frame:
-            continue
         if idx_part:
             # Indexed stack array access disp(%rsp,%rax,8) is an explicit C++ array, not an allocator fixed-slot spill
             continue
         disp = int(disp_raw, 0) if disp_raw not in ("", "-", None) else 0
-        return f"r{base_ch}p:{disp}"
+        if base_ch == "s":
+            return f"rsp:{disp}"
+        if alias_offsets and "%rbp" in alias_offsets:
+            rtag, boff = alias_offsets["%rbp"]
+            return f"{rtag}:{boff + disp}"
+        if has_rbp_frame:
+            return f"rbp:{disp}"
     if alias_offsets:
         for ma in X86_MEM_GPR_BASE_RE.finditer(code):
             disp_raw, base_reg, idx_part = ma.group(1), ma.group(2), ma.group(3)
@@ -513,6 +517,14 @@ def _extract_stack_slot_key(
             disp = int(disp_raw, 0) if disp_raw not in ("", "-", None) else 0
             return f"{root_tag}:{base_off + disp}"
     return None
+
+
+def _shift_x86_rsp_aliases(cur: Dict[str, Tuple[str, int]], rsp_delta: int) -> None:
+    """When %rsp changes by `rsp_delta` (e.g. `subq $N, %rsp` -> rsp_delta = -N),
+    any fixed stack address `old_rsp + off` equals `new_rsp + (off - rsp_delta)` (R7-P1-03)."""
+    for reg, (rtag, boff) in list(cur.items()):
+        if rtag == "rsp":
+            cur[reg] = ("rsp", boff - rsp_delta)
 
 
 def _step_x86_stack_alias_insn(
@@ -526,53 +538,86 @@ def _step_x86_stack_alias_insn(
     if ml:
         disp_raw, base_reg, dst = ml.groups()
         disp = int(disp_raw, 0) if disp_raw not in ("", "-", None) else 0
+        if dst == "%rsp":
+            if base_reg == "%rsp":
+                _shift_x86_rsp_aliases(cur, disp)
+            elif base_reg in cur and cur[base_reg][0] == "rsp":
+                _shift_x86_rsp_aliases(cur, cur[base_reg][1] + disp)
+            else:
+                had_rbp = ("%rbp" in cur) or has_rbp_frame
+                cur = {k: v for k, v in cur.items() if v[0] != "rsp"}
+                if had_rbp:
+                    cur["%rbp"] = ("rbp", 0)
+            return cur
         if base_reg == "%rsp":
-            if dst == "%rbp" and has_rbp_frame:
-                return cur
+            # R7-P1-03: Preserve exact %rbp-to-%rsp displacement (`leaq 32(%rsp), %rbp` -> ("rsp", 32))!
             cur[dst] = ("rsp", disp)
-        elif base_reg == "%rbp" and has_rbp_frame:
-            cur[dst] = ("rbp", disp)
         elif base_reg in cur:
             rtag, boff = cur[base_reg]
             cur[dst] = (rtag, boff + disp)
+        elif base_reg == "%rbp" and has_rbp_frame:
+            cur[dst] = ("rbp", disp)
         else:
             cur.pop(dst, None)
         return cur
     mm = X86_MOV_STACK_ALIAS_RE.match(code)
     if mm:
         src, dst = mm.groups()
-        if dst == "%rbp" and src == "%rsp" and has_rbp_frame:
+        if dst == "%rsp":
+            if src in cur and cur[src][0] == "rsp":
+                _shift_x86_rsp_aliases(cur, cur[src][1])
+            else:
+                had_rbp = ("%rbp" in cur) or has_rbp_frame
+                cur = {k: v for k, v in cur.items() if v[0] != "rsp"}
+                if had_rbp:
+                    cur["%rbp"] = ("rbp", 0)
             return cur
         if src == "%rsp":
             cur[dst] = ("rsp", 0)
-        elif src == "%rbp" and has_rbp_frame:
-            cur[dst] = ("rbp", 0)
         elif src in cur:
             cur[dst] = cur[src]
+        elif src == "%rbp" and has_rbp_frame:
+            cur[dst] = ("rbp", 0)
         else:
             cur.pop(dst, None)
         return cur
     mad = X86_ADD_IMM_GPR_RE.match(code)
     if mad:
         op, imm_s, dst = mad.groups()
-        if dst in cur:
+        imm = int(imm_s, 0)
+        if dst == "%rsp":
+            _shift_x86_rsp_aliases(cur, imm if op == "add" else -imm)
+        elif dst in cur:
             rtag, boff = cur[dst]
-            imm = int(imm_s, 0)
             cur[dst] = (rtag, boff + (imm if op == "add" else -imm))
+        return cur
+    if mnem in ("push", "pushq"):
+        _shift_x86_rsp_aliases(cur, -8)
         return cur
     if mnem in ("call", "callq"):
         for caller_saved in ("%rax", "%rcx", "%rdx", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"):
             cur.pop(caller_saved, None)
         return cur
     if mnem in ("pop", "popq"):
+        _shift_x86_rsp_aliases(cur, 8)
         dst_op = code.strip()
         for g64, g32 in X86_GPR64_TO_32.items():
             if dst_op in (g64, g32):
                 cur.pop(g64, None)
                 break
         return cur
+    if mnem in ("leave", "leaveq"):
+        cur.pop("%rbp", None)
+        cur = {k: v for k, v in cur.items() if v[0] != "rsp"}
+        return cur
     if "," in code and not mnem.startswith(("cmp", "test")):
         dst_op = code.rsplit(",", 1)[-1].strip()
+        if dst_op in ("%rsp", "%esp"):
+            had_rbp = ("%rbp" in cur) or has_rbp_frame
+            cur = {k: v for k, v in cur.items() if v[0] != "rsp"}
+            if had_rbp:
+                cur["%rbp"] = ("rbp", 0)
+            return cur
         for g64, g32 in X86_GPR64_TO_32.items():
             if dst_op in (g64, g32):
                 cur.pop(g64, None)
@@ -628,20 +673,14 @@ def _build_x86_cfg(
             preds[i + 1].append(i)
 
     if indirect_jmp_idxs:
-        direct_reach: Set[int] = {0}
-        dq: List[int] = [0]
-        while dq:
-            cur_d = dq.pop()
-            for nxt_d in succs[cur_d]:
-                if nxt_d not in direct_reach:
-                    direct_reach.add(nxt_d)
-                    dq.append(nxt_d)
+        # R7-P1-02: Connect indirect jump-table dispatches to every post-barrier non-padding
+        # case leader, including shared case leaders that ALSO have a direct branch predecessor!
         indirect_leaders: List[int] = []
         for b in barrier_idxs:
             k = b + 1
             while k < n_ins and _is_x86_alignment_padding_insn(insns[k]):
                 k += 1
-            if k < n_ins and k not in direct_reach and not _is_x86_alignment_padding_insn(insns[k]):
+            if k < n_ins and not _is_x86_alignment_padding_insn(insns[k]):
                 if k not in indirect_leaders:
                     indirect_leaders.append(k)
         for u in indirect_jmp_idxs:
@@ -902,11 +941,10 @@ def scan_avx2_hot_loop_ymm_spills(
             if "%ymm" in code and YMM_MOVE_MNEM_RE.match(mnem):
                 parts = [p.strip() for p in code.split(",")]
                 if len(parts) >= 2 and "%ymm" in parts[0]:
-                    direct_sk = _extract_stack_slot_key(parts[-1], has_rbp_frame, None)
-                    sk = direct_sk or _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx])
+                    sk = _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx])
                     if sk is not None:
                         ymm_store_slots.add(sk)
-                        if direct_sk is None:
+                        if _extract_stack_slot_key(parts[-1], has_rbp_frame, None) is None:
                             alias_only_slots.add(sk)
         if not ymm_store_slots:
             continue
@@ -1392,27 +1430,41 @@ def scan_arm64_stack_alias_q_spills(raw_dis_text: str) -> Tuple[List[Tuple[str, 
             if len(dregs) >= 2:
                 return _arm64_scalar_reg_width(dregs[0]) + _arm64_scalar_reg_width(dregs[1])
             return 8
-        if mn0 in ("ld1r", "ld2r", "ld3r", "ld4r"):
-            # R6-P1-04: Replicate loads transfer 1 scalar element per structure register (elem_bytes * struct_count)!
-            arrs = re.findall(r"\bv[0-9]+\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d)\b", pre_mem)
+        mn_base, _mn_dot, mn_arr = mn0.lower().partition(".")
+        if mn_base in ("ld1r", "ld2r", "ld3r", "ld4r"):
+            # R6-P1-04 & R7-P1-04: Replicate loads transfer 1 scalar element per structure register
+            # on BOTH ELF (`ld1r {v4.4s}`) and Mach-O (`ld1r.4s { v4 }`)!
             elem_bytes = {"b": 1, "h": 2, "s": 4, "d": 8, "q": 16}
-            eb = elem_bytes[arrs[0][-1]] if arrs else 4
-            return int(mn0[2]) * eb
-        if mn0.startswith(("ld1", "st1", "ld2", "st2", "ld3", "st3", "ld4", "st4")):
+            if mn_arr in ("16b", "8b", "8h", "4h", "4s", "2s", "2d", "1d", "1q", "b", "h", "s", "d", "q"):
+                spec = mn_arr
+            else:
+                arrs = re.findall(r"\bv[0-9]+\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d|q)\b", pre_mem.lower())
+                spec = arrs[0] if arrs else "4s"
+            return int(mn_base[2]) * elem_bytes[spec[-1]]
+        if mn_base in ("ld1", "st1", "ld2", "st2", "ld3", "st3", "ld4", "st4"):
             arr_bytes = {
-                "16b": 16, "8h": 16, "4s": 16, "2d": 16, "1q": 16,
+                "16b": 16, "8h": 16, "4s": 16, "2d": 16, "1q": 16, "q": 16,
                 "8b": 8, "4h": 8, "2s": 8, "1d": 8, "d": 8,
                 "s": 4, "h": 2, "b": 1,
             }
+            if mn_arr in arr_bytes:
+                m_br = re.search(r"\{([^}]*)\}", pre_mem.lower())
+                reg_body = m_br.group(1) if m_br else pre_mem.lower()
+                m_mrng = re.search(r"\bv([0-9]+)(?:\.[0-9a-z]+)?\s*-\s*v([0-9]+)\b", reg_body)
+                if m_mrng:
+                    cnt = ((int(m_mrng.group(2)) - int(m_mrng.group(1))) % 32) + 1
+                else:
+                    cnt = max(1, len(re.findall(r"\bv[0-9]+\b", reg_body)))
+                return cnt * arr_bytes[mn_arr]
             m_rng = re.search(
                 r"\bv([0-9]+)\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d)\s*-\s*v([0-9]+)\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d)\b",
-                pre_mem,
+                pre_mem.lower(),
             )
             if m_rng:
                 r_lo, spec, r_hi = int(m_rng.group(1)), m_rng.group(2), int(m_rng.group(3))
                 cnt = ((r_hi - r_lo) % 32) + 1
                 return cnt * arr_bytes[spec]
-            arrs = re.findall(r"\bv[0-9]+\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d)\b", pre_mem)
+            arrs = re.findall(r"\bv[0-9]+\.(16b|8b|8h|4h|4s|2s|2d|1d|1q|b|h|s|d)\b", pre_mem.lower())
             if arrs:
                 return sum(arr_bytes[a] for a in arrs)
             return 16
@@ -2351,12 +2403,20 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
 
 def parse_consumer_obj_nm_undef(nm_stdout: str) -> Tuple[Set[str], List[str]]:
     """Extract normalized strong-undefined ('U') ocelot* imports from `nm -u <consumer.o>`,
-    rejecting weak ('w'/'v') or malformed ocelot* references (R5-P2-02)."""
+    rejecting weak ('w'/'v') or malformed ocelot* references (R5-P2-02) while also handling
+    bare single-column Mach-O `nm -u` symbol lines (`_ocelot_*`, R7-P2-01)."""
     strong_ocelot: Set[str] = set()
     bad_entries: List[str] = []
     for raw in nm_stdout.splitlines():
         parts = raw.strip().split()
-        if len(parts) < 2:
+        if not parts:
+            continue
+        if len(parts) == 1:
+            base = parts[0].split("@", 1)[0]
+            if base.startswith("_ocelot"):
+                base = base[1:]
+            if base.lower().startswith("ocelot"):
+                strong_ocelot.add(base)
             continue
         stype, rname = parts[-2], parts[-1]
         base = rname.split("@", 1)[0]
@@ -2368,6 +2428,37 @@ def parse_consumer_obj_nm_undef(nm_stdout: str) -> Tuple[Set[str], List[str]]:
             bad_entries.append(f"{stype} {rname}")
             continue
         strong_ocelot.add(base)
+    return strong_ocelot, bad_entries
+
+
+def parse_consumer_macho_nm_imports(nm_stdout: str) -> Tuple[Set[str], List[str]]:
+    """Parse Mach-O `nm -m` output (which retains `(undefined) external` vs `(undefined) weak external`
+    and local section definitions on both MH_OBJECT and MH_EXECUTE — R7-P2-01)."""
+    if "(undefined)" not in nm_stdout and "(__" not in nm_stdout:
+        return parse_consumer_obj_nm_undef(nm_stdout)
+    strong_ocelot: Set[str] = set()
+    bad_entries: List[str] = []
+    for raw in nm_stdout.splitlines():
+        cleaned = re.sub(r"\s*\(from [^)]*\)\s*$", "", raw.strip())
+        cleaned = cleaned.replace("[referenced dynamically]", " ").strip()
+        if not cleaned:
+            continue
+        parts = cleaned.split()
+        if not parts:
+            continue
+        rname = parts[-1].split("@", 1)[0]
+        base = rname[1:] if rname.startswith("_ocelot") else rname
+        if not base.lower().startswith("ocelot"):
+            continue
+        if "(undefined)" in parts:
+            meta = parts[:-1]
+            if "weak" in meta or "external" not in meta:
+                bad_entries.append(raw.strip())
+            else:
+                strong_ocelot.add(base)
+        elif any(p.startswith("(__") for p in parts):
+            if base in FROZEN_ALL_OCELOT_EXPORTS:
+                bad_entries.append(f"defined-locally {raw.strip()}")
     return strong_ocelot, bad_entries
 
 
@@ -2466,8 +2557,29 @@ def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
     )
 
     for label, obj_cands, exe_path, exp_set, exp_vers in specs:
+        obj_is_macho = (len(obj_cands) == 1 and obj_cands[0].is_file() and is_any_macho(obj_cands[0]))
+        obj_is_elf = (len(obj_cands) == 1 and obj_cands[0].is_file() and obj_cands[0].read_bytes()[:4] == b"\x7fELF")
+        build_has_dylib = bool(list(build_dir.glob("libocelot*.dylib")))
+        build_has_so = bool(list(build_dir.glob("libocelot.so*")))
+        expect_macho = obj_is_macho or (not obj_is_elf and build_has_dylib and not build_has_so)
+        macho_nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm") if (obj_is_macho or expect_macho) else nm_bin
+
         if len(obj_cands) != 1 or not obj_cands[0].is_file():
             errs.append(f"{build_dir}: expected unique {label}.c.o consumer object, found {obj_cands}")
+        elif obj_is_macho:
+            r_mnm = subprocess.run([macho_nm_bin, "-m", str(obj_cands[0])], capture_output=True, text=True)
+            if r_mnm.returncode == 0:
+                got_obj, bad_obj = parse_consumer_macho_nm_imports(r_mnm.stdout)
+            else:
+                nm_out = subprocess.run([macho_nm_bin, str(obj_cands[0])], check=True, capture_output=True, text=True).stdout
+                got_obj, bad_obj = parse_consumer_obj_nm_undef(nm_out)
+            if bad_obj:
+                errs.append(f"{obj_cands[0]}: forbidden weak/non-standard ocelot imports: {bad_obj}")
+            if got_obj != exp_set:
+                errs.append(
+                    f"{obj_cands[0]}: consumer object import set mismatch: "
+                    f"missing={sorted(exp_set - got_obj)}, extra={sorted(got_obj - exp_set)}"
+                )
         else:
             nm_out = subprocess.run([nm_bin, "-u", str(obj_cands[0])], check=True, capture_output=True, text=True).stdout
             got_obj, bad_obj = parse_consumer_obj_nm_undef(nm_out)
@@ -2479,12 +2591,6 @@ def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
                     f"missing={sorted(exp_set - got_obj)}, extra={sorted(got_obj - exp_set)}"
                 )
 
-        obj_is_macho = (len(obj_cands) == 1 and obj_cands[0].is_file() and is_any_macho(obj_cands[0]))
-        obj_is_elf = (len(obj_cands) == 1 and obj_cands[0].is_file() and obj_cands[0].read_bytes()[:4] == b"\x7fELF")
-        build_has_dylib = bool(list(build_dir.glob("libocelot*.dylib")))
-        build_has_so = bool(list(build_dir.glob("libocelot.so*")))
-        expect_macho = obj_is_macho or (not obj_is_elf and build_has_dylib and not build_has_so)
-
         if not exe_path.is_file():
             errs.append(f"{exe_path}: consumer executable missing")
         elif not expect_macho:
@@ -2493,33 +2599,43 @@ def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
                 errs.append(
                     f"{exe_path}: expected linked ELF consumer executable on ELF build (got non-ELF header {hdr4!r})"
                 )
-            elif not readelf_bin:
-                errs.append(f"{exe_path}: 'readelf' tool not found for ELF consumer version check")
             else:
-                dyn_out = subprocess.run([readelf_bin, "--dyn-syms", "-W", str(exe_path)], check=True, capture_output=True, text=True).stdout
-                got_vers, bad_dyn = parse_consumer_elf_dynsym_imports(dyn_out)
-                if bad_dyn:
-                    errs.append(f"{exe_path}: forbidden weak/unversioned ELF ocelot imports: {bad_dyn}")
-                if got_vers != exp_vers:
-                    missing_k = sorted(set(exp_vers) - set(got_vers))
-                    extra_k = sorted(set(got_vers) - set(exp_vers))
-                    wrong_v = sorted(
-                        f"{k}: got @{got_vers[k]}, expected @{exp_vers[k]}"
-                        for k in (set(exp_vers) & set(got_vers))
-                        if got_vers[k] != exp_vers[k]
-                    )
+                elf_exe_err, _ = verify_linked_elf_arch(exe_path, is_library=False)
+                if elf_exe_err is not None:
                     errs.append(
-                        f"{exe_path}: linked ELF consumer import/version mismatch: "
-                        f"missing={missing_k}, extra={extra_k}, wrong_version={wrong_v}"
+                        f"{exe_path}: expected linked ELF consumer executable on ELF build ({elf_exe_err})"
                     )
+                elif not readelf_bin:
+                    errs.append(f"{exe_path}: 'readelf' tool not found for ELF consumer version check")
+                else:
+                    dyn_out = subprocess.run([readelf_bin, "--dyn-syms", "-W", str(exe_path)], check=True, capture_output=True, text=True).stdout
+                    got_vers, bad_dyn = parse_consumer_elf_dynsym_imports(dyn_out)
+                    if bad_dyn:
+                        errs.append(f"{exe_path}: forbidden weak/unversioned ELF ocelot imports: {bad_dyn}")
+                    if got_vers != exp_vers:
+                        missing_k = sorted(set(exp_vers) - set(got_vers))
+                        extra_k = sorted(set(got_vers) - set(exp_vers))
+                        wrong_v = sorted(
+                            f"{k}: got @{got_vers[k]}, expected @{exp_vers[k]}"
+                            for k in (set(exp_vers) & set(got_vers))
+                            if got_vers[k] != exp_vers[k]
+                        )
+                        errs.append(
+                            f"{exe_path}: linked ELF consumer import/version mismatch: "
+                            f"missing={missing_k}, extra={extra_k}, wrong_version={wrong_v}"
+                        )
         else:
-            if not is_any_macho(exe_path):
+            if not is_macho_filetype(exe_path, 2):
                 errs.append(
-                    f"{exe_path}: expected linked Mach-O consumer executable on Mach-O build (got header {exe_path.read_bytes()[:4]!r})"
+                    f"{exe_path}: expected linked Mach-O consumer executable (MH_EXECUTE) on Mach-O build (got header {exe_path.read_bytes()[:16]!r})"
                 )
             else:
-                exe_nm = subprocess.run([nm_bin, "-u", str(exe_path)], check=True, capture_output=True, text=True).stdout
-                got_exe, bad_exe = parse_consumer_obj_nm_undef(exe_nm)
+                r_enm = subprocess.run([macho_nm_bin, "-m", str(exe_path)], capture_output=True, text=True)
+                if r_enm.returncode == 0:
+                    got_exe, bad_exe = parse_consumer_macho_nm_imports(r_enm.stdout)
+                else:
+                    exe_nm = subprocess.run([macho_nm_bin, str(exe_path)], check=True, capture_output=True, text=True).stdout
+                    got_exe, bad_exe = parse_consumer_obj_nm_undef(exe_nm)
                 if bad_exe:
                     errs.append(f"{exe_path}: forbidden weak/non-standard Mach-O ocelot imports: {bad_exe}")
                 if got_exe != exp_set:
@@ -2688,6 +2804,24 @@ def is_any_macho(path: Path) -> bool:
     return magic in (0xFEEDFACF, 0xFEEDFACE, 0xCAFEBABE, 0xBEBAFECA, 0xCFFAEDFE, 0xCEFAEDFE)
 
 
+def is_macho_filetype(path: Path, expected_filetype: int) -> bool:
+    """Verify single-arch (32/64-bit, LE/BE) Mach-O filetype (e.g. MH_EXECUTE=2, MH_DYLIB=6 — R7-P2-02)."""
+    if not path.is_file():
+        return False
+    with path.open("rb") as f:
+        hdr = f.read(16)
+    if len(hdr) < 16:
+        return False
+    (magic_le,) = struct.unpack("<I", hdr[:4])
+    if magic_le in (0xFEEDFACF, 0xFEEDFACE):
+        _m, _cpu, _sub, filetype = struct.unpack("<IIII", hdr)
+        return filetype == expected_filetype
+    if magic_le in (0xCFFAEDFE, 0xCEFAEDFE):
+        _m, _cpu, _sub, filetype = struct.unpack(">IIII", hdr)
+        return filetype == expected_filetype
+    return False
+
+
 def is_arm64_macho(path: Path) -> bool:
     if not path.is_file():
         return False
@@ -2704,6 +2838,12 @@ def audit_linked_macho(
     path: Path, tiers: Dict[str, str], errors: List[str], *, library: bool,
 ) -> None:
     """Check every dylib function and the Ocelot code statically linked into tests."""
+    exp_ft = 6 if library else 2
+    if not is_macho_filetype(path, exp_ft):
+        errors.append(
+            f"{path}: expected Mach-O {'MH_DYLIB (6)' if library else 'MH_EXECUTE (2)'} for {'shared library' if library else 'executable'}"
+        )
+        return
     tool = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
     dis = subprocess.check_output([tool, "-d", "--section=__text", str(path)], text=True)
     matched = 0
@@ -2725,8 +2865,8 @@ def audit_linked_macho(
             f"{path.name} <{sym}>", ops, asm, allow_crypto_pmull_aes=tier == "NEON_PMULL",
             forbid_all_simd=tier in ("BASELINE", "SCALAR"),
         ))
-    if not matched and not library and path.name == "test_c99_abi":
-        nm = pick_tool("nm", "llvm-nm-20", "llvm-nm")
+    if not matched and not library and path.name in ("test_c99_abi", "test_frozen_v1_consumer"):
+        nm = pick_tool("llvm-nm-20", "llvm-nm", "nm")
         imports = subprocess.check_output([nm, "-u", str(path)], text=True)
         if "_ocelot_api_version" in imports.split() and parse_disassembly_text(dis)[0]:
             return
@@ -2734,19 +2874,36 @@ def audit_linked_macho(
         errors.append(f"{path}: no Ocelot symbol mapped to a compiled object")
 
 
-def verify_linked_elf_arch(elf_path: Path) -> Tuple[Optional[str], int]:
+def verify_linked_elf_arch(elf_path: Path, *, is_library: bool = False) -> Tuple[Optional[str], int]:
     if not elf_path.is_file():
         return f"linked ELF does not exist: {elf_path}", 0
-    raw = elf_path.read_bytes()[:20]
-    if len(raw) < 20 or raw[:4] != b"\x7fELF":
+    raw = elf_path.read_bytes()
+    if len(raw) < 64 or raw[:4] != b"\x7fELF":
         return f"not an ELF file: {elf_path}", 0
     if raw[4] != 2 or raw[5] != 1:
         return f"expected 64-bit little-endian ELF: {elf_path}", 0
-    e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+    e_type, e_machine, _ev, e_entry, e_phoff, _eshoff, _efl, _eehsz, e_phentsize, e_phnum = (
+        struct.unpack_from("<HHIQQQIHHH", raw, 16)
+    )
     if e_type not in (2, 3):  # ET_EXEC=2, ET_DYN=3
         return f"expected ET_EXEC/ET_DYN linked ELF, got e_type={e_type} (ET_REL rejected)", 0
     if e_machine not in (62, 183):  # EM_X86_64=62, EM_AARCH64=183
         return f"expected x86-64 (62) or AArch64 (183) linked ELF, got e_machine={e_machine}", 0
+    if is_library:
+        if e_type != 3:
+            return f"expected ET_DYN (3) shared library ELF, got e_type={e_type}", 0
+    else:
+        # R7-P2-02: Distinguish linked executables (ET_EXEC or PIE ET_DYN) from zero-entry shared objects!
+        if e_entry == 0:
+            return f"expected non-zero e_entry for linked ELF executable, got zero-entry shared object (e_type={e_type})", 0
+        if e_type == 3 and e_phoff > 0 and e_phentsize >= 56 and e_phnum > 0:
+            ph_types: Set[int] = set()
+            for pi in range(e_phnum):
+                poff = e_phoff + pi * e_phentsize
+                if poff + 4 <= len(raw):
+                    ph_types.add(struct.unpack_from("<I", raw, poff)[0])
+            if 2 in ph_types and 3 not in ph_types:
+                return "expected PT_INTERP in dynamically linked PIE ELF executable, got shared library ET_DYN", 0
     return None, e_machine
 
 
@@ -2972,7 +3129,7 @@ def audit_linked_elf(
     *,
     is_library_so: bool,
 ) -> int:
-    elf_err, e_machine = verify_linked_elf_arch(elf_path)
+    elf_err, e_machine = verify_linked_elf_arch(elf_path, is_library=is_library_so)
     if elf_err is not None:
         errors.append(f"{elf_path.name}: {elf_err}")
         return 0
@@ -3902,10 +4059,83 @@ def run_selftest() -> None:
     sp_chain_y = scan_avx2_hot_loop_ymm_spills(chain_ymm_fns)
     expect(len(sp_chain_y) == 2, f"R6-P1-03 (YMM chained LEA): expected 2 spills, got {len(sp_chain_y)}: {sp_chain_y}")
 
-    # 10p. R6-P1-04: ARM64 replicate load (`ld1r {v4.4s}, [x9], #4` at x19+0xfc -> 4 B, NOT 16 B!) preserves adjacent Q spill at x19+0x100!
+    # 10n-2. R7-P1-02: Conditional direct entry (`je`) into shared indirect jump-table case leader -> 2/2 YMM & 2/2 ZMM spills!
+    jtab_cond_zmm_dump = (
+        "0000000000000000 <jtab_cond_zmm_fn>:\n"
+        "   0:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+        "   5:\t85 ff                \ttest   %edi,%edi\n"
+        "   7:\t74 05                \tje     e <jtab_cond_zmm_fn+0xe>\n"
+        "   9:\t41 ff 24 c0          \tjmpq   *(%r8,%rax,8)\n"
+        "   d:\tc3                   \tretq\n"
+        "   e:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
+        "  14:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+        "  1a:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
+        "  20:\teb e7                \tjmp    9 <jtab_cond_zmm_fn+0x9>\n"
+    )
+    expect(
+        len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(jtab_cond_zmm_dump))) == 2,
+        "R7-P1-02 (ZMM shared jump-table case with conditional entry): expected 2 spills",
+    )
+    jtab_cond_ymm_dump = (
+        "0000000000000000 <jtab_cond_ymm_fn>:\n"
+        "   0:\t4c 8d 5c 24 40       \tlea    0x40(%rsp),%r11\n"
+        "   5:\t85 ff                \ttest   %edi,%edi\n"
+        "   7:\t74 05                \tje     e <jtab_cond_ymm_fn+0xe>\n"
+        "   9:\t41 ff 24 c0          \tjmpq   *(%r8,%rax,8)\n"
+        "   d:\tc3                   \tretq\n"
+        "   e:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
+        "  13:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+        "  17:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
+        "  1c:\teb eb                \tjmp    9 <jtab_cond_ymm_fn+0x9>\n"
+    )
+    expect(
+        len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(jtab_cond_ymm_dump))) == 2,
+        "R7-P1-02 (YMM shared jump-table case with conditional entry): expected 2 spills",
+    )
+
+    # 10o-2. R7-P1-03: Nested-loop frame-pointer LEA chain (`leaq 0x20(%rsp), %rbp; leaq 0x20(%rbp), %r12`
+    # AND `%r11` control) storing via `(%r12)` and reloading from `0x40(%rsp)` -> 2/2 ZMM & 2/2 YMM spills!
+    for mid_reg, lea1_hex, lea2_hex in (
+        ("%rbp", "48 8d 6c 24 20", "4c 8d 65 20"),
+        ("%r11", "4c 8d 5c 24 20", "4d 8d 63 20"),
+    ):
+        nested_fp_zmm = (
+            f"0000000000000000 <nested_fp_zmm_{mid_reg[1:]}>:\n"
+            f"   0:\t{lea1_hex}       \tleaq   0x20(%rsp),{mid_reg}\n"
+            f"   5:\t{lea2_hex}          \tleaq   0x20({mid_reg}),%r12\n"
+            "   9:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+            "  10:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  16:\t48 ff c8             \tdec    %rax\n"
+            "  19:\t75 f5                \tjne    10 <nested_fp_zmm+0x10>\n"
+            "  1b:\t62 f1 fe 48 6f 4c 24 01 \tvmovdqu64 0x40(%rsp),%zmm1\n"
+            "  23:\t48 ff c9             \tdec    %rcx\n"
+            "  26:\t75 e1                \tjne    9 <nested_fp_zmm+0x9>\n"
+            "  28:\tc3                   \tretq\n"
+        )
+        sp_nfz = scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(nested_fp_zmm))
+        expect(len(sp_nfz) == 2, f"R7-P1-03 (ZMM {mid_reg}->%r12 vs 0x40(%rsp)): expected 2 spills, got {sp_nfz}")
+
+        nested_fp_ymm = (
+            f"0000000000000000 <nested_fp_ymm_{mid_reg[1:]}>:\n"
+            f"   0:\t{lea1_hex}       \tleaq   0x20(%rsp),{mid_reg}\n"
+            f"   5:\t{lea2_hex}          \tleaq   0x20({mid_reg}),%r12\n"
+            "   9:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+            "   f:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  13:\t48 ff c8             \tdec    %rax\n"
+            "  16:\t75 f7                \tjne    f <nested_fp_ymm+0xf>\n"
+            "  18:\tc5 fe 6f 4c 24 40    \tvmovdqu 0x40(%rsp),%ymm1\n"
+            "  1e:\t48 ff c9             \tdec    %rcx\n"
+            "  21:\t75 e6                \tjne    9 <nested_fp_ymm+0x9>\n"
+            "  23:\tc3                   \tretq\n"
+        )
+        sp_nfy = scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(nested_fp_ymm))
+        expect(len(sp_nfy) == 2, f"R7-P1-03 (YMM {mid_reg}->%r12 vs 0x40(%rsp)): expected 2 spills, got {sp_nfy}")
+
+    # 10p. R6-P1-04, R7-P1-04 & R7-Nit-01: ARM64 replicate loads across ALL 32 variants (ld1r..ld4r x 8 arrangements)
+    # on BOTH ELF (`ld1r {v4.4s}`) AND Mach-O (`ld1r.4s { v4 }`) syntaxes!
     for rep_tag, rep_mid in (
-        ("ld1r_4s_0xfc", "       c:\t9103f269\tadd\tx9, x19, #0xfc\n      10:\t4ddfc124\tld1r\t{v4.4s}, [x9], #4\n"),
-        ("ld2r_4s_0xf8", "       c:\t9103e269\tadd\tx9, x19, #0xf8\n      10:\t4ddfc924\tld2r\t{v4.4s, v5.4s}, [x9], #8\n"),
+        ("ld1r_4s_0xfc", "       c:\t9103f269\tadd\tx9, x19, #0xfc\n      10:\t4ddfc924\tld1r\t{v4.4s}, [x9], #4\n"),
+        ("ld2r_4s_0xf8", "       c:\t9103e269\tadd\tx9, x19, #0xf8\n      10:\t4dffc924\tld2r\t{v4.4s, v5.4s}, [x9], #8\n"),
     ):
         arm_rep_neg = (
             f"0000000000000000 <neon_rep_{rep_tag}>:\n"
@@ -3913,7 +4143,7 @@ def run_selftest() -> None:
             "       4:\t3d800260\tstr\tq0, [x19]\n"
             "       8:\t3d804261\tstr\tq1, [x19, #0x100]\n"
             f"{rep_mid}"
-            "      14:\t4e218400\teor\tv0.16b, v0.16b, v1.16b\n"
+            "      14:\t6e211c00\teor\tv0.16b, v0.16b, v1.16b\n"
             "      18:\t3dc00262\tldr\tq2, [x19]\n"
             "      1c:\t3dc04263\tldr\tq3, [x19, #0x100]\n"
             f"      20:\t54ffff21\tb.ne\t4 <neon_rep_{rep_tag}+0x4>\n"
@@ -3922,11 +4152,163 @@ def run_selftest() -> None:
         sp_rep, _ = scan_arm64_stack_alias_q_spills(arm_rep_neg)
         expect(len(sp_rep) == 4, f"R6-P1-04 ({rep_tag}): expected 4 Q-spills (2/2 on x19+0x100), got {len(sp_rep)}: {sp_rep}")
 
-    # 10q. R6-P2-02: Substituted non-ELF consumer executable (`#!/bin/sh`) MUST fail closed on ELF builds!
+    for n_st in (1, 2, 3, 4):
+        for arr_sp, eb_sp in (("8b", 1), ("16b", 1), ("4h", 2), ("8h", 2), ("2s", 4), ("4s", 4), ("1d", 8), ("2d", 8)):
+            tr_w = n_st * eb_sp
+            adj_off = 0x100 - tr_w
+            elf_regs = ", ".join(f"v{4 + r}.{arr_sp}" for r in range(n_st))
+            macho_regs = ", ".join(f"v{4 + r}" for r in range(n_st))
+            for syn_tag, ld_line in (
+                ("elf", f"ld{n_st}r\t{{{elf_regs}}}, [x10], #{tr_w}"),
+                ("macho", f"ld{n_st}r.{arr_sp}\t{{ {macho_regs} }}, [x10], #{tr_w}"),
+            ):
+                rep32_dis = (
+                    f"0000000000000000 <rep32_{syn_tag}_{n_st}_{arr_sp}>:\n"
+                    "       0:\t910103f3\tadd\tx19, sp, #0x40\n"
+                    "       4:\t3d800260\tstr\tq0, [x19]\n"
+                    "       8:\t3d804261\tstr\tq1, [x19, #0x100]\n"
+                    f"       c:\t9100026a\tadd\tx10, x19, #{hex(adj_off)}\n"
+                    f"      10:\t4ddfc944\t{ld_line}\n"
+                    "      14:\t6e211c00\teor\tv0.16b, v0.16b, v1.16b\n"
+                    "      18:\t3dc00262\tldr\tq2, [x19]\n"
+                    "      1c:\t3dc04263\tldr\tq3, [x19, #0x100]\n"
+                    f"      20:\t54ffff21\tb.ne\t4 <rep32_{syn_tag}_{n_st}_{arr_sp}+0x4>\n"
+                    "      24:\td65f03c0\tret\n"
+                )
+                sp32, _ = scan_arm64_stack_alias_q_spills(rep32_dis)
+                expect(
+                    len(sp32) == 4,
+                    f"R7-P1-04 ({syn_tag} ld{n_st}r.{arr_sp} at {hex(adj_off)}, width={tr_w}): expected 4 spills, got {len(sp32)}",
+                )
+
+    # 10q. R7-P1-05, R7-P2-01 & R7-P2-02: Mach-O import parsing (`nm -m` & 1-col `nm -u`), format-specific
+    # shell-substitution diagnostics on BOTH ELF and Mach-O, and shared-object vs PIE executable role validation!
+    for exp_syms in (FROZEN_OCELOT_1_0_EXPORTS, FROZEN_ALL_OCELOT_EXPORTS):
+        s_list = sorted(exp_syms)
+        bare_u = "\n".join(f"_{s}" for s in s_list) + "\n"
+        got_bu, bad_bu = parse_consumer_obj_nm_undef(bare_u)
+        expect(not bad_bu and got_bu == exp_syms, f"R7-P2-01: bare Mach-O nm -u failed for {len(s_list)} imports")
+
+        macho_m_obj = "\n".join(f"                 (undefined) external _{s}" for s in s_list) + "\n"
+        got_mo, bad_mo = parse_consumer_macho_nm_imports(macho_m_obj)
+        expect(not bad_mo and got_mo == exp_syms, f"R7-P2-01: Mach-O nm -m object failed for {len(s_list)} imports")
+
+        macho_m_exe = "\n".join(f"                 (undefined) external _{s} (from libocelot)" for s in s_list) + "\n"
+        got_me, bad_me = parse_consumer_macho_nm_imports(macho_m_exe)
+        expect(not bad_me and got_me == exp_syms, f"R7-P2-01: Mach-O nm -m executable failed for {len(s_list)} imports")
+
+        macho_m_weak = (
+            "\n".join(f"                 (undefined) external _{s} (from libocelot)" for s in s_list[:-1])
+            + f"\n                 (undefined) weak external _{s_list[-1]} (from libocelot)\n"
+        )
+        got_mw, bad_mw = parse_consumer_macho_nm_imports(macho_m_weak)
+        expect(bool(bad_mw) and got_mw != exp_syms, "R7-P2-01: Mach-O weak external import not rejected")
+
+    with tempfile.TemporaryDirectory() as td_role:
+        td_rp = Path(td_role)
+        ph_dyn = struct.pack("<IIQQQQQQ", 2, 6, 0, 0, 0, 0, 0, 8)
+        ph_interp = struct.pack("<IIQQQQQQ", 3, 4, 0, 0, 0, 0, 0, 1)
+        elf_ident = b"\x7fELF\x02\x01\x01" + (b"\x00" * 9)
+        so_zero_entry = td_rp / "fake_consumer_so"
+        so_zero_entry.write_bytes(
+            elf_ident + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 64, 0, 0, 64, 56, 1, 64, 0, 0) + ph_dyn
+        )
+        pie_valid = td_rp / "valid_pie_exe"
+        pie_valid.write_bytes(
+            elf_ident + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0x1040, 64, 0, 0, 64, 56, 2, 64, 0, 0) + ph_interp + ph_dyn
+        )
+        err_so_as_exe, _ = verify_linked_elf_arch(so_zero_entry, is_library=False)
+        err_so_as_lib, _ = verify_linked_elf_arch(so_zero_entry, is_library=True)
+        err_pie_as_exe, _ = verify_linked_elf_arch(pie_valid, is_library=False)
+        expect(err_so_as_exe is not None, "R7-P2-02: zero-entry ET_DYN shared object accepted as executable")
+        expect(err_so_as_lib is None, f"R7-P2-02: valid ET_DYN library rejected: {err_so_as_lib}")
+        expect(err_pie_as_exe is None, f"R7-P2-02: valid PIE ET_DYN executable rejected: {err_pie_as_exe}")
+
+        # Exercise BOTH format-specific substitution diagnostics (`non-ELF` AND `expected linked Mach-O consumer executable`)!
+        td_elf_sub = td_rp / "elf_sub"
+        td_mo_sub = td_rp / "mo_sub"
+        td_elf_sub.mkdir()
+        td_mo_sub.mkdir()
+        (td_elf_sub / "libocelot.so").write_bytes(so_zero_entry.read_bytes())
+        (td_mo_sub / "libocelot.dylib").write_bytes(struct.pack("<IIII", 0xFEEDFACF, 0x0100000C, 0, 6))
+        for cname in ("test_frozen_v1_consumer", "test_c99_abi"):
+            sh_e = td_elf_sub / cname
+            sh_e.write_text("#!/bin/sh\nexit 0\n")
+            sh_e.chmod(0o755)
+            sh_m = td_mo_sub / cname
+            sh_m.write_text("#!/bin/sh\nexit 0\n")
+            sh_m.chmod(0o755)
+        repo_root_st = Path(__file__).resolve().parent.parent
+        errs_elf_sh = audit_consumer_abi_imports(td_elf_sub, repo_root_st)
+        errs_mo_sh = audit_consumer_abi_imports(td_mo_sub, repo_root_st)
+        expect(
+            any("test_frozen_v1_consumer" in e and "non-ELF" in e for e in errs_elf_sh)
+            and any("test_c99_abi" in e and "non-ELF" in e for e in errs_elf_sh),
+            f"R7-P1-05 (ELF shell substitution): expected non-ELF diagnostic on both consumers: {errs_elf_sh}",
+        )
+        expect(
+            any("test_frozen_v1_consumer" in e and "expected linked Mach-O consumer executable" in e for e in errs_mo_sh)
+            and any("test_c99_abi" in e and "expected linked Mach-O consumer executable" in e for e in errs_mo_sh),
+            f"R7-P1-05 (Mach-O shell substitution): expected Mach-O executable diagnostic on both consumers: {errs_mo_sh}",
+        )
+        for cname in ("test_frozen_v1_consumer", "test_c99_abi"):
+            (td_elf_sub / cname).write_bytes(so_zero_entry.read_bytes())
+            (td_mo_sub / cname).write_bytes(struct.pack("<IIII", 0xFEEDFACF, 0x0100000C, 0, 6))
+        errs_elf_so_sub = audit_consumer_abi_imports(td_elf_sub, repo_root_st)
+        errs_mo_dylib = audit_consumer_abi_imports(td_mo_sub, repo_root_st)
+        expect(
+            any("test_frozen_v1_consumer" in e and "expected linked ELF consumer executable" in e for e in errs_elf_so_sub)
+            and any("test_c99_abi" in e and "expected linked ELF consumer executable" in e for e in errs_elf_so_sub),
+            f"R7-P2-02 (ELF zero-entry shared-object consumer substitute): not rejected: {errs_elf_so_sub}",
+        )
+        expect(
+            any("test_frozen_v1_consumer" in e and "expected linked Mach-O consumer executable" in e for e in errs_mo_dylib)
+            and any("test_c99_abi" in e and "expected linked Mach-O consumer executable" in e for e in errs_mo_dylib),
+            f"R7-P2-02 (Mach-O MH_DYLIB consumer substitute): not rejected: {errs_mo_dylib}",
+        )
+
+    # Real cross-compiled ARM64 Mach-O 31/31 & 59/59 MH_OBJECT + MH_EXECUTE + MH_DYLIB test when clang + ld64.lld exist!
+    clang_mo = shutil.which("clang-20") or shutil.which("clang")
+    ld64_mo = shutil.which("ld64.lld-20") or shutil.which("ld64.lld")
+    if clang_mo and ld64_mo:
+        with tempfile.TemporaryDirectory() as td_real_mo:
+            trm = Path(td_real_mo)
+            lib_c = trm / "libocelot_stub.c"
+            lib_o = trm / "libocelot_stub.o"
+            lib_dylib = trm / "libocelot.dylib"
+            lib_c.write_text("\n".join(f"void {s}(void) {{}}" for s in sorted(FROZEN_ALL_OCELOT_EXPORTS)) + "\n")
+            if subprocess.run([clang_mo, "--target=arm64-apple-darwin", "-c", str(lib_c), "-o", str(lib_o)], capture_output=True).returncode == 0:
+                subprocess.run(
+                    [ld64_mo, "-arch", "arm64", "-platform_version", "macos", "14.0", "14.0", "-dylib",
+                     "-install_name", "@rpath/libocelot.dylib", str(lib_o), "-o", str(lib_dylib)],
+                    check=True,
+                )
+                for cname, syms in (
+                    ("test_frozen_v1_consumer", sorted(FROZEN_OCELOT_1_0_EXPORTS)),
+                    ("test_c99_abi", sorted(FROZEN_ALL_OCELOT_EXPORTS)),
+                ):
+                    odir = trm / f"CMakeFiles/{cname}.dir/tests"
+                    odir.mkdir(parents=True, exist_ok=True)
+                    csrc = trm / f"{cname}.c"
+                    cobj = odir / f"{cname}.c.o"
+                    cexe = trm / cname
+                    decls = "\n".join(f"extern void {s}(void);" for s in syms)
+                    uses = "\n".join(f"    {s}();" for s in syms)
+                    csrc.write_text(f"{decls}\nint main(void) {{\n{uses}\n    return 0;\n}}\n")
+                    subprocess.run([clang_mo, "--target=arm64-apple-darwin", "-c", str(csrc), "-o", str(cobj)], check=True)
+                    subprocess.run(
+                        [ld64_mo, "-arch", "arm64", "-platform_version", "macos", "14.0", "14.0", "-e", "_main",
+                         str(cobj), str(lib_dylib), "-o", str(cexe)],
+                        check=True,
+                    )
+                mo_live_errs = audit_consumer_abi_imports(trm, Path(__file__).resolve().parent.parent)
+                expect(not mo_live_errs, f"R7-P2-01: live ARM64 Mach-O 31/31 + 59/59 consumer check failed: {mo_live_errs}")
+
     cc_host = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if cc_host:
         with tempfile.TemporaryDirectory() as td_cons:
             td_cp = Path(td_cons)
+            host_is_macho = False
             for cname, syms in (
                 ("test_frozen_v1_consumer", sorted(FROZEN_OCELOT_1_0_EXPORTS)),
                 ("test_c99_abi", sorted(FROZEN_ALL_OCELOT_EXPORTS)),
@@ -3937,15 +4319,23 @@ def run_selftest() -> None:
                 decls = "\n".join(f"extern void {s}(void);" for s in syms)
                 uses = "\n".join(f"    {s}();" for s in syms)
                 csrc.write_text(f"{decls}\nint call_all(void) {{\n{uses}\n    return 0;\n}}\n")
-                subprocess.run([cc_host, "-c", str(csrc), "-o", str(odir / f"{cname}.c.o")], check=True)
+                obj_out = odir / f"{cname}.c.o"
+                subprocess.run([cc_host, "-c", str(csrc), "-o", str(obj_out)], check=True)
+                if is_any_macho(obj_out):
+                    host_is_macho = True
                 sh_exe = td_cp / cname
                 sh_exe.write_text("#!/bin/sh\nexit 0\n")
                 sh_exe.chmod(0o755)
             cons_errs = audit_consumer_abi_imports(td_cp, Path(__file__).resolve().parent.parent)
+            exp_host_diag = "expected linked Mach-O consumer executable" if host_is_macho else "non-ELF"
             expect(
-                any("test_frozen_v1_consumer" in e and "non-ELF" in e for e in cons_errs)
-                and any("test_c99_abi" in e and "non-ELF" in e for e in cons_errs),
-                f"R6-P2-02: shell-substituted consumer executables not both rejected: {cons_errs}",
+                not any("consumer object import set mismatch" in e for e in cons_errs),
+                f"R7-P2-01: host consumer .c.o 31/59 import parsing failed: {cons_errs}",
+            )
+            expect(
+                any("test_frozen_v1_consumer" in e and exp_host_diag in e for e in cons_errs)
+                and any("test_c99_abi" in e and exp_host_diag in e for e in cons_errs),
+                f"R7-P1-05: host shell-substituted consumer executables not both rejected with {exp_host_diag!r}: {cons_errs}",
             )
 
     if failures:

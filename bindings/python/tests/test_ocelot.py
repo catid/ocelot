@@ -1814,6 +1814,7 @@ def test_r4_p2_20_production_py_mt_exposes_zero_test_hooks():
     if os.environ.get("OCELOT_PY_ENABLE_TEST_HOOKS") == "1":
         assert hasattr(_py_mt, "_arm_test_pause")
         assert hasattr(_py_mt, "_set_test_exec_overrides")
+        assert hasattr(_py_mt, "_close_wait_stats")
     else:
         for hook_name in (
             "_arm_test_pause",
@@ -1821,6 +1822,7 @@ def test_r4_p2_20_production_py_mt_exposes_zero_test_hooks():
             "_release_test_pause",
             "_set_test_exec_overrides",
             "_arena_mut_counters",
+            "_close_wait_stats",
             "test_barrier_sigint",
             "last_barrier_probe_counts",
         ):
@@ -3582,7 +3584,7 @@ def test_v2_r2_callback_reset_reentry_copy_scratch_and_collision_hardening():
                 dec.extract_diff()
             assert ei_ed_mc.value.code == ocelot._ffi.OCELOT_BAD_STATE
 
-        # Genuine user callback ValueError / ZeroDivisionError (including inside generator) still propagates untouched!
+        # Genuine user callback ValueError / KeyError (including inside generator) and bytes-subclass KeyboardInterrupt propagate untouched!
         def user_val_err(_h0: int):
             raise ValueError("genuine_user_db_value_error")
 
@@ -3590,9 +3592,17 @@ def test_v2_r2_callback_reset_reentry_copy_scratch_and_collision_hardening():
             yield struct.pack("<4Q", h0, 1, 2, 3)
             raise KeyError("genuine_user_generator_key_error")
 
+        class _InterruptOnBytes(bytes):
+            def __bytes__(self):
+                raise KeyboardInterrupt("user_bytes_subclass_keyboard_interrupt")
+
+        def user_bytes_sub_interrupt(h0: int):
+            return [_InterruptOnBytes(struct.pack("<4Q", h0, 1, 2, 3))]
+
         for u_fn, u_exc, u_pat in (
             (user_val_err, ValueError, "genuine_user_db_value_error"),
             (user_gen_err, KeyError, "genuine_user_generator_key_error"),
+            (user_bytes_sub_interrupt, KeyboardInterrupt, "user_bytes_subclass_keyboard_interrupt"),
         ):
             dec.reset(t5c_cfg)
             dec.set_lookup(u_fn)
@@ -3602,6 +3612,95 @@ def test_v2_r2_callback_reset_reentry_copy_scratch_and_collision_hardening():
             with pytest.raises(ocelot.OcelotError) as ei_u_dc:
                 dec.diff_counts()
             assert ei_u_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
+
+        # R7-P1-07: Per-item snapshot & validation BEFORE advancing generator:
+        # (a) Reusing one mutable bytearray across distinct valid keys reconciles exactly;
+        # (b) Releasing each yielded memoryview upon generator resumption reconciles exactly;
+        # (c) Enforcing the 8-item bound stops without pulling item 9;
+        # (d) Post-yield prefix repair, post-yield empty-buffer expansion, and malformed item before
+        #     trailing generator exception all terminate immediately with BAD_STATE and 0 committed diff!
+        def gen_reuse_single_bytearray(h0: int):
+            shared_ba = bytearray(32)
+            for k in by_h0.get(h0, ()):
+                shared_ba[:] = k
+                yield shared_ba
+            shared_ba[:] = b"\x00" * 32
+
+        def gen_release_memoryview_on_resume(h0: int):
+            for k in by_h0.get(h0, ()):
+                backing = bytearray(k)
+                mv = memoryview(backing)
+                try:
+                    yield mv
+                finally:
+                    mv.release()
+
+        for valid_gen in (gen_reuse_single_bytearray, gen_release_memoryview_on_resume):
+            dec.reset(t5c_cfg)
+            dec.set_lookup(valid_gen)
+            dec.ingest_local_batch(b"".join(loc_keys))
+            assert dec.process_frame(f1) is None
+            d_ok = dec.extract_diff()
+            assert d_ok.only_remote == b"".join(sorted(rem_keys))
+            assert d_ok.only_local == b"".join(sorted(loc_keys))
+
+        pulled_9th = []
+        def gen_eight_bound(h0: int):
+            matches_h0 = list(by_h0.get(h0, ()))
+            for idx_8 in range(8):
+                if idx_8 < len(matches_h0):
+                    yield matches_h0[idx_8]
+                else:
+                    yield struct.pack("<4Q", h0, 0x7000 + idx_8, 0x8000 + idx_8, 0x9000 + idx_8)
+            pulled_9th.append(True)
+            raise RuntimeError("must_not_pull_9th_candidate")
+
+        dec.reset(t5c_cfg)
+        dec.set_lookup(gen_eight_bound)
+        dec.ingest_local_batch(b"".join(loc_keys))
+        assert dec.process_frame(f1) is None
+        assert pulled_9th == []
+
+        resumed_after_bad = []
+        def gen_late_prefix_repair(h0: int):
+            first = by_h0.get(h0, ())[0]
+            ba = bytearray(first)
+            ba[:8] = struct.pack("<Q", h0 ^ 0xFF)
+            yield ba
+            resumed_after_bad.append("prefix")
+            ba[:8] = struct.pack("<Q", h0)
+            for rest in by_h0.get(h0, ())[1:]:
+                yield rest
+
+        def gen_late_empty_expand(h0: int):
+            first = by_h0.get(h0, ())[0]
+            ba = bytearray()
+            yield ba
+            resumed_after_bad.append("expand")
+            ba[:] = first
+            for rest in by_h0.get(h0, ())[1:]:
+                yield rest
+
+        def gen_pre_released_mv(_h0: int):
+            mv = memoryview(bytearray(32))
+            mv.release()
+            yield mv
+            resumed_after_bad.append("released_mv")
+
+        for bad_gen in (gen_late_prefix_repair, gen_late_empty_expand, gen_pre_released_mv):
+            dec.reset(t5c_cfg)
+            dec.set_lookup(bad_gen)
+            dec.ingest_local_batch(b"".join(loc_keys))
+            with pytest.raises(ocelot.OcelotError) as ei_bg:
+                dec.process_frame(f1)
+            assert ei_bg.value.code == ocelot._ffi.OCELOT_BAD_STATE
+            with pytest.raises(ocelot.OcelotError) as ei_bg_dc:
+                dec.diff_counts()
+            assert ei_bg_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
+            with pytest.raises(ocelot.OcelotError) as ei_bg_ed:
+                dec.extract_diff()
+            assert ei_bg_ed.value.code == ocelot._ffi.OCELOT_BAD_STATE
+        assert resumed_after_bad == []
 
 
 
@@ -4068,7 +4167,7 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
             assert in_ctor.wait(timeout=5.0)
             t_cls.start()
             # Deterministic native observation: t_cls entered `while (active_ops > 0)` wait AND close is uncommitted!
-            aw, _tw, _ptw, closed_flag = _poll_until(
+            aw, _tw, _twe, _ptw, closed_flag = _poll_until(
                 lambda: (lambda s: s if s[0] >= 1 else None)(_py_mt._close_wait_stats(dec_race._native, False))
             )
             _, _, ao_now = _py_mt._arena_mut_counters(dec_race._native)
@@ -4078,7 +4177,7 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
             t_cls.join(timeout=5.0)
             assert not t_res.is_alive() and not t_cls.is_alive()
             assert not res_errs, f"unexpected reserve_mt_scratch error while close uncommitted: {res_errs}"
-            assert _py_mt._close_wait_stats(dec_race._native, False)[3] == 1
+            assert _py_mt._close_wait_stats(dec_race._native, False)[4] == 1
             assert dec_race._dec_mt_scratch is None
             assert _py_mt.live_worker_count() == wb_base_workers
             assert _py_mt.live_arena_bytes() == wb_base_bytes
@@ -4121,26 +4220,26 @@ def test_r5_binding_close_race_dispatch_parity_and_lifecycle(monkeypatch) -> Non
             assert entered_pre_mut.wait(timeout=5.0)
             t_cls2.start()
             # 1) Deterministically observe t_cls2 entering 50 ms timedwait while active_ops == 0 and closed == 0!
-            _aw2, tw2, _ptw2, closed_pre = _poll_until(
+            _aw2, tw2, _twe2, _ptw2, closed_pre = _poll_until(
                 lambda: (lambda s: s if s[1] >= 1 else None)(_py_mt._close_wait_stats(dec_early._native, False))
             )
             assert tw2 >= 1 and closed_pre == 0 and t_cls2.is_alive()
             # 2) Release t_res2 into begin_mutation() (`active_ops == 1`) + _gated_for_decoder BEFORE releasing ctor!
             allow_begin_mut.set()
             assert in_ctor.wait(timeout=5.0)
-            # 3) Deterministically observe 50 ms timedwait expiry -> post-timeout `while (active_ops > 0)` wait entry!
-            _aw3, _tw3, ptw3, closed_post_to = _poll_until(
-                lambda: (lambda s: s if s[2] >= 1 else None)(_py_mt._close_wait_stats(dec_early._native, False))
+            # 3) R7-P2-06: Deterministically observe ACTUAL 50 ms timedwait expiry (`twe3 >= 1`) AND post-timeout active wait (`ptw3 >= 1`)!
+            _aw3, _tw3, twe3, ptw3, closed_post_to = _poll_until(
+                lambda: (lambda s: s if (s[2] >= 1 and s[3] >= 1) else None)(_py_mt._close_wait_stats(dec_early._native, False))
             )
             _, _, ao_post = _py_mt._arena_mut_counters(dec_early._native)
-            assert ptw3 >= 1 and ao_post == 1 and closed_post_to == 0 and t_cls2.is_alive()
+            assert twe3 >= 1 and ptw3 >= 1 and ao_post == 1 and closed_post_to == 0 and t_cls2.is_alive()
             # 4) Release constructor -> mutation succeeds with 0 BAD_STATE, close commits and retires all scratch/workers!
             release_ctor.set()
             t_res2.join(timeout=5.0)
             t_cls2.join(timeout=5.0)
             assert not t_res2.is_alive() and not t_cls2.is_alive()
             assert not early_errs, f"unexpected earlier-interleaving error while close uncommitted: {early_errs}"
-            assert _py_mt._close_wait_stats(dec_early._native, False)[3] == 1
+            assert _py_mt._close_wait_stats(dec_early._native, False)[4] == 1
             assert dec_early._dec_mt_scratch is None
             assert _py_mt.live_worker_count() == wb_base_workers
             assert _py_mt.live_arena_bytes() == wb_base_bytes
