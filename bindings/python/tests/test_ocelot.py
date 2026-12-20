@@ -3592,17 +3592,9 @@ def test_v2_r2_callback_reset_reentry_copy_scratch_and_collision_hardening():
             yield struct.pack("<4Q", h0, 1, 2, 3)
             raise KeyError("genuine_user_generator_key_error")
 
-        class _InterruptOnBytes(bytes):
-            def __bytes__(self):
-                raise KeyboardInterrupt("user_bytes_subclass_keyboard_interrupt")
-
-        def user_bytes_sub_interrupt(h0: int):
-            return [_InterruptOnBytes(struct.pack("<4Q", h0, 1, 2, 3))]
-
         for u_fn, u_exc, u_pat in (
             (user_val_err, ValueError, "genuine_user_db_value_error"),
             (user_gen_err, KeyError, "genuine_user_generator_key_error"),
-            (user_bytes_sub_interrupt, KeyboardInterrupt, "user_bytes_subclass_keyboard_interrupt"),
         ):
             dec.reset(t5c_cfg)
             dec.set_lookup(u_fn)
@@ -3613,12 +3605,67 @@ def test_v2_r2_callback_reset_reentry_copy_scratch_and_collision_hardening():
                 dec.diff_counts()
             assert ei_u_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
 
+        # R8-P2-04: User-defined __bytes__ exceptions (KeyboardInterrupt, custom RuntimeError/ValueError
+        # subclasses, user-raised TypeError and BufferError) MUST propagate the exact original exception
+        # object (`ei.value is exc_instance`) with zero committed diff under both normal Python and `-O`!
+        class _CustomBytesRuntimeError(RuntimeError):
+            pass
+
+        class _CustomBytesValueError(ValueError):
+            pass
+
+        for exc_instance in (
+            KeyboardInterrupt("user_bytes_subclass_keyboard_interrupt"),
+            _CustomBytesRuntimeError("user_bytes_subclass_custom_runtime_error"),
+            _CustomBytesValueError("user_bytes_subclass_custom_value_error"),
+            TypeError("user_bytes_subclass_type_error"),
+            BufferError("user_bytes_subclass_buffer_error"),
+        ):
+            for base_cls in (bytes, bytearray):
+                class _RaisingBufSub(base_cls):
+                    def __bytes__(self):
+                        raise exc_instance
+
+                def user_sub_lookup(h0: int, _cls=_RaisingBufSub):
+                    return [_cls(struct.pack("<4Q", h0, 1, 2, 3))]
+
+                dec.reset(t5c_cfg)
+                dec.set_lookup(user_sub_lookup)
+                dec.ingest_local_batch(b"".join(loc_keys))
+                with pytest.raises(type(exc_instance)) as ei_sub:
+                    dec.process_frame(f1)
+                assert ei_sub.value is exc_instance
+                n_rem_c = ocelot.ctypes.c_size_t(0)
+                n_loc_c = ocelot.ctypes.c_size_t(0)
+                out_rem_c = (ocelot.ctypes.c_uint8 * 64)()
+                out_loc_c = (ocelot.ctypes.c_uint8 * 64)()
+                assert ocelot._ffi.lib.ocelot_v2_decoder_diff_counts(
+                    dec._handle,
+                    ocelot.ctypes.byref(n_rem_c),
+                    ocelot.ctypes.byref(n_loc_c),
+                ) == ocelot._ffi.OCELOT_BAD_STATE
+                assert ocelot._ffi.lib.ocelot_v2_decoder_extract_diff(
+                    dec._handle,
+                    out_rem_c,
+                    2,
+                    out_loc_c,
+                    2,
+                ) == ocelot._ffi.OCELOT_BAD_STATE
+                assert n_rem_c.value == 0 and n_loc_c.value == 0
+                assert bytes(out_rem_c) == b"\x00" * 64 and bytes(out_loc_c) == b"\x00" * 64
+                with pytest.raises(ocelot.OcelotError) as ei_sub_dc:
+                    dec.diff_counts()
+                assert ei_sub_dc.value.code == ocelot._ffi.OCELOT_BAD_STATE
+                with pytest.raises(ocelot.OcelotError) as ei_sub_ed:
+                    dec.extract_diff()
+                assert ei_sub_ed.value.code == ocelot._ffi.OCELOT_BAD_STATE
+
         # R7-P1-07: Per-item snapshot & validation BEFORE advancing generator:
         # (a) Reusing one mutable bytearray across distinct valid keys reconciles exactly;
         # (b) Releasing each yielded memoryview upon generator resumption reconciles exactly;
         # (c) Enforcing the 8-item bound stops without pulling item 9;
-        # (d) Post-yield prefix repair, post-yield empty-buffer expansion, and malformed item before
-        #     trailing generator exception all terminate immediately with BAD_STATE and 0 committed diff!
+        # (d) Post-yield prefix repair, post-yield empty-buffer expansion, and pre-released memoryview
+        #     all terminate immediately with BAD_STATE, 0 committed diff, and empty resumed_after_bad markers!
         def gen_reuse_single_bytearray(h0: int):
             shared_ba = bytearray(32)
             for k in by_h0.get(h0, ()):

@@ -2,7 +2,6 @@
 import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
-import itertools
 import sys
 from typing import Callable, Optional, Sequence, Tuple
 
@@ -1985,12 +1984,21 @@ class V2Decoder:
                                         ctypes.memset(base_addr, 0, cap * 32)
                                         lookup_bad_cand = True
                                         return _ffi.OCELOT_V2_LOOKUP_ERROR
-                                    try:
+                                    if type(item) is memoryview:
+                                        try:
+                                            b = item.tobytes()
+                                        except (BufferError, TypeError, ValueError):
+                                            ctypes.memset(base_addr, 0, cap * 32)
+                                            lookup_bad_cand = True
+                                            return _ffi.OCELOT_V2_LOOKUP_ERROR
+                                    elif type(item) is bytes:
+                                        b = item
+                                    elif type(item) is bytearray:
                                         b = bytes(item)
-                                    except (BufferError, TypeError, ValueError):
-                                        ctypes.memset(base_addr, 0, cap * 32)
-                                        lookup_bad_cand = True
-                                        return _ffi.OCELOT_V2_LOOKUP_ERROR
+                                    else:
+                                        b = bytes(item)
+                                        if type(b) is not bytes:
+                                            b = memoryview(b).tobytes()
                                     if len(b) != 32 or int.from_bytes(b[:8], "little") != target_h0 or b in validated:
                                         ctypes.memset(base_addr, 0, cap * 32)
                                         lookup_bad_cand = True

@@ -4893,7 +4893,7 @@ static PyMethodDef g_py_mt_methods[] = {
     {"_arena_mut_counters", (PyCFunction)(void (*)(void))py_arena_mut_counters, METH_FASTCALL,
      "Internal test helper: return (py_mut_depth, in_flight_mut, active_ops) for a NativeArena."},
     {"_close_wait_stats", (PyCFunction)(void (*)(void))py_close_wait_stats, METH_FASTCALL,
-     "Internal test helper: return (active_wait_entered, timedwait_entered, post_timedwait_active_wait, closed_flag)."},
+     "Internal test helper: return (active_wait_entered, timedwait_entered, timedwait_expired, post_timedwait_active_wait, closed_flag)."},
 #endif
     {NULL, NULL, 0, NULL},
 };

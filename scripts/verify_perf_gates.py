@@ -3750,23 +3750,35 @@ def audit_v2_hybrid_and_specialization_reachability(fs: FSView) -> List[str]:
             )
         else:
             _wp_ret, wp_params_raw, wp_body = wp_defs[0]
+            # R8-P1-01: Reject any default argument initializer (`=`) or non-canonical declarator
+            # so a default expression like `uint8_t* scratch_44k = wp_defaults::out_rem_256x128`
+            # can NEVER masquerade as the parameter identifier!
             wp_params = [p.strip() for p in wp_params_raw.split(",") if p.strip()]
+            wp_param_regexes = (
+                r"^const\s+(?:ocelot::)?OcelotKernelTable\s*\*\s*(?:const\s+)?(?:__restrict(?:__)?\s+)?([A-Za-z_][A-Za-z0-9_]*)$",
+                r"^const\s+(?:std::)?uint8_t\s*\*\s*(?:const\s+)?(?:__restrict(?:__)?\s+)?([A-Za-z_][A-Za-z0-9_]*)$",
+                r"^(?:const\s+)?(?:std::)?uint32_t\s+([A-Za-z_][A-Za-z0-9_]*)$",
+                r"^(?:std::)?uint8_t\s*\*\s*(?:const\s+)?(?:__restrict(?:__)?\s+)?([A-Za-z_][A-Za-z0-9_]*)$",
+                r"^(?:std::)?uint8_t\s*\*\s*(?:const\s+)?(?:__restrict(?:__)?\s+)?([A-Za-z_][A-Za-z0-9_]*)$",
+            )
             p_names: List[str] = []
-            for p_decl in wp_params:
-                mp_id = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", p_decl)
-                p_names.append(mp_id.group(1) if mp_id else "")
-            if len(p_names) != 5 or any(not nm for nm in p_names) or len(set(p_names)) != 5:
+            if "=" not in wp_params_raw and len(wp_params) == 5:
+                for p_decl, p_rx in zip(wp_params, wp_param_regexes):
+                    mp_id = re.fullmatch(p_rx, " ".join(p_decl.split()))
+                    p_names.append(mp_id.group(1) if mp_id else "")
+            if (
+                "=" in wp_params_raw
+                or len(p_names) != 5
+                or any(not nm for nm in p_names)
+                or len(set(p_names)) != 5
+            ):
                 errs.append(
-                    "S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes must declare 5 distinct named parameters "
-                    "(kt, planes_256x128, m_checks, out_rem_256x128, scratch_44k) for v2_sr_irs_encode_planes128"
+                    "S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes must declare 5 distinct canonical parameters "
+                    "without default initializers (const OcelotKernelTable* kt, const uint8_t* planes_256x128, "
+                    "uint32_t m_checks, uint8_t* out_rem_256x128, uint8_t* scratch_44k) for v2_sr_irs_encode_planes128"
                 )
             else:
                 p_kt, p_pl, wp_m_name, p_out, p_scr = p_names
-                m_param_prefix = wp_params[2][: wp_params[2].rfind(wp_m_name)]
-                if re.search(r"[&*]", m_param_prefix) or not re.match(r"^(?:const\s+)?uint32_t\s+$", m_param_prefix):
-                    errs.append(
-                        f"S7-HYBRID: ocelot_v2_hybrid_encode_wide_planes 3rd parameter {wp_m_name!r} must be by-value uint32_t before v2_sr_irs_encode_planes128"
-                    )
                 inner_wp = wp_body.strip()
                 if inner_wp.startswith("{") and inner_wp.endswith("}"):
                     inner_wp = inner_wp[1:-1].strip()
@@ -5332,9 +5344,22 @@ def run_self_tests() -> int:
     orig_wp_hdr = "void ocelot_v2_hybrid_encode_wide_planes(const OcelotKernelTable* kt, const uint8_t* pl, uint32_t m, uint8_t* o, uint8_t* sc) noexcept"
     swapped_wp_hdr = "void ocelot_v2_hybrid_encode_wide_planes(const OcelotKernelTable* kt, const uint8_t* pl, uint32_t m, uint8_t* sc, uint8_t* o) noexcept"
     expect(orig_wp_hdr in clean.files["src/core/ocelot_v2_sr_irs.cpp"], "R7-P1-01 VirtualFS fixture signature missing")
+    defarg_swapped_wp_hdr = (
+        "namespace wp_defaults { inline constexpr uint8_t* o = nullptr; inline constexpr uint8_t* sc = nullptr; }\n"
+        "void ocelot_v2_hybrid_encode_wide_planes("
+        "const OcelotKernelTable* kt, const uint8_t* pl, uint32_t m, "
+        "uint8_t* sc = wp_defaults::o, uint8_t* o = wp_defaults::sc) noexcept"
+    )
+    defarg_fwd_plus_swapped_wp_hdr = (
+        orig_wp_hdr
+        + ";\n"
+        + defarg_swapped_wp_hdr
+    )
     for r7_tag, r7_hdr_rep in (
         ("4i-swapped-def-no-fwd", swapped_wp_hdr),
         ("4j-fwd-decl-swapped-def", orig_wp_hdr + ";\n" + swapped_wp_hdr),
+        ("4k-defarg-swapped-no-fwd", defarg_swapped_wp_hdr),
+        ("4l-fwd-decl-defarg-swapped", defarg_fwd_plus_swapped_wp_hdr),
     ):
         mfs = clean.clone()
         mfs.files["src/core/ocelot_v2_sr_irs.cpp"] = mfs.files["src/core/ocelot_v2_sr_irs.cpp"].replace(
@@ -5342,7 +5367,7 @@ def run_self_tests() -> int:
         )
         expect(
             any("S7-HYBRID:" in e and "v2_sr_irs_encode_planes128" in e for e in audit_source_tree(mfs)),
-            f"R7-P1-01({r7_tag}): swapped definition parameters not rejected",
+            f"R7/R8-P1-01({r7_tag}): swapped/default-arg definition parameters not rejected",
         )
 
     # (5) Disabling O3 PinSketch Newton fastpath (`cap >= 3u` -> `cap >= 99u`)

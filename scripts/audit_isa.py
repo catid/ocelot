@@ -391,19 +391,29 @@ def _expand_response_files(tokens: Sequence[str], base_dir: Path) -> Tuple[List[
 # 4. Disassembly Parsing & Per-TU ISA Checking
 # ============================================================================
 
-def parse_x86_disassembly_funcs(
+def parse_x86_disassembly_funcs_with_sections(
     text: str,
-) -> List[Tuple[str, List[Tuple[int, str, str, str, str, str]]]]:
+) -> List[Tuple[str, str, List[Tuple[int, str, str, str, str, str]]]]:
     """Parse BOTH GNU objdump -d -C AND llvm-objdump -d -C x86 disassembly into
-    per-function instruction tuples: (addr, mnem, code_no_comment, raw_code, orig_line, hex_bytes)."""
-    funcs: List[Tuple[str, List[Tuple[int, str, str, str, str, str]]]] = []
+    (section_name, fn_name, insns) where each insn is
+    (addr, mnem, code_no_comment, raw_code, orig_line, hex_bytes)."""
+    funcs: List[Tuple[str, str, List[Tuple[int, str, str, str, str, str]]]] = []
+    cur_sec = ".text"
     cur_fn: Optional[str] = None
     cur_ins: List[Tuple[int, str, str, str, str, str]] = []
     for raw in text.splitlines():
+        msec = X86_SEC_HDR_RE.match(raw.strip())
+        if msec and "\t" not in raw:
+            if cur_fn is not None:
+                funcs.append((cur_sec, cur_fn, cur_ins))
+                cur_fn = None
+                cur_ins = []
+            cur_sec = msec.group(1)
+            continue
         ms = X86_SYM_HDR_RE.match(raw.strip())
         if ms and "\t" not in raw:
             if cur_fn is not None:
-                funcs.append((cur_fn, cur_ins))
+                funcs.append((cur_sec, cur_fn, cur_ins))
             cur_fn = ms.group(1)
             cur_ins = []
             continue
@@ -417,8 +427,186 @@ def parse_x86_disassembly_funcs(
             mnem = code.split()[0].lower() if code else ""
             cur_ins.append((addr, mnem, code, raw_code, raw.strip(), hex_bytes))
     if cur_fn is not None:
-        funcs.append((cur_fn, cur_ins))
+        funcs.append((cur_sec, cur_fn, cur_ins))
     return funcs
+
+
+def parse_x86_disassembly_funcs(
+    text: str,
+) -> List[Tuple[str, List[Tuple[int, str, str, str, str, str]]]]:
+    """Parse BOTH GNU objdump -d -C AND llvm-objdump -d -C x86 disassembly into
+    per-function instruction tuples: (addr, mnem, code_no_comment, raw_code, orig_line, hex_bytes)."""
+    return [(fn, ins) for _sec, fn, ins in parse_x86_disassembly_funcs_with_sections(text)]
+
+
+def _extract_x86_elf_jtab_targets_by_fn_idx(
+    obj_path: Path,
+    sec_funcs: Sequence[Tuple[str, str, Sequence[Tuple[int, str, str, str, str, str]]]],
+) -> Dict[int, Set[int]]:
+    """Parse ELF64 ET_REL (.o) .rela.text* + .rela.rodata*/.rela.data* jump-table relocations
+    (supporting both PIC R_X86_64_PC32 `.long .Lcase - .Ljtab` and non-PIC R_X86_64_64/32/32S)
+    so intra-function indirect jump targets are exact (R8-P1-02 & R8-P1-03)."""
+    if not obj_path.is_file() or not sec_funcs:
+        return {}
+    raw = obj_path.read_bytes()
+    if len(raw) < 64 or raw[:4] != b"\x7fELF" or raw[4] != 2 or raw[5] != 1:
+        return {}
+    (
+        e_type, e_machine, _ev, _ee, _ephoff, e_shoff, _efl,
+        _eehsz, _ephentsz, _ephnum, e_shentsize, e_shnum, e_shstrndx,
+    ) = struct.unpack_from("<HHIQQQIHHHHHH", raw, 16)
+    if e_type != 1 or e_machine != 62 or e_shoff == 0 or e_shentsize < 64:
+        return {}
+    if e_shnum == 0:
+        if e_shoff + 64 > len(raw):
+            return {}
+        e_shnum = struct.unpack_from("<Q", raw, e_shoff + 32)[0]
+    if e_shstrndx == 0xFFFF:
+        if e_shoff + 64 > len(raw):
+            return {}
+        e_shstrndx = struct.unpack_from("<I", raw, e_shoff + 40)[0]
+    if e_shnum == 0 or e_shoff + e_shnum * e_shentsize > len(raw) or e_shstrndx >= e_shnum:
+        return {}
+
+    shdrs: List[Tuple[int, int, int, int, int, int, int, int]] = []
+    for si in range(e_shnum):
+        soff = e_shoff + si * e_shentsize
+        sh_name, sh_type, sh_flags, _sh_addr, sh_offset, sh_size, sh_link, sh_info, _sh_align, sh_entsize = (
+            struct.unpack_from("<IIQQQQIIQQ", raw, soff)
+        )
+        shdrs.append((sh_name, sh_type, sh_flags, sh_offset, sh_size, sh_link, sh_info, sh_entsize))
+
+    shstr_off, shstr_sz = shdrs[e_shstrndx][3], shdrs[e_shstrndx][4]
+    if shstr_off + shstr_sz > len(raw):
+        return {}
+    shstr = raw[shstr_off : shstr_off + shstr_sz]
+
+    def _cstr(buf: bytes, off: int) -> str:
+        if off < 0 or off >= len(buf):
+            return ""
+        end = buf.find(b"\x00", off)
+        return buf[off : (end if end != -1 else len(buf))].decode("utf-8", errors="replace")
+
+    sec_names = [_cstr(shstr, s[0]) for s in shdrs]
+    sym_cache: Dict[int, List[Tuple[int, int]]] = {}
+
+    def _get_syms(symtab_idx: int) -> List[Tuple[int, int]]:
+        if symtab_idx in sym_cache:
+            return sym_cache[symtab_idx]
+        if symtab_idx <= 0 or symtab_idx >= len(shdrs):
+            return []
+        _sn, st_type, _sfl, st_off, st_sz, _slnk, _sinf, st_entsz = shdrs[symtab_idx]
+        entsz = st_entsz if st_entsz >= 24 else 24
+        if st_type != 2 or st_off + st_sz > len(raw):
+            return []
+        out_s: List[Tuple[int, int]] = []
+        for pos in range(st_off, st_off + st_sz - entsz + 1, entsz):
+            _st_name, _st_info, _st_other, st_shndx, st_val, _st_size = struct.unpack_from("<IBBHQQ", raw, pos)
+            out_s.append((st_shndx, st_val))
+        sym_cache[symtab_idx] = out_s
+        return out_s
+
+    funcs_by_sec: Dict[str, List[Tuple[int, int, int, Sequence[Tuple[int, str, str, str, str, str]]]]] = {}
+    for fi, (sname, _fn, insns) in enumerate(sec_funcs):
+        if not insns:
+            continue
+        last_len = max(1, len(insns[-1][5].split()))
+        funcs_by_sec.setdefault(sname, []).append((fi, insns[0][0], insns[-1][0] + last_len, insns))
+
+    fn_tables: Dict[int, Set[Tuple[int, int]]] = {}
+    all_ro_tbs: Dict[int, Set[int]] = {}
+
+    for si, (_sn, sh_type, _sfl, sh_off, sh_sz, sh_link, sh_info, sh_entsz) in enumerate(shdrs):
+        if sh_type != 4 or sh_info <= 0 or sh_info >= len(shdrs):  # SHT_RELA == 4
+            continue
+        tgt_flags = shdrs[sh_info][2]
+        if (tgt_flags & 0x4) == 0:  # must relocate an executable section
+            continue
+        exec_sec = sec_names[sh_info]
+        cand_fns = funcs_by_sec.get(exec_sec, ())
+        if not cand_fns or sh_off + sh_sz > len(raw):
+            continue
+        syms = _get_syms(sh_link)
+        entsz = sh_entsz if sh_entsz >= 24 else 24
+        for pos in range(sh_off, sh_off + sh_sz - entsz + 1, entsz):
+            r_offset, r_info, r_addend = struct.unpack_from("<QQq", raw, pos)
+            sym_i = r_info >> 32
+            r_type = r_info & 0xFFFFFFFF
+            if sym_i >= len(syms):
+                continue
+            st_shndx, st_val = syms[sym_i]
+            if st_shndx <= 0 or st_shndx >= len(shdrs):
+                continue
+            ro_flags = shdrs[st_shndx][2]
+            ro_name = sec_names[st_shndx]
+            if (ro_flags & 0x4) != 0 or (ro_flags & 0x2) == 0:
+                continue
+            if ro_name.startswith((".eh_frame", ".gcc_except_table", ".debug", ".note", ".comment")):
+                continue
+            for fi, f_lo, f_hi, insns in cand_fns:
+                if f_lo <= r_offset < f_hi:
+                    if r_type in (2, 4):  # R_X86_64_PC32 / PLT32
+                        rip_delta = 4
+                        for ins_idx, ins in enumerate(insns):
+                            i_lo = ins[0]
+                            i_hi = insns[ins_idx + 1][0] if (ins_idx + 1) < len(insns) else f_hi
+                            if i_lo <= r_offset < i_hi:
+                                rip_delta = i_hi - r_offset
+                                break
+                        tb = st_val + r_addend + rip_delta
+                    elif r_type in (1, 10, 11):  # R_X86_64_64 / 32 / 32S
+                        tb = st_val + r_addend
+                    else:
+                        break
+                    if tb >= 0:
+                        fn_tables.setdefault(fi, set()).add((st_shndx, tb))
+                        all_ro_tbs.setdefault(st_shndx, set()).add(tb)
+                    break
+
+    if not fn_tables:
+        return {}
+
+    targets_of_table: Dict[Tuple[int, int], Set[Tuple[str, int]]] = {}
+    for si, (_sn, sh_type, _sfl, sh_off, sh_sz, sh_link, sh_info, sh_entsz) in enumerate(shdrs):
+        if sh_type != 4 or sh_info not in all_ro_tbs or sh_off + sh_sz > len(raw):
+            continue
+        tbs_sorted = sorted(all_ro_tbs[sh_info])
+        syms = _get_syms(sh_link)
+        entsz = sh_entsz if sh_entsz >= 24 else 24
+        for pos in range(sh_off, sh_off + sh_sz - entsz + 1, entsz):
+            ro_off, r_info, r_addend = struct.unpack_from("<QQq", raw, pos)
+            tb_candidates = [t for t in tbs_sorted if t <= ro_off]
+            if not tb_candidates:
+                continue
+            tb = tb_candidates[-1]
+            sym_i = r_info >> 32
+            r_type = r_info & 0xFFFFFFFF
+            if sym_i >= len(syms):
+                continue
+            tgt_shndx, tgt_val = syms[sym_i]
+            if tgt_shndx <= 0 or tgt_shndx >= len(shdrs) or (shdrs[tgt_shndx][2] & 0x4) == 0:
+                continue
+            if r_type in (1, 10, 11):
+                tgt_addr = tgt_val + r_addend
+            elif r_type == 2:
+                tgt_addr = tgt_val + r_addend - (ro_off - tb)
+            else:
+                continue
+            targets_of_table.setdefault((sh_info, tb), set()).add((sec_names[tgt_shndx], tgt_addr))
+
+    out_by_fi: Dict[int, Set[int]] = {}
+    for fi, tbls in fn_tables.items():
+        f_sec, _f_nm, insns = sec_funcs[fi]
+        if not insns:
+            continue
+        f_lo, f_hi = insns[0][0], insns[-1][0]
+        addrs: Set[int] = set()
+        for key in tbls:
+            for t_sec, addr in targets_of_table.get(key, ()):
+                if t_sec == f_sec and f_lo <= addr <= f_hi:
+                    addrs.add(addr)
+        out_by_fi[fi] = addrs
+    return out_by_fi
 
 
 def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[str]]]:
@@ -472,13 +660,13 @@ def parse_disassembly_text(text: str) -> Tuple[List[str], str, Dict[str, List[st
 
 STACK_SLOT_DISP_RE = re.compile(r"(-?(?:0x[0-9a-fA-F]+|\d+)?)\(%r([sb])p(?:,([^)]*))?\)")
 X86_LEA_STACK_ALIAS_RE = re.compile(
-    r"^leaq?\s+(-?(?:0x[0-9a-fA-F]+|\d+)?)\((%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))\)\s*,\s*(%r(?:ax|bx|cx|dx|si|di|bp|8|9|1[0-5]))$"
+    r"^leaq?\s+(-?(?:0x[0-9a-fA-F]+|\d+)?)\((%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))\)\s*,\s*(%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))$"
 )
 X86_MOV_STACK_ALIAS_RE = re.compile(
-    r"^movq?\s+(%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))\s*,\s*(%r(?:ax|bx|cx|dx|si|di|bp|8|9|1[0-5]))$"
+    r"^movq?\s+(%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))\s*,\s*(%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))$"
 )
 X86_ADD_IMM_GPR_RE = re.compile(
-    r"^(add|sub)q?\s+\$(-?(?:0x[0-9a-fA-F]+|\d+))\s*,\s*(%r(?:sp|ax|bx|cx|dx|si|di|bp|8|9|1[0-5]))$"
+    r"^(add|sub)q?\s+\$(-?(?:0x[0-9a-fA-F]+|\d+))\s*,\s*(%r(?:sp|bp|ax|bx|cx|dx|si|di|8|9|1[0-5]))$"
 )
 X86_MEM_GPR_BASE_RE = re.compile(
     r"(-?(?:0x[0-9a-fA-F]+|\d+)?)\((%r(?:ax|bx|cx|dx|si|di|bp|8|9|1[0-5]))(?:,([^)]*))?\)"
@@ -502,7 +690,10 @@ def _extract_stack_slot_key(
             continue
         disp = int(disp_raw, 0) if disp_raw not in ("", "-", None) else 0
         if base_ch == "s":
-            return f"rsp:{disp}"
+            if alias_offsets and "%rsp" in alias_offsets:
+                rtag, boff = alias_offsets["%rsp"]
+                return f"{rtag}:{boff + disp}"
+            return f"cfa:{disp}"
         if alias_offsets and "%rbp" in alias_offsets:
             rtag, boff = alias_offsets["%rbp"]
             return f"{rtag}:{boff + disp}"
@@ -519,65 +710,44 @@ def _extract_stack_slot_key(
     return None
 
 
-def _shift_x86_rsp_aliases(cur: Dict[str, Tuple[str, int]], rsp_delta: int) -> None:
-    """When %rsp changes by `rsp_delta` (e.g. `subq $N, %rsp` -> rsp_delta = -N),
-    any fixed stack address `old_rsp + off` equals `new_rsp + (off - rsp_delta)` (R7-P1-03)."""
-    for reg, (rtag, boff) in list(cur.items()):
-        if rtag == "rsp":
-            cur[reg] = ("rsp", boff - rsp_delta)
-
-
 def _step_x86_stack_alias_insn(
     cur_in: Dict[str, Tuple[str, int]],
     ins: Tuple[int, str, str, str, str, str],
     has_rbp_frame: bool,
 ) -> Dict[str, Tuple[str, int]]:
+    """Canonicalize every stack pointer and stack-derived GPR alias against a stable function-entry
+    frame origin `("cfa", offset_from_entry_rsp)` (or `("rsp@<addr>", 0)` after dynamic stack
+    realignment), so stack-pointer movement (`push`/`pop`, `sub`/`add`, `lea`/`mov` into `%rsp`)
+    never alters the canonical slot key of an unchanged stack-derived GPR like `%r12` (R8-P1-04 & R8-P1-05)."""
     cur = dict(cur_in)
     mnem, code = ins[1].lower(), ins[2]
+    if mnem in ("notrack", "bnd"):
+        parts_p = code.split(None, 1)
+        code = parts_p[1].strip() if len(parts_p) > 1 else ""
+        mnem = code.split()[0].lower() if code else ""
     ml = X86_LEA_STACK_ALIAS_RE.match(code)
     if ml:
         disp_raw, base_reg, dst = ml.groups()
         disp = int(disp_raw, 0) if disp_raw not in ("", "-", None) else 0
-        if dst == "%rsp":
-            if base_reg == "%rsp":
-                _shift_x86_rsp_aliases(cur, disp)
-            elif base_reg in cur and cur[base_reg][0] == "rsp":
-                _shift_x86_rsp_aliases(cur, cur[base_reg][1] + disp)
-            else:
-                had_rbp = ("%rbp" in cur) or has_rbp_frame
-                cur = {k: v for k, v in cur.items() if v[0] != "rsp"}
-                if had_rbp:
-                    cur["%rbp"] = ("rbp", 0)
-            return cur
-        if base_reg == "%rsp":
-            # R7-P1-03: Preserve exact %rbp-to-%rsp displacement (`leaq 32(%rsp), %rbp` -> ("rsp", 32))!
-            cur[dst] = ("rsp", disp)
-        elif base_reg in cur:
+        if base_reg in cur:
             rtag, boff = cur[base_reg]
             cur[dst] = (rtag, boff + disp)
         elif base_reg == "%rbp" and has_rbp_frame:
             cur[dst] = ("rbp", disp)
+        elif dst == "%rsp":
+            cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
         else:
             cur.pop(dst, None)
         return cur
     mm = X86_MOV_STACK_ALIAS_RE.match(code)
     if mm:
         src, dst = mm.groups()
-        if dst == "%rsp":
-            if src in cur and cur[src][0] == "rsp":
-                _shift_x86_rsp_aliases(cur, cur[src][1])
-            else:
-                had_rbp = ("%rbp" in cur) or has_rbp_frame
-                cur = {k: v for k, v in cur.items() if v[0] != "rsp"}
-                if had_rbp:
-                    cur["%rbp"] = ("rbp", 0)
-            return cur
-        if src == "%rsp":
-            cur[dst] = ("rsp", 0)
-        elif src in cur:
+        if src in cur:
             cur[dst] = cur[src]
         elif src == "%rbp" and has_rbp_frame:
             cur[dst] = ("rbp", 0)
+        elif dst == "%rsp":
+            cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
         else:
             cur.pop(dst, None)
         return cur
@@ -585,38 +755,75 @@ def _step_x86_stack_alias_insn(
     if mad:
         op, imm_s, dst = mad.groups()
         imm = int(imm_s, 0)
-        if dst == "%rsp":
-            _shift_x86_rsp_aliases(cur, imm if op == "add" else -imm)
-        elif dst in cur:
+        if dst in cur:
             rtag, boff = cur[dst]
             cur[dst] = (rtag, boff + (imm if op == "add" else -imm))
         return cur
     if mnem in ("push", "pushq"):
-        _shift_x86_rsp_aliases(cur, -8)
+        if "%rsp" in cur:
+            rtag, boff = cur["%rsp"]
+            cur["%rsp"] = (rtag, boff - 8)
         return cur
     if mnem in ("call", "callq"):
         for caller_saved in ("%rax", "%rcx", "%rdx", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"):
             cur.pop(caller_saved, None)
         return cur
     if mnem in ("pop", "popq"):
-        _shift_x86_rsp_aliases(cur, 8)
-        dst_op = code.strip()
-        for g64, g32 in X86_GPR64_TO_32.items():
-            if dst_op in (g64, g32):
-                cur.pop(g64, None)
-                break
+        if "%rsp" in cur:
+            rtag, boff = cur["%rsp"]
+            cur["%rsp"] = (rtag, boff + 8)
+        op_part = code.split(None, 1)[1].strip() if len(code.split(None, 1)) > 1 else ""
+        if op_part in ("%rsp", "%esp"):
+            cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
+        else:
+            for g64, g32 in X86_GPR64_TO_32.items():
+                if op_part in (g64, g32):
+                    cur.pop(g64, None)
+                    break
+        return cur
+    if mnem in ("inc", "incq", "dec", "decq"):
+        op_part = code.split(None, 1)[1].strip() if len(code.split(None, 1)) > 1 else ""
+        delta = 1 if mnem.startswith("inc") else -1
+        if op_part == "%rsp":
+            if "%rsp" in cur:
+                rtag, boff = cur["%rsp"]
+                cur["%rsp"] = (rtag, boff + delta)
+        elif op_part == "%esp":
+            cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
+        else:
+            for g64, g32 in X86_GPR64_TO_32.items():
+                if op_part == g64:
+                    if g64 in cur:
+                        rtag, boff = cur[g64]
+                        cur[g64] = (rtag, boff + delta)
+                    break
+                if op_part == g32:
+                    cur.pop(g64, None)
+                    break
         return cur
     if mnem in ("leave", "leaveq"):
+        if "%rbp" in cur:
+            rtag, boff = cur["%rbp"]
+            cur["%rsp"] = (rtag, boff + 8)
+        else:
+            cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
         cur.pop("%rbp", None)
-        cur = {k: v for k, v in cur.items() if v[0] != "rsp"}
         return cur
     if "," in code and not mnem.startswith(("cmp", "test")):
+        if mnem.startswith("xchg") and not _is_x86_alignment_padding_insn(ins):
+            lhs_rhs = code.split(None, 1)[1] if len(code.split(None, 1)) > 1 else ""
+            for op_tok in (t.strip() for t in lhs_rhs.split(",")):
+                if op_tok in ("%rsp", "%esp"):
+                    cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
+                else:
+                    for g64, g32 in X86_GPR64_TO_32.items():
+                        if op_tok in (g64, g32):
+                            cur.pop(g64, None)
+                            break
+            return cur
         dst_op = code.rsplit(",", 1)[-1].strip()
         if dst_op in ("%rsp", "%esp"):
-            had_rbp = ("%rbp" in cur) or has_rbp_frame
-            cur = {k: v for k, v in cur.items() if v[0] != "rsp"}
-            if had_rbp:
-                cur["%rbp"] = ("rbp", 0)
+            cur["%rsp"] = (f"rsp@{ins[0]:x}", 0)
             return cur
         for g64, g32 in X86_GPR64_TO_32.items():
             if dst_op in (g64, g32):
@@ -636,108 +843,162 @@ def _is_x86_alignment_padding_insn(ins: Tuple[int, str, str, str, str, str]) -> 
     return False
 
 
-def _build_x86_cfg(
-    insns: Sequence[Tuple[int, str, str, str, str, str]]
-) -> Tuple[List[List[int]], List[List[int]]]:
-    """Build shared intra-function x86-64 CFG (succs, preds) honoring non-fallthrough barriers
-    (jmp/ret/ud2/hlt), alignment-padding skipping, and intra-function indirect jump-table targets
-    (R3-P2-02, R4-P1-02, R5-P1-02, R6-P1-02)."""
+def _build_x86_cfg_with_speculative(
+    insns: Sequence[Tuple[int, str, str, str, str, str]],
+    exact_indirect_addrs: Optional[Set[int]] = None,
+) -> Tuple[List[List[int]], List[List[int]], List[List[int]], List[Tuple[int, int]]]:
+    """Build shared intra-function x86-64 CFG honoring non-fallthrough barriers, CET `notrack jmp`,
+    exact ELF jump-table relocation targets when available (`exact_indirect_addrs`), and
+    fall-through shared `jcc`/`jmp` case leaders (R3-P2-02..R8-P1-03)."""
     n_ins = len(insns)
     if n_ins == 0:
-        return [], []
+        return [], [], [], []
     addr_to_idx = {ins[0]: idx for idx, ins in enumerate(insns)}
     succs: List[List[int]] = [[] for _ in range(n_ins)]
     preds: List[List[int]] = [[] for _ in range(n_ins)]
+    confirmed_succs: List[List[int]] = [[] for _ in range(n_ins)]
+    speculative_edges: List[Tuple[int, int]] = []
     barrier_idxs: List[int] = []
     indirect_jmp_idxs: List[int] = []
+    direct_branch_targets: List[int] = []
+
     for i, ins in enumerate(insns):
-        mnem, raw_code = ins[1].lower(), ins[3]
+        eff_raw = re.sub(r"^(?:notrack|bnd)\s+", "", ins[3].strip(), flags=re.I)
+        eff_mnem = eff_raw.split()[0].lower() if eff_raw else ins[1].lower()
         uncond_jmp = False
-        if mnem.startswith("j"):
-            mb = X86_BRANCH_TARGET_RE.match(raw_code)
+        if eff_mnem.startswith("j"):
+            mb = X86_BRANCH_TARGET_RE.match(eff_raw)
             if mb:
                 tgt_idx = addr_to_idx.get(int(mb.group(1), 16))
                 if tgt_idx is not None:
                     succs[i].append(tgt_idx)
                     preds[tgt_idx].append(i)
-                if mnem in ("jmp", "jmpq"):
+                    confirmed_succs[i].append(tgt_idx)
+                    if tgt_idx > 0 and tgt_idx not in direct_branch_targets:
+                        direct_branch_targets.append(tgt_idx)
+                if eff_mnem in ("jmp", "jmpq"):
                     uncond_jmp = True
-            elif mnem in ("jmp", "jmpq"):
+            elif eff_mnem in ("jmp", "jmpq"):
                 uncond_jmp = True
-                if "@plt" not in raw_code.lower():
+                if "@plt" not in eff_raw.lower():
                     indirect_jmp_idxs.append(i)
-        if mnem in ("ret", "retq", "ud2", "hlt") or uncond_jmp:
+        if eff_mnem in ("ret", "retq", "ud2", "hlt") or uncond_jmp:
             barrier_idxs.append(i)
         elif (i + 1) < n_ins:
             succs[i].append(i + 1)
             preds[i + 1].append(i)
+            confirmed_succs[i].append(i + 1)
 
     if indirect_jmp_idxs:
-        # R7-P1-02: Connect indirect jump-table dispatches to every post-barrier non-padding
-        # case leader, including shared case leaders that ALSO have a direct branch predecessor!
-        indirect_leaders: List[int] = []
-        for b in barrier_idxs:
-            k = b + 1
-            while k < n_ins and _is_x86_alignment_padding_insn(insns[k]):
-                k += 1
-            if k < n_ins and not _is_x86_alignment_padding_insn(insns[k]):
-                if k not in indirect_leaders:
-                    indirect_leaders.append(k)
-        for u in indirect_jmp_idxs:
-            for k in indirect_leaders:
-                if k != u and k not in succs[u]:
-                    succs[u].append(k)
-                    preds[k].append(u)
+        if exact_indirect_addrs is not None:
+            exact_leaders = sorted(
+                addr_to_idx[a] for a in exact_indirect_addrs if a in addr_to_idx
+            )
+            for u in indirect_jmp_idxs:
+                for k in exact_leaders:
+                    if k != u and k not in succs[u]:
+                        succs[u].append(k)
+                        preds[k].append(u)
+                        confirmed_succs[u].append(k)
+        else:
+            # Heuristic fallback for raw disassembly text without ELF relocations:
+            # include both post-barrier leaders and intra-function direct branch targets (R8-P1-03),
+            # while marking these edges speculative so they never erase direct-path aliases (R8-P1-02)!
+            indirect_leaders: List[int] = []
+            for b in barrier_idxs:
+                k = b + 1
+                while k < n_ins and _is_x86_alignment_padding_insn(insns[k]):
+                    k += 1
+                if k < n_ins and not _is_x86_alignment_padding_insn(insns[k]):
+                    if k not in indirect_leaders:
+                        indirect_leaders.append(k)
+            for dt in direct_branch_targets:
+                if not _is_x86_alignment_padding_insn(insns[dt]) and dt not in indirect_leaders:
+                    indirect_leaders.append(dt)
+            for u in indirect_jmp_idxs:
+                for k in indirect_leaders:
+                    if k != u and k not in succs[u]:
+                        succs[u].append(k)
+                        preds[k].append(u)
+                        speculative_edges.append((u, k))
 
+    return succs, preds, confirmed_succs, speculative_edges
+
+
+def _build_x86_cfg(
+    insns: Sequence[Tuple[int, str, str, str, str, str]],
+    exact_indirect_addrs: Optional[Set[int]] = None,
+) -> Tuple[List[List[int]], List[List[int]]]:
+    succs, preds, _csuccs, _spec = _build_x86_cfg_with_speculative(insns, exact_indirect_addrs)
     return succs, preds
 
 
 def _compute_x86_stack_alias_at_insns(
     insns: Sequence[Tuple[int, str, str, str, str, str]],
     has_rbp_frame: bool,
+    exact_indirect_addrs: Optional[Set[int]] = None,
 ) -> List[Dict[str, Tuple[str, int]]]:
     """CFG-aware monotone dataflow tracker for fixed-offset stack-derived GPR aliases (%rsp/%rbp -> %rN)."""
     n_ins = len(insns)
     if n_ins == 0:
         return []
-    succs, _preds = _build_x86_cfg(insns)
+    _succs, _preds, confirmed_succs, speculative_edges = _build_x86_cfg_with_speculative(
+        insns, exact_indirect_addrs
+    )
 
-    # R4-P1-02: Seed strictly from function entry (idx 0) so unreachable alignment padding
-    # following an unconditional jmp never participates in loop-header alias merges!
+    # Seed strictly from function entry (idx 0) with canonical entry-RSP origin `("cfa", 0)`.
     in_maps: List[Optional[Dict[str, Tuple[str, int]]]] = [None] * n_ins
-    in_maps[0] = {}
+    in_maps[0] = {"%rsp": ("cfa", 0)}
     worklist: List[int] = [0]
 
-    while worklist:
-        u = worklist.pop()
-        cur_in = in_maps[u]
-        if cur_in is None:
-            continue
-        cur_out = _step_x86_stack_alias_insn(cur_in, insns[u], has_rbp_frame)
-        for v in succs[u]:
-            prev_v = in_maps[v]
-            if prev_v is None:
-                in_maps[v] = dict(cur_out)
-                worklist.append(v)
-            else:
-                merged = {k: val for k, val in prev_v.items() if cur_out.get(k) == val}
-                if merged != prev_v:
-                    in_maps[v] = merged
+    def _drain_confirmed() -> None:
+        while worklist:
+            u = worklist.pop()
+            cur_in = in_maps[u]
+            if cur_in is None:
+                continue
+            cur_out = _step_x86_stack_alias_insn(cur_in, insns[u], has_rbp_frame)
+            for v in confirmed_succs[u]:
+                prev_v = in_maps[v]
+                if prev_v is None:
+                    in_maps[v] = dict(cur_out)
                     worklist.append(v)
+                else:
+                    merged = {k: val for k, val in prev_v.items() if cur_out.get(k) == val}
+                    if merged != prev_v:
+                        in_maps[v] = merged
+                        worklist.append(v)
+
+    _drain_confirmed()
+    if speculative_edges:
+        # Seed switch-only leaders that were unreachable via direct edges alone without
+        # erasing aliases on blocks already reached along confirmed direct paths (R8-P1-02).
+        progressed = True
+        while progressed:
+            progressed = False
+            for u, v in sorted(speculative_edges, key=lambda uv: uv[1]):
+                u_in = in_maps[u]
+                if u_in is not None and in_maps[v] is None:
+                    in_maps[v] = dict(_step_x86_stack_alias_insn(u_in, insns[u], has_rbp_frame))
+                    worklist.append(v)
+                    _drain_confirmed()
+                    progressed = True
+                    break
 
     return [dict(m) if m is not None else {} for m in in_maps]
 
 
 def _find_natural_loops(
-    insns: Sequence[Tuple[int, str, str, str, str, str]]
+    insns: Sequence[Tuple[int, str, str, str, str, str]],
+    exact_indirect_addrs: Optional[Set[int]] = None,
 ) -> List[FrozenSet[int]]:
     """Construct exact intra-function CFG natural-loop instruction-index sets
     L(h, t) = {v in B(h, t) : h ->* v inside B(h, t)} over the shared indirect-target-aware
-    CFG (R6-P1-02), excluding one-shot prologues and ret/exit epilogues."""
+    CFG (R6-P1-02..R8-P1-03), excluding one-shot prologues and ret/exit epilogues."""
     n_ins = len(insns)
     if n_ins == 0:
         return []
-    succs, preds = _build_x86_cfg(insns)
+    succs, preds = _build_x86_cfg(insns, exact_indirect_addrs)
     back_edges_set: Set[Tuple[int, int]] = set()
     for u in range(n_ins):
         for v in succs[u]:
@@ -792,13 +1053,15 @@ def _find_natural_loops(
 
 def _collect_x86_loop_called_intra_tu_fns(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
+    jtab_targets_by_fn_idx: Optional[Dict[int, Set[int]]] = None,
 ) -> Set[str]:
     """Return transitive closure of intra-TU functions called inside any natural loop."""
     fn_map = {fn: insns for fn, insns in func_insns}
     seed_callees: Set[str] = set()
     all_calls_by_fn: Dict[str, Set[str]] = {fn: set() for fn, _ in func_insns}
-    for fn, insns in func_insns:
-        loops = _find_natural_loops(insns)
+    for fi, (fn, insns) in enumerate(func_insns):
+        exact_ind = jtab_targets_by_fn_idx.get(fi) if jtab_targets_by_fn_idx is not None else None
+        loops = _find_natural_loops(insns, exact_ind)
         in_loop_idxs: Set[int] = set().union(*loops) if loops else set()
         for idx, ins in enumerate(insns):
             mc = X86_CALL_TARGET_RE.match(ins[3])
@@ -824,20 +1087,22 @@ def _collect_x86_loop_called_intra_tu_fns(
 
 def scan_avx512_hot_loop_zmm_spills(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
+    jtab_targets_by_fn_idx: Optional[Dict[int, Set[int]]] = None,
 ) -> List[Tuple[str, str]]:
     """Detect 64-byte %zmm stack spills/reloads (%rsp/%rbp and stack-derived GPR aliases)
     across ALL loop nesting levels AND transitive intra-TU loop-called helpers."""
     spills: List[Tuple[str, str]] = []
-    loop_callees = _collect_x86_loop_called_intra_tu_fns(func_insns)
-    for fn_name, insns in func_insns:
+    loop_callees = _collect_x86_loop_called_intra_tu_fns(func_insns, jtab_targets_by_fn_idx)
+    for fi, (fn_name, insns) in enumerate(func_insns):
         if not insns:
             continue
         has_rbp_frame = any(
             bool(re.match(r"^(?:movq?\s+%rsp\s*,\s*%rbp|leaq?\s+[^,]*\(%rsp\)[^,]*,\s*%rbp)$", ins[2]))
             for ins in insns[:24]
         )
-        aliases_at = _compute_x86_stack_alias_at_insns(insns, has_rbp_frame)
-        natural_loops = _find_natural_loops(insns)
+        exact_ind = jtab_targets_by_fn_idx.get(fi) if jtab_targets_by_fn_idx is not None else None
+        aliases_at = _compute_x86_stack_alias_at_insns(insns, has_rbp_frame, exact_ind)
+        natural_loops = _find_natural_loops(insns, exact_ind)
         is_loop_callee = fn_name in loop_callees
         if not natural_loops and not is_loop_callee:
             continue
@@ -914,21 +1179,23 @@ YMM_MOVE_MNEM_RE = re.compile(r"^vmov(?:dqa|dqu|ap[sd]|up[sd]|ntdq[a]?)$")
 
 def scan_avx2_hot_loop_ymm_spills(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
+    jtab_targets_by_fn_idx: Optional[Dict[int, Set[int]]] = None,
 ) -> List[Tuple[str, str]]:
     """Detect 32-byte %ymm allocator stack spills and folded reloads (%rsp/%rbp and stack-derived
     GPR aliases) across ALL functions, ALL natural loop levels, and ALL transitive intra-TU
     loop-called helpers in AVX2 / AVX2+GFNI TUs (distinguishing explicit GPR-filled/indexed C++ arrays)."""
     spills: List[Tuple[str, str]] = []
-    loop_callees = _collect_x86_loop_called_intra_tu_fns(func_insns)
-    for fn_name, insns in func_insns:
+    loop_callees = _collect_x86_loop_called_intra_tu_fns(func_insns, jtab_targets_by_fn_idx)
+    for fi, (fn_name, insns) in enumerate(func_insns):
         if not insns:
             continue
         has_rbp_frame = any(
             bool(re.match(r"^(?:movq?\s+%rsp\s*,\s*%rbp|leaq?\s+[^,]*\(%rsp\)[^,]*,\s*%rbp)$", ins[2]))
             for ins in insns[:24]
         )
-        aliases_at = _compute_x86_stack_alias_at_insns(insns, has_rbp_frame)
-        natural_loops = _find_natural_loops(insns)
+        exact_ind = jtab_targets_by_fn_idx.get(fi) if jtab_targets_by_fn_idx is not None else None
+        aliases_at = _compute_x86_stack_alias_at_insns(insns, has_rbp_frame, exact_ind)
+        natural_loops = _find_natural_loops(insns, exact_ind)
         is_loop_callee = fn_name in loop_callees
         if not natural_loops and not is_loop_callee:
             continue
@@ -1145,6 +1412,7 @@ def check_x86_tu_isa_rules(
     allow_fma: bool = False,
     allow_avx512_vnni: bool = False,
     check_zmm_spills: bool = True,
+    jtab_targets_by_fn_idx: Optional[Dict[int, Set[int]]] = None,
 ) -> List[str]:
     errors: List[str] = []
     if not mnemonics:
@@ -1173,10 +1441,10 @@ def check_x86_tu_isa_rules(
             if len(errors) >= 8:
                 break
         if check_zmm_spills and tier in ("AVX512", "AVX512_GFNI"):
-            for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parsed_funcs):
+            for fn_sp, ln_sp in scan_avx512_hot_loop_zmm_spills(parsed_funcs, jtab_targets_by_fn_idx):
                 errors.append(f"{label}: hot-loop ZMM stack spill in '{fn_sp}': '{ln_sp}'")
         if check_zmm_spills and tier in ("AVX2", "AVX2_GFNI"):
-            for fn_sp, ln_sp in scan_avx2_hot_loop_ymm_spills(parsed_funcs):
+            for fn_sp, ln_sp in scan_avx2_hot_loop_ymm_spills(parsed_funcs, jtab_targets_by_fn_idx):
                 errors.append(f"{label}: hot-loop AVX2 YMM stack spill in '{fn_sp}': '{ln_sp}'")
     else:
         for line in asm.splitlines():
@@ -2401,10 +2669,10 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     return len(got_syms), errors
 
 
-def parse_consumer_obj_nm_undef(nm_stdout: str) -> Tuple[Set[str], List[str]]:
+def parse_consumer_obj_nm_undef(nm_stdout: str, *, macho: bool = False) -> Tuple[Set[str], List[str]]:
     """Extract normalized strong-undefined ('U') ocelot* imports from `nm -u <consumer.o>`,
-    rejecting weak ('w'/'v') or malformed ocelot* references (R5-P2-02) while also handling
-    bare single-column Mach-O `nm -u` symbol lines (`_ocelot_*`, R7-P2-01)."""
+    rejecting weak ('w'/'v'), `@`-suffixed, or missing-underscore Mach-O ocelot* references
+    (R5-P2-02, R7-P2-01, R8-P2-01)."""
     strong_ocelot: Set[str] = set()
     bad_entries: List[str] = []
     for raw in nm_stdout.splitlines():
@@ -2412,30 +2680,36 @@ def parse_consumer_obj_nm_undef(nm_stdout: str) -> Tuple[Set[str], List[str]]:
         if not parts:
             continue
         if len(parts) == 1:
-            base = parts[0].split("@", 1)[0]
-            if base.startswith("_ocelot"):
-                base = base[1:]
-            if base.lower().startswith("ocelot"):
-                strong_ocelot.add(base)
+            # Bare 1-column `nm -u` output is Mach-O format: require canonical single leading `_` and zero `@`!
+            rname = parts[0]
+            if not rname.lstrip("_").lower().startswith("ocelot"):
+                continue
+            if not rname.startswith("_ocelot") or "@" in rname:
+                bad_entries.append(raw.strip())
+                continue
+            strong_ocelot.add(rname[1:])
             continue
         stype, rname = parts[-2], parts[-1]
-        base = rname.split("@", 1)[0]
-        if base.startswith("_ocelot"):
-            base = base[1:]
-        if not base.lower().startswith("ocelot"):
+        if not rname.lstrip("_").lower().startswith("ocelot"):
             continue
-        if stype != "U":
-            bad_entries.append(f"{stype} {rname}")
-            continue
-        strong_ocelot.add(base)
+        if macho:
+            if stype != "U" or not rname.startswith("_ocelot") or "@" in rname:
+                bad_entries.append(f"{stype} {rname}")
+                continue
+            strong_ocelot.add(rname[1:])
+        else:
+            if stype != "U" or not rname.lower().startswith("ocelot") or "@" in rname:
+                bad_entries.append(f"{stype} {rname}")
+                continue
+            strong_ocelot.add(rname)
     return strong_ocelot, bad_entries
 
 
 def parse_consumer_macho_nm_imports(nm_stdout: str) -> Tuple[Set[str], List[str]]:
-    """Parse Mach-O `nm -m` output (which retains `(undefined) external` vs `(undefined) weak external`
-    and local section definitions on both MH_OBJECT and MH_EXECUTE — R7-P2-01)."""
+    """Parse Mach-O `nm -m` output, requiring canonical single leading `_` underscore and
+    preserving the complete symbol spelling without stripping `@...` suffixes (R7-P2-01, R8-P2-01)."""
     if "(undefined)" not in nm_stdout and "(__" not in nm_stdout:
-        return parse_consumer_obj_nm_undef(nm_stdout)
+        return parse_consumer_obj_nm_undef(nm_stdout, macho=True)
     strong_ocelot: Set[str] = set()
     bad_entries: List[str] = []
     for raw in nm_stdout.splitlines():
@@ -2446,10 +2720,13 @@ def parse_consumer_macho_nm_imports(nm_stdout: str) -> Tuple[Set[str], List[str]
         parts = cleaned.split()
         if not parts:
             continue
-        rname = parts[-1].split("@", 1)[0]
-        base = rname[1:] if rname.startswith("_ocelot") else rname
-        if not base.lower().startswith("ocelot"):
+        rname = parts[-1]
+        if not rname.lstrip("_").lower().startswith("ocelot"):
             continue
+        if not rname.startswith("_ocelot") or "@" in rname:
+            bad_entries.append(raw.strip())
+            continue
+        base = rname[1:]
         if "(undefined)" in parts:
             meta = parts[:-1]
             if "weak" in meta or "external" not in meta:
@@ -2572,7 +2849,7 @@ def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
                 got_obj, bad_obj = parse_consumer_macho_nm_imports(r_mnm.stdout)
             else:
                 nm_out = subprocess.run([macho_nm_bin, str(obj_cands[0])], check=True, capture_output=True, text=True).stdout
-                got_obj, bad_obj = parse_consumer_obj_nm_undef(nm_out)
+                got_obj, bad_obj = parse_consumer_obj_nm_undef(nm_out, macho=True)
             if bad_obj:
                 errs.append(f"{obj_cands[0]}: forbidden weak/non-standard ocelot imports: {bad_obj}")
             if got_obj != exp_set:
@@ -2635,7 +2912,7 @@ def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
                     got_exe, bad_exe = parse_consumer_macho_nm_imports(r_enm.stdout)
                 else:
                     exe_nm = subprocess.run([macho_nm_bin, str(exe_path)], check=True, capture_output=True, text=True).stdout
-                    got_exe, bad_exe = parse_consumer_obj_nm_undef(exe_nm)
+                    got_exe, bad_exe = parse_consumer_obj_nm_undef(exe_nm, macho=True)
                 if bad_exe:
                     errs.append(f"{exe_path}: forbidden weak/non-standard Mach-O ocelot imports: {bad_exe}")
                 if got_exe != exp_set:
@@ -2732,7 +3009,9 @@ def audit_objects(
         objdump_x86 = pick_tool("objdump", "llvm-objdump-20", "llvm-objdump")
         dis_raw = subprocess.run([objdump_x86, "-d", "-C", str(obj)], check=True, capture_output=True, text=True).stdout
         mnemonics, asm, fn_mnemonics = parse_disassembly_text(dis_raw)
-        parsed_funcs = parse_x86_disassembly_funcs(dis_raw)
+        sec_funcs = parse_x86_disassembly_funcs_with_sections(dis_raw)
+        parsed_funcs = [(fn, ins) for _sec, fn, ins in sec_funcs]
+        jtab_by_fi = _extract_x86_elf_jtab_targets_by_fn_idx(obj, sec_funcs) if is_x86_64 else {}
         errors.extend(
             check_x86_tu_isa_rules(
                 str(obj),
@@ -2749,6 +3028,7 @@ def audit_objects(
                 allow_fma=("-mfma" in flags),
                 allow_avx512_vnni=("-mavx512vnni" in flags),
                 check_zmm_spills=(not is_o0_relaxed),
+                jtab_targets_by_fn_idx=jtab_by_fi,
             )
         )
     return len(objs), objs_by_tier, tier_flags, errors
@@ -2898,12 +3178,27 @@ def verify_linked_elf_arch(elf_path: Path, *, is_library: bool = False) -> Tuple
             return f"expected non-zero e_entry for linked ELF executable, got zero-entry shared object (e_type={e_type})", 0
         if e_type == 3 and e_phoff > 0 and e_phentsize >= 56 and e_phnum > 0:
             ph_types: Set[int] = set()
+            has_df_1_pie = False
             for pi in range(e_phnum):
                 poff = e_phoff + pi * e_phentsize
-                if poff + 4 <= len(raw):
+                if poff + 56 <= len(raw):
+                    p_type, _p_flags, p_offset, _p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = (
+                        struct.unpack_from("<IIQQQQQQ", raw, poff)
+                    )
+                    ph_types.add(p_type)
+                    if p_type == 2 and p_filesz >= 16 and p_offset + 16 <= len(raw):  # PT_DYNAMIC
+                        dyn_end = min(len(raw), p_offset + p_filesz)
+                        for doff in range(p_offset, dyn_end - 15, 16):
+                            d_tag, d_val = struct.unpack_from("<QQ", raw, doff)
+                            if d_tag == 0:  # DT_NULL
+                                break
+                            if d_tag == 0x6FFFFFFB and (d_val & 0x08000000) != 0:  # DT_FLAGS_1 & DF_1_PIE
+                                has_df_1_pie = True
+                                break
+                elif poff + 4 <= len(raw):
                     ph_types.add(struct.unpack_from("<I", raw, poff)[0])
-            if 2 in ph_types and 3 not in ph_types:
-                return "expected PT_INTERP in dynamically linked PIE ELF executable, got shared library ET_DYN", 0
+            if 2 in ph_types and 3 not in ph_types and not has_df_1_pie:
+                return "expected PT_INTERP or DF_1_PIE static-PIE flag in ET_DYN ELF executable, got shared library ET_DYN", 0
     return None, e_machine
 
 
@@ -3119,6 +3414,38 @@ def audit_arm64_disassembly_by_symbol_tier(
         )
         errors.extend(errs)
     return insn_count
+
+
+def _audit_linked_targets(
+    linked_targets: Sequence[Tuple[Path, bool]],
+    objs_by_tier: Dict[str, List[Path]],
+    tier_flags: Dict[str, Set[str]],
+    errs: List[str],
+) -> Tuple[int, int]:
+    """Audit linked ELF/Mach-O targets deduplicated strictly by `(resolved_path, is_so)` so
+    executable aliases to a shared library are never skipped after library auditing (R8-P2-03)."""
+    verified_linked = 0
+    verified_macho = 0
+    has_macho = any(is_arm64_macho(lp) for lp, _ in linked_targets if lp.is_file())
+    has_elf = any(not is_any_macho(lp) for lp, _ in linked_targets)
+    sym_to_tier_elf = build_symbol_tier_map(objs_by_tier, errs, macho=False) if has_elf else {}
+    sym_to_tier_macho = build_symbol_tier_map(objs_by_tier, errs, macho=True) if has_macho else {}
+    seen_lnk: Set[Tuple[Path, bool]] = set()
+    for lp, is_so in linked_targets:
+        lnk_key = (lp.resolve(), is_so)
+        if lnk_key in seen_lnk:
+            continue
+        seen_lnk.add(lnk_key)
+        if is_any_macho(lp):
+            if not is_arm64_macho(lp):
+                errs.append(f"{lp}: expected arm64 Mach-O (MH_EXECUTE/MH_DYLIB)")
+                continue
+            audit_linked_macho(lp, sym_to_tier_macho, errs, library=is_so)
+            verified_macho += 1
+            continue
+        audit_linked_elf(lp, sym_to_tier_elf, tier_flags, errs, is_library_so=is_so)
+        verified_linked += 1
+    return verified_linked, verified_macho
 
 
 def audit_linked_elf(
@@ -4156,6 +4483,22 @@ def run_selftest() -> None:
         for arr_sp, eb_sp in (("8b", 1), ("16b", 1), ("4h", 2), ("8h", 2), ("2s", 4), ("4s", 4), ("1d", 8), ("2d", 8)):
             tr_w = n_st * eb_sp
             adj_off = 0x100 - tr_w
+            ovl_off = adj_off + 1
+            add_w_adj = 0x9100026A | ((adj_off & 0xFFF) << 10)
+            add_w_ovl = 0x9100026A | ((ovl_off & 0xFFF) << 10)
+            q_bit = 1 if arr_sp in ("16b", "8h", "4s", "2d") else 0
+            r_bit = (n_st - 1) & 1
+            op3 = 6 if n_st in (1, 2) else 7
+            sz2 = {"b": 0, "h": 1, "s": 2, "d": 3}[arr_sp[-1]]
+            ld_w = (q_bit << 30) | (0b00110111 << 22) | (r_bit << 21) | (0x1F << 16) | (op3 << 13) | (sz2 << 10) | (10 << 5) | 4
+            expect(
+                ((add_w_adj >> 10) & 0xFFF) == adj_off and (add_w_adj & 0x3FF) == ((19 << 5) | 10),
+                f"R8-Nit-01: ADD encoding mismatch for {hex(adj_off)}: {add_w_adj:08x}",
+            )
+            expect(
+                ((ld_w >> 30) & 1) == q_bit and ((ld_w >> 21) & 1) == r_bit and ((ld_w >> 13) & 7) == op3 and ((ld_w >> 10) & 3) == sz2,
+                f"R8-Nit-01: LD{n_st}R.{arr_sp} encoding mismatch: {ld_w:08x}",
+            )
             elf_regs = ", ".join(f"v{4 + r}.{arr_sp}" for r in range(n_st))
             macho_regs = ", ".join(f"v{4 + r}" for r in range(n_st))
             for syn_tag, ld_line in (
@@ -4167,8 +4510,8 @@ def run_selftest() -> None:
                     "       0:\t910103f3\tadd\tx19, sp, #0x40\n"
                     "       4:\t3d800260\tstr\tq0, [x19]\n"
                     "       8:\t3d804261\tstr\tq1, [x19, #0x100]\n"
-                    f"       c:\t9100026a\tadd\tx10, x19, #{hex(adj_off)}\n"
-                    f"      10:\t4ddfc944\t{ld_line}\n"
+                    f"       c:\t{add_w_adj:08x}\tadd\tx10, x19, #{hex(adj_off)}\n"
+                    f"      10:\t{ld_w:08x}\t{ld_line}\n"
                     "      14:\t6e211c00\teor\tv0.16b, v0.16b, v1.16b\n"
                     "      18:\t3dc00262\tldr\tq2, [x19]\n"
                     "      1c:\t3dc04263\tldr\tq3, [x19, #0x100]\n"
@@ -4178,7 +4521,25 @@ def run_selftest() -> None:
                 sp32, _ = scan_arm64_stack_alias_q_spills(rep32_dis)
                 expect(
                     len(sp32) == 4,
-                    f"R7-P1-04 ({syn_tag} ld{n_st}r.{arr_sp} at {hex(adj_off)}, width={tr_w}): expected 4 spills, got {len(sp32)}",
+                    f"R7-P1-04/R8-Nit-01 ({syn_tag} ld{n_st}r.{arr_sp} at {hex(adj_off)}, width={tr_w}): expected 4 spills, got {len(sp32)}",
+                )
+                ovl32_dis = (
+                    f"0000000000000000 <ovl32_{syn_tag}_{n_st}_{arr_sp}>:\n"
+                    "       0:\t910103f3\tadd\tx19, sp, #0x40\n"
+                    "       4:\t3d800260\tstr\tq0, [x19]\n"
+                    "       8:\t3d804261\tstr\tq1, [x19, #0x100]\n"
+                    f"       c:\t{add_w_ovl:08x}\tadd\tx10, x19, #{hex(ovl_off)}\n"
+                    f"      10:\t{ld_w:08x}\t{ld_line}\n"
+                    "      14:\t6e211c00\teor\tv0.16b, v0.16b, v1.16b\n"
+                    "      18:\t3dc00262\tldr\tq2, [x19]\n"
+                    "      1c:\t3dc04263\tldr\tq3, [x19, #0x100]\n"
+                    f"      20:\t54ffff21\tb.ne\t4 <ovl32_{syn_tag}_{n_st}_{arr_sp}+0x4>\n"
+                    "      24:\td65f03c0\tret\n"
+                )
+                sp32_ovl, _ = scan_arm64_stack_alias_q_spills(ovl32_dis)
+                expect(
+                    len(sp32_ovl) == 2,
+                    f"R7-P1-04/R8-Nit-01 ({syn_tag} 1B-overlap ld{n_st}r.{arr_sp} at {hex(ovl_off)}): expected 2 spills, got {len(sp32_ovl)}",
                 )
 
     # 10q. R7-P1-05, R7-P2-01 & R7-P2-02: Mach-O import parsing (`nm -m` & 1-col `nm -u`), format-specific
@@ -4338,6 +4699,343 @@ def run_selftest() -> None:
                 f"R7-P1-05: host shell-substituted consumer executables not both rejected with {exp_host_diag!r}: {cons_errs}",
             )
 
+    # 10r. R8-P1-02..05: Speculative indirect dispatch preservation (`%r11` vs `%r10` control),
+    # shared fall-through `je` case leader after `incq %rcx` (with & without preceding jmp + assembled ELF .o),
+    # `%rsp` destinations in LEA/MOV (`leaq -32(%rsp),%rsp` & `movq %r11,%rsp`), and stable `"cfa"` frame
+    # origin across nested-loop `pushq %rdi`/`popq %rdi` and balanced `subq`/`addq`!
+    for disp_reg, lea_tbl_hex, jmp_tbl_hex in (
+        ("%r11", "4c 8d 1d 00 00 00 00", "41 ff 24 c3"),
+        ("%r10", "4c 8d 15 00 00 00 00", "41 ff 24 c2"),
+    ):
+        r8_p1_02_zmm = (
+            f"0000000000000000 <r8_p1_02_zmm_{disp_reg[1:]}>:\n"
+            "   0:\t85 ff                \ttest   %edi,%edi\n"
+            "   2:\t74 20                \tje     24 <r8_p1_02_zmm+0x24>\n"
+            "   4:\t4c 8d 5c 24 40       \tleaq   0x40(%rsp),%r11\n"
+            "   9:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
+            "   f:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  15:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
+            "  1b:\t48 ff c9             \tdecq   %rcx\n"
+            "  1e:\t75 e9                \tjne    9 <r8_p1_02_zmm+0x9>\n"
+            "  20:\tc3                   \tretq\n"
+            f"  24:\t{lea_tbl_hex} \tleaq   0x0(%rip),{disp_reg}\n"
+            f"  2b:\t{jmp_tbl_hex}          \tjmpq   *({disp_reg},%rax,8)\n"
+            "  2f:\t31 c0                \txorl   %eax,%eax\n"
+            "  31:\tc3                   \tretq\n"
+        )
+        r8_p1_02_ymm = (
+            f"0000000000000000 <r8_p1_02_ymm_{disp_reg[1:]}>:\n"
+            "   0:\t85 ff                \ttest   %edi,%edi\n"
+            "   2:\t74 1c                \tje     20 <r8_p1_02_ymm+0x20>\n"
+            "   4:\t4c 8d 5c 24 40       \tleaq   0x40(%rsp),%r11\n"
+            "   9:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
+            "   e:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  12:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
+            "  17:\t48 ff c9             \tdecq   %rcx\n"
+            "  1a:\t75 ed                \tjne    9 <r8_p1_02_ymm+0x9>\n"
+            "  1c:\tc3                   \tretq\n"
+            f"  20:\t{lea_tbl_hex} \tleaq   0x0(%rip),{disp_reg}\n"
+            f"  27:\t{jmp_tbl_hex}          \tjmpq   *({disp_reg},%rax,8)\n"
+            "  2b:\t31 c0                \txorl   %eax,%eax\n"
+            "  2d:\tc3                   \tretq\n"
+        )
+        expect(
+            len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r8_p1_02_zmm))) == 2,
+            f"R8-P1-02 (ZMM direct-loop %r11 with {disp_reg} dispatch): expected 2 spills",
+        )
+        expect(
+            len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r8_p1_02_ymm))) == 2,
+            f"R8-P1-02 (YMM direct-loop %r11 with {disp_reg} dispatch): expected 2 spills",
+        )
+
+    # R8-P1-03: Shared fall-through `je` target after `incq %rcx` (both without and with preceding jmp)
+    for has_pre_jmp, pre_jmp_z, case_addr_z, pre_jmp_y, case_addr_y in (
+        (False, "", "a", "", "a"),
+        (True, "   a:\teb 00                \tjmp    c <r8_p1_03_zmm+0xc>\n", "c",
+               "   a:\teb 00                \tjmp    c <r8_p1_03_ymm+0xc>\n", "c"),
+    ):
+        disp_z = "20" if not has_pre_jmp else "22"
+        disp_y = "1c" if not has_pre_jmp else "1e"
+        r8_p1_03_zmm = (
+            f"0000000000000000 <r8_p1_03_zmm_{int(has_pre_jmp)}>:\n"
+            "   0:\t4c 8d 5c 24 40       \tleaq   0x40(%rsp),%r11\n"
+            f"   5:\t74 03                \tje     {case_addr_z} <r8_p1_03_zmm+0x{case_addr_z}>\n"
+            "   7:\t48 ff c1             \tincq   %rcx\n"
+            f"{pre_jmp_z}"
+            f"   {case_addr_z}:\t62 d1 fe 48 7f 03    \tvmovdqu64 %zmm0,(%r11)\n"
+            "  10:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  16:\t62 d1 fe 48 6f 0b    \tvmovdqu64 (%r11),%zmm1\n"
+            f"  1c:\teb 02                \tjmp    {disp_z} <r8_p1_03_zmm+0x{disp_z}>\n"
+            f"  {disp_z}:\t41 ff 24 c0          \tjmpq   *(%r8,%rax,8)\n"
+            "  26:\tc3                   \tretq\n"
+        )
+        r8_p1_03_ymm = (
+            f"0000000000000000 <r8_p1_03_ymm_{int(has_pre_jmp)}>:\n"
+            "   0:\t4c 8d 5c 24 40       \tleaq   0x40(%rsp),%r11\n"
+            f"   5:\t74 03                \tje     {case_addr_y} <r8_p1_03_ymm+0x{case_addr_y}>\n"
+            "   7:\t48 ff c1             \tincq   %rcx\n"
+            f"{pre_jmp_y}"
+            f"   {case_addr_y}:\tc4 c1 7e 7f 03       \tvmovdqu %ymm0,(%r11)\n"
+            "   f:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  13:\tc4 c1 7e 6f 0b       \tvmovdqu (%r11),%ymm1\n"
+            f"  18:\teb 02                \tjmp    {disp_y} <r8_p1_03_ymm+0x{disp_y}>\n"
+            f"  {disp_y}:\t41 ff 24 c0          \tjmpq   *(%r8,%rax,8)\n"
+            "  22:\tc3                   \tretq\n"
+        )
+        expect(
+            len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r8_p1_03_zmm))) == 2,
+            f"R8-P1-03 (ZMM fall-through je case, pre_jmp={has_pre_jmp}): expected 2 spills",
+        )
+        expect(
+            len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r8_p1_03_ymm))) == 2,
+            f"R8-P1-03 (YMM fall-through je case, pre_jmp={has_pre_jmp}): expected 2 spills",
+        )
+
+    # Also test real assembled ELF64 `.o` probes for R8-P1-02 & R8-P1-03 (including pure relocation-only fall-through) when clang/gcc exists!
+    asm_cc = shutil.which("clang-20") or shutil.which("clang") or shutil.which("gcc-13") or shutil.which("gcc")
+    if asm_cc:
+        with tempfile.TemporaryDirectory() as td_x86_probes:
+            txp = Path(td_x86_probes)
+            for tier_tag, tu_nm, vec_reg, vmov_op, vxor_op in (
+                ("ymm", "probe_avx2.cpp.o", "%ymm", "vmovdqu", "vpxor"),
+                ("zmm", "probe_avx512.cpp.o", "%zmm", "vmovdqu64", "vpxord"),
+            ):
+                # Assembled R8-P1-02 ELF .o (table excludes direct loop, %r11 used for both stack alias and jump-table base)
+                s_p102 = txp / f"p102_{tier_tag}.s"
+                o_p102 = txp / f"p102_{tu_nm}"
+                s_p102.write_text(
+                    ".text\n.globl probe_p102\n.type probe_p102,@function\nprobe_p102:\n"
+                    "  testl %edi, %edi\n  je .Lsw\n"
+                    "  leaq 64(%rsp), %r11\n"
+                    ".Llp:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r11)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r11), {vec_reg}1\n"
+                    "  decq %rcx\n  jne .Llp\n  retq\n"
+                    ".Lsw:\n"
+                    "  leaq .Ljtab(%rip), %r11\n"
+                    "  movslq (%r11,%rax,4), %rax\n"
+                    "  addq %r11, %rax\n"
+                    "  jmpq *%rax\n"
+                    ".Lc0:\n  xorl %eax, %eax\n  retq\n"
+                    ".Lc1:\n  movl $1, %eax\n  retq\n"
+                    ".section .rodata\n.p2align 2\n.Ljtab:\n"
+                    "  .long .Lc0 - .Ljtab\n  .long .Lc1 - .Ljtab\n"
+                )
+                subprocess.run([asm_cc, "-c", str(s_p102), "-o", str(o_p102)], check=True)
+                (txp / f"p102_{tu_nm}.su").write_text("probe.s:1:1:probe_p102\t128\tstatic\n")
+                _, _, _, e_p102 = audit_objects(txp, [o_p102], {o_p102.resolve(): {"-mavx2", "-mavx512f", "-mavx512bw", "-mavx512vl"}})
+                spill_e102 = [e for e in e_p102 if "stack spill" in e]
+                expect(len(spill_e102) == 2, f"R8-P1-02 assembled ELF ({tier_tag}): expected 2 spills, got {e_p102}")
+
+                # Assembled R8-P1-03 ELF .o (shared fall-through case after incq %rcx referenced by .rodata jump table)
+                s_p103 = txp / f"p103_{tier_tag}.s"
+                o_p103 = txp / f"p103_{tu_nm}"
+                s_p103.write_text(
+                    ".text\n.globl probe_p103\n.type probe_p103,@function\nprobe_p103:\n"
+                    "  leaq 64(%rsp), %r12\n"
+                    "  testl %edi, %edi\n  je .Lcase_ft\n"
+                    ".Lcase0:\n  incq %rcx\n"
+                    ".Lcase_ft:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  jmp .Ldisp\n"
+                    ".Lexit:\n  retq\n"
+                    ".Ldisp:\n"
+                    "  cmpl $1, %eax\n  ja .Lexit\n"
+                    "  leaq .Ljtab103(%rip), %r11\n"
+                    "  movslq (%r11,%rax,4), %rdx\n"
+                    "  addq %r11, %rdx\n"
+                    "  jmpq *%rdx\n"
+                    ".section .rodata\n.p2align 2\n.Ljtab103:\n"
+                    "  .long .Lcase0 - .Ljtab103\n  .long .Lcase_ft - .Ljtab103\n"
+                )
+                subprocess.run([asm_cc, "-c", str(s_p103), "-o", str(o_p103)], check=True)
+                (txp / f"p103_{tu_nm}.su").write_text("probe.s:1:1:probe_p103\t128\tstatic\n")
+                _, _, _, e_p103 = audit_objects(txp, [o_p103], {o_p103.resolve(): {"-mavx2", "-mavx512f", "-mavx512bw", "-mavx512vl"}})
+                spill_e103 = [e for e in e_p103 if "stack spill" in e]
+                expect(len(spill_e103) == 2, f"R8-P1-03 assembled PIC ELF ({tier_tag}): expected 2 spills, got {e_p103}")
+
+                # Non-PIC `.quad` + `-ffunction-sections` `.text.probe_p103_abs` variant
+                s_p103_abs = txp / f"p103_abs_{tier_tag}.s"
+                o_p103_abs = txp / f"p103_abs_{tu_nm}"
+                s_p103_abs.write_text(
+                    '.section .text.probe_p103_abs,"ax",@progbits\n'
+                    ".globl probe_p103_abs\n.type probe_p103_abs,@function\nprobe_p103_abs:\n"
+                    "  leaq 64(%rsp), %r12\n"
+                    "  testl %edi, %edi\n  je .Lcase_ft2\n"
+                    ".Lcase0_2:\n  incq %rcx\n"
+                    ".Lcase_ft2:\n"
+                    f"  {vmov_op} {vec_reg}0, (%r12)\n"
+                    f"  {vxor_op} {vec_reg}1, {vec_reg}0, {vec_reg}0\n"
+                    f"  {vmov_op} (%r12), {vec_reg}1\n"
+                    "  jmp .Ldisp2\n"
+                    ".Lexit2:\n  retq\n"
+                    ".Ldisp2:\n"
+                    "  cmpl $1, %eax\n  ja .Lexit2\n"
+                    "  jmpq *.Ljtab103_abs(,%rax,8)\n"
+                    '.section .rodata.jtab103_abs,"a",@progbits\n.p2align 3\n.Ljtab103_abs:\n'
+                    "  .quad .Lcase0_2\n  .quad .Lcase_ft2\n"
+                )
+                subprocess.run([asm_cc, "-c", str(s_p103_abs), "-o", str(o_p103_abs)], check=True)
+                (txp / f"p103_abs_{tu_nm}.su").write_text("probe.s:1:1:probe_p103_abs\t128\tstatic\n")
+                _, _, _, e_p103_abs = audit_objects(txp, [o_p103_abs], {o_p103_abs.resolve(): {"-mavx2", "-mavx512f", "-mavx512bw", "-mavx512vl"}})
+                spill_e103_abs = [e for e in e_p103_abs if "stack spill" in e]
+                expect(len(spill_e103_abs) == 2, f"R8-P1-03 assembled non-PIC ffunction-sections ELF ({tier_tag}): expected 2 spills, got {e_p103_abs}")
+
+    # R8-P1-04: `%rsp` destinations in LEA and MOV matchers (`%rbp -> leaq -32(%rsp),%rsp -> %r12`,
+    # already-established `%r12`, `movq %r11,%rsp`, and `subq` control) -> 2/2 YMM & 2/2 ZMM!
+    for sp_adj_tag, prologue_asm in (
+        ("lea_chain", "   0:\t48 8d 6c 24 10       \tleaq   0x10(%rsp),%rbp\n   5:\t48 8d 64 24 e0       \tleaq   -0x20(%rsp),%rsp\n   a:\t4c 8d 65 10          \tleaq   0x10(%rbp),%r12\n"),
+        ("pre_r12_lea_rsp", "   0:\t4c 8d 64 24 20       \tleaq   0x20(%rsp),%r12\n   5:\t48 8d 64 24 e0       \tleaq   -0x20(%rsp),%rsp\n"),
+        ("mov_rsp", "   0:\t4c 8d 64 24 20       \tleaq   0x20(%rsp),%r12\n   5:\t4c 8d 5c 24 e0       \tleaq   -0x20(%rsp),%r11\n   a:\t4c 89 dc             \tmovq   %r11,%rsp\n"),
+        ("sub_ctrl", "   0:\t48 8d 6c 24 10       \tleaq   0x10(%rsp),%rbp\n   5:\t48 83 ec 20          \tsubq   $0x20,%rsp\n   a:\t4c 8d 65 10          \tleaq   0x10(%rbp),%r12\n"),
+    ):
+        r8_p1_04_z = (
+            f"0000000000000000 <r8_p1_04_z_{sp_adj_tag}>:\n"
+            f"{prologue_asm}"
+            "  10:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+            "  17:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  1d:\t62 f1 fe 48 6f 4c 24 01 \tvmovdqu64 0x40(%rsp),%zmm1\n"
+            "  25:\t48 ff c9             \tdecq   %rcx\n"
+            "  28:\t75 e6                \tjne    10 <r8_p1_04_z+0x10>\n"
+            "  2a:\tc3                   \tretq\n"
+        )
+        r8_p1_04_y = (
+            f"0000000000000000 <r8_p1_04_y_{sp_adj_tag}>:\n"
+            f"{prologue_asm}"
+            "  10:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+            "  16:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "  1a:\tc5 fe 6f 4c 24 40    \tvmovdqu 0x40(%rsp),%ymm1\n"
+            "  20:\t48 ff c9             \tdecq   %rcx\n"
+            "  23:\t75 eb                \tjne    10 <r8_p1_04_y+0x10>\n"
+            "  25:\tc3                   \tretq\n"
+        )
+        expect(
+            len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r8_p1_04_z))) == 2,
+            f"R8-P1-04 (ZMM {sp_adj_tag}): expected 2 spills",
+        )
+        expect(
+            len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r8_p1_04_y))) == 2,
+            f"R8-P1-04 (YMM {sp_adj_tag}): expected 2 spills",
+        )
+
+    # R8-P1-05: Stable `"cfa"` frame origin across nested-loop `pushq %rdi`/`popq %rdi` AND balanced `subq`/`addq`!
+    for bal_tag, pre_sp_ins, post_sp_ins in (
+        ("push_pop", "  1c:\t57                   \tpushq  %rdi\n", "  25:\t5f                   \tpopq   %rdi\n"),
+        ("sub_add", "  1c:\t48 83 ec 20          \tsubq   $0x20,%rsp\n", "  25:\t48 83 c4 20          \taddq   $0x20,%rsp\n"),
+    ):
+        r8_p1_05_z = (
+            f"0000000000000000 <r8_p1_05_z_{bal_tag}>:\n"
+            "   0:\t4c 8d 64 24 40       \tleaq   0x40(%rsp),%r12\n"
+            "   5:\t62 d1 fe 48 7f 04 24 \tvmovdqu64 %zmm0,(%r12)\n"
+            "   c:\t62 f1 7d 48 ef c1    \tvpxord %zmm1,%zmm0,%zmm0\n"
+            "  12:\t48 ff c8             \tdecq   %rax\n"
+            "  15:\t75 f5                \tjne    c <r8_p1_05_z+0xc>\n"
+            f"{pre_sp_ins}"
+            "  1e:\t62 d1 fe 48 6f 0c 24 \tvmovdqu64 (%r12),%zmm1\n"
+            f"{post_sp_ins}"
+            "  29:\t48 ff c9             \tdecq   %rcx\n"
+            "  2c:\t75 d7                \tjne    5 <r8_p1_05_z+0x5>\n"
+            "  2e:\tc3                   \tretq\n"
+        )
+        r8_p1_05_y = (
+            f"0000000000000000 <r8_p1_05_y_{bal_tag}>:\n"
+            "   0:\t4c 8d 64 24 40       \tleaq   0x40(%rsp),%r12\n"
+            "   5:\tc4 c1 7e 7f 04 24    \tvmovdqu %ymm0,(%r12)\n"
+            "   b:\tc5 fd ef c1          \tvpxor  %ymm1,%ymm0,%ymm0\n"
+            "   f:\t48 ff c8             \tdecq   %rax\n"
+            "  12:\t75 f7                \tjne    b <r8_p1_05_y+0xb>\n"
+            f"{pre_sp_ins}"
+            "  1e:\tc4 c1 7e 6f 0c 24    \tvmovdqu (%r12),%ymm1\n"
+            f"{post_sp_ins}"
+            "  29:\t48 ff c9             \tdecq   %rcx\n"
+            "  2c:\t75 d7                \tjne    5 <r8_p1_05_y+0x5>\n"
+            "  2e:\tc3                   \tretq\n"
+        )
+        expect(
+            len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r8_p1_05_z))) == 2,
+            f"R8-P1-05 (ZMM nested-loop {bal_tag}): expected 2 spills",
+        )
+        expect(
+            len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(r8_p1_05_y))) == 2,
+            f"R8-P1-05 (YMM nested-loop {bal_tag}): expected 2 spills",
+        )
+
+    # 10s. R8-P2-01..03: Mach-O canonical underscore & `@alt` rejection, static PIE (`DF_1_PIE`) recognition,
+    # and `(resolved_path, is_so)` deduplication when `test_scalar_core` aliases `libocelot.so`!
+    for exp_syms in (FROZEN_OCELOT_1_0_EXPORTS, FROZEN_ALL_OCELOT_EXPORTS):
+        s_rest = [s for s in sorted(exp_syms) if s != "ocelot_api_version"]
+        for bad_rep in ("ocelot_api_version", "_ocelot_api_version@alt"):
+            bare_mut = "\n".join([f"_{s}" for s in s_rest] + [bad_rep]) + "\n"
+            got_bm, bad_bm = parse_consumer_obj_nm_undef(bare_mut)
+            expect(
+                bool(bad_bm) and got_bm != exp_syms,
+                f"R8-P2-01: bare Mach-O nm -u failed to reject {bad_rep!r} on {len(exp_syms)}-sym set",
+            )
+            two_col_mut = "\n".join([f"                 U _{s}" for s in s_rest] + [f"                 U {bad_rep}"]) + "\n"
+            got_2m, bad_2m = parse_consumer_obj_nm_undef(two_col_mut, macho=True)
+            expect(
+                bool(bad_2m) and got_2m != exp_syms,
+                f"R8-P2-01: 2-col Mach-O nm failed to reject {bad_rep!r} on {len(exp_syms)}-sym set",
+            )
+            for suffix in ("", " (from libocelot)"):
+                mm_mut = (
+                    "\n".join(f"                 (undefined) external _{s}{suffix}" for s in s_rest)
+                    + f"\n                 (undefined) external {bad_rep}{suffix}\n"
+                )
+                got_mm, bad_mm = parse_consumer_macho_nm_imports(mm_mut)
+                expect(
+                    bool(bad_mm) and got_mm != exp_syms,
+                    f"R8-P2-01: Mach-O nm -m{suffix} failed to reject {bad_rep!r} on {len(exp_syms)}-sym set",
+                )
+
+    with tempfile.TemporaryDirectory() as td_r8_elf:
+        tr8 = Path(td_r8_elf)
+        elf_id = b"\x7fELF\x02\x01\x01" + (b"\x00" * 9)
+        dyn_payload = struct.pack("<QQQQ", 0x6FFFFFFB, 0x08000000, 0, 0)  # DT_FLAGS_1=DF_1_PIE, DT_NULL
+        ph_dyn_pie = struct.pack("<IIQQQQQQ", 2, 6, 120, 0x4000, 0x4000, len(dyn_payload), len(dyn_payload), 8)
+        static_pie_p = tr8 / "static_pie_exe"
+        static_pie_p.write_bytes(
+            elf_id + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0x23E0, 64, 0, 0, 64, 56, 1, 64, 0, 0) + ph_dyn_pie + dyn_payload
+        )
+        err_spie, mach_spie = verify_linked_elf_arch(static_pie_p, is_library=False)
+        expect(err_spie is None and mach_spie == 62, f"R8-P2-02: static PIE rejected: {err_spie}")
+
+        dyn_non_pie = struct.pack("<QQQQ", 0x6FFFFFFB, 0x0, 0, 0)  # DT_FLAGS_1 without DF_1_PIE
+        ph_dyn_so = struct.pack("<IIQQQQQQ", 2, 6, 120, 0x4000, 0x4000, len(dyn_non_pie), len(dyn_non_pie), 8)
+        fake_nonzero_so = tr8 / "libocelot.so"
+        fake_nonzero_so.write_bytes(
+            elf_id + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0x23E0, 64, 0, 0, 64, 56, 1, 64, 0, 0) + ph_dyn_so + dyn_non_pie
+        )
+        err_fnz_so, _ = verify_linked_elf_arch(fake_nonzero_so, is_library=False)
+        expect(err_fnz_so is not None, "R8-P2-02: non-PIE shared object with non-zero e_entry accepted as executable")
+
+        ldcfg = Path("/sbin/ldconfig.real")
+        if ldcfg.is_file() and ldcfg.read_bytes()[:5] == b"\x7fELF\x02":
+            err_ldcfg, _ = verify_linked_elf_arch(ldcfg, is_library=False)
+            expect(err_ldcfg is None, f"R8-P2-02: host /sbin/ldconfig.real rejected: {err_ldcfg}")
+
+        # R8-P2-03: With libocelot.so (`is_so=True`) queued BEFORE `test_scalar_core` symlink (`is_so=False`)
+        # resolving to `libocelot.so`, `(resolved_path, is_so)` deduplication MUST still validate & reject `test_scalar_core`!
+        if asm_cc:
+            real_so_c = tr8 / "stub_so.c"
+            real_so_o = tr8 / "stub_so.c.o"
+            real_so_p = tr8 / "libocelot_real.so"
+            real_so_c.write_text("int ocelot_api_version(void) { return 2; }\n")
+            subprocess.run([asm_cc, "-O2", "-fPIC", "-mno-mmx", "-mno-sse", "-mno-sse2", "-c", str(real_so_c), "-o", str(real_so_o)], check=True)
+            subprocess.run([asm_cc, "-shared", str(real_so_o), "-o", str(real_so_p)], check=True)
+            alias_exe = tr8 / "test_scalar_core"
+            alias_exe.symlink_to(real_so_p)
+            dedup_errs: List[str] = []
+            _audit_linked_targets([(real_so_p, True), (alias_exe, False)], {"BASELINE": [real_so_o]}, {}, dedup_errs)
+            expect(
+                any("test_scalar_core:" in e and ("shared library ET_DYN" in e or "zero-entry" in e) for e in dedup_errs)
+                and not any("libocelot_real.so:" in e for e in dedup_errs),
+                f"R8-P2-03: _audit_linked_targets failed to validate library=OK + symlinked executable=REJECT: {dedup_errs}",
+            )
+
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))
 
@@ -4484,25 +5182,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not linked_targets:
             errs.append("--check-linked-elfs specified, but 0 linked ELF/Mach-O binaries were discovered")
         else:
-            has_macho = any(is_arm64_macho(lp) for lp, _ in linked_targets if lp.is_file())
-            has_elf = any(not is_any_macho(lp) for lp, _ in linked_targets)
-            sym_to_tier_elf = build_symbol_tier_map(objs_by_tier, errs, macho=False) if has_elf else {}
-            sym_to_tier_macho = build_symbol_tier_map(objs_by_tier, errs, macho=True) if has_macho else {}
-            seen_lnk: Set[Path] = set()
-            for lp, is_so in linked_targets:
-                rlp = lp.resolve()
-                if rlp in seen_lnk:
-                    continue
-                seen_lnk.add(rlp)
-                if is_any_macho(lp):
-                    if not is_arm64_macho(lp):
-                        errs.append(f"{lp}: expected arm64 Mach-O (MH_EXECUTE/MH_DYLIB)")
-                        continue
-                    audit_linked_macho(lp, sym_to_tier_macho, errs, library=is_so)
-                    verified_macho += 1
-                    continue
-                audit_linked_elf(lp, sym_to_tier_elf, tier_flags, errs, is_library_so=is_so)
-                verified_linked += 1
+            v_elf, v_macho = _audit_linked_targets(linked_targets, objs_by_tier, tier_flags, errs)
+            verified_linked += v_elf
+            verified_macho += v_macho
 
     for arm_obj in args.arm64_obj:
         n_objs += 1
