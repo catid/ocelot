@@ -505,6 +505,13 @@ static int test_ocelot_sync_c99_abi(void) {
                           bad_sprog.remote_count == 999u && bad_sprog.local_count == 888u);
                 }
             }
+            /* R4-P1-3: Assert diff_view & extract_diff immutability immediately after non-identical corrupt poll BEFORE reset! */
+            CHECK(ocelot_sync_decoder_diff_view(dec1, &sview_guard) == OCELOT_BAD_STATE);
+            CHECK(memcmp(&sview_guard, &sview_snap, sizeof(sview_guard)) == 0);
+            CHECK(ocelot_sync_decoder_extract_diff(dec1, sguard_rem, 4u, sguard_loc, 4u, &srn, &sln) == OCELOT_BAD_STATE);
+            CHECK(memcmp(sguard_rem, ssnap_rem, sizeof(sguard_rem)) == 0);
+            CHECK(memcmp(sguard_loc, ssnap_loc, sizeof(sguard_loc)) == 0);
+            CHECK(srn == 55u && sln == 66u);
             /* Also exercise terminal OCELOT_CORRUPT poll directly on an identical-sets sync decoder with flipped VTC */
             {
                 uint8_t rem_sorted[20u * 32u];

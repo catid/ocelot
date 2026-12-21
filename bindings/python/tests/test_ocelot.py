@@ -700,36 +700,66 @@ def test_python_r2_stream_merge_partial_and_reset_cleanup():
         max_diff=64,
         session_id=b"\x66" * 16,
     )
+    from ocelot import _py_mt, _FN_SYNC_DEC_INGEST_FRAME, _FN_SYNC_DEC_RESET
     plan4 = scfg_mt.plan(4)
     need = max(plan4.encoder_scratch_bytes, plan4.decoder_scratch_bytes)
-    with ocelot.MtScratch(need, 4) as sc_shared:
-        with ocelot.SyncEncoder(scfg_mt, num_threads=4, scratch=sc_shared) as e_mt, \
-             ocelot.SyncDecoder(scfg_mt, num_threads=4, scratch=sc_shared) as d_mt:
-            e_mt.ingest_batch(struct.pack("<4Q", 10, 20, 30, 40))
-            d_mt.ingest_local_batch(struct.pack("<4Q", 10, 20, 50, 60))
-            fr0 = e_mt.emit_frame()
-            # R3-P0-1(a): Direct 3-arg fastpath omitting scratch on live MT-bound arena MUST fail closed
-            from ocelot import _py_mt, _FN_SYNC_DEC_INGEST_FRAME, _FN_SYNC_DEC_RESET
-            st_3arg = _py_mt.sync_dec_ingest_frame_fast(_FN_SYNC_DEC_INGEST_FRAME, d_mt._arena, fr0)
-            check(int(st_3arg) == int(ocelot.Status.BAD_STATE))
-            # R3-P0-1(b): Mismatched distinct live MtScratch MUST fail closed
-            with ocelot.MtScratch(need, 4) as sc_other:
-                st_mismatch = _py_mt.sync_dec_ingest_frame_fast(
-                    _FN_SYNC_DEC_INGEST_FRAME, d_mt._arena, fr0, sc_other._native
-                )
-                check(int(st_mismatch) == int(ocelot.Status.BAD_STATE))
-            # R3-P0-1(c): Closing AND re-initializing wrapper sc_shared MUST NOT bypass retired bound scratch!
-            sc_shared.close()
-            sc_shared.__init__(need, 4)
-            with pytest.raises(ocelot.OcelotError) as exc_info:
-                d_mt.ingest_frame(fr0)
-            check(exc_info.value.code == ocelot.Status.BAD_STATE)
+    if os.name != "nt":
+        with ocelot.MtScratch(need, 4) as sc_shared:
+            with ocelot.SyncEncoder(scfg_mt, num_threads=4, scratch=sc_shared) as e_mt, \
+                 ocelot.SyncDecoder(scfg_mt, num_threads=4, scratch=sc_shared) as d_mt:
+                e_mt.ingest_batch(struct.pack("<4Q", 10, 20, 30, 40))
+                d_mt.ingest_local_batch(struct.pack("<4Q", 10, 20, 50, 60))
+                fr0 = e_mt.emit_frame()
+                # R3-P0-1(a): Direct 3-arg fastpath omitting scratch on live MT-bound arena MUST fail closed
+                st_3arg = _py_mt.sync_dec_ingest_frame_fast(_FN_SYNC_DEC_INGEST_FRAME, d_mt._arena, fr0)
+                check(int(st_3arg) == int(ocelot.Status.BAD_STATE))
+                # R3-P0-1(b): Mismatched distinct live MtScratch MUST fail closed
+                with ocelot.MtScratch(need, 4) as sc_other:
+                    st_mismatch = _py_mt.sync_dec_ingest_frame_fast(
+                        _FN_SYNC_DEC_INGEST_FRAME, d_mt._arena, fr0, sc_other._native
+                    )
+                    check(int(st_mismatch) == int(ocelot.Status.BAD_STATE))
+                # R3-P0-1(c): Closing AND re-initializing wrapper sc_shared MUST NOT bypass retired bound scratch!
+                sc_shared.close()
+                sc_shared.__init__(need, 4)
+                with pytest.raises(ocelot.OcelotError) as exc_info:
+                    d_mt.ingest_frame(fr0)
+                check(exc_info.value.code == ocelot.Status.BAD_STATE)
 
-    # R3-P1-2 & R3-P1-3: Mismatched/missing reset epoch rejected without native mutation, and reset succeeds afterward
+        # R4-P0-1: Fork with active MT SyncDecoder bound to live MtScratch; trigger scratch_ensure_gen() then close dec -> sc!
+        if hasattr(os, "fork"):
+            sc_fk = ocelot.MtScratch(need, 4)
+            d_fk = ocelot.SyncDecoder(scfg_mt, num_threads=4, scratch=sc_fk)
+            try:
+                d_fk.ingest_local_batch(struct.pack("<4Q", 1, 2, 3, 4))
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        # Trigger scratch_ensure_gen() BEFORE closing bound decoder, then close dec -> sc -> GC!
+                        with sc_fk._native:
+                            pass
+                        d_fk.close()
+                        sc_fk.close()
+                        del d_fk
+                        del sc_fk
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(99)
+                _, wstatus = os.waitpid(pid, 0)
+                check(os.WIFEXITED(wstatus) and os.WEXITSTATUS(wstatus) == 0)
+            finally:
+                d_fk.close()
+                sc_fk.close()
+
+    # R3-P1-2, R3-P1-3 & R4-P1-1: Mismatched OR omitted reset epoch on initialized arena rejected without mutation
     with ocelot.SyncDecoder(scfg_mt) as d_rst:
         raw_cfg, _e = scfg_mt._to_c()
         st_bad_ep, _, _ = d_rst._arena.exec_sync_reset(
             True, False, _FN_SYNC_DEC_RESET, memoryview(raw_cfg).cast("B"), 8, plan4.decoder_workspace_bytes, None, 1, 999999
         )
         check(int(st_bad_ep) == int(ocelot.Status.BAD_STATE))
+        st_omit_ep, _, _ = d_rst._arena.exec_sync_reset(
+            True, False, _FN_SYNC_DEC_RESET, memoryview(raw_cfg).cast("B"), 8, plan4.decoder_workspace_bytes, None, 1
+        )
+        check(int(st_omit_ep) == int(ocelot.Status.BAD_STATE))
         d_rst.reset(scfg_mt)

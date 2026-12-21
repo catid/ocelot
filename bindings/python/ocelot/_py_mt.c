@@ -982,7 +982,8 @@ static void unpin_ro_buffer(Py_buffer *view, void *tmp) {
  * ========================================================================= */
 struct NativeScratchInner;
 typedef struct NativeScratchInner NativeScratchInner;
-static void native_scratch_inner_retain(NativeScratchInner *p);
+static void native_scratch_inner_retain_arena_binding(NativeScratchInner *p);
+static void native_scratch_inner_release_arena_binding(NativeScratchInner *p);
 static void native_scratch_inner_release(NativeScratchInner *p, size_t drop);
 
 typedef struct {
@@ -1173,7 +1174,7 @@ static void native_arena_finish_reclaim_unlocked(NativeArenaInner *in, DetachedA
     py_mt_reclaim_unlock();
 
     if (d.bound_scratch) {
-        native_scratch_inner_release(d.bound_scratch, 1u);
+        native_scratch_inner_release_arena_binding(d.bound_scratch);
     }
     if (d.hold_ref && in) {
         native_arena_inner_release(in, 1u);
@@ -1402,7 +1403,7 @@ static void native_arena_inner_release(NativeArenaInner *in, size_t drop) {
             NativeScratchInner *bs = in->bound_scratch;
             in->bound_scratch = NULL;
             in->bound_threads = 1u;
-            native_scratch_inner_release(bs, 1u);
+            native_scratch_inner_release_arena_binding(bs);
         }
         py_mt_reclaim_lock();
         py_mt_os_sync_destroy_same_gen(in->sync, current_fork_gen());
@@ -2118,8 +2119,11 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
                     in->reset_epoch != expected_epoch || in->reset_owner_tid != in->owner_tid) {
                     claim_bad = 1;
                 }
-            } else if (in->reset_active && in->reset_owner_tid != in->owner_tid) {
-                claim_bad = 1;
+            } else {
+                /* R4-P1-1: Omitting expected_epoch is permitted ONLY on initial construction of an uninitialized arena! */
+                if (!is_reinit || in->handle != NULL || in->reset_active) {
+                    claim_bad = 1;
+                }
             }
             if (claim_bad || atomic_load_explicit(&in->closed, memory_order_relaxed) || !in->ptr || in->reset_publishing) {
                 st_code = (int64_t)OCELOT_BAD_STATE;
@@ -2217,7 +2221,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
         }
         if (st_code == (int64_t)OCELOT_OK) {
             NativeScratchInner *new_bs = (num_threads > 1u) ? sc : NULL;
-            if (new_bs) native_scratch_inner_retain(new_bs);
+            if (new_bs) native_scratch_inner_retain_arena_binding(new_bs);
             old_bound_sc = in->bound_scratch;
             in->bound_scratch = new_bs;
             in->bound_threads = (num_threads > 1u) ? num_threads : 1u;
@@ -2228,7 +2232,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
         py_mt_maybe_test_pause(PY_MT_PAUSE_EXEC_RESET);
         arena_monitor_release(in, 1, 1);
         if (old_bound_sc) {
-            native_scratch_inner_release(old_bound_sc, 1u);
+            native_scratch_inner_release_arena_binding(old_bound_sc);
         }
     }
     Py_END_ALLOW_THREADS
@@ -2435,8 +2439,11 @@ static PyObject *NativeArena_exec_sync_reset(NativeArenaObject *self, PyObject *
                     in->reset_epoch != expected_epoch || in->reset_owner_tid != in->owner_tid) {
                     claim_bad = 1;
                 }
-            } else if (in->reset_active && in->reset_owner_tid != in->owner_tid) {
-                claim_bad = 1;
+            } else {
+                /* R4-P1-1: Omitting expected_epoch is permitted ONLY on initial construction of an uninitialized arena! */
+                if (!is_reinit || in->handle != NULL || in->reset_active) {
+                    claim_bad = 1;
+                }
             }
             if (claim_bad || atomic_load_explicit(&in->closed, memory_order_relaxed) || !in->ptr || in->reset_publishing) {
                 st_code = (int64_t)OCELOT_BAD_STATE;
@@ -2583,7 +2590,7 @@ static PyObject *NativeArena_exec_sync_reset(NativeArenaObject *self, PyObject *
         }
         if (st_code == (int64_t)OCELOT_OK) {
             NativeScratchInner *new_bs = (num_threads > 1u) ? sc : NULL;
-            if (new_bs) native_scratch_inner_retain(new_bs);
+            if (new_bs) native_scratch_inner_retain_arena_binding(new_bs);
             old_bound_sc = in->bound_scratch;
             in->bound_scratch = new_bs;
             in->bound_threads = (num_threads > 1u) ? num_threads : 1u;
@@ -2594,7 +2601,7 @@ static PyObject *NativeArena_exec_sync_reset(NativeArenaObject *self, PyObject *
         py_mt_maybe_test_pause(PY_MT_PAUSE_EXEC_RESET);
         arena_monitor_release(in, 1, 1);
         if (old_bound_sc) {
-            native_scratch_inner_release(old_bound_sc, 1u);
+            native_scratch_inner_release_arena_binding(old_bound_sc);
         }
     }
     Py_END_ALLOW_THREADS
@@ -2953,6 +2960,7 @@ typedef struct {
 
 struct NativeScratchInner {
     _Atomic size_t refcnt;
+    _Atomic size_t bound_arena_refs;
     _Atomic uint32_t wrapper_alive;
     _Atomic uint64_t repair_lock_gen;
     _Atomic uint64_t sync_gen;
@@ -3261,8 +3269,10 @@ static PyMtOsSync *scratch_ensure_gen(NativeScratchInner *p) {
             }
         }
 
+        /* R4-P0-1: Preserve arena-owned bound_scratch references across os.fork() refcnt reconstruction! */
         size_t wrap_ref = (size_t)atomic_load_explicit(&p->wrapper_alive, memory_order_acquire);
-        atomic_store_explicit(&p->refcnt, wrap_ref + (size_t)surviving_enters, memory_order_release);
+        size_t bound_refs = atomic_load_explicit(&p->bound_arena_refs, memory_order_acquire);
+        atomic_store_explicit(&p->refcnt, wrap_ref + bound_refs + (size_t)surviving_enters, memory_order_release);
         atomic_store_explicit(&p->sync_gen, cur_gen, memory_order_release);
 
         free(old_sync);
@@ -3338,9 +3348,17 @@ static void scratch_monitor_release(NativeScratchInner *p, int count_active_op) 
     native_scratch_finish_reclaim_unlocked(p, d);
 }
 
-static void native_scratch_inner_retain(NativeScratchInner *p) {
+static void native_scratch_inner_retain_arena_binding(NativeScratchInner *p) {
     if (p) {
+        atomic_fetch_add_explicit(&p->bound_arena_refs, 1u, memory_order_acq_rel);
         atomic_fetch_add_explicit(&p->refcnt, 1u, memory_order_relaxed);
+    }
+}
+
+static void native_scratch_inner_release_arena_binding(NativeScratchInner *p) {
+    if (p) {
+        atomic_fetch_sub_explicit(&p->bound_arena_refs, 1u, memory_order_acq_rel);
+        native_scratch_inner_release(p, 1u);
     }
 }
 
@@ -4927,16 +4945,30 @@ static int sync_op_reserve(NativeArenaInner *in, int is_mut, int has_cb) {
     return ok;
 }
 
-static void sync_op_leave_cb(NativeArenaInner *in, int has_cb) {
+static int sync_op_leave_cb(NativeArenaInner *in, int has_cb) {
     if (!has_cb) {
-        return;
+        return 0;
     }
     py_mt_sync_cb_pop(1);
+    uint64_t me = py_mt_tid();
+    int valid = 0;
     PyMtOsSync *s = arena_ensure_gen(in);
     if (s && py_mt_os_lock(s) == 0) {
         in->sync_cb_active = 0;
+        /* R4-P1-2: Revalidate reservation & fork/poison state after custom PEP 3118 exporter callback! */
+        if (me != 0ULL &&
+            in->sync_op_active &&
+            in->sync_op_tid == me &&
+            !atomic_load_explicit(&in->closed, memory_order_relaxed) &&
+            !in->fork_invalidated &&
+            !in->poisoned &&
+            in->handle != NULL &&
+            atomic_load_explicit(&in->origin_fork_gen, memory_order_acquire) == current_fork_gen()) {
+            valid = 1;
+        }
         py_mt_os_unlock(s);
     }
+    return valid ? 0 : -1;
 }
 
 static void sync_op_enter_cb(NativeArenaInner *in, int has_cb) {
@@ -5010,13 +5042,13 @@ static PyObject *py_sync_enc_ingest_batch_fast(PyObject *self, PyObject *const *
         sync_op_unreserve(enc, 1, has_cb);
         return NULL;
     }
-    sync_op_leave_cb(enc, has_cb);
+    int cb_ok = (sync_op_leave_cb(enc, has_cb) == 0);
     ocelot_sync_encoder_ingest_batch_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
     int64_t ret_code = (int64_t)OCELOT_BAD_STATE;
     Py_BEGIN_ALLOW_THREADS
     NativeScratchInner *locked_sc = NULL;
-    if (arena_acquire_bound_scratch(enc, sc, &locked_sc) != 0) {
+    if (!cb_ok || arena_acquire_bound_scratch(enc, sc, &locked_sc) != 0) {
         ret_code = (int64_t)OCELOT_BAD_STATE;
     } else if (enc->key_bytes == 0u || (nbytes % enc->key_bytes) != 0u) {
         ret_code = (int64_t)OCELOT_INVALID_SIZE;
@@ -5100,14 +5132,14 @@ static PyObject *py_sync_enc_emit_frame_into_fast(PyObject *self, PyObject *cons
         PyErr_SetString(PyExc_BufferError, "writable C-contiguous buffer required");
         return NULL;
     }
-    sync_op_leave_cb(enc, has_cb);
+    int cb_ok = (sync_op_leave_cb(enc, has_cb) == 0);
     ocelot_sync_encoder_emit_frame_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
     size_t written = 0u;
     int64_t ret_code = (int64_t)OCELOT_BAD_STATE;
     Py_BEGIN_ALLOW_THREADS
     NativeScratchInner *locked_sc = NULL;
-    if (arena_acquire_bound_scratch(enc, sc, &locked_sc) != 0) {
+    if (!cb_ok || arena_acquire_bound_scratch(enc, sc, &locked_sc) != 0) {
         ret_code = (int64_t)OCELOT_BAD_STATE;
     } else {
         ret_code = (int64_t)fn(
@@ -5152,13 +5184,13 @@ static PyObject *py_sync_dec_ingest_local_batch_fast(PyObject *self, PyObject *c
         arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
         return NULL;
     }
-    sync_op_leave_cb(dec, has_cb);
+    int cb_ok = (sync_op_leave_cb(dec, has_cb) == 0);
     ocelot_sync_decoder_ingest_local_batch_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
     int64_t ret_code = (int64_t)OCELOT_BAD_STATE;
     Py_BEGIN_ALLOW_THREADS
     NativeScratchInner *locked_sc = NULL;
-    if (arena_acquire_bound_scratch(dec, sc, &locked_sc) != 0) {
+    if (!cb_ok || arena_acquire_bound_scratch(dec, sc, &locked_sc) != 0) {
         ret_code = (int64_t)OCELOT_BAD_STATE;
     } else if (dec->key_bytes == 0u || (nbytes % dec->key_bytes) != 0u) {
         ret_code = (int64_t)OCELOT_INVALID_SIZE;
@@ -5212,14 +5244,14 @@ static PyObject *py_sync_dec_set_sorted_local_fast(PyObject *self, PyObject *con
         arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
         return NULL;
     }
-    sync_op_leave_cb(dec, has_cb);
+    int cb_ok = (sync_op_leave_cb(dec, has_cb) == 0);
     ocelot_sync_decoder_set_sorted_local_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
     int64_t ret_code = (int64_t)OCELOT_BAD_STATE;
     size_t cnt = 0u;
     Py_BEGIN_ALLOW_THREADS
     NativeScratchInner *locked_sc = NULL;
-    if (arena_acquire_bound_scratch(dec, sc, &locked_sc) != 0) {
+    if (!cb_ok || arena_acquire_bound_scratch(dec, sc, &locked_sc) != 0) {
         ret_code = (int64_t)OCELOT_BAD_STATE;
     } else if (dec->key_bytes == 0u || (nbytes % dec->key_bytes) != 0u) {
         ret_code = (int64_t)OCELOT_INVALID_SIZE;
@@ -5275,14 +5307,14 @@ static PyObject *py_sync_dec_ingest_frame_fast(PyObject *self, PyObject *const *
         arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
         return NULL;
     }
-    sync_op_leave_cb(dec, has_cb);
+    int cb_ok = (sync_op_leave_cb(dec, has_cb) == 0);
     ocelot_sync_decoder_ingest_frame_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
     int64_t ret_code = (int64_t)OCELOT_BAD_STATE;
     /* R2-P0-1: First frame triggers parallel sync_finalize_sketch on bound_exec.scratch; serialize & pin scratch. */
     Py_BEGIN_ALLOW_THREADS
     NativeScratchInner *locked_sc = NULL;
-    if (arena_acquire_bound_scratch(dec, sc, &locked_sc) != 0) {
+    if (!cb_ok || arena_acquire_bound_scratch(dec, sc, &locked_sc) != 0) {
         ret_code = (int64_t)OCELOT_BAD_STATE;
     } else {
         ret_code = (int64_t)fn((ocelot_sync_decoder_t *)dec->handle, (nbytes > 0u && ptr != NULL) ? ptr : k_py_empty_frame_sentinel, nbytes);
@@ -5457,13 +5489,15 @@ static PyObject *py_sync_dec_extract_diff_into_fast(PyObject *self, PyObject *co
         PyErr_SetString(PyExc_BufferError, "writable C-contiguous local buffer required");
         return NULL;
     }
-    sync_op_leave_cb(dec, has_cb);
+    int cb_ok = (sync_op_leave_cb(dec, has_cb) == 0);
     ocelot_sync_decoder_extract_diff_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
     size_t r_cnt = 0u, l_cnt = 0u;
     int64_t ret_code = (int64_t)OCELOT_BAD_STATE;
     Py_BEGIN_ALLOW_THREADS
-    if (dec->key_bytes == 0u ||
+    if (!cb_ok) {
+        ret_code = (int64_t)OCELOT_BAD_STATE;
+    } else if (dec->key_bytes == 0u ||
         ((size_t)r_view.len % dec->key_bytes) != 0u ||
         ((size_t)l_view.len % dec->key_bytes) != 0u) {
         ret_code = (int64_t)OCELOT_INVALID_SIZE;
