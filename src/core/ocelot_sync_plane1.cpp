@@ -142,10 +142,12 @@ static void p1_unlink_item_from_cell(SyncPlane1State& p1, uint8_t t, uint32_t c,
     }
 }
 
-static void p1_rollback_event_idx(SyncPlane1State& p1, int32_t ev_idx) noexcept {
-    if (ev_idx < 0 || static_cast<uint32_t>(ev_idx) >= p1.num_events_bump) return;
+static bool p1_rollback_event_idx(SyncDecoder& dec, int32_t ev_idx) noexcept {
+    SyncPlane1State& p1 = dec.p1;
+    if (ev_idx < 0 || static_cast<uint32_t>(ev_idx) >= p1.num_events_bump) return false;
     SyncPeelEvent& ev = p1.events[ev_idx];
-    if (ev.alive == 0u) return;
+    if (ev.alive == 0u) return false;
+    if (p1.rollbacks_used >= p1.max_rollbacks) return false;
 
     const uint32_t ev_cell = ev.cell_or_next;
     const uint8_t  ev_tree = ev.tree;
@@ -167,6 +169,7 @@ static void p1_rollback_event_idx(SyncPlane1State& p1, int32_t ev_idx) noexcept 
     ev.cell_or_next = static_cast<uint32_t>(p1.free_event_head);
     p1.free_event_head = ev_idx;
     ++p1.rollbacks_used;
+    dec.session_rollbacks_used = p1.rollbacks_used;
 
     uint32_t touched0[3] = {0u, 0u, 0u};
     uint32_t touched1[3] = {0u, 0u, 0u};
@@ -195,11 +198,37 @@ static void p1_rollback_event_idx(SyncPlane1State& p1, int32_t ev_idx) noexcept 
         p1_enqueue_cell(p1, 0u, touched0[i]);
         p1_enqueue_cell(p1, 1u, touched1[i]);
     }
+    return true;
+}
+
+static bool p1_try_rollback_events(SyncDecoder& dec, const int32_t* evs, uint32_t n) noexcept {
+    SyncPlane1State& p1 = dec.p1;
+    int32_t uniq[25];
+    uint32_t n_uniq = 0u;
+    for (uint32_t i = 0u; i < n && n_uniq < 25u; ++i) {
+        const int32_t e = evs[i];
+        if (e < 0 || static_cast<uint32_t>(e) >= p1.num_events_bump) continue;
+        if (p1.events[e].alive == 0u) continue;
+        bool dup = false;
+        for (uint32_t j = 0u; j < n_uniq; ++j) {
+            if (uniq[j] == e) { dup = true; break; }
+        }
+        if (!dup) uniq[n_uniq++] = e;
+    }
+    if (n_uniq == 0u) return false;
+    if (p1.rollbacks_used >= p1.max_rollbacks || n_uniq > (p1.max_rollbacks - p1.rollbacks_used)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < n_uniq; ++i) {
+        (void)p1_rollback_event_idx(dec, uniq[i]);
+    }
+    return true;
 }
 
 static void p1_verify_and_commit_cell(
-    SyncPlane1State& p1, uint8_t t, uint32_t c, const uint64_t Y[3], uint8_t deg) noexcept
+    SyncDecoder& dec, uint8_t t, uint32_t c, const uint64_t Y[3], uint8_t deg) noexcept
 {
+    SyncPlane1State& p1 = dec.p1;
     SyncPlane1Cell& cl = p1.cells[t][c];
     if (cl.is_split || cl.frozen || p1_cell_is_zero(cl)) return;
 
@@ -225,8 +254,7 @@ static void p1_verify_and_commit_cell(
         }
     }
     if (n_g1 > 0u) {
-        if (p1.rollbacks_used >= p1.max_rollbacks) return;
-        for (uint8_t i = 0u; i < n_g1; ++i) p1_rollback_event_idx(p1, g1_evs[i]);
+        if (!p1_try_rollback_events(dec, g1_evs, n_g1)) return;
         cl.frozen = 0u;
         p1_enqueue_cell(p1, t, c);
         return;
@@ -255,8 +283,7 @@ static void p1_verify_and_commit_cell(
         }
     }
     if (n_g2 > 0u) {
-        if (p1.rollbacks_used >= p1.max_rollbacks) return;
-        for (uint8_t i = 0u; i < n_g2; ++i) p1_rollback_event_idx(p1, g2_evs[i]);
+        if (!p1_try_rollback_events(dec, g2_evs, n_g2)) return;
         cl.frozen = 0u;
         p1_enqueue_cell(p1, t, c);
         return;
@@ -566,8 +593,7 @@ OCELOT_NOINLINE bool sync_ingest_split(SyncDecoder& dec, uint32_t split_ord) noe
     if (!p1_cell_is_zero(R)) ++p1.active_nonzero_leaves;
 
     if (par_ev_idx >= 0 && (!p1_cell_is_zero(L) || !p1_cell_is_zero(R))) {
-        p1_rollback_event_idx(p1, par_ev_idx);
-        dec.session_rollbacks_used = p1.rollbacks_used;
+        (void)p1_rollback_event_idx(dec, par_ev_idx);
     } else if (par_ev_idx >= 0) {
         L.ev_tok = par_ev_tok;
         R.ev_tok = par_ev_tok;
@@ -613,7 +639,7 @@ OCELOT_NOINLINE void sync_drain_peel(SyncDecoder& dec) noexcept {
                     continue;
                 }
                 if (b_out[k].valid != 0u && b_out[k].degree == 2u) {
-                    p1_verify_and_commit_cell(p1, t, c, b_out[k].roots, 2u);
+                    p1_verify_and_commit_cell(dec, t, c, b_out[k].roots, 2u);
                 }
             }
             nb2 = 0u;
@@ -640,7 +666,7 @@ OCELOT_NOINLINE void sync_drain_peel(SyncDecoder& dec) noexcept {
                 if ((cl.r_s3 ^ sync_core_gf48_mul(s1_2, s1_raw)) == 0ULL) {
                     if ((cl.r_s5 ^ sync_core_gf48_mul(sync_core_gf48_sqr(s1_2), s1_raw)) == 0ULL) {
                         const uint64_t Y1[3] = {s1_raw, 0ULL, 0ULL};
-                        p1_verify_and_commit_cell(p1, t, c, Y1, 1u);
+                        p1_verify_and_commit_cell(dec, t, c, Y1, 1u);
                     }
                     continue;
                 }
@@ -719,10 +745,68 @@ OCELOT_NOINLINE void sync_drain_peel(SyncDecoder& dec) noexcept {
                 p1_enqueue_cell(p1, t, c);
                 continue;
             }
-            p1_verify_and_commit_cell(p1, t, c, b_out[k].roots, b_out[k].degree);
+            p1_verify_and_commit_cell(dec, t, c, b_out[k].roots, b_out[k].degree);
         }
     }
     dec.session_rollbacks_used = dec.p1.rollbacks_used;
+}
+
+static bool p1_try_full_unpeeled_head_solve(SyncDecoder& dec) noexcept {
+    SyncPlane1State& p1 = dec.p1;
+    const uint32_t g_head = dec.sketch.prp.g_head;
+    if (dec.wire_head_rx < g_head || g_head == 0u) return false;
+
+    uint64_t R_full[25] = {0};
+    uint32_t r_cnt = 0u;
+    if (!sync_core_solve_bch_head(dec.wire_head_S, g_head, dec.wire_root_parity,
+                                  g_head, R_full, r_cnt)) {
+        return false;
+    }
+    if (r_cnt > p1.max_cap_items) return false;
+
+    uint8_t chk_r = 0u;
+    for (uint32_t i = 0u; i < r_cnt; ++i) chk_r ^= sync_core_nonlinear_chk3(R_full[i]);
+    if (chk_r != dec.wire_root_chk3) return false;
+
+    auto xor_item_into_frontier = [&](uint64_t u) noexcept {
+        const uint64_t ut = sync_core_pi1(u);
+        uint64_t u3 = 0ULL, u5 = 0ULL;
+        p1_item_powers(u, u3, u5);
+        const uint8_t ck = sync_core_nonlinear_chk3(u);
+        const uint32_t c0 = p1_active_leaf_key(p1, 0u, u);
+        const uint32_t c1 = p1_active_leaf_key(p1, 1u, ut);
+        for (uint8_t t = 0u; t < 2u; ++t) {
+            const uint32_t c = (t == 0u) ? c0 : c1;
+            SyncPlane1Cell& cl = p1.cells[t][c];
+            const bool wz = p1_cell_is_zero(cl);
+            const uint32_t h = sync_node_depth(c);
+            const uint8_t cmask = (h == 0u) ? 7u : sync_split_chk_mask(h);
+            cl.r_s1_t   ^= (t == 0u) ? u : ut;
+            cl.r_s3     ^= u3;
+            cl.r_s5     ^= u5;
+            cl.r_parity ^= 1u;
+            cl.r_chk    ^= (ck & cmask);
+            p1_update_nonzero_delta(p1, wz, p1_cell_is_zero(cl));
+        }
+    };
+
+    /* Validate R_full against unpeeled frontier: current_residual ^ R_full ^ K == delta ^ R_full */
+    for (uint32_t i = 0u; i < r_cnt; ++i) xor_item_into_frontier(R_full[i]);
+    for (uint32_t i = 0u; i < p1.num_items_bump; ++i) {
+        const uint64_t meta = p1.item_u48_meta[i];
+        if ((meta & (1ULL << 51u)) != 0ULL) xor_item_into_frontier(meta & kSyncGf48Mask);
+    }
+    const bool cleared_all = (p1.active_nonzero_leaves == 0u);
+    for (uint32_t i = 0u; i < p1.num_items_bump; ++i) {
+        const uint64_t meta = p1.item_u48_meta[i];
+        if ((meta & (1ULL << 51u)) != 0ULL) xor_item_into_frontier(meta & kSyncGf48Mask);
+    }
+    for (uint32_t i = 0u; i < r_cnt; ++i) xor_item_into_frontier(R_full[i]);
+
+    if (!cleared_all) return false;
+    for (uint32_t i = 0u; i < r_cnt; ++i) dec.locators[i] = R_full[i];
+    p1.out_count = r_cnt;
+    return true;
 }
 
 OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
@@ -770,8 +854,12 @@ OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
         const uint32_t max_t = (p1.head_moments_rx >= dec.sketch.prp.g_head)
                                    ? p1.head_moments_rx
                                    : (p1.head_moments_rx - 2u);
+        const bool at_full_head = (p1.head_moments_rx >= dec.sketch.prp.g_head);
         /* Exact pigeonhole necessary bound (O-20a): <= max_t residual keys can touch at most 2*max_t frontier leaves! */
         if (p1.active_nonzero_leaves > 2u * max_t) {
+            if (at_full_head && p1.live_item_count > 0u && p1_try_full_unpeeled_head_solve(dec)) {
+                return true;
+            }
             return false;
         }
 
@@ -784,12 +872,20 @@ OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
         uint32_t r_cnt = 0u;
         if (!sync_core_solve_bch_head(p1.r_head_S, p1.head_moments_rx, p1.r_root_parity,
                                       max_t, R, r_cnt)) {
+            if (at_full_head && p1.live_item_count > 0u && p1_try_full_unpeeled_head_solve(dec)) {
+                return true;
+            }
             return false;
         }
 
         uint8_t chk_r = 0u;
         for (uint32_t i = 0u; i < r_cnt; ++i) chk_r ^= sync_core_nonlinear_chk3(R[i]);
-        if (chk_r != p1.r_root_chk3) return false;
+        if (chk_r != p1.r_root_chk3) {
+            if (at_full_head && p1.live_item_count > 0u && p1_try_full_unpeeled_head_solve(dec)) {
+                return true;
+            }
+            return false;
+        }
 
         int32_t hit_evs[25];
         uint32_t n_hits = 0u;
@@ -798,9 +894,10 @@ OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
             if (ek >= 0) hit_evs[n_hits++] = ek;
         }
         if (n_hits > 0u) {
-            if (p1.rollbacks_used >= p1.max_rollbacks) return false;
-            for (uint32_t i = 0u; i < n_hits; ++i) p1_rollback_event_idx(p1, hit_evs[i]);
-            dec.session_rollbacks_used = p1.rollbacks_used;
+            if (at_full_head && p1_try_full_unpeeled_head_solve(dec)) {
+                return true;
+            }
+            if (!p1_try_rollback_events(dec, hit_evs, n_hits)) return false;
             continue;
         }
 
@@ -875,11 +972,16 @@ OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
             return true;
         }
 
-        if (g2_hit >= 0 && p1.rollbacks_used < p1.max_rollbacks) {
-            p1_rollback_event_idx(p1, g2_hit);
+        if (at_full_head && p1.live_item_count > 0u && p1_try_full_unpeeled_head_solve(dec)) {
+            return true;
+        }
+        if (g2_hit >= 0 && p1_rollback_event_idx(dec, g2_hit)) {
             continue;
         }
         return false;
+    }
+    if (p1.head_moments_rx >= dec.sketch.prp.g_head && p1_try_full_unpeeled_head_solve(dec)) {
+        return true;
     }
     return false;
 }

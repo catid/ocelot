@@ -376,6 +376,10 @@ OCELOT_NOINLINE ocelot_status_t sync_consume_frame(
         if (dec.rx_bits_total + static_cast<uint64_t>(hdr.bit_len) > dec.max_stream_bits) {
             return OCELOT_CORRUPT;
         }
+        if (hdr.frame_seq == 65535u &&
+            dec.rx_bits_total + static_cast<uint64_t>(hdr.bit_len) < dec.max_stream_bits) {
+            return OCELOT_CORRUPT;
+        }
     }
 
     /* Frame is 100% valid: seal local sketch on first accepted frame! */

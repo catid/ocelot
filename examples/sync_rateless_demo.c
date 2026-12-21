@@ -114,11 +114,11 @@ int main(void) {
     rc = 0;
 
 cleanup:
+    free(dec_raw);
+    free(enc_raw);
     free(out_loc);
     free(out_rem);
     free(loc_keys);
     free(rem_keys);
-    free(dec_raw);
-    free(enc_raw);
     return rc;
 }

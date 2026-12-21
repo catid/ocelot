@@ -573,6 +573,7 @@ OCELOT_NOINLINE bool sync_solve_global(SyncDecoder& dec) noexcept {
     const uint32_t rank = sys.rank;
     const uint32_t nu   = c_total - rank;
     if (nu > h_rx || nu > kSyncP2DenseRows) {
+        if (nu > h_rx) p2.rank_deficit = nu - h_rx;
         return false;
     }
     p2.core_rank    = rank;

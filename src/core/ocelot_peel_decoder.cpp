@@ -365,6 +365,8 @@ static void scatter_preinserted_key(
     if ((dec->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u) {
         dec->kt->gf64_pinsketch_accum_d32(&wx0, 1u, dec->diff_pinsketch_odd);
     }
+    dec->stateful_pinsketch_tried = false;
+    dec->s3_escape_failed = false;
 
     /* Subtract `item_sign`: if item_sign == +1, add -1 (sub tag, cnt - 1); if -1, add +1 */
     const uint32_t sub_tag = (item_sign > 0) ? (0u - tag32) : tag32;
@@ -2175,6 +2177,8 @@ __attribute__((noinline)) static bool rewind_peeled_tail_chunk(
             minus_buf, n_minus, -1, dec->diff_cells, dec->diff_vtc_lo, dec->diff_vtc_hi,
             dec->diff_s3, dec->diff_pinsketch_odd, nullptr, 0u, dec->cursor_scratch);
     }
+    dec->stateful_pinsketch_tried = false;
+    dec->s3_escape_failed = false;
     /* O(chunk) per-key tail erase instead of full-table reindex [Fable N1, R2-P2-01] */
     return dec->peeled_set.pop_back_tail(start, /*reached_final_target=*/(start == target_count));
 }
@@ -2640,6 +2644,7 @@ static void zero_decoder_session_state(ocelot_stream_decoder_t* dec) noexcept {
     dec->gate_threshold_x100 = dec->cfg.peel_gate_x100;
     dec->gate_awake = (dec->cfg.peel_gate_x100 == 0u);
     dec->stateful_pinsketch_tried = false;
+    dec->s3_escape_failed = false;
     dec->gate_adj_cursor = 65u;
     dec->anchor_remote_vtc_lo = 0ULL;
     dec->anchor_remote_vtc_hi = 0ULL;
@@ -3123,6 +3128,8 @@ ocelot_status_t ocelot_stream_decoder_ingest_frame(
         }
         pos += s3_bytes;
         decoder->anchor_received = true;
+        decoder->stateful_pinsketch_tried = false;
+        decoder->s3_escape_failed = false;
     }
 
     uint8_t* dst_cells = decoder->diff_cells +
@@ -3217,6 +3224,8 @@ static ocelot_status_t stream_decoder_ingest_local_batch_serial(
         0u,
         decoder->cursor_scratch);
 
+    decoder->stateful_pinsketch_tried = false;
+    decoder->s3_escape_failed = false;
     if (decoder->cfg.max_keys > 0u) {
         decoder->local_keys_ingested = decoder->local_set.num_keys;
     } else {
@@ -3402,7 +3411,8 @@ static bool has_eligible_s3_escape_candidate(
     const ocelot_stream_decoder_t *decoder) noexcept {
     if (!decoder || decoder->spec.is_pair3 ||
         (decoder->cfg.flags & ocelot::kStreamWireFlagS3Escape) == 0u ||
-        !decoder->anchor_received) {
+        !decoder->anchor_received ||
+        decoder->s3_escape_failed) {
         return false;
     }
     const uint8_t* const cell0 = decoder->diff_cells;
@@ -3642,12 +3652,13 @@ static ocelot_status_t step_peel_bounded_impl(
     if (vst == OCELOT_OK || vst == OCELOT_CORRUPT) return vst;
 
     if (!decoder->spec.is_pair3 && (decoder->cfg.flags & ocelot::kStreamWireFlagS3Escape) != 0u &&
-        decoder->anchor_received) {
+        decoder->anchor_received && !decoder->s3_escape_failed) {
         const ocelot_status_t s3_st = stream_decoder_try_s3_escape_impl(decoder);
         if (s3_st == OCELOT_CAPACITY) decoder->capacity_exceeded = true;
         if (s3_st == OCELOT_OK || s3_st == OCELOT_CORRUPT || s3_st == OCELOT_CAPACITY) {
             return s3_st;
         }
+        decoder->s3_escape_failed = true;
     }
 
     /* Never downgrade an unverified completed-candidate vanish to STALLED/EXHAUSTED/NEED_MORE [R2-P1-03] */
@@ -4304,6 +4315,8 @@ static ocelot_status_t stream_decoder_ingest_local_batch_mt_impl(
         }
     }
 
+    decoder->stateful_pinsketch_tried = false;
+    decoder->s3_escape_failed = false;
     decoder->local_keys_ingested =
         (UINT64_MAX - decoder->local_keys_ingested < key_count)
             ? UINT64_MAX
@@ -4353,18 +4366,30 @@ static ocelot_status_t stream_decoder_step_peel_gated_impl(
             decoder->gate_awake = true;
             return OCELOT_CORRUPT;
         }
+        const bool pinsketch_pending =
+            !decoder->peel_started &&
+            (decoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u &&
+            decoder->anchor_received &&
+            (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS ||
+             (decoder->cfg.max_keys > 0u && !decoder->stateful_pinsketch_tried));
+        const bool sleeping_vtc_ready =
+            decoder->anchor_received &&
+            (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS || pinsketch_pending) &&
+            (vst0 == OCELOT_OK || vst0 == OCELOT_CORRUPT);
+        if (sleeping_vtc_ready ||
+            pinsketch_pending ||
+            ocelot::has_eligible_s3_escape_candidate(decoder)) {
+            return OCELOT_MORE_WORK;
+        }
         if (!decoder->gate_awake) {
             return OCELOT_NEED_MORE;
         }
-        if (vst0 == OCELOT_OK ||
-            vst0 == OCELOT_CORRUPT ||
-            decoder->q_head != decoder->q_tail ||
+        if (vst0 == OCELOT_OK || vst0 == OCELOT_CORRUPT) {
+            return OCELOT_MORE_WORK;
+        }
+        if (decoder->q_head != decoder->q_tail ||
             decoder->pq_head != decoder->pq_tail ||
-            decoder->recovery_phase != 0u ||
-            (!decoder->peel_started &&
-             (decoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u &&
-             (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS ||
-              (decoder->cfg.max_keys > 0u && decoder->anchor_received && !decoder->stateful_pinsketch_tried)))) {
+            decoder->recovery_phase != 0u) {
             return OCELOT_MORE_WORK;
         }
         return ocelot::classify_noncommitting_quiescent_status(decoder);
@@ -4494,23 +4519,50 @@ static ocelot_status_t stream_decoder_step_peel_gated_impl(
         return pst;
     }
 
+    auto try_sleeping_direct_work = [&]() noexcept -> ocelot_status_t {
+        if (decoder->anchor_received) {
+            const bool allow_p0_alg =
+                !decoder->peel_started &&
+                (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS ||
+                 ((decoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u &&
+                  decoder->cfg.max_keys > 0u && !decoder->stateful_pinsketch_tried));
+            if (allow_p0_alg) {
+                const ocelot_status_t p0_st = try_packet0_algebraic_only(/*sleeping_suppress_more_work=*/false);
+                if (p0_st != OCELOT_NEED_MORE) {
+                    return p0_st;
+                }
+            }
+            if (!decoder->spec.is_pair3 &&
+                (decoder->cfg.flags & ocelot::kStreamWireFlagS3Escape) != 0u &&
+                !decoder->s3_escape_failed &&
+                ocelot::has_eligible_s3_escape_candidate(decoder)) {
+                const ocelot_status_t s3_st = stream_decoder_try_s3_escape_impl(decoder);
+                if (s3_st == OCELOT_CAPACITY) decoder->capacity_exceeded = true;
+                if (s3_st == OCELOT_OK) {
+                    decoder->gate_awake = true;
+                    decoder->peel_started = true;
+                    return OCELOT_OK;
+                }
+                if (s3_st == OCELOT_CORRUPT || s3_st == OCELOT_CAPACITY) {
+                    decoder->gate_awake = true;
+                    return s3_st;
+                }
+                decoder->s3_escape_failed = true;
+            }
+        }
+        return OCELOT_NEED_MORE;
+    };
+
     const uint32_t n = decoder->rx_cell_count;
-    if (!decoder->peel_started && pop_budget > 0u &&
-        decoder->cfg.max_keys > 0u && decoder->anchor_received && !decoder->stateful_pinsketch_tried) {
-        const ocelot_status_t p0_st = try_packet0_algebraic_only(/*sleeping_suppress_more_work=*/false);
-        if (p0_st != OCELOT_NEED_MORE) {
-            return p0_st;
+    if (pop_budget > 0u) {
+        const ocelot_status_t ds = try_sleeping_direct_work();
+        if (ds != OCELOT_NEED_MORE) {
+            return ds;
         }
     }
     if (n <= 65u) {
         if (pop_budget == 0u) {
             return check_zero_budget_no_commit();
-        }
-        if (!decoder->peel_started && n <= OCELOT_STREAM_PACKET0_CELLS) {
-            const ocelot_status_t p0_st = try_packet0_algebraic_only(/*sleeping_suppress_more_work=*/false);
-            if (p0_st != OCELOT_NEED_MORE) {
-                return p0_st;
-            }
         }
         return OCELOT_NEED_MORE;
     }

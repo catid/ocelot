@@ -883,11 +883,12 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
         CHECK(ocelot_stream_encoder_emit_cells(enc_p0, 0u, 16u, frm16.data(), frm16.size(), &p0_len) == OCELOT_OK);
         CHECK(ocelot_stream_encoder_emit_cells(enc_p0, 0u, 96u, frm96.data(), frm96.size(), &f96_len) == OCELOT_OK);
 
-        /* (a) R3-P2-05: Solvable n=16 sleeping gate with pop_budget=0, force_final_peel=0 MUST NOT peel/commit */
+        /* (a) R3-P2-05 + Wave 4 P1-9: Solvable n=16 sleeping gate with pop_budget=0, force_final_peel=0
+         * MUST NOT peel/commit, and MUST report OCELOT_MORE_WORK because ready Packet-0 PinSketch work exists! */
         CHECK(ocelot_stream_decoder_init(&cfg_p0, da_p0.ptr, da_p0.cap, nullptr, &dec_p0) == OCELOT_OK);
         CHECK(kit_set_peel_gate(dec_p0, 300u) == OCELOT_OK);
         CHECK(ocelot_stream_decoder_ingest_frame(dec_p0, frm16.data(), p0_len) == OCELOT_OK);
-        CHECK(kit_poll_stream(dec_p0, 0u, 0u) == OCELOT_NEED_MORE);
+        CHECK(kit_poll_stream(dec_p0, 0u, 0u) == OCELOT_MORE_WORK);
         CHECK(!dec_p0->reconciled && !dec_p0->gate_awake);
         /* With budget >= 1, Packet-0 PinSketch solves and reconciles cleanly */
         CHECK(kit_poll_stream(dec_p0, 1u, 0u) == OCELOT_OK);
@@ -904,14 +905,16 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
             CHECK(ocelot_stream_decoder_ingest_local_batch(dec_p0, two_keys, 2u) == OCELOT_OK);
             CHECK(kit_set_peel_gate(dec_p0, 300u) == OCELOT_OK);
             CHECK(ocelot_stream_decoder_ingest_frame(dec_p0, frm16.data(), p0_len) == OCELOT_OK);
-            CHECK(kit_poll_stream(dec_p0, 0u, 0u) == OCELOT_NEED_MORE);
+            CHECK(kit_poll_stream(dec_p0, 0u, 0u) == OCELOT_MORE_WORK);
             CHECK(!dec_p0->reconciled && !dec_p0->gate_awake && !dec_p0->peel_started);
             size_t sr = 0x55AAu, sl = 0xAA55u;
             uint64_t cr = 0xDEADBEEFCAFEBABEULL, cl = 0x0123456789ABCDEFULL;
             CHECK(kit_diff_counts(dec_p0, &sr, &sl) == OCELOT_BAD_STATE && sr == 0x55AAu && sl == 0xAA55u);
             CHECK(ocelot_stream_decoder_extract_diff(dec_p0, &cr, 1u, &cl, 1u, nullptr, nullptr) == OCELOT_BAD_STATE &&
                   cr == 0xDEADBEEFCAFEBABEULL && cl == 0x0123456789ABCDEFULL);
-            /* Continued remote frame ingestion MUST remain open (OCELOT_OK, NOT OCELOT_BAD_STATE)! */
+            /* Continued remote frame ingestion MUST remain open (OCELOT_OK, NOT OCELOT_BAD_STATE)!
+             * Once rx_cell_count = 32 > OCELOT_STREAM_PACKET0_CELLS (16) with max_keys == 0 and n <= 65,
+             * the sleeping peel gate has no Packet-0 algebraic work left, so poll(0, 0) returns NEED_MORE. */
             CHECK(ocelot_stream_decoder_ingest_frame(dec_p0, frm_cont.data(), cont_len) == OCELOT_OK);
             CHECK(kit_poll_stream(dec_p0, 0u, 0u) == OCELOT_NEED_MORE);
             CHECK(!dec_p0->reconciled && !dec_p0->gate_awake);
@@ -1224,7 +1227,9 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
             CHECK(ocelot_stream_decoder_reset(dec, &cfg, nullptr, 0) == OCELOT_OK);
             CHECK(kit_set_peel_gate(dec, 300u) == OCELOT_OK);
             CHECK(ocelot_stream_decoder_ingest_frame(dec, frm4.data(), len4) == OCELOT_OK);
-            CHECK(kit_poll_stream(dec, 0u, 0u) == OCELOT_NEED_MORE);
+            /* Wave 4 P1-9: sleeping gate MUST still report MORE_WORK when Packet-0/PinSketch work is ready
+             * (without waking the peel gate or mutating state on pop_budget=0). */
+            CHECK(kit_poll_stream(dec, 0u, 0u) == OCELOT_MORE_WORK);
             CHECK(!dec->gate_awake && !dec->peel_started);
             CHECK(kit_poll_stream(dec, 0u, 1u) == OCELOT_MORE_WORK);
             CHECK(dec->gate_awake && !dec->peel_started &&
@@ -1337,7 +1342,9 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
                         CHECK(ocelot_stream_decoder_ingest_frame(dec_z, f0_16.data(), len0_16) == OCELOT_OK);
                         const ocelot_status_t st0 = kit_poll_stream(
                             dec_z, 0u, (mode == 2) ? 1u : 0u);
-                        CHECK(st0 == ((mode == 0) ? OCELOT_NEED_MORE : OCELOT_MORE_WORK));
+                        /* Wave 4 P1-9: mode 0 (sleeping n=16 with ready VTC/Packet-0) MUST also report MORE_WORK
+                         * while staying asleep (gate_awake == false) and touching zero output memory. */
+                        CHECK(st0 == OCELOT_MORE_WORK);
                         CHECK(!dec_z->reconciled && !dec_z->peel_started);
                         CHECK(dec_z->gate_awake == (mode != 0));
                     } else if (mode == 3) {

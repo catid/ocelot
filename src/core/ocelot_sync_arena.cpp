@@ -535,21 +535,7 @@ ocelot_status_t SyncLocalKeyIndex::insert_batch_transactional(
             slot = sbase | ((slot + 1u) & smask);
         }
         if (!placed) {
-            if (cur_total > 0u) rollback_tentative();
-            else {
-                for (size_t r = 0u; r < i; ++r) {
-                    const uint8_t* const rk = batch_keys + r * kb;
-                    const uint64_t rh = hash_key(rk);
-                    size_t rb = 0u, rm = 0u;
-                    shard_bounds(rh, rb, rm);
-                    size_t rs = rb | (static_cast<size_t>(rh) & rm);
-                    for (size_t stp = 0u; stp <= rm; ++stp) {
-                        if (occupied[rs] == 0u) break;
-                        if (memcmp(keys + rs * kb, rk, kb) == 0) { occupied[rs] = 0u; break; }
-                        rs = rb | ((rs + 1u) & rm);
-                    }
-                }
-            }
+            rollback_tentative();
             return OCELOT_CORRUPT;
         }
     }
@@ -646,8 +632,10 @@ struct SyncMtOccSweepCtx {
 
 static void sync_mt_occ_sweep_stage(void* raw, uint32_t wid, uint32_t nw) noexcept {
     const SyncMtOccSweepCtx* const c = static_cast<const SyncMtOccSweepCtx*>(raw);
-    const size_t beg = (c->cap * wid) / nw;
-    const size_t end = (c->cap * (wid + 1u)) / nw;
+    const size_t q   = c->cap / nw;
+    const size_t r   = c->cap % nw;
+    const size_t beg = q * wid + (r * wid) / nw;
+    const size_t end = q * (wid + 1u) + (r * (wid + 1u)) / nw;
     uint8_t* const occ = c->occupied;
     if (c->from_val == 0xFFu) {
         memset(occ + beg, 0, end - beg);
@@ -828,9 +816,6 @@ ocelot_status_t SyncLocalKeyIndex::insert_batch_transactional_mt(
             else if (cctx.worker_err[w] == 2u) need_resalt = true;
         }
         if (saw_corrupt || saw_dup) {
-            if (cur_total == 0u && saw_corrupt && !saw_dup) {
-                return OCELOT_CORRUPT;
-            }
             sweep_rollback();
             return saw_corrupt ? OCELOT_CORRUPT : OCELOT_DUPLICATE_KEY;
         }

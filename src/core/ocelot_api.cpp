@@ -178,9 +178,16 @@ ocelot_status_t ocelot_stream_frame_bytes(
     if (ocelot::spans_overlap(plan, sizeof(*plan), bytes_out, sizeof(*bytes_out))) {
         return OCELOT_INVALID_INPUT;
     }
+    ocelot::ProfileSpec orig_spec{};
+    const uint32_t orig_flags = static_cast<uint32_t>(plan->wire_flags);
+    if (!ocelot::get_profile_spec_raw(plan->wire_profile, orig_spec)) return OCELOT_UNSUPPORTED_PROFILE;
+    if ((orig_flags & ~OCELOT_STREAM_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
+    if ((orig_flags & ocelot::kStreamWireFlagPinsketchD32) != 0u && orig_spec.key_bytes_max > 8u) {
+        return OCELOT_UNSUPPORTED_FLAGS;
+    }
     const uint32_t fflags = (cell_start == 0u)
-                                ? static_cast<uint32_t>(plan->wire_flags)
-                                : (static_cast<uint32_t>(plan->wire_flags) & ~ocelot::kStreamWireFlagPinsketchD32);
+                                ? orig_flags
+                                : (orig_flags & ~ocelot::kStreamWireFlagPinsketchD32);
     return ocelot::stream_frame_bytes_internal(plan->wire_profile, fflags, cell_start, cell_count, bytes_out);
 }
 

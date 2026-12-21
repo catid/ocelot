@@ -145,9 +145,11 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
     p2.grp_loc_roff[0] = 0u;
     uint32_t c_lb = 0u;
     uint32_t null_def_lb = 0u;
+    uint32_t grp127_null_excess = 0u;
     for (uint32_t g = 0u; g < kSyncP2Groups; ++g) {
         if (loc_rcnt[g] > 768u) {
             dec.prepare_stage2a_err = kSyncS2aHardCap;
+            for (uint32_t i = 0u; i < d; ++i) dec.locators[i] &= kSyncGf48Mask;
             return false;
         }
         p2.grp_loc_roff[g + 1u] = p2.grp_loc_roff[g] + loc_rcnt[g];
@@ -158,9 +160,14 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
                 const uint32_t err = (loc_rcnt[g] >= 768u) ? kSyncS2aHardCap : kSyncS2aNullityCap;
                 if (err > dec.prepare_stage2a_err) dec.prepare_stage2a_err = err;
                 null_def_lb += (lb_g - 256u);
+                if (g == 127u) grp127_null_excess = lb_g - 256u;
             }
             c_lb += lb_g;
         }
+    }
+    /* P1-4: crossing binary row 2174 -> 2175 synthesizes group-127 root (+1 free local row) */
+    if (p2.synth_grp127 == 0u && grp127_null_excess > 0u && null_def_lb > 1u) {
+        --null_def_lb;
     }
     if (dec.prepare_stage2a_err == kSyncS2aHardCap) {
         for (uint32_t i = 0u; i < d; ++i) dec.locators[i] &= kSyncGf48Mask;
@@ -566,8 +573,7 @@ OCELOT_NOINLINE bool sync_dense_complete(SyncDecoder& dec) noexcept {
             if (A[r][col] != 0u) { sel = r; break; }
         }
         if (sel == UINT32_MAX) {
-            p2.rank_deficit = nu - piv_row;
-            return false;
+            continue;
         }
         if (sel != piv_row) {
             for (uint32_t j = 0u; j < nu; ++j) {
