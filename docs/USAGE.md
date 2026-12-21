@@ -1,0 +1,182 @@
+# Ocelot Integration & Usage Guide
+
+This guide covers engine selection, caller-owned zero-allocation C99 workspaces, receiver storage modes, multi-threading, and transport session authentication for `libocelot` (`OCELOT_1.0`).
+
+For Rust, Go, and Python APIs, see **[bindings/README.md](../bindings/README.md)**. For wire formats and kernel internals, see **[code_math.md](../code_math.md)**.
+
+---
+
+## 1. Choosing an Engine and Receiver Storage Mode
+
+### `ocelot_stream_*` vs. `ocelot_sync_*`
+
+- **`ocelot_stream_*` (Coded-Cell Peeling):** Best when CPU time, microsecond decode latency, or live incremental set mutations (`add_key` / `remove_key`) dominate. Supports `4`, `8`, `16`, and `32`-byte keys, optional `640 B` opening `PinSketch` Packet-0 anchor frames (resolving up to `32` differences in one packet), `20 B` session-tagged continuation headers, and 32-slot burst-loss interleaving (`ocelot_stream_burst_interleave32_frame` / `ocelot_stream_schedule_tx_frame`).
+- **`ocelot_sync_*` (Two-Plane Haar `BCH(3)` + `M4RI`):** Best when wire bandwidth dominates on strictly unidirectional or multicast streams. Supports `8`, `16`, and `32`-byte keys, configurable frame MTU (`96–8,192 B`, default `1,408 B`), heterogeneous peer `max_diff` ceilings on multicast streams, and `< 16 MiB` combined decoder + `8`-thread scratch memory up to `d = 100,000`.
+
+### Receiver Orientation & Local Key Storage (`ocelot_sync_*`)
+
+Once Ocelot recovers the unsigned symmetric difference $`A \triangle B`$, the receiver splits keys into `remote_only` ($`A \setminus B`$) and `local_only` ($`B \setminus A`$) using one of three storage configurations:
+
+| Orientation + Storage | Extra Key-Index RAM | When to Use |
+| :--- | :--- | :--- |
+| `OCELOT_ORIENT_MEMBER_INDEX` + `OCELOT_STORAGE_SORTED_VIEW` | **`0 B`** | Your storage engine (SSTable, B-tree snapshot, `mmap` file) already exposes an immutable slice of keys sorted in strictly ascending unsigned bytewise (`memcmp`) order via `ocelot_sync_decoder_set_sorted_local`. |
+| `OCELOT_ORIENT_MEMBER_INDEX` + `OCELOT_STORAGE_OWNED_INDEX` | Pre-sized open-addressed table | Local keys arrive in arbitrary order in memory (`ocelot_sync_decoder_ingest_local_batch`). Uses a SipHash-1-3 index with automatic multi-shard parallel insertion on multi-thread pools. |
+| `OCELOT_ORIENT_MOD4` + `OCELOT_STORAGE_NONE` | **`0 B`** | Stateless streaming: local keys stream off disk or network once and are not retained in RAM. Adds a compact 1-bit `mod 4` orientation column on the wire. |
+
+> [!IMPORTANT]
+> When using `OCELOT_STORAGE_SORTED_VIEW`, `ocelot_sync_decoder_set_sorted_local` validates strictly ascending unsigned bytewise (`memcmp`) key order once at bind time. The caller must keep that memory slice alive and unmodified until `ocelot_sync_decoder_reset` or `ocelot_sync_decoder_destroy`.
+
+---
+
+## 2. C99 Quick Start — One-Way Rateless Sync (`<ocelot.h>`)
+
+`libocelot` links zero heap allocation symbols (`malloc`/`free`/`new`/`delete`). Size `64`-byte-aligned workspaces once via `ocelot_sync_plan`, initialize handles in place with `*_init`, and reuse the same buffers across sessions with `*_reset`:
+
+```c
+#include <ocelot.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void *align64(void *p) { return (void *)(((uintptr_t)p + 63u) & ~(uintptr_t)63u); }
+
+int main(void) {
+  uint64_t a[105], b[104];
+  uint8_t frame[1408];
+  size_t flen = 0u, sent = 0u, i;
+  void *er = NULL, *dr = NULL;
+  ocelot_sync_config_t cfg = {
+      .key_bytes = 8u,
+      .orientation = OCELOT_ORIENT_MOD4,
+      .storage = OCELOT_STORAGE_NONE,
+      .flags = OCELOT_SYNC_FLAG_PUBLIC_SESSION, /* pass 32 B exporter_32 on untrusted links */
+      .mtu_bytes = sizeof(frame),
+      .max_diff = 64u,
+      .session_id = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+  };
+  ocelot_sync_plan_t plan;
+  ocelot_sync_encoder_t *enc = NULL;
+  ocelot_sync_decoder_t *dec = NULL;
+  ocelot_progress_t prog = {OCELOT_PROGRESS_NEED_INPUT, 0u, 0u};
+  ocelot_diff_view_t view;
+  int rc = 1;
+
+  for (i = 0u; i < 100u; ++i) a[i] = b[i] = UINT64_C(0x1000000000000000) + (uint64_t)i * 1315423911ULL;
+  for (i = 0u; i < 5u; ++i) a[100u + i] = UINT64_C(0xAAAA000000000001) + (uint64_t)i;
+  for (i = 0u; i < 4u; ++i) b[100u + i] = UINT64_C(0xBBBB000000000001) + (uint64_t)i;
+
+  if (ocelot_sync_plan(&cfg, 1u, &plan) != OCELOT_OK) goto done;
+  er = malloc(plan.encoder_workspace_bytes + 64u);
+  dr = malloc(plan.decoder_workspace_bytes + 64u);
+  if (!er || !dr ||
+      ocelot_sync_encoder_init(&cfg, align64(er), plan.encoder_workspace_bytes, NULL, &enc) != OCELOT_OK ||
+      ocelot_sync_decoder_init(&cfg, align64(dr), plan.decoder_workspace_bytes, NULL, &dec) != OCELOT_OK ||
+      ocelot_sync_encoder_ingest_batch(enc, a, 105u) != OCELOT_OK ||
+      ocelot_sync_decoder_ingest_local_batch(dec, b, 104u) != OCELOT_OK) goto done;
+
+  while (prog.kind != OCELOT_PROGRESS_VERIFIED) {
+    if (ocelot_sync_encoder_emit_frame(enc, frame, sizeof(frame), &flen) != OCELOT_OK ||
+        ocelot_sync_decoder_ingest_frame(dec, frame, flen) != OCELOT_OK ||
+        ocelot_sync_decoder_poll(dec, &prog) != OCELOT_OK) goto done;
+    sent += flen;
+  }
+  if (ocelot_sync_decoder_diff_view(dec, &view) == OCELOT_OK &&
+      view.remote_only.count == 5u && view.local_only.count == 4u) {
+    printf("Reconciled |A\\B|=%lu |B\\A|=%lu in %lu wire B\n",
+           (unsigned long)view.remote_only.count,
+           (unsigned long)view.local_only.count, (unsigned long)sent);
+    rc = 0;
+  }
+done:
+  free(dr);
+  free(er);
+  return rc;
+}
+```
+
+---
+
+## 3. C99 Quick Start — Coded-Cell Streaming & 1-Packet `PinSketch` (`ocelot_stream_*`)
+
+When sets differ by at most `32` items and `OCELOT_STREAM_FLAG_PINSKETCH_D32` is enabled, Packet 0 (`OCELOT_STREAM_PACKET0_CELLS`) resolves the entire difference in a single `640 B` anchor frame; larger differences continue seamlessly by streaming additional coded cells:
+
+```c
+#include <ocelot.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void *align64(void *p) { return (void *)(((uintptr_t)p + 63u) & ~(uintptr_t)63u); }
+
+int main(void) {
+  uint64_t a[105], b[104], only_a[16], only_b[16];
+  size_t flen = 0u, na = 0u, nb = 0u, i;
+  void *er = NULL, *dr = NULL;
+  uint8_t *frame = NULL;
+  ocelot_stream_config_t cfg = {
+      .key_bytes = 8u,
+      .cell_kind = OCELOT_CELL_PAIR3,
+      .flags = OCELOT_STREAM_FLAG_PINSKETCH_D32,
+      .max_keys = 256u,
+      .max_cells = 128u,
+      .max_diff = 64u,
+      .session_id = {0x11u},
+  };
+  ocelot_stream_plan_t plan;
+  ocelot_stream_encoder_t *enc = NULL;
+  ocelot_stream_decoder_t *dec = NULL;
+  ocelot_progress_t prog = {OCELOT_PROGRESS_NEED_INPUT, 0u, 0u};
+  int rc = 1;
+
+  for (i = 0u; i < 100u; ++i) a[i] = b[i] = UINT64_C(0x1000000000000000) + (uint64_t)i * 1315423911ULL;
+  for (i = 0u; i < 5u; ++i) a[100u + i] = UINT64_C(0xAAAA000000000001) + (uint64_t)i;
+  for (i = 0u; i < 4u; ++i) b[100u + i] = UINT64_C(0xBBBB000000000001) + (uint64_t)i;
+
+  if (ocelot_stream_plan(&cfg, 1u, &plan) != OCELOT_OK) return 1;
+  er = malloc(plan.encoder_workspace_bytes + 64u);
+  dr = malloc(plan.decoder_workspace_bytes + 64u);
+  frame = (uint8_t *)malloc(plan.packet0_frame_bytes);
+  if (!er || !dr || !frame ||
+      ocelot_stream_encoder_init(&cfg, align64(er), plan.encoder_workspace_bytes, NULL, &enc) != OCELOT_OK ||
+      ocelot_stream_decoder_init(&cfg, align64(dr), plan.decoder_workspace_bytes, NULL, &dec) != OCELOT_OK ||
+      ocelot_stream_encoder_ingest_batch(enc, a, 105u) != OCELOT_OK ||
+      ocelot_stream_decoder_ingest_local_batch(dec, b, 104u) != OCELOT_OK) goto done;
+
+  if (ocelot_stream_encoder_emit_cells(enc, 0u, OCELOT_STREAM_PACKET0_CELLS,
+                                       frame, plan.packet0_frame_bytes, &flen) != OCELOT_OK ||
+      ocelot_stream_decoder_ingest_frame(dec, frame, flen) != OCELOT_OK ||
+      ocelot_stream_decoder_poll(dec, UINT32_MAX, 0u, &prog) != OCELOT_OK ||
+      prog.kind != OCELOT_PROGRESS_VERIFIED ||
+      ocelot_stream_decoder_extract_diff(dec, only_a, 16u, only_b, 16u, &na, &nb) != OCELOT_OK) goto done;
+
+  if (na == 5u && nb == 4u) {
+    printf("Packet-0 reconciled |A\\B|=%lu |B\\A|=%lu in %lu wire B\n",
+           (unsigned long)na, (unsigned long)nb, (unsigned long)flen);
+    rc = 0;
+  }
+done:
+  free(frame);
+  free(dr);
+  free(er);
+  return rc;
+}
+```
+
+See also [`examples/reconcile_demo.c`](../examples/reconcile_demo.c) and [`examples/sync_rateless_demo.c`](../examples/sync_rateless_demo.c) for complete runnable demos built by CMake.
+
+---
+
+## 4. Workspaces, Multi-Threading & Output Atomicity
+
+- **Caller-Owned `64`-Byte-Aligned Arenas:** Pass `max_threads` (`1..64`) to `ocelot_stream_plan` or `ocelot_sync_plan` to compute `encoder_workspace_bytes`, `decoder_workspace_bytes`, `encoder_scratch_bytes`, and `decoder_scratch_bytes`. If you prefer custom heap callbacks over in-place arenas, pass an `ocelot_allocator_t` to `*_create` / `*_destroy`.
+- **Bring-Your-Own Worker Pool (`ocelot_exec_t`):** Pass an optional `ocelot_exec_t` (`parallel_for`, `num_threads`, and `64`-byte-aligned `scratch`) to `*_init` / `*_reset` to parallelize batch key ingestion, SipHash index construction, sketch finalization, and `M4RI` linear solves with zero steady-state allocations. In C++20, Rust, Go, and Python, pre-built `ThreadPool` / `MtScratch` wrappers handle worker synchronization automatically.
+- **Output Preservation Guarantees:** On any error return — or before reconciliation reaches `OCELOT_PROGRESS_VERIFIED` — `*_diff_view()` and `*_extract_diff()` leave caller output views, destination buffers, and count variables untouched. `*_poll()` zeroes `ocelot_progress_t` counts when returning `OCELOT_OK` in `NEED_INPUT` / `MORE_WORK` states and leaves `ocelot_progress_t` untouched on error returns.
+
+---
+
+## 5. Transport Authentication & Framing Contracts
+
+- **Algebraic Verifiers vs. Cryptographic MACs:** `VTC-128` and `DualVtc128` are algebraic consistency verifiers designed to prevent false commits under random noise or premature truncation — they are not cryptographic MACs against an adversary who knows the active session keys.
+- **Authenticated Channel Binding (`exporter_32`):** On untrusted networks, run Ocelot over an authenticated encrypted transport (TLS 1.3, QUIC, Noise, or WireGuard), supply a fresh non-zero `16`-byte `session_id`, and bind a `32`-byte RFC 8446 / RFC 5705 transport exporter secret via `exporter_32`. `ocelot_sync_*` derives session keys via HKDF-SHA-256 (`PRK = HKDF-Extract(session_id, exporter_32)`, with a `max_diff`-independent 9-byte `info` transcript so multicast receivers with different `max_diff` caps share one stream) and rejects `exporter_32 == NULL` unless `OCELOT_SYNC_FLAG_PUBLIC_SESSION` is explicitly set.
+- **Public Sessions (`OCELOT_SYNC_FLAG_PUBLIC_SESSION`):** Intended strictly for trusted local links, benchmarks, or protocols where adversarial key-collision precomputation is out of scope; always validate recovered items at the application layer (for example, checking content hashes or signatures before accepting objects).
+- **Transport Delivery:** `ocelot_sync_*` expects ordered, contiguous-prefix frame delivery (`frame_seq = 0, 1, 2, ...`, such as QUIC streams, TCP, or sequence-checked datagrams). `ocelot_stream_*` tolerates arbitrary packet reordering, benign duplicate datagrams, and packet loss via `cell_start` framing and 32-slot burst interleaving.
