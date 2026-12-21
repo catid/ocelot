@@ -703,7 +703,18 @@ OCELOT_NOINLINE static uint32_t tu_sync_binary_factor(
     const uint32_t nrows    = sys->nrows;
     const uint32_t ncols    = sys->ncols;
     const uint32_t stride64 = sys->stride64;
-    if (nrows == 0u || ncols == 0u) return 1u;
+    if (nrows == 0u) return 1u;
+    if (ncols == 0u) {
+        if (nrows > 8192u) return 0u;
+        const uint32_t nb = sys->pv_bytes + (sys->stateless ? 1u : 0u);
+        const uint32_t chk_b = (nb < 32u) ? nb : 32u;
+        for (uint32_t r = 0u; r < nrows; ++r) {
+            for (uint32_t b = 0u; b < chk_b; ++b) {
+                if (sys->rhs[r].b[b] != 0u) return 0u;
+            }
+        }
+        return 1u;
+    }
     sys->rank = 0u;
     if (stride64 > 128u || (stride64 & 7u) != 0u || ncols > stride64 * 64u || nrows > 8192u) return 0u;
 

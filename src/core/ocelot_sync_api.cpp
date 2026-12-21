@@ -51,7 +51,7 @@ static ocelot_status_t validate_and_copy_sync_exec(
     return OCELOT_OK;
 }
 
-static bool sync_replay_plane1(ocelot::SyncDecoder& dec) noexcept {
+static ocelot_status_t sync_replay_plane1(ocelot::SyncDecoder& dec) noexcept {
     ocelot::sync_bind_plane1_overlay(dec);
     ocelot::sync_p1_init_state(dec);
     dec.p1_initialized = 1u;
@@ -62,15 +62,26 @@ static bool sync_replay_plane1(ocelot::SyncDecoder& dec) noexcept {
     for (uint32_t s = 1u; s <= dec.ingested_p1_split; ++s) {
         if (!ocelot::sync_ingest_split(dec, s)) {
             dec.state = ocelot::SyncDecState::kFailed;
-            return false;
+            return OCELOT_CORRUPT;
         }
         if ((s & 31u) == 0u || s == dec.ingested_p1_split) {
             ocelot::sync_drain_peel(dec);
-            if (dec.state == ocelot::SyncDecState::kFailed) return false;
+            if (dec.state == ocelot::SyncDecState::kFailed) return OCELOT_BAD_STATE;
         }
     }
     dec.active_overlay = 1u;
-    return true;
+    return OCELOT_OK;
+}
+
+static void sync_loc_set_sig(const uint64_t* locs, uint32_t n, uint64_t& s0, uint64_t& s1) noexcept {
+    uint64_t a = 0ULL, b = 0ULL;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint64_t h = ocelot::sync_core_splitmix64(locs[i] ^ 0x9E3779B97F4A7C15ULL);
+        a ^= h;
+        b += h;
+    }
+    s0 = a;
+    s1 = b;
 }
 
 static void sync_stage2a_worker(void* raw_ctx, uint32_t wid, uint32_t nw) noexcept {
@@ -304,12 +315,24 @@ static ocelot_status_t sync_decode_step(ocelot::SyncDecoder& dec) noexcept {
         return OCELOT_EXHAUSTED;
     };
 
+    bool     had_prev_gate      = false;
+    uint32_t prev_gate_count    = 0u;
+    uint32_t prev_gate_min_r    = 0u;
+    uint64_t prev_gate_sig0     = 0ULL;
+    uint64_t prev_gate_sig1     = 0ULL;
     if (dec.have_cached_locs != 0u) {
         const bool have_new_p1 = (dec.parse_p1_split > dec.last_p1_fail_splits ||
                                   dec.wire_head_rx > dec.last_p1_fail_hm);
-        if (dec.last_fail_commit_corrupt != 0u ||
-            dec.wire_head_rx > dec.last_p1_fail_hm ||
-            (have_new_p1 && (dec.last_fail_nullity_cap != 0u || stream_exhausted))) {
+        if (dec.last_fail_commit_corrupt != 0u || have_new_p1) {
+            /* R2-P1-1: Always reconsider fresh Plane-1 splits/head moments before any rank-deficit skip;
+             * preserve min_useful_p2_r ONLY if re-solved Plane-1 yields the exact same locator set. */
+            if (dec.last_fail_commit_corrupt == 0u && dec.last_fail_nullity_cap == 0u &&
+                dec.min_useful_p2_r > dec.parse_p2_r && !stream_exhausted) {
+                had_prev_gate   = true;
+                prev_gate_count = dec.cached_loc_count;
+                prev_gate_min_r = dec.min_useful_p2_r;
+                sync_loc_set_sig(dec.locators, dec.cached_loc_count, prev_gate_sig0, prev_gate_sig1);
+            }
             dec.have_cached_locs = 0u;
             dec.min_useful_p2_r  = 0u;
         } else {
@@ -353,8 +376,9 @@ static ocelot_status_t sync_decode_step(ocelot::SyncDecoder& dec) noexcept {
     dec.last_fail_nullity_cap    = 0u;
 
     if (dec.active_overlay != 1u) {
-        if (!sync_replay_plane1(dec)) {
-            return OCELOT_CORRUPT;
+        const ocelot_status_t rst = sync_replay_plane1(dec);
+        if (rst != OCELOT_OK) {
+            return rst;
         }
     }
 
@@ -390,6 +414,16 @@ static ocelot_status_t sync_decode_step(ocelot::SyncDecoder& dec) noexcept {
     dec.min_useful_p2_r     = 0u;
     dec.last_p1_fail_splits = dec.parse_p1_split;
     dec.last_p1_fail_hm     = dec.wire_head_rx;
+
+    if (had_prev_gate && dec.p1.out_count == prev_gate_count && !stream_exhausted &&
+        dec.parse_p2_r < prev_gate_min_r) {
+        uint64_t new_sig0 = 0ULL, new_sig1 = 0ULL;
+        sync_loc_set_sig(dec.locators, dec.p1.out_count, new_sig0, new_sig1);
+        if (new_sig0 == prev_gate_sig0 && new_sig1 == prev_gate_sig1) {
+            dec.min_useful_p2_r = prev_gate_min_r;
+            return OCELOT_NEED_MORE;
+        }
+    }
 
     const ocelot_status_t pst = sync_try_plane2_and_commit(dec, stream_exhausted);
     if (pst == OCELOT_OK || pst == OCELOT_CAPACITY || pst == OCELOT_BAD_STATE) {

@@ -675,3 +675,40 @@ def test_python_r2_stream_merge_partial_and_reset_cleanup():
         with pytest.raises(ocelot.OcelotError):
             dec.reset(bad_cfg)
         dec.reset(scfg)
+
+    # R2-P1-10: bytes subclass overriding __buffer__ MUST be rejected by set_sorted_local (PyBytes_CheckExact)
+    class _EvilBytes(bytes):
+        pass
+    scfg_sv = ocelot.SyncConfig.public(
+        key_bytes=8,
+        orientation=ocelot.Orientation.MEMBER_INDEX,
+        storage=ocelot.Storage.SORTED_VIEW,
+        max_keys=0,
+        max_diff=64,
+        session_id=b"\x55" * 16,
+    )
+    with ocelot.SyncDecoder(scfg_sv) as sv_dec:
+        with pytest.raises(TypeError):
+            sv_dec.set_sorted_local(_EvilBytes(struct.pack("<2Q", 1, 2)))
+
+    # R2-P0-1: SyncDecoder.ingest_frame with shared MtScratch MUST serialize & fail closed after scratch.close()
+    scfg_mt = ocelot.SyncConfig.public(
+        key_bytes=8,
+        orientation=ocelot.Orientation.MOD4,
+        storage=ocelot.Storage.NONE,
+        max_keys=0,
+        max_diff=64,
+        session_id=b"\x66" * 16,
+    )
+    plan4 = scfg_mt.plan(4)
+    need = max(plan4.encoder_scratch_bytes, plan4.decoder_scratch_bytes)
+    with ocelot.MtScratch(need, 4) as sc_shared:
+        with ocelot.SyncEncoder(scfg_mt, num_threads=4, scratch=sc_shared) as e_mt, \
+             ocelot.SyncDecoder(scfg_mt, num_threads=4, scratch=sc_shared) as d_mt:
+            e_mt.ingest_batch(struct.pack("<4Q", 10, 20, 30, 40))
+            d_mt.ingest_local_batch(struct.pack("<4Q", 10, 20, 50, 60))
+            fr0 = e_mt.emit_frame()
+            sc_shared.close()
+            with pytest.raises(ocelot.OcelotError) as exc_info:
+                d_mt.ingest_frame(fr0)
+            check(exc_info.value.code == ocelot.Status.BAD_STATE)

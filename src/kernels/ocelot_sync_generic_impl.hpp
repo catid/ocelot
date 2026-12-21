@@ -65,7 +65,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
 
 #if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES)
     if (kb == 8u) {
-        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp);
+        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(&tile->sb_tmp);
         for (; i + 8u <= count; i += 8u) {
             const uint8_t* const rptr = keys + static_cast<size_t>(i) * 8u;
             sync_vaes512_whiten_key8_x8(rptr, prp, tile->w8 + i);
@@ -95,7 +95,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
             sync_gfni_dense11_key8_batch(dc8, tile->w8 + i, 8u, tile->sb_tmp[7]);
         }
     } else if (kb == 16u) {
-        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp);
+        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(&tile->sb_tmp);
         for (; i + 8u <= count; i += 8u) {
             const SyncU128Pair sh = sync_vaes512_whiten_vtc_key16_x8_sum(
                 keys + static_cast<size_t>(i) * 16u, prp, tile->wbuf + static_cast<size_t>(i) * 32u);
@@ -121,7 +121,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
             }
         }
     } else if (kb == 32u) {
-        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp);
+        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(&tile->sb_tmp);
         for (; i + 8u <= count; i += 8u) {
             uint64_t sh0a = 0ULL, sh1a = 0ULL, sh0b = 0ULL, sh1b = 0ULL;
             sync_vaes512_whiten_vtc_key32_x4_sum(keys + static_cast<size_t>(i) * 32u,      prp, tile->wbuf + static_cast<size_t>(i) * 32u,      sh0a, sh1a);
@@ -150,7 +150,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
     }
 #elif defined(OCELOT_SYNC_HAS_HW_AES_V128)
     if (kb == 8u) {
-        uint8_t* const dc4 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
+        uint8_t* const dc4 = reinterpret_cast<uint8_t*>(&tile->sb_tmp);
         for (; i + 4u <= count; i += 4u) {
             const SyncU128Pair sh = sync_v128_whiten_vtc_key8_x4(keys + static_cast<size_t>(i) * 8u, prp, tile->w8 + i);
             if (sub_vtc) { vtc0 -= sh.h0; vtc1 -= sh.h1; }
@@ -188,7 +188,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
 #endif
         }
     } else if (kb == 16u) {
-        uint8_t* const dc4 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
+        uint8_t* const dc4 = reinterpret_cast<uint8_t*>(&tile->sb_tmp);
         for (; i + 4u <= count; i += 4u) {
             const SyncU128Pair sh = sync_v128_whiten_vtc_key16_x4(keys + static_cast<size_t>(i) * 16u, prp, tile->wbuf + static_cast<size_t>(i) * 32u);
             if (sub_vtc) { vtc0 -= sh.h0; vtc1 -= sh.h1; }
@@ -213,7 +213,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
             }
         }
     } else if (kb == 32u) {
-        uint8_t* const dc4 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
+        uint8_t* const dc4 = reinterpret_cast<uint8_t*>(&tile->sb_tmp);
         for (; i + 4u <= count; i += 4u) {
             const SyncU128Pair sha = sync_v128_whiten_vtc_key32_x2(keys + static_cast<size_t>(i) * 32u,      prp, tile->wbuf + static_cast<size_t>(i) * 32u);
             const SyncU128Pair shb = sync_v128_whiten_vtc_key32_x2(keys + static_cast<size_t>(i + 2u) * 32u, prp, tile->wbuf + static_cast<size_t>(i + 2u) * 32u);
@@ -252,7 +252,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
 #endif
 
         uint64_t u48 = 0ULL;
-        uint8_t* const dc  = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
+        uint8_t* const dc  = reinterpret_cast<uint8_t*>(&tile->sb_tmp);
         if (kb == 8u) {
             const uint64_t w = sync_whiten_key8_one(sync_rd_le64(kptr), prp);
             tile->w8[i] = w;

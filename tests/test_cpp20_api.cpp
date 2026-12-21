@@ -36,10 +36,19 @@ concept HasRvalueBind = requires(T p, ocelot::AlignedBuffer& s) { std::move(p).b
 template <typename T>
 concept HasRvalueDiffView = requires(T d) { std::move(d).diff_view(); };
 
+template <typename T>
+concept HasRvalueData = requires(T t) { std::move(t).data(); };
+template <typename T>
+concept HasRvalueRaw = requires(T t) { std::move(t).raw(); };
 static_assert(!HasRvalueSpan<ocelot::AlignedBuffer>, "AlignedBuffer::span()&& must be deleted");
+static_assert(!HasRvalueData<ocelot::AlignedBuffer>, "AlignedBuffer::data()&& must be deleted");
 static_assert(!HasRvalueBind<ocelot::ThreadPool>, "ThreadPool::bind()&& must be deleted");
 static_assert(!HasRvalueDiffView<ocelot::StreamDecoder>, "StreamDecoder::diff_view()&& must be deleted");
 static_assert(!HasRvalueDiffView<ocelot::SyncDecoder>, "SyncDecoder::diff_view()&& must be deleted");
+static_assert(!HasRvalueRaw<ocelot::StreamEncoder>, "StreamEncoder::raw()&& must be deleted");
+static_assert(!HasRvalueRaw<ocelot::StreamDecoder>, "StreamDecoder::raw()&& must be deleted");
+static_assert(!HasRvalueRaw<ocelot::SyncEncoder>, "SyncEncoder::raw()&& must be deleted");
+static_assert(!HasRvalueRaw<ocelot::SyncDecoder>, "SyncDecoder::raw()&& must be deleted");
 
 #if TEST_CPP20_HAS_PTHREADS
 struct SharedPoolJob {
@@ -111,8 +120,10 @@ static void* shared_pool_worker_entry(void* raw) {
 }
 
 struct NestedDispatchCtx {
-    ocelot_exec_t          ex;
+    ocelot_exec_t          ex_a;
+    ocelot_exec_t          ex_b;
     std::atomic<uint32_t>  outer_hits{0u};
+    std::atomic<uint32_t>  mid_hits{0u};
     std::atomic<uint32_t>  inner_hits{0u};
 };
 
@@ -120,11 +131,17 @@ static void inner_task(void* ctx, uint32_t, uint32_t) {
     static_cast<NestedDispatchCtx*>(ctx)->inner_hits.fetch_add(1u, std::memory_order_relaxed);
 }
 
+static void mid_task_to_a(void* ctx, uint32_t, uint32_t) {
+    NestedDispatchCtx* n = static_cast<NestedDispatchCtx*>(ctx);
+    n->mid_hits.fetch_add(1u, std::memory_order_relaxed);
+    /* R2-P0-5: Cross-pool reentrancy (Pool A -> Pool B -> Pool A) MUST run inline without deadlocking */
+    n->ex_a.thread_fn(n->ex_a.pool_ctx, n->ex_a.num_threads, &inner_task, n);
+}
+
 static void outer_task(void* ctx, uint32_t, uint32_t) {
     NestedDispatchCtx* n = static_cast<NestedDispatchCtx*>(ctx);
     n->outer_hits.fetch_add(1u, std::memory_order_relaxed);
-    /* Nested reentrant dispatch from BOTH worker 0 (submitter) and helper workers MUST NOT deadlock */
-    n->ex.thread_fn(n->ex.pool_ctx, n->ex.num_threads, &inner_task, n);
+    n->ex_b.thread_fn(n->ex_b.pool_ctx, n->ex_b.num_threads, &mid_task_to_a, n);
 }
 #endif
 
@@ -302,11 +319,14 @@ static void test_cpp20_wrapper_api() {
         CHECK(::pthread_join(t2, nullptr) == 0);
         CHECK(j1.ok && j2.ok);
 
+        auto pool_b_r = ocelot::ThreadPool::create(4u);
+        CHECK(pool_b_r.ok());
         NestedDispatchCtx nctx{};
-        nctx.ex = pool.bind(b_assigned, 4u);
-        CHECK(nctx.ex.thread_fn != nullptr && nctx.ex.num_threads == 4u);
-        nctx.ex.thread_fn(nctx.ex.pool_ctx, nctx.ex.num_threads, &outer_task, &nctx);
-        CHECK(nctx.outer_hits.load() == 4u && nctx.inner_hits.load() == 16u);
+        nctx.ex_a = pool.bind(b_assigned, 4u);
+        nctx.ex_b = pool_b_r.value.bind(b_assigned, 4u);
+        CHECK(nctx.ex_a.thread_fn != nullptr && nctx.ex_b.thread_fn != nullptr);
+        nctx.ex_a.thread_fn(nctx.ex_a.pool_ctx, nctx.ex_a.num_threads, &outer_task, &nctx);
+        CHECK(nctx.outer_hits.load() == 4u && nctx.mid_hits.load() == 16u && nctx.inner_hits.load() == 64u);
     }
 #endif
 }

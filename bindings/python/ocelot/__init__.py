@@ -587,10 +587,12 @@ class StreamEncoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned)
         fn = _FN_STREAM_ENC_INIT if reinit else _FN_STREAM_ENC_RESET
-        epoch = 0
+        epoch = int(self._arena.begin_reset())
+        if epoch == 0:
+            raise OcelotError(Status.BAD_STATE, "reset claim rejected")
         committed = False
         try:
-            st, _handle, epoch = self._arena.exec_reset(
+            st, _handle, _ep = self._arena.exec_reset(
                 False,
                 reinit,
                 fn,
@@ -747,10 +749,12 @@ class StreamDecoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned)
         fn = _FN_STREAM_DEC_INIT if reinit else _FN_STREAM_DEC_RESET
-        epoch = 0
+        epoch = int(self._arena.begin_reset())
+        if epoch == 0:
+            raise OcelotError(Status.BAD_STATE, "reset claim rejected")
         committed = False
         try:
-            st, _handle, epoch = self._arena.exec_reset(
+            st, _handle, _ep = self._arena.exec_reset(
                 True,
                 reinit,
                 fn,
@@ -1085,10 +1089,12 @@ class SyncEncoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned or self._arena.is_fork_inherited)
         fn = _FN_SYNC_ENC_INIT if reinit else _FN_SYNC_ENC_RESET
-        epoch = 0
+        epoch = int(self._arena.begin_reset())
+        if epoch == 0:
+            raise OcelotError(Status.BAD_STATE, "reset claim rejected")
         committed = False
         try:
-            st, _handle, epoch = self._arena.exec_sync_reset(
+            st, _handle, _ep = self._arena.exec_sync_reset(
                 False,
                 reinit,
                 fn,
@@ -1232,10 +1238,12 @@ class SyncDecoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned or self._arena.is_fork_inherited)
         fn = _FN_SYNC_DEC_INIT if reinit else _FN_SYNC_DEC_RESET
-        epoch = 0
+        epoch = int(self._arena.begin_reset())
+        if epoch == 0:
+            raise OcelotError(Status.BAD_STATE, "reset claim rejected")
         committed = False
         try:
-            st, _handle, epoch = self._arena.exec_sync_reset(
+            st, _handle, _ep = self._arena.exec_sync_reset(
                 True,
                 reinit,
                 fn,
@@ -1270,7 +1278,8 @@ class SyncDecoder:
         _check(int(st))
 
     def ingest_frame(self, frame: bytes | bytearray | memoryview) -> None:
-        st = _py_mt.sync_dec_ingest_frame_fast(_FN_SYNC_DEC_INGEST_FRAME, self._arena, frame)
+        sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
+        st = _py_mt.sync_dec_ingest_frame_fast(_FN_SYNC_DEC_INGEST_FRAME, self._arena, frame, sc_nat)
         _check(int(st))
 
     def poll(self) -> Progress:

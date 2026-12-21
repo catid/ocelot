@@ -902,3 +902,181 @@ func TestGoSharedPoolSharedScratchAndDeferredCloseLeases(t *testing.T) {
 		t.Fatalf("concurrent shared pool/scratch failure: %v", err)
 	}
 }
+
+// R2-P1-11: True concurrent shared-pool test with ONE ThreadPool and INDEPENDENT MtScratch arenas
+// per goroutine (no shared execMu serialization) + barrier start + confirmed MT dispatches + exact keys.
+func TestGoSharedPoolIndependentScratchesConcurrency(t *testing.T) {
+	pool, err := ocelot.NewThreadPool(4)
+	if err != nil {
+		t.Fatalf("NewThreadPool(4): %v", err)
+	}
+	defer pool.Close()
+
+	var exp [32]byte
+	for i := range exp {
+		exp[i] = byte(0x71 + i)
+	}
+	baseCfg := ocelot.NewSyncConfigAuthenticated(8, ocelot.OrientMod4, ocelot.StorageNone, 0, 256, [16]byte{1}, exp)
+	plan4, err := baseCfg.Plan(4)
+	if err != nil {
+		t.Fatalf("Plan(4): %v", err)
+	}
+	need := plan4.EncoderScratchBytes
+	if plan4.DecoderScratchBytes > need {
+		need = plan4.DecoderScratchBytes
+	}
+
+	const workers = 4
+	start := make(chan struct{})
+	var ready sync.WaitGroup
+	ready.Add(workers)
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	for g := 0; g < workers; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			scrEnc, err := ocelot.NewMtScratchWithPool(pool, need)
+			if err != nil {
+				ready.Done()
+				errCh <- err
+				return
+			}
+			defer scrEnc.Close()
+			scrDec, err := ocelot.NewMtScratchWithPool(pool, need)
+			if err != nil {
+				ready.Done()
+				errCh <- err
+				return
+			}
+			defer scrDec.Close()
+
+			var sid [16]byte
+			sid[0] = byte(0xC0 + gid)
+			ec := ocelot.NewSyncConfigAuthenticated(8, ocelot.OrientMod4, ocelot.StorageNone, 0, 256, sid, exp)
+			enc, err := ocelot.NewSyncEncoderWithScratch(ec, 4, scrEnc)
+			if err != nil {
+				ready.Done()
+				errCh <- err
+				return
+			}
+			defer enc.Close()
+			dec, err := ocelot.NewSyncDecoderWithScratch(ec, 4, scrDec)
+			if err != nil {
+				ready.Done()
+				errCh <- err
+				return
+			}
+			defer dec.Close()
+
+			const sharedN = 2500
+			const diffN = 12
+			remU := make([]uint64, 0, sharedN+diffN)
+			locU := make([]uint64, 0, sharedN+diffN)
+			expRem := make([]uint64, 0, diffN)
+			expLoc := make([]uint64, 0, diffN)
+			for i := uint64(0); i < sharedN; i++ {
+				k := (uint64(gid+1) << 44) | (i*17 + 3)
+				remU = append(remU, k)
+				locU = append(locU, k)
+			}
+			for i := uint64(0); i < diffN; i++ {
+				rk := (uint64(gid+1) << 44) | (5_000_000 + i*19)
+				lk := (uint64(gid+1) << 44) | (6_000_000 + i*23)
+				remU = append(remU, rk)
+				locU = append(locU, lk)
+				expRem = append(expRem, rk)
+				expLoc = append(expLoc, lk)
+			}
+			remB := u64sToLE(remU)
+			locB := u64sToLE(locU)
+			expRemB := u64sToLE(expRem)
+			expLocB := u64sToLE(expLoc)
+
+			ready.Done()
+			<-start
+
+			for round := 0; round < 4; round++ {
+				if err := enc.Reset(nil); err != nil {
+					errCh <- err
+					return
+				}
+				if err := dec.Reset(nil); err != nil {
+					errCh <- err
+					return
+				}
+				if err := enc.IngestBatch(remB); err != nil {
+					errCh <- err
+					return
+				}
+				if err := dec.IngestLocalBatch(locB); err != nil {
+					errCh <- err
+					return
+				}
+				verified := false
+				for f := 0; f < 32; f++ {
+					fr, err := enc.EmitFrame()
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if err := dec.IngestFrame(fr); err != nil {
+						errCh <- err
+						return
+					}
+					prog, err := dec.Poll()
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if prog.IsVerified() {
+						verified = true
+						break
+					}
+				}
+				if !verified {
+					errCh <- ocelot.StatusError{Code: ocelot.StatusExhausted}
+					return
+				}
+				r, l, err := dec.ExtractDiff()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if len(r) != len(expRemB) || len(l) != len(expLocB) {
+					errCh <- ocelot.StatusError{Code: ocelot.StatusCorrupt}
+					return
+				}
+				// Verify exact bytewise sorted key membership
+				for i := 0; i < diffN; i++ {
+					foundR, foundL := false, false
+					for j := 0; j < diffN; j++ {
+						if bytes.Equal(r[j*8:(j+1)*8], expRemB[i*8:(i+1)*8]) {
+							foundR = true
+						}
+						if bytes.Equal(l[j*8:(j+1)*8], expLocB[i*8:(i+1)*8]) {
+							foundL = true
+						}
+					}
+					if !foundR || !foundL {
+						errCh <- ocelot.StatusError{Code: ocelot.StatusCorrupt}
+						return
+					}
+				}
+			}
+		}(g)
+	}
+
+	ready.Wait()
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("independent-scratch shared-pool worker failed: %v", err)
+	}
+	_, _, dispatches, wakeups := pool.StatsForTest()
+	if dispatches == 0 || wakeups == 0 {
+		t.Fatalf("expected non-zero shared-pool MT dispatches and wakeups, got dispatches=%d wakeups=%d", dispatches, wakeups)
+	}
+}

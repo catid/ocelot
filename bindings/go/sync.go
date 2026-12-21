@@ -298,9 +298,11 @@ type SyncWireHeader struct {
 }
 
 func DecodeSyncWireHeader(frame []byte) (SyncWireHeader, error) {
-	ptr := emptyFramePtr()
+	var ptr unsafe.Pointer
 	if len(frame) > 0 {
 		ptr = unsafe.Pointer(&frame[0])
+	} else {
+		ptr = emptyFramePtr()
 	}
 	var raw C.ocelot_sync_wire_header_t
 	rc := C.ocelot_sync_wire_header_decode(ptr, C.size_t(len(frame)), &raw)
@@ -962,9 +964,16 @@ func (d *SyncDecoder) IngestFrame(frame []byte) error {
 	if st.closed || st.handle == nil {
 		return StatusError{Code: StatusBadState}
 	}
-	ptr := emptyFramePtr()
+	var ptr unsafe.Pointer
 	if len(frame) > 0 {
 		ptr = unsafe.Pointer(&frame[0])
+	} else {
+		ptr = emptyFramePtr()
+	}
+	/* R2-P0-2: First frame invokes parallel sync_finalize_sketch on bound_exec.scratch. */
+	if st.boundScratch != nil {
+		st.boundScratch.execMu.Lock()
+		defer st.boundScratch.execMu.Unlock()
 	}
 	rc := C.ocelot_sync_decoder_ingest_frame(st.handle, ptr, C.size_t(len(frame)))
 	runtime.KeepAlive(frame)
@@ -992,8 +1001,9 @@ func (d *SyncDecoder) Poll() (Progress, error) {
 	return progressFromC(st.cscratch.prog)
 }
 
-// WithDiffView invokes fn with scoped zero-copy borrowed diff slices while holding the
-// decoder lock and retaining the native arena alive. Slices MUST NOT escape fn.
+// WithDiffView invokes fn with scoped, read-only zero-copy borrowed diff slices while
+// holding the decoder lock and retaining the native arena alive. Callers MUST NOT mutate
+// the slices, let them escape fn, or reentrantly call methods on d from inside fn.
 func (d *SyncDecoder) WithDiffView(fn func(DiffView) error) error {
 	if fn == nil {
 		return StatusError{Code: StatusInvalidInput}

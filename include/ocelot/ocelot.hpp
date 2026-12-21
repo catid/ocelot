@@ -154,8 +154,10 @@ public:
         }
     }
 
-    uint8_t*       data() noexcept { return ptr_; }
-    const uint8_t* data() const noexcept { return ptr_; }
+    uint8_t*       data() & noexcept { return ptr_; }
+    const uint8_t* data() const & noexcept { return ptr_; }
+    uint8_t*       data() && = delete;
+    const uint8_t* data() const && = delete;
     size_t         size() const noexcept { return size_; }
     bool           empty() const noexcept { return size_ == 0u; }
 
@@ -267,11 +269,19 @@ public:
 #endif
     }
 
+    /*
+     * Strict quiescence contract: callers MUST ensure no threads or bound handles are
+     * concurrently submitting new work (and MUST NOT call `reset()`/`~ThreadPool()` from
+     * inside an active pool task callback) before resetting, move-assigning, or destroying.
+     */
     void reset() noexcept {
 #if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
         if (!state_) return;
         State* st = state_;
         state_ = nullptr;
+        /* Drain any in-flight submitter when invoked outside a task callback. */
+        const bool drain = (tl_dispatch_depth == 0u);
+        if (drain) ::pthread_mutex_lock(&st->submit_mu);
         ::pthread_mutex_lock(&st->mu);
         st->stop = true;
         for (uint32_t j = 0u; j < st->num_threads - 1u; ++j) {
@@ -282,6 +292,7 @@ public:
             ::pthread_join(st->threads[j], nullptr);
             ::pthread_cond_destroy(&st->cv_worker[j]);
         }
+        if (drain) ::pthread_mutex_unlock(&st->submit_mu);
         ::pthread_cond_destroy(&st->cv_done);
         ::pthread_mutex_destroy(&st->mu);
         ::pthread_mutex_destroy(&st->submit_mu);
@@ -366,9 +377,11 @@ private:
                 const uint32_t stride     = self->num_threads;
                 ::pthread_mutex_unlock(&self->mu);
 
+                ++tl_dispatch_depth;
                 for (uint32_t id = slot; id < tot; id += stride) {
                     fn(ctx, id, tot);
                 }
+                --tl_dispatch_depth;
 
                 ::pthread_mutex_lock(&self->mu);
                 if (--self->remaining == 0u) {
@@ -380,28 +393,19 @@ private:
 
     explicit constexpr ThreadPool(State* s) noexcept : state_(s) {}
 
+    /* R2-P0-5: Shared TLS depth ensures any same-pool OR cross-pool nested dispatch executes inline. */
+    inline static thread_local uint32_t tl_dispatch_depth = 0u;
+
     static void c_trampoline(void* pool_ctx, uint32_t nt, ocelot_task_fn_t fn, void* tctx) noexcept {
-        if (nt <= 1u || !pool_ctx) {
+        if (nt <= 1u || !pool_ctx || tl_dispatch_depth > 0u) {
+            ++tl_dispatch_depth;
             for (uint32_t i = 0u; i < nt; ++i) fn(tctx, i, nt);
+            --tl_dispatch_depth;
             return;
         }
         State* self = static_cast<State*>(pool_ctx);
-        /* Worker-thread reentrancy: run nested dispatch inline without deadlocking on submit_mu */
-        const pthread_t me = ::pthread_self();
-        for (uint32_t j = 0u; j < self->num_threads - 1u; ++j) {
-            if (::pthread_equal(self->threads[j], me) != 0) {
-                for (uint32_t i = 0u; i < nt; ++i) fn(tctx, i, nt);
-                return;
-            }
-        }
-        /* Serialize concurrent submissions from handles sharing this pool; reentrant submitter runs inline */
+        /* Serialize concurrent submissions from handles sharing this pool */
         ::pthread_mutex_lock(&self->submit_mu);
-        if (self->dispatch_depth != 0u) {
-            ::pthread_mutex_unlock(&self->submit_mu);
-            for (uint32_t i = 0u; i < nt; ++i) fn(tctx, i, nt);
-            return;
-        }
-        self->dispatch_depth = 1u;
         const uint32_t helpers = ((nt - 1u) < (self->num_threads - 1u))
                                      ? (nt - 1u)
                                      : (self->num_threads - 1u);
@@ -417,9 +421,11 @@ private:
         }
         ::pthread_mutex_unlock(&self->mu);
 
+        ++tl_dispatch_depth;
         for (uint32_t id = 0u; id < nt; id += self->num_threads) {
             fn(tctx, id, nt);
         }
+        --tl_dispatch_depth;
 
         ::pthread_mutex_lock(&self->mu);
         while (self->remaining != 0u) {
@@ -429,7 +435,6 @@ private:
         self->task_ctx  = nullptr;
         self->active_nt = 1u;
         ::pthread_mutex_unlock(&self->mu);
-        self->dispatch_depth = 0u;
         ::pthread_mutex_unlock(&self->submit_mu);
     }
 
@@ -511,8 +516,10 @@ public:
         return {written, st};
     }
 
-    ocelot_stream_encoder_t*       raw() noexcept { return handle_; }
-    const ocelot_stream_encoder_t* raw() const noexcept { return handle_; }
+    ocelot_stream_encoder_t*       raw() & noexcept { return handle_; }
+    const ocelot_stream_encoder_t* raw() const & noexcept { return handle_; }
+    ocelot_stream_encoder_t*       raw() && = delete;
+    const ocelot_stream_encoder_t* raw() const && = delete;
 
 private:
     explicit constexpr StreamEncoder(ocelot_stream_encoder_t* h, bool owned) noexcept
@@ -629,8 +636,10 @@ public:
         return {cnt, st};
     }
 
-    ocelot_stream_decoder_t*       raw() noexcept { return handle_; }
-    const ocelot_stream_decoder_t* raw() const noexcept { return handle_; }
+    ocelot_stream_decoder_t*       raw() & noexcept { return handle_; }
+    const ocelot_stream_decoder_t* raw() const & noexcept { return handle_; }
+    ocelot_stream_decoder_t*       raw() && = delete;
+    const ocelot_stream_decoder_t* raw() const && = delete;
 
 private:
     explicit constexpr StreamDecoder(ocelot_stream_decoder_t* h, bool owned) noexcept
@@ -707,8 +716,10 @@ public:
         return {written, st};
     }
 
-    ocelot_sync_encoder_t*       raw() noexcept { return handle_; }
-    const ocelot_sync_encoder_t* raw() const noexcept { return handle_; }
+    ocelot_sync_encoder_t*       raw() & noexcept { return handle_; }
+    const ocelot_sync_encoder_t* raw() const & noexcept { return handle_; }
+    ocelot_sync_encoder_t*       raw() && = delete;
+    const ocelot_sync_encoder_t* raw() const && = delete;
 
 private:
     explicit constexpr SyncEncoder(ocelot_sync_encoder_t* h, bool owned) noexcept
@@ -854,8 +865,10 @@ public:
         return {cnt, st};
     }
 
-    ocelot_sync_decoder_t*       raw() noexcept { return handle_; }
-    const ocelot_sync_decoder_t* raw() const noexcept { return handle_; }
+    ocelot_sync_decoder_t*       raw() & noexcept { return handle_; }
+    const ocelot_sync_decoder_t* raw() const & noexcept { return handle_; }
+    ocelot_sync_decoder_t*       raw() && = delete;
+    const ocelot_sync_decoder_t* raw() const && = delete;
 
 private:
     explicit constexpr SyncDecoder(ocelot_sync_decoder_t* h, uint32_t kb, bool owned) noexcept

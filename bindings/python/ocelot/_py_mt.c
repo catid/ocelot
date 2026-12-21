@@ -1051,6 +1051,13 @@ static void arena_obj_release_sorted_view(NativeArenaObject *self) {
     }
 }
 
+static void arena_obj_maybe_release_reclaimed_sorted_view(NativeArenaObject *self) {
+    if (self && self->has_sorted_view && self->inner &&
+        atomic_load_explicit(&self->inner->reclaimed, memory_order_acquire)) {
+        arena_obj_release_sorted_view(self);
+    }
+}
+
 struct NativeScratchInner;
 typedef struct NativeScratchInner NativeScratchInner;
 static PyTypeObject NativeScratchType;
@@ -1679,6 +1686,7 @@ static PyObject *NativeArena_exit(NativeArenaObject *self, PyObject *const *args
         native_arena_finish_reclaim_unlocked(in, d);
         Py_END_ALLOW_THREADS
     }
+    arena_obj_maybe_release_reclaimed_sorted_view(self);
     native_arena_inner_release(in, 1u);
     Py_RETURN_FALSE;
 }
@@ -1960,7 +1968,7 @@ static PyObject *NativeArena_begin_reset(NativeArenaObject *self, PyObject *Py_U
     if (arena_monitor_acquire(in, 0, 0) == 0) {
         if (!atomic_load_explicit(&in->closed, memory_order_relaxed) &&
             in->ptr != NULL && !in->reset_active && !in->reset_publishing &&
-            !in->sync_op_active && !(in->has_sync_cfg && atomic_load_explicit(&in->origin_fork_gen, memory_order_acquire) != current_fork_gen())) {
+            !in->sync_op_active) {
             in->reset_epoch += 1ULL;
             if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
             in->reset_active = 1; in->reset_owner_tid = in->owner_tid;
@@ -2071,7 +2079,8 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
             }
         }
         if (exec_ok) {
-            if (atomic_load_explicit(&in->closed, memory_order_relaxed) || !in->ptr || in->reset_publishing) {
+            if (atomic_load_explicit(&in->closed, memory_order_relaxed) || !in->ptr || in->reset_publishing ||
+                (in->reset_active && in->reset_owner_tid != in->owner_tid)) {
                 st_code = (int64_t)OCELOT_BAD_STATE;
             } else if (is_reinit) {
                 if (keep_keys != 0u) {
@@ -2356,7 +2365,8 @@ static PyObject *NativeArena_exec_sync_reset(NativeArenaObject *self, PyObject *
             }
         }
         if (exec_ok) {
-            if (atomic_load_explicit(&in->closed, memory_order_relaxed) || !in->ptr || in->reset_publishing) {
+            if (atomic_load_explicit(&in->closed, memory_order_relaxed) || !in->ptr || in->reset_publishing ||
+                (in->reset_active && in->reset_owner_tid != in->owner_tid)) {
                 st_code = (int64_t)OCELOT_BAD_STATE;
             } else if (!has_new_cfg && !in->has_sync_cfg) {
                 st_code = (int64_t)OCELOT_BAD_STATE;
@@ -2509,6 +2519,8 @@ static PyObject *NativeArena_exec_sync_reset(NativeArenaObject *self, PyObject *
 
     if (st_code == (int64_t)OCELOT_OK) {
         arena_obj_release_sorted_view(self);
+    } else {
+        arena_obj_maybe_release_reclaimed_sorted_view(self);
     }
 
     PyObject *ret = Py_BuildValue(
@@ -3599,8 +3611,20 @@ static PyObject *NativeScratch_new(PyTypeObject *type, PyObject *args, PyObject 
                         &g_test_pause_hit, &prev_hit, 1, memory_order_acq_rel, memory_order_relaxed)) {
                     /* Localize generation-mismatch fault strictly to this unpublished constructor object:
                      * NEVER mutate process-wide g_fork_gen while unrelated live worker pools exist [R6-P1-03]! */
+                    if (p->worker_cvs) {
+                        for (uint32_t w = 0u; w < p->worker_cv_count; ++w) {
+                            pthread_cond_destroy(&p->worker_cvs[w]);
+                        }
+                        free(p->worker_cvs);
+                        p->worker_cvs = NULL;
+                    }
+                    p->worker_cv_count = 0u;
+                    if (p->worker_gens) {
+                        free(p->worker_gens);
+                        p->worker_gens = NULL;
+                    }
                     if (p->pool_sync_init) {
-                        pthread_cond_destroy(&p->pool_cv);
+                        pthread_cond_destroy(&p->done_cv);
                         pthread_mutex_destroy(&p->pool_mu);
                         p->pool_sync_init = 0;
                     }
@@ -4290,7 +4314,7 @@ static PyObject *py_enc_emit_cells_into_fast(PyObject *self, PyObject *const *ar
     size_t written = 0u;
     int64_t ret_code = (int64_t)OCELOT_BAD_STATE;
     Py_BEGIN_ALLOW_THREADS
-    if (arena_monitor_acquire(enc, 0, 1) == 0) {
+    if (arena_monitor_acquire(enc, 1, 0) == 0) {
         if (atomic_load_explicit(&enc->closed, memory_order_relaxed) ||
             enc->fork_invalidated || enc->poisoned || !enc->handle) {
             ret_code = (int64_t)OCELOT_BAD_STATE;
@@ -4302,7 +4326,7 @@ static PyObject *py_enc_emit_cells_into_fast(PyObject *self, PyObject *const *ar
                 dst_view.len > 0 ? (size_t)dst_view.len : 0u,
                 &written);
         }
-        arena_monitor_release(enc, 0, 1);
+        arena_monitor_release(enc, 1, 0);
     }
     Py_END_ALLOW_THREADS
     PyBuffer_Release(&dst_view);
@@ -4394,8 +4418,8 @@ static PyObject *py_enc_merge_partial_fast(PyObject *self, PyObject *const *args
 
     int64_t ret_code = (int64_t)OCELOT_BAD_STATE;
     Py_BEGIN_ALLOW_THREADS
-    if (arena_monitor_acquire(first, first_mut, 1) == 0) {
-        if (arena_monitor_acquire(second, second_mut, 1) == 0) {
+    if (arena_monitor_acquire(first, 1, first_mut) == 0) {
+        if (arena_monitor_acquire(second, 1, second_mut) == 0) {
             if (atomic_load_explicit(&dst->closed, memory_order_relaxed) ||
                 atomic_load_explicit(&src->closed, memory_order_relaxed) ||
                 dst->fork_invalidated || dst->poisoned || !dst->handle ||
@@ -4406,9 +4430,9 @@ static PyObject *py_enc_merge_partial_fast(PyObject *self, PyObject *const *args
                                        (const ocelot_stream_encoder_t *)src->handle);
                 py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
             }
-            arena_monitor_release(second, second_mut, 1);
+            arena_monitor_release(second, 1, second_mut);
         }
-        arena_monitor_release(first, first_mut, 1);
+        arena_monitor_release(first, 1, first_mut);
     }
     Py_END_ALLOW_THREADS
     return PyLong_FromLongLong((long long)ret_code);
@@ -4523,7 +4547,7 @@ static PyObject *py_dec_diff_view_fast(PyObject *self, PyObject *const *args, Py
     int64_t ret_code = (int64_t)OCELOT_BAD_STATE;
     int acquired = 0;
     Py_BEGIN_ALLOW_THREADS
-    if (arena_monitor_acquire(dec, 0, 1) == 0) {
+    if (arena_monitor_acquire(dec, 1, 0) == 0) {
         acquired = 1;
         if (atomic_load_explicit(&dec->closed, memory_order_relaxed) ||
             dec->fork_invalidated || dec->poisoned || !dec->handle) {
@@ -4557,7 +4581,7 @@ static PyObject *py_dec_diff_view_fast(PyObject *self, PyObject *const *args, Py
     }
     if (acquired) {
         Py_BEGIN_ALLOW_THREADS
-        arena_monitor_release(dec, 0, 1);
+        arena_monitor_release(dec, 1, 0);
         Py_END_ALLOW_THREADS
     }
     if (ret_code == (int64_t)OCELOT_OK && (!rem_obj || !loc_obj)) {
@@ -4572,7 +4596,8 @@ static PyObject *py_dec_diff_view_fast(PyObject *self, PyObject *const *args, Py
         Py_XDECREF(loc_obj);
         return NULL;
     }
-    PyObject *res = Py_BuildValue(
+    /* R2-P0-3: 'N' unconditionally steals ownership of rem_obj & loc_obj even on failure. */
+    return Py_BuildValue(
         "(LNNKKK)",
         (long long)ret_code,
         rem_obj,
@@ -4580,11 +4605,6 @@ static PyObject *py_dec_diff_view_fast(PyObject *self, PyObject *const *args, Py
         (unsigned long long)view.remote_only.count,
         (unsigned long long)view.local_only.count,
         (unsigned long long)view.remote_only.key_bytes);
-    if (!res) {
-        Py_DECREF(rem_obj);
-        Py_DECREF(loc_obj);
-    }
-    return res;
 }
 
 static PyObject *py_dec_extract_diff_into_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -4625,7 +4645,7 @@ static PyObject *py_dec_extract_diff_into_fast(PyObject *self, PyObject *const *
     size_t r_cnt = 0u, l_cnt = 0u;
     int64_t ret_code = (int64_t)OCELOT_BAD_STATE;
     Py_BEGIN_ALLOW_THREADS
-    if (arena_monitor_acquire(dec, 0, 1) == 0) {
+    if (arena_monitor_acquire(dec, 1, 0) == 0) {
         if (atomic_load_explicit(&dec->closed, memory_order_relaxed) ||
             dec->fork_invalidated || dec->poisoned || !dec->handle) {
             ret_code = (int64_t)OCELOT_BAD_STATE;
@@ -4642,7 +4662,7 @@ static PyObject *py_dec_extract_diff_into_fast(PyObject *self, PyObject *const *
                 l_cap > 0u ? l_view.buf : NULL, l_cap,
                 &r_cnt, &l_cnt);
         }
-        arena_monitor_release(dec, 0, 1);
+        arena_monitor_release(dec, 1, 0);
     }
     Py_END_ALLOW_THREADS
     PyBuffer_Release(&l_view);
@@ -5036,6 +5056,7 @@ static PyObject *py_sync_dec_ingest_local_batch_fast(PyObject *self, PyObject *c
     size_t nbytes = 0;
     if (pin_ro_buffer_contig(args[2], &view, &ptr, &nbytes) != 0) {
         sync_op_unreserve(dec, 1, has_cb);
+        arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
         return NULL;
     }
     sync_op_leave_cb(dec, has_cb);
@@ -5064,6 +5085,7 @@ static PyObject *py_sync_dec_ingest_local_batch_fast(PyObject *self, PyObject *c
     sync_op_enter_cb(dec, has_cb);
     PyBuffer_Release(&view);
     sync_op_unreserve(dec, 1, has_cb);
+    arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
     return PyLong_FromLongLong((long long)ret_code);
 }
 
@@ -5091,14 +5113,16 @@ static PyObject *py_sync_dec_set_sorted_local_fast(PyObject *self, PyObject *con
     }
     Py_buffer view;
     const void *ptr = NULL;
-    if (!PyBytes_Check(args[2])) {
+    if (!PyBytes_CheckExact(args[2])) {
         sync_op_unreserve(dec, 1, has_cb);
+        arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
         PyErr_SetString(PyExc_TypeError, "set_sorted_local requires immutable bytes (freeze mutable bytearray/memoryview with bytes(...))");
         return NULL;
     }
     size_t nbytes = 0;
     if (pin_ro_buffer_contig(args[2], &view, &ptr, &nbytes) != 0) {
         sync_op_unreserve(dec, 1, has_cb);
+        arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
         return NULL;
     }
     sync_op_leave_cb(dec, has_cb);
@@ -5138,13 +5162,14 @@ static PyObject *py_sync_dec_set_sorted_local_fast(PyObject *self, PyObject *con
         PyBuffer_Release(&view);
     }
     sync_op_unreserve(dec, 1, has_cb);
+    arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
     return PyLong_FromLongLong((long long)ret_code);
 }
 
 static PyObject *py_sync_dec_ingest_frame_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
-    if (nargs != 3) {
-        PyErr_SetString(PyExc_TypeError, "sync_dec_ingest_frame_fast expects 3 arguments");
+    if (nargs != 3 && nargs != 4) {
+        PyErr_SetString(PyExc_TypeError, "sync_dec_ingest_frame_fast expects 3 or 4 arguments");
         return NULL;
     }
     uintptr_t fn_addr = 0;
@@ -5153,6 +5178,8 @@ static PyObject *py_sync_dec_ingest_frame_fast(PyObject *self, PyObject *const *
         PyErr_SetString(PyExc_TypeError, "sync_dec_ingest_frame_fast expects a NativeArena");
         return NULL;
     }
+    NativeScratchInner *sc = NULL;
+    if (parse_optional_scratch_arg(args, nargs, 3, &sc) != 0) return NULL;
     NativeArenaInner *dec = ((NativeArenaObject *)args[1])->inner;
     if (!dec || fn_addr == 0u) return PyLong_FromLongLong((long long)OCELOT_BAD_STATE);
     int has_cb = sync_obj_may_invoke_py_buffer_cb(args[2]);
@@ -5164,18 +5191,34 @@ static PyObject *py_sync_dec_ingest_frame_fast(PyObject *self, PyObject *const *
     size_t nbytes = 0;
     if (pin_ro_buffer_contig(args[2], &view, &ptr, &nbytes) != 0) {
         sync_op_unreserve(dec, 1, has_cb);
+        arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
         return NULL;
     }
     sync_op_leave_cb(dec, has_cb);
     ocelot_sync_decoder_ingest_frame_fn_t fn = NULL;
     memcpy(&fn, &fn_addr, sizeof(fn));
     int64_t ret_code = (int64_t)OCELOT_BAD_STATE;
+    /* R2-P0-1: First frame triggers parallel sync_finalize_sketch on bound_exec.scratch; serialize & pin scratch. */
     Py_BEGIN_ALLOW_THREADS
-    ret_code = (int64_t)fn((ocelot_sync_decoder_t *)dec->handle, (nbytes > 0u && ptr != NULL) ? ptr : k_py_empty_frame_sentinel, nbytes);
+    int sc_locked = 0;
+    if (sc) {
+        if (scratch_monitor_acquire(sc, 1) == 0) sc_locked = 1;
+        else ret_code = (int64_t)OCELOT_BAD_STATE;
+    }
+    if (!sc || sc_locked) {
+        if (sc && (atomic_load_explicit(&sc->closed, memory_order_relaxed) || !sc->arena_ptr)) {
+            ret_code = (int64_t)OCELOT_BAD_STATE;
+        } else {
+            ret_code = (int64_t)fn((ocelot_sync_decoder_t *)dec->handle, (nbytes > 0u && ptr != NULL) ? ptr : k_py_empty_frame_sentinel, nbytes);
+            py_mt_maybe_test_pause(PY_MT_PAUSE_IN_MUTATION);
+        }
+    }
+    if (sc_locked) scratch_monitor_release(sc, 1);
     Py_END_ALLOW_THREADS
     sync_op_enter_cb(dec, has_cb);
     PyBuffer_Release(&view);
     sync_op_unreserve(dec, 1, has_cb);
+    arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
     return PyLong_FromLongLong((long long)ret_code);
 }
 
@@ -5219,6 +5262,7 @@ static PyObject *py_sync_dec_poll_fast(PyObject *self, PyObject *const *args, Py
     if (sc_locked) scratch_monitor_release(sc, 1);
     Py_END_ALLOW_THREADS
     sync_op_unreserve(dec, 1, 0);
+    arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
     return Py_BuildValue(
         "(LLKK)",
         (long long)ret_code,
@@ -5275,6 +5319,7 @@ static PyObject *py_sync_dec_diff_view_fast(PyObject *self, PyObject *const *arg
         }
     }
     sync_op_unreserve(dec, 0, 0);
+    arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
     if (ret_code == (int64_t)OCELOT_OK && (!rem_obj || !loc_obj)) {
         Py_XDECREF(rem_obj);
         Py_XDECREF(loc_obj);
@@ -5287,7 +5332,8 @@ static PyObject *py_sync_dec_diff_view_fast(PyObject *self, PyObject *const *arg
         Py_XDECREF(loc_obj);
         return NULL;
     }
-    PyObject *res = Py_BuildValue(
+    /* R2-P0-3: 'N' unconditionally steals ownership of rem_obj & loc_obj even on failure. */
+    return Py_BuildValue(
         "(LNNKKK)",
         (long long)ret_code,
         rem_obj,
@@ -5295,11 +5341,6 @@ static PyObject *py_sync_dec_diff_view_fast(PyObject *self, PyObject *const *arg
         (unsigned long long)view.remote_only.count,
         (unsigned long long)view.local_only.count,
         (unsigned long long)view.remote_only.key_bytes);
-    if (!res) {
-        Py_DECREF(rem_obj);
-        Py_DECREF(loc_obj);
-    }
-    return res;
 }
 
 static PyObject *py_sync_dec_extract_diff_into_fast(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
@@ -5323,23 +5364,27 @@ static PyObject *py_sync_dec_extract_diff_into_fast(PyObject *self, PyObject *co
     Py_buffer r_view, l_view;
     if (PyObject_GetBuffer(args[2], &r_view, PyBUF_WRITABLE) != 0) {
         sync_op_unreserve(dec, 0, has_cb);
+        arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
         return NULL;
     }
     if (!PyBuffer_IsContiguous(&r_view, 'C')) {
         PyBuffer_Release(&r_view);
         sync_op_unreserve(dec, 0, has_cb);
+        arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
         PyErr_SetString(PyExc_BufferError, "writable C-contiguous remote buffer required");
         return NULL;
     }
     if (PyObject_GetBuffer(args[3], &l_view, PyBUF_WRITABLE) != 0) {
         PyBuffer_Release(&r_view);
         sync_op_unreserve(dec, 0, has_cb);
+        arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
         return NULL;
     }
     if (!PyBuffer_IsContiguous(&l_view, 'C')) {
         PyBuffer_Release(&l_view);
         PyBuffer_Release(&r_view);
         sync_op_unreserve(dec, 0, has_cb);
+        arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
         PyErr_SetString(PyExc_BufferError, "writable C-contiguous local buffer required");
         return NULL;
     }
@@ -5367,6 +5412,7 @@ static PyObject *py_sync_dec_extract_diff_into_fast(PyObject *self, PyObject *co
     PyBuffer_Release(&l_view);
     PyBuffer_Release(&r_view);
     sync_op_unreserve(dec, 0, has_cb);
+    arena_obj_maybe_release_reclaimed_sorted_view((NativeArenaObject *)args[1]);
     return Py_BuildValue("(LKK)", (long long)ret_code, (unsigned long long)r_cnt, (unsigned long long)l_cnt);
 }
 

@@ -146,6 +146,16 @@ typedef void (*ocelot_thread_fn_t)(
  * Optional bound execution policy (`NULL` or `num_threads <= 1` selects serial 1T).
  * When `num_threads > 1`, `thread_fn` and 64 B-aligned `scratch` (`>= plan.*_scratch_bytes`)
  * are required. The descriptor fields are copied by value on `init`/`create`/`reset`.
+ *
+ * Scratch & thread-pool concurrency contract: callers sharing `scratch` across handles MUST
+ * serialize calls that access `scratch`/`thread_fn`:
+ *   - Stream: `ocelot_stream_encoder_ingest_batch`, `ocelot_stream_decoder_ingest_local_batch`.
+ *   - Sync:   `ocelot_sync_encoder_ingest_batch`, `ocelot_sync_encoder_emit_frame` (first
+ *             frame finalizes sketch), `ocelot_sync_decoder_ingest_local_batch`,
+ *             `ocelot_sync_decoder_set_sorted_local`, `ocelot_sync_decoder_ingest_frame`
+ *             (first frame finalizes local sketch), and `ocelot_sync_decoder_poll`.
+ * All other operations (`add_key`, `remove_key`, `merge_partial`, `emit_cells`,
+ * `stream_decoder_ingest_frame`, `diff_view`, `extract_diff`) never access `scratch`.
  */
 typedef struct ocelot_exec_t {
     uint32_t           num_threads;
@@ -186,6 +196,7 @@ OCELOT_API uint32_t ocelot_api_version(void);
 OCELOT_API const char *ocelot_status_string(
     ocelot_status_t status);
 
+/* Reports the resolved stream ISA tier; sync callers should read `ocelot_sync_plan_t.resolved_isa`. */
 OCELOT_API ocelot_status_t ocelot_active_isa(
     ocelot_isa_t isa_override,
     ocelot_isa_t *isa_out);
@@ -461,10 +472,11 @@ OCELOT_API ocelot_status_t ocelot_stream_decoder_diff_view(
 
 /*
  * Copy verified diff keys into caller buffers. `remote_capacity` and `local_capacity`
- * are measured in KEY COUNTS (not bytes). On `OCELOT_BUFFER_TOO_SMALL`, the required
- * key counts are still written to `remote_count_out` / `local_count_out` (both nullable
- * unless needed); `remote_only` / `local_only` may be `NULL` when the corresponding
- * capacity is `0`.
+ * are measured in KEY COUNTS (not bytes). On any non-`OCELOT_OK` status (including
+ * `OCELOT_BUFFER_TOO_SMALL`), output buffers and `remote_count_out` / `local_count_out`
+ * remain untouched; query required counts via verified `ocelot_progress_t` or
+ * `ocelot_stream_decoder_diff_view()`. `remote_only` / `local_only` may be `NULL` when
+ * the corresponding capacity is `0`.
  */
 OCELOT_API ocelot_status_t ocelot_stream_decoder_extract_diff(
     const ocelot_stream_decoder_t *decoder,
@@ -669,9 +681,11 @@ OCELOT_API ocelot_status_t ocelot_sync_decoder_diff_view(
 
 /*
  * Copy verified diff keys into caller buffers. `remote_capacity` and `local_capacity`
- * are measured in KEY COUNTS (not bytes). On `OCELOT_BUFFER_TOO_SMALL`, the required
- * key counts are still written to `remote_count_out` / `local_count_out`; buffer
- * pointers may be `NULL` when their corresponding capacity is `0`.
+ * are measured in KEY COUNTS (not bytes). On any non-`OCELOT_OK` status (including
+ * `OCELOT_BUFFER_TOO_SMALL`), output buffers and `remote_count_out` / `local_count_out`
+ * remain untouched; query required counts via verified `ocelot_progress_t` or
+ * `ocelot_sync_decoder_diff_view()`. Buffer pointers may be `NULL` when their
+ * corresponding capacity is `0`.
  */
 OCELOT_API ocelot_status_t ocelot_sync_decoder_extract_diff(
     const ocelot_sync_decoder_t *decoder,

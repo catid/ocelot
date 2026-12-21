@@ -732,6 +732,11 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
         CHECK(ocelot_stream_decoder_init(&cfg32, da32.ptr, da32.cap, nullptr, &dec_ovf) == OCELOT_OK);
         CHECK(kit_set_peel_gate(dec_ovf, UINT32_MAX) == OCELOT_OK);
         dec_ovf->anchor_received = true;
+        {
+            /* Non-zero unresolved cell 0 (< 64) so 0/0 VTC barrier does not treat this synthetic sketch as empty */
+            const int32_t c0_v = 1;
+            std::memcpy(dec_ovf->diff_cells + (dec_ovf->spec.ram_cell_stride - 4u), &c0_v, 4u);
+        }
         for (uint32_t c = 0u; c < 80u; ++c) {
             dec_ovf->rx_bitmap[c >> 3] |= static_cast<uint8_t>(1u << (c & 7u));
         }
@@ -740,6 +745,29 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
         /* At n == 65 (0 energy samples), sleeping gate MUST stay asleep and return OCELOT_NEED_MORE! */
         CHECK(kit_poll_stream(dec_ovf, 16u, 0u) == OCELOT_NEED_MORE);
         CHECK(!dec_ovf->gate_awake);
+
+        /* R2-P1-4 regression: identical-sets PAIR3 with >16 cells, PinSketch disabled, nonzero gate
+         * MUST report OCELOT_MORE_WORK on 0-budget poll and commit OCELOT_OK on positive-budget poll. */
+        {
+            ocelot_stream_config_t cfg_r2 = cfg32;
+            cfg_r2.flags &= ~ocelot::kStreamWireFlagPinsketchD32;
+            size_t r2_ws = 0u;
+            CHECK(kit_dec_ws(&cfg_r2, &r2_ws) == OCELOT_OK);
+            AlignedBuf r2a(r2_ws);
+            ocelot_stream_decoder_t* dec_r2 = nullptr;
+            CHECK(ocelot_stream_decoder_init(&cfg_r2, r2a.ptr, r2a.cap, nullptr, &dec_r2) == OCELOT_OK);
+            CHECK(kit_set_peel_gate(dec_r2, 250u) == OCELOT_OK);
+            dec_r2->anchor_received = true;
+            for (uint32_t c = 0u; c < 17u; ++c) {
+                dec_r2->rx_bitmap[c >> 3] |= static_cast<uint8_t>(1u << (c & 7u));
+            }
+            dec_r2->rx_cell_count = 17u;
+            dec_r2->max_rx_cell_plus1 = 17u;
+            CHECK(kit_poll_stream(dec_r2, 0u, 0u) == OCELOT_MORE_WORK);
+            CHECK(!dec_r2->reconciled);
+            CHECK(kit_poll_stream(dec_r2, 1u, 0u) == OCELOT_OK);
+            CHECK(dec_r2->reconciled);
+        }
 
         /* Craft INT32_MIN vs INT32_MAX adjacent cell counts at u = 65..66 (difference 2^32 - 1) */
         dec_ovf->rx_cell_count = 67u;
@@ -916,13 +944,13 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
             CHECK(ocelot_stream_decoder_extract_diff(dec_p0, &cr, 1u, &cl, 1u, nullptr, nullptr) == OCELOT_BAD_STATE &&
                   cr == 0xDEADBEEFCAFEBABEULL && cl == 0x0123456789ABCDEFULL);
             /* Continued remote frame ingestion MUST remain open (OCELOT_OK, NOT OCELOT_BAD_STATE)!
-             * Once rx_cell_count = 32 > OCELOT_STREAM_PACKET0_CELLS (16) with max_keys == 0 and n <= 65,
-             * the sleeping peel gate has no Packet-0 algebraic work left, so poll(0, 0) returns NEED_MORE. */
+             * R2-P1-4: Even at rx_cell_count = 32 > 16 with sleeping gate, ready 0/0 VTC work MUST still report
+             * OCELOT_MORE_WORK on 0-budget poll (without committing) and commit OCELOT_OK on positive-budget poll! */
             CHECK(ocelot_stream_decoder_ingest_frame(dec_p0, frm_cont.data(), cont_len) == OCELOT_OK);
-            CHECK(kit_poll_stream(dec_p0, 0u, 0u) == OCELOT_NEED_MORE);
+            CHECK(kit_poll_stream(dec_p0, 0u, 0u) == OCELOT_MORE_WORK);
             CHECK(!dec_p0->reconciled && !dec_p0->gate_awake);
-            /* Forced final wake commits identical sets cleanly to (0, 0)! */
-            CHECK(kit_poll_stream(dec_p0, 1u, 1u) == OCELOT_OK);
+            /* Positive-budget poll commits identical sets cleanly to (0, 0) without needing force_final_peel! */
+            CHECK(kit_poll_stream(dec_p0, 1u, 0u) == OCELOT_OK);
             CHECK(dec_p0->reconciled);
             CHECK(kit_diff_counts(dec_p0, &sr, &sl) == OCELOT_OK && sr == 0u && sl == 0u);
         }

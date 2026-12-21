@@ -22,6 +22,8 @@ package ocelot
 #endif
 #include <windows.h>
 #include <malloc.h>
+#else
+#include <unistd.h>
 #endif
 
 static int ocelot_go_cpu_has_ssse3(void) {
@@ -85,6 +87,9 @@ struct ocelot_go_mt_pool_s {
     void *task_ctx;
     uint32_t task_n_threads;
     int shutdown;
+#ifndef _WIN32
+    pid_t owner_pid;
+#endif
 };
 
 static void *ocelot_go_worker_main(void *raw_slot) {
@@ -121,6 +126,17 @@ static void *ocelot_go_worker_main(void *raw_slot) {
 
 static void ocelot_go_mt_pool_free(ocelot_go_mt_pool_t *p) {
     if (!p) return;
+#ifndef _WIN32
+    // R2-P1-12: Post-fork child MUST NOT join vanished parent workers or lock/destroy inherited mutexes.
+    if (getpid() != p->owner_pid) {
+        free(p->worker_cvs);
+        free(p->worker_gens);
+        free(p->threads);
+        free(p->slots);
+        free(p);
+        return;
+    }
+#endif
     if (p->num_workers > 0u) {
         pthread_mutex_lock(&p->mu);
         p->shutdown = 1;
@@ -168,6 +184,9 @@ static ocelot_go_mt_pool_t *ocelot_go_mt_pool_new_impl(uint32_t max_threads, uin
         free(p);
         return NULL;
     }
+#ifndef _WIN32
+    p->owner_pid = getpid();
+#endif
     p->max_threads = max_threads;
     uint32_t want_workers = (max_threads > 1u) ? (max_threads - 1u) : 0u;
     if (want_workers > 0u) {
@@ -253,6 +272,14 @@ static void ocelot_go_thread_runner(
 ) {
     if (!task_fn || num_threads == 0u) return;
     ocelot_go_mt_pool_t *p = (ocelot_go_mt_pool_t *)pool_ctx;
+#ifndef _WIN32
+    if (p && getpid() != p->owner_pid) {
+        for (uint32_t t = 0u; t < num_threads; ++t) {
+            task_fn(task_ctx, t, num_threads);
+        }
+        return;
+    }
+#endif
     if (!p || num_threads <= 1u || p->num_workers < (num_threads - 1u)) {
         for (uint32_t t = 0u; t < num_threads; ++t) {
             task_fn(task_ctx, t, num_threads);
@@ -839,6 +866,12 @@ func (s *MtScratch) retainExec(out *C.ocelot_exec_t, numThreads uint32, required
 	if st.closed || st.arena == nil || st.pool == nil || st.rawPool == nil {
 		return nil, StatusError{Code: StatusBadState}
 	}
+	st.pool.mu.Lock()
+	poolClosed := st.pool.closed
+	st.pool.mu.Unlock()
+	if poolClosed {
+		return nil, StatusError{Code: StatusBadState}
+	}
 	if numThreads > st.maxThreads || st.arenaBytes < requiredBytes {
 		return nil, StatusError{Code: StatusBufferTooSmall}
 	}
@@ -1115,9 +1148,11 @@ func (h StreamWireHeader) Encode() ([]byte, error) {
 }
 
 func DecodeStreamWireHeader(frame []byte) (StreamWireHeader, int, error) {
-	ptr := emptyFramePtr()
+	var ptr unsafe.Pointer
 	if len(frame) > 0 {
 		ptr = unsafe.Pointer(&frame[0])
+	} else {
+		ptr = emptyFramePtr()
 	}
 	var raw C.ocelot_stream_wire_header_t
 	var hdrBytes C.size_t
@@ -1780,9 +1815,11 @@ func (d *StreamDecoder) IngestFrame(frame []byte) error {
 	if st.closed || st.handle == nil {
 		return StatusError{Code: StatusBadState}
 	}
-	ptr := emptyFramePtr()
+	var ptr unsafe.Pointer
 	if len(frame) > 0 {
 		ptr = unsafe.Pointer(&frame[0])
+	} else {
+		ptr = emptyFramePtr()
 	}
 	rc := C.ocelot_stream_decoder_ingest_frame(st.handle, ptr, C.size_t(len(frame)))
 	runtime.KeepAlive(frame)
@@ -1900,8 +1937,9 @@ func (d *StreamDecoder) Poll(workBudget uint32, forceAttempt bool) (Progress, er
 	return progressFromC(st.cscratch.prog)
 }
 
-// WithDiffView invokes fn with scoped zero-copy borrowed diff slices while holding the
-// decoder lock and retaining the native arena alive. Slices MUST NOT escape fn.
+// WithDiffView invokes fn with scoped, read-only zero-copy borrowed diff slices while
+// holding the decoder lock and retaining the native arena alive. Callers MUST NOT mutate
+// the slices, let them escape fn, or reentrantly call methods on d from inside fn.
 func (d *StreamDecoder) WithDiffView(fn func(DiffView) error) error {
 	if fn == nil {
 		return StatusError{Code: StatusInvalidInput}

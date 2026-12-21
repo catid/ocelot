@@ -1617,6 +1617,9 @@ __attribute__((noinline)) static void flush_deferred_vtc_and_pinsketch(
     uint32_t start_idx) noexcept {
     const uint32_t end_idx = dec->peeled_set.num_keys;
     if (start_idx >= end_idx) return;
+    /* R2-P1-2 & R2-P1-3: Batched peeling mutated the residual; re-enable stateful PinSketch & S3 escape. */
+    dec->stateful_pinsketch_tried = false;
+    dec->s3_escape_failed = false;
 
     const uint32_t kb = dec->cfg.key_bytes;
     const bool want_pin = (dec->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u;
@@ -3265,11 +3268,12 @@ static ocelot_status_t stream_decoder_try_s3_escape_impl(ocelot_stream_decoder_t
         return OCELOT_NEED_MORE;
     }
 
-    decoder->peel_started = true;
-
     {
         const ocelot_status_t vst = ocelot::try_vtc_and_commit(decoder);
-        if (vst == OCELOT_OK) return OCELOT_OK;
+        if (vst == OCELOT_OK) {
+            decoder->peel_started = true;
+            return OCELOT_OK;
+        }
         if (vst == OCELOT_CORRUPT) {
             if (!ocelot::is_vanish_tentative_phantom(decoder)) {
                 decoder->saw_unverified_vanish = true;
@@ -3290,7 +3294,9 @@ static ocelot_status_t stream_decoder_try_s3_escape_impl(ocelot_stream_decoder_t
     const uint8_t* cell0 = decoder->diff_cells;
     const int32_t cnt0 = ocelot::cell_effective_count(decoder->spec, cell0);
     if (cnt0 == 1 || cnt0 == -1) {
+        const uint32_t pre_peeled = decoder->peeled_set.num_keys;
         const ocelot_status_t st1 = ocelot::try_peel_one_cell(decoder, 0u);
+        if (decoder->peeled_set.num_keys != pre_peeled) decoder->peel_started = true;
         if (st1 != OCELOT_OK) {
             if (st1 == OCELOT_CAPACITY) decoder->capacity_exceeded = true;
             return st1;
@@ -3379,6 +3385,7 @@ static ocelot_status_t stream_decoder_try_s3_escape_impl(ocelot_stream_decoder_t
         const uint32_t prev_num = decoder->peeled_set.num_keys;
         uint32_t idx_a = 0u, idx_b = 0u;
         const ocelot_status_t ins_a = decoder->peeled_set.insert(raw_a, &idx_a);
+        if (ins_a == OCELOT_OK) decoder->peel_started = true;
         if (ins_a != OCELOT_OK) {
             if (ins_a == OCELOT_CAPACITY) decoder->capacity_exceeded = true;
             return ins_a;
@@ -4370,11 +4377,12 @@ static ocelot_status_t stream_decoder_step_peel_gated_impl(
             !decoder->peel_started &&
             (decoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u &&
             decoder->anchor_received &&
-            (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS ||
-             (decoder->cfg.max_keys > 0u && !decoder->stateful_pinsketch_tried));
+            ((decoder->cfg.max_keys == 0u)
+                 ? (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS)
+                 : !decoder->stateful_pinsketch_tried);
+        /* R2-P1-4: VTC readiness is independent of rx_cell_count <= 16 and PinSketch eligibility */
         const bool sleeping_vtc_ready =
             decoder->anchor_received &&
-            (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS || pinsketch_pending) &&
             (vst0 == OCELOT_OK || vst0 == OCELOT_CORRUPT);
         if (sleeping_vtc_ready ||
             pinsketch_pending ||
@@ -4449,20 +4457,16 @@ static ocelot_status_t stream_decoder_step_peel_gated_impl(
         return OCELOT_NEED_MORE;
     };
 
-    if (decoder->peel_started ||
-        decoder->gate_threshold_x100 == 0u ||
-        decoder->gate_awake ||
-        force_final_peel != 0u ||
-        decoder->rx_cell_count >= decoder->cfg.max_cells ||
-        decoder->rx_cell_count != decoder->max_rx_cell_plus1) {
+    auto run_awake_peel_and_algebraic = [&]() noexcept -> ocelot_status_t {
         /* Wake permanently before any mutating peel so incremental energy is never read against mutated cells */
         decoder->gate_awake = true;
         if (rem_budget == 0u) {
             return check_zero_budget_no_commit();
         }
         if (!decoder->peel_started &&
-            (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS ||
-             (decoder->cfg.max_keys > 0u && decoder->anchor_received && !decoder->stateful_pinsketch_tried))) {
+            ((decoder->cfg.max_keys == 0u)
+                 ? (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS)
+                 : (decoder->anchor_received && !decoder->stateful_pinsketch_tried))) {
             const ocelot_status_t p0_st = try_packet0_algebraic_only(/*sleeping_suppress_more_work=*/false);
             if (p0_st != OCELOT_NEED_MORE) {
                 return p0_st;
@@ -4475,8 +4479,8 @@ static ocelot_status_t stream_decoder_step_peel_gated_impl(
             pst == OCELOT_CAPACITY || pst == OCELOT_MORE_WORK) {
             return pst;
         }
-        /* R5-P1-05: Once bounded peeling / conservative PAIR3 checkpoint restoration completes (`recovery_phase == 0`),
-         * resume PinSketch algebraic orientation (when pop_budget > 0) so finite-budget stepping matches unbounded recovery! */
+        /* R5-P1-05 + R2-P1-2: Once bounded peeling / checkpoint restoration finishes, resume PinSketch algebraic
+         * orientation (including after energy-wakeup!) when newly peeled keys brought residual <= 32. */
         if (pop_budget > 0u && (decoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u &&
             (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS ||
              (decoder->cfg.max_keys > 0u && decoder->anchor_received && !decoder->stateful_pinsketch_tried) ||
@@ -4517,15 +4521,37 @@ static ocelot_status_t stream_decoder_step_peel_gated_impl(
             }
         }
         return pst;
+    };
+
+    if (decoder->peel_started ||
+        decoder->gate_threshold_x100 == 0u ||
+        decoder->gate_awake ||
+        force_final_peel != 0u ||
+        decoder->rx_cell_count >= decoder->cfg.max_cells ||
+        decoder->rx_cell_count != decoder->max_rx_cell_plus1) {
+        return run_awake_peel_and_algebraic();
     }
 
     auto try_sleeping_direct_work = [&]() noexcept -> ocelot_status_t {
         if (decoder->anchor_received) {
+            /* R2-P1-4: Always run 0-pop VTC check independent of rx_cell_count <= 16 and PinSketch eligibility */
+            const ocelot_status_t vst = ocelot::try_vtc_and_commit(decoder);
+            if (vst == OCELOT_OK) {
+                decoder->gate_awake = true;
+                decoder->peel_started = true;
+                return OCELOT_OK;
+            }
+            if (vst == OCELOT_CORRUPT && !ocelot::is_vanish_tentative_phantom(decoder)) {
+                decoder->saw_unverified_vanish = true;
+                decoder->gate_awake = true;
+                return OCELOT_CORRUPT;
+            }
             const bool allow_p0_alg =
                 !decoder->peel_started &&
-                (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS ||
-                 ((decoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u &&
-                  decoder->cfg.max_keys > 0u && !decoder->stateful_pinsketch_tried));
+                (decoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u &&
+                ((decoder->cfg.max_keys == 0u)
+                     ? (decoder->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS)
+                     : !decoder->stateful_pinsketch_tried);
             if (allow_p0_alg) {
                 const ocelot_status_t p0_st = try_packet0_algebraic_only(/*sleeping_suppress_more_work=*/false);
                 if (p0_st != OCELOT_NEED_MORE) {
@@ -4609,11 +4635,7 @@ static ocelot_status_t stream_decoder_step_peel_gated_impl(
     ocelot::mul64x64_128(two_T, n_span, rhs_hi, rhs_lo);
 
     if (!lhs_overflow128 && (lhs_hi < rhs_hi || (lhs_hi == rhs_hi && lhs_lo <= rhs_lo))) {
-        decoder->gate_awake = true;
-        if (pop_budget == 0u) {
-            return check_zero_budget_no_commit();
-        }
-        return ocelot::stream_decoder_step_peel_internal(decoder, pop_budget);
+        return run_awake_peel_and_algebraic();
     }
     if (pop_budget == 0u) {
         return check_zero_budget_no_commit();
