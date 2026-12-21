@@ -656,13 +656,14 @@ extern "C" void ocelot_sync_par_trampoline_c(void* raw_ctx, uint32_t worker_idx,
     SyncParLaunchCtx* const ctx = static_cast<SyncParLaunchCtx*>(raw_ctx);
     if (!ctx) return;
 
-    __atomic_fetch_add(&ctx->in_flight, 1u, __ATOMIC_ACQ_REL);
-    const uint64_t cur_ep = __atomic_load_n(&ctx->active_epoch, __ATOMIC_ACQUIRE);
-    if (cur_ep == 0ULL || cur_ep != ctx->epoch_seq) {
+    /* Dekker SEQ_CST StoreLoad pair with caller seal (`active_epoch=0` then load `in_flight`) */
+    __atomic_fetch_add(&ctx->in_flight, 1u, __ATOMIC_SEQ_CST);
+    const uint64_t cur_ep = __atomic_load_n(&ctx->active_epoch, __ATOMIC_SEQ_CST);
+    if (cur_ep == 0ULL || cur_ep != __atomic_load_n(&ctx->epoch_seq, __ATOMIC_ACQUIRE)) {
         /* Asynchronous caller `thread_fn` already returned: never dereference `body_ctx`! */
         __atomic_store_n(&ctx->bad_call, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&ctx->async_poisoned, 1u, __ATOMIC_RELEASE);
-        __atomic_fetch_sub(&ctx->in_flight, 1u, __ATOMIC_ACQ_REL);
+        __atomic_fetch_sub(&ctx->in_flight, 1u, __ATOMIC_SEQ_CST);
         return;
     }
     if (worker_idx >= ctx->num_workers || thread_count != ctx->num_workers || worker_idx >= kSyncMaxParWorkers) {
@@ -710,9 +711,9 @@ ocelot_status_t sync_run_parallel(
     }
     if (!thread_fn) return OCELOT_INVALID_INPUT;
 
-    uint64_t next_ep = lctx.epoch_seq + 1ULL;
+    uint64_t next_ep = __atomic_load_n(&lctx.epoch_seq, __ATOMIC_RELAXED) + 1ULL;
     if (next_ep == 0ULL) next_ep = 1ULL;
-    lctx.epoch_seq   = next_ep;
+    __atomic_store_n(&lctx.epoch_seq, next_ep, __ATOMIC_RELEASE);
     lctx.body_fn     = body_fn;
     lctx.body_ctx    = body_ctx;
     lctx.num_workers = num_threads;
@@ -722,14 +723,14 @@ ocelot_status_t sync_run_parallel(
     for (uint32_t w = 0u; w < num_threads; ++w) {
         lctx.worker_status[w] = 0u;
     }
-    __atomic_store_n(&lctx.active_epoch, next_ep, __ATOMIC_RELEASE);
+    __atomic_store_n(&lctx.active_epoch, next_ep, __ATOMIC_SEQ_CST);
 
     thread_fn(pool_ctx, num_threads, &ocelot_sync_par_trampoline_c, &lctx);
 
-    /* Seal active_epoch before unwinding stack `body_ctx`; if a buggy async `thread_fn`
+    /* Dekker SEQ_CST seal before unwinding stack `body_ctx`; if a buggy async `thread_fn`
      * returned while an admitted worker is still mid-flight, poison and drain `in_flight`! */
-    __atomic_store_n(&lctx.active_epoch, 0ULL, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&lctx.in_flight, __ATOMIC_ACQUIRE) != 0u) {
+    __atomic_store_n(&lctx.active_epoch, 0ULL, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&lctx.in_flight, __ATOMIC_SEQ_CST) != 0u) {
         __atomic_store_n(&lctx.async_poisoned, 1u, __ATOMIC_RELEASE);
         while (__atomic_load_n(&lctx.in_flight, __ATOMIC_ACQUIRE) != 0u) {
 #if defined(__x86_64__) || defined(__i386__)

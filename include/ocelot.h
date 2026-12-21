@@ -493,10 +493,16 @@ OCELOT_API ocelot_status_t ocelot_stream_decoder_extract_diff(
  * Security, Ordering & Transport Contract:
  * - `session_id[16]` MUST be non-zero (e.g., 128-bit CSPRNG session nonce).
  * - `exporter_32` SHOULD hold a 32-byte authenticated channel exporter (RFC 8446 / Noise)
- *   so the 4-round AES Feistel locator PRP and forced-odd `DualVtc128` verifier keys are
- *   secret (`<= 2^-126` adversarial forgery probability). If `exporter_32 == NULL`, callers
- *   MUST explicitly set `OCELOT_SYNC_FLAG_PUBLIC_SESSION` (public keys: resilient against
- *   random channel noise, not against an adversary crafting colliding 48-bit locators).
+ *   to derive per-session secret keys for the 4-round AES-MMO / SipHash locator PRP and
+ *   forced-odd `DualVtc128` additive verifier.
+ * - Integrity scope: `DualVtc128` is a fast non-cryptographic algebraic checksum providing
+ *   `<= 2^-126` false-reconciliation probability against accidental corruption or independent
+ *   random discrepancies between honest peers; it is NOT a cryptographic MAC/PRF against an
+ *   active adversary (especially under `OCELOT_SYNC_FLAG_PUBLIC_SESSION`, where `IKM = 0^32`
+ *   makes the PRP and `DualVtc128` keys public and allows forged multi-key collisions).
+ *   When untrusted peers or active network attackers are in scope, wrap `OCSY` frames inside
+ *   authenticated transport/AEAD (e.g., TLS 1.3, QUIC, or Noise).
+ * - If `exporter_32 == NULL`, callers MUST explicitly set `OCELOT_SYNC_FLAG_PUBLIC_SESSION`.
  * - HKDF-SHA256 transcript: `PRK = HKDF-Extract(salt = session_id[16], IKM = exporter_32 ? exporter_32 : 0^32)`,
  *   `info = "OCSY" || U8(1) || U8(0) || U8(mode_flags) || U8(key_bytes) || U8(has_exporter ? 32 : 0)`.
  *   `max_diff` is excluded from HKDF so heterogeneous peers (`1,024 .. 100,000`) interoperate
@@ -520,7 +526,7 @@ typedef enum ocelot_storage_t OCELOT_ENUM_U32 {
     OCELOT_STORAGE_PADDING     = 0x7fffffff
 } ocelot_storage_t;
 
-/* Explicit opt-in required when `exporter_32 == NULL` (unauthenticated public Feistel/DualVtc128 keys). */
+/* Explicit opt-in required when `exporter_32 == NULL` (public PRP/DualVtc128 keys; non-adversarial integrity only — wrap in TLS/QUIC/Noise against untrusted peers). */
 #define OCELOT_SYNC_FLAG_PUBLIC_SESSION  0x01u
 
 /* Serialized 1-byte `OCSY` wire header flags (`bits 0..1` = mode, `bits 2..7` = sender canonical D tier `0..59`; `60..63` reserved). */
