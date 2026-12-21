@@ -40,8 +40,8 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 | `10` | `88` | `sync_ingest_tile` | `4`-round (`2`-`AESENC`/round) Feistel key whitening across `8/16/32 B`, 48-bit $`u(x)`$ + $`P = K - 6`$-byte $`v(x)`$, odd-forced `DualVtc128`, and Plane-1/Plane-2 tile accumulation |
 | `11` | `96` | `sync_locator_batch` | 48-bit locator $`u \to (\text{7-bit group }g \text{ & } 3\times 10\text{-bit slot coords},\; 11\text{-byte GF(256) dense coefficients})`$, `3`-round `AESENC` |
 | `12` | `104` | `sync_bch3_batch` | Vectorized Plane-1 `BCH(3)` cell solver over $`\mathbb{F}_{2^{48}}`$ (`0x2D`) from syndromes $`(s_1, s_3, s_5)`$ and parity $`p`$ (distinctness + $`s_5`$ in kernel; caller verifies dyadic-prefix confinement and masked `SplitMix64` `chk3` in `src/core/ocelot_sync_plane1.cpp:200–213`) |
-| `13` | `112` | `sync_binary_factor` | `512`-column (`8 × 64`-bit) slab-major M4RI factorization with `4`-bit Gray tables (`6`-bit when `nz_cnt >= 640` on both `AVX-512` and `AVX2`) |
-| `14` | `120` | `sync_binary_backsub` | `512`-column slab-major M4RI back-substitution (`4`-bit `16`-entry Gray tables for Stage-2A local groups; `8`-bit `256`-entry tables for Stage-2B global core in `src/kernels/ocelot_sync_m4ri_impl.hpp:949–1075`) |
+| `13` | `112` | `sync_binary_factor` | `512`-column (`8 × 64`-bit) slab-major M4RI factorization with `4`-bit subset-XOR lookup tables (`prev = m & (m - 1)`; `6`-bit `64`-entry tables when `nz_cnt >= 640` on both `AVX-512` and `AVX2`) |
+| `14` | `120` | `sync_binary_backsub` | `512`-column slab-major M4RI back-substitution (`4`-bit `16`-entry subset-XOR lookup tables for Stage-2A local groups; `8`-bit `256`-entry subset-XOR tables for Stage-2B global core in `src/kernels/ocelot_sync_m4ri_impl.hpp:949–1075`) |
 | `15` | `128` | `sync_recover_tile` | Inverse `4`-round Feistel full-key reconstruction from $`(u_i, v_i)`$ + two-lane `DualVtc128` hashing |
 
 ---

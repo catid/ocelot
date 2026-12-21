@@ -39,7 +39,7 @@ jumps directly to the next hit cell in $`O(1)`$ work per emitted hit. In Ocelot'
 
 ## 1.2 Role B Deterministic `SplitMix64` Cursor Stepper
 
-For every item $`x`$, Role A (session-keyed `SipHash-2-4-128` or opt-in `AES-128-MMO`; [Chapter 3](03-pinsketch-peeling-and-vtc.md)) produces a 128-bit digest $`(h_{\mathrm{lo}}, h_{\mathrm{hi}})`$. Role B initializes a per-item cursor:
+For every item $`x`$, Role A (default session-keyed `AES-128-MMO` or optional `SipHash-2-4-128`; [Chapter 3](03-pinsketch-peeling-and-vtc.md)) produces a 128-bit digest $`(h_{\mathrm{lo}}, h_{\mathrm{hi}})`$. Role B initializes a per-item cursor:
 
 - Initial state $`s_0 = h_{\mathrm{lo}}`$, odd Weyl increment $`\mathrm{inc} = h_{\mathrm{hi}} \mathbin{\mid} 1`$ (forcing period $`2^{64}`$), and starting cell $`i = 0`$.
 - Each jump evaluates one `SplitMix64` step (`splitmix64_step_one` in `src/internal/ocelot_q24_tables.hpp`, and `splitmix64_step_batch` across all 9 kernel TUs):

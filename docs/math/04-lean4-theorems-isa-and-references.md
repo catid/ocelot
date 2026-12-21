@@ -13,10 +13,10 @@ This chapter catalogs all **`34` machine-checked Lean 4 theorems** (`31` primary
 | # | Module | Theorem | Formal Statement Summary |
 | ---: | :--- | :--- | :--- |
 | 1 | `Sampler.lean` | `sampler_monotone_telescopes` | Monotone integer bracket telescoping across skip cells |
-| 2 | `Sampler.lean` | `sampler_nonhit_telescopes` | Abstract non-hit survival ratio telescopes across skipped intermediate cells |
+| 2 | `Sampler.lean` | `sampler_nonhit_telescopes` | Harmonic survival ratio $`F(i)/F(i+s) = (i+1)(i+2)/((i+s+1)(i+s+2))`$ telescopes across skipped intermediate cells |
 | 3 | `Sampler.lean` | `sampler_cell_zero_universal` | Universal Cell-0 hit invariant across all keys |
 | 4 | `Sampler.lean` | `sampler_isqrt_step_monotone` | Monotonicity of exact integer `isqrt` `HARMONIC` bracket |
-| 5 | `Sampler.lean` | `sampler_step_no_overflow` | Bounded `128`-bit / `64`-bit jump arithmetic stays strictly within the `OCELOT_MAX_CELL` bracket |
+| 5 | `Sampler.lean` | `sampler_step_no_overflow` | Bounded `128`-bit / `64`-bit jump arithmetic stays within the inclusive $`\le`$ `OCELOT_MAX_CELL` (`0xFFFFFFFE`) bracket |
 | 6 | `Gf64Poly0x1B.lean` | `irreducible_x64_x4_x3_x_1` | Irreducibility of $`T^{64} + T^4 + T^3 + T + 1`$ over $`\mathbb{F}_2[T]`$ |
 | 7 | `Gf64Poly0x1B.lean` | `gf64_0x1b_clmul_reduction_exact` | Exact 2-`CLMUL` + 4-bit top-nibble reduction & spread-squaring over `0x1B` |
 | 8 | `Gf64Poly0x1B.lean` | `gf64_0x1b_frobenius_linear` | Frobenius ring endomorphism $`(a \oplus b)^2 = a^2 \oplus b^2`$, $`(ab)^2 = a^2 b^2`$ |
@@ -59,11 +59,11 @@ Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rt
 | `ocelot_isa_t` Enum | Architecture & Required CPU Features | Key SIMD Primitives (`stream` + `sync`) |
 | :--- | :--- | :--- |
 | `OCELOT_ISA_SCALAR` | Portable baseline C++20 (`0` SIMD opcodes) | `Q24*Q15`, `.rodata` byte/nibble LUTs, 64-bit word M4RI |
-| `OCELOT_ISA_SSSE3` | x86-64 `SSSE3` (`+PCLMUL` `kSsse3Kernels` when present; pure `SSSE3` fallback when absent) | `PCLMULQDQ` or 8-lane Karatsuba `clmul8`, `PSHUFB` split-nibble `GF(256)` / `GF(2^48)`, `16 B` M4RI |
-| `OCELOT_ISA_AVX2` | x86-64 `AVX2 + PCLMUL + AES-NI + BMI1/2 + LZCNT + POPCNT` (`XCR0` `0x06`) | 4-way interleaved `AES-NI` Feistel/MMO, `PCLMULQDQ` `0x1B`/`0x2D`, `32 B` `VPSHUFB` + `6`-bit Gray M4RI |
-| `OCELOT_ISA_AVX2_GFNI` | x86-64 `AVX2 + GFNI + VAES + VPCLMULQDQ` | 256-bit `VAESENC`, `VGF2P8AFFINEQB` (`bitrev48`/Frobenius/AS), `VGF2P8MULB` `11`-row `GF(256)` dense MAC, `6`-bit Gray M4RI |
-| `OCELOT_ISA_AVX512` | x86-64 `AVX-512F/BW/VL/DQ + VPCLMULQDQ + AES-NI` (`XCR0` `0xE6`) | `VPEXPANDQ`, 512-bit `VPCLMULQDQ`, `VPTERNLOGQ` 3-way XOR M4RI |
-| `OCELOT_ISA_AVX512_GFNI_VAES` | x86-64 `AVX-512 + GFNI + VAES + VPCLMULQDQ` | 512-bit `VAESENC` (`8/16/32 B` keys), `VGF2P8AFFINEQB` (`bitrev48`/Frobenius/AS) & `VGF2P8MULB` dense11 MAC, `64 B` `6`-bit Gray M4RI |
+| `OCELOT_ISA_SSSE3` | x86-64 `SSSE3 + PCLMUL` for `ocelot_stream_*` (`kSsse3Kernels`); `ocelot_sync_*` falls back to pure `SSSE3` (`ocelot_sync_ssse3.cpp`) when `PCLMUL` is absent | `PCLMULQDQ` or 8-lane Karatsuba `clmul8`, `PSHUFB` split-nibble `GF(256)` / `GF(2^48)`, `16 B` M4RI |
+| `OCELOT_ISA_AVX2` | x86-64 `AVX2 + PCLMUL + AES-NI + BMI1/2 + LZCNT + POPCNT` (`XCR0` `0x06`) | 4-way interleaved `AES-NI` Feistel/MMO, `PCLMULQDQ` `0x1B`/`0x2D`, `32 B` `VPSHUFB` + `6`-bit subset-XOR M4RI |
+| `OCELOT_ISA_AVX2_GFNI` | x86-64 `AVX2` gate `+ GFNI + VAES + VPCLMULQDQ` | 256-bit `VAESENC`, `VGF2P8AFFINEQB` (`bitrev48`/Frobenius/AS), `VGF2P8MULB` `11`-row `GF(256)` dense MAC, `6`-bit subset-XOR M4RI |
+| `OCELOT_ISA_AVX512` | x86-64 `AVX2` gate `+ AVX-512F/BW/VL/DQ + VPCLMULQDQ` (`XCR0` `0xE6`) | `VPEXPANDQ`, 512-bit `VPCLMULQDQ`, `VPTERNLOGQ` 3-way XOR + `6`-bit subset-XOR M4RI |
+| `OCELOT_ISA_AVX512_GFNI_VAES` | x86-64 `AVX-512` gate `+ GFNI + VAES` | 512-bit `VAESENC` (`8/16/32 B` keys), `VGF2P8AFFINEQB` (`bitrev48`/Frobenius/AS) & `VGF2P8MULB` dense11 MAC, `64 B` `6`-bit subset-XOR M4RI |
 | `OCELOT_ISA_NEON_V80` | Baseline `ARMv8.0-A` `ASIMD` (`+simd+nocrypto`, `-mno-outline-atomics`) | `vmull_p8` 8-bit poly mul + `vqtbl1q_u8` nibble tables (`0` Crypto/EOR3/SVE) |
 | `OCELOT_ISA_NEON_PMULL` | `ARMv8-A` `NEON + PMULL64 + AES` (runtime `HWCAP_PMULL` & `HWCAP_AES`) | 4-way interleaved `vaeseq_u8`/`vaesmcq_u8` Feistel/MMO, `vmull_p64` `0x1B`/`0x2D` carryless mul |
 | `OCELOT_ISA_WASM_SIMD128` | WebAssembly `simd128` (`-msimd128`, decoupled from baseline `dispatch.o`) | `i8x16.swizzle` split-nibble `GF(256)`, `clmul4x4`, `16 B` M4RI |
