@@ -36,11 +36,18 @@ func main() {
 		bIDs = append(bIDs, 0xBBBB000000000001+i)
 	}
 
-	cfg := ocelot.NewStreamConfig(ocelot.StreamProfilePair3_21B, 8, 2048, 512, 512)
-	cfg.Flags = ocelot.StreamFlagPinSketchD32 | ocelot.StreamFlagPRFAES128MMO
+	// 1. Algebraic Streaming (Packet-0 PinSketch + 4T encoder)
+	cfg := ocelot.NewStreamConfig(8, ocelot.CellPair3, 2048, 512, 512)
+	cfg.PinSketchD32 = true
 	cfg.SessionID[0] = 0x42
 
-	enc, err := ocelot.NewStreamEncoder(cfg)
+	scratch, err := ocelot.NewStreamEncoderMtScratch(cfg, 4)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer scratch.Close()
+
+	enc, err := ocelot.NewStreamEncoderWithScratch(cfg, 4, scratch)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -52,51 +59,45 @@ func main() {
 	}
 	defer dec.Close()
 
-	scratch, err := ocelot.NewStreamMtScratch(cfg, 4)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer scratch.Close()
-
-	if err := enc.IngestBatchMTWithScratch(u64ToBytes(aIDs), 4, scratch); err != nil {
+	if err := enc.IngestBatch(u64ToBytes(aIDs)); err != nil {
 		log.Fatal(err)
 	}
 	if err := dec.IngestLocalBatch(u64ToBytes(bIDs)); err != nil {
 		log.Fatal(err)
 	}
 
-	pkt0Cap, err := ocelot.StreamFrameBytesBound(cfg.Profile, cfg.Flags, 0, ocelot.StreamPacket0Cells)
+	pkt0 := make([]byte, enc.Plan().Packet0FrameBytes)
+	n, err := enc.EmitCellsInto(0, ocelot.StreamPacket0Cells, pkt0)
 	if err != nil {
 		log.Fatal(err)
 	}
-	pkt0 := make([]byte, pkt0Cap)
-	n, err := enc.EmitPacket0(pkt0)
+	if err := dec.IngestFrame(pkt0[:n]); err != nil {
+		log.Fatal(err)
+	}
+	prog, err := dec.Poll(^uint32(0), true)
+	if err != nil || !prog.IsVerified() {
+		log.Fatalf("StreamDecoder Poll failed: prog=%+v err=%v", prog, err)
+	}
+	view, err := dec.DiffView()
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := dec.IngestRemoteFrame(pkt0[:n]); err != nil {
-		log.Fatal(err)
-	}
-	prog, err := dec.TryPacket0()
-	if err != nil || prog != ocelot.ProgressSolved {
-		log.Fatalf("TryPacket0 failed: prog=%v err=%v", prog, err)
-	}
-	onlyA, onlyB, err := dec.ExtractDiff()
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Printf("  [1-RTT Packet-0] |A\\B|=%d, |B\\A|=%d in %d wire bytes\n", len(onlyA)/8, len(onlyB)/8, n)
+	fmt.Printf("  [1-RTT Packet-0] |A\\B|=%d, |B\\A|=%d in %d wire bytes\n", view.RemoteCount, view.LocalCount, n)
 
-	// 2. One-way rateless OCSY 1.0 synchronization with reusable MTU frame & caller output slices
-	syncCfg := ocelot.NewSyncConfig(8, 0, 64)
-	syncCfg.MTUBytes = 1200
-	syncCfg.SessionID[0] = 0x77
-	sEnc, err := ocelot.NewSyncEncoder(syncCfg)
+	// 2. One-way rateless OCSY 1.0 synchronization
+	var sid [16]byte
+	sid[0] = 0x77
+	var exp [32]byte
+	exp[0] = 0xA5
+	syncEncCfg := ocelot.NewSyncConfigAuthenticated(8, ocelot.OrientMod4, ocelot.StorageNone, 0, 64, sid, exp)
+	syncEncCfg.MTUBytes = 1200
+
+	sEnc, err := ocelot.NewSyncEncoder(syncEncCfg)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer sEnc.Close()
-	sDec, err := ocelot.NewSyncDecoder(syncCfg)
+	sDec, err := ocelot.NewSyncDecoder(syncEncCfg)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -119,21 +120,22 @@ func main() {
 		if err := sDec.IngestFrame(mtuBuf[:fn]); err != nil {
 			log.Fatal(err)
 		}
-		sProg, err := sDec.Decode(nil)
+		sProg, err := sDec.Poll()
 		if err != nil {
 			log.Fatal(err)
 		}
-		if sProg == ocelot.ProgressSolved {
+		if sProg.IsVerified() {
 			break
 		}
 	}
-	rn, ln, err := sDec.DiffCounts()
+	sView, err := sDec.DiffView()
 	if err != nil {
 		log.Fatal(err)
 	}
-	remBuf := make([]byte, rn*8)
-	locBuf := make([]byte, ln*8)
-	if err := sDec.ExtractDiffInto(remBuf, locBuf); err != nil {
+	remBuf := make([]byte, sView.RemoteCount*8)
+	locBuf := make([]byte, sView.LocalCount*8)
+	rn, ln, err := sDec.ExtractDiffInto(remBuf, locBuf)
+	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("  [Rateless OCSY 1.0] |A\\B|=%d, |B\\A|=%d in %d wire bytes\n", rn, ln, syncBytes)
