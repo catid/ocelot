@@ -28,12 +28,12 @@ OCELOT_NOINLINE static void sync_gfni_dense11_key8_batch(
 }
 
 static inline void sync_gfni_dense11_key8_flush(const uint64_t* arena_acc32, OcelotSyncAccumulators* accum) noexcept {
-    const uint16_t* const p11 = reinterpret_cast<const uint16_t*>(arena_acc32);
     OCELOT_SYNC_NO_AUTOVEC
     for (unsigned r = 0u; r < 11u; ++r) {
+        const uint16_t acc16 = static_cast<uint16_t>((arena_acc32[r >> 2u] >> ((r & 3u) * 16u)) & 0xFFFFULL);
         uint16_t cur = 0u;
         memcpy(&cur, accum->dense_val[r].b, 2u);
-        cur ^= p11[r];
+        cur ^= acc16;
         memcpy(accum->dense_val[r].b, &cur, 2u);
     }
 }
@@ -65,7 +65,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
 
 #if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES)
     if (kb == 8u) {
-        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
+        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp);
         for (; i + 8u <= count; i += 8u) {
             const uint8_t* const rptr = keys + static_cast<size_t>(i) * 8u;
             sync_vaes512_whiten_key8_x8(rptr, prp, tile->w8 + i);
@@ -95,7 +95,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
             sync_gfni_dense11_key8_batch(dc8, tile->w8 + i, 8u, tile->sb_tmp[7]);
         }
     } else if (kb == 16u) {
-        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
+        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp);
         for (; i + 8u <= count; i += 8u) {
             const SyncU128Pair sh = sync_vaes512_whiten_vtc_key16_x8_sum(
                 keys + static_cast<size_t>(i) * 16u, prp, tile->wbuf + static_cast<size_t>(i) * 32u);
@@ -121,7 +121,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
             }
         }
     } else if (kb == 32u) {
-        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
+        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp);
         for (; i + 8u <= count; i += 8u) {
             uint64_t sh0a = 0ULL, sh1a = 0ULL, sh0b = 0ULL, sh1b = 0ULL;
             sync_vaes512_whiten_vtc_key32_x4_sum(keys + static_cast<size_t>(i) * 32u,      prp, tile->wbuf + static_cast<size_t>(i) * 32u,      sh0a, sh1a);
@@ -390,7 +390,7 @@ OCELOT_NOINLINE static void tu_sync_recover_tile(
                 const uint16_t v16 = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u);
                 sync_wr_le64(dst + j * 8u, (locators[i + j] & kSyncGf48Mask) | (static_cast<uint64_t>(v16) << 48u));
             }
-            sync_v128_unwhiten_vtc_key8_x4(reinterpret_cast<const uint64_t*>(dst), prp, dst, hash0 + i, hash1 + i);
+            sync_v128_unwhiten_vtc_key8_x4(dst, prp, dst, hash0 + i, hash1 + i);
         }
     } else if (kb == 16u) {
         for (; i + 4u <= count; i += 4u) {

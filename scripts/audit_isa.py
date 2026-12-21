@@ -1751,14 +1751,38 @@ def scan_avx512_hot_loop_zmm_spills(
             continue
 
         zmm_store_slots: Set[str] = set()
+        any_vec_store_ranges: Set[Tuple[str, int, int]] = set()
         for idx, ins in enumerate(insns):
             mnem, code = ins[1], ins[2]
-            if "%zmm" in code and ZMM_MOVE_MNEM_RE.match(mnem):
-                parts = [p.strip() for p in code.split(",")]
-                if len(parts) >= 2 and "%zmm" in parts[0]:
-                    sk = _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx])
-                    if sk is not None:
-                        zmm_store_slots.add(sk)
+            parts = [p.strip() for p in code.split(",")]
+            if len(parts) < 2:
+                continue
+            src_w = 0
+            if "%zmm" in parts[0] and ZMM_MOVE_MNEM_RE.match(mnem):
+                src_w = 64
+            elif "%ymm" in parts[0] and YMM_MOVE_MNEM_RE.match(mnem):
+                src_w = 32
+            elif "%xmm" in parts[0] and XMM_MOVE_MNEM_RE.match(mnem):
+                src_w = 16
+            if src_w > 0:
+                sk = _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx])
+                if sk is not None:
+                    zmm_store_slots.add(sk)
+                    bo_s = _parse_stack_slot_base_off(sk)
+                    if bo_s is not None:
+                        any_vec_store_ranges.add((bo_s[0], bo_s[1], src_w))
+
+        def _zmm_overlaps_any_vec_store(sk_chk: str) -> bool:
+            if sk_chk in zmm_store_slots:
+                return True
+            bo_c = _parse_stack_slot_base_off(sk_chk)
+            if bo_c is None:
+                return False
+            b_c, o_c = bo_c
+            return any(
+                b_s == b_c and not (o_s + w_s <= o_c or o_c + 64 <= o_s)
+                for (b_s, o_s, w_s) in any_vec_store_ranges
+            )
 
         regions: List[Tuple[FrozenSet[int], bool]] = []
         if natural_loops:
@@ -1779,8 +1803,8 @@ def scan_avx512_hot_loop_zmm_spills(
             zmm_compute_ops = sum(
                 1 for ins in body if ("%zmm" in ins[2] and not ZMM_MOVE_MNEM_RE.match(ins[1]))
             )
-            if zmm_compute_ops < 1 and not has_call:
-                continue
+            is_nat_loop = lp in natural_loops
+            has_zmm_work = (zmm_compute_ops >= 1) or has_call
             loop_store_slots: Set[str] = set()
             loop_load_slots: Set[str] = set()
             for idx in body_idxs:
@@ -1798,9 +1822,10 @@ def scan_avx512_hot_loop_zmm_spills(
                     and _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx]) == sk
                 ):
                     loop_store_slots.add(sk)
-                elif sk in zmm_store_slots:
+                elif _zmm_overlaps_any_vec_store(sk):
                     loop_load_slots.add(sk)
-            is_nat_loop = lp in natural_loops
+            if not has_zmm_work and not (is_nat_loop and loop_load_slots):
+                continue
             active_spill_slots = loop_load_slots if is_nat_loop else (loop_store_slots & loop_load_slots)
             for idx in body_idxs:
                 addr, mnem, code, _raw_code, orig = insns[idx][0], insns[idx][1], insns[idx][2], insns[idx][3], insns[idx][4]
@@ -1809,7 +1834,7 @@ def scan_avx512_hot_loop_zmm_spills(
                 sk = _extract_stack_slot_key(code, has_rbp_frame, aliases_at[idx])
                 if sk is None:
                     continue
-                if (is_inner and (ZMM_MOVE_MNEM_RE.match(mnem) or sk in zmm_store_slots)) or (sk in active_spill_slots):
+                if (is_inner and has_zmm_work and (ZMM_MOVE_MNEM_RE.match(mnem) or _zmm_overlaps_any_vec_store(sk))) or (sk in active_spill_slots):
                     seen_addrs.add(addr)
                     spills.append((fn_name, orig))
     return spills
@@ -1868,7 +1893,8 @@ def _scan_x86_hot_loop_vec_spills_common(
             continue
 
         n_ins = len(insns)
-        gen_slot: List[Optional[str]] = [None] * n_ins
+        gen_slot: List[Optional[Tuple[str, int]]] = [None] * n_ins
+        same_width_store_slot: List[Optional[str]] = [None] * n_ins
         direct_store_slot: List[Optional[str]] = [None] * n_ins
         kill_slot: List[Optional[str]] = [None] * n_ins
         all_direct_store_slots: Set[str] = set()
@@ -1876,12 +1902,22 @@ def _scan_x86_hot_loop_vec_spills_common(
         for idx, ins in enumerate(insns):
             mnem, code = ins[1], ins[2]
             parts = [pt.strip() for pt in code.split(",")]
-            if reg_tok in code and move_mnem_re.match(mnem):
-                if len(parts) >= 2 and reg_tok in parts[0]:
-                    sk = _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx])
-                    if sk is not None:
-                        gen_slot[idx] = sk
-                        has_any_vec_store = True
+            store_w = 0
+            if len(parts) >= 2:
+                if "%zmm" in parts[0] and ZMM_MOVE_MNEM_RE.match(mnem):
+                    store_w = 64
+                elif "%ymm" in parts[0] and YMM_MOVE_MNEM_RE.match(mnem):
+                    store_w = 32
+                elif "%xmm" in parts[0] and XMM_MOVE_MNEM_RE.match(mnem):
+                    store_w = 16
+            if store_w > 0:
+                sk = _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx])
+                if sk is not None:
+                    gen_slot[idx] = (sk, store_w)
+                    has_any_vec_store = True
+                    if reg_tok in parts[0] and move_mnem_re.match(mnem):
+                        same_width_store_slot[idx] = sk
+                if reg_tok in parts[0] and move_mnem_re.match(mnem):
                     dsk_raw = _extract_stack_slot_key(parts[-1], has_rbp_frame, None)
                     if dsk_raw is not None:
                         bo_d = _parse_stack_slot_base_off(dsk_raw)
@@ -1896,8 +1932,20 @@ def _scan_x86_hot_loop_vec_spills_common(
         if not has_any_vec_store:
             continue
 
+        def _reach_matches(sk_load: str, live_set: Set[Tuple[str, int]]) -> bool:
+            bo_l = _parse_stack_slot_base_off(sk_load)
+            for (s_sk, s_w) in live_set:
+                if s_sk == sk_load:
+                    return True
+                if bo_l is not None:
+                    bo_s = _parse_stack_slot_base_off(s_sk)
+                    if bo_s is not None and bo_s[0] == bo_l[0]:
+                        if not (bo_s[1] + s_w <= bo_l[1] or bo_l[1] + vec_bytes <= bo_s[1]):
+                            return True
+            return False
+
         succs, _preds = _build_x86_cfg(insns, exact_ind)
-        reach_in: List[Set[str]] = [set() for _ in range(n_ins)]
+        reach_in: List[Set[Tuple[str, int]]] = [set() for _ in range(n_ins)]
         visited: List[bool] = [False] * n_ins
         wl: List[int] = []
         in_wl: Set[int] = set()
@@ -1912,7 +1960,7 @@ def _scan_x86_hot_loop_vec_spills_common(
             out_u = set(reach_in[u])
             ks = kill_slot[u]
             if ks is not None:
-                out_u.discard(ks)
+                out_u = {item for item in out_u if item[0] != ks}
             gs = gen_slot[u]
             if gs is not None:
                 out_u.add(gs)
@@ -1957,8 +2005,6 @@ def _scan_x86_hot_loop_vec_spills_common(
                 or (insns[idx][1] in ("call", "callq"))
                 for idx in body_idxs
             )
-            if not has_vec_work:
-                continue
             body_loads: Set[str] = set()
             body_stores: Set[str] = set()
             body_iso_stores: Set[str] = set()
@@ -1970,13 +2016,15 @@ def _scan_x86_hot_loop_vec_spills_common(
                 sk = _extract_stack_slot_key(code, has_rbp_frame, aliases_at[idx])
                 if sk is None:
                     continue
-                if gen_slot[idx] == sk:
+                if same_width_store_slot[idx] == sk:
                     body_stores.add(sk)
                     dsk = direct_store_slot[idx]
-                    if is_nat and dsk is not None and is_isolated_non_arg_store(idx, dsk):
+                    if is_nat and has_vec_work and dsk is not None and is_isolated_non_arg_store(idx, dsk):
                         body_iso_stores.add(sk)
-                elif sk in reach_in[idx]:
+                elif _reach_matches(sk, reach_in[idx]):
                     body_loads.add(sk)
+            if not has_vec_work and not (is_nat and body_loads):
+                continue
             active_slots = (body_loads | body_iso_stores) if is_nat else (body_loads & body_stores)
             if not active_slots:
                 continue
@@ -5232,23 +5280,47 @@ def run_selftest() -> None:
     all_list = sorted(FROZEN_ALL_OCELOT_EXPORTS)
     mut_sub_nm = "\n".join(f"                 U {s}" for s in (all_list[:-1] + ["ocelot_extra_fake"])) + "\n"
     got_m1, bad_m1 = parse_consumer_obj_nm_undef(mut_sub_nm)
-    expect(not bad_m1 and got_m1 != FROZEN_ALL_OCELOT_EXPORTS, "R5-P2-02: 59-symbol substitution not caught on object nm")
+    expect(not bad_m1 and got_m1 != FROZEN_ALL_OCELOT_EXPORTS, "R5-P2-02: 50-symbol substitution not caught on object nm")
     mut_sub_dyn = "\n".join(
         f"    {i+1}: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND {s}@OCELOT_1.0 (2)"
         for i, s in enumerate(all_list[:-1] + ["ocelot_extra_fake"])
     )
     got_d1, bad_d1 = parse_consumer_elf_dynsym_imports(mut_sub_dyn)
     expect(not bad_d1 and got_d1 != EXPECTED_SYMBOL_VERSIONS,
-           "R5-P2-02: 59-symbol substitution not caught on linked ELF dynsyms")
-    mut_59_nm = "\n".join(f"                 U {s}" for s in all_list[:-1]) + "\n                 w ocelot_optional\n"
-    got_m2, bad_m2 = parse_consumer_obj_nm_undef(mut_59_nm)
-    expect(bool(bad_m2) and got_m2 != FROZEN_ALL_OCELOT_EXPORTS, "R5-P2-02: 58+weak ocelot_optional not caught on object nm")
-    mut_59_dyn = "\n".join(
+           "R5-P2-02: 50-symbol substitution not caught on linked ELF dynsyms")
+    mut_50_nm = "\n".join(f"                 U {s}" for s in all_list[:-1]) + "\n                 w ocelot_optional\n"
+    got_m2, bad_m2 = parse_consumer_obj_nm_undef(mut_50_nm)
+    expect(bool(bad_m2) and got_m2 != FROZEN_ALL_OCELOT_EXPORTS, "R5-P2-02: 49+weak ocelot_optional not caught on object nm")
+    mut_50_dyn = "\n".join(
         f"    {i+1}: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND {s}@{EXPECTED_SYMBOL_VERSIONS[s]} (2)"
         for i, s in enumerate(all_list[:-1])
-    ) + "\n   60: 0000000000000000     0 NOTYPE  WEAK   DEFAULT  UND ocelot_optional\n"
-    got_d2, bad_d2 = parse_consumer_elf_dynsym_imports(mut_59_dyn)
-    expect(bool(bad_d2) and got_d2 != EXPECTED_SYMBOL_VERSIONS, "R5-P2-02: 58+WEAK ocelot_optional not caught on linked ELF dynsyms")
+    ) + "\n   51: 0000000000000000     0 NOTYPE  WEAK   DEFAULT  UND ocelot_optional\n"
+    got_d2, bad_d2 = parse_consumer_elf_dynsym_imports(mut_50_dyn)
+    expect(bool(bad_d2) and got_d2 != EXPECTED_SYMBOL_VERSIONS, "R5-P2-02: 49+WEAK ocelot_optional not caught on linked ELF dynsyms")
+
+    # 10m2. Wave 4 P1-17: Mixed-width ymm->xmm preheader spill & move-only loop preheader reload MUST be caught!
+    mixed_ymm_to_xmm = (
+        "0000000000000000 <mixed_ymm_xmm_spill>:\n"
+        "   0:\tc5 fe 7f 44 24 40    \tvmovdqu %ymm0,0x40(%rsp)\n"
+        "   6:\tc5 fa 6f 4c 24 50    \tvmovdqu 0x50(%rsp),%xmm1\n"
+        "   c:\tc5 f1 ef c9          \tvpxor  %xmm1,%xmm1,%xmm1\n"
+        "  10:\t48 ff c9             \tdec    %rcx\n"
+        "  13:\t75 f1                \tjne    6 <mixed_ymm_xmm_spill+0x6>\n"
+        "  15:\tc3                   \tret\n"
+    )
+    expect(len(scan_x86_hot_loop_xmm_spills(parse_x86_disassembly_funcs(mixed_ymm_to_xmm))) == 1,
+           "Wave 4 P1-17: mixed-width ymm preheader store -> xmm loop reload (+0x10) not caught")
+    move_only_reload = (
+        "0000000000000000 <move_only_spill_loop>:\n"
+        "   0:\tc5 fa 7f 44 24 40    \tvmovdqu %xmm0,0x40(%rsp)\n"
+        "   6:\tc5 fa 6f 4c 24 40    \tvmovdqu 0x40(%rsp),%xmm1\n"
+        "   c:\tc5 fa 7f 0f          \tvmovdqu %xmm1,(%rdi)\n"
+        "  10:\t48 ff c9             \tdec    %rcx\n"
+        "  13:\t75 f1                \tjne    6 <move_only_spill_loop+0x6>\n"
+        "  15:\tc3                   \tret\n"
+    )
+    expect(len(scan_x86_hot_loop_xmm_spills(parse_x86_disassembly_funcs(move_only_reload))) == 1,
+           "Wave 4 P1-17: move-only loop preheader reload not caught")
 
     # 10n. R6-P1-02: Indirect jump-table dispatch with intervening return & backedge to dispatch -> 2/2 YMM & 2/2 ZMM spills!
     jtab_zmm_dump = (
@@ -5548,7 +5620,7 @@ def run_selftest() -> None:
             f"R7-P2-02 (Mach-O MH_DYLIB consumer substitute): not rejected: {errs_mo_dylib}",
         )
 
-    # Real cross-compiled ARM64 Mach-O 31/31 & 59/59 MH_OBJECT + MH_EXECUTE + MH_DYLIB test when clang + ld64.lld exist!
+    # Real cross-compiled ARM64 Mach-O 50/50 MH_OBJECT + MH_EXECUTE + MH_DYLIB test when clang + ld64.lld exist!
     clang_mo = shutil.which("clang-20") or shutil.which("clang")
     ld64_mo = shutil.which("ld64.lld-20") or shutil.which("ld64.lld")
     if clang_mo and ld64_mo:
@@ -5582,7 +5654,7 @@ def run_selftest() -> None:
                         check=True,
                     )
                 mo_live_errs = audit_consumer_abi_imports(trm, Path(__file__).resolve().parent.parent)
-                expect(not mo_live_errs, f"R7-P2-01: live ARM64 Mach-O 31/31 + 59/59 consumer check failed: {mo_live_errs}")
+                expect(not mo_live_errs, f"R7-P2-01: live ARM64 Mach-O 50/50 consumer check failed: {mo_live_errs}")
                 mo_alias_exe = trm / "test_scalar_core"
                 mo_alias_exe.symlink_to(lib_dylib)
                 mo_two_role_errs: List[str] = []

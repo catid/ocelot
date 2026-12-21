@@ -159,8 +159,10 @@ public:
     size_t         size() const noexcept { return size_; }
     bool           empty() const noexcept { return size_ == 0u; }
 
-    std::span<uint8_t>       span() noexcept { return {ptr_, size_}; }
-    std::span<const uint8_t> span() const noexcept { return {ptr_, size_}; }
+    std::span<uint8_t>       span() & noexcept { return {ptr_, size_}; }
+    std::span<const uint8_t> span() const & noexcept { return {ptr_, size_}; }
+    std::span<uint8_t>       span() && = delete;
+    std::span<const uint8_t> span() const && = delete;
 
 private:
     constexpr AlignedBuffer(uint8_t* p, size_t n) noexcept : ptr_(p), size_(n) {}
@@ -203,12 +205,26 @@ public:
         new (st) State();
         st->num_threads = num_threads;
 
+        pthread_mutexattr_t sattr{};
+        if (::pthread_mutexattr_init(&sattr) != 0) {
+            detail::sys_aligned_free(nullptr, st);
+            return {ThreadPool{}, OCELOT_CAPACITY};
+        }
+        const bool sattr_ok = (::pthread_mutexattr_settype(&sattr, PTHREAD_MUTEX_RECURSIVE) == 0);
+        const bool smu_ok   = sattr_ok && (::pthread_mutex_init(&st->submit_mu, &sattr) == 0);
+        ::pthread_mutexattr_destroy(&sattr);
+        if (!smu_ok) {
+            detail::sys_aligned_free(nullptr, st);
+            return {ThreadPool{}, OCELOT_CAPACITY};
+        }
         if (::pthread_mutex_init(&st->mu, nullptr) != 0) {
+            ::pthread_mutex_destroy(&st->submit_mu);
             detail::sys_aligned_free(nullptr, st);
             return {ThreadPool{}, OCELOT_CAPACITY};
         }
         if (::pthread_cond_init(&st->cv_done, nullptr) != 0) {
             ::pthread_mutex_destroy(&st->mu);
+            ::pthread_mutex_destroy(&st->submit_mu);
             detail::sys_aligned_free(nullptr, st);
             return {ThreadPool{}, OCELOT_CAPACITY};
         }
@@ -220,6 +236,7 @@ public:
             for (uint32_t j = 0u; j < cv_inited; ++j) ::pthread_cond_destroy(&st->cv_worker[j]);
             ::pthread_cond_destroy(&st->cv_done);
             ::pthread_mutex_destroy(&st->mu);
+            ::pthread_mutex_destroy(&st->submit_mu);
             detail::sys_aligned_free(nullptr, st);
             return {ThreadPool{}, OCELOT_CAPACITY};
         }
@@ -240,6 +257,7 @@ public:
             for (uint32_t j = 0u; j < num_threads - 1u; ++j) ::pthread_cond_destroy(&st->cv_worker[j]);
             ::pthread_cond_destroy(&st->cv_done);
             ::pthread_mutex_destroy(&st->mu);
+            ::pthread_mutex_destroy(&st->submit_mu);
             detail::sys_aligned_free(nullptr, st);
             return {ThreadPool{}, OCELOT_CAPACITY};
         }
@@ -266,6 +284,7 @@ public:
         }
         ::pthread_cond_destroy(&st->cv_done);
         ::pthread_mutex_destroy(&st->mu);
+        ::pthread_mutex_destroy(&st->submit_mu);
         detail::sys_aligned_free(nullptr, st);
 #else
         state_ = nullptr;
@@ -280,17 +299,26 @@ public:
 #endif
     }
 
-    ocelot_exec_t bind(AlignedBuffer& scratch, uint32_t active_threads = 0u) noexcept {
+    ocelot_exec_t bind(AlignedBuffer& scratch, uint32_t active_threads = 0u) & noexcept {
         ocelot_exec_t ex{};
         const uint32_t cap = max_threads();
-        const uint32_t nt  = (active_threads == 0u) ? cap : active_threads;
-        ex.num_threads   = (nt <= 1u) ? 1u : nt;
+        uint32_t nt = (active_threads == 0u || active_threads > cap) ? cap : active_threads;
+        if (nt <= 1u) nt = 1u;
+        ex.num_threads   = nt;
+#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
         ex.thread_fn     = (ex.num_threads > 1u && state_) ? &ThreadPool::c_trampoline : nullptr;
-        ex.pool_ctx      = state_;
+        ex.pool_ctx      = (ex.thread_fn != nullptr) ? state_ : nullptr;
+#else
+        ex.thread_fn     = nullptr;
+        ex.pool_ctx      = nullptr;
+#endif
         ex.scratch       = scratch.data();
         ex.scratch_bytes = scratch.size();
         return ex;
     }
+    ocelot_exec_t bind(AlignedBuffer&, uint32_t = 0u) && = delete;
+    ocelot_exec_t bind(AlignedBuffer&&, uint32_t = 0u) & = delete;
+    ocelot_exec_t bind(AlignedBuffer&&, uint32_t = 0u) && = delete;
 
 private:
 #if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
@@ -299,6 +327,7 @@ private:
             State*   self;
             uint32_t slot; /* 1 .. num_threads - 1 */
         };
+        pthread_mutex_t  submit_mu{};
         pthread_mutex_t  mu{};
         pthread_cond_t   cv_done{};
         pthread_cond_t   cv_worker[OCELOT_SYNC_MAX_THREADS - 1u]{};
@@ -311,6 +340,7 @@ private:
         uint32_t         active_nt{1u};
         uint32_t         helper_span{0u};
         uint32_t         remaining{0u};
+        uint32_t         dispatch_depth{0u};
         bool             stop{false};
 
         static void* worker_main(void* raw) noexcept {
@@ -356,6 +386,22 @@ private:
             return;
         }
         State* self = static_cast<State*>(pool_ctx);
+        /* Worker-thread reentrancy: run nested dispatch inline without deadlocking on submit_mu */
+        const pthread_t me = ::pthread_self();
+        for (uint32_t j = 0u; j < self->num_threads - 1u; ++j) {
+            if (::pthread_equal(self->threads[j], me) != 0) {
+                for (uint32_t i = 0u; i < nt; ++i) fn(tctx, i, nt);
+                return;
+            }
+        }
+        /* Serialize concurrent submissions from handles sharing this pool; reentrant submitter runs inline */
+        ::pthread_mutex_lock(&self->submit_mu);
+        if (self->dispatch_depth != 0u) {
+            ::pthread_mutex_unlock(&self->submit_mu);
+            for (uint32_t i = 0u; i < nt; ++i) fn(tctx, i, nt);
+            return;
+        }
+        self->dispatch_depth = 1u;
         const uint32_t helpers = ((nt - 1u) < (self->num_threads - 1u))
                                      ? (nt - 1u)
                                      : (self->num_threads - 1u);
@@ -379,7 +425,12 @@ private:
         while (self->remaining != 0u) {
             ::pthread_cond_wait(&self->cv_done, &self->mu);
         }
+        self->task_fn   = nullptr;
+        self->task_ctx  = nullptr;
+        self->active_nt = 1u;
         ::pthread_mutex_unlock(&self->mu);
+        self->dispatch_depth = 0u;
+        ::pthread_mutex_unlock(&self->submit_mu);
     }
 
     State* state_{nullptr};
@@ -413,7 +464,7 @@ public:
         const ocelot_stream_config_t& cfg,
         const ocelot_exec_t* exec = nullptr) noexcept
     {
-        const ocelot_allocator_t alloc = system_allocator();
+        static const ocelot_allocator_t alloc = system_allocator();
         ocelot_stream_encoder_t* h = nullptr;
         const ocelot_status_t st = ocelot_stream_encoder_create(&cfg, &alloc, exec, &h);
         return {StreamEncoder(h, st == OCELOT_OK && h != nullptr), st};
@@ -502,7 +553,7 @@ public:
         const ocelot_stream_config_t& cfg,
         const ocelot_exec_t* exec = nullptr) noexcept
     {
-        const ocelot_allocator_t alloc = system_allocator();
+        static const ocelot_allocator_t alloc = system_allocator();
         ocelot_stream_decoder_t* h = nullptr;
         const ocelot_status_t st = ocelot_stream_decoder_create(&cfg, &alloc, exec, &h);
         return {StreamDecoder(h, st == OCELOT_OK && h != nullptr), st};
@@ -549,7 +600,7 @@ public:
         return {prog, st};
     }
 
-    Result<DiffView> diff_view() const noexcept {
+    Result<DiffView> diff_view() const & noexcept {
         ocelot_diff_view_t raw_v{};
         const ocelot_status_t st = ocelot_stream_decoder_diff_view(handle_, &raw_v);
         if (st != OCELOT_OK) return {DiffView{}, st};
@@ -566,6 +617,7 @@ public:
             raw_v.local_only.key_bytes};
         return {out, OCELOT_OK};
     }
+    Result<DiffView> diff_view() const && = delete;
 
     Result<DiffCounts> extract_diff(
         void* remote_only, size_t remote_cap,
@@ -619,7 +671,7 @@ public:
         const ocelot_sync_config_t& cfg,
         const ocelot_exec_t* exec = nullptr) noexcept
     {
-        const ocelot_allocator_t alloc = system_allocator();
+        static const ocelot_allocator_t alloc = system_allocator();
         ocelot_sync_encoder_t* h = nullptr;
         const ocelot_status_t st = ocelot_sync_encoder_create(&cfg, &alloc, exec, &h);
         return {SyncEncoder(h, st == OCELOT_OK && h != nullptr), st};
@@ -699,7 +751,7 @@ public:
         const ocelot_sync_config_t& cfg,
         const ocelot_exec_t* exec = nullptr) noexcept
     {
-        const ocelot_allocator_t alloc = system_allocator();
+        static const ocelot_allocator_t alloc = system_allocator();
         ocelot_sync_decoder_t* h = nullptr;
         const ocelot_status_t st = ocelot_sync_decoder_create(&cfg, &alloc, exec, &h);
         const uint32_t kb = (cfg.key_bytes == 0u) ? 8u : cfg.key_bytes;
@@ -736,7 +788,8 @@ public:
      * (`sizeof(V) == 1` with `size % key_bytes == 0`).
      */
     template <std::ranges::contiguous_range R>
-        requires (std::ranges::borrowed_range<R> &&
+        requires (std::ranges::sized_range<R> &&
+                  std::ranges::borrowed_range<R> &&
                   std::is_trivially_copyable_v<std::ranges::range_value_t<R>>)
     ocelot_status_t set_sorted_local(R&& sorted_keys) noexcept {
         using V = std::remove_cv_t<std::ranges::range_value_t<R>>;
@@ -772,7 +825,7 @@ public:
         return {prog, st};
     }
 
-    Result<DiffView> diff_view() const noexcept {
+    Result<DiffView> diff_view() const & noexcept {
         ocelot_diff_view_t raw_v{};
         const ocelot_status_t st = ocelot_sync_decoder_diff_view(handle_, &raw_v);
         if (st != OCELOT_OK) return {DiffView{}, st};
@@ -789,6 +842,7 @@ public:
             raw_v.local_only.key_bytes};
         return {out, OCELOT_OK};
     }
+    Result<DiffView> diff_view() const && = delete;
 
     Result<DiffCounts> extract_diff(
         void* remote_only, size_t remote_cap,

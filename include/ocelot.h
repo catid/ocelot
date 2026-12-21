@@ -253,7 +253,7 @@ typedef struct ocelot_stream_config_t {
     uint16_t       flags;                 /* OCELOT_STREAM_FLAG_* bitmask */
     uint32_t       max_keys;              /* 0 = stateless O(m); >0 = tracked local/encoder key capacity */
     uint32_t       max_cells;             /* Provisioned coded-cell prefix bound in [1, 16777216] */
-    uint32_t       max_diff;              /* Max total recovered items across both directions (1..0x3FFFFFFF) */
+    uint32_t       max_diff;              /* Max total recovered items across both directions (0..0x3FFFFFFF; 0 = identical sets) */
     uint32_t       peel_gate_x100;        /* 0 = disabled; >0 = contiguous-prefix energy gate threshold x100 */
     uint8_t        session_id[16];        /* 128-bit session nonce (full 16 B in Frame 0, low 8 B in cont frames) */
     const uint8_t *exporter_32;           /* Optional 32 B authenticated channel exporter (`NULL` = absent) */
@@ -300,6 +300,13 @@ typedef struct ocelot_stream_wire_cont_header_t {
 typedef char ocelot_stream_abi_static_checks[
     (sizeof(ocelot_status_t) == 4 &&
      sizeof(ocelot_isa_t) == 4 &&
+     sizeof(ocelot_progress_t) == 3u * sizeof(size_t) &&
+     sizeof(ocelot_exec_t) == 5u * sizeof(void *) &&
+     sizeof(ocelot_allocator_t) == 3u * sizeof(void *) &&
+     sizeof(ocelot_keys_view_t) == 3u * sizeof(size_t) &&
+     sizeof(ocelot_diff_view_t) == 2u * sizeof(ocelot_keys_view_t) &&
+     sizeof(ocelot_stream_config_t) == 40u + 2u * sizeof(void *) &&
+     sizeof(ocelot_stream_plan_t) == (((6u * sizeof(size_t) + 12u) + sizeof(size_t) - 1u) / sizeof(size_t)) * sizeof(size_t) &&
      sizeof(ocelot_stream_wire_header_t) == 48 &&
      sizeof(ocelot_stream_wire_cont_header_t) == 20)
     ? 1 : -1];
@@ -442,10 +449,23 @@ OCELOT_API ocelot_status_t ocelot_stream_decoder_poll(
     uint32_t force_attempt,
     ocelot_progress_t *progress_out);
 
+/*
+ * Return zero-copy read-only views into the decoder's verified sorted diff buffers
+ * (`remote_only` = A \ B, `local_only` = B \ A, ascending bytewise order).
+ * Valid strictly after `OCELOT_PROGRESS_VERIFIED` until the next `reset` or `destroy`;
+ * `.data` may be `NULL` when `.count == 0`.
+ */
 OCELOT_API ocelot_status_t ocelot_stream_decoder_diff_view(
     const ocelot_stream_decoder_t *decoder,
     ocelot_diff_view_t *view_out);
 
+/*
+ * Copy verified diff keys into caller buffers. `remote_capacity` and `local_capacity`
+ * are measured in KEY COUNTS (not bytes). On `OCELOT_BUFFER_TOO_SMALL`, the required
+ * key counts are still written to `remote_count_out` / `local_count_out` (both nullable
+ * unless needed); `remote_only` / `local_only` may be `NULL` when the corresponding
+ * capacity is `0`.
+ */
 OCELOT_API ocelot_status_t ocelot_stream_decoder_extract_diff(
     const ocelot_stream_decoder_t *decoder,
     void *remote_only,
@@ -538,7 +558,9 @@ typedef struct ocelot_sync_wire_header_t {
 } ocelot_sync_wire_header_t;
 
 typedef char ocelot_sync_abi_static_checks[
-    (sizeof(ocelot_sync_wire_header_t) == 16 &&
+    (sizeof(ocelot_sync_config_t) == 32u + sizeof(void *) &&
+     sizeof(ocelot_sync_plan_t) == 6u * sizeof(size_t) + 8u &&
+     sizeof(ocelot_sync_wire_header_t) == 16 &&
      offsetof(ocelot_sync_wire_header_t, session_tag32) == 8 &&
      offsetof(ocelot_sync_wire_header_t, frame_seq) == 12 &&
      offsetof(ocelot_sync_wire_header_t, bit_len) == 14) ? 1 : -1];
@@ -635,10 +657,22 @@ OCELOT_API ocelot_status_t ocelot_sync_decoder_poll(
     ocelot_sync_decoder_t *decoder,
     ocelot_progress_t *progress_out);
 
+/*
+ * Return zero-copy read-only views into the decoder's verified sorted diff buffers
+ * (`remote_only` = A \ B, `local_only` = B \ A, ascending bytewise order).
+ * Valid strictly after `OCELOT_PROGRESS_VERIFIED` until the next `reset` or `destroy`;
+ * `.data` may be `NULL` when `.count == 0`.
+ */
 OCELOT_API ocelot_status_t ocelot_sync_decoder_diff_view(
     const ocelot_sync_decoder_t *decoder,
     ocelot_diff_view_t *view_out);
 
+/*
+ * Copy verified diff keys into caller buffers. `remote_capacity` and `local_capacity`
+ * are measured in KEY COUNTS (not bytes). On `OCELOT_BUFFER_TOO_SMALL`, the required
+ * key counts are still written to `remote_count_out` / `local_count_out`; buffer
+ * pointers may be `NULL` when their corresponding capacity is `0`.
+ */
 OCELOT_API ocelot_status_t ocelot_sync_decoder_extract_diff(
     const ocelot_sync_decoder_t *decoder,
     void *remote_only,

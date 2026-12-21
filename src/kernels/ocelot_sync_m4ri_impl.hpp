@@ -705,7 +705,7 @@ OCELOT_NOINLINE static uint32_t tu_sync_binary_factor(
     const uint32_t stride64 = sys->stride64;
     if (nrows == 0u || ncols == 0u) return 1u;
     sys->rank = 0u;
-    if (stride64 > 128u || nrows > 8192u) return 0u;
+    if (stride64 > 128u || (stride64 & 7u) != 0u || ncols > stride64 * 64u || nrows > 8192u) return 0u;
 
     uint64_t* const         mat = sys->mat;
     OcelotSyncRhs256* const rhs = sys->rhs;
@@ -985,15 +985,17 @@ OCELOT_NOINLINE static void sync_backsub_core_impl(
 
     for (int32_t w = last_w; w >= 0; --w) {
         const uint32_t wu     = static_cast<uint32_t>(w);
-        const uint32_t c_base = wu << 6u;
-        const uint32_t c_lim  = (c_base + 64u < ncols) ? (c_base + 64u) : ncols;
+        const uint32_t c_base     = wu << 6u;
+        const uint32_t c_lim      = (c_base + 64u < ncols) ? (c_base + 64u) : ncols;
+        const uint32_t valid_bits = c_lim - c_base;
+        const uint64_t word_mask  = (valid_bits >= 64u) ? ~0ULL : ((1ULL << valid_bits) - 1ULL);
         const uint64_t* const sw_col = sync_slab_row_ptr(mat, pitch, wu >> 3u, 0u) + (wu & 7u);
 
         while (r_ptr >= 0 && static_cast<int32_t>(piv_cols[r_ptr] >> 6u) == w) {
             const uint32_t r   = static_cast<uint32_t>(r_ptr);
             const uint32_t piv = piv_cols[r];
             const uint32_t bit = piv & 63u;
-            uint64_t rem = (bit == 63u) ? 0ULL : (sw_col[static_cast<size_t>(r) << 3u] & (~0ULL << (bit + 1u)));
+            uint64_t rem = (bit == 63u) ? 0ULL : ((sw_col[static_cast<size_t>(r) << 3u] & word_mask) & (~0ULL << (bit + 1u)));
             OcelotSyncRhs256 acc_v = row_rhs[r];
             uint16_t acc_z = row_zmask[r];
             while (rem != 0ULL) {
@@ -1126,15 +1128,17 @@ OCELOT_NOINLINE static void tu_sync_binary_backsub(
 
     for (int32_t w = last_w; w >= 0; --w) {
         const uint32_t wu     = static_cast<uint32_t>(w);
-        const uint32_t c_base = wu << 6u;
-        const uint32_t c_lim  = (c_base + 64u < n_g) ? (c_base + 64u) : n_g;
+        const uint32_t c_base     = wu << 6u;
+        const uint32_t c_lim      = (c_base + 64u < n_g) ? (c_base + 64u) : n_g;
+        const uint32_t valid_bits = c_lim - c_base;
+        const uint64_t word_mask  = (valid_bits >= 64u) ? ~0ULL : ((1ULL << valid_bits) - 1ULL);
         const uint64_t* const sw_col = sync_slab_row_ptr(mat, pitch, wu >> 3u, 0u) + (wu & 7u);
 
         while (r_ptr >= 0 && static_cast<int32_t>(piv_cols[r_ptr] >> 6u) == w) {
             const uint32_t r   = static_cast<uint32_t>(r_ptr);
             const uint32_t piv = piv_cols[r];
             const uint32_t bit = piv & 63u;
-            uint64_t rem = (bit == 63u) ? 0ULL : (sw_col[static_cast<size_t>(r) << 3u] & (~0ULL << (bit + 1u)));
+            uint64_t rem = (bit == 63u) ? 0ULL : ((sw_col[static_cast<size_t>(r) << 3u] & word_mask) & (~0ULL << (bit + 1u)));
             OcelotSyncRhs256 acc_v = row_rhs[r];
             uint64_t* const rn = row_ng + static_cast<size_t>(r) * ng_words;
             uint64_t an0 = rn[0], an1 = rn[1];

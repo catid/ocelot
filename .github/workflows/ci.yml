@@ -146,12 +146,12 @@ jobs:
           cmake --build build -j
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure
-      - name: Audit Per-TU ISA Isolation, Effective Opt Flag, Hot-Loop Spills & 61-Symbol OCELOT_1.0 ABI
+      - name: Audit Per-TU ISA Isolation, Effective Opt Flag, Hot-Loop Spills & 50-Symbol OCELOT_1.0 ABI
         if: ${{ matrix.audit_shared && matrix.audit_linked_elf }}
         run: |
           python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-linked-elfs --check-consumer-imports --verify-opt-flag="${{ matrix.expect_opt }}"
           python3 -B scripts/verify_perf_gates.py --check-source . --build-dir build
-      - name: Audit Per-TU ISA Isolation, Effective Opt Flag & Mach-O 61-Symbol Shared Exports
+      - name: Audit Per-TU ISA Isolation, Effective Opt Flag & Mach-O 50-Symbol Shared Exports
         if: ${{ matrix.audit_shared && !matrix.audit_linked_elf }}
         run: |
           python3 -B scripts/audit_isa.py --build-dir build --hooks-off --require-shared --check-consumer-imports --verify-opt-flag="${{ matrix.expect_opt }}"
@@ -166,7 +166,7 @@ jobs:
           PKG_CONFIG_PATH="${PC_PATH}" pkg-config --modversion ocelot
           PKG_CONFIG_PATH="${PC_PATH}" pkg-config --modversion ocelot_static
           mkdir -p "${RUNNER_TEMP}/ocelot-consumer"
-          printf '#include <ocelot.h>\nint main(void){ocelot_sync_config_t c; return (ocelot_api_version() == OCELOT_API_VERSION && ocelot_sync_config_init(&c, sizeof(c)) == OCELOT_OK) ? 0 : 1;}\n' > "${RUNNER_TEMP}/ocelot-consumer/main.c"
+          printf '#include <ocelot.h>\nint main(void){ocelot_sync_config_t c = {0}; ocelot_sync_plan_t p; c.key_bytes = 8u; c.max_diff = 64u; c.flags = OCELOT_SYNC_FLAG_PUBLIC_SESSION; c.session_id[0] = 1u; return (ocelot_api_version() == OCELOT_API_VERSION && ocelot_sync_plan(&c, 1u, &p) == OCELOT_OK) ? 0 : 1;}\n' > "${RUNNER_TEMP}/ocelot-consumer/main.c"
           ${CC} -std=c99 "${RUNNER_TEMP}/ocelot-consumer/main.c" $(PKG_CONFIG_PATH="${PC_PATH}" pkg-config --cflags --libs ocelot) -Wl,-rpath,"${RUNNER_TEMP}/ocelot-prefix/lib:${RUNNER_TEMP}/ocelot-prefix/lib/x86_64-linux-gnu" -o "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
           "${RUNNER_TEMP}/ocelot-consumer/c_pkg"
           ${CC} -std=c99 "${RUNNER_TEMP}/ocelot-consumer/main.c" $(PKG_CONFIG_PATH="${PC_PATH}" pkg-config --cflags --libs --static ocelot_static) -o "${RUNNER_TEMP}/ocelot-consumer/c_pkg_static"
@@ -213,6 +213,7 @@ jobs:
             node "${bdir}/test_sync_mt.js"
             node "${bdir}/test_sync_arena.js"
             node "${bdir}/sync_rateless_demo.js"
+            node "${bdir}/test_cpp20_api.js"
           done
 
   sanitizers:

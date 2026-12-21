@@ -471,11 +471,15 @@ static inline __attribute__((always_inline)) void sync_store_dc11_from_v128(sync
 OCELOT_NOINLINE static void sync_v128_locator_x4(
     const uint64_t* u4, const OcelotSyncPrpCtx* prp, uint64_t* out_coords, uint8_t* out_dc44) noexcept
 {
+    uint64_t m0 = u4[0] & kSyncGf48Mask;
+    uint64_t m1 = u4[1] & kSyncGf48Mask;
+    uint64_t m2 = u4[2] & kSyncGf48Mask;
+    uint64_t m3 = u4[3] & kSyncGf48Mask;
     if (out_coords) {
-        sync_v128_t s0 = sync_v128_u64(u4[0] & kSyncGf48Mask);
-        sync_v128_t s1 = sync_v128_u64(u4[1] & kSyncGf48Mask);
-        sync_v128_t s2 = sync_v128_u64(u4[2] & kSyncGf48Mask);
-        sync_v128_t s3 = sync_v128_u64(u4[3] & kSyncGf48Mask);
+        sync_v128_t s0 = sync_v128_u64(m0);
+        sync_v128_t s1 = sync_v128_u64(m1);
+        sync_v128_t s2 = sync_v128_u64(m2);
+        sync_v128_t s3 = sync_v128_u64(m3);
         for (unsigned r = 0u; r < 3u; ++r) {
             const sync_v128_t rk = sync_v128_ld(prp->coords[r]);
             s0 = sync_v128_aes(s0, rk);
@@ -488,14 +492,14 @@ OCELOT_NOINLINE static void sync_v128_locator_x4(
         out_coords[2] = sync_v128_lo64(s2);
         out_coords[3] = sync_v128_lo64(s3);
 #if defined(__GNUC__) || defined(__clang__)
-        __asm__ volatile("" ::: "memory");
+        __asm__ volatile("" : "+r"(m0), "+r"(m1), "+r"(m2), "+r"(m3) :: "memory");
 #endif
     }
     if (out_dc44) {
-        sync_v128_t d0 = sync_v128_u64(u4[0] & kSyncGf48Mask);
-        sync_v128_t d1 = sync_v128_u64(u4[1] & kSyncGf48Mask);
-        sync_v128_t d2 = sync_v128_u64(u4[2] & kSyncGf48Mask);
-        sync_v128_t d3 = sync_v128_u64(u4[3] & kSyncGf48Mask);
+        sync_v128_t d0 = sync_v128_u64(m0);
+        sync_v128_t d1 = sync_v128_u64(m1);
+        sync_v128_t d2 = sync_v128_u64(m2);
+        sync_v128_t d3 = sync_v128_u64(m3);
         for (unsigned r = 0u; r < 3u; ++r) {
             const sync_v128_t rk = sync_v128_ld(prp->dense[r]);
             d0 = sync_v128_aes(d0, rk);
@@ -535,6 +539,9 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key8_x4(
                  (sync_v128_lo64(v2) | 1ULL) + (sync_v128_lo64(v3) | 1ULL);
         sum_h1 = (sync_v128_hi64(v0) | 1ULL) + (sync_v128_hi64(v1) | 1ULL) +
                  (sync_v128_hi64(v2) | 1ULL) + (sync_v128_hi64(v3) | 1ULL);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(sum_h0), "+r"(sum_h1) :: "memory");
+#endif
     }
 
     uint32_t L0 = static_cast<uint32_t>(k0), R0 = static_cast<uint32_t>(k0 >> 32u);
@@ -565,12 +572,16 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key8_x4(
 }
 
 OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key8_x4(
-    const uint64_t* wk4, const OcelotSyncPrpCtx* prp, uint8_t* out_raw4, uint64_t* out_h0, uint64_t* out_h1) noexcept
+    const uint8_t* wk4, const OcelotSyncPrpCtx* prp, uint8_t* out_raw4, uint64_t* out_h0, uint64_t* out_h1) noexcept
 {
-    uint32_t L0 = static_cast<uint32_t>(wk4[0]), R0 = static_cast<uint32_t>(wk4[0] >> 32u);
-    uint32_t L1 = static_cast<uint32_t>(wk4[1]), R1 = static_cast<uint32_t>(wk4[1] >> 32u);
-    uint32_t L2 = static_cast<uint32_t>(wk4[2]), R2 = static_cast<uint32_t>(wk4[2] >> 32u);
-    uint32_t L3 = static_cast<uint32_t>(wk4[3]), R3 = static_cast<uint32_t>(wk4[3] >> 32u);
+    const uint64_t w0 = sync_rd_le64(wk4 +  0u);
+    const uint64_t w1 = sync_rd_le64(wk4 +  8u);
+    const uint64_t w2 = sync_rd_le64(wk4 + 16u);
+    const uint64_t w3 = sync_rd_le64(wk4 + 24u);
+    uint32_t L0 = static_cast<uint32_t>(w0), R0 = static_cast<uint32_t>(w0 >> 32u);
+    uint32_t L1 = static_cast<uint32_t>(w1), R1 = static_cast<uint32_t>(w1 >> 32u);
+    uint32_t L2 = static_cast<uint32_t>(w2), R2 = static_cast<uint32_t>(w2 >> 32u);
+    uint32_t L3 = static_cast<uint32_t>(w3), R3 = static_cast<uint32_t>(w3 >> 32u);
     for (int r = 3; r >= 0; --r) {
         const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2 * r]);
         const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2 * r + 1]);
@@ -732,6 +743,9 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key32_x2(
         const sync_v128_t v1 = sync_v128_aes(a1, b1);
         sum_h0 = (sync_v128_lo64(v0) | 1ULL) + (sync_v128_lo64(v1) | 1ULL);
         sum_h1 = (sync_v128_hi64(v0) | 1ULL) + (sync_v128_hi64(v1) | 1ULL);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(sum_h0), "+r"(sum_h1) :: "memory");
+#endif
     }
 
     for (unsigned r = 0u; r < 4u; ++r) {
@@ -1398,12 +1412,8 @@ OCELOT_NOINLINE static void sync_vaes512_unwhiten_vtc_key32_x4(
     const __m512i va  = _mm512_aesenc_epi128(_mm512_aesenc_epi128(_mm512_xor_si512(L, vk0), R), vk1);
     const __m512i vb  = _mm512_aesenc_epi128(_mm512_aesenc_epi128(_mm512_xor_si512(R, vk2), L), vk3);
     const __m512i vv  = _mm512_or_si512(_mm512_aesenc_epi128(va, vb), _mm512_set1_epi64(1LL));
-    alignas(64) uint64_t hl[8];
-    _mm512_store_si512(hl, vv);
-    for (unsigned j = 0u; j < 4u; ++j) {
-        out_h0[j] = hl[2u * j];
-        out_h1[j] = hl[2u * j + 1u];
-    }
+    _mm512_mask_compressstoreu_epi64(out_h0, 0x55u, vv);
+    _mm512_mask_compressstoreu_epi64(out_h1, 0xAAu, vv);
 }
 
 #endif

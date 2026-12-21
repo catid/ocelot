@@ -8,10 +8,18 @@
 #include <ocelot/ocelot.hpp>
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <span>
 #include <vector>
+
+#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+#include <pthread.h>
+#define TEST_CPP20_HAS_PTHREADS 1
+#else
+#define TEST_CPP20_HAS_PTHREADS 0
+#endif
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -20,8 +28,108 @@
     } \
 } while (0)
 
+/* Compile-time verification that rvalue borrowing accessors are deleted (P1-11) */
+template <typename T>
+concept HasRvalueSpan = requires(T t) { std::move(t).span(); };
+template <typename T>
+concept HasRvalueBind = requires(T p, ocelot::AlignedBuffer& s) { std::move(p).bind(s); };
+template <typename T>
+concept HasRvalueDiffView = requires(T d) { std::move(d).diff_view(); };
+
+static_assert(!HasRvalueSpan<ocelot::AlignedBuffer>, "AlignedBuffer::span()&& must be deleted");
+static_assert(!HasRvalueBind<ocelot::ThreadPool>, "ThreadPool::bind()&& must be deleted");
+static_assert(!HasRvalueDiffView<ocelot::StreamDecoder>, "StreamDecoder::diff_view()&& must be deleted");
+static_assert(!HasRvalueDiffView<ocelot::SyncDecoder>, "SyncDecoder::diff_view()&& must be deleted");
+
+#if TEST_CPP20_HAS_PTHREADS
+struct SharedPoolJob {
+    ocelot::ThreadPool* pool;
+    uint8_t             session_seed;
+    bool                ok;
+};
+
+static void* shared_pool_worker_entry(void* raw) {
+    SharedPoolJob* job = static_cast<SharedPoolJob*>(raw);
+    job->ok = false;
+
+    uint8_t exporter[32]{};
+    for (uint32_t i = 0u; i < 32u; ++i) exporter[i] = static_cast<uint8_t>(job->session_seed ^ i);
+    ocelot_sync_config_t cfg{};
+    cfg.key_bytes    = 8u;
+    cfg.orientation  = OCELOT_ORIENT_MOD4;
+    cfg.storage      = OCELOT_STORAGE_NONE;
+    cfg.head_moments = 12u;
+    cfg.mtu_bytes    = 512u;
+    cfg.max_diff     = 64u;
+    cfg.exporter_32  = exporter;
+    cfg.session_id[0] = job->session_seed;
+
+    auto pl = ocelot::sync_plan(cfg, 4u);
+    if (!pl.ok()) return nullptr;
+    auto escr = ocelot::AlignedBuffer::allocate(pl.value.encoder_scratch_bytes);
+    auto dscr = ocelot::AlignedBuffer::allocate(pl.value.decoder_scratch_bytes);
+    if (!escr.ok() || !dscr.ok()) return nullptr;
+
+    const ocelot_exec_t eex = job->pool->bind(escr.value, 4u);
+    const ocelot_exec_t dex = job->pool->bind(dscr.value, 4u);
+    auto enc_r = ocelot::SyncEncoder::create(cfg, &eex);
+    auto dec_r = ocelot::SyncDecoder::create(cfg, &dex);
+    if (!enc_r.ok() || !dec_r.ok()) return nullptr;
+
+    std::vector<uint64_t> a_keys(1024u), b_keys(1024u);
+    for (uint32_t i = 0u; i < 1024u; ++i) {
+        const uint64_t base = (static_cast<uint64_t>(job->session_seed) << 40u) | (static_cast<uint64_t>(i) + 1u);
+        a_keys[i] = base;
+        b_keys[i] = base;
+    }
+    a_keys[0] ^= 0x9999ULL;
+    a_keys[1] ^= 0x8888ULL;
+    b_keys[2] ^= 0x7777ULL;
+
+    for (uint32_t round = 0u; round < 6u; ++round) {
+        cfg.session_id[1] = static_cast<uint8_t>(round + 1u);
+        if (enc_r.value.reset(cfg, &eex) != OCELOT_OK) return nullptr;
+        if (dec_r.value.reset(cfg, &dex) != OCELOT_OK) return nullptr;
+        if (enc_r.value.ingest_batch(a_keys.data(), a_keys.size()) != OCELOT_OK) return nullptr;
+        if (dec_r.value.ingest_local_batch(b_keys.data(), b_keys.size()) != OCELOT_OK) return nullptr;
+
+        uint8_t frame[512]{};
+        ocelot_progress_kind_t kind = OCELOT_PROGRESS_NEED_INPUT;
+        while (kind != OCELOT_PROGRESS_VERIFIED) {
+            auto fr = enc_r.value.emit_frame(frame);
+            if (!fr.ok()) return nullptr;
+            if (dec_r.value.ingest_frame(std::span<const uint8_t>(frame, fr.value)) != OCELOT_OK) return nullptr;
+            auto pr = dec_r.value.poll();
+            if (!pr.ok()) return nullptr;
+            kind = pr.value.kind;
+        }
+        auto dv = dec_r.value.diff_view();
+        if (!dv.ok() || dv.value.remote_only.count != 3u || dv.value.local_only.count != 3u) return nullptr;
+    }
+    job->ok = true;
+    return nullptr;
+}
+
+struct NestedDispatchCtx {
+    ocelot_exec_t          ex;
+    std::atomic<uint32_t>  outer_hits{0u};
+    std::atomic<uint32_t>  inner_hits{0u};
+};
+
+static void inner_task(void* ctx, uint32_t, uint32_t) {
+    static_cast<NestedDispatchCtx*>(ctx)->inner_hits.fetch_add(1u, std::memory_order_relaxed);
+}
+
+static void outer_task(void* ctx, uint32_t, uint32_t) {
+    NestedDispatchCtx* n = static_cast<NestedDispatchCtx*>(ctx);
+    n->outer_hits.fetch_add(1u, std::memory_order_relaxed);
+    /* Nested reentrant dispatch from BOTH worker 0 (submitter) and helper workers MUST NOT deadlock */
+    n->ex.thread_fn(n->ex.pool_ctx, n->ex.num_threads, &inner_task, n);
+}
+#endif
+
 static void test_cpp20_wrapper_api() {
-    /* 1. AlignedBuffer & ThreadPool move semantics (std::exchange) */
+    /* 1. AlignedBuffer & ThreadPool move semantics + bind() clamping + serial fallback */
     auto b_res = ocelot::AlignedBuffer::allocate(256u);
     CHECK(b_res.ok() && b_res.value.size() == 256u && b_res.value.data() != nullptr);
     for (uint8_t byte : b_res.value.span()) CHECK(byte == 0u);
@@ -34,10 +142,25 @@ static void test_cpp20_wrapper_api() {
     b_assigned = std::move(b_moved);
     CHECK(b_moved.data() == nullptr && b_assigned.span()[0] == 0x5Au);
 
+    auto p1 = ocelot::ThreadPool::create(1u);
+    CHECK(p1.ok() && p1.value.max_threads() == 1u);
+    const ocelot_exec_t clamped_ex = p1.value.bind(b_assigned, 4u);
+    CHECK(clamped_ex.num_threads == 1u && clamped_ex.thread_fn == nullptr && clamped_ex.pool_ctx == nullptr);
+    CHECK(ocelot::ThreadPool::create(0u).status == OCELOT_INVALID_INPUT);
+
+#if TEST_CPP20_HAS_PTHREADS
     auto p_res = ocelot::ThreadPool::create(4u);
     CHECK(p_res.ok() && p_res.value.max_threads() == 4u);
     ocelot::ThreadPool pool(std::move(p_res.value));
     CHECK(p_res.value.max_threads() == 1u && pool.max_threads() == 4u);
+    const uint32_t test_threads = 4u;
+#else
+    /* Non-pthread WASM / Windows: >1 thread pool fails closed with CAPACITY; 1-thread serial pool works cleanly */
+    CHECK(ocelot::ThreadPool::create(4u).status == OCELOT_CAPACITY);
+    ocelot::ThreadPool pool(std::move(p1.value));
+    CHECK(pool.max_threads() == 1u);
+    const uint32_t test_threads = 1u;
+#endif
 
     /* 2. StreamEncoder (init_in_arena lifetime safety + create) & StreamDecoder round-trip */
     {
@@ -52,15 +175,15 @@ static void test_cpp20_wrapper_api() {
         scfg.exporter_32 = exporter;
         scfg.session_id[0] = 0x42u;
 
-        auto pl = ocelot::stream_plan(scfg, 4u);
+        auto pl = ocelot::stream_plan(scfg, test_threads);
         CHECK(pl.ok());
         auto enc_arena = ocelot::AlignedBuffer::allocate(pl.value.encoder_workspace_bytes);
         auto enc_scr   = ocelot::AlignedBuffer::allocate(pl.value.encoder_scratch_bytes);
         auto dec_scr   = ocelot::AlignedBuffer::allocate(pl.value.decoder_scratch_bytes);
         CHECK(enc_arena.ok() && enc_scr.ok() && dec_scr.ok());
 
-        const ocelot_exec_t enc_ex = pool.bind(enc_scr.value, 4u);
-        const ocelot_exec_t dec_ex = pool.bind(dec_scr.value, 4u);
+        const ocelot_exec_t enc_ex = pool.bind(enc_scr.value, test_threads);
+        const ocelot_exec_t dec_ex = pool.bind(dec_scr.value, test_threads);
 
         auto enc_r = ocelot::StreamEncoder::init_in_arena(scfg, enc_arena.value.span(), &enc_ex);
         auto dec_r = ocelot::StreamDecoder::create(scfg, &dec_ex);
@@ -96,36 +219,6 @@ static void test_cpp20_wrapper_api() {
 
     /* 3. SyncEncoder (STORAGE_NONE stateless sender with MEMBER_INDEX) -> SyncDecoder (SORTED_VIEW) */
     {
-        uint8_t exporter[32]{};
-        for (uint32_t i = 0u; i < 32u; ++i) exporter[i] = static_cast<uint8_t>(0x90u ^ i);
-        ocelot_sync_config_t ecfg{};
-        ecfg.key_bytes    = 16u;
-        ecfg.orientation  = OCELOT_ORIENT_MEMBER_INDEX;
-        ecfg.storage      = OCELOT_STORAGE_NONE;
-        ecfg.head_moments = 12u;
-        ecfg.mtu_bytes    = 512u;
-        ecfg.max_diff     = 64u;
-        ecfg.exporter_32  = exporter;
-        ecfg.session_id[0] = 0x77u;
-
-        ocelot_sync_config_t dcfg = ecfg;
-        dcfg.storage  = OCELOT_STORAGE_SORTED_VIEW;
-        dcfg.max_diff = 2048u; /* heterogeneous max_diff */
-
-        auto ep = ocelot::sync_plan(ecfg, 4u);
-        auto dp = ocelot::sync_plan(dcfg, 4u);
-        CHECK(ep.ok() && dp.ok());
-        auto escr = ocelot::AlignedBuffer::allocate(ep.value.encoder_scratch_bytes);
-        auto dscr = ocelot::AlignedBuffer::allocate(dp.value.decoder_scratch_bytes);
-        CHECK(escr.ok() && dscr.ok());
-
-        const ocelot_exec_t eex = pool.bind(escr.value, 4u);
-        const ocelot_exec_t dex = pool.bind(dscr.value, 4u);
-
-        auto enc_r = ocelot::SyncEncoder::create(ecfg, &eex);
-        auto dec_r = ocelot::SyncDecoder::create(dcfg, &dex);
-        CHECK(enc_r.ok() && dec_r.ok());
-
         using Key16 = std::array<uint8_t, 16>;
         std::vector<Key16> rem_vec(18);
         std::vector<Key16> loc_vec(16);
@@ -142,6 +235,37 @@ static void test_cpp20_wrapper_api() {
             loc_vec[12u + i].fill(0u);
             loc_vec[12u + i][0] = static_cast<uint8_t>(200u + i);
         }
+
+        uint8_t exporter[32]{};
+        for (uint32_t i = 0u; i < 32u; ++i) exporter[i] = static_cast<uint8_t>(0x90u ^ i);
+        ocelot_sync_config_t ecfg{};
+        ecfg.key_bytes    = 16u;
+        ecfg.orientation  = OCELOT_ORIENT_MEMBER_INDEX;
+        ecfg.storage      = OCELOT_STORAGE_NONE;
+        ecfg.head_moments = 12u;
+        ecfg.mtu_bytes    = 512u;
+        ecfg.max_diff     = 64u;
+        ecfg.exporter_32  = exporter;
+        ecfg.session_id[0] = 0x77u;
+
+        ocelot_sync_config_t dcfg = ecfg;
+        dcfg.storage  = OCELOT_STORAGE_SORTED_VIEW;
+        dcfg.max_diff = 2048u; /* heterogeneous max_diff */
+
+        auto ep = ocelot::sync_plan(ecfg, test_threads);
+        auto dp = ocelot::sync_plan(dcfg, test_threads);
+        CHECK(ep.ok() && dp.ok());
+        auto escr = ocelot::AlignedBuffer::allocate(ep.value.encoder_scratch_bytes);
+        auto dscr = ocelot::AlignedBuffer::allocate(dp.value.decoder_scratch_bytes);
+        CHECK(escr.ok() && dscr.ok());
+
+        const ocelot_exec_t eex = pool.bind(escr.value, test_threads);
+        const ocelot_exec_t dex = pool.bind(dscr.value, test_threads);
+
+        /* Declared AFTER loc_vec so dec_r is destroyed BEFORE borrowed loc_vec */
+        auto enc_r = ocelot::SyncEncoder::create(ecfg, &eex);
+        auto dec_r = ocelot::SyncDecoder::create(dcfg, &dex);
+        CHECK(enc_r.ok() && dec_r.ok());
 
         /* Mismatched element width span (sizeof == 8 != key_bytes == 16) MUST fail closed */
         const std::array<uint64_t, 2> wrong_width = {1ULL, 2ULL};
@@ -165,10 +289,30 @@ static void test_cpp20_wrapper_api() {
         CHECK(dv.ok() && dv.value.remote_only.count == 6u && dv.value.local_only.count == 4u);
         CHECK(dv.value.remote_only.key(0)[0] == 100u && dv.value.local_only.key(0)[0] == 200u);
     }
+
+#if TEST_CPP20_HAS_PTHREADS
+    /* 4. P0-7: Concurrent 2-handle shared-pool dispatch + nested reentrant dispatch */
+    {
+        SharedPoolJob j1{&pool, 0x31u, false};
+        SharedPoolJob j2{&pool, 0x52u, false};
+        pthread_t t1{}, t2{};
+        CHECK(::pthread_create(&t1, nullptr, &shared_pool_worker_entry, &j1) == 0);
+        CHECK(::pthread_create(&t2, nullptr, &shared_pool_worker_entry, &j2) == 0);
+        CHECK(::pthread_join(t1, nullptr) == 0);
+        CHECK(::pthread_join(t2, nullptr) == 0);
+        CHECK(j1.ok && j2.ok);
+
+        NestedDispatchCtx nctx{};
+        nctx.ex = pool.bind(b_assigned, 4u);
+        CHECK(nctx.ex.thread_fn != nullptr && nctx.ex.num_threads == 4u);
+        nctx.ex.thread_fn(nctx.ex.pool_ctx, nctx.ex.num_threads, &outer_task, &nctx);
+        CHECK(nctx.outer_hits.load() == 4u && nctx.inner_hits.load() == 16u);
+    }
+#endif
 }
 
 int main() {
     test_cpp20_wrapper_api();
-    std::puts("PASS: test_cpp20_api (zero-exception C++20 ocelot.hpp RAII, move semantics, ThreadPool & set_sorted_local)");
+    std::puts("PASS: test_cpp20_api (zero-exception C++20 ocelot.hpp RAII, move semantics, ThreadPool concurrency/reentrancy & set_sorted_local)");
     return 0;
 }

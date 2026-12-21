@@ -1111,10 +1111,7 @@ OCELOT_NOINLINE static void sync_dense11_accum_one(
 #elif defined(OCELOT_SYNC_ISA_AVX512) || defined(OCELOT_SYNC_ISA_AVX2)
     const OcelotSyncRodataTables& tbl = g_sync_tbl;
     __m256i vy;
-    if (pv_bytes == 2u) {
-        uint16_t v16 = 0u; memcpy(&v16, pay, 2u);
-        vy = _mm256_zextsi128_si256(_mm_cvtsi32_si128(static_cast<int>(v16)));
-    } else if (pv_bytes == 10u) {
+    if (pv_bytes == 10u) {
         uint64_t w0 = 0ULL; uint16_t w1 = 0u;
         memcpy(&w0, pay, 8u); memcpy(&w1, pay + 8u, 2u);
         vy = _mm256_zextsi128_si256(_mm_set_epi64x(static_cast<long long>(w1), static_cast<long long>(w0)));
@@ -1137,10 +1134,7 @@ OCELOT_NOINLINE static void sync_dense11_accum_one(
 #elif defined(OCELOT_SYNC_ISA_SSSE3_PURE) || defined(OCELOT_SYNC_ISA_SSSE3_PCLMUL)
     const OcelotSyncRodataTables& tbl = g_sync_tbl;
     __m128i y0 = _mm_setzero_si128(), y1_in = _mm_setzero_si128();
-    if (pv_bytes == 2u) {
-        uint16_t v16 = 0u; memcpy(&v16, pay, 2u);
-        y0 = _mm_cvtsi32_si128(static_cast<int>(v16));
-    } else if (pv_bytes == 10u) {
+    if (pv_bytes == 10u) {
         uint64_t w0 = 0ULL; uint16_t w1 = 0u;
         memcpy(&w0, pay, 8u); memcpy(&w1, pay + 8u, 2u);
         y0 = _mm_set_epi64x(static_cast<long long>(w1), static_cast<long long>(w0));
@@ -1172,9 +1166,7 @@ OCELOT_NOINLINE static void sync_dense11_accum_one(
 #elif defined(OCELOT_SYNC_ISA_NEON_V80) || defined(OCELOT_SYNC_ISA_NEON_PMULL)
     const OcelotSyncRodataTables& tbl = g_sync_tbl;
     uint64_t w0 = 0ULL, w1 = 0ULL, w2 = 0ULL, w3 = 0ULL;
-    if (pv_bytes == 2u) {
-        uint16_t v16 = 0u; memcpy(&v16, pay, 2u); w0 = v16;
-    } else if (pv_bytes == 10u) {
+    if (pv_bytes == 10u) {
         uint16_t v16 = 0u; memcpy(&w0, pay, 8u); memcpy(&v16, pay + 8u, 2u); w1 = v16;
     } else {
         uint16_t v16 = 0u;
@@ -1202,9 +1194,7 @@ OCELOT_NOINLINE static void sync_dense11_accum_one(
 #elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
     const OcelotSyncRodataTables& tbl = g_sync_tbl;
     uint64_t w0 = 0ULL, w1 = 0ULL, w2 = 0ULL, w3 = 0ULL;
-    if (pv_bytes == 2u) {
-        uint16_t v16 = 0u; memcpy(&v16, pay, 2u); w0 = v16;
-    } else if (pv_bytes == 10u) {
+    if (pv_bytes == 10u) {
         uint16_t v16 = 0u; memcpy(&w0, pay, 8u); memcpy(&v16, pay + 8u, 2u); w1 = v16;
     } else {
         uint16_t v16 = 0u;

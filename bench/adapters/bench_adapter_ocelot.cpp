@@ -92,7 +92,7 @@ struct AlignedArena {
     ~AlignedArena() { std::free(ptr); }
 };
 
-/* Persistent low-overhead std::thread pool for `--threads > 1` (`ocelot_stream_encoder_ingest_batch_mt`) */
+/* Persistent low-overhead std::thread pool for `--threads > 1` (bound `ocelot_exec_t` executor) */
 class PersistentThreadPool {
 public:
     explicit PersistentThreadPool(uint32_t n_threads) : n_threads_(n_threads) {
@@ -420,7 +420,9 @@ int main(int argc, char** argv) {
                     auto poll_stream = [&](ocelot_stream_decoder_t* d) -> ocelot_status_t {
                         ocelot_progress_t prog{};
                         const ocelot_status_t st = ocelot_stream_decoder_poll(d, UINT32_MAX, 0u, &prog);
-                        if (st != OCELOT_OK) return st;
+                        if (st != OCELOT_OK) {
+                            throw std::runtime_error(std::string("ocelot_stream_decoder_poll failed: ") + ocelot_status_string(st));
+                        }
                         return (prog.kind == OCELOT_PROGRESS_VERIFIED) ? OCELOT_OK : OCELOT_NEED_MORE;
                     };
 
@@ -523,15 +525,20 @@ int main(int argc, char** argv) {
                             sent += batch;
                         }
                         prev_sent = sent;
-                        if (attempt == 0) rec.round_trips += 1;
-                        if (pst == OCELOT_OK) solved = true;
+                        rec.round_trips += 1;
+                        if (pst == OCELOT_OK) {
+                            if (sent > p0_cells) rec.bytes_b_to_a += 8;
+                            solved = true;
+                        }
                     }
 
                     if (solved) {
                         const int64_t tv0 = now_ns();
                         size_t nr = 0u, nl = 0u;
-                        ocelot_stream_decoder_extract_diff(
-                            dec, out_rem_buf.data(), cfg.max_diff, out_loc_buf.data(), cfg.max_diff, &nr, &nl);
+                        if (ocelot_stream_decoder_extract_diff(
+                                dec, out_rem_buf.data(), cfg.max_diff, out_loc_buf.data(), cfg.max_diff, &nr, &nl) != OCELOT_OK) {
+                            throw std::runtime_error("ocelot_stream_decoder_extract_diff failed");
+                        }
                         rec.verify_ns += (now_ns() - tv0);
 
                         if (!w.churn.empty()) {
@@ -540,12 +547,16 @@ int main(int argc, char** argv) {
                             for (const auto& op : w.churn) {
                                 if (op.operation == 0) {
                                     const int64_t c0 = now_ns();
-                                    ocelot_stream_encoder_add_key(enc, op.key.bytes.data());
+                                    if (ocelot_stream_encoder_add_key(enc, op.key.bytes.data()) != OCELOT_OK) {
+                                        throw std::runtime_error("ocelot_stream_encoder_add_key failed");
+                                    }
                                     ins_ns += (now_ns() - c0);
                                     ++ins_c;
                                 } else {
                                     const int64_t c0 = now_ns();
-                                    ocelot_stream_encoder_remove_key(enc, op.key.bytes.data());
+                                    if (ocelot_stream_encoder_remove_key(enc, op.key.bytes.data()) != OCELOT_OK) {
+                                        throw std::runtime_error("ocelot_stream_encoder_remove_key failed");
+                                    }
                                     del_ns += (now_ns() - c0);
                                     ++del_c;
                                 }
@@ -559,7 +570,9 @@ int main(int argc, char** argv) {
 
                 if (solved) {
                     ocelot_diff_view_t dv{};
-                    ocelot_stream_decoder_diff_view(dec, &dv);
+                    if (ocelot_stream_decoder_diff_view(dec, &dv) != OCELOT_OK) {
+                        throw std::runtime_error("ocelot_stream_decoder_diff_view failed");
+                    }
                     const size_t nr = dv.remote_only.count;
                     const size_t nl = dv.local_only.count;
                     got_a_only.resize(nr);

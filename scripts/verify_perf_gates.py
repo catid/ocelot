@@ -13,18 +13,18 @@ Enforces AGENTS.md Section 3 Mandatory Anti-Regression Rules:
      - CMakeLists.txt bracket-comment-safe (`#[[...]]`/`#[=[...]=]`) AST & `if/elseif/else/endif` reachability:
        `-fno-exceptions -fno-rtti -fno-lto`, PGO OFF, baseline & ARMv8.0-A `+nocrypto` flags, active per-ISA
        `ocelot_try_add_simd_tu` -> `OCELOT_DISPATCH_DEFS` -> `ocelot_core_obj` wiring, and 0 stray `.cpp` TUs
-     - 13/13 OcelotKernelTable slots across all 9 non-empty kernel TUs: every slot must resolve to a local
-       function definition, every getter must return `&<table_var>`, and every slot & getter must be
-       reachable along live compiled execution paths from the 59 exported OCELOT_1.0 / OCELOT_2.0 C99 ABI entry points
+     - 15/15 OcelotKernelTable slots across all 9 non-empty kernel TUs + pure-SSSE3 sync helper: every slot must resolve
+       to a local function definition, every getter must return `&<table_var>`, and every stream/sync slot & getter must
+       be independently reachable along live compiled execution paths from the 50 exported OCELOT_1.0 C99 ABI entry points
      - Zero heap allocations, STL dynamic containers, binary heaps, floating-point types/literals/macros/builtins,
        constant-false `#if` or `if / if constexpr` dead blocks, or exceptions/RTTI in src/
      - Zero-disk lowered C++20 `-O0 -fno-inline -g -dA -fverbose-asm -S` control-transfer-only (`call`/`jmp`,
-       ignoring `leaq`/`movq` address loads) inter-TU call-graph BFS starting strictly at the 59 unique exact
-       exported `OCELOT_1.0` + `OCELOT_2.0` ABI entry points across CMake-registered `OCELOT_CORE_SOURCES`:
+       ignoring `leaq`/`movq` address loads) inter-TU call-graph BFS starting strictly at the 50 unique exact
+       exported `OCELOT_1.0` ABI entry points across CMake-registered `OCELOT_CORE_SOURCES`:
          * Zero duplicate `.globl` function definitions across TUs (`S7-ASM`)
          * All 24/24 documented core algorithms defined & reachable via control transfer (`S7-ASM`)
-         * All 13/13 `ocelot::OcelotKernelTable` slots invoked via DWARF-typed + dynamic byte-offset SSA indirect
-           `call *` inside reachable core functions (`S5-ASM`)
+         * All 15/15 `ocelot::OcelotKernelTable` slots invoked via DWARF-typed + dynamic byte-offset SSA indirect
+           `call *` inside reachable core functions (`S5-ASM`, partitioned across stream vs sync roots)
          * All 9/9 ISA kernel getters reachable via `ocelot_dispatch.cpp` using ONLY the `OCELOT_HAS_KERNEL_*`
            defines actively wired in `CMakeLists.txt` (`S5-ASM`)
      - Optional `--build-dir` `objdump -d` compiled-object audit banning floating-point instructions (`S9`)
@@ -126,7 +126,8 @@ EXPECTED_61_SYMBOLS: Tuple[str, ...] = (
     "ocelot_sync_wire_header_decode",
     "ocelot_workspace_alignment",
 )
-EXPECTED_59_SYMBOLS = EXPECTED_61_SYMBOLS
+EXPECTED_50_SYMBOLS = EXPECTED_61_SYMBOLS
+EXPECTED_59_SYMBOLS = EXPECTED_50_SYMBOLS
 
 EXPECTED_15_KERNEL_SLOTS: Tuple[str, ...] = (
     "prf_eval_batch",
@@ -3154,11 +3155,11 @@ def verify_lowered_asm_reachability(
                 f"S5-ASM: kernel getter 'ocelot::{getter}()' is unreachable from OCELOT_1.0 ABI entry points via ocelot_dispatch.cpp"
             )
 
-    # R2-P1-03: Enforce separate Encoder ABI roots vs Decoder ABI roots!
-    def _walk_from_abi_subset(pred) -> Set[str]:
+    # R2-P1-03 + Wave 4 P1-14/P1-15: Enforce partitioned Stream vs Sync slot/getter reachability & Encoder/Decoder/MT roots!
+    def _walk_nodes_from_abi_subset(pred) -> Set[Node]:
         sub_roots = [
             global_defs[s]
-            for s in EXPECTED_59_SYMBOLS
+            for s in EXPECTED_50_SYMBOLS
             if pred(s) and s in global_defs and global_defs[s] in tu_per_fn
         ]
         vis: Set[Node] = set(sub_roots)
@@ -3169,12 +3170,63 @@ def verify_lowered_asm_reachability(
                 if v not in vis:
                     vis.add(v)
                     q.append(v)
+        return vis
+
+    def _walk_from_abi_subset(pred) -> Set[str]:
+        vis = _walk_nodes_from_abi_subset(pred)
         callees: Set[str] = set()
         for u in vis:
             for (ctu, csym) in edges.get(u, ()):
                 if ctu != "EXT":
                     callees.add(csym)
         return callees
+
+    stream_nodes = _walk_nodes_from_abi_subset(lambda s: s.startswith("ocelot_stream_"))
+    sync_nodes = _walk_nodes_from_abi_subset(lambda s: s.startswith("ocelot_sync_"))
+    stream_slots: Set[str] = set()
+    for node in stream_nodes:
+        if node[0].startswith("src/core/"):
+            stream_slots |= node_called_slots.get(node, set())
+    sync_slots: Set[str] = set()
+    for node in sync_nodes:
+        if node[0].startswith("src/core/"):
+            sync_slots |= node_called_slots.get(node, set())
+    for sl in EXPECTED_15_KERNEL_SLOTS[:9]:
+        if sl not in stream_slots:
+            errs.append(
+                f"S5-ASM: stream kernel slot '->{sl}(...)' is unreachable from ocelot_stream_* ABI roots"
+            )
+    for sl in EXPECTED_15_KERNEL_SLOTS[9:]:
+        if sl not in sync_slots:
+            errs.append(
+                f"S5-ASM: sync kernel slot '->{sl}(...)' is unreachable from ocelot_sync_* ABI roots"
+            )
+
+    def _dispatch_callees_in(nodes: Set[Node]) -> Set[str]:
+        out: Set[str] = set()
+        for (tu, fn) in nodes:
+            if tu.endswith("ocelot_dispatch.cpp"):
+                for (_, callee_sym) in edges.get((tu, fn), ()):
+                    out.add(callee_sym)
+        return out
+
+    stream_dispatch_callees = _dispatch_callees_in(stream_nodes)
+    sync_dispatch_callees = _dispatch_callees_in(sync_nodes)
+    for _ktu, getter in EXPECTED_9_KERNEL_TUS:
+        if not any(_symbol_matches_ocelot_kernel_getter(sym, getter) for sym in stream_dispatch_callees):
+            errs.append(
+                f"S5-ASM: kernel getter 'ocelot::{getter}()' is unreachable from ocelot_stream_* ABI roots via ocelot_dispatch.cpp"
+            )
+        if not any(_symbol_matches_ocelot_kernel_getter(sym, getter) for sym in sync_dispatch_callees):
+            errs.append(
+                f"S5-ASM: kernel getter 'ocelot::{getter}()' is unreachable from ocelot_sync_* ABI roots via ocelot_dispatch.cpp"
+            )
+    if host_mach in ("x86_64", "amd64"):
+        for _ktu, getter in EXPECTED_SYNC_HELPER_TUS:
+            if not any(_symbol_matches_ocelot_kernel_getter(sym, getter) for sym in sync_dispatch_callees):
+                errs.append(
+                    f"S5-ASM: sync helper getter 'ocelot::{getter}()' is unreachable from ocelot_sync_* ABI roots via ocelot_dispatch.cpp"
+                )
 
     enc_callees = _walk_from_abi_subset(lambda s: "_encoder_" in s)
     dec_callees = _walk_from_abi_subset(lambda s: "_decoder_" in s)
@@ -3193,14 +3245,19 @@ def verify_lowered_asm_reachability(
     ):
         if not any(_symbol_matches_ocelot_core_algorithm(sym, dec_req) for sym in dec_callees):
             errs.append(f"S7-ASM: decoder algorithm 'ocelot::{dec_req}' is unreachable from Decoder ABI roots")
-    for mt_sym, mt_req in (
-        ("ocelot_sync_encoder_ingest_batch", "sync_ingest_keys"),
-        ("ocelot_sync_decoder_ingest_local_batch", "sync_ingest_keys"),
-        ("ocelot_sync_decoder_set_sorted_local", "sync_ingest_keys"),
-        ("ocelot_sync_decoder_poll", "sync_verify_commit"),
+    for mt_sym, mt_req, exact_sig in (
+        ("ocelot_sync_encoder_ingest_batch", "sync_ingest_keys", True),
+        ("ocelot_sync_encoder_ingest_batch", "sync_ingest_keys_mt", False),
+        ("ocelot_sync_decoder_ingest_local_batch", "sync_ingest_keys", True),
+        ("ocelot_sync_decoder_ingest_local_batch", "sync_ingest_keys_mt", False),
+        ("ocelot_sync_decoder_set_sorted_local", "sync_ingest_keys", True),
+        ("ocelot_sync_decoder_set_sorted_local", "sync_ingest_keys_mt", False),
+        ("ocelot_sync_decoder_poll", "sync_verify_commit", True),
+        ("ocelot_sync_decoder_poll", "sync_run_parallel", False),
     ):
         mt_callees = _walk_from_abi_subset(lambda s, target=mt_sym: s == target)
-        if not any(_symbol_matches_ocelot_core_algorithm(sym, mt_req) for sym in mt_callees):
+        matcher = _symbol_matches_ocelot_core_algorithm if exact_sig else _symbol_has_ocelot_core_algorithm_name
+        if not any(matcher(sym, mt_req) for sym in mt_callees):
             errs.append(f"S7-ASM: MT ABI root '{mt_sym}' is disconnected from 'ocelot::{mt_req}'")
 
     return errs
@@ -3411,20 +3468,65 @@ typedef char chk_ver_consts[
     (OCELOT_VERSION_MAJOR == 1 && OCELOT_VERSION_MINOR == 0 && OCELOT_VERSION_PATCH == 0 &&
      OCELOT_API_VERSION == 1 && OCELOT_SYNC_MAX_THREADS == 64u) ? 1 : -1];
 
-/* 1. ocelot_stream_config_t */
-OC20_CHK_FIELD(ocelot_stream_config_t, key_bytes,      0u,  1u);
-OC20_CHK_FIELD(ocelot_stream_config_t, cell_kind,      1u,  1u);
-OC20_CHK_FIELD(ocelot_stream_config_t, count_width,    2u,  1u);
-OC20_CHK_FIELD(ocelot_stream_config_t, schedule,       3u,  1u);
-OC20_CHK_FIELD(ocelot_stream_config_t, prf,            4u,  1u);
-OC20_CHK_FIELD(ocelot_stream_config_t, isa,            5u,  1u);
-OC20_CHK_FIELD(ocelot_stream_config_t, flags,          6u,  2u);
-OC20_CHK_FIELD(ocelot_stream_config_t, max_keys,       8u,  4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, max_cells,      12u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, max_diff,       16u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, peel_gate_x100, 20u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, session_id,     24u, 16u);
-OC20_CHK_FIELD(ocelot_stream_config_t, exporter_32,    40u, sizeof(void *));
+#define OC20_CHK_SIZE(ST, SZ)     typedef char chk_sz_##ST[(sizeof(ST) == (SZ)) ? 1 : -1]
+
+/* 0. Common structs (pointer-width-aware across LP64/LLP64 and ILP32/WASM32) */
+OC20_CHK_FIELD(ocelot_progress_t, kind,         0u,                   4u);
+OC20_CHK_FIELD(ocelot_progress_t, remote_count, sizeof(size_t),       sizeof(size_t));
+OC20_CHK_FIELD(ocelot_progress_t, local_count,  2u * sizeof(size_t),  sizeof(size_t));
+OC20_CHK_SIZE(ocelot_progress_t, 3u * sizeof(size_t));
+
+OC20_CHK_FIELD(ocelot_exec_t, num_threads,   0u,                 4u);
+OC20_CHK_FIELD(ocelot_exec_t, thread_fn,     sizeof(void *),     sizeof(void *));
+OC20_CHK_FIELD(ocelot_exec_t, pool_ctx,      2u * sizeof(void *), sizeof(void *));
+OC20_CHK_FIELD(ocelot_exec_t, scratch,       3u * sizeof(void *), sizeof(void *));
+OC20_CHK_FIELD(ocelot_exec_t, scratch_bytes, 4u * sizeof(void *), sizeof(size_t));
+OC20_CHK_SIZE(ocelot_exec_t, 5u * sizeof(void *));
+
+OC20_CHK_FIELD(ocelot_allocator_t, alloc, 0u,                 sizeof(void *));
+OC20_CHK_FIELD(ocelot_allocator_t, free,  sizeof(void *),     sizeof(void *));
+OC20_CHK_FIELD(ocelot_allocator_t, ctx,   2u * sizeof(void *), sizeof(void *));
+OC20_CHK_SIZE(ocelot_allocator_t, 3u * sizeof(void *));
+
+OC20_CHK_FIELD(ocelot_keys_view_t, data,      0u,                  sizeof(void *));
+OC20_CHK_FIELD(ocelot_keys_view_t, count,     sizeof(size_t),      sizeof(size_t));
+OC20_CHK_FIELD(ocelot_keys_view_t, key_bytes, 2u * sizeof(size_t), 4u);
+OC20_CHK_SIZE(ocelot_keys_view_t, 3u * sizeof(size_t));
+
+OC20_CHK_FIELD(ocelot_diff_view_t, remote_only, 0u,                          sizeof(ocelot_keys_view_t));
+OC20_CHK_FIELD(ocelot_diff_view_t, local_only,  sizeof(ocelot_keys_view_t),  sizeof(ocelot_keys_view_t));
+OC20_CHK_SIZE(ocelot_diff_view_t, 2u * sizeof(ocelot_keys_view_t));
+
+/* 1. ocelot_stream_config_t (56 B LP64 / 48 B ILP32) */
+OC20_CHK_FIELD(ocelot_stream_config_t, key_bytes,            0u,                      1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, cell_kind,            1u,                      1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, count_width,          2u,                      1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, schedule,             3u,                      1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, prf,                  4u,                      1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, isa,                  5u,                      1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, flags,                6u,                      2u);
+OC20_CHK_FIELD(ocelot_stream_config_t, max_keys,             8u,                      4u);
+OC20_CHK_FIELD(ocelot_stream_config_t, max_cells,            12u,                     4u);
+OC20_CHK_FIELD(ocelot_stream_config_t, max_diff,             16u,                     4u);
+OC20_CHK_FIELD(ocelot_stream_config_t, peel_gate_x100,       20u,                     4u);
+OC20_CHK_FIELD(ocelot_stream_config_t, session_id,           24u,                     16u);
+OC20_CHK_FIELD(ocelot_stream_config_t, exporter_32,          40u,                     sizeof(void *));
+OC20_CHK_FIELD(ocelot_stream_config_t, remote_commitment_32, 40u + sizeof(void *),    sizeof(void *));
+OC20_CHK_SIZE(ocelot_stream_config_t, 40u + 2u * sizeof(void *));
+
+/* 1b. ocelot_stream_plan_t (64 B LP64 / 36 B ILP32) */
+OC20_CHK_FIELD(ocelot_stream_plan_t, encoder_workspace_bytes, 0u,                       sizeof(size_t));
+OC20_CHK_FIELD(ocelot_stream_plan_t, decoder_workspace_bytes, sizeof(size_t),           sizeof(size_t));
+OC20_CHK_FIELD(ocelot_stream_plan_t, encoder_scratch_bytes,   2u * sizeof(size_t),      sizeof(size_t));
+OC20_CHK_FIELD(ocelot_stream_plan_t, decoder_scratch_bytes,   3u * sizeof(size_t),      sizeof(size_t));
+OC20_CHK_FIELD(ocelot_stream_plan_t, alignment,               4u * sizeof(size_t),      sizeof(size_t));
+OC20_CHK_FIELD(ocelot_stream_plan_t, packet0_frame_bytes,     5u * sizeof(size_t),      sizeof(size_t));
+OC20_CHK_FIELD(ocelot_stream_plan_t, wire_cell_bytes,         6u * sizeof(size_t),      4u);
+OC20_CHK_FIELD(ocelot_stream_plan_t, wire_profile,            6u * sizeof(size_t) + 4u, 1u);
+OC20_CHK_FIELD(ocelot_stream_plan_t, wire_flags,              6u * sizeof(size_t) + 5u, 1u);
+OC20_CHK_FIELD(ocelot_stream_plan_t, reserved_pad,            6u * sizeof(size_t) + 6u, 2u);
+OC20_CHK_FIELD(ocelot_stream_plan_t, resolved_isa,            6u * sizeof(size_t) + 8u, 4u);
+OC20_CHK_SIZE(ocelot_stream_plan_t, (((6u * sizeof(size_t) + 12u) + sizeof(size_t) - 1u) / sizeof(size_t)) * sizeof(size_t));
 
 /* 2. ocelot_stream_wire_header_t (48 B) */
 OC20_CHK_FIELD(ocelot_stream_wire_header_t, magic,         0u,  4u);
@@ -3436,6 +3538,7 @@ OC20_CHK_FIELD(ocelot_stream_wire_header_t, cell_start,    8u,  4u);
 OC20_CHK_FIELD(ocelot_stream_wire_header_t, cell_count,    12u, 4u);
 OC20_CHK_FIELD(ocelot_stream_wire_header_t, session_id,    16u, 16u);
 OC20_CHK_FIELD(ocelot_stream_wire_header_t, vtc_sum128,    32u, 16u);
+OC20_CHK_SIZE(ocelot_stream_wire_header_t, 48u);
 
 /* 3. ocelot_stream_wire_cont_header_t (20 B) */
 OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, magic,       0u,  4u);
@@ -3444,8 +3547,9 @@ OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, flags,       5u,  1u);
 OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, cell_count,  6u,  2u);
 OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, cell_start,  8u,  4u);
 OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, session_tag, 12u, 8u);
+OC20_CHK_SIZE(ocelot_stream_wire_cont_header_t, 20u);
 
-/* 4. ocelot_sync_config_t */
+/* 4. ocelot_sync_config_t (40 B LP64 / 36 B ILP32) */
 OC20_CHK_FIELD(ocelot_sync_config_t, key_bytes,    0u,  1u);
 OC20_CHK_FIELD(ocelot_sync_config_t, orientation,  1u,  1u);
 OC20_CHK_FIELD(ocelot_sync_config_t, storage,      2u,  1u);
@@ -3457,6 +3561,18 @@ OC20_CHK_FIELD(ocelot_sync_config_t, max_keys,     8u,  4u);
 OC20_CHK_FIELD(ocelot_sync_config_t, max_diff,     12u, 4u);
 OC20_CHK_FIELD(ocelot_sync_config_t, session_id,   16u, 16u);
 OC20_CHK_FIELD(ocelot_sync_config_t, exporter_32,  32u, sizeof(void *));
+OC20_CHK_SIZE(ocelot_sync_config_t, 32u + sizeof(void *));
+
+/* 4b. ocelot_sync_plan_t (56 B LP64 / 32 B ILP32) */
+OC20_CHK_FIELD(ocelot_sync_plan_t, encoder_workspace_bytes, 0u,                       sizeof(size_t));
+OC20_CHK_FIELD(ocelot_sync_plan_t, decoder_workspace_bytes, sizeof(size_t),           sizeof(size_t));
+OC20_CHK_FIELD(ocelot_sync_plan_t, encoder_scratch_bytes,   2u * sizeof(size_t),      sizeof(size_t));
+OC20_CHK_FIELD(ocelot_sync_plan_t, decoder_scratch_bytes,   3u * sizeof(size_t),      sizeof(size_t));
+OC20_CHK_FIELD(ocelot_sync_plan_t, alignment,               4u * sizeof(size_t),      sizeof(size_t));
+OC20_CHK_FIELD(ocelot_sync_plan_t, max_frame_bytes,         5u * sizeof(size_t),      sizeof(size_t));
+OC20_CHK_FIELD(ocelot_sync_plan_t, canonical_max_diff,      6u * sizeof(size_t),      4u);
+OC20_CHK_FIELD(ocelot_sync_plan_t, resolved_isa,            6u * sizeof(size_t) + 4u, 4u);
+OC20_CHK_SIZE(ocelot_sync_plan_t, 6u * sizeof(size_t) + 8u);
 
 /* 5. ocelot_sync_wire_header_t (16 B) */
 OC20_CHK_FIELD(ocelot_sync_wire_header_t, magic,         0u,  4u);
@@ -3467,6 +3583,7 @@ OC20_CHK_FIELD(ocelot_sync_wire_header_t, flags,         7u,  1u);
 OC20_CHK_FIELD(ocelot_sync_wire_header_t, session_tag32, 8u,  4u);
 OC20_CHK_FIELD(ocelot_sync_wire_header_t, frame_seq,     12u, 2u);
 OC20_CHK_FIELD(ocelot_sync_wire_header_t, bit_len,       14u, 2u);
+OC20_CHK_SIZE(ocelot_sync_wire_header_t, 16u);
 
 /* 6. Exact C99 prototype compatibility check across all 50 OCELOT_1.0 exports */
 static void ocelot_c99_prototype_freeze_check(void) {
@@ -3666,8 +3783,11 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
             prp_body,
         ):
             errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing exact `(cfg.head_moments == 24u) ? 24u : 12u` G24 selection polarity")
-        if prp_body is None or not re.search(r"\bOCELOT_ORIENT_MOD4\b", prp_body):
-            errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing stateless (OCELOT_ORIENT_MOD4) vs stateful orientation derivation")
+        if prp_body is None or not re.search(
+            r"\bprp\.stateless\s*=\s*\(\s*[A-Za-z0-9_.>]*orientation\s*==\s*(?:static_cast<\s*uint8_t\s*>\s*\(\s*)?OCELOT_ORIENT_MOD4\s*\)?\s*\)\s*\?\s*1u?\s*:\s*0u?\b",
+            prp_body,
+        ):
+            errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing exact `prp.stateless = (cfg.orientation == OCELOT_ORIENT_MOD4) ? 1u : 0u` orientation polarity")
     else:
         errs.append("S7-SYNC: missing ocelot_sync_prp.cpp for head-size & orientation check")
 
@@ -3687,19 +3807,31 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
             "ocelot_sync_decoder_set_sorted_local",
         ):
             mt_body = _extract_named_cpp_fn_body(kw_clean, mt_fn)
-            if mt_body is None or not re.search(r"\bthread_fn\b", mt_body):
-                errs.append(f"S7-SYNC: {kw_rel}:{mt_fn} disconnected from thread_fn parallel worker dispatch")
+            if (
+                mt_body is None
+                or not re.search(r"\bthread_fn\b", mt_body)
+                or not re.search(r"\bbound_exec\.num_threads\b", mt_body)
+                or not re.search(r"\bsync_ingest_keys_mt\s*\(", mt_body)
+            ):
+                errs.append(f"S7-SYNC: {kw_rel}:{mt_fn} disconnected from bound_exec.num_threads / thread_fn / sync_ingest_keys_mt parallel dispatch")
         poll_body = _extract_named_cpp_fn_body(kw_clean, "ocelot_sync_decoder_poll")
         step_body = _extract_named_cpp_fn_body(kw_clean, "sync_decode_step")
+        def _has_live_mt_decode(body: Optional[str]) -> bool:
+            if body is None:
+                return False
+            return (
+                re.search(r"\bthread_fn\b", body) is not None
+                and re.search(r"\bbound_exec\.num_threads\b", body) is not None
+                and re.search(r"\bnum_threads\s*=\s*\(\s*[A-Za-z0-9_.>]*bound_exec\.num_threads\s*>\s*1u?\s*\)\s*\?\s*[A-Za-z0-9_.>]*bound_exec\.num_threads\s*:\s*1u?\b", body) is not None
+            )
         poll_has_mt = (
             poll_body is not None and (
-                re.search(r"\bthread_fn\b", poll_body) is not None or
-                (re.search(r"\bsync_decode_step\b", poll_body) is not None and
-                 step_body is not None and re.search(r"\bthread_fn\b", step_body) is not None)
+                _has_live_mt_decode(poll_body) or
+                (re.search(r"\bsync_decode_step\b", poll_body) is not None and _has_live_mt_decode(step_body))
             )
         )
         if not poll_has_mt:
-            errs.append(f"S7-SYNC: {kw_rel}:ocelot_sync_decoder_poll disconnected from thread_fn parallel worker dispatch")
+            errs.append(f"S7-SYNC: {kw_rel}:ocelot_sync_decoder_poll disconnected from live bound_exec.num_threads / thread_fn parallel worker dispatch")
     else:
         errs.append("S7-SYNC: missing ocelot_sync_api.cpp for key-width & MT check")
 
@@ -3803,7 +3935,7 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
                     "S1: AGENTS.md '### Repo Spec Anchor' block diverges from protected canonical specification"
                 )
 
-    # S2: 59-symbol OCELOT_1.0 ABI parity, frozen C99 struct field offsets & 59 typed prototypes
+    # S2: 50-symbol OCELOT_1.0 ABI parity, frozen C99 struct field offsets & 50 typed prototypes
     if not fs.exists("cmake/ocelot.map"):
         errors.append("S2: missing cmake/ocelot.map")
         map_syms: List[str] = []
@@ -3818,13 +3950,17 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         hdr_txt = fs.read_text("include/ocelot.h")
         hdr_syms = parse_header_api_symbols(hdr_txt)
         hdr_clean = strip_comments_and_strings(hdr_txt)
-        for struct_name, req_sz in (
-            ("ocelot_stream_wire_header_t", 48),
-            ("ocelot_stream_wire_cont_header_t", 20),
-            ("ocelot_sync_wire_header_t", 16),
+        for struct_name, req_pat, desc in (
+            ("ocelot_stream_config_t", r"sizeof\s*\(\s*ocelot_stream_config_t\s*\)\s*==\s*40u?\s*\+\s*2u?\s*\*\s*sizeof\s*\(\s*void\s*\*\s*\)", "40 + 2*sizeof(void*)"),
+            ("ocelot_sync_config_t", r"sizeof\s*\(\s*ocelot_sync_config_t\s*\)\s*==\s*32u?\s*\+\s*sizeof\s*\(\s*void\s*\*\s*\)", "32 + sizeof(void*)"),
+            ("ocelot_stream_plan_t", r"sizeof\s*\(\s*ocelot_stream_plan_t\s*\)\s*==", "pointer-width-aware sizeof"),
+            ("ocelot_sync_plan_t", r"sizeof\s*\(\s*ocelot_sync_plan_t\s*\)\s*==\s*6u?\s*\*\s*sizeof\s*\(\s*size_t\s*\)\s*\+\s*8u?", "6*sizeof(size_t) + 8"),
+            ("ocelot_stream_wire_header_t", r"sizeof\s*\(\s*ocelot_stream_wire_header_t\s*\)\s*==\s*48u?\b", "48"),
+            ("ocelot_stream_wire_cont_header_t", r"sizeof\s*\(\s*ocelot_stream_wire_cont_header_t\s*\)\s*==\s*20u?\b", "20"),
+            ("ocelot_sync_wire_header_t", r"sizeof\s*\(\s*ocelot_sync_wire_header_t\s*\)\s*==\s*16u?\b", "16"),
         ):
-            if not re.search(rf"sizeof\s*\(\s*{struct_name}\s*\)\s*==\s*{req_sz}u?\b", hdr_clean):
-                errors.append(f"S2: include/ocelot.h missing compile-time sizeof({struct_name}) == {req_sz} check")
+            if not re.search(req_pat, hdr_clean):
+                errors.append(f"S2: include/ocelot.h missing compile-time sizeof({struct_name}) == {desc} check")
         errors.extend(
             verify_c99_abi_header_layout_and_prototypes(
                 hdr_txt, allow_synthetic_stub=(not isinstance(fs, DiskFS))
@@ -4575,12 +4711,14 @@ def _make_clean_virtual_repo() -> VirtualFS:
         '#ifdef __cplusplus\nextern "C" {\n#endif\n'
         "typedef enum { OCELOT_ORIENT_MEMBER_INDEX = 0, OCELOT_ORIENT_MOD4 = 1 } ocelot_orientation_t;\n"
         "typedef struct ocelot_stream_decoder_t ocelot_stream_decoder_t;\n"
-        "typedef struct { unsigned char _b[56]; } ocelot_stream_config_t;\n"
-        "typedef struct { uint8_t key_bytes; uint8_t orientation; uint8_t head_moments; uint32_t max_keys; unsigned char _b[40]; } ocelot_sync_config_t;\n"
+        "typedef struct { unsigned char _b[40]; const uint8_t *p0; const uint8_t *p1; } ocelot_stream_config_t;\n"
+        "typedef struct { size_t s[6]; uint32_t a, b, c; } ocelot_stream_plan_t;\n"
+        "typedef struct { uint8_t key_bytes; uint8_t orientation; uint8_t head_moments; uint8_t _p; uint32_t max_keys; unsigned char _b[24]; const uint8_t *p0; } ocelot_sync_config_t;\n"
+        "typedef struct { size_t s[6]; uint32_t a, b; } ocelot_sync_plan_t;\n"
         "typedef struct { unsigned char _b[48]; } ocelot_stream_wire_header_t;\n"
         "typedef struct { unsigned char _b[20]; } ocelot_stream_wire_cont_header_t;\n"
         "typedef struct { unsigned char _b[16]; } ocelot_sync_wire_header_t;\n"
-        "typedef char chk[(sizeof(ocelot_stream_wire_header_t) == 48 && sizeof(ocelot_stream_wire_cont_header_t) == 20 && "
+        "typedef char chk[(sizeof(ocelot_stream_config_t) == 40u + 2u * sizeof(void *) && sizeof(ocelot_sync_config_t) == 32u + sizeof(void *) && sizeof(ocelot_stream_plan_t) == (((6u * sizeof(size_t) + 12u) + sizeof(size_t) - 1u) / sizeof(size_t)) * sizeof(size_t) && sizeof(ocelot_sync_plan_t) == 6u * sizeof(size_t) + 8u && sizeof(ocelot_stream_wire_header_t) == 48 && sizeof(ocelot_stream_wire_cont_header_t) == 20 && "
         "sizeof(ocelot_sync_wire_header_t) == 16) ? 1 : -1];\n"
         + "".join(f"OCELOT_API int {s}(int x);\n" for s in EXPECTED_61_SYMBOLS)
         + "#ifdef __cplusplus\n}\n#endif\n#endif\n"
@@ -4674,7 +4812,8 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "struct OcelotSyncPrpCtx { uint32_t g_head; uint32_t stateless; };\n"
         "struct SyncSketch { uint32_t _x; };\n"
         "struct SyncEncoder { SyncSketch sk; };\n"
-        "struct SyncDecoder { SyncSketch sk; uint64_t v0; uint64_t v1; bool stateless; };\n"
+        "struct SyncBoundExec { uint32_t num_threads; };\n"
+        "struct SyncDecoder { SyncSketch sk; SyncBoundExec bound_exec; uint64_t v0; uint64_t v1; bool stateless; };\n"
         "struct ProfileSpec { uint32_t _x; };\n"
         "struct SlabCursor { uint32_t _x; };\n"
         "enum { OCELOT_ISA_SCALAR = 1 };\n"
@@ -4687,6 +4826,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "uint32_t ocelot_pack_cells_to_wire(const ProfileSpec& sp, const uint8_t* cells, uint32_t n, uint8_t* out) noexcept;\n"
         "uint32_t ocelot_unpack_and_accum_wire_cells(const ProfileSpec& sp, const uint8_t* in, uint32_t n, uint8_t* io) noexcept;\n"
         "const OcelotKernelTable* ocelot_resolve_kernels(int sel) noexcept;\n"
+        "const OcelotKernelTable* ocelot_resolve_sync_kernels(int sel) noexcept;\n"
         "const OcelotKernelTable* ocelot_get_sync_kernels_ssse3_pure() noexcept;\n"
         "}\n#endif\n"
     )
@@ -4742,20 +4882,28 @@ def _make_clean_virtual_repo() -> VirtualFS:
     getter_calls_lines.append(
         "#if defined(OCELOT_HAS_KERNEL_SYNC_SSSE3)\n    if (sel == 99) return ocelot_get_sync_kernels_ssse3_pure();\n#endif"
     )
+    stream_getter_lines = [l for l in getter_calls_lines if "ocelot_get_sync_kernels_ssse3_pure" not in l]
     files["src/core/ocelot_dispatch.cpp"] = (
         '#include "internal/ocelot_kernels.hpp"\n'
         "namespace ocelot {\n"
         f"{getter_decls}\n"
         "const OcelotKernelTable* ocelot_resolve_kernels(int sel) noexcept {\n"
-        + "\n".join(getter_calls_lines)
+        + "\n".join(stream_getter_lines)
         + "\n    return ocelot_get_kernels_scalar();\n"
+        "}\n"
+        "const OcelotKernelTable* ocelot_resolve_sync_kernels(int sel) noexcept {\n"
+        "#if defined(OCELOT_HAS_KERNEL_SYNC_SSSE3)\n"
+        "    if (sel == 99) return ocelot_get_sync_kernels_ssse3_pure();\n"
+        "#endif\n"
+        "    return ocelot_resolve_kernels(sel);\n"
         "}\n"
         "}\n"
     )
 
-    slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_15_KERNEL_SLOTS)
+    stream_slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_15_KERNEL_SLOTS[:9])
+    sync_slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_15_KERNEL_SLOTS[9:])
     special_abis = {
-        "ocelot_active_isa",
+        "ocelot_stream_plan",
         "ocelot_sync_encoder_emit_frame",
         "ocelot_sync_decoder_ingest_frame",
         "ocelot_sync_encoder_ingest_batch",
@@ -4764,26 +4912,33 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "ocelot_sync_decoder_poll",
     }
     abi_defs = [
-        'extern "C" int ocelot_active_isa(int x) { '
+        'extern "C" int ocelot_stream_plan(int x) { '
         "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); "
         "return ocelot::run_core(kt); }",
         'extern "C" int ocelot_sync_encoder_emit_frame(int x) { '
-        "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); "
+        "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_sync_kernels(x); "
         "return ocelot::run_enc_only(kt); }",
         'extern "C" int ocelot_sync_decoder_ingest_frame(int x) { '
-        "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); "
+        "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_sync_kernels(x); "
         "return ocelot::run_dec_only(kt); }",
         'extern "C" int ocelot_sync_encoder_ingest_batch(int x) { '
-        "int thread_fn = x; ocelot::SyncSketch s{}; ocelot::sync_ingest_keys(s, nullptr, (size_t)thread_fn); return thread_fn; }",
+        "ocelot::SyncBoundExec bound_exec{static_cast<uint32_t>(x)}; int thread_fn = x; ocelot::SyncSketch s{}; "
+        "ocelot::sync_ingest_keys(s, nullptr, (size_t)bound_exec.num_threads); "
+        "return ocelot::sync_ingest_keys_mt(s, nullptr, (size_t)thread_fn); }",
         'extern "C" int ocelot_sync_decoder_ingest_local_batch(int x) { '
-        "int thread_fn = x; ocelot::SyncSketch s{}; ocelot::sync_ingest_keys(s, nullptr, (size_t)thread_fn); return thread_fn; }",
+        "ocelot::SyncBoundExec bound_exec{static_cast<uint32_t>(x)}; int thread_fn = x; ocelot::SyncSketch s{}; "
+        "ocelot::sync_ingest_keys(s, nullptr, (size_t)bound_exec.num_threads); "
+        "return ocelot::sync_ingest_keys_mt(s, nullptr, (size_t)thread_fn); }",
         'extern "C" int ocelot_sync_decoder_set_sorted_local(int x) { '
-        "int thread_fn = x; ocelot::SyncSketch s{}; ocelot::sync_ingest_keys(s, nullptr, (size_t)thread_fn); return thread_fn; }",
+        "ocelot::SyncBoundExec bound_exec{static_cast<uint32_t>(x)}; int thread_fn = x; ocelot::SyncSketch s{}; "
+        "ocelot::sync_ingest_keys(s, nullptr, (size_t)bound_exec.num_threads); "
+        "return ocelot::sync_ingest_keys_mt(s, nullptr, (size_t)thread_fn); }",
         'extern "C" int ocelot_sync_decoder_poll(int x) { '
-        "int thread_fn = x; ocelot::SyncDecoder d{}; return (int)ocelot::sync_verify_commit(d) + thread_fn; }",
+        "ocelot::SyncDecoder d{}; d.bound_exec.num_threads = static_cast<uint32_t>(x); "
+        "return ocelot::sync_decode_step(d); }",
         *(
             f'extern "C" int {sym}(int x) {{ return x + 1; }}'
-            for sym in EXPECTED_61_SYMBOLS
+            for sym in EXPECTED_50_SYMBOLS
             if sym not in special_abis
         ),
     ]
@@ -4828,6 +4983,8 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "    prp.stateless = (cfg.orientation == static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) ? 1u : 0u;\n"
         "}\n"
         "void sync_ingest_keys(SyncSketch& sk, const void* k, size_t n) noexcept { (void)k; sk._x += (uint32_t)n; }\n"
+        "int sync_ingest_keys_mt(SyncSketch& sk, const void* k, size_t n) noexcept { sync_ingest_keys(sk, k, n); return (int)sk._x; }\n"
+        "int sync_run_parallel(uint32_t nt) noexcept { return (int)nt; }\n"
         "void sync_finalize_sketch(SyncSketch& sk) noexcept { sk._x ^= 1u; }\n"
         "size_t sync_emit_frame(SyncEncoder& enc, uint8_t* out, size_t cap) noexcept { (void)out; sync_ingest_keys(enc.sk, nullptr, 0); sync_finalize_sketch(enc.sk); return cap; }\n"
         "int sync_consume_frame(SyncDecoder& dec, const uint8_t* f, size_t n) noexcept { (void)f; return (int)n + (int)dec.sk._x; }\n"
@@ -4847,14 +5004,23 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "static void tu_sync_ingest_tile(uint32_t count) { uint32_t i = 0u; for (; i + 8u <= count; i += 8u) {} for (; i + 4u <= count; i += 4u) {} for (; i < count; ++i) {} }\n"
         "static void tu_sync_locator_batch(uint32_t count) { uint32_t i = 0u; for (; i + 8u <= count; i += 8u) {} for (; i + 4u <= count; i += 4u) {} for (; i < count; ++i) {} }\n"
         "static void tu_sync_recover_tile(uint32_t count) { uint32_t i = 0u; for (; i + 8u <= count; i += 8u) {} for (; i + 4u <= count; i += 4u) {} for (; i < count; ++i) {} }\n"
+        "int sync_decode_step(SyncDecoder& dec) noexcept {\n"
+        "    const uint32_t num_threads = (dec.bound_exec.num_threads > 1u) ? dec.bound_exec.num_threads : 1u;\n"
+        "    int thread_fn = (int)num_threads;\n"
+        "    return sync_run_parallel(num_threads) + sync_verify_commit(dec) + thread_fn;\n"
+        "}\n"
         "int run_enc_only(const OcelotKernelTable* kt) {\n"
-        "    (void)kt; SyncEncoder enc{}; uint8_t buf[16]{};\n"
+        "    OcelotSyncPrpCtx sprp{}; ::ocelot_sync_config_t scfg{}; scfg.key_bytes = 8u;\n"
+        "    sync_prp_init(sprp, scfg);\n"
+        "    SyncEncoder enc{}; uint8_t buf[16]{};\n"
         "    tu_sync_ingest_tile(1u);\n"
+        "    kt->sync_ingest_tile(0);\n"
         "    return (int)sync_emit_frame(enc, buf, 16u);\n"
         "}\n"
         "int run_dec_only(const OcelotKernelTable* kt) {\n"
-        "    (void)kt; SyncDecoder dec{}; uint8_t buf[16]{};\n"
+        "    SyncDecoder dec{}; uint8_t buf[16]{};\n"
         "    tu_sync_locator_batch(1u); tu_sync_recover_tile(1u);\n"
+        f"{sync_slot_calls}\n"
         "    int r = sync_consume_frame(dec, buf, 16u);\n"
         "    r += sync_ingest_split(dec, 0u) ? 1 : 0;\n"
         "    r += sync_drain_peel(dec) ? 1 : 0;\n"
@@ -4866,10 +5032,8 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "    return r;\n"
         "}\n"
         "int run_core(const OcelotKernelTable* kt) {\n"
-        "    OcelotPrfCtx pc{}; OcelotSyncPrpCtx sprp{}; ::ocelot_sync_config_t scfg{}; ProfileSpec sp{}; SlabCursor cs{}; uint8_t buf[16]{}; uint64_t u0 = 1, u1 = 2, u2 = 3; uint32_t cnt = 0;\n"
-        "    scfg.key_bytes = 8u;\n"
+        "    OcelotPrfCtx pc{}; ProfileSpec sp{}; SlabCursor cs{}; uint8_t buf[16]{}; uint64_t u0 = 1, u1 = 2, u2 = 3; uint32_t cnt = 0;\n"
         "    ocelot_prf_ctx_init(&pc, buf, buf, 0, 1, 8);\n"
-        "    sync_prp_init(sprp, scfg);\n"
         "    uint32_t sch = ocelot_resolve_schedule(OCELOT_PROFILE_ERLAY, 0);\n"
         "    uint32_t nc = ocelot_next_cell(0, 1, sch);\n"
         "    bool hit = ocelot_item_hits_cell(1, 3, sch, nc);\n"
@@ -4881,9 +5045,9 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "    cnt += ocelot_pack_cells_to_wire(sp, buf, 1, buf);\n"
         "    cnt += ocelot_unpack_and_accum_wire_cells(sp, buf, 1, buf);\n"
         "    ocelot_accum_keys_into_sketch(&pc, kt, sp, 0, sch, 16, buf, 1, 1, buf, u0, u1, &u2, &u2, &u2, 0, &cs);\n"
-        "    int acc = (int)cnt + (hit ? 1 : 0) + try_vtc_and_commit(nullptr) + run_enc_only(kt) + run_dec_only(kt);\n"
+        "    int acc = (int)cnt + (hit ? 1 : 0) + try_vtc_and_commit(nullptr);\n"
         "    acc += try_peel_pair3_batch(1);\n"
-        f"{slot_calls}\n"
+        f"{stream_slot_calls}\n"
         "    return acc;\n"
         "}\n"
         "}\n"
@@ -5061,18 +5225,26 @@ def run_self_tests() -> int:
 
     mfs = clean.clone()
     mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"].replace("ocelot_api_version;\n", "")
-    expect(any("S2:" in e for e in audit_source_tree(mfs)), "60-symbol ocelot.map not caught")
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "49-symbol ocelot.map not caught")
 
     mfs = clean.clone()
     mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace(
         "OCELOT_API int ocelot_workspace_alignment(int x);\n",
         "OCELOT_API int ocelot_workspace_alignment(int x);\nOCELOT_API int ocelot_extra_unmapped(void);\n",
     )
-    expect(any("S2:" in e for e in audit_source_tree(mfs)), "62-symbol ocelot.h not caught")
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "51-symbol ocelot.h not caught")
+
+    mfs = clean.clone()
+    mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("sizeof(ocelot_stream_config_t) == 40u + 2u * sizeof(void *)", "sizeof(ocelot_stream_config_t) == 64")
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "broken sizeof(ocelot_stream_config_t) not caught")
+
+    mfs = clean.clone()
+    mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("sizeof(ocelot_sync_config_t) == 32u + sizeof(void *)", "sizeof(ocelot_sync_config_t) == 64")
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "broken sizeof(ocelot_sync_config_t) not caught")
 
     mfs = clean.clone()
     mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("sizeof(ocelot_stream_wire_header_t) == 48", "sizeof(ocelot_stream_wire_header_t) == 64")
-    expect(any("S2:" in e for e in audit_source_tree(mfs)), "broken sizeof(ocelot_stream_config_t) not caught")
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "broken sizeof(ocelot_stream_wire_header_t) not caught")
 
     mfs = clean.clone()
     mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("sizeof(ocelot_sync_wire_header_t) == 16", "sizeof(ocelot_sync_wire_header_t) == 48")
@@ -5128,7 +5300,7 @@ def run_self_tests() -> int:
     # (6) Disconnect MT decode path -> MUST reject!
     mfs = clean.clone()
     mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-        'extern "C" int ocelot_sync_decoder_poll(int x) { int thread_fn = x; ocelot::SyncDecoder d{}; return (int)ocelot::sync_verify_commit(d) + thread_fn; }',
+        'extern "C" int ocelot_sync_decoder_poll(int x) { ocelot::SyncDecoder d{}; d.bound_exec.num_threads = static_cast<uint32_t>(x); return ocelot::sync_decode_step(d); }',
         'extern "C" int ocelot_sync_decoder_poll(int x) { return x; }',
     )
     mt_errs = audit_source_tree(mfs)
@@ -5149,7 +5321,7 @@ def run_self_tests() -> int:
     # (8) Disconnect sync decoder algorithms from Decoder ABI roots -> MUST reject!
     mfs = clean.clone()
     mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-        'extern "C" int ocelot_sync_decoder_ingest_frame(int x) { const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); return ocelot::run_dec_only(kt); }',
+        'extern "C" int ocelot_sync_decoder_ingest_frame(int x) { const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_sync_kernels(x); return ocelot::run_dec_only(kt); }',
         'extern "C" int ocelot_sync_decoder_ingest_frame(int x) { return x; }',
     )
     expect(
@@ -5212,6 +5384,38 @@ def run_self_tests() -> int:
     )
     expect(any("S7-SYNC:" in e and "tu_sync_ingest_tile" in e for e in audit_source_tree(mfs)),
            "SB-P1-02(4): 8-key SIMD batch eligibility -> 80 not rejected")
+
+    # (16) Wave 4 P0-5 negative control: Invert orientation polarity (`!=` or constant `0u`) -> MUST reject!
+    for bad_pol, pol_label in (
+        ("(cfg.orientation != static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) ? 1u : 0u", "inverted != orientation polarity"),
+        ("0u", "constant 0u stateless orientation"),
+    ):
+        mfs = clean.clone()
+        mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+            "(cfg.orientation == static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) ? 1u : 0u",
+            bad_pol,
+            1,
+        )
+        expect(any("S7-SYNC:" in e and "orientation polarity" in e for e in audit_source_tree(mfs)),
+               f"Wave 4 P0-5 ({pol_label}) not rejected")
+
+    # (17) Wave 4 P1-14 negative control: Redirect sync dispatch to scalar-only -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_dispatch.cpp"] = mfs.files["src/core/ocelot_dispatch.cpp"].replace(
+        "return ocelot_resolve_kernels(sel);", "return ocelot_get_kernels_scalar();", 1
+    )
+    expect(any("S5-ASM:" in e and "ocelot_sync_* ABI roots" in e for e in audit_source_tree(mfs)),
+           "Wave 4 P1-14: redirecting sync dispatch to scalar-only not rejected")
+
+    # (18) Wave 4 P1-15 negative control: Hardcode num_threads = 1u in sync_decode_step -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "const uint32_t num_threads = (dec.bound_exec.num_threads > 1u) ? dec.bound_exec.num_threads : 1u;",
+        "const uint32_t num_threads = 1u;",
+        1,
+    )
+    expect(any("S7-SYNC:" in e and "ocelot_sync_decoder_poll" in e for e in audit_source_tree(mfs)),
+           "Wave 4 P1-15: hardcoded num_threads = 1u in sync_decode_step not rejected")
 
     real_hdr_path = pathlib.Path(__file__).resolve().parent.parent / "include" / "ocelot.h"
     if real_hdr_path.is_file():

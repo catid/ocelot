@@ -47,7 +47,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     static constexpr uint8_t kKbs[3] = {8u, 16u, 32u};
     const uint32_t mode = ((ctl0 >> 2u) & 3u) % 3u;
     ocelot_sync_config_t cfg{};
-    cfg.key_bytes    = kKbs[ctl0 % 3u];
+    cfg.key_bytes    = kKbs[(ctl0 & 3u) % 3u];
     cfg.orientation  = static_cast<uint8_t>((mode == 2u) ? OCELOT_ORIENT_MOD4 : OCELOT_ORIENT_MEMBER_INDEX);
     cfg.storage      = static_cast<uint8_t>(
         (mode == 2u) ? OCELOT_STORAGE_NONE : ((mode == 1u) ? OCELOT_STORAGE_SORTED_VIEW : OCELOT_STORAGE_OWNED_INDEX));
@@ -129,7 +129,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         static constexpr uint32_t kDiffChoices[6] = {512u, 1024u, 2048u, 4096u, 16384u, 100000u};
         const uint32_t smode = (data[3] >> 2u) % 3u;
         ocelot_sync_config_t ecfg{};
-        ecfg.key_bytes    = kKbs[data[3] % 3u];
+        ecfg.key_bytes    = kKbs[(data[3] & 3u) % 3u];
         ecfg.orientation  = static_cast<uint8_t>((smode == 2u) ? OCELOT_ORIENT_MOD4 : OCELOT_ORIENT_MEMBER_INDEX);
         ecfg.storage      = static_cast<uint8_t>(OCELOT_STORAGE_NONE);
         ecfg.head_moments = (data[3] & 0x20u) ? 24u : 12u;
