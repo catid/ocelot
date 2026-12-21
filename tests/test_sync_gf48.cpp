@@ -149,13 +149,41 @@ int main() {
                 CHECK(cnt == d);
                 std::sort(out_h, out_h + cnt);
                 for (uint32_t r = 0u; r < d; ++r) CHECK(out_h[r] == roots[r]);
-            } else {
-                CHECK(!sync_core_solve_bch_head(S24, 12u, static_cast<uint8_t>(d & 1u), 12u, out_h, cnt));
+            } else if (sync_core_solve_bch_head(S24, 12u, static_cast<uint8_t>(d & 1u), 12u, out_h, cnt)) {
+                /* Over-radius inputs may either reject or return a syndrome-consistent <=12 alias (O-12) */
+                CHECK(cnt <= 12u && (cnt & 1u) == (d & 1u));
+                std::sort(out_h, out_h + cnt);
+                for (uint32_t r = 1u; r < cnt; ++r) CHECK(out_h[r] != out_h[r - 1u]);
+                for (uint32_t k = 0u; k < 12u; ++k) {
+                    uint64_t acc = 0ULL;
+                    for (uint32_t r = 0u; r < cnt; ++r) {
+                        if (out_h[r] != 0ULL) acc ^= sync_core_gf48_pow(out_h[r], 2ULL * k + 1ULL);
+                    }
+                    CHECK(acc == S24[k]);
+                }
             }
             CHECK(sync_core_solve_bch_head(S24, 24u, static_cast<uint8_t>(d & 1u), 24u, out_h, cnt));
             CHECK(cnt == d);
             std::sort(out_h, out_h + cnt);
             for (uint32_t r = 0u; r < d; ++r) CHECK(out_h[r] == roots[r]);
+        }
+    }
+
+    /* 5. O-12: Explicit 24-locator G12 syndrome alias {1,3,...,47} <-> {49,51,...,63} */
+    {
+        uint64_t S_alias[12]{};
+        for (uint64_t u = 1ULL; u <= 47ULL; u += 2ULL) {
+            for (uint32_t k = 0u; k < 12u; ++k) {
+                S_alias[k] ^= sync_core_gf48_pow(u, 2ULL * k + 1ULL);
+            }
+        }
+        uint64_t out_alias[24]{};
+        uint32_t cnt_alias = 0u;
+        CHECK(sync_core_solve_bch_head(S_alias, 12u, 0u, 12u, out_alias, cnt_alias));
+        CHECK(cnt_alias == 8u);
+        std::sort(out_alias, out_alias + cnt_alias);
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            CHECK(out_alias[i] == 49ULL + 2ULL * i);
         }
     }
 

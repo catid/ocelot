@@ -191,19 +191,39 @@ static uint64_t poly_eval(const CorePoly48& p, uint64_t x) noexcept {
     return acc;
 }
 
-/* Iterative stack-bounded Cantor-Zassenhaus half-trace split (`0` recursion, smaller-on-top `work[8]`, `.su <= 4,096 B`) */
+/* Deterministic 48-Frobenius trace basis polynomial splitter with 48-squaring complete-splitting pre-check (`0` failure subspace, `.su <= 4,096 B`) */
 OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint64_t* out_roots, uint32_t& out_cnt) noexcept {
     out_cnt = 0u;
     if (f_in.deg == 0) return true;
-    if (f_in.deg < 0) return false;
+    if (f_in.deg < 0 || f_in.deg > 24) return false;
 
-    CorePoly48 work[8];
-    uint32_t   wlen = 0u;
-    work[wlen++] = f_in;
-    uint64_t prng = 0x243F6A8885A308D3ULL ^ f_in.c[0] ^ (static_cast<uint64_t>(f_in.deg) << 40u);
+    CorePoly48 root_p = f_in;
+    poly_make_monic(root_p);
+    if (root_p.deg >= 3) {
+        /* Complete-splitting pre-check (O-9): P(X) splits into distinct linear factors in GF(2^48) iff X^(2^48) == X (mod P) */
+        CorePoly48 xpow{};
+        xpow.deg  = 1;
+        xpow.c[0] = 0ULL;
+        xpow.c[1] = 1ULL;
+        for (uint32_t j = 0u; j < 48u; ++j) {
+            xpow = poly_sqr_mod(xpow, root_p);
+        }
+        if (xpow.deg != 1 || xpow.c[1] != 1ULL || xpow.c[0] != 0ULL) {
+            return false;
+        }
+    }
+
+    struct WorkItem {
+        CorePoly48 poly;
+        uint32_t   next_b;
+    };
+    WorkItem work[8];
+    uint32_t wlen = 0u;
+    work[wlen++] = WorkItem{root_p, 0u};
 
     while (wlen > 0u) {
-        CorePoly48 cur = work[--wlen];
+        const WorkItem item = work[--wlen];
+        CorePoly48 cur = item.poly;
         poly_make_monic(cur);
         if (cur.deg <= 0) continue;
         if (cur.deg == 1) {
@@ -222,14 +242,15 @@ OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint
             continue;
         }
 
-        /* Half-trace Tr(r*X) = sum_{j=0}^{47} (r*X)^{2^j} mod cur(X) splits into 0/1 trace halves! */
+        /* Deterministic Frobenius trace basis Tr_{48}(T^b * X) = sum_{j=0}^{47} (T^b * X)^{2^j} mod cur(X):
+         * non-degeneracy of the GF(2^48) trace pairing guarantees at least one b in [0, 47] separates
+         * every pair of distinct roots in <= 48 steps with zero failure subspace! */
         bool split_ok = false;
-        for (uint32_t tries = 0u; tries < 96u; ++tries) {
-            prng = sync_core_splitmix64(prng);
-            const uint64_t alpha = (prng & kSyncGf48Mask) | 1ULL;
+        for (uint32_t b = item.next_b; b < 48u; ++b) {
+            const uint64_t alpha = uint64_t{1} << b;
             CorePoly48 term{};
             term.deg  = 1;
-            term.c[0] = sync_core_splitmix64(prng ^ 0x9E3779B97F4A7C15ULL) & kSyncGf48Mask;
+            term.c[0] = 0ULL;
             term.c[1] = alpha;
             term = poly_mod(term, cur);
 
@@ -238,9 +259,9 @@ OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint
                 term = poly_sqr_mod(term, cur);
                 const int32_t mx = (tr.deg > term.deg) ? tr.deg : term.deg;
                 for (int32_t k = 0; k <= mx; ++k) {
-                    const uint64_t a = (k <= tr.deg)   ? tr.c[k]   : 0ULL;
-                    const uint64_t b = (k <= term.deg) ? term.c[k] : 0ULL;
-                    tr.c[k] = a ^ b;
+                    const uint64_t ca = (k <= tr.deg)   ? tr.c[k]   : 0ULL;
+                    const uint64_t cb = (k <= term.deg) ? term.c[k] : 0ULL;
+                    tr.c[k] = ca ^ cb;
                 }
                 tr.deg = mx;
                 poly_norm(tr);
@@ -251,11 +272,11 @@ OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint
                 CorePoly48 q = poly_div_exact(cur, g);
                 if (wlen + 2u > 8u) return false;
                 if (g.deg < q.deg) {
-                    work[wlen++] = q;
-                    work[wlen++] = g;
+                    work[wlen++] = WorkItem{q, b + 1u};
+                    work[wlen++] = WorkItem{g, b + 1u};
                 } else {
-                    work[wlen++] = g;
-                    work[wlen++] = q;
+                    work[wlen++] = WorkItem{g, b + 1u};
+                    work[wlen++] = WorkItem{q, b + 1u};
                 }
                 split_ok = true;
                 break;

@@ -277,7 +277,7 @@ OCELOT_NOINLINE bool sync_build_local(
             if (n_g > 128u) {
                 const uint32_t hbase = __atomic_fetch_add(&p2.ng_hi_used_atomic, n_g * 2u, __ATOMIC_RELAXED);
                 if (hbase + n_g * 2u > (kSyncNgHiPoolBytes / sizeof(uint64_t))) {
-                    record_err(kSyncS2aHardCap);
+                    record_err(kSyncS2aNullityCap);
                     continue;
                 }
                 p2.grp_hi_off[g] = static_cast<int32_t>(hbase);

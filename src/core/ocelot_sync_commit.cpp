@@ -197,7 +197,7 @@ OCELOT_NOINLINE ocelot_status_t sync_verify_commit(SyncDecoder& dec) noexcept {
     uint32_t nw_used = 1u;
     if (dec.active_threads > 1u && d >= 1024u && dec.active_thread_fn != nullptr) {
         nw_used = dec.active_threads;
-        if (sync_run_parallel(nw_used, dec.active_thread_fn, dec.active_pool_ctx,
+        if (sync_run_parallel(dec.sketch.par_ctx, nw_used, dec.active_thread_fn, dec.active_pool_ctx,
                               &sync_recover_worker, &rctx) != OCELOT_OK) {
             dec.state = SyncDecState::kFailed;
             return OCELOT_BAD_STATE;

@@ -5077,5 +5077,90 @@ int main() {
     test_100k_adversarial_soundness();
     test_ocelot_sync_scalar_core();
     std::printf("ALL OCELOT SCALAR CORE STREAM & WAVE 2 SYNC TESTS PASSED!\n");
+    /* O-4a: Stateful PINSKETCH_D32 gated peeling must solve d=32 even when cell 16 arrives alongside/before Packet 0 */
+    for (int order = 0; order < 2; ++order) {
+        ocelot_stream_config_t cfg{};
+        if (ocelot_stream_config_init(&cfg, sizeof(cfg)) != OCELOT_OK) return 1;
+        cfg.profile   = OCELOT_STREAM_PROFILE_SINGLETON_16B;
+        cfg.flags     = OCELOT_STREAM_FLAG_PINSKETCH_D32;
+        cfg.key_bytes = 8u;
+        cfg.max_keys  = 64u;
+        cfg.max_diff  = 32u;
+        cfg.max_cells = 17u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x31u + i + order);
+
+        size_t ews = 0u, dws = 0u;
+        if (ocelot_stream_encoder_workspace_bytes(&cfg, &ews) != OCELOT_OK) return 1;
+        if (ocelot_stream_decoder_workspace_bytes(&cfg, &dws) != OCELOT_OK) return 1;
+        std::vector<uint8_t> ea(ews + 64u), da(dws + 64u);
+        void* eptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ea.data()) + 63u) & ~uintptr_t{63});
+        void* dptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(da.data()) + 63u) & ~uintptr_t{63});
+
+        ocelot_stream_encoder_t* enc = nullptr;
+        ocelot_stream_decoder_t* dec = nullptr;
+        if (ocelot_stream_encoder_init(&cfg, eptr, ews, &enc) != OCELOT_OK) return 1;
+        if (ocelot_stream_decoder_init(&cfg, dptr, dws, &dec) != OCELOT_OK) return 1;
+        if (ocelot_stream_decoder_set_peel_gate(dec, 250u) != OCELOT_OK) return 1;
+
+        uint64_t rkeys[32];
+        for (uint32_t i = 0u; i < 32u; ++i) rkeys[i] = static_cast<uint64_t>(i + 1u);
+        if (ocelot_stream_encoder_ingest_batch(enc, rkeys, 32u) != OCELOT_OK) return 1;
+
+        uint8_t pkt0[1024], cont16[256];
+        size_t len0 = 0u, len16 = 0u;
+        if (ocelot_stream_encoder_emit_packet0(enc, pkt0, sizeof(pkt0), &len0) != OCELOT_OK) return 1;
+        if (ocelot_stream_encoder_emit_cells(enc, 16u, 1u, cont16, sizeof(cont16), &len16) != OCELOT_OK) return 1;
+
+        if (order == 0) {
+            if (ocelot_stream_decoder_ingest_remote_frame(dec, pkt0, len0) != OCELOT_OK) return 1;
+            if (ocelot_stream_decoder_ingest_remote_frame(dec, cont16, len16) != OCELOT_OK) return 1;
+        } else {
+            if (ocelot_stream_decoder_ingest_remote_frame(dec, cont16, len16) != OCELOT_OK) return 1;
+            if (ocelot_stream_decoder_ingest_remote_frame(dec, pkt0, len0) != OCELOT_OK) return 1;
+        }
+        if (ocelot_stream_decoder_step_peel_gated(dec, 0u, 1u) != OCELOT_MORE_WORK) return 1;
+        if (ocelot_stream_decoder_step_peel_gated(dec, UINT32_MAX, 1u) != OCELOT_OK) return 1;
+        size_t rn = 0u, ln = 0u;
+        if (ocelot_stream_decoder_diff_counts(dec, &rn, &ln) != OCELOT_OK || rn != 32u || ln != 0u) return 1;
+    }
+
+    /* O-4b: Zero-budget probes must return OCELOT_MORE_WORK (not OCELOT_EXHAUSTED) when an eligible S3_ESCAPE solution exists */
+    {
+        ocelot_stream_config_t cfg{};
+        if (ocelot_stream_config_init(&cfg, sizeof(cfg)) != OCELOT_OK) return 1;
+        cfg.profile   = OCELOT_STREAM_PROFILE_SINGLETON_16B;
+        cfg.flags     = OCELOT_STREAM_FLAG_S3_ESCAPE;
+        cfg.key_bytes = 8u;
+        cfg.max_keys  = 2u;
+        cfg.max_diff  = 2u;
+        cfg.max_cells = 1u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x66u + i);
+
+        size_t ews = 0u, dws = 0u;
+        if (ocelot_stream_encoder_workspace_bytes(&cfg, &ews) != OCELOT_OK) return 1;
+        if (ocelot_stream_decoder_workspace_bytes(&cfg, &dws) != OCELOT_OK) return 1;
+        std::vector<uint8_t> ea(ews + 64u), da(dws + 64u);
+        void* eptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ea.data()) + 63u) & ~uintptr_t{63});
+        void* dptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(da.data()) + 63u) & ~uintptr_t{63});
+
+        ocelot_stream_encoder_t* enc = nullptr;
+        ocelot_stream_decoder_t* dec = nullptr;
+        if (ocelot_stream_encoder_init(&cfg, eptr, ews, &enc) != OCELOT_OK) return 1;
+        if (ocelot_stream_decoder_init(&cfg, dptr, dws, &dec) != OCELOT_OK) return 1;
+
+        const uint64_t rkeys[2] = {1ULL, 2ULL};
+        if (ocelot_stream_encoder_ingest_batch(enc, rkeys, 2u) != OCELOT_OK) return 1;
+        uint8_t frame0[256];
+        size_t flen = 0u;
+        if (ocelot_stream_encoder_emit_cells(enc, 0u, 1u, frame0, sizeof(frame0), &flen) != OCELOT_OK) return 1;
+        if (ocelot_stream_decoder_ingest_remote_frame(dec, frame0, flen) != OCELOT_OK) return 1;
+
+        if (ocelot_stream_decoder_step_peel(dec, 0u) != OCELOT_MORE_WORK) return 1;
+        if (ocelot_stream_decoder_step_peel_gated(dec, 0u, 1u) != OCELOT_MORE_WORK) return 1;
+        if (ocelot_stream_decoder_step_peel(dec, 1u) != OCELOT_OK) return 1;
+        size_t rn = 0u, ln = 0u;
+        if (ocelot_stream_decoder_diff_counts(dec, &rn, &ln) != OCELOT_OK || rn != 2u || ln != 0u) return 1;
+    }
+
     return 0;
 }

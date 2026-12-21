@@ -401,8 +401,8 @@ void sync_p1_init_state(SyncDecoder& dec) noexcept {
     p1.free_item_head        = -1;
     p1.live_item_count       = 0u;
     p1.active_nonzero_leaves = 0u;
-    p1.rollbacks_used        = 0u;
-    p1.max_rollbacks         = 1000000u;
+    p1.rollbacks_used        = dec.session_rollbacks_used;
+    p1.max_rollbacks         = 16u * (dec.sketch.plan.D + dec.sketch.plan.S);
     p1.q_head                = 0u;
     p1.q_tail                = 0u;
     p1.q_count               = 0u;
@@ -567,6 +567,7 @@ OCELOT_NOINLINE bool sync_ingest_split(SyncDecoder& dec, uint32_t split_ord) noe
 
     if (par_ev_idx >= 0 && (!p1_cell_is_zero(L) || !p1_cell_is_zero(R))) {
         p1_rollback_event_idx(p1, par_ev_idx);
+        dec.session_rollbacks_used = p1.rollbacks_used;
     } else if (par_ev_idx >= 0) {
         L.ev_tok = par_ev_tok;
         R.ev_tok = par_ev_tok;
@@ -675,7 +676,7 @@ OCELOT_NOINLINE void sync_drain_peel(SyncDecoder& dec) noexcept {
 
         if (dec.active_threads > 1u && nb >= 64u && dec.active_thread_fn != nullptr) {
             SyncBchParCtx pctx{&dec, b_in, b_out, nb};
-            if (sync_run_parallel(dec.active_threads, dec.active_thread_fn, dec.active_pool_ctx,
+            if (sync_run_parallel(dec.sketch.par_ctx, dec.active_threads, dec.active_thread_fn, dec.active_pool_ctx,
                                   &sync_bch_par_worker, &pctx) != OCELOT_OK) {
                 dec.state = SyncDecState::kFailed;
                 return;
@@ -697,6 +698,7 @@ OCELOT_NOINLINE void sync_drain_peel(SyncDecoder& dec) noexcept {
             p1_verify_and_commit_cell(p1, t, c, b_out[k].roots, b_out[k].degree);
         }
     }
+    dec.session_rollbacks_used = dec.p1.rollbacks_used;
 }
 
 OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
@@ -746,10 +748,13 @@ OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
         p1.last_try_splits = cur_splits;
         p1.last_try_rb     = p1.rollbacks_used;
 
-        uint64_t R[24] = {0};
+        uint64_t R[25] = {0};
         uint32_t r_cnt = 0u;
+        const uint32_t max_t = (p1.head_moments_rx >= dec.sketch.prp.g_head)
+                                   ? p1.head_moments_rx
+                                   : (p1.head_moments_rx - 2u);
         if (!sync_core_solve_bch_head(p1.r_head_S, p1.head_moments_rx, p1.r_root_parity,
-                                      p1.head_moments_rx - 2u, R, r_cnt)) {
+                                      max_t, R, r_cnt)) {
             return false;
         }
 
@@ -757,7 +762,7 @@ OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
         for (uint32_t i = 0u; i < r_cnt; ++i) chk_r ^= sync_core_nonlinear_chk3(R[i]);
         if (chk_r != p1.r_root_chk3) return false;
 
-        int32_t hit_evs[24];
+        int32_t hit_evs[25];
         uint32_t n_hits = 0u;
         for (uint32_t i = 0u; i < r_cnt; ++i) {
             const int32_t ek = p1_find_in_K(p1, R[i]);
@@ -766,6 +771,7 @@ OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
         if (n_hits > 0u) {
             if (p1.rollbacks_used >= p1.max_rollbacks) return false;
             for (uint32_t i = 0u; i < n_hits; ++i) p1_rollback_event_idx(p1, hit_evs[i]);
+            dec.session_rollbacks_used = p1.rollbacks_used;
             continue;
         }
 

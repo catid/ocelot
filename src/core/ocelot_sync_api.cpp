@@ -25,6 +25,9 @@ static void sync_stage2a_par_worker(void* raw, uint32_t wid, uint32_t nw) noexce
 }
 
 static void sync_replay_plane1(ocelot::SyncDecoder& dec) noexcept {
+    if (dec.p1_initialized != 0u && dec.p1.rollbacks_used > dec.session_rollbacks_used) {
+        dec.session_rollbacks_used = dec.p1.rollbacks_used;
+    }
     ocelot::sync_bind_plane1_overlay(dec);
     ocelot::sync_p1_init_state(dec);
     dec.p1_initialized = 1u;
@@ -68,7 +71,7 @@ static ocelot_status_t sync_try_plane2_and_commit(
                 for (uint32_t g = gb; g < ge; ++g) dec.group_worker_id[g] = w;
             }
             const ocelot_status_t pst = ocelot::sync_run_parallel(
-                nw, dec.active_thread_fn, dec.active_pool_ctx, &sync_stage2a_par_worker, &dec);
+                dec.sketch.par_ctx, nw, dec.active_thread_fn, dec.active_pool_ctx, &sync_stage2a_par_worker, &dec);
             if (pst != OCELOT_OK) {
                 dec.state = ocelot::SyncDecState::kFailed;
                 return pst;
@@ -179,7 +182,7 @@ static ocelot_status_t sync_decode_common(
             }
         }
         const ocelot_status_t ping_st = ocelot::sync_run_parallel(
-            num_threads, thread_fn, pool_ctx, &sync_noop_worker, nullptr);
+            dec.sketch.par_ctx, num_threads, thread_fn, pool_ctx, &sync_noop_worker, nullptr);
         if (ping_st != OCELOT_OK) {
             dec.state = ocelot::SyncDecState::kFailed;
             return ping_st;
@@ -254,7 +257,7 @@ static ocelot_status_t sync_decode_common(
         return OCELOT_NEED_MORE;
     }
 
-    if (dec.p1.out_count > dec.cfg.max_diff) {
+    if (dec.p1.out_count > dec.sketch.plan.D) {
         dec.state = ocelot::SyncDecState::kFailed;
         return OCELOT_CAPACITY;
     }
@@ -431,6 +434,10 @@ ocelot_status_t ocelot_sync_encoder_reset(
     const ocelot_sync_config_t *config)
 {
     if (!encoder || !config) return OCELOT_INVALID_INPUT;
+    if (__atomic_load_n(&encoder->impl.sketch.par_ctx.async_poisoned, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&encoder->impl.sketch.par_ctx.in_flight, __ATOMIC_ACQUIRE) != 0u) {
+        return OCELOT_BAD_STATE;
+    }
     if (ocelot::spans_overlap(encoder->impl.workspace_base, ocelot::kSyncHeaderArenaBytes, config, sizeof(*config))) {
         return OCELOT_INVALID_INPUT;
     }
@@ -530,7 +537,7 @@ ocelot_status_t ocelot_sync_encoder_ingest_batch_mt(
     if (key_count == 0u) {
         if (num_threads > 1u) {
             const ocelot_status_t pst = ocelot::sync_run_parallel(
-                num_threads, thread_fn, pool_ctx, &sync_noop_worker, nullptr);
+                encoder->impl.sketch.par_ctx, num_threads, thread_fn, pool_ctx, &sync_noop_worker, nullptr);
             if (pst != OCELOT_OK) encoder->impl.state = ocelot::SyncEncState::kFailed;
             return pst;
         }
@@ -680,6 +687,11 @@ ocelot_status_t ocelot_sync_decoder_init(
         return OCELOT_INVALID_INPUT;
     }
 
+    uint64_t sk0 = 0ULL, sk1 = 0ULL;
+    if (plan.idx_cap > 0u && !ocelot::ocelot_next_local_hash_salt(sk0, sk1, nullptr)) {
+        return OCELOT_CORRUPT;
+    }
+
     const ocelot_sync_config_t cfg_copy = *config;
     ocelot_sync_decoder_t* const h = static_cast<ocelot_sync_decoder_t*>(workspace);
     memset(h, 0, sizeof(*h));
@@ -690,7 +702,7 @@ ocelot_status_t ocelot_sync_decoder_init(
     h->impl.sketch.plan        = plan;
 
     ocelot::sync_prp_init(h->impl.sketch.prp, h->impl.cfg);
-    ocelot::sync_bind_decoder_arena(h->impl);
+    (void)ocelot::sync_bind_decoder_arena(h->impl, sk0, sk1);
     *decoder_out = h;
     return OCELOT_OK;
 }
@@ -700,6 +712,10 @@ ocelot_status_t ocelot_sync_decoder_reset(
     const ocelot_sync_config_t *config)
 {
     if (!decoder || !config) return OCELOT_INVALID_INPUT;
+    if (__atomic_load_n(&decoder->impl.sketch.par_ctx.async_poisoned, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&decoder->impl.sketch.par_ctx.in_flight, __ATOMIC_ACQUIRE) != 0u) {
+        return OCELOT_BAD_STATE;
+    }
     if (ocelot::spans_overlap(decoder->impl.workspace_base, ocelot::kSyncHeaderArenaBytes, config, sizeof(*config))) {
         return OCELOT_INVALID_INPUT;
     }
@@ -715,11 +731,16 @@ ocelot_status_t ocelot_sync_decoder_reset(
         return OCELOT_INVALID_INPUT;
     }
 
+    uint64_t sk0 = 0ULL, sk1 = 0ULL;
+    if (plan.idx_cap > 0u && !ocelot::ocelot_next_local_hash_salt(sk0, sk1, nullptr)) {
+        return OCELOT_CORRUPT;
+    }
+
     decoder->impl.cfg         = *config;
     decoder->impl.sketch.kt   = kt;
     decoder->impl.sketch.plan = plan;
     ocelot::sync_prp_init(decoder->impl.sketch.prp, decoder->impl.cfg);
-    ocelot::sync_bind_decoder_arena(decoder->impl);
+    (void)ocelot::sync_bind_decoder_arena(decoder->impl, sk0, sk1);
     return OCELOT_OK;
 }
 
@@ -798,7 +819,7 @@ ocelot_status_t ocelot_sync_decoder_ingest_local_batch_mt(
 
     if (num_threads > 1u) {
         const ocelot_status_t pst = ocelot::sync_run_parallel(
-            num_threads, thread_fn, pool_ctx, &sync_noop_worker, nullptr);
+            decoder->impl.sketch.par_ctx, num_threads, thread_fn, pool_ctx, &sync_noop_worker, nullptr);
         if (pst != OCELOT_OK) {
             decoder->impl.state = ocelot::SyncDecState::kFailed;
             return pst;

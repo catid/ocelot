@@ -259,7 +259,7 @@ ocelot_status_t sync_ingest_keys_mt(
                 : static_cast<SyncEncWorkerScratch*>(sk.worker0_scratch);
             dctx.ext_base       = ext_scratch;
             dctx.is_dec_scratch = is_decoder_scratch;
-            const ocelot_status_t pst = sync_run_parallel(num_threads, thread_fn, pool_ctx, &sync_mt_init_worker_accum, &dctx);
+            const ocelot_status_t pst = sync_run_parallel(sk.par_ctx, num_threads, thread_fn, pool_ctx, &sync_mt_init_worker_accum, &dctx);
             if (pst != OCELOT_OK) return pst;
         }
         sync_ingest_keys(sk, keys, count);
@@ -275,7 +275,7 @@ ocelot_status_t sync_ingest_keys_mt(
     mctx.ext_base       = ext_scratch;
     mctx.is_dec_scratch = is_decoder_scratch;
 
-    ocelot_status_t st = sync_run_parallel(num_threads, thread_fn, pool_ctx, &sync_mt_init_worker_accum, &mctx);
+    ocelot_status_t st = sync_run_parallel(sk.par_ctx, num_threads, thread_fn, pool_ctx, &sync_mt_init_worker_accum, &mctx);
     if (st != OCELOT_OK) return st;
 
     const uint8_t* const kbytes = static_cast<const uint8_t*>(keys);
@@ -288,10 +288,10 @@ ocelot_status_t sync_ingest_keys_mt(
         mctx.chunk_keys  = kbytes + off * kb;
         mctx.chunk_count = take;
 
-        st = sync_run_parallel(num_threads, thread_fn, pool_ctx, &sync_mt_compute_stage, &mctx);
+        st = sync_run_parallel(sk.par_ctx, num_threads, thread_fn, pool_ctx, &sync_mt_compute_stage, &mctx);
         if (st != OCELOT_OK) return st;
 
-        st = sync_run_parallel(num_threads, thread_fn, pool_ctx, &sync_mt_scatter_stage, &mctx);
+        st = sync_run_parallel(sk.par_ctx, num_threads, thread_fn, pool_ctx, &sync_mt_scatter_stage, &mctx);
         if (st != OCELOT_OK) return st;
 
         off += take;

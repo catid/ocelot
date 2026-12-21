@@ -42,12 +42,16 @@ struct SyncLocalKeyIndex {
     uint64_t salt_k0;
     uint64_t salt_k1;
 
+    static constexpr size_t kMaxProbeLimit = 256u;
+    static constexpr uint32_t kMaxResaltAttempts = 4u;
+
     void init(uint8_t* occ_buf, uint8_t* key_buf, size_t cap_pow2, uint32_t kb, uint32_t mk,
               uint64_t sk0, uint64_t sk1) noexcept;
     void clear() noexcept;
     uint64_t hash_key(const uint8_t* kptr) const noexcept;
     bool contains(const uint8_t* kptr) const noexcept;
-    /* Transactional batch insert: returns OCELOT_OK, OCELOT_DUPLICATE_KEY (with 0 net table changes!), or OCELOT_CAPACITY */
+    bool resalt_and_reindex() noexcept;
+    /* Transactional batch insert: returns OCELOT_OK, OCELOT_DUPLICATE_KEY (with 0 net table changes!), OCELOT_CAPACITY, or OCELOT_CORRUPT */
     ocelot_status_t insert_batch_transactional(const uint8_t* batch_keys, size_t count, size_t cur_total) noexcept;
 };
 
@@ -79,6 +83,7 @@ struct alignas(64) SyncSketch {
     uint8_t                  pad[5];
     uint32_t                 session_tag32;
     uint32_t                 pad32;
+    SyncParLaunchCtx         par_ctx;
 };
 
 /* Concrete `ocelot::SyncEncoder` (`sizeof <= 65,536 B` inside `H`) */
@@ -158,6 +163,7 @@ struct alignas(64) SyncDecoder {
     uint8_t                last_fail_nullity_cap;
     uint8_t                last_fail_commit_corrupt;
     uint8_t                pad_s2a[2];
+    uint32_t               session_rollbacks_used;
     ocelot_thread_fn_t     active_thread_fn;
     void*                  active_pool_ctx;
     SyncDecWorkerScratch*  worker0;
@@ -209,7 +215,7 @@ ocelot_status_t sync_ingest_keys_mt(
     bool is_decoder_scratch) noexcept;
 
 void sync_bind_encoder_arena(SyncEncoder& enc) noexcept;
-void sync_bind_decoder_arena(SyncDecoder& dec) noexcept;
+bool sync_bind_decoder_arena(SyncDecoder& dec, uint64_t sk0, uint64_t sk1) noexcept;
 void sync_bind_plane1_overlay(SyncDecoder& dec) noexcept;
 void sync_bind_plane2_overlay(SyncDecoder& dec) noexcept;
 

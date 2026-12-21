@@ -13,6 +13,7 @@
 
 namespace {
 
+alignas(64) static uint8_t g_sync_enc_arena[16777216];
 alignas(64) static uint8_t g_sync_dec_arena[16777216];
 alignas(64) static uint8_t g_sync_mt_scratch[2097152];
 alignas(64) static uint8_t g_sync_loc_keys[64 * 32];
@@ -117,6 +118,63 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     if (req_gold && (accepted_frames == 0u || !solved_ok)) {
         __builtin_trap();
+    }
+
+    /* O-12: Structure-aware encoder-backed Plane-2 / MT / large-max_diff (<= 100,000) & MTU (<= 8,192) fuzz pass */
+    if (!req_gold && (ctl0 & 0x80u) != 0u && size >= 8u) {
+        static constexpr uint32_t kDiffChoices[6] = {512u, 1024u, 2048u, 4096u, 16384u, 100000u};
+        ocelot_sync_config_t scfg{};
+        (void)ocelot_sync_config_init(&scfg, sizeof(scfg));
+        scfg.key_bytes = kKbs[data[3] % 3u];
+        const uint32_t smode = (data[3] >> 2u) % 3u;
+        scfg.max_diff  = kDiffChoices[data[4] % 6u];
+        scfg.max_keys  = (smode == 2u) ? 0u : 256u;
+        scfg.mtu_bytes = static_cast<uint32_t>(96u + ((static_cast<uint32_t>(data[5]) * 8096u) / 255u));
+        scfg.flags     = ((data[3] & 0x20u) ? OCELOT_SYNC_FLAG_G24 : 0u) |
+                         ((smode == 1u) ? OCELOT_SYNC_FLAG_BORROW_SORTED : 0u);
+        for (uint32_t i = 0u; i < 16u; ++i) scfg.session_id[i] = data[(6u + i) % size];
+
+        size_t ews = 0u, dws2 = 0u, dmt2 = 0u;
+        const uint32_t nt2 = (data[3] & 0x40u) ? 2u : 1u;
+        if (ocelot_sync_encoder_workspace_bytes(&scfg, &ews) == OCELOT_OK && ews <= sizeof(g_sync_enc_arena) &&
+            ocelot_sync_decoder_workspace_bytes(&scfg, &dws2) == OCELOT_OK && dws2 <= sizeof(g_sync_dec_arena) &&
+            ocelot_sync_decoder_mt_scratch_bytes(&scfg, nt2, &dmt2) == OCELOT_OK && dmt2 <= sizeof(g_sync_mt_scratch)) {
+            ocelot_sync_encoder_t* senc = nullptr;
+            ocelot_sync_decoder_t* sdec = nullptr;
+            if (ocelot_sync_encoder_init(&scfg, g_sync_enc_arena, ews, &senc) == OCELOT_OK &&
+                ocelot_sync_decoder_init(&scfg, g_sync_dec_arena, dws2, &sdec) == OCELOT_OK) {
+                const uint32_t kb = scfg.key_bytes;
+                const uint32_t n_rem = static_cast<uint32_t>(data[6] % 48u);
+                const uint32_t n_loc2 = static_cast<uint32_t>(data[7] % 16u);
+                alignas(64) uint8_t rem_buf[48 * 32]{};
+                alignas(64) uint8_t loc_buf[16 * 32]{};
+                for (uint32_t i = 0u; i < n_rem; ++i) {
+                    const uint64_t v = 0x100000ULL + i * 0x101ULL;
+                    for (uint32_t b = 0u; b < 8u; ++b) rem_buf[i * kb + (kb - 1u - b)] = static_cast<uint8_t>(v >> (b * 8u));
+                }
+                for (uint32_t i = 0u; i < n_loc2; ++i) {
+                    const uint64_t v = 0x100000ULL + i * 0x202ULL;
+                    for (uint32_t b = 0u; b < 8u; ++b) loc_buf[i * kb + (kb - 1u - b)] = static_cast<uint8_t>(v >> (b * 8u));
+                }
+                (void)ocelot_sync_encoder_ingest_batch(senc, rem_buf, n_rem);
+                (void)ocelot_sync_decoder_ingest_local_batch(sdec, loc_buf, n_loc2);
+                uint8_t fbuf[8192];
+                for (uint32_t f = 0u; f < 6u; ++f) {
+                    size_t flen = 0u;
+                    if (ocelot_sync_encoder_emit_frame(senc, fbuf, scfg.mtu_bytes, &flen) != OCELOT_OK) break;
+                    if (((data[f % size] ^ f) & 7u) == 0u && flen > 16u) {
+                        fbuf[16u + (data[(f + 1u) % size] % (flen - 16u))] ^= data[(f + 2u) % size];
+                    }
+                    (void)ocelot_sync_decoder_ingest_frame(sdec, fbuf, flen);
+                    const void* slk2 = (smode == 1u) ? loc_buf : nullptr;
+                    const size_t sln2 = (smode == 1u) ? n_loc2 : 0u;
+                    const ocelot_status_t dst = (nt2 > 1u)
+                        ? ocelot_sync_decoder_decode_mt(sdec, slk2, sln2, nt2, inline_pool, nullptr, g_sync_mt_scratch, dmt2)
+                        : ocelot_sync_decoder_decode(sdec, slk2, sln2);
+                    if (dst != OCELOT_NEED_MORE) break;
+                }
+            }
+        }
     }
     return 0;
 }

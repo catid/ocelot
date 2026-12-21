@@ -151,8 +151,8 @@ int main() {
         CHECK(ocelot_sync_encoder_init(&cfg, ea_s1.ptr, ews, &s1) == OCELOT_OK);
         CHECK(ocelot_sync_encoder_init(&cfg, ea_s2.ptr, ews, &s2) == OCELOT_OK);
         CHECK(ocelot_sync_encoder_ingest_batch(s0, rem_k.data(), 1000u) == OCELOT_OK);
-        CHECK(ocelot_sync_encoder_ingest_batch_mt(s1, rem_k.data() + 1000u * kb, 2000u, 4u, real_thread_pool, nullptr, em_buf.ptr, emt8) == OCELOT_OK);
-        CHECK(ocelot_sync_encoder_ingest_batch(s2, rem_k.data() + 3000u * kb, n_rem - 3000u) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_ingest_batch_mt(s1, rem_k.data() + 1000u * kb, 2048u, 4u, real_thread_pool, nullptr, em_buf.ptr, emt8) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_ingest_batch(s2, rem_k.data() + 3048u * kb, n_rem - 3048u) == OCELOT_OK);
         CHECK(ocelot_sync_encoder_merge_partial(s0, s1) == OCELOT_OK);
         CHECK(ocelot_sync_encoder_merge_partial(s0, s2) == OCELOT_OK);
         for (uint32_t f = 0u; f < 16u; ++f) {
@@ -187,6 +187,23 @@ int main() {
         size_t rn = 0u, ln = 0u;
         CHECK(st == OCELOT_OK);
         CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == d_r && ln == d_l);
+        std::vector<uint8_t> mt_rem(rn * kb), mt_loc(ln * kb);
+        CHECK(ocelot_sync_decoder_extract_diff(dec, mt_rem.data(), rn, mt_loc.data(), ln) == OCELOT_OK);
+
+        /* Verify serial 1T reference decoder produces byte-identical directional diffs! */
+        ocelot_sync_decoder_t* dec_ref = nullptr;
+        AlignedBuf da_ref(dws);
+        CHECK(ocelot_sync_decoder_init(&cfg, da_ref.ptr, dws, &dec_ref) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec_ref, loc_k.data(), n_loc) == OCELOT_OK);
+        ocelot_status_t st_ref = OCELOT_NEED_MORE;
+        for (uint32_t f = 0u; f < 16u && st_ref == OCELOT_NEED_MORE; ++f) {
+            CHECK(ocelot_sync_decoder_ingest_frame(dec_ref, ref_frames[f].data(), ref_frames[f].size()) == OCELOT_OK);
+            st_ref = ocelot_sync_decoder_decode(dec_ref, nullptr, 0u);
+        }
+        CHECK(st_ref == OCELOT_OK);
+        std::vector<uint8_t> ref_rem(rn * kb), ref_loc(ln * kb);
+        CHECK(ocelot_sync_decoder_extract_diff(dec_ref, ref_rem.data(), rn, ref_loc.data(), ln) == OCELOT_OK);
+        CHECK(mt_rem == ref_rem && mt_loc == ref_loc);
     }
 
     /* 2. Concurrent independent sessions across 4 OS threads (0 TLS/static session cross-talk, Blueprint Risk #1) */

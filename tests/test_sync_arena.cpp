@@ -143,6 +143,54 @@ int main() {
         std::free(dmraw);
     }
 
-    std::puts("PASS: test_sync_arena (D8 < 16 MiB @ d=100k, 64B alignment/undersize guards & 0 hot-path heap allocs)");
+    /* O-5 & O-11: Corrupted full SyncLocalKeyIndex terminates boundedly with OCELOT_CORRUPT (zero infinite loops),
+     * and async non-blocking thread_fn fails closed instead of reading popped stack context. */
+    {
+        ocelot_sync_config_t cfg{};
+        CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.key_bytes = 8u;
+        cfg.max_keys  = 16u;
+        cfg.max_diff  = 16u;
+        cfg.mtu_bytes = 512u;
+        size_t dws = 0u;
+        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        void* draw = std::malloc(dws + 128u);
+        CHECK(draw != nullptr);
+        uint8_t* da = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(draw) + 63u) & ~uintptr_t(63u));
+        ocelot_sync_decoder_t* dec = nullptr;
+        CHECK(ocelot_sync_decoder_init(&cfg, da, dws, &dec) == OCELOT_OK);
+        /* Corrupt all owned_index.occupied[] slots to 1u: contains() and insert_batch_transactional() must terminate in <= cap+1 probes */
+        auto* impl = reinterpret_cast<ocelot::SyncDecoder*>(dec);
+        CHECK(impl->owned_index.occupied != nullptr && impl->owned_index.cap_mask > 0u);
+        std::memset(impl->owned_index.occupied, 1, impl->owned_index.cap_mask + 1u);
+        uint8_t probe_k[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        CHECK(!impl->owned_index.contains(probe_k));
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec, probe_k, 1u) == OCELOT_CORRUPT);
+
+        /* Verify broken non-joining thread_fn (runs 0 of 2 workers before returning) fails closed with OCELOT_BAD_STATE */
+        ocelot_sync_config_t ecfg = cfg;
+        ecfg.max_keys = 0u;
+        size_t ews = 0u, emt2 = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&ecfg, &ews) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_mt_scratch_bytes(&ecfg, 2u, &emt2) == OCELOT_OK);
+        void* eraw = std::malloc(ews + 128u);
+        void* emraw = std::malloc(emt2 + 128u);
+        CHECK(eraw && emraw);
+        uint8_t* ea = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(eraw) + 63u) & ~uintptr_t(63u));
+        uint8_t* ema = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(emraw) + 63u) & ~uintptr_t(63u));
+        ocelot_sync_encoder_t* enc = nullptr;
+        CHECK(ocelot_sync_encoder_init(&ecfg, ea, ews, &enc) == OCELOT_OK);
+        auto broken_async_pool = [](void*, uint32_t, ocelot_task_fn_t, void*) {};
+        uint8_t* many_k = static_cast<uint8_t*>(std::calloc(4096u, 8u));
+        CHECK(many_k != nullptr);
+        for (uint32_t i = 0u; i < 4096u; ++i) std::memcpy(many_k + i * 8u, &i, 4u);
+        CHECK(ocelot_sync_encoder_ingest_batch_mt(enc, many_k, 4096u, 2u, broken_async_pool, nullptr, ema, emt2) == OCELOT_BAD_STATE);
+        std::free(many_k);
+        std::free(eraw);
+        std::free(emraw);
+        std::free(draw);
+    }
+
+    std::puts("PASS: test_sync_arena (D8 < 16 MiB @ d=100k, 64B alignment/undersize guards, O-5/O-11 hardening & 0 hot-path heap allocs)");
     return 0;
 }

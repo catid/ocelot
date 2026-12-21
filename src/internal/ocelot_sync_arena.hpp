@@ -153,10 +153,27 @@ bool sync_compute_arena_plan(
     const ::ocelot_sync_config_t& cfg,
     SyncArenaPlan& plan_out) noexcept;
 
-/* Fail-closed synchronous `ocelot_thread_fn_t` parallel-for runner (1..8 workers) */
+/* Fail-closed synchronous `ocelot_thread_fn_t` parallel-for runner (arena-resident launch context, 0 stack UAR!) */
 typedef void (*SyncWorkerBodyFn)(void* body_ctx, uint32_t worker_idx, uint32_t num_workers) noexcept;
 
+static constexpr uint32_t kSyncMaxParWorkers = 64u;
+
+struct alignas(64) SyncParLaunchCtx {
+    SyncWorkerBodyFn body_fn;
+    void*            body_ctx;
+    uint64_t         epoch_seq;
+    uint64_t         active_epoch;
+    uint64_t         claim_mask;
+    uint64_t         done_mask;
+    uint32_t         num_workers;
+    uint32_t         in_flight;
+    uint32_t         bad_call;
+    uint32_t         async_poisoned;
+    uint32_t         worker_status[kSyncMaxParWorkers];
+};
+
 ocelot_status_t sync_run_parallel(
+    SyncParLaunchCtx& lctx,
     uint32_t num_threads,
     ocelot_thread_fn_t thread_fn,
     void* pool_ctx,

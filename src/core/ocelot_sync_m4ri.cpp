@@ -327,7 +327,7 @@ bool sync_m4ri_factor_and_backsub_local(
     if (c_g > 128u) {
         const uint32_t hbase = __atomic_fetch_add(&p2.ng_hi_used_atomic, n_g * 2u, __ATOMIC_RELAXED);
         if (hbase + n_g * 2u > (kSyncNgHiPoolBytes / sizeof(uint64_t))) {
-            record_err(kSyncS2aHardCap);
+            record_err(kSyncS2aNullityCap);
             return false;
         }
         p2.grp_hi_off[g] = static_cast<int32_t>(hbase);
@@ -484,7 +484,7 @@ OCELOT_NOINLINE bool sync_solve_global(SyncDecoder& dec) noexcept {
     if (g_max_tree > 0u) {
         SyncGlobBuildCtx bctx{&dec, gnode_to_row, g_max_tree, geff_leaves, grshift};
         if (dec.active_threads > 1u && g_max_tree >= 2u && dec.active_thread_fn != nullptr) {
-            if (sync_run_parallel(dec.active_threads, dec.active_thread_fn, dec.active_pool_ctx,
+            if (sync_run_parallel(dec.sketch.par_ctx, dec.active_threads, dec.active_thread_fn, dec.active_pool_ctx,
                                   &sync_build_gt_worker, &bctx) != OCELOT_OK) {
                 dec.state = SyncDecState::kFailed;
                 return false;
@@ -560,7 +560,7 @@ OCELOT_NOINLINE bool sync_solve_global(SyncDecoder& dec) noexcept {
     invoke_sync_binary_backsub(dec.sketch.kt, &sys, &sol, &ks);
 
     if (dec.active_threads > 1u && d >= 2048u && dec.active_thread_fn != nullptr) {
-        if (sync_run_parallel(dec.active_threads, dec.active_thread_fn, dec.active_pool_ctx,
+        if (sync_run_parallel(dec.sketch.par_ctx, dec.active_threads, dec.active_thread_fn, dec.active_pool_ctx,
                               &sync_sub_z_worker, &dec) != OCELOT_OK) {
             dec.state = SyncDecState::kFailed;
             return false;

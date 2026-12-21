@@ -168,17 +168,25 @@ static void verify_shared_4lang_kats() {
             cfg.flags = (g24 ? OCELOT_SYNC_FLAG_G24 : 0u) | ((mode == 1u) ? OCELOT_SYNC_FLAG_BORROW_SORTED : 0u);
             const auto sid = parse_hex_blob(cols[8]);
             std::memcpy(cfg.session_id, sid.data(), 16u);
-            const auto raw = parse_hex_blob(cols[10]);
+            const auto raw_frames = split_char(cols[10], ',');
+            CHECK(!raw_frames.empty());
             size_t dws = 0u;
             CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
             AlignedBuf da(dws);
             ocelot_sync_decoder_t* dec = nullptr;
             CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
             if (cols[9] == "ingest") {
+                const auto raw = parse_hex_blob(raw_frames[0]);
                 CHECK(ocelot_sync_decoder_ingest_frame(dec, raw.data(), raw.size()) != OCELOT_OK);
             } else {
-                CHECK(ocelot_sync_decoder_ingest_frame(dec, raw.data(), raw.size()) == OCELOT_OK);
-                CHECK(ocelot_sync_decoder_decode(dec, nullptr, 0u) != OCELOT_OK);
+                ocelot_status_t final_st = OCELOT_NEED_MORE;
+                for (size_t fi = 0u; fi < raw_frames.size(); ++fi) {
+                    const auto raw = parse_hex_blob(raw_frames[fi]);
+                    CHECK(ocelot_sync_decoder_ingest_frame(dec, raw.data(), raw.size()) == OCELOT_OK);
+                    final_st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
+                    if (final_st != OCELOT_NEED_MORE) break;
+                }
+                CHECK(final_st != OCELOT_OK);
             }
             ++neg_dec_cnt;
         }

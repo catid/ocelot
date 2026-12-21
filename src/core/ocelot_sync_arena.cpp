@@ -189,7 +189,7 @@ void sync_bind_encoder_arena(SyncEncoder& enc) noexcept {
     enc.last_emitted_bytes  = 0u;
 }
 
-void sync_bind_decoder_arena(SyncDecoder& dec) noexcept {
+bool sync_bind_decoder_arena(SyncDecoder& dec, uint64_t sk0, uint64_t sk1) noexcept {
     const SyncArenaPlan& p = dec.sketch.plan;
     uint8_t* const base    = dec.workspace_base;
     uint8_t* const l_base  = base + kSyncHeaderArenaBytes;
@@ -210,15 +210,11 @@ void sync_bind_decoder_arena(SyncDecoder& dec) noexcept {
     bind_sketch_f_overlay(dec.sketch, l_base, ov_base, w0_base);
 
     if (p.idx_cap > 0u) {
-        uint64_t sk0 = 0ULL, sk1 = 0ULL;
-        if (!ocelot_next_local_hash_salt(sk0, sk1, nullptr)) {
-            sk0 = sync_core_load_le64(dec.sketch.prp.session_tag + 0u) ^ 0x6A09E667F3BCC908ULL;
-            sk1 = sync_core_load_le64(dec.sketch.prp.session_tag + 8u) ^ 0xBB67AE8584CAA73BULL;
-        }
         dec.owned_index.init(ix_base, ix_base + p.idx_occ, p.idx_cap, dec.cfg.key_bytes, dec.cfg.max_keys, sk0, sk1);
     } else {
         dec.owned_index.init(nullptr, nullptr, 0u, dec.cfg.key_bytes, dec.cfg.max_keys, 0ULL, 0ULL);
     }
+    dec.session_rollbacks_used = 0u;
 
     dec.state                = SyncDecState::kLocalBuilding;
     dec.expected_seq         = 0u;
@@ -257,6 +253,7 @@ void sync_bind_decoder_arena(SyncDecoder& dec) noexcept {
     dec.verified_local_keys  = nullptr;
     dec.verified_remote_count= 0u;
     dec.verified_local_count = 0u;
+    return true;
 }
 
 void sync_bind_plane1_overlay(SyncDecoder& dec) noexcept {
@@ -337,62 +334,181 @@ void SyncLocalKeyIndex::clear() noexcept {
     }
 }
 
+namespace {
+
+static inline uint64_t sync_rotl64(uint64_t x, unsigned b) noexcept {
+    return (x << b) | (x >> (64u - b));
+}
+
+static inline void sync_sipround(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
+    v0 += v1; v1 = sync_rotl64(v1, 13u); v1 ^= v0; v0 = sync_rotl64(v0, 32u);
+    v2 += v3; v3 = sync_rotl64(v3, 16u); v3 ^= v2;
+    v0 += v3; v3 = sync_rotl64(v3, 21u); v3 ^= v0;
+    v2 += v1; v1 = sync_rotl64(v1, 17u); v1 ^= v2; v2 = sync_rotl64(v2, 32u);
+}
+
+} // namespace
+
+/* Keyed SipHash-1-3 over 8/16/32 B keys (O-5 hardening matching ArenaKeySet) */
 uint64_t SyncLocalKeyIndex::hash_key(const uint8_t* kptr) const noexcept {
-    uint64_t h = salt_k0;
-    if (key_bytes == 8u) {
-        h ^= sync_core_load_le64(kptr);
-        return sync_core_mix64(h ^ salt_k1, kSyncMixA, kSyncMixB);
-    }
+    uint64_t v0 = salt_k0 ^ 0x736f6d6570736575ULL;
+    uint64_t v1 = salt_k1 ^ 0x646f72616e646f6dULL;
+    uint64_t v2 = salt_k0 ^ 0x6c7967656e657261ULL;
+    uint64_t v3 = salt_k1 ^ 0x7465646279746573ULL;
+
     for (uint32_t off = 0u; off < key_bytes; off += 8u) {
-        h = sync_core_mix64(h ^ sync_core_load_le64(kptr + off), kSyncMixA, kSyncMixB);
+        const uint64_t m = sync_core_load_le64(kptr + off);
+        v3 ^= m;
+        sync_sipround(v0, v1, v2, v3);
+        v0 ^= m;
     }
-    return sync_core_mix64(h ^ salt_k1, kSyncMixB, kSyncMixA);
+    const uint64_t b = static_cast<uint64_t>(key_bytes) << 56u;
+    v3 ^= b;
+    sync_sipround(v0, v1, v2, v3);
+    v0 ^= b;
+    v2 ^= 0xFFULL;
+    sync_sipround(v0, v1, v2, v3);
+    sync_sipround(v0, v1, v2, v3);
+    sync_sipround(v0, v1, v2, v3);
+    return v0 ^ v1 ^ v2 ^ v3;
 }
 
 bool SyncLocalKeyIndex::contains(const uint8_t* kptr) const noexcept {
     if (!occupied || cap_mask == 0u) return false;
-    size_t slot = static_cast<size_t>(hash_key(kptr)) & cap_mask;
-    for (;;) {
+    const size_t kb        = key_bytes;
+    const size_t max_steps = cap_mask + 1u;
+    size_t slot            = static_cast<size_t>(hash_key(kptr)) & cap_mask;
+    for (size_t step = 0u; step < max_steps; ++step) {
         const uint8_t st = occupied[slot];
         if (st == 0u) return false;
-        if (memcmp(keys + slot * key_bytes, kptr, key_bytes) == 0) return true;
+        if (memcmp(keys + slot * kb, kptr, kb) == 0) return true;
         slot = (slot + 1u) & cap_mask;
     }
+    return false;
+}
+
+/* Re-salt & in-place cycle-chase reindex of committed (`occupied == 1`) keys when probe cap is hit! */
+bool SyncLocalKeyIndex::resalt_and_reindex() noexcept {
+    if (!occupied || cap_mask == 0u) return false;
+    const size_t cap = cap_mask + 1u;
+    const size_t kb  = key_bytes;
+    uint8_t tmp_k[32];
+    uint8_t cur_k[32];
+
+    for (uint32_t attempt = 0u; attempt < kMaxResaltAttempts; ++attempt) {
+        uint64_t nk0 = 0ULL, nk1 = 0ULL;
+        if (!ocelot_next_local_hash_salt(nk0, nk1, nullptr)) {
+            return false;
+        }
+        salt_k0 = nk0;
+        salt_k1 = nk1;
+
+        /* Mark all committed entries (`1u`) as pending re-placement (`3u`) */
+        for (size_t s = 0u; s < cap; ++s) {
+            if (occupied[s] == 1u) occupied[s] = 3u;
+        }
+
+        size_t max_probe_seen = 0u;
+        bool corrupt_full = false;
+        for (size_t s = 0u; s < cap && !corrupt_full; ++s) {
+            if (occupied[s] != 3u) continue;
+            memcpy(cur_k, keys + s * kb, kb);
+            occupied[s] = 0u;
+            for (;;) {
+                size_t dst = static_cast<size_t>(hash_key(cur_k)) & cap_mask;
+                size_t probes = 0u;
+                bool placed = false;
+                for (; probes < cap; ++probes) {
+                    const uint8_t dst_st = occupied[dst];
+                    if (dst_st == 0u) {
+                        occupied[dst] = 1u;
+                        memcpy(keys + dst * kb, cur_k, kb);
+                        if (probes > max_probe_seen) max_probe_seen = probes;
+                        placed = true;
+                        break;
+                    }
+                    if (dst_st == 3u) {
+                        /* Evict pending entry `3u` and place `cur_k` immediately */
+                        memcpy(tmp_k, keys + dst * kb, kb);
+                        occupied[dst] = 1u;
+                        memcpy(keys + dst * kb, cur_k, kb);
+                        memcpy(cur_k, tmp_k, kb);
+                        if (probes > max_probe_seen) max_probe_seen = probes;
+                        placed = false;
+                        break;
+                    }
+                    dst = (dst + 1u) & cap_mask;
+                }
+                if (probes >= cap) {
+                    corrupt_full = true;
+                    break;
+                }
+                if (placed) break;
+            }
+        }
+        if (corrupt_full) return false;
+        if (max_probe_seen < kMaxProbeLimit) return true;
+    }
+    /* Table remains valid with `occupied in {0, 1}` even after max resalt attempts */
+    return true;
 }
 
 ocelot_status_t SyncLocalKeyIndex::insert_batch_transactional(
     const uint8_t* batch_keys, size_t count, size_t cur_total) noexcept
 {
-    if (count > max_keys || cur_total > max_keys - count) return OCELOT_CAPACITY;
+    if (count > static_cast<size_t>(max_keys) || cur_total > static_cast<size_t>(max_keys) - count) {
+        return OCELOT_CAPACITY;
+    }
     if (count == 0u || !occupied) return OCELOT_OK;
+    if (cap_mask == 0u) return OCELOT_CORRUPT;
 
-    const size_t kb = key_bytes;
+    const size_t kb        = key_bytes;
+    const size_t max_steps = cap_mask + 1u;
+    bool need_resalt       = false;
+
+    auto rollback_prefix = [&](size_t done_cnt) noexcept -> bool {
+        bool ok = true;
+        for (size_t r = 0u; r < done_cnt; ++r) {
+            const uint8_t* const rk = batch_keys + r * kb;
+            size_t rslot = static_cast<size_t>(hash_key(rk)) & cap_mask;
+            bool found = false;
+            for (size_t step = 0u; step < max_steps; ++step) {
+                const uint8_t rst = occupied[rslot];
+                if (rst == 0u) break;
+                if (rst == 2u && memcmp(keys + rslot * kb, rk, kb) == 0) {
+                    occupied[rslot] = 0u;
+                    found = true;
+                    break;
+                }
+                rslot = (rslot + 1u) & cap_mask;
+            }
+            if (!found) ok = false;
+        }
+        return ok;
+    };
+
     for (size_t i = 0u; i < count; ++i) {
         const uint8_t* const kptr = batch_keys + i * kb;
-        size_t slot = static_cast<size_t>(hash_key(kptr)) & cap_mask;
-        for (;;) {
+        size_t slot  = static_cast<size_t>(hash_key(kptr)) & cap_mask;
+        bool placed  = false;
+        for (size_t step = 0u; step < max_steps; ++step) {
             const uint8_t st = occupied[slot];
             if (st == 0u) {
                 occupied[slot] = 2u; /* tentative */
                 memcpy(keys + slot * kb, kptr, kb);
+                if (step >= kMaxProbeLimit) need_resalt = true;
+                placed = true;
                 break;
             }
             if (memcmp(keys + slot * kb, kptr, kb) == 0) {
-                /* Duplicate detected: roll back all `0 .. i - 1` tentative slots cleanly! */
-                for (size_t r = 0u; r < i; ++r) {
-                    const uint8_t* const rk = batch_keys + r * kb;
-                    size_t rslot = static_cast<size_t>(hash_key(rk)) & cap_mask;
-                    for (;;) {
-                        if (occupied[rslot] == 2u && memcmp(keys + rslot * kb, rk, kb) == 0) {
-                            occupied[rslot] = 0u;
-                            break;
-                        }
-                        rslot = (rslot + 1u) & cap_mask;
-                    }
-                }
+                if (!rollback_prefix(i)) return OCELOT_CORRUPT;
                 return OCELOT_DUPLICATE_KEY;
             }
             slot = (slot + 1u) & cap_mask;
+        }
+        if (!placed) {
+            (void)rollback_prefix(i);
+            return OCELOT_CORRUPT;
         }
     }
 
@@ -400,46 +516,58 @@ ocelot_status_t SyncLocalKeyIndex::insert_batch_transactional(
     for (size_t i = 0u; i < count; ++i) {
         const uint8_t* const kptr = batch_keys + i * kb;
         size_t slot = static_cast<size_t>(hash_key(kptr)) & cap_mask;
-        for (;;) {
-            if (occupied[slot] == 2u && memcmp(keys + slot * kb, kptr, kb) == 0) {
+        bool committed = false;
+        for (size_t step = 0u; step < max_steps; ++step) {
+            const uint8_t st = occupied[slot];
+            if (st == 0u) break;
+            if (st == 2u && memcmp(keys + slot * kb, kptr, kb) == 0) {
                 occupied[slot] = 1u;
+                committed = true;
                 break;
             }
             slot = (slot + 1u) & cap_mask;
         }
+        if (!committed) return OCELOT_CORRUPT;
+    }
+
+    if (need_resalt) {
+        if (!resalt_and_reindex()) return OCELOT_CORRUPT;
     }
     return OCELOT_OK;
 }
 
 /* ==========================================================================
- * Fail-Closed Synchronous `ocelot_thread_fn_t` Parallel-For Runner
+ * Fail-Closed Synchronous `ocelot_thread_fn_t` Parallel-For Runner (O-11)
  * ========================================================================== */
 
 namespace {
 
-struct SyncParLaunchCtx {
-    SyncWorkerBodyFn body_fn;
-    void*            body_ctx;
-    uint32_t         num_workers;
-    uint32_t         claim_mask;
-    uint32_t         done_mask;
-    uint32_t         bad_call;
-    uint32_t         worker_status[OCELOT_SYNC_MAX_THREADS];
-};
-
 extern "C" void ocelot_sync_par_trampoline_c(void* raw_ctx, uint32_t worker_idx, uint32_t thread_count);
 extern "C" void ocelot_sync_par_trampoline_c(void* raw_ctx, uint32_t worker_idx, uint32_t thread_count) {
     SyncParLaunchCtx* const ctx = static_cast<SyncParLaunchCtx*>(raw_ctx);
-    if (!ctx || worker_idx >= ctx->num_workers || thread_count != ctx->num_workers) {
-        if (ctx) __atomic_store_n(&ctx->bad_call, 1u, __ATOMIC_RELEASE);
+    if (!ctx) return;
+
+    __atomic_fetch_add(&ctx->in_flight, 1u, __ATOMIC_ACQ_REL);
+    const uint64_t cur_ep = __atomic_load_n(&ctx->active_epoch, __ATOMIC_ACQUIRE);
+    if (cur_ep == 0ULL || cur_ep != ctx->epoch_seq) {
+        /* Asynchronous caller `thread_fn` already returned: never dereference `body_ctx`! */
+        __atomic_store_n(&ctx->bad_call, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctx->async_poisoned, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&ctx->in_flight, 1u, __ATOMIC_ACQ_REL);
         return;
     }
-    const uint32_t bit = 1u << worker_idx;
-    const uint32_t prev = __atomic_fetch_or(&ctx->claim_mask, bit, __ATOMIC_ACQ_REL);
-    if ((prev & bit) != 0u) {
+    if (worker_idx >= ctx->num_workers || thread_count != ctx->num_workers || worker_idx >= kSyncMaxParWorkers) {
+        __atomic_store_n(&ctx->bad_call, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&ctx->in_flight, 1u, __ATOMIC_ACQ_REL);
+        return;
+    }
+    const uint64_t bit  = uint64_t{1} << worker_idx;
+    const uint64_t prev = __atomic_fetch_or(&ctx->claim_mask, bit, __ATOMIC_ACQ_REL);
+    if ((prev & bit) != 0ULL) {
         /* Duplicate worker index claim: reject before touching worker scratch! */
         __atomic_store_n(&ctx->worker_status[worker_idx], 2u, __ATOMIC_RELEASE);
         __atomic_store_n(&ctx->bad_call, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&ctx->in_flight, 1u, __ATOMIC_ACQ_REL);
         return;
     }
     ctx->body_fn(ctx->body_ctx, worker_idx, ctx->num_workers);
@@ -447,19 +575,25 @@ extern "C" void ocelot_sync_par_trampoline_c(void* raw_ctx, uint32_t worker_idx,
     (void)__atomic_compare_exchange_n(
         &ctx->worker_status[worker_idx], &exp_zero, 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     __atomic_fetch_or(&ctx->done_mask, bit, __ATOMIC_RELEASE);
+    __atomic_fetch_sub(&ctx->in_flight, 1u, __ATOMIC_ACQ_REL);
 }
 
 } // namespace
 
 ocelot_status_t sync_run_parallel(
+    SyncParLaunchCtx& lctx,
     uint32_t num_threads,
     ocelot_thread_fn_t thread_fn,
     void* pool_ctx,
     SyncWorkerBodyFn body_fn,
     void* body_ctx) noexcept
 {
-    if (num_threads == 0u || num_threads > OCELOT_SYNC_MAX_THREADS) {
+    if (num_threads == 0u || num_threads > OCELOT_SYNC_MAX_THREADS || num_threads > kSyncMaxParWorkers) {
         return OCELOT_INVALID_INPUT;
+    }
+    if (__atomic_load_n(&lctx.async_poisoned, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&lctx.in_flight, __ATOMIC_ACQUIRE) != 0u) {
+        return OCELOT_BAD_STATE;
     }
     if (num_threads == 1u) {
         body_fn(body_ctx, 0u, 1u);
@@ -467,20 +601,41 @@ ocelot_status_t sync_run_parallel(
     }
     if (!thread_fn) return OCELOT_INVALID_INPUT;
 
-    SyncParLaunchCtx lctx{};
+    uint64_t next_ep = lctx.epoch_seq + 1ULL;
+    if (next_ep == 0ULL) next_ep = 1ULL;
+    lctx.epoch_seq   = next_ep;
     lctx.body_fn     = body_fn;
     lctx.body_ctx    = body_ctx;
     lctx.num_workers = num_threads;
-    lctx.claim_mask  = 0u;
-    lctx.done_mask   = 0u;
+    lctx.claim_mask  = 0ULL;
+    lctx.done_mask   = 0ULL;
     lctx.bad_call    = 0u;
+    for (uint32_t w = 0u; w < num_threads; ++w) {
+        lctx.worker_status[w] = 0u;
+    }
+    __atomic_store_n(&lctx.active_epoch, next_ep, __ATOMIC_RELEASE);
 
     thread_fn(pool_ctx, num_threads, &ocelot_sync_par_trampoline_c, &lctx);
 
-    const uint32_t exp_mask = (1u << num_threads) - 1u;
+    /* Seal active_epoch before unwinding stack `body_ctx`; if a buggy async `thread_fn`
+     * returned while an admitted worker is still mid-flight, poison and drain `in_flight`! */
+    __atomic_store_n(&lctx.active_epoch, 0ULL, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&lctx.in_flight, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&lctx.async_poisoned, 1u, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&lctx.in_flight, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        }
+        return OCELOT_BAD_STATE;
+    }
+
+    const uint64_t exp_mask = (num_threads == 64u) ? ~uint64_t{0} : ((uint64_t{1} << num_threads) - 1ULL);
     const uint32_t bad      = __atomic_load_n(&lctx.bad_call, __ATOMIC_ACQUIRE);
-    const uint32_t claimed  = __atomic_load_n(&lctx.claim_mask, __ATOMIC_ACQUIRE);
-    const uint32_t done     = __atomic_load_n(&lctx.done_mask, __ATOMIC_ACQUIRE);
+    const uint64_t claimed  = __atomic_load_n(&lctx.claim_mask, __ATOMIC_ACQUIRE);
+    const uint64_t done     = __atomic_load_n(&lctx.done_mask, __ATOMIC_ACQUIRE);
     if (bad != 0u || claimed != exp_mask || done != exp_mask) {
         return OCELOT_BAD_STATE;
     }

@@ -784,6 +784,7 @@ struct alignas(64) ocelot_stream_decoder_t {
     bool                              reconciled;
     bool                              capacity_exceeded;
     bool                              gate_awake;
+    bool                              stateful_pinsketch_tried;
     uint32_t                          gate_adj_cursor;
     uint32_t                          gate_threshold_x100;
     uint64_t                          local_keys_ingested;
