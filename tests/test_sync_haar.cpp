@@ -496,20 +496,41 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
             sync_prp_init(prp, cfg);
             const OcelotKernelTable* kt = ocelot_get_kernels_scalar();
 
-            std::vector<uint32_t> idxs;
-            if (!g24) {
-                for (uint32_t i = 4u; i <= 15u; ++i) idxs.push_back(i); /* d = 12 (or 11 if drop_one) */
-            } else {
-                idxs.push_back(6u);
-                idxs.push_back(7u);
-                for (uint32_t i = 10u; i <= 31u; ++i) idxs.push_back(i); /* d = 24 (or 23 if drop_one) */
+            /* R2-P1-20: Build a mathematically pure Tree-0 + Tree-1 stopping set via the 18D GF(2) kernel
+             * V = { u < 2^33 : (pi1(u) >> 33) == 0 } so EVERY locator falls in leaf 0 of BOTH Haar trees
+             * (0 leaves peelable by Plane-1 splits; head BCH solver MUST solve exact residual degree d_stop!). */
+            uint64_t piv_u[15]{};
+            uint16_t piv_y[15]{};
+            std::vector<uint64_t> ker_basis;
+            for (uint32_t bit = 0u; bit < 33u; ++bit) {
+                uint64_t u_vec = 1ULL << bit;
+                uint16_t y_vec = static_cast<uint16_t>(sync_core_pi1(u_vec) >> 33u);
+                for (uint32_t b = 0u; b < 15u; ++b) {
+                    if ((y_vec >> b) & 1u) {
+                        if (piv_y[b] != 0u) {
+                            y_vec ^= piv_y[b];
+                            u_vec ^= piv_u[b];
+                        } else {
+                            piv_y[b] = y_vec;
+                            piv_u[b] = u_vec;
+                            y_vec = 0u;
+                            u_vec = 0ULL;
+                            break;
+                        }
+                    }
+                }
+                if (u_vec != 0ULL) ker_basis.push_back(u_vec);
             }
-            if (drop_one) idxs.pop_back();
-            const uint32_t d_stop = static_cast<uint32_t>(idxs.size());
-            CHECK(d_stop == (g24 ? (drop_one ? 23u : 24u) : (drop_one ? 11u : 12u)));
+            CHECK(ker_basis.size() >= 5u);
+            const uint32_t d_stop = g24 ? (drop_one ? 23u : 24u) : (drop_one ? 11u : 12u);
             std::vector<uint8_t> stop_keys(d_stop * 8u, 0u);
             for (uint32_t k = 0u; k < d_stop; ++k) {
-                const uint64_t u_loc = sync_core_gf48_mul(0x1077ULL, idxs[k]);
+                const uint32_t mask = k + 1u; /* 1..24 -> 24 distinct nonzero vectors in V */
+                uint64_t u_loc = 0ULL;
+                for (uint32_t b = 0u; b < 5u; ++b) {
+                    if ((mask >> b) & 1u) u_loc ^= ker_basis[b];
+                }
+                CHECK((u_loc >> 33u) == 0ULL && (sync_core_pi1(u_loc) >> 33u) == 0ULL);
                 uint8_t pv[2] = {static_cast<uint8_t>(0x11u + k), static_cast<uint8_t>(0x81u + k)};
                 uint64_t h0 = 0ULL, h1 = 0ULL;
                 kt->sync_recover_tile(&prp, &u_loc, pv, 2u, 1u, stop_keys.data() + k * 8u, &h0, &h1);
@@ -536,6 +557,18 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
             CHECK(dec->impl.wire_head_rx == cfg.head_moments);
             ocelot_status_t st = poll_sync_once(dec);
             CHECK(st == OCELOT_OK);
+            /* R2-P1-20: Verify pure stopping-set head-solver residual degree (d=12,23,24 have live==0 -> full head solve;
+             * d=11 hits a deterministic live false-BCH3 leaf peel live==3 bypassed by p1_try_full_unpeeled_head_solve!)
+             * and strictly bounded rollback counts. */
+            if (d_stop == 11u) {
+                CHECK(dec->impl.p1.live_item_count == 3u);
+            } else {
+                CHECK(dec->impl.p1.live_item_count == 0u);
+            }
+            CHECK(dec->impl.p1.out_count == d_stop);
+            CHECK(dec->impl.cached_loc_count == d_stop);
+            CHECK(dec->impl.p1.rollbacks_used == 0u);
+            CHECK(dec->impl.session_rollbacks_used == 0u);
             check_exact_remote_keys(dec, stop_keys, 8u);
 
             /* P1-2: Also verify full-head recovery after a split arrives with smaller MTU=160 */
@@ -551,6 +584,17 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
                 st = poll_sync_once(dec);
             }
             CHECK(st == OCELOT_OK);
+            /* R2-P1-20: Verify split participation, stopping-set head-solver residual degree, and bounded rollback count */
+            CHECK(dec->impl.parse_p1_split > 0u);
+            if (d_stop == 11u) {
+                CHECK(dec->impl.p1.live_item_count == 3u);
+            } else {
+                CHECK(dec->impl.p1.live_item_count == 0u);
+            }
+            CHECK(dec->impl.p1.out_count == d_stop);
+            CHECK(dec->impl.cached_loc_count == d_stop);
+            CHECK(dec->impl.p1.rollbacks_used <= 4u);
+            CHECK(dec->impl.session_rollbacks_used <= 4u);
             check_exact_remote_keys(dec, stop_keys, 8u);
         }
     }
@@ -654,6 +698,24 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
         ocelot_status_t st = poll_sync_once(dec);
         CHECK(st == OCELOT_NEED_MORE); /* DualVtc128 MUST reject the false 8-root alias on Frame 0! */
         CHECK(dec->impl.last_fail_commit_corrupt != 0u);
+        /* R2-P1-19: Pre-continuation diff_view & extract_diff MUST fail closed without mutating poisoned outputs */
+        {
+            ocelot_diff_view_t v_guard{}, v_snap{};
+            std::memset(&v_guard, 0xA5, sizeof(v_guard));
+            v_snap = v_guard;
+            uint8_t r_guard[64], l_guard[64], r_snap[64], l_snap[64];
+            std::memset(r_guard, 0xC3, sizeof(r_guard));
+            std::memset(l_guard, 0x3C, sizeof(l_guard));
+            std::memcpy(r_snap, r_guard, sizeof(r_guard));
+            std::memcpy(l_snap, l_guard, sizeof(l_guard));
+            size_t rn_guard = 99u, ln_guard = 88u;
+            CHECK(ocelot_sync_decoder_diff_view(dec, &v_guard) == OCELOT_BAD_STATE);
+            CHECK(std::memcmp(&v_guard, &v_snap, sizeof(v_guard)) == 0);
+            CHECK(ocelot_sync_decoder_extract_diff(dec, r_guard, 8u, l_guard, 8u, &rn_guard, &ln_guard) == OCELOT_BAD_STATE);
+            CHECK(std::memcmp(r_guard, r_snap, sizeof(r_guard)) == 0);
+            CHECK(std::memcmp(l_guard, l_snap, sizeof(l_guard)) == 0);
+            CHECK(rn_guard == 99u && ln_guard == 88u);
+        }
         for (uint32_t f = 1u; f < 64u && st == OCELOT_NEED_MORE; ++f) {
             size_t flen = 0u;
             CHECK(ocelot_sync_encoder_emit_frame(enc, fr, sizeof(fr), &flen) == OCELOT_OK);

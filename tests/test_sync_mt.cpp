@@ -8,6 +8,8 @@
 #include "internal/ocelot_sync_internal.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,17 +36,29 @@ struct AlignedBuf {
     ~AlignedBuf() { std::free(raw); }
 };
 
-static void real_thread_pool(void* /*ctx*/, uint32_t num_threads, ocelot_task_fn_t task_fn, void* task_ctx) {
+struct MtPoolTrace {
+    std::atomic<uint32_t> worker_mask{0u};
+    std::atomic<uint32_t> dispatches{0u};
+};
+
+static void real_thread_pool(void* ctx, uint32_t num_threads, ocelot_task_fn_t task_fn, void* task_ctx) {
+    MtPoolTrace* trace = static_cast<MtPoolTrace*>(ctx);
+    if (trace) trace->dispatches.fetch_add(1u, std::memory_order_relaxed);
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
     for (uint32_t t = 0u; t < num_threads; ++t) {
+        if (trace && t < 32u) trace->worker_mask.fetch_or(1u << t, std::memory_order_relaxed);
         task_fn(task_ctx, t, num_threads);
     }
 #else
     std::vector<std::thread> workers;
     workers.reserve(num_threads);
     for (uint32_t t = 1u; t < num_threads; ++t) {
-        workers.emplace_back([=]() { task_fn(task_ctx, t, num_threads); });
+        workers.emplace_back([=]() {
+            if (trace && t < 32u) trace->worker_mask.fetch_or(1u << t, std::memory_order_relaxed);
+            task_fn(task_ctx, t, num_threads);
+        });
     }
+    if (trace) trace->worker_mask.fetch_or(1u, std::memory_order_relaxed);
     task_fn(task_ctx, 0u, num_threads);
     for (auto& w : workers) w.join();
 #endif
@@ -335,9 +349,10 @@ int main() {
             for (uint32_t t = 0u; t + 1u < nt; ++t) fn(tctx, t, nt);
         };
 
-        /* P1-25e: Use real OS-thread pool (not sequential stub) for 18k 8T 32-shard OWNED_INDEX test */
-        const ocelot_exec_t enc_ex8  = {8u, real_thread_pool, nullptr, esc.ptr, ep.encoder_scratch_bytes};
-        const ocelot_exec_t dec_ex8  = {8u, real_thread_pool, nullptr, dsc.ptr, dp.decoder_scratch_bytes};
+        /* P1-25e + R2-P1-21: Record real worker participation mask and shard coverage on 18k 8T OWNED_INDEX test */
+        MtPoolTrace enc_trace{}, dec_trace{};
+        const ocelot_exec_t enc_ex8  = {8u, real_thread_pool, &enc_trace, esc.ptr, ep.encoder_scratch_bytes};
+        const ocelot_exec_t dec_ex8  = {8u, real_thread_pool, &dec_trace, dsc.ptr, dp.decoder_scratch_bytes};
         const ocelot_exec_t skip_ex8 = {8u, skip_last_pool, nullptr, dsc.ptr, dp.decoder_scratch_bytes};
 
         ocelot_sync_encoder_t* enc = nullptr;
@@ -393,7 +408,43 @@ int main() {
         CHECK(ocelot_sync_decoder_extract_diff(dec1, r1.data(), 150u, l1.data(), 100u, &rn1, &ln1) == OCELOT_OK);
         CHECK(ocelot_sync_decoder_extract_diff(dec8, r8.data(), 150u, l8.data(), 100u, &rn8, &ln8) == OCELOT_OK);
         CHECK(rn1 == 150u && ln1 == 100u && rn8 == 150u && ln8 == 100u);
-        CHECK(r1 == r8 && l1 == l8);
+        /* R2-P1-21: Verify all 8 workers participated in both encoder & decoder MT dispatches and all 32 shards populated */
+        CHECK(enc_trace.dispatches.load(std::memory_order_relaxed) > 0u);
+        CHECK(dec_trace.dispatches.load(std::memory_order_relaxed) > 0u);
+        CHECK(enc_trace.worker_mask.load(std::memory_order_relaxed) == ((1u << 8u) - 1u));
+        CHECK(dec_trace.worker_mask.load(std::memory_order_relaxed) == ((1u << 8u) - 1u));
+        {
+            const SyncLocalKeyIndex& idx = dec8->impl.owned_index;
+            CHECK(idx.cap_mask >= SyncLocalKeyIndex::kShardedMaskMin);
+            const size_t shard_len = (idx.cap_mask >> 5u) + 1u;
+            uint32_t nonempty_shards = 0u;
+            for (uint32_t sh = 0u; sh < 32u; ++sh) {
+                const size_t base = static_cast<size_t>(sh) * shard_len;
+                bool any_occ = false;
+                for (size_t j = 0u; j < shard_len; ++j) {
+                    if (idx.occupied[base + j] != 0u) { any_occ = true; break; }
+                }
+                if (any_occ) ++nonempty_shards;
+            }
+            CHECK(nonempty_shards == 32u);
+        }
+        /* R2-P2-12: Compare BOTH 1T and 8T diffs against independently sorted ground-truth expected keys */
+        {
+            std::vector<std::array<uint8_t, 16>> exp_r(150u), exp_l(100u);
+            for (uint32_t i = 0u; i < 150u; ++i) {
+                std::memcpy(exp_r[i].data(), rem_keys.data() + static_cast<size_t>(17900u + i) * 16u, 16u);
+            }
+            for (uint32_t i = 0u; i < 100u; ++i) {
+                std::memcpy(exp_l[i].data(), loc_keys.data() + static_cast<size_t>(17900u + i) * 16u, 16u);
+            }
+            std::sort(exp_r.begin(), exp_r.end());
+            std::sort(exp_l.begin(), exp_l.end());
+            std::vector<uint8_t> want_r(150u * 16u), want_l(100u * 16u);
+            for (uint32_t i = 0u; i < 150u; ++i) std::memcpy(want_r.data() + static_cast<size_t>(i) * 16u, exp_r[i].data(), 16u);
+            for (uint32_t i = 0u; i < 100u; ++i) std::memcpy(want_l.data() + static_cast<size_t>(i) * 16u, exp_l[i].data(), 16u);
+            CHECK(r1 == want_r && l1 == want_l);
+            CHECK(r8 == want_r && l8 == want_l);
+        }
     }
 
     /* 4. P1-1 regression: serial multi-batch OWNED_INDEX ingestion must reach exact max_keys (64/64) without double-counting */

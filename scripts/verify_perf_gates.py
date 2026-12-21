@@ -3783,13 +3783,47 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
             prp_body,
         ):
             errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing exact `(cfg.head_moments == 24u) ? 24u : 12u` G24 selection polarity")
-        if prp_body is None or not re.search(
-            r"\bprp\.stateless\s*=\s*\(\s*[A-Za-z0-9_.>]*orientation\s*==\s*(?:static_cast<\s*uint8_t\s*>\s*\(\s*)?OCELOT_ORIENT_MOD4\s*\)?\s*\)\s*\?\s*1u?\s*:\s*0u?\b",
-            prp_body,
-        ):
-            errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing exact `prp.stateless = (cfg.orientation == OCELOT_ORIENT_MOD4) ? 1u : 0u` orientation polarity")
+        stateless_writes = re.findall(
+            r"\bprp\.stateless\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)",
+            prp_body or "",
+        )
+        canonical_stateless = re.search(
+            r"\bprp\.stateless\s*=\s*\(\s*[A-Za-z0-9_.>]*orientation\s*==\s*(?:static_cast<\s*uint8_t\s*>\s*\(\s*)?OCELOT_ORIENT_MOD4\s*\)?\s*\)\s*\?\s*1u?\s*:\s*0u?\s*;",
+            prp_body or "",
+        )
+        if prp_body is None or canonical_stateless is None or len(stateless_writes) != 1:
+            errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing unique canonical `prp.stateless = (cfg.orientation == OCELOT_ORIENT_MOD4) ? 1u : 0u;` orientation polarity (found {len(stateless_writes)} writes)")
     else:
         errs.append("S7-SYNC: missing ocelot_sync_prp.cpp for head-size & orientation check")
+
+    # R2-P1-15: Verify selected kernel getter return-value propagation in ocelot_dispatch.cpp
+    # (reject discarded `(void)ocelot_get_*()` or returning scalar instead of resolved SIMD table).
+    if fs.exists("src/core/ocelot_dispatch.cpp"):
+        disp_clean = strip_comments_and_strings(fs.read_text("src/core/ocelot_dispatch.cpp"))
+        all_getters = [g for _ktu, g in EXPECTED_9_KERNEL_TUS] + [g for _ktu, g in EXPECTED_SYNC_HELPER_TUS]
+        for g in all_getters:
+            # Forbid void-cast or discarded statement calls like `(void)getter();` or `; getter();`
+            if re.search(rf"\(\s*void\s*\)\s*{re.escape(g)}\s*\(", disp_clean):
+                errs.append(f"S5-ASM: src/core/ocelot_dispatch.cpp discards return value of '{g}()' via (void) cast")
+            for m in re.finditer(rf"\b{re.escape(g)}\s*\(\s*\)", disp_clean):
+                prefix = disp_clean[max(0, m.start() - 48):m.start()].strip()
+                suffix = disp_clean[m.end():m.end() + 24].strip()
+                # Skip C++ forward declarations (`const OcelotKernelTable* getter() noexcept;`)
+                if prefix.endswith("*") or suffix.startswith("noexcept"):
+                    continue
+                # Must propagate into return, ternary `:`/`?`, or assignment `=`
+                if not re.search(r"(?:\breturn|[=?:])\s*$", prefix):
+                    errs.append(f"S5-ASM: src/core/ocelot_dispatch.cpp calls '{g}()' without propagating its return value")
+        sync_res_body = _extract_named_cpp_fn_body(disp_clean, "ocelot_resolve_sync_kernels")
+        if sync_res_body is not None:
+            # Must propagate ocelot_resolve_kernels(...) return value (not hardcode scalar fallback)
+            if re.search(r"\breturn\s+ocelot_get_kernels_scalar\s*\(", sync_res_body):
+                errs.append("S5-ASM: src/core/ocelot_dispatch.cpp:ocelot_resolve_sync_kernels returns ocelot_get_kernels_scalar() directly (disconnected from ocelot_sync_* ABI roots)")
+            has_direct_ret = re.search(r"\breturn\s+ocelot_resolve_kernels\s*\(", sync_res_body) is not None
+            m_var = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*ocelot_resolve_kernels\s*\(", sync_res_body)
+            has_var_ret = m_var is not None and re.search(rf"\breturn\s+{re.escape(m_var.group(1))}\s*;", sync_res_body) is not None
+            if not (has_direct_ret or has_var_ret):
+                errs.append("S5-ASM: src/core/ocelot_dispatch.cpp:ocelot_resolve_sync_kernels does not propagate ocelot_resolve_kernels() return value to ocelot_sync_* ABI roots")
 
     # Key-width support (8, 16, 32) & bound-exec parallel dispatch
     kw_rel = "src/core/ocelot_sync_api.cpp" if fs.exists("src/core/ocelot_sync_api.cpp") else (
@@ -3819,13 +3853,27 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
         def _has_live_mt_decode(body: Optional[str]) -> bool:
             if body is None:
                 return False
+            if re.search(r"\bbound_exec\.num_threads\s*=\s*1u?\s*;", body):
+                return False
+            if re.search(r"\bsync_run_parallel\s*\(\s*1u?\s*[,)]", body):
+                return False
+            if re.search(r"\bsync_run_parallel\s*\(\s*[^,]+,\s*1u?\s*,", body):
+                return False
             return (
                 re.search(r"\bthread_fn\b", body) is not None
                 and re.search(r"\bbound_exec\.num_threads\b", body) is not None
                 and re.search(r"\bnum_threads\s*=\s*\(\s*[A-Za-z0-9_.>]*bound_exec\.num_threads\s*>\s*1u?\s*\)\s*\?\s*[A-Za-z0-9_.>]*bound_exec\.num_threads\s*:\s*1u?\b", body) is not None
+                and re.search(r"\bsync_run_parallel\s*\(", body) is not None
             )
+        # R2-P1-16: Also reject upstream `bound_exec.num_threads = 1u` clamping anywhere in sync init/reset/poll/step!
+        upstream_clamped = False
+        for up_fn in ("ocelot_sync_decoder_init", "ocelot_sync_decoder_reset", "ocelot_sync_encoder_init", "ocelot_sync_encoder_reset", "ocelot_sync_decoder_poll", "sync_decode_step"):
+            ub = _extract_named_cpp_fn_body(kw_clean, up_fn)
+            if ub is not None and re.search(r"\bbound_exec\.num_threads\s*=\s*1u?\s*;", ub):
+                upstream_clamped = True
         poll_has_mt = (
-            poll_body is not None and (
+            (not upstream_clamped)
+            and poll_body is not None and (
                 _has_live_mt_decode(poll_body) or
                 (re.search(r"\bsync_decode_step\b", poll_body) is not None and _has_live_mt_decode(step_body))
             )
@@ -5416,6 +5464,45 @@ def run_self_tests() -> int:
     )
     expect(any("S7-SYNC:" in e and "ocelot_sync_decoder_poll" in e for e in audit_source_tree(mfs)),
            "Wave 4 P1-15: hardcoded num_threads = 1u in sync_decode_step not rejected")
+
+    # (19) R2-P1-14 negative control: Appending `prp.stateless = 0u;` overwrite after canonical line -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "prp.stateless = (cfg.orientation == static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) ? 1u : 0u;",
+        "prp.stateless = (cfg.orientation == static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) ? 1u : 0u; prp.stateless = 0u;",
+        1,
+    )
+    expect(any("S7-SYNC:" in e and "orientation polarity" in e for e in audit_source_tree(mfs)),
+           "R2-P1-14: subsequent prp.stateless = 0u overwrite not rejected")
+
+    # (20) R2-P1-15 negative control: `(void)ocelot_get_sync_kernels_ssse3_pure(); return ocelot_get_kernels_scalar();` -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_dispatch.cpp"] = mfs.files["src/core/ocelot_dispatch.cpp"].replace(
+        "if (sel == 99) return ocelot_get_sync_kernels_ssse3_pure();",
+        "if (sel == 99) { (void)ocelot_get_sync_kernels_ssse3_pure(); return ocelot_get_kernels_scalar(); }",
+        1,
+    )
+    expect(any("S5-ASM:" in e for e in audit_source_tree(mfs)),
+           "R2-P1-15: (void)ocelot_get_sync_kernels_ssse3_pure() + return scalar not rejected")
+
+    # (21) R2-P1-16 negative controls: `dec.bound_exec.num_threads = 1u;` and `sync_run_parallel(1u)` -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "const uint32_t num_threads = (dec.bound_exec.num_threads > 1u) ? dec.bound_exec.num_threads : 1u;",
+        "dec.bound_exec.num_threads = 1u; const uint32_t num_threads = (dec.bound_exec.num_threads > 1u) ? dec.bound_exec.num_threads : 1u;",
+        1,
+    )
+    expect(any("S7-SYNC:" in e and "ocelot_sync_decoder_poll" in e for e in audit_source_tree(mfs)),
+           "R2-P1-16(a): upstream dec.bound_exec.num_threads = 1u clamp not rejected")
+
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "return sync_run_parallel(num_threads) + sync_verify_commit(dec) + thread_fn;",
+        "return sync_run_parallel(1u) + sync_verify_commit(dec) + thread_fn;",
+        1,
+    )
+    expect(any("S7-SYNC:" in e and "ocelot_sync_decoder_poll" in e for e in audit_source_tree(mfs)),
+           "R2-P1-16(b): hardcoded sync_run_parallel(1u) not rejected")
 
     real_hdr_path = pathlib.Path(__file__).resolve().parent.parent / "include" / "ocelot.h"
     if real_hdr_path.is_file():

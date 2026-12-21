@@ -101,6 +101,21 @@ public:
         for (uint32_t t = 1u; t < n_threads_; ++t) {
             workers_.emplace_back([this, t]() { worker_loop(t); });
         }
+        /* R2-P1-13 negative control: prove worker-thread allocations under BenchHotGuard are counted */
+        const uint64_t saved = g_bench_hot_allocs.exchange(0u, std::memory_order_acq_rel);
+        {
+            BenchHotGuard probe_hg;
+            run(2u, [](void*, uint32_t tid, uint32_t) noexcept {
+                if (tid == 1u) {
+                    char* volatile p = new char[16];
+                    delete[] p;
+                }
+            }, nullptr);
+        }
+        const uint64_t detected = g_bench_hot_allocs.exchange(saved, std::memory_order_acq_rel);
+        if (detected == 0u) {
+            throw std::runtime_error("BenchHotGuard worker-thread allocation negative control failed");
+        }
     }
     ~PersistentThreadPool() {
         if (n_threads_ <= 1u) return;
@@ -122,6 +137,7 @@ public:
         task_fn_ = fn;
         task_ctx_ = ctx;
         active_threads_ = eff;
+        task_hot_guard_ = (g_bench_hot_guard > 0);
         done_count_.store(0u, std::memory_order_relaxed);
         epoch_.fetch_add(1u, std::memory_order_acq_rel);
 
@@ -144,7 +160,12 @@ private:
             seen = cur;
             if (stop_.load(std::memory_order_acquire)) return;
             if (tid < active_threads_) {
-                task_fn_(task_ctx_, tid, active_threads_);
+                if (task_hot_guard_) {
+                    BenchHotGuard whg;
+                    task_fn_(task_ctx_, tid, active_threads_);
+                } else {
+                    task_fn_(task_ctx_, tid, active_threads_);
+                }
                 done_count_.fetch_add(1u, std::memory_order_release);
             }
         }
@@ -158,6 +179,7 @@ private:
     ocelot_task_fn_t task_fn_ = nullptr;
     void* task_ctx_ = nullptr;
     uint32_t active_threads_ = 1u;
+    bool task_hot_guard_ = false;
 };
 
 struct ModeSpec {

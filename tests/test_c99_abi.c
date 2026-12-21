@@ -263,16 +263,30 @@ static int test_ocelot_stream_c99_abi(void) {
         memcpy(bad_f0, frame0, flen0);
         bad_f0[32u] ^= 0x01u; /* corrupt VTC on already-anchored stream decoder */
         CHECK(ocelot_stream_decoder_ingest_frame(dec_owned, bad_f0, flen0) == OCELOT_CORRUPT);
-        /* Fresh unanchored dec_arena rejects corrupted magic/truncated frame and never mutates outputs */
+        /* R2-P1-18: Ingest valid-header corrupted-VTC Frame 0 into fresh dec_arena with identical local keys,
+         * poll to OCELOT_CORRUPT failure on the SAME decoder, verify progress & sentinel outputs stay untouched! */
+        {
+            const uint64_t rkeys_all[5] = {101ULL, 102ULL, 103ULL, 104ULL, 105ULL};
+            ocelot_progress_t bad_prog;
+            bad_prog.kind = OCELOT_PROGRESS_NEED_INPUT;
+            bad_prog.remote_count = 777u;
+            bad_prog.local_count  = 888u;
+            CHECK(ocelot_stream_decoder_reset(dec_arena, &cfg, &dec_exec, 0u) == OCELOT_OK);
+            CHECK(ocelot_stream_decoder_ingest_local_batch(dec_arena, rkeys_all, 5u) == OCELOT_OK);
+            CHECK(ocelot_stream_decoder_ingest_frame(dec_arena, bad_f0, flen0) == OCELOT_OK);
+            CHECK(ocelot_stream_decoder_poll(dec_arena, UINT32_MAX, 1u, &bad_prog) == OCELOT_CORRUPT);
+            CHECK(ocelot_stream_decoder_diff_view(dec_arena, &bad_view) == OCELOT_BAD_STATE);
+            CHECK(memcmp(&bad_view, &bad_view_snap, sizeof(bad_view)) == 0);
+            CHECK(ocelot_stream_decoder_extract_diff(dec_arena, guard_rem, 4u, guard_loc, 4u, &grn, &gln) == OCELOT_BAD_STATE);
+            CHECK(memcmp(guard_rem, snap_rem, sizeof(guard_rem)) == 0);
+            CHECK(memcmp(guard_loc, snap_loc, sizeof(guard_loc)) == 0);
+            CHECK(grn == 77u && gln == 88u);
+        }
+        /* Also verify fresh unanchored dec_arena rejects corrupted magic & truncated frame */
+        CHECK(ocelot_stream_decoder_reset(dec_arena, &cfg, &dec_exec, 0u) == OCELOT_OK);
         bad_f0[0u] ^= 0xFFu;
         CHECK(ocelot_stream_decoder_ingest_frame(dec_arena, bad_f0, flen0) == OCELOT_CORRUPT);
         CHECK(ocelot_stream_decoder_ingest_frame(dec_arena, frame0, 12u) == OCELOT_INCOMPLETE);
-        CHECK(ocelot_stream_decoder_diff_view(dec_arena, &bad_view) == OCELOT_BAD_STATE);
-        CHECK(memcmp(&bad_view, &bad_view_snap, sizeof(bad_view)) == 0);
-        CHECK(ocelot_stream_decoder_extract_diff(dec_arena, guard_rem, 4u, guard_loc, 4u, &grn, &gln) == OCELOT_BAD_STATE);
-        CHECK(memcmp(guard_rem, snap_rem, sizeof(guard_rem)) == 0);
-        CHECK(memcmp(guard_loc, snap_loc, sizeof(guard_loc)) == 0);
-        CHECK(grn == 77u && gln == 88u);
     }
 
     ocelot_stream_decoder_destroy(dec_arena); /* no-op on non-owned */
@@ -418,9 +432,15 @@ static int test_ocelot_sync_c99_abi(void) {
     CHECK(ocelot_sync_decoder_set_sorted_local(dec1, loc_keys, 18u) == OCELOT_OK);
     CHECK(ocelot_sync_decoder_ingest_local_batch(dec2, loc_keys, 18u) == OCELOT_OK);
 
+    uint8_t first_sframe[1408];
+    size_t first_sflen = 0u;
     prog.kind = OCELOT_PROGRESS_NEED_INPUT;
     while (prog.kind != OCELOT_PROGRESS_VERIFIED) {
         CHECK(ocelot_sync_encoder_emit_frame(enc1, frame, sizeof(frame), &flen) == OCELOT_OK);
+        if (first_sflen == 0u) {
+            memcpy(first_sframe, frame, flen);
+            first_sflen = flen;
+        }
         CHECK(ocelot_sync_wire_header_decode(frame, flen, &whdr) == OCELOT_OK);
         CHECK(whdr.magic == OCELOT_SYNC_WIRE_MAGIC && whdr.key_bytes == 32u);
         CHECK(ocelot_sync_decoder_ingest_frame(dec1, frame, flen) == OCELOT_OK);
@@ -452,17 +472,37 @@ static int test_ocelot_sync_c99_abi(void) {
         memcpy(ssnap_loc, sguard_loc, sizeof(sguard_loc));
         memset(&sview_guard, 0xA5, sizeof(sview_guard));
         sview_snap = sview_guard;
+        /* R2-P1-18: Ingest valid-header OCSY Frame 0 with corrupted DualVtc128 trailer on SAME dec1,
+         * poll (must fail/stay NEED_INPUT with zeroed counts), then verify diff_view & extract_diff immutability! */
+        {
+            ocelot_progress_t bad_sprog;
+            bad_sprog.kind = OCELOT_PROGRESS_VERIFIED;
+            bad_sprog.remote_count = 999u;
+            bad_sprog.local_count  = 888u;
+            CHECK(ocelot_sync_decoder_reset(dec1, &dec_cfg, &dec_exec) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_set_sorted_local(dec1, loc_keys, 18u) == OCELOT_OK);
+            CHECK(first_sflen > 20u);
+            memcpy(bad_sframe, first_sframe, first_sflen);
+            bad_sframe[16u] ^= 0x01u; /* corrupt DualVtc128 payload while keeping 16B OCSY header valid */
+            CHECK(ocelot_sync_decoder_ingest_frame(dec1, bad_sframe, first_sflen) == OCELOT_OK);
+            {
+                ocelot_status_t pst = ocelot_sync_decoder_poll(dec1, &bad_sprog);
+                CHECK((pst == OCELOT_OK && bad_sprog.kind == OCELOT_PROGRESS_NEED_INPUT &&
+                       bad_sprog.remote_count == 0u && bad_sprog.local_count == 0u) ||
+                      pst == OCELOT_CORRUPT);
+            }
+            CHECK(ocelot_sync_decoder_diff_view(dec1, &sview_guard) == OCELOT_BAD_STATE);
+            CHECK(memcmp(&sview_guard, &sview_snap, sizeof(sview_guard)) == 0);
+            CHECK(ocelot_sync_decoder_extract_diff(dec1, sguard_rem, 4u, sguard_loc, 4u, &srn, &sln) == OCELOT_BAD_STATE);
+            CHECK(memcmp(sguard_rem, ssnap_rem, sizeof(sguard_rem)) == 0);
+            CHECK(memcmp(sguard_loc, ssnap_loc, sizeof(sguard_loc)) == 0);
+            CHECK(srn == 55u && sln == 66u);
+        }
         CHECK(ocelot_sync_decoder_reset(dec1, &dec_cfg, &dec_exec) == OCELOT_OK);
         CHECK(ocelot_sync_decoder_set_sorted_local(dec1, loc_keys, 18u) == OCELOT_OK);
         memcpy(bad_sframe, frame, flen);
         bad_sframe[0u] ^= 0x80u; /* corrupt OCSY magic */
         CHECK(ocelot_sync_decoder_ingest_frame(dec1, bad_sframe, flen) == OCELOT_CORRUPT);
-        CHECK(ocelot_sync_decoder_diff_view(dec1, &sview_guard) == OCELOT_BAD_STATE);
-        CHECK(memcmp(&sview_guard, &sview_snap, sizeof(sview_guard)) == 0);
-        CHECK(ocelot_sync_decoder_extract_diff(dec1, sguard_rem, 4u, sguard_loc, 4u, &srn, &sln) == OCELOT_BAD_STATE);
-        CHECK(memcmp(sguard_rem, ssnap_rem, sizeof(sguard_rem)) == 0);
-        CHECK(memcmp(sguard_loc, ssnap_loc, sizeof(sguard_loc)) == 0);
-        CHECK(srn == 55u && sln == 66u);
     }
 
     ocelot_sync_decoder_destroy(dec1);

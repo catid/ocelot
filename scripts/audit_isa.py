@@ -1826,7 +1826,22 @@ def scan_avx512_hot_loop_zmm_spills(
                     loop_load_slots.add(sk)
             if not has_zmm_work and not (is_nat_loop and loop_load_slots):
                 continue
-            active_spill_slots = loop_load_slots if is_nat_loop else (loop_store_slots & loop_load_slots)
+            if is_nat_loop:
+                active_spill_slots = loop_load_slots
+            else:
+                def _zmm_overlaps_body_store(sk_l: str) -> bool:
+                    if sk_l in loop_store_slots:
+                        return True
+                    bo_l = _parse_stack_slot_base_off(sk_l)
+                    if bo_l is None:
+                        return False
+                    for sk_s in loop_store_slots:
+                        bo_s = _parse_stack_slot_base_off(sk_s)
+                        if bo_s is not None and bo_s[0] == bo_l[0]:
+                            if not (bo_s[1] + 64 <= bo_l[1] or bo_l[1] + 64 <= bo_s[1]):
+                                return True
+                    return False
+                active_spill_slots = {sk_l for sk_l in loop_load_slots if _zmm_overlaps_body_store(sk_l)}
             for idx in body_idxs:
                 addr, mnem, code, _raw_code, orig = insns[idx][0], insns[idx][1], insns[idx][2], insns[idx][3], insns[idx][4]
                 if addr in seen_addrs or "%zmm" not in code:
@@ -1850,6 +1865,51 @@ def _parse_stack_slot_base_off(sk: str) -> Optional[Tuple[str, int]]:
         return None
     base = "rsp" if m.group(1) == "cfa" else m.group(1)
     return (base, int(m.group(2)))
+
+
+def _infer_x86_gpr_store_bytes(mnem: str, src_op: str) -> int:
+    if mnem.endswith("b"):
+        return 1
+    if mnem.endswith("w"):
+        return 2
+    if mnem.endswith("l"):
+        return 4
+    if mnem.endswith("q"):
+        return 8
+    tok = src_op.strip()
+    if re.match(r"^%(?:r(?:ax|bx|cx|dx|si|di|bp|sp)|r(?:[89]|1[0-5]))$", tok):
+        return 8
+    if re.match(r"^%(?:e(?:ax|bx|cx|dx|si|di|bp|sp)|r(?:[89]|1[0-5])d)$", tok):
+        return 4
+    if re.match(r"^%(?:(?:ax|bx|cx|dx|si|di|bp|sp)|r(?:[89]|1[0-5])w)$", tok):
+        return 2
+    if re.match(r"^%(?:[abcd][lh]|(?:si|di|bp|sp)l|r(?:[89]|1[0-5])b)$", tok):
+        return 1
+    return 8
+
+
+def _subtract_stack_interval(
+    live_set: Set[Tuple[str, int]], k_sk: str, k_w: int
+) -> Set[Tuple[str, int]]:
+    bo_k = _parse_stack_slot_base_off(k_sk)
+    out: Set[Tuple[str, int]] = set()
+    for (s_sk, s_w) in live_set:
+        if bo_k is not None:
+            bo_s = _parse_stack_slot_base_off(s_sk)
+            if bo_s is not None and bo_s[0] == bo_k[0]:
+                s_lo, s_hi = bo_s[1], bo_s[1] + s_w
+                k_lo, k_hi = bo_k[1], bo_k[1] + k_w
+                if k_hi <= s_lo or k_lo >= s_hi:
+                    out.add((s_sk, s_w))
+                else:
+                    if k_lo > s_lo:
+                        out.add((f"{bo_s[0]}:{s_lo}", k_lo - s_lo))
+                    if k_hi < s_hi:
+                        out.add((f"{bo_s[0]}:{k_hi}", s_hi - k_hi))
+                continue
+        if s_sk != k_sk:
+            out.add((s_sk, s_w))
+    return out
 
 
 def _scan_x86_hot_loop_vec_spills_common(
@@ -1896,7 +1956,7 @@ def _scan_x86_hot_loop_vec_spills_common(
         gen_slot: List[Optional[Tuple[str, int]]] = [None] * n_ins
         same_width_store_slot: List[Optional[str]] = [None] * n_ins
         direct_store_slot: List[Optional[str]] = [None] * n_ins
-        kill_slot: List[Optional[str]] = [None] * n_ins
+        kill_slot: List[Optional[Tuple[str, int]]] = [None] * n_ins
         all_direct_store_slots: Set[str] = set()
         has_any_vec_store = False
         for idx, ins in enumerate(insns):
@@ -1928,7 +1988,7 @@ def _scan_x86_hot_loop_vec_spills_common(
                 if len(parts) >= 2 and mnem.startswith("mov"):
                     sk = _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx])
                     if sk is not None:
-                        kill_slot[idx] = sk
+                        kill_slot[idx] = (sk, _infer_x86_gpr_store_bytes(mnem, parts[0]))
         if not has_any_vec_store:
             continue
 
@@ -1960,7 +2020,7 @@ def _scan_x86_hot_loop_vec_spills_common(
             out_u = set(reach_in[u])
             ks = kill_slot[u]
             if ks is not None:
-                out_u = {item for item in out_u if item[0] != ks}
+                out_u = _subtract_stack_interval(out_u, ks[0], ks[1])
             gs = gen_slot[u]
             if gs is not None:
                 out_u.add(gs)
@@ -2006,10 +2066,13 @@ def _scan_x86_hot_loop_vec_spills_common(
                 for idx in body_idxs
             )
             body_loads: Set[str] = set()
-            body_stores: Set[str] = set()
+            body_store_ranges: Set[Tuple[str, int]] = set()
             body_iso_stores: Set[str] = set()
             is_nat = lp in natural_loops
             for idx in body_idxs:
+                gs = gen_slot[idx]
+                if gs is not None:
+                    body_store_ranges.add(gs)
                 code = insns[idx][2]
                 if reg_tok not in code:
                     continue
@@ -2017,7 +2080,6 @@ def _scan_x86_hot_loop_vec_spills_common(
                 if sk is None:
                     continue
                 if same_width_store_slot[idx] == sk:
-                    body_stores.add(sk)
                     dsk = direct_store_slot[idx]
                     if is_nat and has_vec_work and dsk is not None and is_isolated_non_arg_store(idx, dsk):
                         body_iso_stores.add(sk)
@@ -2025,17 +2087,27 @@ def _scan_x86_hot_loop_vec_spills_common(
                     body_loads.add(sk)
             if not has_vec_work and not (is_nat and body_loads):
                 continue
-            active_slots = (body_loads | body_iso_stores) if is_nat else (body_loads & body_stores)
+            if is_nat:
+                active_slots = body_loads | body_iso_stores
+            else:
+                active_slots = {sk for sk in body_loads if _reach_matches(sk, body_store_ranges)}
             if not active_slots:
                 continue
             for idx in body_idxs:
                 addr, _mnem, code, _raw_code, orig = insns[idx][0], insns[idx][1], insns[idx][2], insns[idx][3], insns[idx][4]
-                if addr in seen_addrs or reg_tok not in code:
+                if addr in seen_addrs:
                     continue
-                sk = _extract_stack_slot_key(code, has_rbp_frame, aliases_at[idx])
-                if sk is not None and sk in active_slots:
-                    seen_addrs.add(addr)
-                    spills.append((fn_name, orig))
+                if reg_tok in code:
+                    sk = _extract_stack_slot_key(code, has_rbp_frame, aliases_at[idx])
+                    if sk is not None and sk in active_slots:
+                        seen_addrs.add(addr)
+                        spills.append((fn_name, orig))
+                elif (not is_nat) and gen_slot[idx] is not None:
+                    # Also report mixed-width vector store in whole-function helper overlapping active reload slot
+                    s_sk, s_w = gen_slot[idx]
+                    if any(_reach_matches(l_sk, {(s_sk, s_w)}) for l_sk in active_slots):
+                        seen_addrs.add(addr)
+                        spills.append((fn_name, orig))
     return spills
 
 
@@ -7197,6 +7269,46 @@ def run_selftest() -> None:
                         len(zmm_hits) == 2,
                         f"R4-S1-P2-01 ({Path(dt).name}): expected 2 ZMM spill/reload hits in unrolled ZMM helper, got {zmm_hits}",
                     )
+
+    # R2-P1-17(a): 8-byte GPR store at 0x40(%rsp) must subtract [0x40, 0x48) from a 32-byte YMM store at 0x40..0x60,
+    # leaving 0x48..0x60 live so an XMM reload at 0x50(%rsp) inside the loop is STILL caught!
+    r2_partial_gpr_kill_xmm = (
+        "0000000000000000 <tu_r2_partial_gpr_kill>:\n"
+        "   0:\t48 83 ec 68\tsub    $0x68,%rsp\n"
+        "   4:\tc5 fe 7f 44 24 40\tvmovdqu %ymm0,0x40(%rsp)\n"
+        "   a:\t48 89 44 24 40\tmovq   %rax,0x40(%rsp)\n"
+        "   f:\tc5 fa 6f 4c 24 50\tvmovdqu 0x50(%rsp),%xmm1\n"
+        "  15:\tc5 f1 ef c9\tvpxor  %xmm1,%xmm1,%xmm1\n"
+        "  19:\t48 ff c8\tdec    %rax\n"
+        "  1c:\t75 f1\tjne    f <tu_r2_partial_gpr_kill+0xf>\n"
+        "  1e:\t48 83 c4 68\tadd    $0x68,%rsp\n"
+        "  22:\tc3\tret\n"
+    )
+    expect(
+        len(scan_x86_hot_loop_xmm_spills(parse_x86_disassembly_funcs(r2_partial_gpr_kill_xmm))) >= 1,
+        "R2-P1-17(a): 8B GPR store at 0x40(%rsp) erased entire 32B YMM store, hiding XMM reload at 0x50(%rsp)",
+    )
+
+    # R2-P1-17(b): Loop-called whole-function helper storing YMM at 0x40(%rsp) and reloading XMM at 0x50(%rsp)
+    # must be caught via byte-range overlap (not exact-key intersection)!
+    r2_helper_mixed_width = (
+        "0000000000000000 <tu_r2_helper_callee>:\n"
+        "   0:\t48 83 ec 68\tsub    $0x68,%rsp\n"
+        "   4:\tc5 fe 7f 44 24 40\tvmovdqu %ymm0,0x40(%rsp)\n"
+        "   a:\tc5 fa 6f 4c 24 50\tvmovdqu 0x50(%rsp),%xmm1\n"
+        "  10:\tc5 f1 ef c9\tvpxor  %xmm1,%xmm1,%xmm1\n"
+        "  14:\t48 83 c4 68\tadd    $0x68,%rsp\n"
+        "  18:\tc3\tret\n"
+        "0000000000000020 <tu_r2_helper_caller>:\n"
+        "  20:\te8 db ff ff ff\tcall   0 <tu_r2_helper_callee>\n"
+        "  25:\t48 ff c8\tdec    %rax\n"
+        "  28:\t75 f6\tjne    20 <tu_r2_helper_caller+0x0>\n"
+        "  2a:\tc3\tret\n"
+    )
+    expect(
+        len(scan_x86_hot_loop_xmm_spills(parse_x86_disassembly_funcs(r2_helper_mixed_width))) >= 1,
+        "R2-P1-17(b): missed mixed-width YMM->XMM spill/reload in loop-called whole-function helper",
+    )
 
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))

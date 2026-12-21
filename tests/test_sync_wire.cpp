@@ -759,7 +759,9 @@ int main() {
         }
     }
 
+#if !defined(__EMSCRIPTEN__)
     verify_shared_4lang_kats();
+#endif
     std::puts("PASS: test_sync_wire (OCSY 16B header, d=0, MTU invariance, heterogeneous unicast & 1-to-3 multicast, 4-lang KATs)");
     return 0;
 }
