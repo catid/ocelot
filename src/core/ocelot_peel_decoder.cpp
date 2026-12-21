@@ -3033,6 +3033,65 @@ ocelot_status_t ocelot_stream_decoder_ingest_local_batch(
     return stream_decoder_ingest_local_batch_serial(decoder, keys, key_count);
 }
 
+static inline bool bitmap_any_set_range(
+    const uint8_t* bm,
+    uint32_t beg,
+    uint32_t end) noexcept
+{
+    uint32_t b = beg >> 3u;
+    const uint32_t last_b = (end - 1u) >> 3u;
+    if (b == last_b) {
+        const uint32_t mask = ((1u << (end - beg)) - 1u) << (beg & 7u);
+        return (bm[b] & static_cast<uint8_t>(mask)) != 0u;
+    }
+    if ((beg & 7u) != 0u) {
+        if ((bm[b] & static_cast<uint8_t>(0xFFu << (beg & 7u))) != 0u) return true;
+        ++b;
+    }
+    const uint32_t b_end = end >> 3u;
+    uint64_t acc = 0ULL;
+    while (b + 8u <= b_end) {
+        uint64_t w = 0ULL;
+        memcpy(&w, bm + b, 8u);
+        acc |= w;
+        b += 8u;
+    }
+    while (b < b_end) {
+        acc |= bm[b++];
+    }
+    if (acc != 0ULL) return true;
+    if ((end & 7u) != 0u) {
+        const uint8_t tm = static_cast<uint8_t>((1u << (end & 7u)) - 1u);
+        if ((bm[b_end] & tm) != 0u) return true;
+    }
+    return false;
+}
+
+static inline void bitmap_set_range(
+    uint8_t* bm,
+    uint32_t beg,
+    uint32_t end) noexcept
+{
+    uint32_t b = beg >> 3u;
+    const uint32_t last_b = (end - 1u) >> 3u;
+    if (b == last_b) {
+        const uint32_t mask = ((1u << (end - beg)) - 1u) << (beg & 7u);
+        bm[b] |= static_cast<uint8_t>(mask);
+        return;
+    }
+    if ((beg & 7u) != 0u) {
+        bm[b] |= static_cast<uint8_t>(0xFFu << (beg & 7u));
+        ++b;
+    }
+    const uint32_t b_end = end >> 3u;
+    if (b < b_end) {
+        memset(bm + b, 0xFF, static_cast<size_t>(b_end - b));
+    }
+    if ((end & 7u) != 0u) {
+        bm[b_end] |= static_cast<uint8_t>((1u << (end & 7u)) - 1u);
+    }
+}
+
 ocelot_status_t ocelot_stream_decoder_ingest_frame(
     ocelot_stream_decoder_t *decoder,
     const void *frame,
@@ -3042,53 +3101,107 @@ ocelot_status_t ocelot_stream_decoder_ingest_frame(
     if (ocelot::spans_overlap(frame, frame_bytes, decoder, decoder->init_arena_bytes)) {
         return OCELOT_INVALID_INPUT;
     }
+    if (frame_bytes < 4u) return OCELOT_INCOMPLETE;
 
-    ocelot_stream_wire_header_t hdr{};
+    const uint8_t* in = static_cast<const uint8_t*>(frame);
+    const uint32_t magic = ocelot::core_load_le32(in + 0);
+    const uint8_t exp_prof  = static_cast<uint8_t>(decoder->cfg.profile);
+    const uint8_t exp_flags = static_cast<uint8_t>(decoder->cfg.flags & OCELOT_STREAM_WIRE_FLAGS_VALID_MASK);
+
+    uint32_t cell_start = 0u;
+    uint32_t cell_count = 0u;
     size_t hdr_bytes = 0u;
-    const ocelot_status_t hst = ocelot_stream_wire_header_decode(frame, frame_bytes, &hdr, &hdr_bytes);
-    if (hst != OCELOT_OK) return hst;
+    uint64_t rv_lo = 0ULL, rv_hi = 0ULL;
 
-    if (hdr.profile != static_cast<uint8_t>(decoder->cfg.profile) ||
-        hdr.flags != static_cast<uint8_t>(decoder->cfg.flags & OCELOT_STREAM_WIRE_FLAGS_VALID_MASK)) {
-        return OCELOT_SESSION_MISMATCH;
-    }
-    if (hdr.cell_start == 0u) {
-        if (memcmp(hdr.session_id, decoder->cfg.session_id, 16) != 0) {
+    if (magic == OCELOT_STREAM_WIRE_MAGIC_CONT) {
+        if (frame_bytes < OCELOT_STREAM_WIRE_CONT_HEADER_BYTES) return OCELOT_INCOMPLETE;
+        const uint8_t prof  = in[4];
+        const uint8_t flags = in[5];
+        cell_count = static_cast<uint32_t>(in[6]) | (static_cast<uint32_t>(in[7]) << 8u);
+        cell_start = ocelot::core_load_le32(in + 8);
+        if (cell_start == 0u) return OCELOT_CORRUPT;
+        if (prof != exp_prof || flags != exp_flags) {
+            /* Cold path: preserve exact wire-header validation error precedence vs SESSION_MISMATCH */
+            ocelot_stream_wire_header_t hdr{};
+            const ocelot_status_t hst = ocelot_stream_wire_header_decode(frame, frame_bytes, &hdr, &hdr_bytes);
+            if (hst != OCELOT_OK) return hst;
             return OCELOT_SESSION_MISMATCH;
         }
+        if (cell_count == 0u || cell_start > OCELOT_MAX_CELL ||
+            static_cast<uint64_t>(cell_start) + static_cast<uint64_t>(cell_count) - 1ULL > OCELOT_MAX_CELL) {
+            return OCELOT_CORRUPT;
+        }
+        if (memcmp(in + 12, decoder->cfg.session_id, 8) != 0) {
+            return OCELOT_SESSION_MISMATCH;
+        }
+        hdr_bytes = OCELOT_STREAM_WIRE_CONT_HEADER_BYTES;
+    } else if (magic == OCELOT_STREAM_WIRE_MAGIC_ANCHOR) {
+        if (frame_bytes < OCELOT_STREAM_WIRE_HEADER_BYTES) return OCELOT_INCOMPLETE;
+        if (in[4] != OCELOT_STREAM_WIRE_MAJOR || in[5] != OCELOT_STREAM_WIRE_MINOR) {
+            return OCELOT_UNSUPPORTED_VERSION;
+        }
+        const uint8_t prof  = in[6];
+        const uint8_t flags = in[7];
+        cell_start = ocelot::core_load_le32(in + 8);
+        cell_count = ocelot::core_load_le32(in + 12);
+        if (cell_start != 0u) return OCELOT_CORRUPT;
+        if (prof != exp_prof || flags != exp_flags) {
+            ocelot_stream_wire_header_t hdr{};
+            const ocelot_status_t hst = ocelot_stream_wire_header_decode(frame, frame_bytes, &hdr, &hdr_bytes);
+            if (hst != OCELOT_OK) return hst;
+            return OCELOT_SESSION_MISMATCH;
+        }
+        if (cell_count == 0u ||
+            static_cast<uint64_t>(cell_count) - 1ULL > OCELOT_MAX_CELL) {
+            return OCELOT_CORRUPT;
+        }
+        if (memcmp(in + 16, decoder->cfg.session_id, 16) != 0) {
+            return OCELOT_SESSION_MISMATCH;
+        }
+        rv_lo = ocelot::core_load_le64(in + 32);
+        rv_hi = ocelot::core_load_le64(in + 40);
+        hdr_bytes = OCELOT_STREAM_WIRE_HEADER_BYTES;
     } else {
-        if (memcmp(hdr.session_id, decoder->cfg.session_id, 8) != 0) {
-            return OCELOT_SESSION_MISMATCH;
-        }
+        return OCELOT_CORRUPT;
     }
 
-    size_t expected_bytes = 0u;
-    const ocelot_status_t bst = ocelot::stream_frame_bytes_internal(
-        hdr.profile, hdr.flags, hdr.cell_start, hdr.cell_count, &expected_bytes);
-    if (bst != OCELOT_OK) return bst;
+    const uint32_t s3_bytes = (cell_start == 0u)
+                                  ? ocelot::get_s3_trailer_bytes(decoder->spec, exp_flags)
+                                  : 0u;
+    const uint64_t trailer_bytes =
+        (cell_start == 0u)
+            ? ((((exp_flags & ocelot::kStreamWireFlagPinsketchD32) != 0u)
+                    ? static_cast<uint64_t>(OCELOT_STREAM_PINSKETCH_BYTES)
+                    : 0ULL) + static_cast<uint64_t>(s3_bytes))
+            : 0ULL;
+    const uint64_t exp_u64 =
+        static_cast<uint64_t>(hdr_bytes) + trailer_bytes +
+        static_cast<uint64_t>(cell_count) * static_cast<uint64_t>(decoder->spec.wire_cell_bytes);
+    if (exp_u64 > static_cast<uint64_t>(SIZE_MAX)) return OCELOT_INVALID_SIZE;
+    const size_t expected_bytes = static_cast<size_t>(exp_u64);
     if (frame_bytes < expected_bytes) return OCELOT_INCOMPLETE;
     if (frame_bytes != expected_bytes) return OCELOT_CORRUPT;
 
-    if (hdr.cell_start >= decoder->cfg.max_cells ||
-        hdr.cell_count > decoder->cfg.max_cells - hdr.cell_start) {
+    if (cell_start >= decoder->cfg.max_cells ||
+        cell_count > decoder->cfg.max_cells - cell_start) {
         return OCELOT_CAPACITY;
     }
 
-    uint32_t seen_cnt = 0u;
-    for (uint32_t c = hdr.cell_start; c < hdr.cell_start + hdr.cell_count; ++c) {
-        if (ocelot::bitmap_get(decoder->rx_bitmap, c)) ++seen_cnt;
-    }
-    if (seen_cnt == hdr.cell_count && (hdr.cell_start != 0u || decoder->anchor_received)) {
-        if (hdr.cell_start == 0u) {
-            const uint64_t rv_lo = ocelot::core_load_le64(hdr.vtc_sum128 + 0);
-            const uint64_t rv_hi = ocelot::core_load_le64(hdr.vtc_sum128 + 8);
-            if (rv_lo != decoder->anchor_remote_vtc_lo || rv_hi != decoder->anchor_remote_vtc_hi) {
-                return OCELOT_CORRUPT;
-            }
+    const uint32_t end_cell = cell_start + cell_count;
+    if (__builtin_expect(bitmap_any_set_range(decoder->rx_bitmap, cell_start, end_cell) ||
+                         (cell_start == 0u && decoder->anchor_received), 0)) {
+        uint32_t seen_cnt = 0u;
+        for (uint32_t c = cell_start; c < end_cell; ++c) {
+            if (ocelot::bitmap_get(decoder->rx_bitmap, c)) ++seen_cnt;
         }
-        return OCELOT_OK; /* Benign duplicate datagram retransmission (0 state mutation) */
-    }
-    if (seen_cnt > 0u || (hdr.cell_start == 0u && decoder->anchor_received)) {
+        if (seen_cnt == cell_count && (cell_start != 0u || decoder->anchor_received)) {
+            if (cell_start == 0u) {
+                if (rv_lo != decoder->anchor_remote_vtc_lo || rv_hi != decoder->anchor_remote_vtc_hi) {
+                    return OCELOT_CORRUPT;
+                }
+            }
+            return OCELOT_OK; /* Benign duplicate datagram retransmission (0 state mutation) */
+        }
         return OCELOT_OUT_OF_ORDER;
     }
     if (decoder->reconciled) return OCELOT_BAD_STATE;
@@ -3109,23 +3222,19 @@ ocelot_status_t ocelot_stream_decoder_ingest_frame(
         decoder->needs_requeue_on_rx = true;
     }
 
-    const uint8_t* in = static_cast<const uint8_t*>(frame);
     size_t pos = hdr_bytes;
-    if (hdr.cell_start == 0u) {
-        const uint64_t rv_lo = ocelot::core_load_le64(hdr.vtc_sum128 + 0);
-        const uint64_t rv_hi = ocelot::core_load_le64(hdr.vtc_sum128 + 8);
+    if (cell_start == 0u) {
         decoder->anchor_remote_vtc_lo = rv_lo;
         decoder->anchor_remote_vtc_hi = rv_hi;
         ocelot::core_vtc128_accum(decoder->diff_vtc_lo, decoder->diff_vtc_hi, rv_lo, rv_hi, +1);
 
-        if ((hdr.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u) {
+        if ((exp_flags & ocelot::kStreamWireFlagPinsketchD32) != 0u) {
             for (uint32_t j = 0; j < 32u; ++j) {
                 decoder->diff_pinsketch_odd[j] ^= ocelot::core_load_le64(in + pos + j * 8u);
             }
             pos += OCELOT_STREAM_PINSKETCH_BYTES;
         }
 
-        const uint32_t s3_bytes = ocelot::get_s3_trailer_bytes(decoder->spec, hdr.flags);
         const uint32_t s3_words = s3_bytes / 8u;
         for (uint32_t w = 0; w < s3_words; ++w) {
             decoder->diff_s3[w] ^= ocelot::core_load_le64(in + pos + w * 8u);
@@ -3137,19 +3246,16 @@ ocelot_status_t ocelot_stream_decoder_ingest_frame(
     }
 
     uint8_t* dst_cells = decoder->diff_cells +
-                         static_cast<size_t>(hdr.cell_start) * decoder->spec.ram_cell_stride;
-    ocelot::ocelot_unpack_and_accum_wire_cells(decoder->spec, in + pos, hdr.cell_count, dst_cells);
+                         static_cast<size_t>(cell_start) * decoder->spec.ram_cell_stride;
+    ocelot::ocelot_unpack_and_accum_wire_cells(decoder->spec, in + pos, cell_count, dst_cells);
 
-    const uint32_t end_cell = hdr.cell_start + hdr.cell_count;
     if (end_cell > decoder->max_rx_cell_plus1) {
         decoder->max_rx_cell_plus1 = end_cell;
     }
-    decoder->rx_cell_count += hdr.cell_count;
+    decoder->rx_cell_count += cell_count;
 
     ++decoder->frames_since_progress;
-    for (uint32_t c = hdr.cell_start; c < end_cell; ++c) {
-        ocelot::bitmap_set(decoder->rx_bitmap, c);
-    }
+    bitmap_set_range(decoder->rx_bitmap, cell_start, end_cell);
     if (decoder->recovery_phase != 0u || decoder->needs_requeue_on_rx) {
         if (decoder->peeled_set.num_keys == 0u) {
             decoder->pair_peels_applied = 0u;
@@ -3164,7 +3270,7 @@ ocelot_status_t ocelot_stream_decoder_ingest_frame(
             ocelot::enqueue_cell_if_candidate(decoder, c);
         }
     } else {
-        for (uint32_t c = hdr.cell_start; c < end_cell; ++c) {
+        for (uint32_t c = cell_start; c < end_cell; ++c) {
             ocelot::enqueue_cell_if_candidate(decoder, c);
         }
     }

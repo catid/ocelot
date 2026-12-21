@@ -1317,13 +1317,26 @@ ocelot_status_t ocelot_stream_encoder_emit_cells(
         return OCELOT_CAPACITY;
     }
 
-    const uint32_t frame_flags = (cell_start == 0u)
-                                     ? encoder->cfg.flags
-                                     : (encoder->cfg.flags & ~ocelot::kStreamWireFlagPinsketchD32);
-    size_t frame_bytes = 0u;
-    const ocelot_status_t bst = ocelot::stream_frame_bytes_internal(
-        encoder->cfg.profile, frame_flags, cell_start, cell_count, &frame_bytes);
-    if (bst != OCELOT_OK) return bst;
+    if (cell_start > 0u && cell_count > 65535u) {
+        return OCELOT_INVALID_SIZE;
+    }
+    const uint32_t s3_bytes = (cell_start == 0u)
+                                  ? ocelot::get_s3_trailer_bytes(encoder->spec, encoder->cfg.flags)
+                                  : 0u;
+    const size_t hdr_bytes = (cell_start == 0u)
+                                 ? OCELOT_STREAM_WIRE_HEADER_BYTES
+                                 : OCELOT_STREAM_WIRE_CONT_HEADER_BYTES;
+    const uint64_t trailer_bytes =
+        (cell_start == 0u)
+            ? ((((encoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u)
+                    ? static_cast<uint64_t>(OCELOT_STREAM_PINSKETCH_BYTES)
+                    : 0ULL) + static_cast<uint64_t>(s3_bytes))
+            : 0ULL;
+    const uint64_t total_u64 =
+        static_cast<uint64_t>(hdr_bytes) + trailer_bytes +
+        static_cast<uint64_t>(cell_count) * static_cast<uint64_t>(encoder->spec.wire_cell_bytes);
+    if (total_u64 > static_cast<uint64_t>(SIZE_MAX)) return OCELOT_INVALID_SIZE;
+    const size_t frame_bytes = static_cast<size_t>(total_u64);
 
     const size_t chk_dst = (dst_bytes < frame_bytes) ? dst_bytes : frame_bytes;
     if (ocelot::spans_overlap(dst, chk_dst, encoder, encoder->init_arena_bytes)) {
@@ -1332,35 +1345,39 @@ ocelot_status_t ocelot_stream_encoder_emit_cells(
     if (dst_bytes < frame_bytes) return OCELOT_BUFFER_TOO_SMALL;
 
     uint8_t* out = static_cast<uint8_t*>(dst);
-    ocelot_stream_wire_header_t hdr{};
-    hdr.magic = (cell_start == 0u) ? OCELOT_STREAM_WIRE_MAGIC_ANCHOR : OCELOT_STREAM_WIRE_MAGIC_CONT;
-    hdr.version_major = OCELOT_STREAM_WIRE_MAJOR;
-    hdr.version_minor = OCELOT_STREAM_WIRE_MINOR;
-    hdr.profile = static_cast<uint8_t>(encoder->cfg.profile);
-    hdr.flags = static_cast<uint8_t>(encoder->cfg.flags & OCELOT_STREAM_WIRE_FLAGS_VALID_MASK);
-    hdr.cell_start = cell_start;
-    hdr.cell_count = cell_count;
-    memcpy(hdr.session_id, encoder->cfg.session_id, 16);
-    ocelot::core_store_le64(hdr.vtc_sum128 + 0, encoder->vtc_lo);
-    ocelot::core_store_le64(hdr.vtc_sum128 + 8, encoder->vtc_hi);
-
-    size_t pos = 0u;
-    const ocelot_status_t hst = ocelot_stream_wire_header_encode(&hdr, out, dst_bytes, &pos);
-    if (hst != OCELOT_OK) return hst;
+    const uint8_t wire_prof  = static_cast<uint8_t>(encoder->cfg.profile);
+    const uint8_t wire_flags = static_cast<uint8_t>(encoder->cfg.flags & OCELOT_STREAM_WIRE_FLAGS_VALID_MASK);
+    size_t pos = hdr_bytes;
 
     if (cell_start == 0u) {
+        ocelot::core_store_le32(out + 0, OCELOT_STREAM_WIRE_MAGIC_ANCHOR);
+        out[4] = OCELOT_STREAM_WIRE_MAJOR;
+        out[5] = OCELOT_STREAM_WIRE_MINOR;
+        out[6] = wire_prof;
+        out[7] = wire_flags;
+        ocelot::core_store_le32(out + 8, 0u);
+        ocelot::core_store_le32(out + 12, cell_count);
+        memcpy(out + 16, encoder->cfg.session_id, 16);
+        ocelot::core_store_le64(out + 32, encoder->vtc_lo);
+        ocelot::core_store_le64(out + 40, encoder->vtc_hi);
         if ((encoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u) {
             for (uint32_t j = 0; j < 32u; ++j) {
                 ocelot::core_store_le64(out + pos + j * 8u, encoder->pinsketch_odd[j]);
             }
             pos += OCELOT_STREAM_PINSKETCH_BYTES;
         }
-        const uint32_t s3_bytes = ocelot::get_s3_trailer_bytes(encoder->spec, encoder->cfg.flags);
         const uint32_t s3_words = s3_bytes / 8u;
         for (uint32_t w = 0; w < s3_words; ++w) {
             ocelot::core_store_le64(out + pos + w * 8u, encoder->global_s3[w]);
         }
         pos += s3_bytes;
+    } else {
+        ocelot::core_store_le32(out + 0, OCELOT_STREAM_WIRE_MAGIC_CONT);
+        out[4] = wire_prof;
+        out[5] = wire_flags;
+        ocelot::core_store_le16(out + 6, static_cast<uint16_t>(cell_count));
+        ocelot::core_store_le32(out + 8, cell_start);
+        memcpy(out + 12, encoder->cfg.session_id, 8);
     }
 
     const uint8_t* src_cells = encoder->cells +
