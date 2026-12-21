@@ -125,6 +125,7 @@ done:
 - **[BENCHMARKS.md](BENCHMARKS.md)** — `9980X` open-source streaming shootout, `ocelot_sync_*` `d = 0..100,000` wire/memory/latency tables, application profiles, and `SIMD` scaling charts.
 - **[bindings/README.md](bindings/README.md)** — Zero-allocation **[Rust](bindings/rust)** (`ocelot` / `ocelot-sys`), **[Go](bindings/go)** (`cgo`), and **[Python](bindings/python)** bindings for `ocelot_stream_*` and `ocelot_sync_*`.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)**, **[code_math.md](code_math.md)** & **[proofs/](proofs/ocelot_bounds/README.md)** — 5-minute overview, [`docs/math/`](docs/math/01-skip-samplers-and-radix-slab.md) chapters, wire/table/kernel mapping, and `34` Lean 4 theorems.
+- **[Whitepaper / Defensive Prior Art](docs/papers/03_algebraic_rateless_set_reconciliation.pdf)** ([Markdown](docs/papers/03_algebraic_rateless_set_reconciliation.md), [LaTeX](docs/papers/03_algebraic_rateless_set_reconciliation.tex)) — `47`-page algebraic rateless set reconciliation and two-plane dyadic-Haar technical whitepaper and open defensive publication (`INV-O1..O7`).
 
 ## Credits, Prior Art & References
 
