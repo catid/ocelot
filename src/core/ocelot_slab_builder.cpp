@@ -23,41 +23,6 @@ static inline void sipround_c(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t
     v2 += v1; v1 = rotl64_c(v1, 17); v1 ^= v2; v2 = rotl64_c(v2, 32);
 }
 
-static void siphash24_128_commit(
-    uint64_t k0,
-    uint64_t k1,
-    const uint8_t* in,
-    uint32_t inlen,
-    uint64_t& out_lo,
-    uint64_t& out_hi) noexcept {
-    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
-    uint64_t v1 = 0x646f72616e646f6dULL ^ k1 ^ 0xEEULL;
-    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
-    uint64_t v3 = 0x7465646279746573ULL ^ k1;
-    const uint8_t* end = in + (inlen & ~7u);
-    for (; in != end; in += 8) {
-        const uint64_t m = core_load_le64(in);
-        v3 ^= m;
-        sipround_c(v0, v1, v2, v3);
-        sipround_c(v0, v1, v2, v3);
-        v0 ^= m;
-    }
-    uint64_t b = static_cast<uint64_t>(inlen & 0xFFu) << 56;
-    if ((inlen & 7u) == 4u) {
-        b |= static_cast<uint64_t>(core_load_le32(in));
-    }
-    v3 ^= b;
-    sipround_c(v0, v1, v2, v3);
-    sipround_c(v0, v1, v2, v3);
-    v0 ^= b;
-    v2 ^= 0xEEULL;
-    for (int r = 0; r < 4; ++r) sipround_c(v0, v1, v2, v3);
-    out_lo = v0 ^ v1 ^ v2 ^ v3;
-    v1 ^= 0xDDULL;
-    for (int r = 0; r < 4; ++r) sipround_c(v0, v1, v2, v3);
-    out_hi = v0 ^ v1 ^ v2 ^ v3;
-}
-
 } // namespace
 
 void ocelot_commitment_accum_batch(
@@ -70,14 +35,51 @@ void ocelot_commitment_accum_batch(
     static constexpr uint64_t kCommit0_k1 = 0x3235364247554152ULL;
     static constexpr uint64_t kCommit1_k0 = 0x4F43454C4F544331ULL;
     static constexpr uint64_t kCommit1_k1 = 0x57484F4C45534554ULL;
+
+    static constexpr uint64_t iv0_a = 0x736f6d6570736575ULL ^ kCommit0_k0;
+    static constexpr uint64_t iv1_a = 0x646f72616e646f6dULL ^ (kCommit0_k1 ^ 0xEEULL);
+    static constexpr uint64_t iv2_a = 0x6c7967656e657261ULL ^ kCommit0_k0;
+    static constexpr uint64_t iv3_a = 0x7465646279746573ULL ^ kCommit0_k1;
+
+    static constexpr uint64_t iv0_b = 0x736f6d6570736575ULL ^ kCommit1_k0;
+    static constexpr uint64_t iv1_b = 0x646f72616e646f6dULL ^ (kCommit1_k1 ^ 0xEEULL);
+    static constexpr uint64_t iv2_b = 0x6c7967656e657261ULL ^ kCommit1_k0;
+    static constexpr uint64_t iv3_b = 0x7465646279746573ULL ^ kCommit1_k1;
+
     const uint8_t* ptr = static_cast<const uint8_t*>(keys);
+    const uint32_t full8 = key_bytes & ~7u;
+    const uint64_t len_b = static_cast<uint64_t>(key_bytes & 0xFFu) << 56;
+    const bool has_tail4 = ((key_bytes & 7u) == 4u);
+
+    uint64_t c0 = io_commit[0], c1 = io_commit[1], c2 = io_commit[2], c3 = io_commit[3];
     for (size_t i = 0; i < count; ++i, ptr += key_bytes) {
-        uint64_t lo0 = 0ULL, hi0 = 0ULL, lo1 = 0ULL, hi1 = 0ULL;
-        siphash24_128_commit(kCommit0_k0, kCommit0_k1, ptr, key_bytes, lo0, hi0);
-        siphash24_128_commit(kCommit1_k0, kCommit1_k1, ptr, key_bytes, lo1, hi1);
-        core_vtc128_accum(io_commit[0], io_commit[1], lo0, hi0, sign);
-        core_vtc128_accum(io_commit[2], io_commit[3], lo1, hi1, sign);
+        uint64_t a0 = iv0_a, a1 = iv1_a, a2 = iv2_a, a3 = iv3_a;
+        uint64_t b0 = iv0_b, b1 = iv1_b, b2 = iv2_b, b3 = iv3_b;
+        for (uint32_t off = 0u; off < full8; off += 8u) {
+            const uint64_t m = core_load_le64(ptr + off);
+            a3 ^= m; b3 ^= m;
+            sipround_c(a0, a1, a2, a3); sipround_c(b0, b1, b2, b3);
+            sipround_c(a0, a1, a2, a3); sipround_c(b0, b1, b2, b3);
+            a0 ^= m; b0 ^= m;
+        }
+        uint64_t tb = len_b;
+        if (has_tail4) tb |= static_cast<uint64_t>(core_load_le32(ptr + full8));
+        a3 ^= tb; b3 ^= tb;
+        sipround_c(a0, a1, a2, a3); sipround_c(b0, b1, b2, b3);
+        sipround_c(a0, a1, a2, a3); sipround_c(b0, b1, b2, b3);
+        a0 ^= tb; b0 ^= tb;
+        a2 ^= 0xEEULL; b2 ^= 0xEEULL;
+        for (int r = 0; r < 4; ++r) { sipround_c(a0, a1, a2, a3); sipround_c(b0, b1, b2, b3); }
+        const uint64_t lo0 = a0 ^ a1 ^ a2 ^ a3;
+        const uint64_t lo1 = b0 ^ b1 ^ b2 ^ b3;
+        a1 ^= 0xDDULL; b1 ^= 0xDDULL;
+        for (int r = 0; r < 4; ++r) { sipround_c(a0, a1, a2, a3); sipround_c(b0, b1, b2, b3); }
+        const uint64_t hi0 = a0 ^ a1 ^ a2 ^ a3;
+        const uint64_t hi1 = b0 ^ b1 ^ b2 ^ b3;
+        core_vtc128_accum(c0, c1, lo0, hi0, sign);
+        core_vtc128_accum(c2, c3, lo1, hi1, sign);
     }
+    io_commit[0] = c0; io_commit[1] = c1; io_commit[2] = c2; io_commit[3] = c3;
 }
 
 /*

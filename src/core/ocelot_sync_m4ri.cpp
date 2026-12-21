@@ -262,7 +262,7 @@ static void sync_sub_z_worker(void* raw, uint32_t wid, uint32_t nw) noexcept {
                 const uint32_t idx8 = static_cast<uint32_t>((w >> bit_sh) & byte_mk);
                 if (idx8 != 0u) {
                     uint8_t* const vdst = p2.compact_v0 + static_cast<size_t>(p) * ps;
-                    for (uint32_t b = 0u; b < ps; ++b) vdst[b] ^= lut_v0[idx8].b[b];
+                    sync_fast_xor_bytes(vdst, lut_v0[idx8].b, ps);
                     ws.coords_tmp[p - i_start] ^= lut_zm[idx8];
                 }
             }
@@ -533,13 +533,38 @@ OCELOT_NOINLINE bool sync_solve_global(SyncDecoder& dec) noexcept {
     sys.stateless = s_mode;
     sys.rank      = 0u;
 
+    struct ParSlabBridgeCtx {
+        SyncDecoder*            dec;
+        OcelotSyncParSlabBodyFn body_fn;
+        void*                   body_ctx;
+    };
+    auto par_slab_runner = [](void* owner, uint32_t nw, OcelotSyncParSlabBodyFn bfn, void* bctx) noexcept -> bool {
+        SyncDecoder& d = *static_cast<SyncDecoder*>(owner);
+        ParSlabBridgeCtx br{&d, bfn, bctx};
+        auto tramp = [](void* raw, uint32_t wid, uint32_t n_w) noexcept {
+            const ParSlabBridgeCtx* const b = static_cast<const ParSlabBridgeCtx*>(raw);
+            SyncDecWorkerScratch& w = *sync_dec_worker(*b->dec, wid);
+            b->body_fn(b->body_ctx, wid, n_w, w.gray_mat, w.v.m4.gray_rhs);
+        };
+        if (sync_run_parallel(d.sketch.par_ctx, nw, d.active_thread_fn, d.active_pool_ctx, tramp, &br) != OCELOT_OK) {
+            d.state = SyncDecState::kFailed;
+            return false;
+        }
+        return true;
+    };
+
     OcelotSyncKernelScratch ks{};
-    ks.gray_mat_bytes = w0.gray_mat;
-    ks.gray_rhs_bytes = w0.v.m4.gray_rhs;
-    ks.orig_w0        = p2.core_orig_w0;
-    ks.cur_w0         = p2.core_cur_w0;
-    ks.row_aux64      = w0.row_aux64;
-    ks.nz_r           = p2.core_nz_r;
+    ks.gray_mat_bytes  = w0.gray_mat;
+    ks.gray_rhs_bytes  = w0.v.m4.gray_rhs;
+    ks.orig_w0         = p2.core_orig_w0;
+    ks.cur_w0          = p2.core_cur_w0;
+    ks.row_aux64       = w0.row_aux64;
+    ks.nz_r            = p2.core_nz_r;
+    if (dec.active_threads > 1u && dec.active_thread_fn != nullptr) {
+        ks.par_owner       = &dec;
+        ks.par_run_slabs   = par_slab_runner;
+        ks.par_max_workers = (dec.active_threads > 4u) ? 4u : dec.active_threads;
+    }
 
     if (invoke_sync_binary_factor(dec.sketch.kt, &sys, &ks) == 0u) {
         return false;

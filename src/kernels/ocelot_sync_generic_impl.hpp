@@ -8,9 +8,36 @@
 #include "ocelot_sync_gf48_impl.hpp"
 #include "ocelot_sync_m4ri_impl.hpp"
 
-/* ==========================================================================
- * Slot 10: `tu_sync_ingest_tile` (Stage A + Stage B + 11-Row GF(256) 0x11B Dense MAC)
- * ========================================================================== */
+#if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES) || defined(OCELOT_SYNC_ISA_AVX2_GFNI)
+OCELOT_NOINLINE static void sync_gfni_dense11_key8_batch(
+    const uint8_t* dc_arr, const uint64_t* w8_arr, unsigned n_keys, uint64_t* arena_acc32) noexcept
+{
+    __m256i acc256 = _mm256_load_si256(reinterpret_cast<const __m256i*>(arena_acc32));
+    for (unsigned j = 0u; j < n_keys; ++j) {
+        const uint8_t* const dc = dc_arr + j * 11u;
+        const uint64_t d_lo = sync_rd_le64(dc);
+        const uint32_t d_hi = static_cast<uint32_t>(dc[8]) |
+                              (static_cast<uint32_t>(dc[9]) << 8u) |
+                              (static_cast<uint32_t>(dc[10]) << 16u);
+        const __m128i vdc  = _mm_set_epi64x(static_cast<long long>(d_hi), static_cast<long long>(d_lo));
+        const __m256i vc22 = _mm256_set_m128i(_mm_unpackhi_epi8(vdc, vdc), _mm_unpacklo_epi8(vdc, vdc));
+        const __m256i vp22 = _mm256_set1_epi16(static_cast<short>(w8_arr[j] >> 48u));
+        acc256 = _mm256_xor_si256(acc256, _mm256_gf2p8mul_epi8(vc22, vp22));
+    }
+    _mm256_store_si256(reinterpret_cast<__m256i*>(arena_acc32), acc256);
+}
+
+static inline void sync_gfni_dense11_key8_flush(const uint64_t* arena_acc32, OcelotSyncAccumulators* accum) noexcept {
+    const uint16_t* const p11 = reinterpret_cast<const uint16_t*>(arena_acc32);
+    OCELOT_SYNC_NO_AUTOVEC
+    for (unsigned r = 0u; r < 11u; ++r) {
+        uint16_t cur = 0u;
+        memcpy(&cur, accum->dense_val[r].b, 2u);
+        cur ^= p11[r];
+        memcpy(accum->dense_val[r].b, &cur, 2u);
+    }
+}
+#endif
 
 OCELOT_NOINLINE static void tu_sync_ingest_tile(
     const OcelotSyncPrpCtx* prp,
@@ -26,18 +53,29 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
     const uint32_t stateless = accum->stateless;
     const uint32_t sub_vtc   = accum->subtract_vtc;
 
+    uint64_t mod4_lo0 = 0ULL, mod4_hi0 = 0ULL;
+    uint32_t mod4_lo1 = 0u,   mod4_hi1 = 0u;
+#if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES) || defined(OCELOT_SYNC_ISA_AVX2_GFNI)
+    if (kb == 8u) memset(tile->sb_tmp[7], 0, 32u);
+#endif
+
+    uint64_t vtc0 = accum->vtc0;
+    uint64_t vtc1 = accum->vtc1;
     uint32_t i = 0u;
 
 #if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES)
     if (kb == 8u) {
-        uint8_t dc8[8 * 11];
+        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
         for (; i + 8u <= count; i += 8u) {
             const uint8_t* const rptr = keys + static_cast<size_t>(i) * 8u;
             sync_vaes512_whiten_key8_x8(rptr, prp, tile->w8 + i);
             uint64_t sh0 = 0ULL, sh1 = 0ULL;
             sync_vaes512_vtc_key8_x8_sum(rptr, prp, sh0, sh1);
-            if (sub_vtc) { accum->vtc0 -= sh0; accum->vtc1 -= sh1; }
-            else         { accum->vtc0 += sh0; accum->vtc1 += sh1; }
+            if (sub_vtc) { vtc0 -= sh0; vtc1 -= sh1; }
+            else         { vtc0 += sh0; vtc1 += sh1; }
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(vtc0), "+r"(vtc1));
+#endif
             OCELOT_SYNC_NO_AUTOVEC
             for (unsigned j = 0u; j < 8u; ++j) {
                 const uint64_t u48 = tile->w8[i + j] & kSyncGf48Mask;
@@ -48,22 +86,24 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
                 accum->root_chk3   ^= chk;
             }
             sync_vaes512_locator_x8(tile->u48 + i, prp, tile->p2h + i, dc8);
-            OCELOT_SYNC_NO_AUTOVEC
-            for (unsigned j = 0u; j < 8u; ++j) {
-                uint8_t pay2[2];
-                const uint16_t v16 = static_cast<uint16_t>(tile->w8[i + j] >> 48u);
-                memcpy(pay2, &v16, 2u);
-                sync_dense11_accum_one(dc8 + j * 11u, pay2, 2u, stateless, accum);
+            if (stateless) {
+                OCELOT_SYNC_NO_AUTOVEC
+                for (unsigned j = 0u; j < 8u; ++j) {
+                    sync_stateless_mod4_step(dc8 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+                }
             }
+            sync_gfni_dense11_key8_batch(dc8, tile->w8 + i, 8u, tile->sb_tmp[7]);
         }
-    } else if (kb == 32u) {
-        uint8_t dc8[8 * 11];
+    } else if (kb == 16u) {
+        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
         for (; i + 8u <= count; i += 8u) {
-            uint64_t sh0a = 0ULL, sh1a = 0ULL, sh0b = 0ULL, sh1b = 0ULL;
-            sync_vaes512_whiten_vtc_key32_x4_sum(keys + static_cast<size_t>(i) * 32u,      prp, tile->wbuf + static_cast<size_t>(i) * 32u,      sh0a, sh1a);
-            sync_vaes512_whiten_vtc_key32_x4_sum(keys + static_cast<size_t>(i + 4u) * 32u, prp, tile->wbuf + static_cast<size_t>(i + 4u) * 32u, sh0b, sh1b);
-            if (sub_vtc) { accum->vtc0 -= (sh0a + sh0b); accum->vtc1 -= (sh1a + sh1b); }
-            else         { accum->vtc0 += (sh0a + sh0b); accum->vtc1 += (sh1a + sh1b); }
+            const SyncU128Pair sh = sync_vaes512_whiten_vtc_key16_x8_sum(
+                keys + static_cast<size_t>(i) * 16u, prp, tile->wbuf + static_cast<size_t>(i) * 32u);
+            if (sub_vtc) { vtc0 -= sh.h0; vtc1 -= sh.h1; }
+            else         { vtc0 += sh.h0; vtc1 += sh.h1; }
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(vtc0), "+r"(vtc1));
+#endif
             OCELOT_SYNC_NO_AUTOVEC
             for (unsigned j = 0u; j < 8u; ++j) {
                 const uint64_t u48 = sync_rd_le48(tile->wbuf + static_cast<size_t>(i + j) * 32u);
@@ -76,39 +116,125 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
             sync_vaes512_locator_x8(tile->u48 + i, prp, tile->p2h + i, dc8);
             OCELOT_SYNC_NO_AUTOVEC
             for (unsigned j = 0u; j < 8u; ++j) {
-                sync_dense11_accum_one(dc8 + j * 11u, tile->wbuf + static_cast<size_t>(i + j) * 32u + 6u, pv, stateless, accum);
+                if (stateless) sync_stateless_mod4_step(dc8 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+                sync_dense11_accum_one(dc8 + j * 11u, tile->wbuf + static_cast<size_t>(i + j) * 32u + 6u, pv, 0u, accum);
+            }
+        }
+    } else if (kb == 32u) {
+        uint8_t* const dc8 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
+        for (; i + 8u <= count; i += 8u) {
+            uint64_t sh0a = 0ULL, sh1a = 0ULL, sh0b = 0ULL, sh1b = 0ULL;
+            sync_vaes512_whiten_vtc_key32_x4_sum(keys + static_cast<size_t>(i) * 32u,      prp, tile->wbuf + static_cast<size_t>(i) * 32u,      sh0a, sh1a);
+            sync_vaes512_whiten_vtc_key32_x4_sum(keys + static_cast<size_t>(i + 4u) * 32u, prp, tile->wbuf + static_cast<size_t>(i + 4u) * 32u, sh0b, sh1b);
+            if (sub_vtc) { vtc0 -= (sh0a + sh0b); vtc1 -= (sh1a + sh1b); }
+            else         { vtc0 += (sh0a + sh0b); vtc1 += (sh1a + sh1b); }
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(vtc0), "+r"(vtc1));
+#endif
+            OCELOT_SYNC_NO_AUTOVEC
+            for (unsigned j = 0u; j < 8u; ++j) {
+                const uint64_t u48 = sync_rd_le48(tile->wbuf + static_cast<size_t>(i + j) * 32u);
+                tile->u48[i + j] = u48;
+                const uint8_t chk = sync_nonlinear_chk3(u48);
+                tile->chk[i + j] = chk;
+                accum->root_parity ^= 1u;
+                accum->root_chk3   ^= chk;
+            }
+            sync_vaes512_locator_x8(tile->u48 + i, prp, tile->p2h + i, dc8);
+            OCELOT_SYNC_NO_AUTOVEC
+            for (unsigned j = 0u; j < 8u; ++j) {
+                if (stateless) sync_stateless_mod4_step(dc8 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+                sync_dense11_accum_one(dc8 + j * 11u, tile->wbuf + static_cast<size_t>(i + j) * 32u + 6u, pv, 0u, accum);
             }
         }
     }
-#elif defined(OCELOT_SYNC_ISA_AVX2_GFNI)
+#elif defined(OCELOT_SYNC_HAS_HW_AES_V128)
     if (kb == 8u) {
+        uint8_t* const dc4 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
         for (; i + 4u <= count; i += 4u) {
-            sync_vaes256_whiten_key8_x4(keys + static_cast<size_t>(i) * 8u, prp, tile->w8 + i);
-            OCELOT_SYNC_NO_AUTOVEC
+            const SyncU128Pair sh = sync_v128_whiten_vtc_key8_x4(keys + static_cast<size_t>(i) * 8u, prp, tile->w8 + i);
+            if (sub_vtc) { vtc0 -= sh.h0; vtc1 -= sh.h1; }
+            else         { vtc0 += sh.h0; vtc1 += sh.h1; }
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(vtc0), "+r"(vtc1));
+#endif
             for (unsigned j = 0u; j < 4u; ++j) {
-                const SyncU128Pair hv = sync_vtc128_one(keys + static_cast<size_t>(i + j) * 8u, 8u, prp);
-                if (sub_vtc) { accum->vtc0 -= hv.h0; accum->vtc1 -= hv.h1; }
-                else         { accum->vtc0 += hv.h0; accum->vtc1 += hv.h1; }
                 const uint64_t u48 = tile->w8[i + j] & kSyncGf48Mask;
                 tile->u48[i + j] = u48;
                 const uint8_t chk = sync_nonlinear_chk3(u48);
                 tile->chk[i + j] = chk;
                 accum->root_parity ^= 1u;
                 accum->root_chk3   ^= chk;
-                uint8_t dc[11];
-                sync_locator_hashes_one(u48, prp, &tile->p2h[i + j], dc);
-                uint8_t pay2[2];
+            }
+            sync_v128_locator_x4(tile->u48 + i, prp, tile->p2h + i, dc4);
+#if defined(OCELOT_SYNC_ISA_AVX2_GFNI)
+            if (stateless) {
+                OCELOT_SYNC_NO_AUTOVEC
+                for (unsigned j = 0u; j < 4u; ++j) {
+                    sync_stateless_mod4_step(dc4 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+                }
+            }
+            sync_gfni_dense11_key8_batch(dc4, tile->w8 + i, 4u, tile->sb_tmp[7]);
+#else
+            for (unsigned j = 0u; j < 4u; ++j) {
+                if (stateless) sync_stateless_mod4_step(dc4 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+                uint8_t* const pay2 = reinterpret_cast<uint8_t*>(tile->sb_tmp[2]);
                 const uint16_t v16 = static_cast<uint16_t>(tile->w8[i + j] >> 48u);
                 memcpy(pay2, &v16, 2u);
-                sync_dense11_accum_one(dc, pay2, 2u, stateless, accum);
+                sync_dense11_accum_one(dc4 + j * 11u, pay2, 2u, 0u, accum);
+            }
+#endif
+        }
+    } else if (kb == 16u) {
+        uint8_t* const dc4 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
+        for (; i + 4u <= count; i += 4u) {
+            const SyncU128Pair sh = sync_v128_whiten_vtc_key16_x4(keys + static_cast<size_t>(i) * 16u, prp, tile->wbuf + static_cast<size_t>(i) * 32u);
+            if (sub_vtc) { vtc0 -= sh.h0; vtc1 -= sh.h1; }
+            else         { vtc0 += sh.h0; vtc1 += sh.h1; }
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(vtc0), "+r"(vtc1));
+#endif
+            for (unsigned j = 0u; j < 4u; ++j) {
+                const uint64_t u48 = sync_rd_le48(tile->wbuf + static_cast<size_t>(i + j) * 32u);
+                tile->u48[i + j] = u48;
+                const uint8_t chk = sync_nonlinear_chk3(u48);
+                tile->chk[i + j] = chk;
+                accum->root_parity ^= 1u;
+                accum->root_chk3   ^= chk;
+            }
+            sync_v128_locator_x4(tile->u48 + i, prp, tile->p2h + i, dc4);
+            for (unsigned j = 0u; j < 4u; ++j) {
+                if (stateless) sync_stateless_mod4_step(dc4 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+                sync_dense11_accum_one(dc4 + j * 11u, tile->wbuf + static_cast<size_t>(i + j) * 32u + 6u, pv, 0u, accum);
+            }
+        }
+    } else if (kb == 32u) {
+        uint8_t* const dc4 = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
+        for (; i + 4u <= count; i += 4u) {
+            const SyncU128Pair sha = sync_v128_whiten_vtc_key32_x2(keys + static_cast<size_t>(i) * 32u,      prp, tile->wbuf + static_cast<size_t>(i) * 32u);
+            const SyncU128Pair shb = sync_v128_whiten_vtc_key32_x2(keys + static_cast<size_t>(i + 2u) * 32u, prp, tile->wbuf + static_cast<size_t>(i + 2u) * 32u);
+            if (sub_vtc) { vtc0 -= (sha.h0 + shb.h0); vtc1 -= (sha.h1 + shb.h1); }
+            else         { vtc0 += (sha.h0 + shb.h0); vtc1 += (sha.h1 + shb.h1); }
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+r"(vtc0), "+r"(vtc1));
+#endif
+            for (unsigned j = 0u; j < 4u; ++j) {
+                const uint64_t u48 = sync_rd_le48(tile->wbuf + static_cast<size_t>(i + j) * 32u);
+                tile->u48[i + j] = u48;
+                const uint8_t chk = sync_nonlinear_chk3(u48);
+                tile->chk[i + j] = chk;
+                accum->root_parity ^= 1u;
+                accum->root_chk3   ^= chk;
+            }
+            sync_v128_locator_x4(tile->u48 + i, prp, tile->p2h + i, dc4);
+            for (unsigned j = 0u; j < 4u; ++j) {
+                if (stateless) sync_stateless_mod4_step(dc4 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+                sync_dense11_accum_one(dc4 + j * 11u, tile->wbuf + static_cast<size_t>(i + j) * 32u + 6u, pv, 0u, accum);
             }
         }
     }
 #endif
 
-    /* Canonical Stage-A cleanup / general path for remaining keys */
-    uint64_t vtc0 = accum->vtc0;
-    uint64_t vtc1 = accum->vtc1;
     OCELOT_SYNC_NO_AUTOVEC
     for (; i < count; ++i) {
         const uint8_t* const kptr = keys + static_cast<size_t>(i) * kb;
@@ -120,24 +246,26 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
 #endif
 
         uint64_t u48 = 0ULL;
-        uint8_t dc[11];
+        uint8_t* const dc  = reinterpret_cast<uint8_t*>(tile->sb_tmp[0]);
         if (kb == 8u) {
             const uint64_t w = sync_whiten_key8_one(sync_rd_le64(kptr), prp);
             tile->w8[i] = w;
             u48 = w & kSyncGf48Mask;
             tile->u48[i] = u48;
             sync_locator_hashes_one(u48, prp, &tile->p2h[i], dc);
-            uint8_t pay2[2];
+            if (stateless) sync_stateless_mod4_step(dc, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+            uint8_t* const pay2 = reinterpret_cast<uint8_t*>(tile->sb_tmp[2]);
             const uint16_t v16 = static_cast<uint16_t>(w >> 48u);
             memcpy(pay2, &v16, 2u);
-            sync_dense11_accum_one(dc, pay2, 2u, stateless, accum);
+            sync_dense11_accum_one(dc, pay2, 2u, 0u, accum);
         } else {
             uint8_t* const wdst = tile->wbuf + static_cast<size_t>(i) * 32u;
             sync_whiten_wide_one(kptr, kb, prp, wdst);
             u48 = sync_rd_le48(wdst);
             tile->u48[i] = u48;
             sync_locator_hashes_one(u48, prp, &tile->p2h[i], dc);
-            sync_dense11_accum_one(dc, wdst + 6u, pv, stateless, accum);
+            if (stateless) sync_stateless_mod4_step(dc, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+            sync_dense11_accum_one(dc, wdst + 6u, pv, 0u, accum);
         }
         const uint8_t chk = sync_nonlinear_chk3(u48);
         tile->chk[i] = chk;
@@ -147,18 +275,21 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
 
     accum->vtc0 = vtc0;
     accum->vtc1 = vtc1;
+    if (stateless) {
+        sync_stateless_mod4_flush(mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1, accum);
+    }
+#if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES) || defined(OCELOT_SYNC_ISA_AVX2_GFNI)
+    if (kb == 8u) {
+        sync_gfni_dense11_key8_flush(tile->sb_tmp[7], accum);
+    }
+#endif
 
-    /* Stage B: GF(2^48) (0x2D) G12 / G24 odd-moment power chain + Tree-1 ut */
 #if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES) || defined(OCELOT_SYNC_ISA_AVX512)
     sync_stage_b_zmm(tile, count, g_head, accum);
 #else
     sync_stage_b_generic(tile, count, g_head, accum);
 #endif
 }
-
-/* ==========================================================================
- * Slot 11: `tu_sync_locator_batch` (Plane-2 Coordinates & 11-Row GF(256) Coeffs)
- * ========================================================================== */
 
 OCELOT_NOINLINE static void tu_sync_locator_batch(
     const OcelotSyncPrpCtx* prp,
@@ -176,6 +307,14 @@ OCELOT_NOINLINE static void tu_sync_locator_batch(
             coords ? (coords + i) : nullptr,
             coeff11 ? (coeff11 + static_cast<size_t>(i) * 11u) : nullptr);
     }
+#elif defined(OCELOT_SYNC_HAS_HW_AES_V128)
+    for (; i + 4u <= count; i += 4u) {
+        sync_v128_locator_x4(
+            locators + i,
+            prp,
+            coords ? (coords + i) : nullptr,
+            coeff11 ? (coeff11 + static_cast<size_t>(i) * 11u) : nullptr);
+    }
 #endif
     for (; i < count; ++i) {
         sync_locator_hashes_one(
@@ -185,10 +324,6 @@ OCELOT_NOINLINE static void tu_sync_locator_batch(
             coeff11 ? (coeff11 + static_cast<size_t>(i) * 11u) : nullptr);
     }
 }
-
-/* ==========================================================================
- * Slot 15: `tu_sync_recover_tile` (Inverse Feistel Unwhiten + Odd-Forced DualVtc128)
- * ========================================================================== */
 
 OCELOT_NOINLINE static void tu_sync_recover_tile(
     const OcelotSyncPrpCtx* prp,
@@ -217,6 +352,59 @@ OCELOT_NOINLINE static void tu_sync_recover_tile(
             sync_vaes512_unwhiten_key8_x8(wk8, prp, rk8);
             memcpy(raw_keys + static_cast<size_t>(i) * 8u, rk8, 64u);
             sync_vaes512_vtc_key8_x8(rk8, prp, hash0 + i, hash1 + i);
+        }
+    } else if (kb == 16u) {
+        for (; i + 8u <= count; i += 8u) {
+            uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 16u;
+            OCELOT_SYNC_NO_AUTOVEC
+            for (unsigned j = 0u; j < 8u; ++j) {
+                sync_wr_le48(dst + j * 16u, locators[i + j] & kSyncGf48Mask);
+                memcpy(dst + j * 16u + 6u, payload + static_cast<size_t>(i + j) * payload_stride, 10u);
+            }
+            sync_vaes512_unwhiten_vtc_key16_x8(dst, prp, dst, hash0 + i, hash1 + i);
+        }
+    } else if (kb == 32u) {
+        for (; i + 4u <= count; i += 4u) {
+            uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 32u;
+            OCELOT_SYNC_NO_AUTOVEC
+            for (unsigned j = 0u; j < 4u; ++j) {
+                sync_wr_le48(dst + j * 32u, locators[i + j] & kSyncGf48Mask);
+                memcpy(dst + j * 32u + 6u, payload + static_cast<size_t>(i + j) * payload_stride, 26u);
+            }
+            sync_vaes512_unwhiten_vtc_key32_x4(dst, prp, dst, hash0 + i, hash1 + i);
+        }
+    }
+#elif defined(OCELOT_SYNC_HAS_HW_AES_V128)
+    if (kb == 8u) {
+        for (; i + 4u <= count; i += 4u) {
+            uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 8u;
+            OCELOT_SYNC_NO_AUTOVEC
+            for (unsigned j = 0u; j < 4u; ++j) {
+                const uint8_t* const p = payload + static_cast<size_t>(i + j) * payload_stride;
+                const uint16_t v16 = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u);
+                sync_wr_le64(dst + j * 8u, (locators[i + j] & kSyncGf48Mask) | (static_cast<uint64_t>(v16) << 48u));
+            }
+            sync_v128_unwhiten_vtc_key8_x4(reinterpret_cast<const uint64_t*>(dst), prp, dst, hash0 + i, hash1 + i);
+        }
+    } else if (kb == 16u) {
+        for (; i + 4u <= count; i += 4u) {
+            uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 16u;
+            OCELOT_SYNC_NO_AUTOVEC
+            for (unsigned j = 0u; j < 4u; ++j) {
+                sync_wr_le48(dst + j * 16u, locators[i + j] & kSyncGf48Mask);
+                memcpy(dst + j * 16u + 6u, payload + static_cast<size_t>(i + j) * payload_stride, 10u);
+            }
+            sync_v128_unwhiten_vtc_key16_x4(dst, prp, dst, hash0 + i, hash1 + i);
+        }
+    } else if (kb == 32u) {
+        for (; i + 2u <= count; i += 2u) {
+            uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 32u;
+            OCELOT_SYNC_NO_AUTOVEC
+            for (unsigned j = 0u; j < 2u; ++j) {
+                sync_wr_le48(dst + j * 32u, locators[i + j] & kSyncGf48Mask);
+                memcpy(dst + j * 32u + 6u, payload + static_cast<size_t>(i + j) * payload_stride, 26u);
+            }
+            sync_v128_unwhiten_vtc_key32_x2(dst, prp, dst, hash0 + i, hash1 + i);
         }
     }
 #endif

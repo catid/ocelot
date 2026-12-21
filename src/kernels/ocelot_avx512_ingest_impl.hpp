@@ -41,6 +41,7 @@ static OCELOT_A512_INGEST_INLINE uint64_t ingest_hxor_zmm_u64(__m512i v) noexcep
     return static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_xor_si128(y, _mm_srli_si128(y, 8))));
 }
 
+template <bool Fast32>
 static OCELOT_A512_INGEST_INLINE void step16_q24_interleaved(
     __m512i& stA, __m512i inA, __m512i& ixA,
     __m512i& stB, __m512i inB, __m512i& ixB,
@@ -99,8 +100,10 @@ static OCELOT_A512_INGEST_INLINE void step16_q24_interleaved(
     const __m512i facB = _mm512_sub_epi64(_mm512_max_epu64(invB, v_one_q24), v_one_q24);
     const __m512i ticA = _mm512_add_epi64(_mm512_slli_epi64(ixA, 1), v_two_c);
     const __m512i ticB = _mm512_add_epi64(_mm512_slli_epi64(ixB, 1), v_two_c);
-    const __m512i addA = _mm512_srli_epi64(_mm512_mullo_epi64(ticA, facA), 25);
-    const __m512i addB = _mm512_srli_epi64(_mm512_mullo_epi64(ticB, facB), 25);
+    const __m512i prodA = Fast32 ? _mm512_mul_epu32(ticA, facA) : _mm512_mullo_epi64(ticA, facA);
+    const __m512i prodB = Fast32 ? _mm512_mul_epu32(ticB, facB) : _mm512_mullo_epi64(ticB, facB);
+    const __m512i addA  = _mm512_srli_epi64(prodA, 25);
+    const __m512i addB  = _mm512_srli_epi64(prodB, 25);
     const __m512i v1 = _mm512_set1_epi64(1);
     __m512i nxA = _mm512_add_epi64(_mm512_add_epi64(ixA, addA), v1);
     __m512i nxB = _mm512_add_epi64(_mm512_add_epi64(ixB, addB), v1);
@@ -167,7 +170,7 @@ struct A512StreamStateNarrow {
     size_t   q_tail;
 };
 
-template <bool IsPair3>
+template <bool IsPair3, bool Fast32>
 OCELOT_NOINLINE void v16_stage_hop0_narrow(
     A512StreamStateNarrow* s,
     size_t rem,
@@ -228,7 +231,7 @@ OCELOT_NOINLINE void v16_stage_hop0_narrow(
             c0_tag += static_cast<uint32_t>(_mm_cvtsi128_si32(t32));
         }
 
-        step16_q24_interleaved(sA, iA, xA, sB, iB, xB, v_c1, v_c2, zE0_7, v_clz_nib,
+        step16_q24_interleaved<Fast32>(sA, iA, xA, sB, iB, xB, v_c1, v_c2, zE0_7, v_clz_nib,
                                v_two_c, v_one_q24, sched, s->fix_u, s->fix_i, s->fix_n);
 
         /* In-place compaction: dst <= rem + i always, and all [rem+i .. rem+i+15] are in regs! */
@@ -256,7 +259,7 @@ OCELOT_NOINLINE void v16_stage_hop0_narrow(
     s->q_tail = dst;
 }
 
-template <bool IsPair3>
+template <bool IsPair3, bool Fast32>
 OCELOT_NOINLINE void v16_step_loop_narrow(
     A512StreamStateNarrow* s,
     uint8_t* cells,
@@ -285,7 +288,7 @@ OCELOT_NOINLINE void v16_step_loop_narrow(
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(ix8),     _mm512_cvtepi64_epi32(ixA));
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(ix8 + 8), _mm512_cvtepi64_epi32(ixB));
 
-        step16_q24_interleaved(stA, inA, ixA, stB, inB, ixB, v_c1, v_c2, zE0_7, v_clz_nib,
+        step16_q24_interleaved<Fast32>(stA, inA, ixA, stB, inB, ixB, v_c1, v_c2, zE0_7, v_clz_nib,
                                v_two_c, v_one_q24, sched, s->fix_u, s->fix_i, s->fix_n);
 
         for (unsigned l = 0; l < 16u; ++l) {
@@ -385,7 +388,8 @@ OCELOT_NOINLINE void ingest_narrow_avx512(
                 tu_gf64_pinsketch_accum_d32(st.q_x0 + base, ch, io_pinsketch_odd);
             }
             key_pos += ch;
-            v16_stage_hop0_narrow<IsPair3>(&st, base, ch, max_cells, sign, c0_x0, c0_x3, c0_tag, sched);
+            if (max_cells < 0x7FFFFFF0u) v16_stage_hop0_narrow<IsPair3, true>(&st, base, ch, max_cells, sign, c0_x0, c0_x3, c0_tag, sched);
+            else v16_stage_hop0_narrow<IsPair3, false>(&st, base, ch, max_cells, sign, c0_x0, c0_x3, c0_tag, sched);
         }
     };
 
@@ -405,7 +409,8 @@ OCELOT_NOINLINE void ingest_narrow_avx512(
                 refill();
                 if (st.q_tail - st.q_head < 16u) break;
             }
-            v16_step_loop_narrow<IsPair3>(&st, io_cells, max_cells, signed_cnt, sched);
+            if (max_cells < 0x7FFFFFF0u) v16_step_loop_narrow<IsPair3, true>(&st, io_cells, max_cells, signed_cnt, sched);
+            else v16_step_loop_narrow<IsPair3, false>(&st, io_cells, max_cells, signed_cnt, sched);
         }
         /* Final drain of the 16 surviving active lanes (runs ONCE per entire batch!) */
         for (unsigned l = 0; l < 16u; ++l) {
@@ -535,7 +540,7 @@ OCELOT_NOINLINE void stage_prf_wide_avx512(
     }
 }
 
-template <uint32_t NumWords>
+template <uint32_t NumWords, bool Fast32>
 OCELOT_NOINLINE void v16_stage_hop0_wide(
     A512StreamStateWide* s,
     size_t rem,
@@ -575,7 +580,7 @@ OCELOT_NOINLINE void v16_stage_hop0_wide(
         __m512i iB = n2 ? _mm512_maskz_loadu_epi64(vmB, s->q_inc + rem + i + 8u) : iA;
         __m512i xB = v_zero;
 
-        step16_q24_interleaved(sA, iA, xA, sB, iB, xB, v_c1, v_c2, zE0_7, v_clz_nib,
+        step16_q24_interleaved<Fast32>(sA, iA, xA, sB, iB, xB, v_c1, v_c2, zE0_7, v_clz_nib,
                                v_two_c, v_one_q24, sched, s->fix_u, s->fix_i, s->fix_n);
 
         const __mmask8 kA = _mm512_cmplt_epu64_mask(xA, v_max) & vmA;
@@ -644,7 +649,7 @@ static OCELOT_A512_INGEST_INLINE void accum_wide_cell_avx512(
     ingest_add_u32x2_u(c + Stride - 8u, stag, scnt);
 }
 
-template <uint32_t NumWords, uint32_t Stride>
+template <uint32_t NumWords, uint32_t Stride, bool Fast32>
 OCELOT_NOINLINE void v16_step_loop_wide(
     A512StreamStateWide* s,
     uint8_t* cells,
@@ -672,7 +677,7 @@ OCELOT_NOINLINE void v16_step_loop_wide(
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(ix8),     _mm512_cvtepi64_epi32(ixA));
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(ix8 + 8), _mm512_cvtepi64_epi32(ixB));
 
-        step16_q24_interleaved(stA, inA, ixA, stB, inB, ixB, v_c1, v_c2, zE0_7, v_clz_nib,
+        step16_q24_interleaved<Fast32>(stA, inA, ixA, stB, inB, ixB, v_c1, v_c2, zE0_7, v_clz_nib,
                                v_two_c, v_one_q24, sched, s->fix_u, s->fix_i, s->fix_n);
 
         for (unsigned l = 0; l < 16u; ++l) {
@@ -772,7 +777,8 @@ OCELOT_NOINLINE void ingest_wide_avx512(
                                   is_pair3, upper_limbs, want_global_s3, want_pinsketch,
                                   io_vtc_lo, io_vtc_hi, io_global_s3, io_pinsketch_odd);
             key_pos += ch;
-            v16_stage_hop0_wide<NumWords>(&st, base, ch, max_cells, sign, c0_words, c0_tag, sched);
+            if (max_cells < 0x7FFFFFF0u) v16_stage_hop0_wide<NumWords, true>(&st, base, ch, max_cells, sign, c0_words, c0_tag, sched);
+            else v16_stage_hop0_wide<NumWords, false>(&st, base, ch, max_cells, sign, c0_words, c0_tag, sched);
         }
     };
 
@@ -791,7 +797,8 @@ OCELOT_NOINLINE void ingest_wide_avx512(
                 refill();
                 if (st.q_tail - st.q_head < 16u) break;
             }
-            v16_step_loop_wide<NumWords, Stride>(&st, io_cells, max_cells, signed_cnt, sched);
+            if (max_cells < 0x7FFFFFF0u) v16_step_loop_wide<NumWords, Stride, true>(&st, io_cells, max_cells, signed_cnt, sched);
+            else v16_step_loop_wide<NumWords, Stride, false>(&st, io_cells, max_cells, signed_cnt, sched);
         }
         for (unsigned l = 0; l < 16u; ++l) {
             uint32_t idx = static_cast<uint32_t>(st.act_idx[l]);

@@ -151,13 +151,21 @@ struct OcelotSyncBinarySolution {
 };
 
 /* Arena-backed scratch view for M4RI, back-substitution, and batched BCH3 (keeps .su <= 4 KiB!) */
+typedef void (*OcelotSyncParSlabBodyFn)(
+    void* body_ctx, uint32_t wid, uint32_t nw, uint8_t* w_gray_mat, uint8_t* w_gray_rhs) noexcept;
+typedef bool (*OcelotSyncParSlabRunFn)(
+    void* par_owner, uint32_t nw, OcelotSyncParSlabBodyFn body_fn, void* body_ctx) noexcept;
+
 struct alignas(64) OcelotSyncKernelScratch {
-    uint8_t*  gray_mat_bytes;   /* >= 45,056 B (11 * 64 * 64 B) aligned 64; also reused for byte LUTs */
-    uint8_t*  gray_rhs_bytes;   /* >= 22,528 B (11 * 64 * 32 B) aligned 64; also reused for pivot buffers */
-    uint64_t* orig_w0;          /* >= max(max_loc_rows, max_core_rows) + 16 */
-    uint64_t* cur_w0;           /* >= max(max_loc_rows, max_core_rows) + 16 */
-    uint64_t* row_aux64;        /* >= max_loc_rows * 4 words (reused as uint16_t row_zmask in core backsub) */
-    uint16_t* nz_r;             /* >= 8,192 entries (16 KiB) */
+    uint8_t*               gray_mat_bytes;   /* >= 45,056 B (11 * 64 * 64 B) aligned 64; also reused for byte LUTs */
+    uint8_t*               gray_rhs_bytes;   /* >= 22,528 B (11 * 64 * 32 B) aligned 64; also reused for pivot buffers */
+    uint64_t*              orig_w0;          /* >= max(max_loc_rows, max_core_rows) + 16 */
+    uint64_t*              cur_w0;           /* >= max(max_loc_rows, max_core_rows) + 16 */
+    uint64_t*              row_aux64;        /* >= max_loc_rows * 4 words (reused as uint16_t row_zmask in core backsub) */
+    uint16_t*              nz_r;             /* >= 8,192 entries (16 KiB) */
+    void*                  par_owner = nullptr;        /* optional SyncDecoder* for Stage-2B parallel trailing slab sweeps */
+    OcelotSyncParSlabRunFn par_run_slabs = nullptr;    /* nullptr in 1T / Stage-2A local */
+    uint32_t               par_max_workers = 0u;       /* 0/1 = serial; 2..4 = parallel trailing slabs */
 };
 
 } // namespace ocelot

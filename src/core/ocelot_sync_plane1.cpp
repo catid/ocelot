@@ -599,7 +599,31 @@ OCELOT_NOINLINE void sync_drain_peel(SyncDecoder& dec) noexcept {
     uint8_t* const              b_tree  = reinterpret_cast<uint8_t*>(w0->u.s2a.loc_mat + 2432u);
 
     for (;;) {
-        while (p1.q_count > 0u) {
+        uint32_t nb2 = 0u;
+        auto flush_deg2_batch = [&]() noexcept {
+            if (nb2 == 0u) return;
+            invoke_sync_bch3_batch(dec.sketch.kt, b_in, b_out, nb2, &ks0);
+            for (uint32_t k = 0u; k < nb2; ++k) {
+                const uint8_t  t = b_tree[k];
+                const uint32_t c = b_cell[k];
+                SyncPlane1Cell& cl = p1.cells[t][c];
+                if (cl.is_split || cl.frozen || p1_cell_is_zero(cl)) continue;
+                if (cl.r_parity != 0u || cl.r_s1_t != b_orig1[k] || cl.r_s3 != b_in[k].s3 || cl.r_s5 != b_in[k].s5) {
+                    p1_enqueue_cell(p1, t, c);
+                    continue;
+                }
+                if (b_out[k].valid != 0u && b_out[k].degree == 2u) {
+                    p1_verify_and_commit_cell(p1, t, c, b_out[k].roots, 2u);
+                }
+            }
+            nb2 = 0u;
+        };
+
+        while (p1.q_count > 0u || nb2 > 0u) {
+            if (p1.q_count == 0u || nb2 == 64u) {
+                flush_deg2_batch();
+                if (p1.q_count == 0u) break;
+            }
             const uint32_t tok = p1.q_buf[p1.q_head];
             if (++p1.q_head == p1.q_cap) p1.q_head = 0u;
             --p1.q_count;
@@ -627,14 +651,14 @@ OCELOT_NOINLINE void sync_drain_peel(SyncDecoder& dec) noexcept {
                 continue;
             }
 
-            b_in[0].s1     = s1_raw;
-            b_in[0].s3     = cl.r_s3;
-            b_in[0].s5     = cl.r_s5;
-            b_in[0].parity = 0u;
-            invoke_sync_bch3_batch(dec.sketch.kt, b_in, b_out, 1u, &ks0);
-            if (b_out[0].valid != 0u && b_out[0].degree == 2u) {
-                p1_verify_and_commit_cell(p1, t, c, b_out[0].roots, 2u);
-            }
+            b_tree[nb2]      = t;
+            b_cell[nb2]      = c;
+            b_orig1[nb2]     = cl.r_s1_t;
+            b_in[nb2].s1     = s1_raw;
+            b_in[nb2].s3     = cl.r_s3;
+            b_in[nb2].s5     = cl.r_s5;
+            b_in[nb2].parity = 0u;
+            ++nb2;
         }
 
         if (p1.q_deg3_len == 0u || !p1_below_occupancy_ceiling(p1)) break;

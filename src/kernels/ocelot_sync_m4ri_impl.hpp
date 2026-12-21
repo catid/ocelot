@@ -268,10 +268,8 @@ OCELOT_NOINLINE static void sync_m4ri_sweep_slab(
     }
 
 #elif defined(OCELOT_SYNC_ISA_AVX2_GFNI) || defined(OCELOT_SYNC_ISA_AVX2)
-    /* 2 sequential 256-bit YMM half-slabs (`k=4` 8-KB L1D table, <= 10 YMM regs -> 0 YMM spills!) */
     __m256i* const piv0 = reinterpret_cast<__m256i*>(piv_aux_buf);
     __m256i (* const nib_p)[16] = reinterpret_cast<__m256i (*)[16]>(piv_aux_buf + 2048u);
-    __m256i (* const tab4)[16]  = reinterpret_cast<__m256i (*)[16]>(gray_mat_buf);
     const __m256i vz = _mm256_setzero_si256();
     const uint32_t n_nib = (b_cnt + 3u) >> 2u;
 
@@ -298,30 +296,75 @@ OCELOT_NOINLINE static void sync_m4ri_sweep_slab(
         }
         if (nz_cnt == 0u) continue;
 
-        for (uint32_t s = 0u; s < 16u; ++s) {
-            const uint32_t bo = s << 2u;
-            tab4[s][0] = vz;
-            for (uint32_t m = 1u; m < 16u; ++m) {
-                const uint32_t prev = m & (m - 1u);
-                const int8_t j = bit_to_j[bo + sync_ctz32(m)];
-                tab4[s][m] = (j >= 0) ? _mm256_xor_si256(tab4[s][prev], piv0[static_cast<unsigned>(j)]) : tab4[s][prev];
+        if (nz_cnt < 48u) {
+            for (uint32_t idx = 0u; idx < nz_cnt; ++idx) {
+                uint64_t m = nz_w[idx];
+                __m256i* dst = reinterpret_cast<__m256i*>(sb + (static_cast<size_t>(nz_r[idx]) << 3u) + hoff);
+                __m256i acc = _mm256_load_si256(dst);
+                while (m != 0ULL) {
+                    const uint32_t b = sync_ctz64(m);
+                    m &= (m - 1ULL);
+                    const int8_t j = bit_to_j[b];
+                    if (j >= 0) acc = _mm256_xor_si256(acc, piv0[static_cast<unsigned>(j)]);
+                }
+                _mm256_store_si256(dst, acc);
             }
+            continue;
         }
-        for (uint32_t idx = 0u; idx < nz_cnt; ++idx) {
-            const uint64_t rw0 = nz_w[idx];
-            __m256i* dst = reinterpret_cast<__m256i*>(sb + (static_cast<size_t>(nz_r[idx]) << 3u) + hoff);
-            __m256i a0 = _mm256_load_si256(dst);
-            __m256i a1 = _mm256_xor_si256(tab4[0][(rw0 >>  0u) & 15ULL], tab4[1][(rw0 >>  4u) & 15ULL]);
-            __m256i a2 = _mm256_xor_si256(tab4[2][(rw0 >>  8u) & 15ULL], tab4[3][(rw0 >> 12u) & 15ULL]);
-            __m256i a3 = _mm256_xor_si256(tab4[4][(rw0 >> 16u) & 15ULL], tab4[5][(rw0 >> 20u) & 15ULL]);
-            a0 = _mm256_xor_si256(_mm256_xor_si256(a0, a1), _mm256_xor_si256(a2, a3));
-            a1 = _mm256_xor_si256(tab4[6][(rw0 >> 24u) & 15ULL], tab4[7][(rw0 >> 28u) & 15ULL]);
-            a2 = _mm256_xor_si256(tab4[8][(rw0 >> 32u) & 15ULL], tab4[9][(rw0 >> 36u) & 15ULL]);
-            a3 = _mm256_xor_si256(tab4[10][(rw0 >> 40u) & 15ULL], tab4[11][(rw0 >> 44u) & 15ULL]);
-            a0 = _mm256_xor_si256(_mm256_xor_si256(a0, a1), _mm256_xor_si256(a2, a3));
-            a1 = _mm256_xor_si256(tab4[12][(rw0 >> 48u) & 15ULL], tab4[13][(rw0 >> 52u) & 15ULL]);
-            a2 = _mm256_xor_si256(tab4[14][(rw0 >> 56u) & 15ULL], tab4[15][(rw0 >> 60u) & 15ULL]);
-            _mm256_store_si256(dst, _mm256_xor_si256(a0, _mm256_xor_si256(a1, a2)));
+
+        if (nz_cnt >= 640u) {
+            __m256i (* const tab6)[64] = reinterpret_cast<__m256i (*)[64]>(gray_mat_buf);
+            for (uint32_t s = 0u; s < 11u; ++s) {
+                const uint32_t bo  = s * 6u;
+                const uint32_t k   = (s == 10u) ? 4u : 6u;
+                const uint32_t tsz = 1u << k;
+                tab6[s][0] = vz;
+                for (uint32_t m = 1u; m < tsz; ++m) {
+                    const uint32_t prev = m & (m - 1u);
+                    const int8_t j = bit_to_j[bo + sync_ctz32(m)];
+                    tab6[s][m] = (j >= 0) ? _mm256_xor_si256(tab6[s][prev], piv0[static_cast<unsigned>(j)]) : tab6[s][prev];
+                }
+            }
+            for (uint32_t idx = 0u; idx < nz_cnt; ++idx) {
+                const uint64_t rw0 = nz_w[idx];
+                __m256i* dst = reinterpret_cast<__m256i*>(sb + (static_cast<size_t>(nz_r[idx]) << 3u) + hoff);
+                __m256i a0 = _mm256_load_si256(dst);
+                __m256i a1 = _mm256_xor_si256(tab6[0][(rw0 >>  0u) & 63ULL], tab6[1][(rw0 >>  6u) & 63ULL]);
+                __m256i a2 = _mm256_xor_si256(tab6[2][(rw0 >> 12u) & 63ULL], tab6[3][(rw0 >> 18u) & 63ULL]);
+                __m256i a3 = _mm256_xor_si256(tab6[4][(rw0 >> 24u) & 63ULL], tab6[5][(rw0 >> 30u) & 63ULL]);
+                a0 = _mm256_xor_si256(_mm256_xor_si256(a0, a1), _mm256_xor_si256(a2, a3));
+                a1 = _mm256_xor_si256(tab6[6][(rw0 >> 36u) & 63ULL], tab6[7][(rw0 >> 42u) & 63ULL]);
+                a2 = _mm256_xor_si256(tab6[8][(rw0 >> 48u) & 63ULL], tab6[9][(rw0 >> 54u) & 63ULL]);
+                a3 = tab6[10][(rw0 >> 60u) & 15ULL];
+                _mm256_store_si256(dst, _mm256_xor_si256(_mm256_xor_si256(a0, a1), _mm256_xor_si256(a2, a3)));
+            }
+        } else {
+            __m256i (* const tab4)[16] = reinterpret_cast<__m256i (*)[16]>(gray_mat_buf);
+            for (uint32_t s = 0u; s < 16u; ++s) {
+                const uint32_t bo = s << 2u;
+                tab4[s][0] = vz;
+                for (uint32_t m = 1u; m < 16u; ++m) {
+                    const uint32_t prev = m & (m - 1u);
+                    const int8_t j = bit_to_j[bo + sync_ctz32(m)];
+                    tab4[s][m] = (j >= 0) ? _mm256_xor_si256(tab4[s][prev], piv0[static_cast<unsigned>(j)]) : tab4[s][prev];
+                }
+            }
+            for (uint32_t idx = 0u; idx < nz_cnt; ++idx) {
+                const uint64_t rw0 = nz_w[idx];
+                __m256i* dst = reinterpret_cast<__m256i*>(sb + (static_cast<size_t>(nz_r[idx]) << 3u) + hoff);
+                __m256i a0 = _mm256_load_si256(dst);
+                __m256i a1 = _mm256_xor_si256(tab4[0][(rw0 >>  0u) & 15ULL], tab4[1][(rw0 >>  4u) & 15ULL]);
+                __m256i a2 = _mm256_xor_si256(tab4[2][(rw0 >>  8u) & 15ULL], tab4[3][(rw0 >> 12u) & 15ULL]);
+                __m256i a3 = _mm256_xor_si256(tab4[4][(rw0 >> 16u) & 15ULL], tab4[5][(rw0 >> 20u) & 15ULL]);
+                a0 = _mm256_xor_si256(_mm256_xor_si256(a0, a1), _mm256_xor_si256(a2, a3));
+                a1 = _mm256_xor_si256(tab4[6][(rw0 >> 24u) & 15ULL], tab4[7][(rw0 >> 28u) & 15ULL]);
+                a2 = _mm256_xor_si256(tab4[8][(rw0 >> 32u) & 15ULL], tab4[9][(rw0 >> 36u) & 15ULL]);
+                a3 = _mm256_xor_si256(tab4[10][(rw0 >> 40u) & 15ULL], tab4[11][(rw0 >> 44u) & 15ULL]);
+                a0 = _mm256_xor_si256(_mm256_xor_si256(a0, a1), _mm256_xor_si256(a2, a3));
+                a1 = _mm256_xor_si256(tab4[12][(rw0 >> 48u) & 15ULL], tab4[13][(rw0 >> 52u) & 15ULL]);
+                a2 = _mm256_xor_si256(tab4[14][(rw0 >> 56u) & 15ULL], tab4[15][(rw0 >> 60u) & 15ULL]);
+                _mm256_store_si256(dst, _mm256_xor_si256(a0, _mm256_xor_si256(a1, a2)));
+            }
         }
     }
 
@@ -568,6 +611,90 @@ OCELOT_NOINLINE static void sync_m4ri_sweep_slab(
  * Slot 13: `tu_sync_binary_factor` (Slab-Major M4RI Factorization, .su <= 2.5 KiB!)
  * ========================================================================== */
 
+struct SyncParSlabSweepCtx {
+    uint64_t*       mat;
+    uint32_t        nrows;
+    uint32_t        s_start;
+    uint32_t        n_slabs;
+    uint32_t        r_piv;
+    uint32_t        b_cnt;
+    const uint64_t* inv_T;
+    const int8_t*   bit_to_j;
+    const uint16_t* nz_r;
+    const uint64_t* ow;
+    uint32_t        nz_cnt;
+};
+
+static void sync_m4ri_par_slab_body(
+    void* raw, uint32_t wid, uint32_t n_w, uint8_t* gmat, uint8_t* grhs) noexcept
+{
+    const SyncParSlabSweepCtx* const c = static_cast<const SyncParSlabSweepCtx*>(raw);
+    const uint32_t sb_beg = (c->n_slabs * wid) / n_w;
+    const uint32_t sb_end = (c->n_slabs * (wid + 1u)) / n_w;
+    for (uint32_t si = sb_beg; si < sb_end; ++si) {
+        sync_m4ri_sweep_slab(
+            sync_slab_row_ptr(c->mat, c->nrows, c->s_start + si, 0u),
+            c->r_piv, c->b_cnt, c->inv_T, c->bit_to_j, c->nz_r, c->ow, c->nz_cnt,
+            gmat, grhs);
+    }
+}
+
+OCELOT_NOINLINE static uint32_t sync_m4ri_find_pivot_cw(
+    const uint64_t* cw, uint32_t nrows, uint32_t dst_r, uint64_t bit) noexcept
+{
+    uint32_t r = dst_r;
+#if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES) || defined(OCELOT_SYNC_ISA_AVX512)
+    const __m512i vbit = _mm512_set1_epi64(static_cast<long long>(bit));
+    for (; r + 8u <= nrows; r += 8u) {
+        const __mmask8 mk = _mm512_test_epi64_mask(_mm512_loadu_si512(cw + r), vbit);
+        if (mk != 0u) return r + sync_ctz32(mk);
+    }
+#endif
+    OCELOT_SYNC_NO_AUTOVEC
+    for (; r < nrows; ++r) {
+        if ((cw[r] & bit) != 0ULL) return r;
+    }
+    return UINT32_MAX;
+}
+
+OCELOT_NOINLINE static void sync_m4ri_elim_cw(
+    uint64_t* cw, uint32_t nrows, uint32_t ru, uint64_t bit, uint64_t red_x) noexcept
+{
+#if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES) || defined(OCELOT_SYNC_ISA_AVX512)
+    const __m512i vbit = _mm512_set1_epi64(static_cast<long long>(bit));
+    const __m512i vred = _mm512_set1_epi64(static_cast<long long>(red_x));
+    for (; ru + 8u <= nrows; ru += 8u) {
+        const __m512i v = _mm512_loadu_si512(cw + ru);
+        const __mmask8 mk = _mm512_test_epi64_mask(v, vbit);
+        if (mk != 0u) _mm512_storeu_si512(cw + ru, _mm512_mask_xor_epi64(v, mk, v, vred));
+    }
+#elif defined(OCELOT_SYNC_ISA_AVX2_GFNI) || defined(OCELOT_SYNC_ISA_AVX2)
+    const __m256i vbit = _mm256_set1_epi64x(static_cast<long long>(bit));
+    const __m256i vred = _mm256_set1_epi64x(static_cast<long long>(red_x));
+    for (; ru + 4u <= nrows; ru += 4u) {
+        const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cw + ru));
+        const __m256i eq = _mm256_cmpeq_epi64(_mm256_and_si256(v, vbit), vbit);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(cw + ru), _mm256_xor_si256(v, _mm256_and_si256(eq, vred)));
+    }
+#elif defined(OCELOT_SYNC_ISA_NEON_V80) || defined(OCELOT_SYNC_ISA_NEON_PMULL)
+    const uint64x2_t vbit = vdupq_n_u64(bit);
+    const uint64x2_t vred = vdupq_n_u64(red_x);
+    OCELOT_SYNC_NO_AUTOVEC
+    for (; ru + 2u <= nrows; ru += 2u) {
+        const uint64x2_t v = vld1q_u64(cw + ru);
+        const uint64x2_t mk = vtstq_u64(v, vbit);
+        vst1q_u64(cw + ru, veorq_u64(v, vandq_u64(mk, vred)));
+    }
+#endif
+    OCELOT_SYNC_NO_AUTOVEC
+    for (; ru < nrows; ++ru) {
+        if ((cw[ru] & bit) != 0ULL) cw[ru] ^= red_x;
+    }
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("no-tree-vectorize")))
+#endif
 OCELOT_NOINLINE static uint32_t tu_sync_binary_factor(
     OcelotSyncBinarySystem* sys,
     OcelotSyncKernelScratch* scratch) noexcept
@@ -622,22 +749,7 @@ OCELOT_NOINLINE static uint32_t tu_sync_binary_factor(
             const uint32_t cb    = c & 63u;
             const uint64_t bit   = 1ULL << cb;
             const uint32_t dst_r = r_piv + b_cnt;
-            uint32_t found       = UINT32_MAX;
-            uint32_t r           = dst_r;
-
-#if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES) || defined(OCELOT_SYNC_ISA_AVX512)
-            const __m512i vbit = _mm512_set1_epi64(static_cast<long long>(bit));
-            for (; r + 8u <= nrows; r += 8u) {
-                const __mmask8 mk = _mm512_test_epi64_mask(_mm512_loadu_si512(cw + r), vbit);
-                if (mk != 0u) { found = r + sync_ctz32(mk); break; }
-            }
-#endif
-            if (found == UINT32_MAX) {
-                OCELOT_SYNC_NO_AUTOVEC
-                for (; r < nrows; ++r) {
-                    if ((cw[r] & bit) != 0ULL) { found = r; break; }
-                }
-            }
+            const uint32_t found = sync_m4ri_find_pivot_cw(cw, nrows, dst_r, bit);
             if (found == UINT32_MAX) continue;
 
             if (found != dst_r) {
@@ -651,36 +763,7 @@ OCELOT_NOINLINE static uint32_t tu_sync_binary_factor(
             }
 
             const uint64_t red_x = cw[dst_r];
-            uint32_t ru = dst_r + 1u;
-#if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES) || defined(OCELOT_SYNC_ISA_AVX512)
-            const __m512i vred = _mm512_set1_epi64(static_cast<long long>(red_x));
-            for (; ru + 8u <= nrows; ru += 8u) {
-                const __m512i v = _mm512_loadu_si512(cw + ru);
-                const __mmask8 mk = _mm512_test_epi64_mask(v, vbit);
-                if (mk != 0u) _mm512_storeu_si512(cw + ru, _mm512_mask_xor_epi64(v, mk, v, vred));
-            }
-#elif defined(OCELOT_SYNC_ISA_AVX2_GFNI) || defined(OCELOT_SYNC_ISA_AVX2)
-            const __m256i vbit = _mm256_set1_epi64x(static_cast<long long>(bit));
-            const __m256i vred = _mm256_set1_epi64x(static_cast<long long>(red_x));
-            for (; ru + 4u <= nrows; ru += 4u) {
-                const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cw + ru));
-                const __m256i eq = _mm256_cmpeq_epi64(_mm256_and_si256(v, vbit), vbit);
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(cw + ru), _mm256_xor_si256(v, _mm256_and_si256(eq, vred)));
-            }
-#elif defined(OCELOT_SYNC_ISA_NEON_V80) || defined(OCELOT_SYNC_ISA_NEON_PMULL)
-            const uint64x2_t vbit = vdupq_n_u64(bit);
-            const uint64x2_t vred = vdupq_n_u64(red_x);
-            OCELOT_SYNC_NO_AUTOVEC
-            for (; ru + 2u <= nrows; ru += 2u) {
-                const uint64x2_t v = vld1q_u64(cw + ru);
-                const uint64x2_t mk = vtstq_u64(v, vbit);
-                vst1q_u64(cw + ru, veorq_u64(v, vandq_u64(mk, vred)));
-            }
-#endif
-            OCELOT_SYNC_NO_AUTOVEC
-            for (; ru < nrows; ++ru) {
-                if ((cw[ru] & bit) != 0ULL) cw[ru] ^= red_x;
-            }
+            sync_m4ri_elim_cw(cw, nrows, dst_r + 1u, bit, red_x);
 
             uint64_t m = ow[dst_r] & pmask;
             uint64_t comb = 1ULL << b_cnt;
@@ -824,11 +907,31 @@ OCELOT_NOINLINE static uint32_t tu_sync_binary_factor(
         }
 
         const uint32_t n_slabs = total_slabs - s_start;
-        for (uint32_t si = 0u; si < n_slabs; ++si) {
-            sync_m4ri_sweep_slab(
-                sync_slab_row_ptr(mat, nrows, s_start + si, 0u),
-                r_piv, b_cnt, inv_T, bit_to_j, nz_r, ow, nz_cnt,
-                scratch->gray_mat_bytes, scratch->gray_rhs_bytes);
+        if (scratch->par_max_workers > 1u && scratch->par_run_slabs != nullptr &&
+            n_slabs >= 2u && static_cast<uint64_t>(nz_cnt) * n_slabs >= 1536ULL) {
+            SyncParSlabSweepCtx* const pctx = reinterpret_cast<SyncParSlabSweepCtx*>(pmeta + 1408u);
+            pctx->mat      = mat;
+            pctx->nrows    = nrows;
+            pctx->s_start  = s_start;
+            pctx->n_slabs  = n_slabs;
+            pctx->r_piv    = r_piv;
+            pctx->b_cnt    = b_cnt;
+            pctx->inv_T    = inv_T;
+            pctx->bit_to_j = bit_to_j;
+            pctx->nz_r     = nz_r;
+            pctx->ow       = ow;
+            pctx->nz_cnt   = nz_cnt;
+            const uint32_t nw = (n_slabs < scratch->par_max_workers) ? n_slabs : scratch->par_max_workers;
+            if (!scratch->par_run_slabs(scratch->par_owner, nw, sync_m4ri_par_slab_body, pctx)) {
+                return 0u;
+            }
+        } else {
+            for (uint32_t si = 0u; si < n_slabs; ++si) {
+                sync_m4ri_sweep_slab(
+                    sync_slab_row_ptr(mat, nrows, s_start + si, 0u),
+                    r_piv, b_cnt, inv_T, bit_to_j, nz_r, ow, nz_cnt,
+                    scratch->gray_mat_bytes, scratch->gray_rhs_bytes);
+            }
         }
 
         out_rank += b_cnt;

@@ -336,6 +336,7 @@ static inline __attribute__((always_inline)) void sync_aesenc3_blk(
     wasm_v128_store(out, v);
 }
 
+
 #else /* OCELOT_SYNC_ISA_SCALAR */
 
 /* Pure GPR Scalar 4-KB T-table AESENC (`0` SIMD registers, `100%` bit-exact to hardware AESENC!) */
@@ -364,6 +365,7 @@ static inline __attribute__((always_inline)) void sync_aesenc3_blk(
 }
 
 #endif
+
 
 /* ==========================================================================
  * Single-Key Canonical Feistel Whiten / Unwhiten & DualVtc128 (8B, 16B, 32B)
@@ -434,6 +436,355 @@ static inline __attribute__((always_inline)) uint64_t sync_v128_hi64(sync_v128_t
 static inline __attribute__((always_inline)) sync_v128_t sync_v128_xor(sync_v128_t a, sync_v128_t b) noexcept { return wasm_v128_xor(a, b); }
 static inline __attribute__((always_inline)) sync_v128_t sync_v128_aes(sync_v128_t s, sync_v128_t rk) noexcept { return sync_aesenc_128_wasm(s, rk); }
 #endif
+
+#if defined(OCELOT_SYNC_ISA_AVX512) || defined(OCELOT_SYNC_ISA_AVX2_GFNI) || \
+    defined(OCELOT_SYNC_ISA_AVX2)   || defined(OCELOT_SYNC_ISA_NEON_PMULL)
+#define OCELOT_SYNC_HAS_HW_AES_V128 1
+
+#if defined(OCELOT_SYNC_ISA_NEON_PMULL)
+static inline __attribute__((always_inline)) sync_v128_t sync_v128_aes3(
+    sync_v128_t s, sync_v128_t rk0, sync_v128_t rk1, sync_v128_t rk2) noexcept {
+    return sync_aesenc3_128(s, rk0, rk1, rk2);
+}
+#else
+static inline __attribute__((always_inline)) sync_v128_t sync_v128_aes3(
+    sync_v128_t s, sync_v128_t rk0, sync_v128_t rk1, sync_v128_t rk2) noexcept {
+    return sync_v128_aes(sync_v128_aes(sync_v128_aes(s, rk0), rk1), rk2);
+}
+#endif
+
+static inline __attribute__((always_inline)) void sync_store_dc11_from_v128(sync_v128_t vd, uint8_t* out_dc11) noexcept {
+    const uint64_t lo = sync_v128_lo64(vd);
+    const uint64_t hi = sync_v128_hi64(vd);
+    for (unsigned r = 0u; r < 8u; ++r) {
+        const uint8_t b = static_cast<uint8_t>((lo >> (r * 8u)) & 0xFFULL);
+        out_dc11[r] = (b == 0u) ? static_cast<uint8_t>(r + 1u) : b;
+    }
+    for (unsigned r = 8u; r < kSyncP2DenseRows; ++r) {
+        const uint8_t b = static_cast<uint8_t>((hi >> ((r - 8u) * 8u)) & 0xFFULL);
+        out_dc11[r] = (b == 0u) ? static_cast<uint8_t>(r + 1u) : b;
+    }
+}
+
+OCELOT_NOINLINE static void sync_v128_locator_x4(
+    const uint64_t* u4, const OcelotSyncPrpCtx* prp, uint64_t* out_coords, uint8_t* out_dc44) noexcept
+{
+    const uint64_t u0 = u4[0] & kSyncGf48Mask;
+    const uint64_t u1 = u4[1] & kSyncGf48Mask;
+    const uint64_t u2 = u4[2] & kSyncGf48Mask;
+    const uint64_t u3 = u4[3] & kSyncGf48Mask;
+
+    if (out_coords) {
+        sync_v128_t s0 = sync_v128_u64(u0);
+        sync_v128_t s1 = sync_v128_u64(u1);
+        sync_v128_t s2 = sync_v128_u64(u2);
+        sync_v128_t s3 = sync_v128_u64(u3);
+        for (unsigned r = 0u; r < 3u; ++r) {
+            const sync_v128_t rk = sync_v128_ld(prp->coords[r]);
+            s0 = sync_v128_aes(s0, rk);
+            s1 = sync_v128_aes(s1, rk);
+            s2 = sync_v128_aes(s2, rk);
+            s3 = sync_v128_aes(s3, rk);
+        }
+        out_coords[0] = sync_v128_lo64(s0);
+        out_coords[1] = sync_v128_lo64(s1);
+        out_coords[2] = sync_v128_lo64(s2);
+        out_coords[3] = sync_v128_lo64(s3);
+    }
+    if (out_dc44) {
+        sync_v128_t d0 = sync_v128_u64(u0);
+        sync_v128_t d1 = sync_v128_u64(u1);
+        sync_v128_t d2 = sync_v128_u64(u2);
+        sync_v128_t d3 = sync_v128_u64(u3);
+        for (unsigned r = 0u; r < 3u; ++r) {
+            const sync_v128_t rk = sync_v128_ld(prp->dense[r]);
+            d0 = sync_v128_aes(d0, rk);
+            d1 = sync_v128_aes(d1, rk);
+            d2 = sync_v128_aes(d2, rk);
+            d3 = sync_v128_aes(d3, rk);
+        }
+        sync_store_dc11_from_v128(d0, out_dc44 +  0u);
+        sync_store_dc11_from_v128(d1, out_dc44 + 11u);
+        sync_store_dc11_from_v128(d2, out_dc44 + 22u);
+        sync_store_dc11_from_v128(d3, out_dc44 + 33u);
+    }
+}
+
+OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key8_x4(
+    const uint8_t* raw4, const OcelotSyncPrpCtx* prp, uint64_t* out_w4) noexcept
+{
+    uint64_t sum_h0 = 0ULL, sum_h1 = 0ULL;
+    const uint64_t k0 = sync_rd_le64(raw4 +  0u);
+    const uint64_t k1 = sync_rd_le64(raw4 +  8u);
+    const uint64_t k2 = sync_rd_le64(raw4 + 16u);
+    const uint64_t k3 = sync_rd_le64(raw4 + 24u);
+
+    {
+        sync_v128_t v0 = sync_v128_u64(k0);
+        sync_v128_t v1 = sync_v128_u64(k1);
+        sync_v128_t v2 = sync_v128_u64(k2);
+        sync_v128_t v3 = sync_v128_u64(k3);
+        for (unsigned r = 0u; r < 3u; ++r) {
+            const sync_v128_t vk = sync_v128_ld(prp->vtc[r]);
+            v0 = sync_v128_aes(v0, vk);
+            v1 = sync_v128_aes(v1, vk);
+            v2 = sync_v128_aes(v2, vk);
+            v3 = sync_v128_aes(v3, vk);
+        }
+        sum_h0 = (sync_v128_lo64(v0) | 1ULL) + (sync_v128_lo64(v1) | 1ULL) +
+                 (sync_v128_lo64(v2) | 1ULL) + (sync_v128_lo64(v3) | 1ULL);
+        sum_h1 = (sync_v128_hi64(v0) | 1ULL) + (sync_v128_hi64(v1) | 1ULL) +
+                 (sync_v128_hi64(v2) | 1ULL) + (sync_v128_hi64(v3) | 1ULL);
+    }
+
+    uint32_t L0 = static_cast<uint32_t>(k0), R0 = static_cast<uint32_t>(k0 >> 32u);
+    uint32_t L1 = static_cast<uint32_t>(k1), R1 = static_cast<uint32_t>(k1 >> 32u);
+    uint32_t L2 = static_cast<uint32_t>(k2), R2 = static_cast<uint32_t>(k2 >> 32u);
+    uint32_t L3 = static_cast<uint32_t>(k3), R3 = static_cast<uint32_t>(k3 >> 32u);
+    for (unsigned r = 0u; r < 4u; ++r) {
+        const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2u * r]);
+        const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2u * r + 1u]);
+        sync_v128_t s0 = sync_v128_aes(sync_v128_u32(R0), fk0);
+        sync_v128_t s1 = sync_v128_aes(sync_v128_u32(R1), fk0);
+        sync_v128_t s2 = sync_v128_aes(sync_v128_u32(R2), fk0);
+        sync_v128_t s3 = sync_v128_aes(sync_v128_u32(R3), fk0);
+        s0 = sync_v128_aes(s0, fk1);
+        s1 = sync_v128_aes(s1, fk1);
+        s2 = sync_v128_aes(s2, fk1);
+        s3 = sync_v128_aes(s3, fk1);
+        const uint32_t nR0 = L0 ^ sync_v128_lo32(s0); L0 = R0; R0 = nR0;
+        const uint32_t nR1 = L1 ^ sync_v128_lo32(s1); L1 = R1; R1 = nR1;
+        const uint32_t nR2 = L2 ^ sync_v128_lo32(s2); L2 = R2; R2 = nR2;
+        const uint32_t nR3 = L3 ^ sync_v128_lo32(s3); L3 = R3; R3 = nR3;
+    }
+    out_w4[0] = static_cast<uint64_t>(L0) | (static_cast<uint64_t>(R0) << 32u);
+    out_w4[1] = static_cast<uint64_t>(L1) | (static_cast<uint64_t>(R1) << 32u);
+    out_w4[2] = static_cast<uint64_t>(L2) | (static_cast<uint64_t>(R2) << 32u);
+    out_w4[3] = static_cast<uint64_t>(L3) | (static_cast<uint64_t>(R3) << 32u);
+    return SyncU128Pair{sum_h0, sum_h1};
+}
+
+OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key8_x4(
+    const uint64_t* wk4, const OcelotSyncPrpCtx* prp, uint8_t* out_raw4, uint64_t* out_h0, uint64_t* out_h1) noexcept
+{
+    uint32_t L0 = static_cast<uint32_t>(wk4[0]), R0 = static_cast<uint32_t>(wk4[0] >> 32u);
+    uint32_t L1 = static_cast<uint32_t>(wk4[1]), R1 = static_cast<uint32_t>(wk4[1] >> 32u);
+    uint32_t L2 = static_cast<uint32_t>(wk4[2]), R2 = static_cast<uint32_t>(wk4[2] >> 32u);
+    uint32_t L3 = static_cast<uint32_t>(wk4[3]), R3 = static_cast<uint32_t>(wk4[3] >> 32u);
+    for (int r = 3; r >= 0; --r) {
+        const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2 * r]);
+        const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2 * r + 1]);
+        sync_v128_t s0 = sync_v128_aes(sync_v128_u32(L0), fk0);
+        sync_v128_t s1 = sync_v128_aes(sync_v128_u32(L1), fk0);
+        sync_v128_t s2 = sync_v128_aes(sync_v128_u32(L2), fk0);
+        sync_v128_t s3 = sync_v128_aes(sync_v128_u32(L3), fk0);
+        s0 = sync_v128_aes(s0, fk1);
+        s1 = sync_v128_aes(s1, fk1);
+        s2 = sync_v128_aes(s2, fk1);
+        s3 = sync_v128_aes(s3, fk1);
+        const uint32_t pL0 = R0 ^ sync_v128_lo32(s0); R0 = L0; L0 = pL0;
+        const uint32_t pL1 = R1 ^ sync_v128_lo32(s1); R1 = L1; L1 = pL1;
+        const uint32_t pL2 = R2 ^ sync_v128_lo32(s2); R2 = L2; L2 = pL2;
+        const uint32_t pL3 = R3 ^ sync_v128_lo32(s3); R3 = L3; L3 = pL3;
+    }
+    const uint64_t k0 = static_cast<uint64_t>(L0) | (static_cast<uint64_t>(R0) << 32u);
+    const uint64_t k1 = static_cast<uint64_t>(L1) | (static_cast<uint64_t>(R1) << 32u);
+    const uint64_t k2 = static_cast<uint64_t>(L2) | (static_cast<uint64_t>(R2) << 32u);
+    const uint64_t k3 = static_cast<uint64_t>(L3) | (static_cast<uint64_t>(R3) << 32u);
+    sync_wr_le64(out_raw4 +  0u, k0);
+    sync_wr_le64(out_raw4 +  8u, k1);
+    sync_wr_le64(out_raw4 + 16u, k2);
+    sync_wr_le64(out_raw4 + 24u, k3);
+
+    sync_v128_t v0 = sync_v128_u64(k0);
+    sync_v128_t v1 = sync_v128_u64(k1);
+    sync_v128_t v2 = sync_v128_u64(k2);
+    sync_v128_t v3 = sync_v128_u64(k3);
+    for (unsigned r = 0u; r < 3u; ++r) {
+        const sync_v128_t vk = sync_v128_ld(prp->vtc[r]);
+        v0 = sync_v128_aes(v0, vk);
+        v1 = sync_v128_aes(v1, vk);
+        v2 = sync_v128_aes(v2, vk);
+        v3 = sync_v128_aes(v3, vk);
+    }
+    out_h0[0] = sync_v128_lo64(v0) | 1ULL; out_h1[0] = sync_v128_hi64(v0) | 1ULL;
+    out_h0[1] = sync_v128_lo64(v1) | 1ULL; out_h1[1] = sync_v128_hi64(v1) | 1ULL;
+    out_h0[2] = sync_v128_lo64(v2) | 1ULL; out_h1[2] = sync_v128_hi64(v2) | 1ULL;
+    out_h0[3] = sync_v128_lo64(v3) | 1ULL; out_h1[3] = sync_v128_hi64(v3) | 1ULL;
+}
+
+OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key16_x4(
+    const uint8_t* raw4, const OcelotSyncPrpCtx* prp, uint8_t* out_wbuf32x4) noexcept
+{
+    uint64_t sum_h0 = 0ULL, sum_h1 = 0ULL;
+    {
+        sync_v128_t v0 = sync_v128_ld(raw4 +  0u);
+        sync_v128_t v1 = sync_v128_ld(raw4 + 16u);
+        sync_v128_t v2 = sync_v128_ld(raw4 + 32u);
+        sync_v128_t v3 = sync_v128_ld(raw4 + 48u);
+        for (unsigned r = 0u; r < 3u; ++r) {
+            const sync_v128_t vk = sync_v128_ld(prp->vtc[r]);
+            v0 = sync_v128_aes(v0, vk);
+            v1 = sync_v128_aes(v1, vk);
+            v2 = sync_v128_aes(v2, vk);
+            v3 = sync_v128_aes(v3, vk);
+        }
+        sum_h0 = (sync_v128_lo64(v0) | 1ULL) + (sync_v128_lo64(v1) | 1ULL) +
+                 (sync_v128_lo64(v2) | 1ULL) + (sync_v128_lo64(v3) | 1ULL);
+        sum_h1 = (sync_v128_hi64(v0) | 1ULL) + (sync_v128_hi64(v1) | 1ULL) +
+                 (sync_v128_hi64(v2) | 1ULL) + (sync_v128_hi64(v3) | 1ULL);
+    }
+
+    uint64_t L0 = sync_rd_le64(raw4 +  0u), R0 = sync_rd_le64(raw4 +  8u);
+    uint64_t L1 = sync_rd_le64(raw4 + 16u), R1 = sync_rd_le64(raw4 + 24u);
+    uint64_t L2 = sync_rd_le64(raw4 + 32u), R2 = sync_rd_le64(raw4 + 40u);
+    uint64_t L3 = sync_rd_le64(raw4 + 48u), R3 = sync_rd_le64(raw4 + 56u);
+    for (unsigned r = 0u; r < 4u; ++r) {
+        const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2u * r]);
+        const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2u * r + 1u]);
+        sync_v128_t s0 = sync_v128_aes(sync_v128_u64(R0), fk0);
+        sync_v128_t s1 = sync_v128_aes(sync_v128_u64(R1), fk0);
+        sync_v128_t s2 = sync_v128_aes(sync_v128_u64(R2), fk0);
+        sync_v128_t s3 = sync_v128_aes(sync_v128_u64(R3), fk0);
+        s0 = sync_v128_aes(s0, fk1);
+        s1 = sync_v128_aes(s1, fk1);
+        s2 = sync_v128_aes(s2, fk1);
+        s3 = sync_v128_aes(s3, fk1);
+        const uint64_t nR0 = L0 ^ sync_v128_lo64(s0); L0 = R0; R0 = nR0;
+        const uint64_t nR1 = L1 ^ sync_v128_lo64(s1); L1 = R1; R1 = nR1;
+        const uint64_t nR2 = L2 ^ sync_v128_lo64(s2); L2 = R2; R2 = nR2;
+        const uint64_t nR3 = L3 ^ sync_v128_lo64(s3); L3 = R3; R3 = nR3;
+    }
+    sync_wr_le64(out_wbuf32x4 +  0u, L0); sync_wr_le64(out_wbuf32x4 +   8u, R0);
+    sync_wr_le64(out_wbuf32x4 + 32u, L1); sync_wr_le64(out_wbuf32x4 +  40u, R1);
+    sync_wr_le64(out_wbuf32x4 + 64u, L2); sync_wr_le64(out_wbuf32x4 +  72u, R2);
+    sync_wr_le64(out_wbuf32x4 + 96u, L3); sync_wr_le64(out_wbuf32x4 + 104u, R3);
+    return SyncU128Pair{sum_h0, sum_h1};
+}
+
+OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key16_x4(
+    const uint8_t* w4_16, const OcelotSyncPrpCtx* prp, uint8_t* out_raw4, uint64_t* out_h0, uint64_t* out_h1) noexcept
+{
+    uint64_t L0 = sync_rd_le64(w4_16 +  0u), R0 = sync_rd_le64(w4_16 +  8u);
+    uint64_t L1 = sync_rd_le64(w4_16 + 16u), R1 = sync_rd_le64(w4_16 + 24u);
+    uint64_t L2 = sync_rd_le64(w4_16 + 32u), R2 = sync_rd_le64(w4_16 + 40u);
+    uint64_t L3 = sync_rd_le64(w4_16 + 48u), R3 = sync_rd_le64(w4_16 + 56u);
+    for (int r = 3; r >= 0; --r) {
+        const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2 * r]);
+        const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2 * r + 1]);
+        sync_v128_t s0 = sync_v128_aes(sync_v128_u64(L0), fk0);
+        sync_v128_t s1 = sync_v128_aes(sync_v128_u64(L1), fk0);
+        sync_v128_t s2 = sync_v128_aes(sync_v128_u64(L2), fk0);
+        sync_v128_t s3 = sync_v128_aes(sync_v128_u64(L3), fk0);
+        s0 = sync_v128_aes(s0, fk1);
+        s1 = sync_v128_aes(s1, fk1);
+        s2 = sync_v128_aes(s2, fk1);
+        s3 = sync_v128_aes(s3, fk1);
+        const uint64_t pL0 = R0 ^ sync_v128_lo64(s0); R0 = L0; L0 = pL0;
+        const uint64_t pL1 = R1 ^ sync_v128_lo64(s1); R1 = L1; L1 = pL1;
+        const uint64_t pL2 = R2 ^ sync_v128_lo64(s2); R2 = L2; L2 = pL2;
+        const uint64_t pL3 = R3 ^ sync_v128_lo64(s3); R3 = L3; L3 = pL3;
+    }
+    sync_wr_le64(out_raw4 +  0u, L0); sync_wr_le64(out_raw4 +  8u, R0);
+    sync_wr_le64(out_raw4 + 16u, L1); sync_wr_le64(out_raw4 + 24u, R1);
+    sync_wr_le64(out_raw4 + 32u, L2); sync_wr_le64(out_raw4 + 40u, R2);
+    sync_wr_le64(out_raw4 + 48u, L3); sync_wr_le64(out_raw4 + 56u, R3);
+
+    sync_v128_t v0 = sync_v128_ld(out_raw4 +  0u);
+    sync_v128_t v1 = sync_v128_ld(out_raw4 + 16u);
+    sync_v128_t v2 = sync_v128_ld(out_raw4 + 32u);
+    sync_v128_t v3 = sync_v128_ld(out_raw4 + 48u);
+    for (unsigned r = 0u; r < 3u; ++r) {
+        const sync_v128_t vk = sync_v128_ld(prp->vtc[r]);
+        v0 = sync_v128_aes(v0, vk);
+        v1 = sync_v128_aes(v1, vk);
+        v2 = sync_v128_aes(v2, vk);
+        v3 = sync_v128_aes(v3, vk);
+    }
+    out_h0[0] = sync_v128_lo64(v0) | 1ULL; out_h1[0] = sync_v128_hi64(v0) | 1ULL;
+    out_h0[1] = sync_v128_lo64(v1) | 1ULL; out_h1[1] = sync_v128_hi64(v1) | 1ULL;
+    out_h0[2] = sync_v128_lo64(v2) | 1ULL; out_h1[2] = sync_v128_hi64(v2) | 1ULL;
+    out_h0[3] = sync_v128_lo64(v3) | 1ULL; out_h1[3] = sync_v128_hi64(v3) | 1ULL;
+}
+
+OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key32_x2(
+    const uint8_t* raw2, const OcelotSyncPrpCtx* prp, uint8_t* out_w2) noexcept
+{
+    uint64_t sum_h0 = 0ULL, sum_h1 = 0ULL;
+    sync_v128_t L0 = sync_v128_ld(raw2 +  0u), R0 = sync_v128_ld(raw2 + 16u);
+    sync_v128_t L1 = sync_v128_ld(raw2 + 32u), R1 = sync_v128_ld(raw2 + 48u);
+
+    {
+        const sync_v128_t vk0 = sync_v128_ld(prp->vtc[0]);
+        const sync_v128_t vk1 = sync_v128_ld(prp->vtc[1]);
+        const sync_v128_t vk2 = sync_v128_ld(prp->vtc[2]);
+        const sync_v128_t vk3 = sync_v128_ld(prp->vtc[3]);
+        sync_v128_t a0 = sync_v128_aes(sync_v128_xor(L0, vk0), R0);
+        sync_v128_t b0 = sync_v128_aes(sync_v128_xor(R0, vk2), L0);
+        sync_v128_t a1 = sync_v128_aes(sync_v128_xor(L1, vk0), R1);
+        sync_v128_t b1 = sync_v128_aes(sync_v128_xor(R1, vk2), L1);
+        a0 = sync_v128_aes(a0, vk1); b0 = sync_v128_aes(b0, vk3);
+        a1 = sync_v128_aes(a1, vk1); b1 = sync_v128_aes(b1, vk3);
+        const sync_v128_t v0 = sync_v128_aes(a0, b0);
+        const sync_v128_t v1 = sync_v128_aes(a1, b1);
+        sum_h0 = (sync_v128_lo64(v0) | 1ULL) + (sync_v128_lo64(v1) | 1ULL);
+        sum_h1 = (sync_v128_hi64(v0) | 1ULL) + (sync_v128_hi64(v1) | 1ULL);
+    }
+
+    for (unsigned r = 0u; r < 4u; ++r) {
+        const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2u * r]);
+        const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2u * r + 1u]);
+        sync_v128_t f0 = sync_v128_aes(R0, fk0);
+        sync_v128_t f1 = sync_v128_aes(R1, fk0);
+        f0 = sync_v128_aes(f0, fk1);
+        f1 = sync_v128_aes(f1, fk1);
+        const sync_v128_t nR0 = sync_v128_xor(L0, f0); L0 = R0; R0 = nR0;
+        const sync_v128_t nR1 = sync_v128_xor(L1, f1); L1 = R1; R1 = nR1;
+    }
+    sync_wr_le64(out_w2 +  0u, sync_v128_lo64(L0)); sync_wr_le64(out_w2 +  8u, sync_v128_hi64(L0));
+    sync_wr_le64(out_w2 + 16u, sync_v128_lo64(R0)); sync_wr_le64(out_w2 + 24u, sync_v128_hi64(R0));
+    sync_wr_le64(out_w2 + 32u, sync_v128_lo64(L1)); sync_wr_le64(out_w2 + 40u, sync_v128_hi64(L1));
+    sync_wr_le64(out_w2 + 48u, sync_v128_lo64(R1)); sync_wr_le64(out_w2 + 56u, sync_v128_hi64(R1));
+    return SyncU128Pair{sum_h0, sum_h1};
+}
+
+OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key32_x2(
+    const uint8_t* w2, const OcelotSyncPrpCtx* prp, uint8_t* out_raw2, uint64_t* out_h0, uint64_t* out_h1) noexcept
+{
+    sync_v128_t L0 = sync_v128_ld(w2 +  0u), R0 = sync_v128_ld(w2 + 16u);
+    sync_v128_t L1 = sync_v128_ld(w2 + 32u), R1 = sync_v128_ld(w2 + 48u);
+    for (int r = 3; r >= 0; --r) {
+        const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2 * r]);
+        const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2 * r + 1]);
+        sync_v128_t f0 = sync_v128_aes(L0, fk0);
+        sync_v128_t f1 = sync_v128_aes(L1, fk0);
+        f0 = sync_v128_aes(f0, fk1);
+        f1 = sync_v128_aes(f1, fk1);
+        const sync_v128_t pL0 = sync_v128_xor(R0, f0); R0 = L0; L0 = pL0;
+        const sync_v128_t pL1 = sync_v128_xor(R1, f1); R1 = L1; L1 = pL1;
+    }
+    sync_wr_le64(out_raw2 +  0u, sync_v128_lo64(L0)); sync_wr_le64(out_raw2 +  8u, sync_v128_hi64(L0));
+    sync_wr_le64(out_raw2 + 16u, sync_v128_lo64(R0)); sync_wr_le64(out_raw2 + 24u, sync_v128_hi64(R0));
+    sync_wr_le64(out_raw2 + 32u, sync_v128_lo64(L1)); sync_wr_le64(out_raw2 + 40u, sync_v128_hi64(L1));
+    sync_wr_le64(out_raw2 + 48u, sync_v128_lo64(R1)); sync_wr_le64(out_raw2 + 56u, sync_v128_hi64(R1));
+
+    const sync_v128_t vk0 = sync_v128_ld(prp->vtc[0]);
+    const sync_v128_t vk1 = sync_v128_ld(prp->vtc[1]);
+    const sync_v128_t vk2 = sync_v128_ld(prp->vtc[2]);
+    const sync_v128_t vk3 = sync_v128_ld(prp->vtc[3]);
+    sync_v128_t a0 = sync_v128_aes(sync_v128_xor(L0, vk0), R0);
+    sync_v128_t b0 = sync_v128_aes(sync_v128_xor(R0, vk2), L0);
+    sync_v128_t a1 = sync_v128_aes(sync_v128_xor(L1, vk0), R1);
+    sync_v128_t b1 = sync_v128_aes(sync_v128_xor(R1, vk2), L1);
+    a0 = sync_v128_aes(a0, vk1); b0 = sync_v128_aes(b0, vk3);
+    a1 = sync_v128_aes(a1, vk1); b1 = sync_v128_aes(b1, vk3);
+    const sync_v128_t v0 = sync_v128_aes(a0, b0);
+    const sync_v128_t v1 = sync_v128_aes(a1, b1);
+    out_h0[0] = sync_v128_lo64(v0) | 1ULL; out_h1[0] = sync_v128_hi64(v0) | 1ULL;
+    out_h0[1] = sync_v128_lo64(v1) | 1ULL; out_h1[1] = sync_v128_hi64(v1) | 1ULL;
+}
+
+#endif /* OCELOT_SYNC_HAS_HW_AES_V128 */
 
 static inline __attribute__((always_inline)) sync_v128_t sync_v128_aes3(sync_v128_t s, const uint8_t rk0[16], const uint8_t rk1[16], const uint8_t rk2[16]) noexcept {
     s = sync_v128_aes(s, sync_v128_ld(rk0));
@@ -914,32 +1265,142 @@ OCELOT_NOINLINE static void sync_vaes512_whiten_vtc_key32_x4_sum(
     _mm512_storeu_si512(out_w32 + 64, _mm512_permutex2var_epi64(L, idx_p1, R));
 }
 
-#elif defined(OCELOT_SYNC_ISA_AVX2_GFNI)
+OCELOT_NOINLINE static SyncU128Pair sync_vaes512_whiten_vtc_key16_x8_sum(
+    const uint8_t* raw16, const OcelotSyncPrpCtx* prp, uint8_t* out_wbuf32x8) noexcept
+{
+    uint64_t sum_h0 = 0ULL, sum_h1 = 0ULL;
+    const __m512i vzero  = _mm512_setzero_si512();
+    const __m512i kOne   = _mm512_set1_epi64(1LL);
+    const __m512i idx_ev = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m512i idx_od = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+    const __m512i idx_lo = _mm512_setr_epi64(0, 8, 1, 8, 2, 8, 3, 8);
+    const __m512i idx_hi = _mm512_setr_epi64(4, 8, 5, 8, 6, 8, 7, 8);
 
-OCELOT_NOINLINE static void sync_vaes256_whiten_key8_x4(
-    const uint8_t* raw4, const OcelotSyncPrpCtx* prp, uint64_t* out_w4) noexcept {
-    const __m256i kMaskL = _mm256_set1_epi64x(0x00000000FFFFFFFFLL);
-    const __m256i vk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(raw4));
-    __m256i vL = _mm256_and_si256(vk, kMaskL);
-    __m256i vR = _mm256_srli_epi64(vk, 32);
+    const __m512i c0 = _mm512_loadu_si512(raw16 +  0);
+    const __m512i c1 = _mm512_loadu_si512(raw16 + 64);
 
+    {
+        const __m512i vk0 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->vtc[0])));
+        const __m512i vk1 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->vtc[1])));
+        const __m512i vk2 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->vtc[2])));
+        const __m512i v0  = _mm512_aesenc_epi128(_mm512_aesenc_epi128(_mm512_aesenc_epi128(c0, vk0), vk1), vk2);
+        const __m512i v1  = _mm512_aesenc_epi128(_mm512_aesenc_epi128(_mm512_aesenc_epi128(c1, vk0), vk1), vk2);
+        sum_h0 = sync_zmm_hsum_u64(_mm512_or_si512(_mm512_permutex2var_epi64(v0, idx_ev, v1), kOne));
+        sum_h1 = sync_zmm_hsum_u64(_mm512_or_si512(_mm512_permutex2var_epi64(v0, idx_od, v1), kOne));
+    }
+
+    __m512i vL = _mm512_permutex2var_epi64(c0, idx_ev, c1);
+    __m512i vR = _mm512_permutex2var_epi64(c0, idx_od, c1);
     for (unsigned r = 0u; r < 4u; ++r) {
-        const __m256i rk0 = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->feistel[2u * r])));
-        const __m256i rk1 = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->feistel[2u * r + 1u])));
-        const __m128i r_lo = _mm256_castsi256_si128(vR);
-        const __m128i r_hi = _mm256_extracti128_si256(vR, 1);
-        __m256i b0 = _mm256_set_m128i(_mm_unpackhi_epi64(r_lo, _mm_setzero_si128()), _mm_unpacklo_epi64(r_lo, _mm_setzero_si128()));
-        __m256i b1 = _mm256_set_m128i(_mm_unpackhi_epi64(r_hi, _mm_setzero_si128()), _mm_unpacklo_epi64(r_hi, _mm_setzero_si128()));
-        b0 = _mm256_aesenc_epi128(_mm256_aesenc_epi128(b0, rk0), rk1);
-        b1 = _mm256_aesenc_epi128(_mm256_aesenc_epi128(b1, rk0), rk1);
-        const __m128i f_lo = _mm_unpacklo_epi64(_mm256_castsi256_si128(b0), _mm256_extracti128_si256(b0, 1));
-        const __m128i f_hi = _mm_unpacklo_epi64(_mm256_castsi256_si128(b1), _mm256_extracti128_si256(b1, 1));
-        const __m256i vf   = _mm256_and_si256(_mm256_set_m128i(f_hi, f_lo), kMaskL);
-        const __m256i nR   = _mm256_xor_si256(vL, vf);
+        const __m512i fk0 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->feistel[2u * r])));
+        const __m512i fk1 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->feistel[2u * r + 1u])));
+        __m512i b0 = _mm512_permutex2var_epi64(vR, idx_lo, vzero);
+        __m512i b1 = _mm512_permutex2var_epi64(vR, idx_hi, vzero);
+        b0 = _mm512_aesenc_epi128(_mm512_aesenc_epi128(b0, fk0), fk1);
+        b1 = _mm512_aesenc_epi128(_mm512_aesenc_epi128(b1, fk0), fk1);
+        const __m512i vf = _mm512_permutex2var_epi64(b0, idx_ev, b1);
+        const __m512i nR = _mm512_xor_si512(vL, vf);
         vL = vR;
         vR = nR;
     }
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_w4), _mm256_or_si256(vL, _mm256_slli_epi64(vR, 32)));
+
+    const __m512i idx_p0 = _mm512_setr_epi64(0,  8, 1,  9, 2, 10, 3, 11);
+    const __m512i idx_p1 = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+    const __m512i w0 = _mm512_permutex2var_epi64(vL, idx_p0, vR);
+    const __m512i w1 = _mm512_permutex2var_epi64(vL, idx_p1, vR);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_wbuf32x8 +   0u), _mm512_castsi512_si128(w0));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_wbuf32x8 +  32u), _mm512_extracti32x4_epi32(w0, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_wbuf32x8 +  64u), _mm512_extracti32x4_epi32(w0, 2));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_wbuf32x8 +  96u), _mm512_extracti32x4_epi32(w0, 3));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_wbuf32x8 + 128u), _mm512_castsi512_si128(w1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_wbuf32x8 + 160u), _mm512_extracti32x4_epi32(w1, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_wbuf32x8 + 192u), _mm512_extracti32x4_epi32(w1, 2));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out_wbuf32x8 + 224u), _mm512_extracti32x4_epi32(w1, 3));
+    return SyncU128Pair{sum_h0, sum_h1};
+}
+
+OCELOT_NOINLINE static void sync_vaes512_unwhiten_vtc_key16_x8(
+    const uint8_t* w16x8, const OcelotSyncPrpCtx* prp, uint8_t* out_raw16x8, uint64_t* out_h0, uint64_t* out_h1) noexcept
+{
+    const __m512i vzero  = _mm512_setzero_si512();
+    const __m512i kOne   = _mm512_set1_epi64(1LL);
+    const __m512i idx_ev = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m512i idx_od = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+    const __m512i idx_lo = _mm512_setr_epi64(0, 8, 1, 8, 2, 8, 3, 8);
+    const __m512i idx_hi = _mm512_setr_epi64(4, 8, 5, 8, 6, 8, 7, 8);
+    const __m512i idx_p0 = _mm512_setr_epi64(0,  8, 1,  9, 2, 10, 3, 11);
+    const __m512i idx_p1 = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+
+    const __m512i c0 = _mm512_loadu_si512(w16x8 +  0);
+    const __m512i c1 = _mm512_loadu_si512(w16x8 + 64);
+    __m512i vL = _mm512_permutex2var_epi64(c0, idx_ev, c1);
+    __m512i vR = _mm512_permutex2var_epi64(c0, idx_od, c1);
+
+    for (int r = 3; r >= 0; --r) {
+        const __m512i fk0 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->feistel[2 * r])));
+        const __m512i fk1 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->feistel[2 * r + 1])));
+        __m512i b0 = _mm512_permutex2var_epi64(vL, idx_lo, vzero);
+        __m512i b1 = _mm512_permutex2var_epi64(vL, idx_hi, vzero);
+        b0 = _mm512_aesenc_epi128(_mm512_aesenc_epi128(b0, fk0), fk1);
+        b1 = _mm512_aesenc_epi128(_mm512_aesenc_epi128(b1, fk0), fk1);
+        const __m512i vf = _mm512_permutex2var_epi64(b0, idx_ev, b1);
+        const __m512i pL = _mm512_xor_si512(vR, vf);
+        vR = vL;
+        vL = pL;
+    }
+
+    const __m512i r0 = _mm512_permutex2var_epi64(vL, idx_p0, vR);
+    const __m512i r1 = _mm512_permutex2var_epi64(vL, idx_p1, vR);
+    _mm512_storeu_si512(out_raw16x8 +  0, r0);
+    _mm512_storeu_si512(out_raw16x8 + 64, r1);
+
+    const __m512i vk0 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->vtc[0])));
+    const __m512i vk1 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->vtc[1])));
+    const __m512i vk2 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->vtc[2])));
+    const __m512i v0  = _mm512_aesenc_epi128(_mm512_aesenc_epi128(_mm512_aesenc_epi128(r0, vk0), vk1), vk2);
+    const __m512i v1  = _mm512_aesenc_epi128(_mm512_aesenc_epi128(_mm512_aesenc_epi128(r1, vk0), vk1), vk2);
+    _mm512_storeu_si512(out_h0, _mm512_or_si512(_mm512_permutex2var_epi64(v0, idx_ev, v1), kOne));
+    _mm512_storeu_si512(out_h1, _mm512_or_si512(_mm512_permutex2var_epi64(v0, idx_od, v1), kOne));
+}
+
+OCELOT_NOINLINE static void sync_vaes512_unwhiten_vtc_key32_x4(
+    const uint8_t* w32x4, const OcelotSyncPrpCtx* prp, uint8_t* out_raw32x4, uint64_t* out_h0, uint64_t* out_h1) noexcept
+{
+    const __m512i idx_L  = _mm512_setr_epi64(0, 1,  4, 5,   8,  9, 12, 13);
+    const __m512i idx_R  = _mm512_setr_epi64(2, 3,  6, 7,  10, 11, 14, 15);
+    const __m512i idx_p0 = _mm512_setr_epi64(0, 1,  8, 9,   2,  3, 10, 11);
+    const __m512i idx_p1 = _mm512_setr_epi64(4, 5, 12, 13,  6,  7, 14, 15);
+
+    const __m512i c0 = _mm512_loadu_si512(w32x4 +  0);
+    const __m512i c1 = _mm512_loadu_si512(w32x4 + 64);
+    __m512i L = _mm512_permutex2var_epi64(c0, idx_L, c1);
+    __m512i R = _mm512_permutex2var_epi64(c0, idx_R, c1);
+
+    for (int r = 3; r >= 0; --r) {
+        const __m512i fk0 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->feistel[2 * r])));
+        const __m512i fk1 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->feistel[2 * r + 1])));
+        const __m512i f   = _mm512_aesenc_epi128(_mm512_aesenc_epi128(L, fk0), fk1);
+        const __m512i pL  = _mm512_xor_si512(R, f);
+        R = L;
+        L = pL;
+    }
+
+    _mm512_storeu_si512(out_raw32x4 +  0, _mm512_permutex2var_epi64(L, idx_p0, R));
+    _mm512_storeu_si512(out_raw32x4 + 64, _mm512_permutex2var_epi64(L, idx_p1, R));
+
+    const __m512i vk0 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->vtc[0])));
+    const __m512i vk1 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->vtc[1])));
+    const __m512i vk2 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->vtc[2])));
+    const __m512i vk3 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(prp->vtc[3])));
+    const __m512i va  = _mm512_aesenc_epi128(_mm512_aesenc_epi128(_mm512_xor_si512(L, vk0), R), vk1);
+    const __m512i vb  = _mm512_aesenc_epi128(_mm512_aesenc_epi128(_mm512_xor_si512(R, vk2), L), vk3);
+    const __m512i vv  = _mm512_or_si512(_mm512_aesenc_epi128(va, vb), _mm512_set1_epi64(1LL));
+    alignas(64) uint64_t hl[8];
+    _mm512_store_si512(hl, vv);
+    for (unsigned j = 0u; j < 4u; ++j) {
+        out_h0[j] = hl[2u * j];
+        out_h1[j] = hl[2u * j + 1u];
+    }
 }
 
 #endif
