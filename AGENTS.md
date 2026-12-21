@@ -4,7 +4,7 @@
 
 ### When to Update Docs
 Update `README.md`, `BENCHMARKS.md`, `docs/charts/*.png`, `math.md`, `math_details.md`, `code_math.md`, and `docs/math/*.md` **together** before landing any milestone or performance/algorithm wave on `main`:
-- **Benchmark refreshes:** Re-run idle pinned-core `9980X` benchmarks (`results/*.jsonl`, `results/*.csv`), regenerate charts via `python3 -B -W error::UserWarning bench/scripts/plot_ocelot_benchmarks.py && python3 -B -W error::UserWarning bench/scripts/plot_sync_benchmarks.py`, **visually inspect** updated PNGs for label overlap or clipping, and update `README.md` + `BENCHMARKS.md` strictly from verified JSONL/CSVs.
+- **Benchmark refreshes:** Re-run idle pinned-core `9980X` benchmarks (`results/*.jsonl`, `results/*.csv`), regenerate charts via `python3 -B -W error::UserWarning bench/scripts/plot_ocelot_benchmarks.py --input results/ocelot_shootout_9980x.jsonl --out-dir docs/charts && python3 -B -W error::UserWarning bench/scripts/plot_sync_benchmarks.py results/ocelot_sync_9980x.jsonl --out-png docs/charts/ocelot_sync_rateless.png`, **visually inspect** updated PNGs for label overlap or clipping, and update `README.md` + `BENCHMARKS.md` strictly from verified JSONL/CSVs.
 - **Algorithm / proof changes:** Update `math.md` (short ~5-minute overview, keep `< 18 KiB`), `math_details.md` (chapter index), `code_math.md` (wire format & kernel table), and the relevant split chapter under `docs/math/` (keep each chapter `< 22 KiB`). Keep Lean theorem counts synchronized with `proofs/ocelot_bounds/README.md`.
 - **README tone:** Keep `README.md` crisp and product-facing. Never leak internal workflow jargon (`"Wave 2"`, `"Cycle 1"`, `"Phase 3"`, internal ticket IDs) into `README.md`.
 
