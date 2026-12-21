@@ -78,11 +78,12 @@ func main() {
 	if err != nil || !prog.IsVerified() {
 		log.Fatalf("StreamDecoder Poll failed: prog=%+v err=%v", prog, err)
 	}
-	view, err := dec.DiffView()
-	if err != nil {
+	if err := dec.WithDiffView(func(view ocelot.DiffView) error {
+		fmt.Printf("  [1-RTT Packet-0] |A\\B|=%d, |B\\A|=%d in %d wire bytes\n", view.RemoteCount, view.LocalCount, n)
+		return nil
+	}); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("  [1-RTT Packet-0] |A\\B|=%d, |B\\A|=%d in %d wire bytes\n", view.RemoteCount, view.LocalCount, n)
 
 	// 2. One-way rateless OCSY 1.0 synchronization
 	var sid [16]byte
@@ -128,12 +129,14 @@ func main() {
 			break
 		}
 	}
-	sView, err := sDec.DiffView()
-	if err != nil {
+	var remBuf, locBuf []byte
+	if err := sDec.WithDiffView(func(sView ocelot.DiffView) error {
+		remBuf = make([]byte, sView.RemoteCount*8)
+		locBuf = make([]byte, sView.LocalCount*8)
+		return nil
+	}); err != nil {
 		log.Fatal(err)
 	}
-	remBuf := make([]byte, sView.RemoteCount*8)
-	locBuf := make([]byte, sView.LocalCount*8)
 	rn, ln, err := sDec.ExtractDiffInto(remBuf, locBuf)
 	if err != nil {
 		log.Fatal(err)

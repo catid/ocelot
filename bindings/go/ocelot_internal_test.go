@@ -3,6 +3,7 @@ package ocelot
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"testing"
 )
 
@@ -22,8 +23,9 @@ func TestCheckedSizeToIntOverflowGuard(t *testing.T) {
 	if v, err := checkedSizeToInt(12345); err != nil || v != 12345 {
 		t.Fatalf("12345 failed: v=%d err=%v", v, err)
 	}
-	if _, err := checkedMulSize(1<<60, 32); err == nil {
-		t.Fatalf("expected overflow error on 2^60 * 32")
+	hi := uint64(1) << (bits.UintSize - 4)
+	if _, err := checkedMulSize(sizeFromUint64(hi), 32); err == nil {
+		t.Fatalf("expected overflow error on 2^(UintSize-4) * 32")
 	}
 	if math.MaxInt == math.MaxInt32 {
 		if _, err := checkedSizeToInt(1 << 31); err == nil {

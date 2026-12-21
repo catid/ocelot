@@ -529,7 +529,10 @@ struct PoolState {
     pending: usize,
 }
 
+static EMPTY_FRAME_SENTINEL: [u8; 1] = [0u8];
+
 struct PoolShared {
+    submit_mu: Mutex<()>,
     mu: Mutex<PoolState>,
     worker_cvs: Box<[Condvar]>,
     done_cv: Condvar,
@@ -552,6 +555,7 @@ impl PoolInner {
         let aux = (max_threads - 1) as usize;
         let worker_cvs: Box<[Condvar]> = (0..aux).map(|_| Condvar::new()).collect();
         let shared = Arc::new(PoolShared {
+            submit_mu: Mutex::new(()),
             mu: Mutex::new(PoolState {
                 worker_gens: vec![0u64; aux].into_boxed_slice(),
                 stop: false,
@@ -660,6 +664,10 @@ impl PoolInner {
             return;
         }
 
+        let _submit_guard = match self.shared.submit_mu.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
         let active_aux = (n_threads - 1) as usize;
         {
             let mut st = match self.shared.mu.lock() {
@@ -1189,7 +1197,7 @@ impl StreamWireHeader {
             vtc_sum128: [0; 16],
         };
         let ptr = if src.is_empty() {
-            core::ptr::null()
+            EMPTY_FRAME_SENTINEL.as_ptr().cast::<c_void>()
         } else {
             src.as_ptr().cast::<c_void>()
         };
@@ -1627,15 +1635,13 @@ impl<'s> StreamDecoder<'s> {
 
     /// Ingests a remote wire frame (`OCL1` anchor or `OCLC` continuation; exact duplicates are benign no-ops).
     pub fn ingest_frame(&mut self, frame: &[u8]) -> Result<()> {
-        if frame.is_empty() {
-            return Err(Error::from_raw(sys::OCELOT_INCOMPLETE));
-        }
+        let ptr = if frame.is_empty() {
+            EMPTY_FRAME_SENTINEL.as_ptr().cast::<c_void>()
+        } else {
+            frame.as_ptr().cast::<c_void>()
+        };
         check(unsafe {
-            sys::ocelot_stream_decoder_ingest_frame(
-                self.handle.as_ptr(),
-                frame.as_ptr().cast::<c_void>(),
-                frame.len(),
-            )
+            sys::ocelot_stream_decoder_ingest_frame(self.handle.as_ptr(), ptr, frame.len())
         })
     }
 
@@ -2001,7 +2007,7 @@ impl SyncWireHeader {
             bit_len: 0,
         };
         let ptr = if frame.is_empty() {
-            core::ptr::null()
+            EMPTY_FRAME_SENTINEL.as_ptr().cast::<c_void>()
         } else {
             frame.as_ptr().cast::<c_void>()
         };
@@ -2430,7 +2436,7 @@ impl<'a> SyncDecoder<'a> {
     /// Ingests the next sequential `OCSY` wire frame (`0` allocations).
     pub fn ingest_frame(&mut self, frame: &[u8]) -> Result<()> {
         let ptr = if frame.is_empty() {
-            core::ptr::null()
+            EMPTY_FRAME_SENTINEL.as_ptr().cast::<c_void>()
         } else {
             frame.as_ptr().cast::<c_void>()
         };

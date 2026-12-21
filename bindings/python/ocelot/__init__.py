@@ -128,6 +128,7 @@ _FN_STREAM_ENC_RESET = _ffi.fn_addr(_ffi.lib.ocelot_stream_encoder_reset)
 _FN_STREAM_ENC_INGEST = _ffi.fn_addr(_ffi.lib.ocelot_stream_encoder_ingest_batch)
 _FN_STREAM_ENC_ADD = _ffi.fn_addr(_ffi.lib.ocelot_stream_encoder_add_key)
 _FN_STREAM_ENC_REM = _ffi.fn_addr(_ffi.lib.ocelot_stream_encoder_remove_key)
+_FN_STREAM_ENC_MERGE = _ffi.fn_addr(_ffi.lib.ocelot_stream_encoder_merge_partial)
 _FN_STREAM_ENC_EMIT = _ffi.fn_addr(_ffi.lib.ocelot_stream_encoder_emit_cells)
 _FN_STREAM_DEC_INIT = _ffi.fn_addr(_ffi.lib.ocelot_stream_decoder_init)
 _FN_STREAM_DEC_RESET = _ffi.fn_addr(_ffi.lib.ocelot_stream_decoder_reset)
@@ -157,6 +158,35 @@ _FN_SYNC_DEC_EXTRACT = _ffi.fn_addr(_ffi.lib.ocelot_sync_decoder_extract_diff)
 def _check(code: int) -> None:
     if code != Status.OK:
         raise OcelotError(code)
+
+
+def _check_bool(val: object, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise TypeError(f"{name} must be a bool, got {type(val).__name__}")
+    return val
+
+
+def _check_uint(val: object, bits: int, name: str, *, allow_enum: bool = False) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"{name} must be an int, got {type(val).__name__}")
+    iv = int(val)
+    if iv < 0 or iv >= (1 << bits):
+        raise OcelotError(Status.INVALID_INPUT, f"{name} out of uint{bits} range: {iv}")
+    return iv
+
+
+def _check_exact_bytes(
+    val: object,
+    expected_len: int,
+    name: str,
+    err_status: Status = Status.INVALID_SIZE,
+) -> bytes:
+    if not isinstance(val, (bytes, bytearray, memoryview)):
+        raise TypeError(f"{name} must be bytes-like (bytes/bytearray/memoryview), got {type(val).__name__}")
+    b = bytes(val)
+    if len(b) != expected_len:
+        raise OcelotError(err_status, f"{name} must be exactly {expected_len} bytes, got {len(b)}")
+    return b
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +236,7 @@ class Progress:
 
 @dataclass(frozen=True)
 class DiffView:
-    """Verified diff view copying minimal key bytes or holding zero-copy arena slices."""
+    """Lock-safe immutable bytes snapshots of verified diff keys copied under the native monitor."""
 
     remote_only: bytes
     local_only: bytes
@@ -274,6 +304,12 @@ class MtScratch:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
+    def __copy__(self) -> "MtScratch":
+        raise TypeError("MtScratch cannot be copied")
+
+    def __deepcopy__(self, memo) -> "MtScratch":
+        raise TypeError("MtScratch cannot be copied")
+
     def __del__(self) -> None:
         nat = getattr(self, "_native", None)
         if nat is not None:
@@ -328,42 +364,49 @@ class StreamConfig:
     remote_commitment: Optional[bytes] = None
 
     def effective_key_bytes(self) -> int:
-        return 8 if int(self.key_bytes) == 0 else int(self.key_bytes)
+        kb = _check_uint(self.key_bytes, 8, "key_bytes")
+        return 8 if kb == 0 else kb
 
     def _to_c(self) -> Tuple[_ffi.OcelotStreamConfigC, Optional[ctypes.Array], Optional[ctypes.Array]]:
-        sid = bytes(self.session_id)
-        if len(sid) != 16:
-            raise OcelotError(Status.INVALID_SIZE, "session_id must be exactly 16 bytes")
+        sid = _check_exact_bytes(self.session_id, 16, "session_id", Status.INVALID_SIZE)
+        kb = _check_uint(self.key_bytes, 8, "key_bytes")
+        ck = _check_uint(self.cell_kind, 8, "cell_kind", allow_enum=True)
+        cw = _check_uint(self.count_width, 8, "count_width", allow_enum=True)
+        sch = _check_uint(self.schedule, 8, "schedule", allow_enum=True)
+        prf = _check_uint(self.prf, 8, "prf", allow_enum=True)
+        isa = _check_uint(self.isa, 8, "isa", allow_enum=True)
+        no_s3 = _check_bool(self.no_s3_escape, "no_s3_escape")
+        ps32 = _check_bool(self.pinsketch_d32, "pinsketch_d32")
+        mk = _check_uint(self.max_keys, 32, "max_keys")
+        mc = _check_uint(self.max_cells, 32, "max_cells")
+        md = _check_uint(self.max_diff, 32, "max_diff")
+        pg = _check_uint(self.peel_gate_x100, 32, "peel_gate_x100")
         raw = _ffi.OcelotStreamConfigC()
-        raw.key_bytes = int(self.key_bytes)
-        raw.cell_kind = int(self.cell_kind)
-        raw.count_width = int(self.count_width)
-        raw.schedule = int(self.schedule)
-        raw.prf = int(self.prf)
-        raw.isa = int(self.isa)
+        raw.key_bytes = kb
+        raw.cell_kind = ck
+        raw.count_width = cw
+        raw.schedule = sch
+        raw.prf = prf
+        raw.isa = isa
         flags = 0
-        if self.no_s3_escape:
+        if no_s3:
             flags |= _ffi.OCELOT_STREAM_FLAG_NO_S3_ESCAPE
-        if self.pinsketch_d32:
+        if ps32:
             flags |= _ffi.OCELOT_STREAM_FLAG_PINSKETCH_D32
         raw.flags = flags
-        raw.max_keys = int(self.max_keys)
-        raw.max_cells = int(self.max_cells)
-        raw.max_diff = int(self.max_diff)
-        raw.peel_gate_x100 = int(self.peel_gate_x100)
+        raw.max_keys = mk
+        raw.max_cells = mc
+        raw.max_diff = md
+        raw.peel_gate_x100 = pg
         ctypes.memmove(raw.session_id, sid, 16)
         exp_buf = None
         if self.exporter is not None:
-            eb = bytes(self.exporter)
-            if len(eb) != 32:
-                raise OcelotError(Status.INVALID_SIZE, "exporter must be exactly 32 bytes")
+            eb = _check_exact_bytes(self.exporter, 32, "exporter", Status.INVALID_SIZE)
             exp_buf = (ctypes.c_uint8 * 32).from_buffer_copy(eb)
             raw.exporter_32 = ctypes.addressof(exp_buf)
         cmt_buf = None
         if self.remote_commitment is not None:
-            cb = bytes(self.remote_commitment)
-            if len(cb) != 32:
-                raise OcelotError(Status.INVALID_SIZE, "remote_commitment must be exactly 32 bytes")
+            cb = _check_exact_bytes(self.remote_commitment, 32, "remote_commitment", Status.INVALID_SIZE)
             cmt_buf = (ctypes.c_uint8 * 32).from_buffer_copy(cb)
             raw.remote_commitment_32 = ctypes.addressof(cmt_buf)
         return raw, exp_buf, cmt_buf
@@ -400,18 +443,16 @@ class StreamWireHeader:
     vtc_sum128: bytes = b"\x00" * 16
 
     def encode(self) -> bytes:
-        sid = bytes(self.session_id)
-        vtc = bytes(self.vtc_sum128)
-        if len(sid) != 16 or len(vtc) != 16:
-            raise OcelotError(Status.INVALID_SIZE)
+        sid = _check_exact_bytes(self.session_id, 16, "session_id", Status.INVALID_SIZE)
+        vtc = _check_exact_bytes(self.vtc_sum128, 16, "vtc_sum128", Status.INVALID_SIZE)
         raw = _ffi.OcelotStreamWireHeaderC()
-        raw.magic = int(self.magic)
-        raw.version_major = int(self.version_major)
-        raw.version_minor = int(self.version_minor)
-        raw.profile = int(self.profile)
-        raw.flags = int(self.flags)
-        raw.cell_start = int(self.cell_start)
-        raw.cell_count = int(self.cell_count)
+        raw.magic = _check_uint(self.magic, 32, "magic")
+        raw.version_major = _check_uint(self.version_major, 8, "version_major")
+        raw.version_minor = _check_uint(self.version_minor, 8, "version_minor")
+        raw.profile = _check_uint(self.profile, 8, "profile")
+        raw.flags = _check_uint(self.flags, 8, "flags")
+        raw.cell_start = _check_uint(self.cell_start, 32, "cell_start")
+        raw.cell_count = _check_uint(self.cell_count, 32, "cell_count")
         ctypes.memmove(raw.session_id, sid, 16)
         ctypes.memmove(raw.vtc_sum128, vtc, 16)
         out = (ctypes.c_uint8 * OCELOT_STREAM_WIRE_HEADER_BYTES)()
@@ -492,7 +533,13 @@ class StreamEncoder:
             if owns_scratch and scratch is not None:
                 scratch.close()
             raise OcelotError(int(st))
-        self._arena.commit_reset(epoch)
+        if not self._arena.commit_reset(epoch):
+            self._arena.abort_reset(epoch)
+            self._arena.release_reset(epoch)
+            self._arena.close()
+            if owns_scratch and scratch is not None:
+                scratch.close()
+            raise OcelotError(Status.BAD_STATE, "init commit rejected")
 
     @property
     def plan(self) -> StreamPlan:
@@ -514,6 +561,12 @@ class StreamEncoder:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
+    def __copy__(self) -> "StreamEncoder":
+        raise TypeError("StreamEncoder cannot be copied")
+
+    def __deepcopy__(self, memo) -> "StreamEncoder":
+        raise TypeError("StreamEncoder cannot be copied")
+
     def __del__(self) -> None:
         a = getattr(self, "_arena", None)
         if a is not None:
@@ -524,6 +577,7 @@ class StreamEncoder:
                 sc._native.finalize()
 
     def reset(self, config: Optional[StreamConfig] = None, *, keep_keys: bool = False) -> None:
+        keep_keys_b = _check_bool(keep_keys, "keep_keys")
         next_cfg = self._config if config is None else config
         next_plan = next_cfg.plan(self._num_threads)
         if self._num_threads > 1 and self._scratch is not None:
@@ -533,21 +587,32 @@ class StreamEncoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned)
         fn = _FN_STREAM_ENC_INIT if reinit else _FN_STREAM_ENC_RESET
-        st, _handle, epoch = self._arena.exec_reset(
-            False,
-            reinit,
-            fn,
-            memoryview(raw_cfg).cast("B"),
-            1 if keep_keys else 0,
-            next_cfg.effective_key_bytes(),
-            next_plan.encoder_workspace_bytes,
-            sc_nat,
-            self._num_threads,
-        )
-        _check(int(st))
-        self._config = next_cfg
-        self._plan = next_plan
-        self._arena.commit_reset(epoch)
+        epoch = 0
+        committed = False
+        try:
+            st, _handle, epoch = self._arena.exec_reset(
+                False,
+                reinit,
+                fn,
+                memoryview(raw_cfg).cast("B"),
+                1 if keep_keys_b else 0,
+                next_cfg.effective_key_bytes(),
+                next_plan.encoder_workspace_bytes,
+                sc_nat,
+                self._num_threads,
+            )
+            _check(int(st))
+            self._config = next_cfg
+            self._plan = next_plan
+            if not self._arena.commit_reset(epoch):
+                raise OcelotError(Status.BAD_STATE, "reset commit rejected")
+            committed = True
+        finally:
+            if epoch and not committed:
+                try:
+                    self._arena.abort_reset(epoch)
+                finally:
+                    self._arena.release_reset(epoch)
 
     def ingest_batch(self, keys: bytes | bytearray | memoryview) -> None:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
@@ -563,19 +628,10 @@ class StreamEncoder:
         _check(int(st))
 
     def merge_partial(self, src: "StreamEncoder") -> None:
-        if src is self:
-            raise OcelotError(Status.INVALID_INPUT)
         if not isinstance(src, StreamEncoder):
             raise TypeError("src must be a StreamEncoder")
-        first, second = (self._arena, src._arena) if id(self._arena) < id(src._arena) else (src._arena, self._arena)
-        with first:
-            with second:
-                dst_addr = self._arena.addr
-                src_addr = src._arena.addr
-                if not dst_addr or not src_addr:
-                    raise OcelotError(Status.BAD_STATE)
-                st = int(_ffi.lib.ocelot_stream_encoder_merge_partial(dst_addr, src_addr))
-                _check(st)
+        st = _py_mt.enc_merge_partial_fast(_FN_STREAM_ENC_MERGE, self._arena, src._arena)
+        _check(int(st))
 
     def emit_cells_into(self, cell_start: int, cell_count: int, dst: bytearray | memoryview) -> int:
         st, written = _py_mt.enc_emit_cells_into_fast(
@@ -637,7 +693,13 @@ class StreamDecoder:
             if owns_scratch and scratch is not None:
                 scratch.close()
             raise OcelotError(int(st))
-        self._arena.commit_reset(epoch)
+        if not self._arena.commit_reset(epoch):
+            self._arena.abort_reset(epoch)
+            self._arena.release_reset(epoch)
+            self._arena.close()
+            if owns_scratch and scratch is not None:
+                scratch.close()
+            raise OcelotError(Status.BAD_STATE, "init commit rejected")
 
     @property
     def plan(self) -> StreamPlan:
@@ -659,6 +721,12 @@ class StreamDecoder:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
+    def __copy__(self) -> "StreamDecoder":
+        raise TypeError("StreamDecoder cannot be copied")
+
+    def __deepcopy__(self, memo) -> "StreamDecoder":
+        raise TypeError("StreamDecoder cannot be copied")
+
     def __del__(self) -> None:
         a = getattr(self, "_arena", None)
         if a is not None:
@@ -669,6 +737,7 @@ class StreamDecoder:
                 sc._native.finalize()
 
     def reset(self, config: Optional[StreamConfig] = None, *, keep_keys: bool = False) -> None:
+        keep_keys_b = _check_bool(keep_keys, "keep_keys")
         next_cfg = self._config if config is None else config
         next_plan = next_cfg.plan(self._num_threads)
         if self._num_threads > 1 and self._scratch is not None:
@@ -678,21 +747,32 @@ class StreamDecoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned)
         fn = _FN_STREAM_DEC_INIT if reinit else _FN_STREAM_DEC_RESET
-        st, _handle, epoch = self._arena.exec_reset(
-            True,
-            reinit,
-            fn,
-            memoryview(raw_cfg).cast("B"),
-            1 if keep_keys else 0,
-            next_cfg.effective_key_bytes(),
-            next_plan.decoder_workspace_bytes,
-            sc_nat,
-            self._num_threads,
-        )
-        _check(int(st))
-        self._config = next_cfg
-        self._plan = next_plan
-        self._arena.commit_reset(epoch)
+        epoch = 0
+        committed = False
+        try:
+            st, _handle, epoch = self._arena.exec_reset(
+                True,
+                reinit,
+                fn,
+                memoryview(raw_cfg).cast("B"),
+                1 if keep_keys_b else 0,
+                next_cfg.effective_key_bytes(),
+                next_plan.decoder_workspace_bytes,
+                sc_nat,
+                self._num_threads,
+            )
+            _check(int(st))
+            self._config = next_cfg
+            self._plan = next_plan
+            if not self._arena.commit_reset(epoch):
+                raise OcelotError(Status.BAD_STATE, "reset commit rejected")
+            committed = True
+        finally:
+            if epoch and not committed:
+                try:
+                    self._arena.abort_reset(epoch)
+                finally:
+                    self._arena.release_reset(epoch)
 
     def ingest_local_batch(self, keys: bytes | bytearray | memoryview) -> None:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
@@ -725,10 +805,8 @@ class StreamDecoder:
         return Progress(ProgressKind(int(kind)), int(rc), int(lc))
 
     def diff_view(self) -> DiffView:
-        st, r_addr, r_cnt, l_addr, l_cnt, kb = _py_mt.dec_diff_view_fast(_FN_STREAM_DEC_DIFF_VIEW, self._arena)
+        st, rem, loc, r_cnt, l_cnt, kb = _py_mt.dec_diff_view_fast(_FN_STREAM_DEC_DIFF_VIEW, self._arena)
         _check(int(st))
-        rem = ctypes.string_at(int(r_addr), int(r_cnt) * int(kb)) if int(r_cnt) > 0 and int(r_addr) else b""
-        loc = ctypes.string_at(int(l_addr), int(l_cnt) * int(kb)) if int(l_cnt) > 0 and int(l_addr) else b""
         return DiffView(rem, loc, int(r_cnt), int(l_cnt), int(kb))
 
     def extract_diff_into(self, remote_buf: bytearray | memoryview, local_buf: bytearray | memoryview) -> Tuple[int, int]:
@@ -828,31 +906,38 @@ class SyncConfig:
         )
 
     def effective_key_bytes(self) -> int:
-        return 8 if int(self.key_bytes) == 0 else int(self.key_bytes)
+        kb = _check_uint(self.key_bytes, 8, "key_bytes")
+        return 8 if kb == 0 else kb
 
     def effective_mtu_bytes(self) -> int:
-        return OCELOT_SYNC_DEFAULT_MTU if int(self.mtu_bytes) == 0 else int(self.mtu_bytes)
+        mtu = _check_uint(self.mtu_bytes, 16, "mtu_bytes")
+        return OCELOT_SYNC_DEFAULT_MTU if mtu == 0 else mtu
 
     def _to_c(self) -> Tuple[_ffi.OcelotSyncConfigC, Optional[ctypes.Array]]:
-        sid = bytes(self.session_id)
-        if len(sid) != 16:
-            raise OcelotError(Status.INVALID_INPUT, "session_id must be a non-zero 16-byte nonce")
+        sid = _check_exact_bytes(self.session_id, 16, "session_id", Status.INVALID_INPUT)
+        kb = _check_uint(self.key_bytes, 8, "key_bytes")
+        orient = _check_uint(self.orientation, 8, "orientation", allow_enum=True)
+        stor = _check_uint(self.storage, 8, "storage", allow_enum=True)
+        hm = _check_uint(self.head_moments, 8, "head_moments")
+        isa = _check_uint(self.isa, 8, "isa", allow_enum=True)
+        pub = _check_bool(self.public_session, "public_session")
+        mtu = self.effective_mtu_bytes()
+        mk = _check_uint(self.max_keys, 32, "max_keys")
+        md = _check_uint(self.max_diff, 32, "max_diff")
         raw = _ffi.OcelotSyncConfigC()
-        raw.key_bytes = int(self.key_bytes)
-        raw.orientation = int(self.orientation)
-        raw.storage = int(self.storage)
-        raw.head_moments = int(self.head_moments)
-        raw.isa = int(self.isa)
-        raw.flags = _ffi.OCELOT_SYNC_FLAG_PUBLIC_SESSION if self.public_session else 0
-        raw.mtu_bytes = self.effective_mtu_bytes()
-        raw.max_keys = int(self.max_keys)
-        raw.max_diff = int(self.max_diff)
+        raw.key_bytes = kb
+        raw.orientation = orient
+        raw.storage = stor
+        raw.head_moments = hm
+        raw.isa = isa
+        raw.flags = _ffi.OCELOT_SYNC_FLAG_PUBLIC_SESSION if pub else 0
+        raw.mtu_bytes = mtu
+        raw.max_keys = mk
+        raw.max_diff = md
         ctypes.memmove(raw.session_id, sid, 16)
         exp_buf = None
         if self.exporter is not None:
-            eb = bytes(self.exporter)
-            if len(eb) != 32:
-                raise OcelotError(Status.INVALID_SIZE, "exporter must be exactly 32 bytes")
+            eb = _check_exact_bytes(self.exporter, 32, "exporter", Status.INVALID_SIZE)
             exp_buf = (ctypes.c_uint8 * 32).from_buffer_copy(eb)
             raw.exporter_32 = ctypes.addressof(exp_buf)
         return raw, exp_buf
@@ -947,7 +1032,13 @@ class SyncEncoder:
             if owns_scratch and scratch is not None:
                 scratch.close()
             raise OcelotError(int(st))
-        self._arena.commit_reset(epoch)
+        if not self._arena.commit_reset(epoch):
+            self._arena.abort_reset(epoch)
+            self._arena.release_reset(epoch)
+            self._arena.close()
+            if owns_scratch and scratch is not None:
+                scratch.close()
+            raise OcelotError(Status.BAD_STATE, "init commit rejected")
 
     @property
     def plan(self) -> SyncPlan:
@@ -969,6 +1060,12 @@ class SyncEncoder:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
+    def __copy__(self) -> "SyncEncoder":
+        raise TypeError("SyncEncoder cannot be copied")
+
+    def __deepcopy__(self, memo) -> "SyncEncoder":
+        raise TypeError("SyncEncoder cannot be copied")
+
     def __del__(self) -> None:
         a = getattr(self, "_arena", None)
         if a is not None:
@@ -988,20 +1085,31 @@ class SyncEncoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned or self._arena.is_fork_inherited)
         fn = _FN_SYNC_ENC_INIT if reinit else _FN_SYNC_ENC_RESET
-        st, _handle, epoch = self._arena.exec_sync_reset(
-            False,
-            reinit,
-            fn,
-            memoryview(raw_cfg).cast("B"),
-            next_cfg.effective_key_bytes(),
-            next_plan.encoder_workspace_bytes,
-            sc_nat,
-            self._num_threads,
-        )
-        _check(int(st))
-        self._config = next_cfg
-        self._plan = next_plan
-        self._arena.commit_reset(epoch)
+        epoch = 0
+        committed = False
+        try:
+            st, _handle, epoch = self._arena.exec_sync_reset(
+                False,
+                reinit,
+                fn,
+                memoryview(raw_cfg).cast("B"),
+                next_cfg.effective_key_bytes(),
+                next_plan.encoder_workspace_bytes,
+                sc_nat,
+                self._num_threads,
+            )
+            _check(int(st))
+            self._config = next_cfg
+            self._plan = next_plan
+            if not self._arena.commit_reset(epoch):
+                raise OcelotError(Status.BAD_STATE, "reset commit rejected")
+            committed = True
+        finally:
+            if epoch and not committed:
+                try:
+                    self._arena.abort_reset(epoch)
+                finally:
+                    self._arena.release_reset(epoch)
 
     def ingest_batch(self, keys: bytes | bytearray | memoryview) -> None:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
@@ -1071,7 +1179,13 @@ class SyncDecoder:
             if owns_scratch and scratch is not None:
                 scratch.close()
             raise OcelotError(int(st))
-        self._arena.commit_reset(epoch)
+        if not self._arena.commit_reset(epoch):
+            self._arena.abort_reset(epoch)
+            self._arena.release_reset(epoch)
+            self._arena.close()
+            if owns_scratch and scratch is not None:
+                scratch.close()
+            raise OcelotError(Status.BAD_STATE, "init commit rejected")
 
     @property
     def plan(self) -> SyncPlan:
@@ -1093,6 +1207,12 @@ class SyncDecoder:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
+    def __copy__(self) -> "SyncDecoder":
+        raise TypeError("SyncDecoder cannot be copied")
+
+    def __deepcopy__(self, memo) -> "SyncDecoder":
+        raise TypeError("SyncDecoder cannot be copied")
+
     def __del__(self) -> None:
         a = getattr(self, "_arena", None)
         if a is not None:
@@ -1112,28 +1232,39 @@ class SyncDecoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned or self._arena.is_fork_inherited)
         fn = _FN_SYNC_DEC_INIT if reinit else _FN_SYNC_DEC_RESET
-        st, _handle, epoch = self._arena.exec_sync_reset(
-            True,
-            reinit,
-            fn,
-            memoryview(raw_cfg).cast("B"),
-            next_cfg.effective_key_bytes(),
-            next_plan.decoder_workspace_bytes,
-            sc_nat,
-            self._num_threads,
-        )
-        _check(int(st))
-        self._config = next_cfg
-        self._plan = next_plan
-        self._arena.commit_reset(epoch)
+        epoch = 0
+        committed = False
+        try:
+            st, _handle, epoch = self._arena.exec_sync_reset(
+                True,
+                reinit,
+                fn,
+                memoryview(raw_cfg).cast("B"),
+                next_cfg.effective_key_bytes(),
+                next_plan.decoder_workspace_bytes,
+                sc_nat,
+                self._num_threads,
+            )
+            _check(int(st))
+            self._config = next_cfg
+            self._plan = next_plan
+            if not self._arena.commit_reset(epoch):
+                raise OcelotError(Status.BAD_STATE, "reset commit rejected")
+            committed = True
+        finally:
+            if epoch and not committed:
+                try:
+                    self._arena.abort_reset(epoch)
+                finally:
+                    self._arena.release_reset(epoch)
 
     def ingest_local_batch(self, keys: bytes | bytearray | memoryview) -> None:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         st = _py_mt.sync_dec_ingest_local_batch_fast(_FN_SYNC_DEC_INGEST_LOCAL, self._arena, keys, sc_nat)
         _check(int(st))
 
-    def set_sorted_local(self, sorted_keys: bytes | bytearray | memoryview) -> None:
-        """Bind an immutable ascending unsigned bytewise (memcmp) sorted key buffer (PEP 3118 pinned)."""
+    def set_sorted_local(self, sorted_keys: bytes) -> None:
+        """Bind an immutable bytes ascending unsigned bytewise (memcmp) sorted key buffer (PEP 3118 pinned)."""
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         st = _py_mt.sync_dec_set_sorted_local_fast(_FN_SYNC_DEC_SET_SORTED, self._arena, sorted_keys, sc_nat)
         _check(int(st))
@@ -1149,10 +1280,8 @@ class SyncDecoder:
         return Progress(ProgressKind(int(kind)), int(rc), int(lc))
 
     def diff_view(self) -> DiffView:
-        st, r_addr, r_cnt, l_addr, l_cnt, kb = _py_mt.sync_dec_diff_view_fast(_FN_SYNC_DEC_DIFF_VIEW, self._arena)
+        st, rem, loc, r_cnt, l_cnt, kb = _py_mt.sync_dec_diff_view_fast(_FN_SYNC_DEC_DIFF_VIEW, self._arena)
         _check(int(st))
-        rem = ctypes.string_at(int(r_addr), int(r_cnt) * int(kb)) if int(r_cnt) > 0 and int(r_addr) else b""
-        loc = ctypes.string_at(int(l_addr), int(l_cnt) * int(kb)) if int(l_cnt) > 0 and int(l_addr) else b""
         return DiffView(rem, loc, int(r_cnt), int(l_cnt), int(kb))
 
     def extract_diff_into(self, remote_buf: bytearray | memoryview, local_buf: bytearray | memoryview) -> Tuple[int, int]:

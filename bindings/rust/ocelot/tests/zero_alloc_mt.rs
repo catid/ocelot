@@ -151,4 +151,61 @@ fn zero_alloc_mt_stream_and_sync_hot_loops() {
         assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), 0);
         assert!(total_mt_dispatches() >= d0 + 6);
     }
+
+    // 3. SyncEncoder + SyncDecoder 4T (Storage::SortedView + Orientation::Mod4) zero-alloc steady-state loop
+    let mut loc_sorted_chunks: Vec<[u8; 8]> = loc_keys
+        .chunks_exact(8)
+        .map(|c| c.try_into().unwrap())
+        .collect();
+    loc_sorted_chunks.sort();
+    let mut loc_sorted = Vec::with_capacity(loc_keys.len());
+    for k in &loc_sorted_chunks {
+        loc_sorted.extend_from_slice(k);
+    }
+    let sv_enc_cfg = SyncConfig::authenticated(
+        8,
+        Orientation::Mod4,
+        Storage::None,
+        0,
+        2500,
+        [0x66; 16],
+        exporter,
+    )
+    .unwrap();
+    let sv_dec_cfg = sv_enc_cfg.with_storage(Storage::SortedView, 0);
+    let mut sv_enc_scr = MtScratch::new_sync_encoder(&sv_enc_cfg, 4).unwrap();
+    let mut sv_dec_scr = MtScratch::new_sync_decoder(&sv_dec_cfg, 4).unwrap();
+    let mut sv_frame = vec![0u8; sv_enc_cfg.plan(4).unwrap().max_frame_bytes()];
+
+    {
+        let mut sv_enc = SyncEncoder::with_scratch(sv_enc_cfg, 4, &mut sv_enc_scr).unwrap();
+        let mut sv_dec = SyncDecoder::with_scratch(sv_dec_cfg, 4, &mut sv_dec_scr).unwrap();
+        sv_enc.ingest_batch(&rem_keys).unwrap();
+        sv_dec.set_sorted_local(&loc_sorted).unwrap();
+
+        let d0 = total_mt_dispatches();
+        reset_counters();
+        for _ in 0..3 {
+            sv_enc.reset(None).unwrap();
+            sv_dec.reset(None).unwrap();
+            sv_enc.ingest_batch(&rem_keys).unwrap();
+            sv_dec.set_sorted_local(&loc_sorted).unwrap();
+            loop {
+                let n = sv_enc.emit_frame_into(&mut sv_frame).unwrap();
+                sv_dec.ingest_frame(&sv_frame[..n]).unwrap();
+                if sv_dec.poll().unwrap().is_verified() {
+                    break;
+                }
+            }
+            let view = sv_dec.diff_view().unwrap();
+            assert_eq!(view.remote_only.count(), 6);
+            assert_eq!(view.local_only.count(), 4);
+            let cnt = sv_dec.extract_diff_into(&mut out_r, &mut out_l).unwrap();
+            assert_eq!(cnt.remote_count, 6);
+            assert_eq!(cnt.local_count, 4);
+        }
+        assert_eq!(ALLOC_COUNT.load(Ordering::SeqCst), 0);
+        assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), 0);
+        assert!(total_mt_dispatches() >= d0 + 6);
+    }
 }

@@ -3,7 +3,7 @@
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
 use core::ffi::{c_char, c_void};
-use core::mem::{offset_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 
 pub const OCELOT_VERSION_MAJOR: u32 = 1;
 pub const OCELOT_VERSION_MINOR: u32 = 0;
@@ -316,7 +316,10 @@ const _: () = {
     assert!(offset_of!(ocelot_stream_plan_t, packet0_frame_bytes) == 5 * size_of::<usize>());
     assert!(offset_of!(ocelot_stream_plan_t, wire_cell_bytes) == 6 * size_of::<usize>());
     assert!(offset_of!(ocelot_stream_plan_t, resolved_isa) == 6 * size_of::<usize>() + 8);
-    assert!(size_of::<ocelot_stream_plan_t>() == 6 * size_of::<usize>() + 16);
+    assert!(
+        size_of::<ocelot_stream_plan_t>()
+            == (6 * size_of::<usize>() + 12).div_ceil(align_of::<usize>()) * align_of::<usize>()
+    );
     assert!(size_of::<ocelot_sync_plan_t>() == 6 * size_of::<usize>() + 8);
 };
 

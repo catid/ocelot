@@ -181,12 +181,19 @@ func TestStreamOrthogonalProfilesDuplicatesLiveOpsAndMerge(t *testing.T) {
 		if err != nil || !prog.IsVerified() || prog.RemoteCount != 5 || prog.LocalCount != 3 {
 			t.Fatalf("Poll(%+v): prog=%+v err=%v", tc, prog, err)
 		}
-		view, err := dec.DiffView()
-		if err != nil || view.RemoteCount != 5 || view.LocalCount != 3 {
-			t.Fatalf("DiffView: %+v %v", view, err)
+		var viewR, viewL []byte
+		if err := dec.WithDiffView(func(view ocelot.DiffView) error {
+			if view.RemoteCount != 5 || view.LocalCount != 3 {
+				t.Fatalf("WithDiffView: %+v", view)
+			}
+			viewR = append([]byte(nil), view.RemoteOnly...)
+			viewL = append([]byte(nil), view.LocalOnly...)
+			return nil
+		}); err != nil {
+			t.Fatalf("WithDiffView: %v", err)
 		}
 		outR, outL, err := dec.ExtractDiff()
-		if err != nil || !bytes.Equal(outR, view.RemoteOnly) || !bytes.Equal(outL, view.LocalOnly) {
+		if err != nil || !bytes.Equal(outR, viewR) || !bytes.Equal(outL, viewL) {
 			t.Fatalf("ExtractDiff mismatch: %v", err)
 		}
 		enc.Close()
@@ -387,22 +394,38 @@ func TestSyncSecurityEmptySliceMTU0SortedViewAndHeterogeneousMulticast(t *testin
 		}
 	}
 
-	v1, err := d1.DiffView()
-	if err != nil {
-		t.Fatalf("d1.DiffView: %v", err)
+	var r1, l1, r2, l2, r3, l3 []byte
+	var rc1, lc1 int
+	if err := d1.WithDiffView(func(v ocelot.DiffView) error {
+		rc1, lc1 = v.RemoteCount, v.LocalCount
+		r1 = append([]byte(nil), v.RemoteOnly...)
+		l1 = append([]byte(nil), v.LocalOnly...)
+		return nil
+	}); err != nil {
+		t.Fatalf("d1.WithDiffView: %v", err)
 	}
-	v2, err := d2.DiffView()
-	if err != nil {
-		t.Fatalf("d2.DiffView: %v", err)
+	if err := d2.WithDiffView(func(v ocelot.DiffView) error {
+		r2 = append([]byte(nil), v.RemoteOnly...)
+		l2 = append([]byte(nil), v.LocalOnly...)
+		return nil
+	}); err != nil {
+		t.Fatalf("d2.WithDiffView: %v", err)
 	}
-	v3, err := d3.DiffView()
-	if err != nil {
-		t.Fatalf("d3.DiffView: %v", err)
+	if err := d3.WithDiffView(func(v ocelot.DiffView) error {
+		r3 = append([]byte(nil), v.RemoteOnly...)
+		l3 = append([]byte(nil), v.LocalOnly...)
+		return nil
+	}); err != nil {
+		t.Fatalf("d3.WithDiffView: %v", err)
 	}
-	if v1.RemoteCount != 4 || v1.LocalCount != 3 ||
-		!bytes.Equal(v1.RemoteOnly, v2.RemoteOnly) || !bytes.Equal(v1.RemoteOnly, v3.RemoteOnly) ||
-		!bytes.Equal(v1.LocalOnly, v2.LocalOnly) || !bytes.Equal(v1.LocalOnly, v3.LocalOnly) {
+	if rc1 != 4 || lc1 != 3 ||
+		!bytes.Equal(r1, r2) || !bytes.Equal(r1, r3) ||
+		!bytes.Equal(l1, l2) || !bytes.Equal(l1, l3) {
 		t.Fatalf("heterogeneous multicast diff mismatch")
+	}
+	er1, el1, err := d1.ExtractDiff()
+	if err != nil || !bytes.Equal(er1, r1) || !bytes.Equal(el1, l1) {
+		t.Fatalf("d1.ExtractDiff mismatch: err=%v", err)
 	}
 }
 
@@ -415,15 +438,28 @@ func TestConcurrentCloseAndValueCopySafety(t *testing.T) {
 		t.Fatalf("NewSyncEncoder: %v", err)
 	}
 	copied := *enc
+	start := make(chan struct{})
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			copied.Close()
-			_ = enc.IngestBatch(u64sToLE([]uint64{1, 2, 3}))
+			<-start
+			batch := u64sToLE([]uint64{1, 2, 3})
+			for j := 0; j < 64; j++ {
+				_ = enc.IngestBatch(batch)
+			}
 		}()
 	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			copied.Close()
+		}()
+	}
+	close(start)
 	wg.Wait()
 	if err := enc.IngestBatch(u64sToLE([]uint64{1})); err == nil {
 		t.Fatalf("expected StatusBadState after Close")
@@ -685,5 +721,184 @@ func TestOcsy4LangKatParity(t *testing.T) {
 	}
 	if posCnt != 18 || negHdrCnt != 6 || negDecCnt != 4 {
 		t.Fatalf("unexpected KAT counts pos=%d neg_hdr=%d neg_dec=%d", posCnt, negHdrCnt, negDecCnt)
+	}
+}
+
+func TestGoISABoundsEmptyFramesAndScopedDiffView(t *testing.T) {
+	var sid [16]byte
+	sid[0] = 0x81
+	scfg := ocelot.NewStreamConfig(8, ocelot.CellPair3, 0, 256, 32)
+	scfg.SessionID = sid
+	scfg.ISA = ocelot.ISA(257)
+	if _, err := scfg.Plan(1); err == nil {
+		t.Fatalf("expected StreamConfig.Plan to reject ISA(257)")
+	}
+	ycfg := ocelot.NewSyncConfigPublic(8, ocelot.OrientMod4, ocelot.StorageNone, 0, 128, sid)
+	ycfg.ISA = ocelot.ISA(257)
+	if _, err := ycfg.Plan(1); err == nil {
+		t.Fatalf("expected SyncConfig.Plan to reject ISA(257)")
+	}
+
+	if _, _, err := ocelot.DecodeStreamWireHeader(nil); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusIncomplete {
+		t.Fatalf("DecodeStreamWireHeader(nil) got %v, want StatusIncomplete", err)
+	}
+	if _, err := ocelot.DecodeSyncWireHeader(nil); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusIncomplete {
+		t.Fatalf("DecodeSyncWireHeader(nil) got %v, want StatusIncomplete", err)
+	}
+	scfg.ISA = ocelot.ISAAuto
+	sdec, err := ocelot.NewStreamDecoder(scfg)
+	if err != nil {
+		t.Fatalf("NewStreamDecoder: %v", err)
+	}
+	defer sdec.Close()
+	if err := sdec.IngestFrame(nil); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusIncomplete {
+		t.Fatalf("StreamDecoder.IngestFrame(nil) got %v, want StatusIncomplete", err)
+	}
+	if err := sdec.WithDiffView(nil); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusInvalidInput {
+		t.Fatalf("StreamDecoder.WithDiffView(nil) got %v, want StatusInvalidInput", err)
+	}
+
+	ycfg.ISA = ocelot.ISAAuto
+	ydec, err := ocelot.NewSyncDecoder(ycfg)
+	if err != nil {
+		t.Fatalf("NewSyncDecoder: %v", err)
+	}
+	defer ydec.Close()
+	if err := ydec.IngestFrame(nil); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusCorrupt {
+		t.Fatalf("SyncDecoder.IngestFrame(nil) got %v, want StatusCorrupt", err)
+	}
+	if err := ydec.WithDiffView(nil); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusInvalidInput {
+		t.Fatalf("SyncDecoder.WithDiffView(nil) got %v, want StatusInvalidInput", err)
+	}
+}
+
+func TestGoSharedPoolSharedScratchAndDeferredCloseLeases(t *testing.T) {
+	pool, err := ocelot.NewThreadPool(4)
+	if err != nil {
+		t.Fatalf("NewThreadPool: %v", err)
+	}
+	var exp [32]byte
+	exp[0] = 0x5E
+	var sid0 [16]byte
+	sid0[0] = 0x91
+	baseEncCfg := ocelot.NewSyncConfigAuthenticated(8, ocelot.OrientMod4, ocelot.StorageNone, 0, 128, sid0, exp)
+	baseDecCfg := baseEncCfg
+	baseDecCfg.Storage = ocelot.StorageOwnedIndex
+	baseDecCfg.MaxKeys = 1024
+	plan4, err := baseDecCfg.Plan(4)
+	if err != nil {
+		t.Fatalf("Plan(4): %v", err)
+	}
+	need := plan4.EncoderScratchBytes
+	if plan4.DecoderScratchBytes > need {
+		need = plan4.DecoderScratchBytes
+	}
+	sharedScr, err := ocelot.NewMtScratchWithPool(pool, need)
+	if err != nil {
+		t.Fatalf("NewMtScratchWithPool: %v", err)
+	}
+
+	type pair struct {
+		enc *ocelot.SyncEncoder
+		dec *ocelot.SyncDecoder
+		rem []byte
+		loc []byte
+	}
+	pairs := make([]pair, 4)
+	for g := 0; g < 4; g++ {
+		var sid [16]byte
+		sid[0] = byte(0xA0 + g)
+		ec := ocelot.NewSyncConfigAuthenticated(8, ocelot.OrientMod4, ocelot.StorageNone, 0, 128, sid, exp)
+		dc := ec
+		dc.Storage = ocelot.StorageOwnedIndex
+		dc.MaxKeys = 1024
+		enc, err := ocelot.NewSyncEncoderWithScratch(ec, 4, sharedScr)
+		if err != nil {
+			t.Fatalf("NewSyncEncoderWithScratch[%d]: %v", g, err)
+		}
+		dec, err := ocelot.NewSyncDecoderWithScratch(dc, 4, sharedScr)
+		if err != nil {
+			t.Fatalf("NewSyncDecoderWithScratch[%d]: %v", g, err)
+		}
+		remU := make([]uint64, 0, 420)
+		locU := make([]uint64, 0, 420)
+		for i := uint64(0); i < 400; i++ {
+			k := (uint64(g+1) << 40) | (i*11 + 5)
+			remU = append(remU, k)
+			locU = append(locU, k)
+		}
+		for i := uint64(0); i < 10; i++ {
+			remU = append(remU, (uint64(g+1)<<40)|(1_000_000+i*13))
+			locU = append(locU, (uint64(g+1)<<40)|(2_000_000+i*17))
+		}
+		pairs[g] = pair{enc: enc, dec: dec, rem: u64sToLE(remU), loc: u64sToLE(locU)}
+	}
+
+	pool.Close()
+	sharedScr.Close()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(pairs))
+	for idx := range pairs {
+		p := pairs[idx]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer p.enc.Close()
+			defer p.dec.Close()
+			for round := 0; round < 6; round++ {
+				if err := p.enc.Reset(nil); err != nil {
+					errCh <- err
+					return
+				}
+				if err := p.dec.Reset(nil); err != nil {
+					errCh <- err
+					return
+				}
+				if err := p.enc.IngestBatch(p.rem); err != nil {
+					errCh <- err
+					return
+				}
+				if err := p.dec.IngestLocalBatch(p.loc); err != nil {
+					errCh <- err
+					return
+				}
+				verified := false
+				for f := 0; f < 32; f++ {
+					fr, err := p.enc.EmitFrame()
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if err := p.dec.IngestFrame(fr); err != nil {
+						errCh <- err
+						return
+					}
+					prog, err := p.dec.Poll()
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if prog.IsVerified() {
+						verified = true
+						break
+					}
+				}
+				if !verified {
+					errCh <- ocelot.StatusError{Code: ocelot.StatusExhausted}
+					return
+				}
+				r, l, err := p.dec.ExtractDiff()
+				if err != nil || len(r) != 10*8 || len(l) != 10*8 {
+					errCh <- ocelot.StatusError{Code: ocelot.StatusCorrupt}
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent shared pool/scratch failure: %v", err)
 	}
 }

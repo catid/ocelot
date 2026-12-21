@@ -332,15 +332,15 @@ fn sync_security_empty_slice_mtu0_sorted_view_and_heterogeneous_multicast() {
     let mut rx2 = SyncDecoder::new(rx2_cfg).unwrap();
     let mut rx3 = SyncDecoder::new(rx3_cfg).unwrap();
 
-    // Unsorted slice MUST fail closed with OCELOT_INVALID_INPUT
+    // Unsorted slice MUST fail closed with OCELOT_INVALID_INPUT (swap entire 8-byte keys!)
     let mut unsorted = loc_sorted_flat[..16].to_vec();
-    unsorted.swap(0, 8);
-    if unsorted[..8] > unsorted[8..16] {
-        assert_eq!(
-            rx1.set_sorted_local(&unsorted).unwrap_err().code(),
-            sys::OCELOT_INVALID_INPUT
-        );
-    }
+    let (first_key, second_key) = unsorted.split_at_mut(8);
+    first_key.swap_with_slice(second_key);
+    assert!(unsorted[..8] > unsorted[8..16]);
+    assert_eq!(
+        rx1.set_sorted_local(&unsorted).unwrap_err().code(),
+        sys::OCELOT_INVALID_INPUT
+    );
     rx1.reset(None).unwrap();
     rx1.set_sorted_local(&loc_sorted_flat).unwrap();
     rx2.ingest_local_batch(&[]).unwrap();
@@ -566,4 +566,122 @@ fn ocsy_4lang_kat_parity() {
     assert_eq!(pos_cnt, 18);
     assert_eq!(neg_hdr_cnt, 6);
     assert_eq!(neg_dec_cnt, 4);
+}
+
+#[test]
+fn empty_frame_status_consistency() {
+    assert_eq!(
+        StreamWireHeader::decode(&[]).unwrap_err().code(),
+        sys::OCELOT_INCOMPLETE
+    );
+    assert_eq!(
+        SyncWireHeader::decode(&[]).unwrap_err().code(),
+        sys::OCELOT_INCOMPLETE
+    );
+    let scfg = StreamConfig::new(8, CellKind::Pair3, 0, 256, 32)
+        .unwrap()
+        .with_session_id([0x42; 16]);
+    let mut sdec = StreamDecoder::new(scfg).unwrap();
+    assert_eq!(
+        sdec.ingest_frame(&[]).unwrap_err().code(),
+        sys::OCELOT_INCOMPLETE
+    );
+    let ycfg = SyncConfig::public_session(8, Orientation::Mod4, Storage::None, 0, 128, [0x43; 16])
+        .unwrap();
+    let mut ydec = SyncDecoder::new(ycfg).unwrap();
+    assert_eq!(
+        ydec.ingest_frame(&[]).unwrap_err().code(),
+        sys::OCELOT_CORRUPT
+    );
+}
+
+#[test]
+fn concurrent_shared_threadpool_dispatch_safety() {
+    let pool = ThreadPool::new(4).unwrap();
+    let exporter = [0x9Au8; 32];
+    let mut handles = Vec::new();
+    for worker_id in 0u64..4u64 {
+        let pool_c = pool.clone();
+        handles.push(std::thread::spawn(move || {
+            let sid = [0x30u8.wrapping_add(worker_id as u8); 16];
+            let mut rem = Vec::with_capacity(600 * 8);
+            let mut loc = Vec::with_capacity(600 * 8);
+            for i in 0u64..580u64 {
+                let k = (worker_id << 40) | (i * 13 + 7);
+                rem.extend_from_slice(&k.to_le_bytes());
+                loc.extend_from_slice(&k.to_le_bytes());
+            }
+            for i in 0u64..12u64 {
+                let kr = (worker_id << 40) | (1_000_000 + i * 17);
+                let kl = (worker_id << 40) | (2_000_000 + i * 19);
+                rem.extend_from_slice(&kr.to_le_bytes());
+                loc.extend_from_slice(&kl.to_le_bytes());
+            }
+
+            let y_enc_cfg = SyncConfig::authenticated(
+                8,
+                Orientation::Mod4,
+                Storage::None,
+                0,
+                128,
+                sid,
+                exporter,
+            )
+            .unwrap();
+            let y_dec_cfg = y_enc_cfg.with_storage(Storage::OwnedIndex, 1024);
+            let y_plan = y_dec_cfg.plan(4).unwrap();
+            let mut y_escr =
+                MtScratch::with_pool(pool_c.clone(), y_plan.encoder_scratch_bytes()).unwrap();
+            let mut y_dscr =
+                MtScratch::with_pool(pool_c.clone(), y_plan.decoder_scratch_bytes()).unwrap();
+            let mut y_enc = SyncEncoder::with_scratch(y_enc_cfg, 4, &mut y_escr).unwrap();
+            let mut y_dec = SyncDecoder::with_scratch(y_dec_cfg, 4, &mut y_dscr).unwrap();
+
+            let s_cfg = StreamConfig::new(8, CellKind::Pair3, 0, 256, 64)
+                .unwrap()
+                .with_session_id(sid)
+                .with_exporter(exporter);
+            let s_plan = s_cfg.plan(4).unwrap();
+            let mut s_escr =
+                MtScratch::with_pool(pool_c.clone(), s_plan.encoder_scratch_bytes()).unwrap();
+            let mut s_dscr = MtScratch::with_pool(pool_c, s_plan.decoder_scratch_bytes()).unwrap();
+            let mut s_enc = StreamEncoder::with_scratch(s_cfg, 4, &mut s_escr).unwrap();
+            let mut s_dec = StreamDecoder::with_scratch(s_cfg, 4, &mut s_dscr).unwrap();
+            let mut s_buf = vec![0u8; s_plan.frame_bytes(0, 128).unwrap()];
+
+            for _ in 0..8 {
+                y_enc.reset(None).unwrap();
+                y_dec.reset(None).unwrap();
+                y_enc.ingest_batch(&rem).unwrap();
+                y_dec.ingest_local_batch(&loc).unwrap();
+                let mut ok = false;
+                for _ in 0..32 {
+                    let fr = y_enc.emit_frame().unwrap();
+                    y_dec.ingest_frame(&fr).unwrap();
+                    if y_dec.poll().unwrap().is_verified() {
+                        ok = true;
+                        break;
+                    }
+                }
+                assert!(ok);
+                let v = y_dec.diff_view().unwrap();
+                assert_eq!(v.remote_only.count(), 12);
+                assert_eq!(v.local_only.count(), 12);
+
+                s_enc.reset(None, false).unwrap();
+                s_dec.reset(None, false).unwrap();
+                s_enc.ingest_batch(&rem).unwrap();
+                s_dec.ingest_local_batch(&loc).unwrap();
+                let n = s_enc.emit_cells(0, 128, &mut s_buf).unwrap();
+                s_dec.ingest_frame(&s_buf[..n]).unwrap();
+                assert!(s_dec.poll(u32::MAX, true).unwrap().is_verified());
+                let sv = s_dec.diff_view().unwrap();
+                assert_eq!(sv.remote_only.count(), 12);
+                assert_eq!(sv.local_only.count(), 12);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
 }

@@ -243,10 +243,12 @@ def test_sync_security_mtu0_empty_buf_hdr_cap_sorted_pin_and_multicast():
         enc.ingest_batch(rem_keys)
         d1.ingest_local_batch(b"")
         d1.ingest_local_batch(loc_raw)
-        d2.set_sorted_local(sorted_loc)
-        # PEP 3118 pin MUST lock bytearray against resizing while bound to d2!
-        with pytest.raises(BufferError):
-            sorted_loc.append(0)
+        # P1-21: mutable bytearray / memoryview MUST be rejected; immutable bytes accepted!
+        with pytest.raises(TypeError):
+            d2.set_sorted_local(sorted_loc)
+        with pytest.raises(TypeError):
+            d2.set_sorted_local(memoryview(sorted_loc))
+        d2.set_sorted_local(bytes(sorted_loc))
         d3.ingest_local_batch(loc_raw)
 
         s1 = s2 = s3 = False
@@ -557,3 +559,119 @@ def test_ocsy_4lang_kat_parity():
             raise AssertionError(f"unknown KAT record {kind}")
 
     check(pos_cnt == 18 and neg_hdr_cnt == 6 and neg_dec_cnt == 4)
+
+
+def test_python_r2_bounds_types_strided_copy_empty_and_exact_wakeups():
+    import copy
+
+    with pytest.raises(ocelot.OcelotError) as e_kb:
+        ocelot.StreamConfig(key_bytes=264, max_cells=256, max_diff=32).plan()
+    check(e_kb.value.code == ocelot.Status.INVALID_INPUT)
+
+    with pytest.raises(ocelot.OcelotError) as e_md:
+        ocelot.StreamConfig(key_bytes=8, max_cells=256, max_diff=(1 << 32) + 64).plan()
+    check(e_md.value.code == ocelot.Status.INVALID_INPUT)
+
+    with pytest.raises(ocelot.OcelotError) as e_mtu:
+        ocelot.SyncConfig(key_bytes=8, mtu_bytes=65536, public_session=True, session_id=b"\x11" * 16).plan()
+    check(e_mtu.value.code == ocelot.Status.INVALID_INPUT)
+
+    with pytest.raises(ocelot.OcelotError) as e_hm:
+        ocelot.SyncConfig(key_bytes=8, head_moments=268, public_session=True, session_id=b"\x11" * 16).plan()
+    check(e_hm.value.code == ocelot.Status.INVALID_INPUT)
+
+    with pytest.raises(TypeError):
+        ocelot.SyncConfig(key_bytes=8, public_session="false", session_id=b"\x11" * 16).plan()  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError):
+        ocelot.SyncConfig(key_bytes=8, exporter=32, session_id=b"\x11" * 16).plan()  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError):
+        ocelot.StreamConfig(key_bytes=8, no_s3_escape=1).plan()  # type: ignore[arg-type]
+
+    strided = memoryview(bytearray(64))[::2]
+    scfg = ocelot.StreamConfig(key_bytes=8, max_cells=256, max_diff=32, session_id=b"\x22" * 16)
+    with ocelot.StreamEncoder(scfg) as enc, ocelot.StreamDecoder(scfg) as dec:
+        with pytest.raises(BufferError):
+            enc.ingest_batch(strided)
+        with pytest.raises(BufferError):
+            dec.ingest_local_batch(strided)
+        with pytest.raises(BufferError):
+            dec.ingest_frame(strided)
+
+        for obj in (enc, dec, enc._arena, dec._arena):
+            with pytest.raises(TypeError):
+                copy.copy(obj)
+            with pytest.raises(TypeError):
+                copy.deepcopy(obj)
+
+        with pytest.raises(ocelot.OcelotError) as e_sh:
+            ocelot.StreamWireHeader.decode(b"")
+        check(e_sh.value.code == ocelot.Status.INCOMPLETE)
+        with pytest.raises(ocelot.OcelotError) as e_sd:
+            dec.ingest_frame(b"")
+        check(e_sd.value.code == ocelot.Status.INCOMPLETE)
+
+    with pytest.raises(ocelot.OcelotError) as e_yh:
+        ocelot.SyncWireHeader.decode(b"")
+    check(e_yh.value.code == ocelot.Status.INCOMPLETE)
+
+    ycfg = ocelot.SyncConfig(
+        key_bytes=8,
+        orientation=ocelot.Orientation.MOD4,
+        storage=ocelot.Storage.NONE,
+        public_session=True,
+        max_diff=64,
+        session_id=b"\x33" * 16,
+    )
+    with ocelot.SyncDecoder(ycfg) as ydec, ocelot.SyncEncoder(ycfg) as yenc:
+        with pytest.raises(ocelot.OcelotError) as e_yd:
+            ydec.ingest_frame(b"")
+        check(e_yd.value.code == ocelot.Status.CORRUPT)
+        for obj in (yenc, ydec):
+            with pytest.raises(TypeError):
+                copy.copy(obj)
+            with pytest.raises(TypeError):
+                copy.deepcopy(obj)
+
+    plan8 = ycfg.plan(8)
+    with ocelot.MtScratch(plan8.encoder_scratch_bytes, 8) as scr8:
+        with pytest.raises(TypeError):
+            copy.copy(scr8)
+        with pytest.raises(TypeError):
+            copy.copy(scr8._native)
+        with ocelot.SyncEncoder(ycfg, num_threads=2, scratch=scr8) as e2:
+            keys = b"".join(struct.pack("<Q", i * 17 + 3) for i in range(4096))
+            w0 = scr8._native.worker_wakeups
+            d0 = ocelot._py_mt.total_mt_dispatches()
+            e2.ingest_batch(keys)
+            w1 = scr8._native.worker_wakeups
+            d1 = ocelot._py_mt.total_mt_dispatches()
+            dispatches = d1 - d0
+            wakeups = w1 - w0
+            check(dispatches >= 1, f"expected >= 1 MT dispatch, got {dispatches}")
+            check(wakeups == dispatches, f"2T job on 8T pool must wake 1 worker/dispatch, got {wakeups}/{dispatches}")
+
+
+def test_python_r2_stream_merge_partial_and_reset_cleanup():
+    scfg = ocelot.StreamConfig(key_bytes=8, max_cells=256, max_diff=64, session_id=b"\x44" * 16)
+    k_a = b"".join(struct.pack("<Q", 100 + i) for i in range(20))
+    k_b = b"".join(struct.pack("<Q", 200 + i) for i in range(20))
+    with ocelot.StreamEncoder(scfg) as e1, ocelot.StreamEncoder(scfg) as e2, ocelot.StreamDecoder(scfg) as dec:
+        e1.ingest_batch(k_a)
+        e2.ingest_batch(k_b)
+        with pytest.raises(ocelot.OcelotError) as e_self:
+            e1.merge_partial(e1)
+        check(e_self.value.code == ocelot.Status.INVALID_INPUT)
+        e1.merge_partial(e2)
+        dec.ingest_local_batch(k_a)
+        fr = e1.emit_cells(0, 128)
+        dec.ingest_frame(fr)
+        prog = dec.poll(0xFFFFFFFF, True)
+        check(prog.is_verified and prog.remote_count == 20 and prog.local_count == 0)
+        dv = dec.diff_view()
+        check(isinstance(dv.remote_only, bytes) and len(dv.remote_only) == 20 * 8)
+        bad_cfg = ocelot.StreamConfig(key_bytes=8, max_cells=4096, max_diff=2048, session_id=b"\x44" * 16)
+        with pytest.raises(ocelot.OcelotError):
+            dec.reset(bad_cfg)
+        dec.reset(scfg)
