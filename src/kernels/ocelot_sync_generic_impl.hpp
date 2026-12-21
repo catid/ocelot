@@ -158,6 +158,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
 #if defined(__GNUC__) || defined(__clang__)
             __asm__ volatile("" : "+r"(vtc0), "+r"(vtc1));
 #endif
+            OCELOT_SYNC_NO_AUTOVEC
             for (unsigned j = 0u; j < 4u; ++j) {
                 const uint64_t u48 = tile->w8[i + j] & kSyncGf48Mask;
                 tile->u48[i + j] = u48;
@@ -176,6 +177,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
             }
             sync_gfni_dense11_key8_batch(dc4, tile->w8 + i, 4u, tile->sb_tmp[7]);
 #else
+            OCELOT_SYNC_NO_AUTOVEC
             for (unsigned j = 0u; j < 4u; ++j) {
                 if (stateless) sync_stateless_mod4_step(dc4 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
                 uint8_t* const pay2 = reinterpret_cast<uint8_t*>(tile->sb_tmp[2]);
@@ -194,6 +196,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
 #if defined(__GNUC__) || defined(__clang__)
             __asm__ volatile("" : "+r"(vtc0), "+r"(vtc1));
 #endif
+            OCELOT_SYNC_NO_AUTOVEC
             for (unsigned j = 0u; j < 4u; ++j) {
                 const uint64_t u48 = sync_rd_le48(tile->wbuf + static_cast<size_t>(i + j) * 32u);
                 tile->u48[i + j] = u48;
@@ -203,6 +206,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
                 accum->root_chk3   ^= chk;
             }
             sync_v128_locator_x4(tile->u48 + i, prp, tile->p2h + i, dc4);
+            OCELOT_SYNC_NO_AUTOVEC
             for (unsigned j = 0u; j < 4u; ++j) {
                 if (stateless) sync_stateless_mod4_step(dc4 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
                 sync_dense11_accum_one(dc4 + j * 11u, tile->wbuf + static_cast<size_t>(i + j) * 32u + 6u, pv, 0u, accum);
@@ -218,6 +222,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
 #if defined(__GNUC__) || defined(__clang__)
             __asm__ volatile("" : "+r"(vtc0), "+r"(vtc1));
 #endif
+            OCELOT_SYNC_NO_AUTOVEC
             for (unsigned j = 0u; j < 4u; ++j) {
                 const uint64_t u48 = sync_rd_le48(tile->wbuf + static_cast<size_t>(i + j) * 32u);
                 tile->u48[i + j] = u48;
@@ -227,6 +232,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
                 accum->root_chk3   ^= chk;
             }
             sync_v128_locator_x4(tile->u48 + i, prp, tile->p2h + i, dc4);
+            OCELOT_SYNC_NO_AUTOVEC
             for (unsigned j = 0u; j < 4u; ++j) {
                 if (stateless) sync_stateless_mod4_step(dc4 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
                 sync_dense11_accum_one(dc4 + j * 11u, tile->wbuf + static_cast<size_t>(i + j) * 32u + 6u, pv, 0u, accum);

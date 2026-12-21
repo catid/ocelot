@@ -456,10 +456,12 @@ static inline __attribute__((always_inline)) sync_v128_t sync_v128_aes3(
 static inline __attribute__((always_inline)) void sync_store_dc11_from_v128(sync_v128_t vd, uint8_t* out_dc11) noexcept {
     const uint64_t lo = sync_v128_lo64(vd);
     const uint64_t hi = sync_v128_hi64(vd);
+    OCELOT_SYNC_NO_AUTOVEC
     for (unsigned r = 0u; r < 8u; ++r) {
         const uint8_t b = static_cast<uint8_t>((lo >> (r * 8u)) & 0xFFULL);
         out_dc11[r] = (b == 0u) ? static_cast<uint8_t>(r + 1u) : b;
     }
+    OCELOT_SYNC_NO_AUTOVEC
     for (unsigned r = 8u; r < kSyncP2DenseRows; ++r) {
         const uint8_t b = static_cast<uint8_t>((hi >> ((r - 8u) * 8u)) & 0xFFULL);
         out_dc11[r] = (b == 0u) ? static_cast<uint8_t>(r + 1u) : b;
@@ -469,16 +471,11 @@ static inline __attribute__((always_inline)) void sync_store_dc11_from_v128(sync
 OCELOT_NOINLINE static void sync_v128_locator_x4(
     const uint64_t* u4, const OcelotSyncPrpCtx* prp, uint64_t* out_coords, uint8_t* out_dc44) noexcept
 {
-    const uint64_t u0 = u4[0] & kSyncGf48Mask;
-    const uint64_t u1 = u4[1] & kSyncGf48Mask;
-    const uint64_t u2 = u4[2] & kSyncGf48Mask;
-    const uint64_t u3 = u4[3] & kSyncGf48Mask;
-
     if (out_coords) {
-        sync_v128_t s0 = sync_v128_u64(u0);
-        sync_v128_t s1 = sync_v128_u64(u1);
-        sync_v128_t s2 = sync_v128_u64(u2);
-        sync_v128_t s3 = sync_v128_u64(u3);
+        sync_v128_t s0 = sync_v128_u64(u4[0] & kSyncGf48Mask);
+        sync_v128_t s1 = sync_v128_u64(u4[1] & kSyncGf48Mask);
+        sync_v128_t s2 = sync_v128_u64(u4[2] & kSyncGf48Mask);
+        sync_v128_t s3 = sync_v128_u64(u4[3] & kSyncGf48Mask);
         for (unsigned r = 0u; r < 3u; ++r) {
             const sync_v128_t rk = sync_v128_ld(prp->coords[r]);
             s0 = sync_v128_aes(s0, rk);
@@ -490,12 +487,15 @@ OCELOT_NOINLINE static void sync_v128_locator_x4(
         out_coords[1] = sync_v128_lo64(s1);
         out_coords[2] = sync_v128_lo64(s2);
         out_coords[3] = sync_v128_lo64(s3);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" ::: "memory");
+#endif
     }
     if (out_dc44) {
-        sync_v128_t d0 = sync_v128_u64(u0);
-        sync_v128_t d1 = sync_v128_u64(u1);
-        sync_v128_t d2 = sync_v128_u64(u2);
-        sync_v128_t d3 = sync_v128_u64(u3);
+        sync_v128_t d0 = sync_v128_u64(u4[0] & kSyncGf48Mask);
+        sync_v128_t d1 = sync_v128_u64(u4[1] & kSyncGf48Mask);
+        sync_v128_t d2 = sync_v128_u64(u4[2] & kSyncGf48Mask);
+        sync_v128_t d3 = sync_v128_u64(u4[3] & kSyncGf48Mask);
         for (unsigned r = 0u; r < 3u; ++r) {
             const sync_v128_t rk = sync_v128_ld(prp->dense[r]);
             d0 = sync_v128_aes(d0, rk);
@@ -633,6 +633,9 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key16_x4(
                  (sync_v128_lo64(v2) | 1ULL) + (sync_v128_lo64(v3) | 1ULL);
         sum_h1 = (sync_v128_hi64(v0) | 1ULL) + (sync_v128_hi64(v1) | 1ULL) +
                  (sync_v128_hi64(v2) | 1ULL) + (sync_v128_hi64(v3) | 1ULL);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(sum_h0), "+r"(sum_h1) :: "memory");
+#endif
     }
 
     uint64_t L0 = sync_rd_le64(raw4 +  0u), R0 = sync_rd_le64(raw4 +  8u);

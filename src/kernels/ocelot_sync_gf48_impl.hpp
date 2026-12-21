@@ -838,6 +838,61 @@ OCELOT_NOINLINE static void sync_stage_b_pair_cached8(
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("no-tree-vectorize")))
 #endif
+#if !defined(OCELOT_SYNC_ISA_NEON_V80) && !defined(OCELOT_SYNC_ISA_SSSE3_PURE)
+OCELOT_NOINLINE static void sync_stage_b_prep_block8(
+    OcelotSyncIngestTile* tile,
+    uint32_t base,
+    uint32_t blk,
+    uint64_t* head_s4) noexcept
+{
+    uint64_t s0 = head_s4[0], s1 = head_s4[1], s2 = head_s4[2], s3 = head_s4[3];
+    OCELOT_SYNC_NO_AUTOVEC
+    for (uint32_t j = 0u; j < blk; ++j) {
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(s0), "+r"(s1), "+r"(s2), "+r"(s3));
+#endif
+        const uint64_t u   = tile->u48[base + j] & kSyncGf48Mask;
+        tile->u48[base + j]= u;
+        const uint64_t u2  = sync_gf48_sqr_one(u);
+        const uint64_t u4  = sync_gf48_sqr_one(u2);
+        const uint64_t u8  = sync_gf48_sqr_one(u4);
+        const uint64_t u16 = sync_gf48_sqr_one(u8);
+        const uint64_t u3  = sync_gf48_mul_one(u, u2);
+        const uint64_t u5  = sync_gf48_mul_one(u, u4);
+        const uint64_t u7  = sync_gf48_mul_one(u3, u4);
+        tile->u3[base + j] = u3;
+        tile->u5[base + j] = u5;
+        tile->sb_tmp[0][j] = u2;
+        tile->sb_tmp[2][j] = u7;
+        tile->sb_tmp[3][j] = u8;
+        tile->sb_tmp[4][j] = u16;
+        s0 ^= u; s1 ^= u3; s2 ^= u5; s3 ^= u7;
+    }
+    head_s4[0] = s0; head_s4[1] = s1; head_s4[2] = s2; head_s4[3] = s3;
+}
+
+OCELOT_NOINLINE static void sync_stage_b_g24_tail8(
+    const OcelotSyncIngestTile* tile,
+    uint32_t base,
+    uint32_t blk,
+    uint32_t g_head,
+    OcelotSyncAccumulators* accum) noexcept
+{
+    OCELOT_SYNC_NO_AUTOVEC
+    for (uint32_t j = 0u; j < blk; ++j) {
+        const uint64_t u   = tile->u48[base + j];
+        const uint64_t u2  = tile->sb_tmp[0][j];
+        const uint64_t u8  = tile->sb_tmp[3][j];
+        const uint64_t u16 = tile->sb_tmp[4][j];
+        uint64_t pwr = sync_gf48_mul_one(u16, sync_gf48_mul_one(u8, u));
+        for (uint32_t m = 12u; m < g_head; ++m) {
+            accum->head_S[m] ^= pwr;
+            if (m + 1u < g_head) pwr = sync_gf48_mul_one(pwr, u2);
+        }
+    }
+}
+#endif
+
 OCELOT_NOINLINE static void sync_stage_b_generic(
     OcelotSyncIngestTile* tile, uint32_t count, uint32_t g_head, OcelotSyncAccumulators* accum) noexcept {
 #if defined(OCELOT_SYNC_ISA_NEON_V80) || defined(OCELOT_SYNC_ISA_SSSE3_PURE)
@@ -951,6 +1006,7 @@ OCELOT_NOINLINE static void sync_stage_b_generic(
         }
     }
 #else
+    OCELOT_SYNC_NO_AUTOVEC
     for (uint32_t i = 0u; i < count; ++i) tile->ut[i] = sync_pi1_one(tile->u48[i] & kSyncGf48Mask);
     OCELOT_SYNC_NO_AUTOVEC
     for (unsigned m = 0u; m < 8u; ++m) {
@@ -961,50 +1017,16 @@ OCELOT_NOINLINE static void sync_stage_b_generic(
 #endif
     }
 
-    uint64_t s0 = 0ULL, s1 = 0ULL, s2 = 0ULL, s3 = 0ULL;
     for (uint32_t base = 0u; base < count; base += 8u) {
         const uint32_t blk = (count - base > 8u) ? 8u : (count - base);
-        OCELOT_SYNC_NO_AUTOVEC
-        for (uint32_t j = 0u; j < blk; ++j) {
-#if defined(__GNUC__) || defined(__clang__)
-            __asm__ volatile("" : "+r"(s0), "+r"(s1), "+r"(s2), "+r"(s3));
-#endif
-            const uint64_t u   = tile->u48[base + j] & kSyncGf48Mask;
-            tile->u48[base + j]= u;
-            const uint64_t u2  = sync_gf48_sqr_one(u);
-            const uint64_t u4  = sync_gf48_sqr_one(u2);
-            const uint64_t u8  = sync_gf48_sqr_one(u4);
-            const uint64_t u16 = sync_gf48_sqr_one(u8);
-            const uint64_t u3  = sync_gf48_mul_one(u, u2);
-            const uint64_t u5  = sync_gf48_mul_one(u, u4);
-            const uint64_t u7  = sync_gf48_mul_one(u3, u4);
-            tile->u3[base + j] = u3;
-            tile->u5[base + j] = u5;
-            tile->sb_tmp[0][j] = u2;
-            tile->sb_tmp[2][j] = u7;
-            tile->sb_tmp[3][j] = u8;
-            tile->sb_tmp[4][j] = u16;
-            s0 ^= u; s1 ^= u3; s2 ^= u5; s3 ^= u7;
-        }
+        sync_stage_b_prep_block8(tile, base, blk, accum->head_S);
         for (unsigned grp = 0u; grp < 4u; ++grp) {
             sync_stage_b_pair_cached8(tile, base, blk, grp, accum);
         }
         if (g_head > 12u) {
-            OCELOT_SYNC_NO_AUTOVEC
-            for (uint32_t j = 0u; j < blk; ++j) {
-                const uint64_t u   = tile->u48[base + j];
-                const uint64_t u2  = tile->sb_tmp[0][j];
-                const uint64_t u8  = tile->sb_tmp[3][j];
-                const uint64_t u16 = tile->sb_tmp[4][j];
-                uint64_t pwr = sync_gf48_mul_one(u16, sync_gf48_mul_one(u8, u));
-                for (uint32_t m = 12u; m < g_head; ++m) {
-                    accum->head_S[m] ^= pwr;
-                    if (m + 1u < g_head) pwr = sync_gf48_mul_one(pwr, u2);
-                }
-            }
+            sync_stage_b_g24_tail8(tile, base, blk, g_head, accum);
         }
     }
-    accum->head_S[0] ^= s0; accum->head_S[1] ^= s1; accum->head_S[2] ^= s2; accum->head_S[3] ^= s3;
     OCELOT_SYNC_NO_AUTOVEC
     for (unsigned m = 0u; m < 8u; ++m) {
         accum->head_S[4u + m] ^= sync_gf48_fold(accum->unred_lo[m], accum->unred_hi[m]);
