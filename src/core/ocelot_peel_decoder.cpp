@@ -1020,7 +1020,8 @@ __attribute__((noinline)) static ocelot_status_t try_pinsketch_stateful_solve(
     const uint64_t roots[32],
     uint32_t n_roots,
     bool& out_definitive_fail,
-    uint32_t& io_pop_budget) noexcept {
+    uint32_t& io_pop_budget,
+    bool allow_recursive_peel = true) noexcept {
     out_definitive_fail = false;
     uint8_t cand_keys[33 * 32];
     int32_t cand_signs[33];
@@ -1101,7 +1102,7 @@ __attribute__((noinline)) static ocelot_status_t try_pinsketch_stateful_solve(
         }
         const ocelot_status_t pvst = try_vtc_and_commit(decoder);
         if (pvst == OCELOT_CORRUPT) decoder->saw_unverified_vanish = true;
-        if (pvst == OCELOT_NEED_MORE) {
+        if (pvst == OCELOT_NEED_MORE && allow_recursive_peel) {
             uint32_t used_post = 0u;
             const ocelot_status_t post_pst = step_peel_bounded_impl(decoder, io_pop_budget, &used_post);
             io_pop_budget = (used_post < io_pop_budget) ? (io_pop_budget - used_post) : 0u;
@@ -3640,23 +3641,22 @@ static ocelot_status_t step_peel_bounded_impl(
         if (pops >= pop_budget) return OCELOT_MORE_WORK;
         uint64_t roots[32];
         uint32_t n_roots = 0u;
+        /* R8-P1-1: Latch tried BEFORE calling try_pinsketch_stateful_solve and disable recursive peel
+         * so n_roots==0 with nonzero residual cell never re-enters step_peel_bounded_impl infinitely! */
+        decoder->stateful_pinsketch_tried = true;
         if (ocelot::ocelot_pinsketch_solve_d32(
                 decoder->kt, decoder->diff_pinsketch_odd, roots, n_roots)) {
             uint32_t pin_budget = pop_budget - pops;
             const uint32_t pin_budget_before = pin_budget;
             bool def_fail = false;
-            const ocelot_status_t sst =
-                ocelot::try_pinsketch_stateful_solve(decoder, roots, n_roots, def_fail, pin_budget);
+            const ocelot_status_t sst = ocelot::try_pinsketch_stateful_solve(
+                decoder, roots, n_roots, def_fail, pin_budget, /*allow_recursive_peel=*/false);
             pops += (pin_budget_before - pin_budget);
-            if (sst != OCELOT_MORE_WORK) {
-                decoder->stateful_pinsketch_tried = true;
-            }
+            decoder->stateful_pinsketch_tried = (sst != OCELOT_MORE_WORK);
             if (sst == OCELOT_OK || sst == OCELOT_CORRUPT ||
                 sst == OCELOT_CAPACITY || sst == OCELOT_MORE_WORK) {
                 return sst;
             }
-        } else {
-            decoder->stateful_pinsketch_tried = true;
         }
     }
 

@@ -2077,10 +2077,42 @@ static void test_r2_pinsketch_invalidation_and_s3_cache() {
                 CHECK(ocelot_stream_decoder_poll(d34, UINT32_MAX, 0u, &prog) == OCELOT_OK);
                 CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 34u && prog.local_count == 0u);
                 CHECK(d34->pair_peels_applied >= pre_peels && d34->last_undo_rx_cells == 0u);
-                verified_terminal_pair3_d32 = true;
+                if (d34->stateful_pinsketch_tried) {
+                    verified_terminal_pair3_d32 = true;
+                }
             }
         }
         CHECK(verified_terminal_pair3_d32);
+
+        /* R8-P1-1: Zero odd syndromes & zero VTC with nonzero residual cell at terminal PAIR3 boundary
+         * MUST NOT recurse infinitely via try_pinsketch_stateful_solve(n_roots == 0)! */
+        {
+            ocelot_stream_config_t cz = cfg;
+            cz.max_keys  = 64u;
+            cz.max_cells = 18u;
+            cz.max_diff  = 64u;
+            cz.session_id[0] = 0xE7u;
+            ocelot_stream_plan_t pz{};
+            CHECK(ocelot_stream_plan(&cz, 1u, &pz) == OCELOT_OK);
+            AlignedBuf eaz(pz.encoder_workspace_bytes), daz(pz.decoder_workspace_bytes);
+            ocelot_stream_encoder_t* ez = nullptr;
+            ocelot_stream_decoder_t* dz = nullptr;
+            CHECK(ocelot_stream_encoder_init(&cz, eaz.ptr, eaz.cap, nullptr, &ez) == OCELOT_OK);
+            CHECK(ocelot_stream_decoder_init(&cz, daz.ptr, daz.cap, nullptr, &dz) == OCELOT_OK);
+            std::vector<uint8_t> fz(pz.packet0_frame_bytes + 4096u);
+            size_t lz = 0u;
+            CHECK(ocelot_stream_encoder_emit_cells(ez, 0u, 18u, fz.data(), fz.size(), &lz) == OCELOT_OK);
+            CHECK(ocelot_stream_decoder_ingest_frame(dz, fz.data(), lz) == OCELOT_OK);
+            /* Synthesize quiescent terminal state with zero syndromes/VTC, pair_peels_applied>0, and 1 nonzero cell */
+            dz->pair_peels_applied = 1u;
+            dz->first_pair_cell = 0u;
+            dz->stateful_pinsketch_tried = false;
+            dz->diff_cells[0] ^= 0x01u;
+            ocelot_progress_t p_nr{};
+            const ocelot_status_t zst = ocelot_stream_decoder_poll(dz, UINT32_MAX, 0u, &p_nr);
+            CHECK(zst == OCELOT_EXHAUSTED || zst == OCELOT_CORRUPT || zst == OCELOT_OK);
+            CHECK(dz->stateful_pinsketch_tried == 1u);
+        }
     }
 }
 
