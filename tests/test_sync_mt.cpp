@@ -361,7 +361,12 @@ int main() {
         CHECK(ocelot_sync_decoder_init(&dec_cfg, da1.ptr, dp.decoder_workspace_bytes, nullptr, &dec1) == OCELOT_OK);
         CHECK(ocelot_sync_decoder_init(&dec_cfg, da8.ptr, dp.decoder_workspace_bytes, &skip_ex8, &dec8) == OCELOT_OK);
 
+        enc_trace.worker_mask.store(0u, std::memory_order_relaxed);
+        enc_trace.dispatches.store(0u, std::memory_order_relaxed);
         CHECK(ocelot_sync_encoder_ingest_batch(enc, rem_keys.data(), n_rem) == OCELOT_OK);
+        /* R3-P1-13: Verify all 8 workers participated directly inside encoder MT ingestion */
+        CHECK(enc_trace.dispatches.load(std::memory_order_relaxed) > 0u);
+        CHECK(enc_trace.worker_mask.load(std::memory_order_relaxed) == ((1u << 8u) - 1u));
         CHECK(ocelot_sync_decoder_ingest_local_batch(dec1, loc_keys.data(), n_loc) == OCELOT_OK);
 
         /* Bad pool callback must fail closed & poison session; subsequent ops MUST stay OCELOT_BAD_STATE until re-init */
@@ -380,12 +385,38 @@ int main() {
         std::memcpy(dup_batch.data() + 5000u * 16u, dup_batch.data() + 17u * 16u, 16u);
         CHECK(ocelot_sync_decoder_ingest_local_batch(dec8, dup_batch.data(), 6000u) == OCELOT_DUPLICATE_KEY);
 
-        /* Valid two-batch incremental MT ingestion (10,000 + 8,000) + cross-batch duplicate rejection */
+        /* Valid two-batch incremental MT ingestion (10,000 + 8,000) + cross-batch duplicate rejection.
+         * R3-P1-13: Reset & assert full 8-worker participation around EACH successful MT ingestion call separately! */
+        dec_trace.worker_mask.store(0u, std::memory_order_relaxed);
+        dec_trace.dispatches.store(0u, std::memory_order_relaxed);
         CHECK(ocelot_sync_decoder_ingest_local_batch(dec8, loc_keys.data(), 10000u) == OCELOT_OK);
+        CHECK(dec_trace.dispatches.load(std::memory_order_relaxed) > 0u);
+        CHECK(dec_trace.worker_mask.load(std::memory_order_relaxed) == ((1u << 8u) - 1u));
+
         std::vector<uint8_t> cross_dup(loc_keys.begin() + 10000u * 16u, loc_keys.end());
         std::memcpy(cross_dup.data() + 4500u * 16u, loc_keys.data() + 42u * 16u, 16u);
         CHECK(ocelot_sync_decoder_ingest_local_batch(dec8, cross_dup.data(), 8000u) == OCELOT_DUPLICATE_KEY);
+
+        dec_trace.worker_mask.store(0u, std::memory_order_relaxed);
+        dec_trace.dispatches.store(0u, std::memory_order_relaxed);
         CHECK(ocelot_sync_decoder_ingest_local_batch(dec8, loc_keys.data() + 10000u * 16u, 8000u) == OCELOT_OK);
+        CHECK(dec_trace.dispatches.load(std::memory_order_relaxed) > 0u);
+        CHECK(dec_trace.worker_mask.load(std::memory_order_relaxed) == ((1u << 8u) - 1u));
+        {
+            const SyncLocalKeyIndex& idx = dec8->impl.owned_index;
+            CHECK(idx.cap_mask >= SyncLocalKeyIndex::kShardedMaskMin);
+            const size_t shard_len = (idx.cap_mask >> 5u) + 1u;
+            uint32_t nonempty_shards = 0u;
+            for (uint32_t sh = 0u; sh < 32u; ++sh) {
+                const size_t base = static_cast<size_t>(sh) * shard_len;
+                bool any_occ = false;
+                for (size_t j = 0u; j < shard_len; ++j) {
+                    if (idx.occupied[base + j] != 0u) { any_occ = true; break; }
+                }
+                if (any_occ) ++nonempty_shards;
+            }
+            CHECK(nonempty_shards == 32u);
+        }
 
         uint8_t fr[1408];
         ocelot_progress_t p1{}, p8{};

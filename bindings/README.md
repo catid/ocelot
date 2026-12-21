@@ -48,7 +48,7 @@ go run ./cmd/demo
 
 ## Python (`bindings/python/`)
 
-Self-contained wheel (`setup.py` builds both bundled `_libocelot.so` and the GIL-releasing C extension `_py_mt` with `os.fork()` safety, strict C-contiguous zero-`malloc` PEP 3118 buffer pinning requiring immutable `bytes` in `set_sorted_local`, lock-safe `bytes` snapshots in `diff_view()`, zero native payload-buffer allocation in `extract_diff_into()` (returning a small Python count tuple), per-worker condvars waking strictly `num_threads - 1` workers, `SyncWireHeader.decode` capped at `8,192 B`, and runtime ABI struct-size checks immune to `python -O`; verified in isolated wheel venvs with `pytest` and `python -O -m pytest` plus `tracemalloc` zero-alloc steady-state assertions):
+Self-contained wheel (`setup.py` builds both bundled `_libocelot.so` and the GIL-releasing C extension `_py_mt` with `os.fork()` safety, strict C-contiguous zero-`malloc` PEP 3118 buffer pinning requiring immutable `bytes` in `set_sorted_local`, lock-safe `bytes` snapshots in `diff_view()`, zero native payload-buffer allocation in `extract_diff_into()` (returning a small Python count tuple), per-worker condvars waking strictly `num_threads - 1` workers, `SyncWireHeader.decode` capped at `8,192 B`, and runtime ABI struct-size checks immune to `python -O`; verified in isolated wheel venvs with `pytest` and `python -O -m pytest` plus `tracemalloc` steady-state `< 4,096 B` peak-growth assertions):
 
 ```bash
 pip install bindings/python

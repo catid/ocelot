@@ -325,7 +325,7 @@ static ocelot_status_t sync_decode_step(ocelot::SyncDecoder& dec) noexcept {
                                   dec.wire_head_rx > dec.last_p1_fail_hm);
         if (dec.last_fail_commit_corrupt != 0u || have_new_p1) {
             /* R2-P1-1: Always reconsider fresh Plane-1 splits/head moments before any rank-deficit skip;
-             * preserve min_useful_p2_r ONLY if re-solved Plane-1 yields the exact same locator set. */
+             * suppress redundant Plane-2 retry when re-solved Plane-1 matches the prior 128-bit locator fingerprint. */
             if (dec.last_fail_commit_corrupt == 0u && dec.last_fail_nullity_cap == 0u &&
                 dec.min_useful_p2_r > dec.parse_p2_r && !stream_exhausted) {
                 had_prev_gate   = true;

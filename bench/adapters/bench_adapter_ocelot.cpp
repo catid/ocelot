@@ -101,11 +101,12 @@ public:
         for (uint32_t t = 1u; t < n_threads_; ++t) {
             workers_.emplace_back([this, t]() { worker_loop(t); });
         }
-        /* R2-P1-13 negative control: prove worker-thread allocations under BenchHotGuard are counted */
+        /* R2-P1-13 + R3-P1-1 negative control: dispatch across all n_threads_ workers so every worker
+         * acknowledges the probe epoch cleanly; stop & join workers before throwing on failure. */
         const uint64_t saved = g_bench_hot_allocs.exchange(0u, std::memory_order_acq_rel);
         {
             BenchHotGuard probe_hg;
-            run(2u, [](void*, uint32_t tid, uint32_t) noexcept {
+            run(n_threads_, [](void*, uint32_t tid, uint32_t) noexcept {
                 if (tid == 1u) {
                     char* volatile p = new char[16];
                     delete[] p;
@@ -114,6 +115,11 @@ public:
         }
         const uint64_t detected = g_bench_hot_allocs.exchange(saved, std::memory_order_acq_rel);
         if (detected == 0u) {
+            stop_.store(true, std::memory_order_release);
+            epoch_.fetch_add(1u, std::memory_order_acq_rel);
+            for (auto& w : workers_) {
+                if (w.joinable()) w.join();
+            }
             throw std::runtime_error("BenchHotGuard worker-thread allocation negative control failed");
         }
     }
@@ -143,7 +149,9 @@ public:
 
         fn(ctx, 0u, eff);
 
-        while (done_count_.load(std::memory_order_acquire) < (eff - 1u)) {
+        /* R3-P1-1: Wait for ALL (n_threads_ - 1) workers to acknowledge this epoch before
+         * returning and permitting the next dispatch to overwrite task_fn_/task_ctx_/active_threads_. */
+        while (done_count_.load(std::memory_order_acquire) < (n_threads_ - 1u)) {
             std::this_thread::yield();
         }
     }
@@ -166,8 +174,8 @@ private:
                 } else {
                     task_fn_(task_ctx_, tid, active_threads_);
                 }
-                done_count_.fetch_add(1u, std::memory_order_release);
             }
+            done_count_.fetch_add(1u, std::memory_order_release);
         }
     }
 

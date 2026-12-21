@@ -708,7 +708,28 @@ def test_python_r2_stream_merge_partial_and_reset_cleanup():
             e_mt.ingest_batch(struct.pack("<4Q", 10, 20, 30, 40))
             d_mt.ingest_local_batch(struct.pack("<4Q", 10, 20, 50, 60))
             fr0 = e_mt.emit_frame()
+            # R3-P0-1(a): Direct 3-arg fastpath omitting scratch on live MT-bound arena MUST fail closed
+            from ocelot import _py_mt, _FN_SYNC_DEC_INGEST_FRAME, _FN_SYNC_DEC_RESET
+            st_3arg = _py_mt.sync_dec_ingest_frame_fast(_FN_SYNC_DEC_INGEST_FRAME, d_mt._arena, fr0)
+            check(int(st_3arg) == int(ocelot.Status.BAD_STATE))
+            # R3-P0-1(b): Mismatched distinct live MtScratch MUST fail closed
+            with ocelot.MtScratch(need, 4) as sc_other:
+                st_mismatch = _py_mt.sync_dec_ingest_frame_fast(
+                    _FN_SYNC_DEC_INGEST_FRAME, d_mt._arena, fr0, sc_other._native
+                )
+                check(int(st_mismatch) == int(ocelot.Status.BAD_STATE))
+            # R3-P0-1(c): Closing AND re-initializing wrapper sc_shared MUST NOT bypass retired bound scratch!
             sc_shared.close()
+            sc_shared.__init__(need, 4)
             with pytest.raises(ocelot.OcelotError) as exc_info:
                 d_mt.ingest_frame(fr0)
             check(exc_info.value.code == ocelot.Status.BAD_STATE)
+
+    # R3-P1-2 & R3-P1-3: Mismatched/missing reset epoch rejected without native mutation, and reset succeeds afterward
+    with ocelot.SyncDecoder(scfg_mt) as d_rst:
+        raw_cfg, _e = scfg_mt._to_c()
+        st_bad_ep, _, _ = d_rst._arena.exec_sync_reset(
+            True, False, _FN_SYNC_DEC_RESET, memoryview(raw_cfg).cast("B"), 8, plan4.decoder_workspace_bytes, None, 1, 999999
+        )
+        check(int(st_bad_ep) == int(ocelot.Status.BAD_STATE))
+        d_rst.reset(scfg_mt)

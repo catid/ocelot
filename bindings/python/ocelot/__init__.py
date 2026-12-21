@@ -517,6 +517,7 @@ class StreamEncoder:
         self._arena = _py_mt.NativeArena(plan.encoder_workspace_bytes, OCELOT_WORKSPACE_ALIGNMENT)
         raw_cfg, _e, _c = config._to_c()
         sc_nat = scratch._native if (nt > 1 and scratch is not None) else None
+        self._bound_scratch_native = sc_nat
         st, _handle, epoch = self._arena.exec_reset(
             False,
             True,
@@ -587,11 +588,12 @@ class StreamEncoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned)
         fn = _FN_STREAM_ENC_INIT if reinit else _FN_STREAM_ENC_RESET
-        epoch = int(self._arena.begin_reset())
-        if epoch == 0:
-            raise OcelotError(Status.BAD_STATE, "reset claim rejected")
+        epoch = 0
         committed = False
         try:
+            epoch = int(self._arena.begin_reset())
+            if epoch == 0:
+                raise OcelotError(Status.BAD_STATE, "reset claim rejected")
             st, _handle, _ep = self._arena.exec_reset(
                 False,
                 reinit,
@@ -602,10 +604,12 @@ class StreamEncoder:
                 next_plan.encoder_workspace_bytes,
                 sc_nat,
                 self._num_threads,
+                epoch,
             )
             _check(int(st))
             self._config = next_cfg
             self._plan = next_plan
+            self._bound_scratch_native = sc_nat
             if not self._arena.commit_reset(epoch):
                 raise OcelotError(Status.BAD_STATE, "reset commit rejected")
             committed = True
@@ -617,8 +621,7 @@ class StreamEncoder:
                     self._arena.release_reset(epoch)
 
     def ingest_batch(self, keys: bytes | bytearray | memoryview) -> None:
-        sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
-        st = _py_mt.enc_ingest_batch_fast(_FN_STREAM_ENC_INGEST, self._arena, keys, sc_nat)
+        st = _py_mt.enc_ingest_batch_fast(_FN_STREAM_ENC_INGEST, self._arena, keys, self._bound_scratch_native)
         _check(int(st))
 
     def add_key(self, key: bytes | bytearray | memoryview) -> None:
@@ -679,6 +682,7 @@ class StreamDecoder:
         self._arena = _py_mt.NativeArena(plan.decoder_workspace_bytes, OCELOT_WORKSPACE_ALIGNMENT)
         raw_cfg, _e, _c = config._to_c()
         sc_nat = scratch._native if (nt > 1 and scratch is not None) else None
+        self._bound_scratch_native = sc_nat
         st, _handle, epoch = self._arena.exec_reset(
             True,
             True,
@@ -749,11 +753,12 @@ class StreamDecoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned)
         fn = _FN_STREAM_DEC_INIT if reinit else _FN_STREAM_DEC_RESET
-        epoch = int(self._arena.begin_reset())
-        if epoch == 0:
-            raise OcelotError(Status.BAD_STATE, "reset claim rejected")
+        epoch = 0
         committed = False
         try:
+            epoch = int(self._arena.begin_reset())
+            if epoch == 0:
+                raise OcelotError(Status.BAD_STATE, "reset claim rejected")
             st, _handle, _ep = self._arena.exec_reset(
                 True,
                 reinit,
@@ -764,10 +769,12 @@ class StreamDecoder:
                 next_plan.decoder_workspace_bytes,
                 sc_nat,
                 self._num_threads,
+                epoch,
             )
             _check(int(st))
             self._config = next_cfg
             self._plan = next_plan
+            self._bound_scratch_native = sc_nat
             if not self._arena.commit_reset(epoch):
                 raise OcelotError(Status.BAD_STATE, "reset commit rejected")
             committed = True
@@ -779,8 +786,7 @@ class StreamDecoder:
                     self._arena.release_reset(epoch)
 
     def ingest_local_batch(self, keys: bytes | bytearray | memoryview) -> None:
-        sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
-        st = _py_mt.dec_ingest_local_batch_fast(_FN_STREAM_DEC_INGEST_LOCAL, self._arena, keys, sc_nat)
+        st = _py_mt.dec_ingest_local_batch_fast(_FN_STREAM_DEC_INGEST_LOCAL, self._arena, keys, self._bound_scratch_native)
         _check(int(st))
 
     def ingest_frame(self, frame: bytes | bytearray | memoryview) -> None:
@@ -1021,6 +1027,7 @@ class SyncEncoder:
         self._arena = _py_mt.NativeArena(plan.encoder_workspace_bytes, OCELOT_WORKSPACE_ALIGNMENT)
         raw_cfg, _e = config._to_c()
         sc_nat = scratch._native if (nt > 1 and scratch is not None) else None
+        self._bound_scratch_native = sc_nat
         st, _handle, epoch = self._arena.exec_sync_reset(
             False,
             True,
@@ -1089,11 +1096,12 @@ class SyncEncoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned or self._arena.is_fork_inherited)
         fn = _FN_SYNC_ENC_INIT if reinit else _FN_SYNC_ENC_RESET
-        epoch = int(self._arena.begin_reset())
-        if epoch == 0:
-            raise OcelotError(Status.BAD_STATE, "reset claim rejected")
+        epoch = 0
         committed = False
         try:
+            epoch = int(self._arena.begin_reset())
+            if epoch == 0:
+                raise OcelotError(Status.BAD_STATE, "reset claim rejected")
             st, _handle, _ep = self._arena.exec_sync_reset(
                 False,
                 reinit,
@@ -1103,10 +1111,12 @@ class SyncEncoder:
                 next_plan.encoder_workspace_bytes,
                 sc_nat,
                 self._num_threads,
+                epoch,
             )
             _check(int(st))
             self._config = next_cfg
             self._plan = next_plan
+            self._bound_scratch_native = sc_nat
             if not self._arena.commit_reset(epoch):
                 raise OcelotError(Status.BAD_STATE, "reset commit rejected")
             committed = True
@@ -1118,8 +1128,7 @@ class SyncEncoder:
                     self._arena.release_reset(epoch)
 
     def ingest_batch(self, keys: bytes | bytearray | memoryview) -> None:
-        sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
-        st = _py_mt.sync_enc_ingest_batch_fast(_FN_SYNC_ENC_INGEST, self._arena, keys, sc_nat)
+        st = _py_mt.sync_enc_ingest_batch_fast(_FN_SYNC_ENC_INGEST, self._arena, keys, self._bound_scratch_native)
         _check(int(st))
 
     def merge_partial(self, src: "SyncEncoder") -> None:
@@ -1129,8 +1138,7 @@ class SyncEncoder:
         _check(int(st))
 
     def emit_frame_into(self, dst: bytearray | memoryview) -> int:
-        sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
-        st, written = _py_mt.sync_enc_emit_frame_into_fast(_FN_SYNC_ENC_EMIT, self._arena, dst, sc_nat)
+        st, written = _py_mt.sync_enc_emit_frame_into_fast(_FN_SYNC_ENC_EMIT, self._arena, dst, self._bound_scratch_native)
         _check(int(st))
         return int(written)
 
@@ -1170,6 +1178,7 @@ class SyncDecoder:
         self._arena = _py_mt.NativeArena(plan.decoder_workspace_bytes, OCELOT_WORKSPACE_ALIGNMENT)
         raw_cfg, _e = config._to_c()
         sc_nat = scratch._native if (nt > 1 and scratch is not None) else None
+        self._bound_scratch_native = sc_nat
         st, _handle, epoch = self._arena.exec_sync_reset(
             True,
             True,
@@ -1238,11 +1247,12 @@ class SyncDecoder:
         sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
         reinit = bool(self._arena.is_fork_invalidated or self._arena.is_poisoned or self._arena.is_fork_inherited)
         fn = _FN_SYNC_DEC_INIT if reinit else _FN_SYNC_DEC_RESET
-        epoch = int(self._arena.begin_reset())
-        if epoch == 0:
-            raise OcelotError(Status.BAD_STATE, "reset claim rejected")
+        epoch = 0
         committed = False
         try:
+            epoch = int(self._arena.begin_reset())
+            if epoch == 0:
+                raise OcelotError(Status.BAD_STATE, "reset claim rejected")
             st, _handle, _ep = self._arena.exec_sync_reset(
                 True,
                 reinit,
@@ -1252,10 +1262,12 @@ class SyncDecoder:
                 next_plan.decoder_workspace_bytes,
                 sc_nat,
                 self._num_threads,
+                epoch,
             )
             _check(int(st))
             self._config = next_cfg
             self._plan = next_plan
+            self._bound_scratch_native = sc_nat
             if not self._arena.commit_reset(epoch):
                 raise OcelotError(Status.BAD_STATE, "reset commit rejected")
             committed = True
@@ -1267,24 +1279,20 @@ class SyncDecoder:
                     self._arena.release_reset(epoch)
 
     def ingest_local_batch(self, keys: bytes | bytearray | memoryview) -> None:
-        sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
-        st = _py_mt.sync_dec_ingest_local_batch_fast(_FN_SYNC_DEC_INGEST_LOCAL, self._arena, keys, sc_nat)
+        st = _py_mt.sync_dec_ingest_local_batch_fast(_FN_SYNC_DEC_INGEST_LOCAL, self._arena, keys, self._bound_scratch_native)
         _check(int(st))
 
     def set_sorted_local(self, sorted_keys: bytes) -> None:
         """Bind an immutable bytes ascending unsigned bytewise (memcmp) sorted key buffer (PEP 3118 pinned)."""
-        sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
-        st = _py_mt.sync_dec_set_sorted_local_fast(_FN_SYNC_DEC_SET_SORTED, self._arena, sorted_keys, sc_nat)
+        st = _py_mt.sync_dec_set_sorted_local_fast(_FN_SYNC_DEC_SET_SORTED, self._arena, sorted_keys, self._bound_scratch_native)
         _check(int(st))
 
     def ingest_frame(self, frame: bytes | bytearray | memoryview) -> None:
-        sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
-        st = _py_mt.sync_dec_ingest_frame_fast(_FN_SYNC_DEC_INGEST_FRAME, self._arena, frame, sc_nat)
+        st = _py_mt.sync_dec_ingest_frame_fast(_FN_SYNC_DEC_INGEST_FRAME, self._arena, frame, self._bound_scratch_native)
         _check(int(st))
 
     def poll(self) -> Progress:
-        sc_nat = self._scratch._native if (self._num_threads > 1 and self._scratch is not None) else None
-        st, kind, rc, lc = _py_mt.sync_dec_poll_fast(_FN_SYNC_DEC_POLL, self._arena, sc_nat)
+        st, kind, rc, lc = _py_mt.sync_dec_poll_fast(_FN_SYNC_DEC_POLL, self._arena, self._bound_scratch_native)
         _check(int(st))
         return Progress(ProgressKind(int(kind)), int(rc), int(lc))
 

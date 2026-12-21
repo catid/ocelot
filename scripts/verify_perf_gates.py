@@ -3783,12 +3783,13 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
             prp_body,
         ):
             errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing exact `(cfg.head_moments == 24u) ? 24u : 12u` G24 selection polarity")
+        # R3-P1-8: Catch parenthesized lvalues `(prp.stateless) = ...`, compound/shift writes (`>>=`, `<<=`, `|=`, etc.), and prefix/postfix ++/--
         stateless_writes = re.findall(
-            r"\bprp\.stateless\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)",
+            r"(?:\+\+|--)\s*\(*\s*\bprp\.stateless\b|\bprp\.stateless\b\s*\)*\s*(?:(?:<<|>>|[+\-*/%&|^])?=(?!=)|\+\+|--)",
             prp_body or "",
         )
         canonical_stateless = re.search(
-            r"\bprp\.stateless\s*=\s*\(\s*[A-Za-z0-9_.>]*orientation\s*==\s*(?:static_cast<\s*uint8_t\s*>\s*\(\s*)?OCELOT_ORIENT_MOD4\s*\)?\s*\)\s*\?\s*1u?\s*:\s*0u?\s*;",
+            r"(?<!\()\bprp\.stateless\s*=\s*\(\s*[A-Za-z0-9_.>]*orientation\s*==\s*(?:static_cast<\s*uint8_t\s*>\s*\(\s*)?OCELOT_ORIENT_MOD4\s*\)?\s*\)\s*\?\s*1u?\s*:\s*0u?\s*;",
             prp_body or "",
         )
         if prp_body is None or canonical_stateless is None or len(stateless_writes) != 1:
@@ -3811,9 +3812,21 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
                 # Skip C++ forward declarations (`const OcelotKernelTable* getter() noexcept;`)
                 if prefix.endswith("*") or suffix.startswith("noexcept"):
                     continue
-                # Must propagate into return, ternary `:`/`?`, or assignment `=`
-                if not re.search(r"(?:\breturn|[=?:])\s*$", prefix):
+                # R3-P1-9: Require direct return (or ternary in return) for sync pure-SSSE3 getter, and forbid
+                # variable reassignment overwriting any captured getter return value!
+                if g == "ocelot_get_sync_kernels_ssse3_pure":
+                    if not re.search(r"\breturn\b[^;{}]*$", prefix):
+                        errs.append(f"S5-ASM: src/core/ocelot_dispatch.cpp does not directly return '{g}()'")
+                elif not re.search(r"(?:\breturn|[=?:])\s*$", prefix):
                     errs.append(f"S5-ASM: src/core/ocelot_dispatch.cpp calls '{g}()' without propagating its return value")
+                elif prefix.endswith("="):
+                    m_lhs = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=$", prefix)
+                    if m_lhs is not None:
+                        vname = m_lhs.group(1)
+                        # Ensure variable capturing getter is never overwritten with scalar fallback
+                        after_slice = disp_clean[m.end():m.end() + 256]
+                        if re.search(rf"\b{re.escape(vname)}\s*=\s*ocelot_get_kernels_scalar\s*\(", after_slice):
+                            errs.append(f"S5-ASM: src/core/ocelot_dispatch.cpp overwrites '{vname}' after calling '{g}()'")
         sync_res_body = _extract_named_cpp_fn_body(disp_clean, "ocelot_resolve_sync_kernels")
         if sync_res_body is not None:
             # Must propagate ocelot_resolve_kernels(...) return value (not hardcode scalar fallback)
@@ -3850,26 +3863,84 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
                 errs.append(f"S7-SYNC: {kw_rel}:{mt_fn} disconnected from bound_exec.num_threads / thread_fn / sync_ingest_keys_mt parallel dispatch")
         poll_body = _extract_named_cpp_fn_body(kw_clean, "ocelot_sync_decoder_poll")
         step_body = _extract_named_cpp_fn_body(kw_clean, "sync_decode_step")
+        def _iter_balanced_call_args(src_text: str, callee_name: str):
+            for m in re.finditer(rf"\b{re.escape(callee_name)}\s*\(", src_text):
+                depth = 1
+                pos = m.end()
+                arg_start = pos
+                call_args = []
+                while pos < len(src_text) and depth > 0:
+                    ch = src_text[pos]
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            call_args.append(src_text[arg_start:pos].strip())
+                    elif ch == "," and depth == 1:
+                        call_args.append(src_text[arg_start:pos].strip())
+                        arg_start = pos + 1
+                    pos += 1
+                if depth == 0:
+                    yield call_args
+
+        def _is_const_one_expr(expr: str) -> bool:
+            t = expr.strip()
+            while len(t) >= 2 and t.startswith("(") and t.endswith(")"):
+                inner = t[1:-1].strip()
+                # Verify matching outer parens
+                d = 0
+                ok = True
+                for idx_c, ch in enumerate(inner):
+                    if ch == "(": d += 1
+                    elif ch == ")":
+                        d -= 1
+                        if d < 0:
+                            ok = False
+                            break
+                if ok and d == 0:
+                    t = inner
+                else:
+                    break
+            m_cast = re.match(r"^(?:static_cast|reinterpret_cast)\s*<[^>]+>\s*\((.*)\)$", t)
+            if m_cast:
+                return _is_const_one_expr(m_cast.group(1))
+            return bool(re.match(r"^1[uUlL]*$", t))
+
+        clamp_re = re.compile(r"\bbound_exec\.num_threads\s*\)*\s*=\s*\(*\s*1[uUlL]*\s*\)*\s*;")
+
         def _has_live_mt_decode(body: Optional[str]) -> bool:
             if body is None:
                 return False
-            if re.search(r"\bbound_exec\.num_threads\s*=\s*1u?\s*;", body):
+            if clamp_re.search(body):
                 return False
-            if re.search(r"\bsync_run_parallel\s*\(\s*1u?\s*[,)]", body):
+            calls = list(_iter_balanced_call_args(body, "sync_run_parallel"))
+            if not calls:
                 return False
-            if re.search(r"\bsync_run_parallel\s*\(\s*[^,]+,\s*1u?\s*,", body):
-                return False
+            for cargs in calls:
+                t_arg = cargs[0] if len(cargs) == 1 else cargs[1]
+                if _is_const_one_expr(t_arg):
+                    return False
             return (
                 re.search(r"\bthread_fn\b", body) is not None
                 and re.search(r"\bbound_exec\.num_threads\b", body) is not None
                 and re.search(r"\bnum_threads\s*=\s*\(\s*[A-Za-z0-9_.>]*bound_exec\.num_threads\s*>\s*1u?\s*\)\s*\?\s*[A-Za-z0-9_.>]*bound_exec\.num_threads\s*:\s*1u?\b", body) is not None
-                and re.search(r"\bsync_run_parallel\s*\(", body) is not None
             )
-        # R2-P1-16: Also reject upstream `bound_exec.num_threads = 1u` clamping anywhere in sync init/reset/poll/step!
+        # R2-P1-16 + R3-P1-10: Reject upstream `bound_exec.num_threads = 1u` clamping across ALL sync init/reset/ingest/poll/step functions!
         upstream_clamped = False
-        for up_fn in ("ocelot_sync_decoder_init", "ocelot_sync_decoder_reset", "ocelot_sync_encoder_init", "ocelot_sync_encoder_reset", "ocelot_sync_decoder_poll", "sync_decode_step"):
+        for up_fn in (
+            "ocelot_sync_decoder_init",
+            "ocelot_sync_decoder_reset",
+            "ocelot_sync_encoder_init",
+            "ocelot_sync_encoder_reset",
+            "ocelot_sync_encoder_ingest_batch",
+            "ocelot_sync_decoder_ingest_local_batch",
+            "ocelot_sync_decoder_set_sorted_local",
+            "ocelot_sync_decoder_poll",
+            "sync_decode_step",
+        ):
             ub = _extract_named_cpp_fn_body(kw_clean, up_fn)
-            if ub is not None and re.search(r"\bbound_exec\.num_threads\s*=\s*1u?\s*;", ub):
+            if ub is not None and clamp_re.search(ub):
                 upstream_clamped = True
         poll_has_mt = (
             (not upstream_clamped)
@@ -5503,6 +5574,46 @@ def run_self_tests() -> int:
     )
     expect(any("S7-SYNC:" in e and "ocelot_sync_decoder_poll" in e for e in audit_source_tree(mfs)),
            "R2-P1-16(b): hardcoded sync_run_parallel(1u) not rejected")
+
+    # (22) R3-P1-8 negative controls: `(prp.stateless) = 0u;` and `prp.stateless >>= 1u;` -> MUST reject!
+    for bad_w, w_lbl in (("(prp.stateless) = 0u;", "parenthesized lvalue"), ("prp.stateless >>= 1u;", "shift-assign")):
+        mfs = clean.clone()
+        mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+            "prp.stateless = (cfg.orientation == static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) ? 1u : 0u;",
+            f"prp.stateless = (cfg.orientation == static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) ? 1u : 0u; {bad_w}",
+            1,
+        )
+        expect(any("S7-SYNC:" in e and "orientation polarity" in e for e in audit_source_tree(mfs)),
+               f"R3-P1-8 ({w_lbl}): prp.stateless mutation not rejected")
+
+    # (23) R3-P1-9 negative control: `auto k = ocelot_get_sync_kernels_ssse3_pure(); k = ocelot_get_kernels_scalar(); return k;` -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_dispatch.cpp"] = mfs.files["src/core/ocelot_dispatch.cpp"].replace(
+        "if (sel == 99) return ocelot_get_sync_kernels_ssse3_pure();",
+        "if (sel == 99) { auto k = ocelot_get_sync_kernels_ssse3_pure(); k = ocelot_get_kernels_scalar(); return k; }",
+        1,
+    )
+    expect(any("S5-ASM:" in e for e in audit_source_tree(mfs)),
+           "R3-P1-9: reassigned SSSE3 pure getter return value not rejected")
+
+    # (24) R3-P1-10 negative controls: `sync_run_parallel((1u))` and `bound_exec.num_threads = 1u;` in ingest -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "return sync_run_parallel(num_threads) + sync_verify_commit(dec) + thread_fn;",
+        "return sync_run_parallel((1u)) + sync_verify_commit(dec) + thread_fn;",
+        1,
+    )
+    expect(any("S7-SYNC:" in e and "ocelot_sync_decoder_poll" in e for e in audit_source_tree(mfs)),
+           "R3-P1-10(a): parenthesized sync_run_parallel((1u)) not rejected")
+
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "ocelot::sync_ingest_keys(s, nullptr, (size_t)bound_exec.num_threads);",
+        "bound_exec.num_threads = 1u; ocelot::sync_ingest_keys(s, nullptr, (size_t)bound_exec.num_threads);",
+        1,
+    )
+    expect(any("S7-SYNC:" in e and "ocelot_sync_decoder_poll" in e for e in audit_source_tree(mfs)),
+           "R3-P1-10(b): upstream bound_exec.num_threads = 1u in ingest not rejected")
 
     real_hdr_path = pathlib.Path(__file__).resolve().parent.parent / "include" / "ocelot.h"
     if real_hdr_path.is_file():

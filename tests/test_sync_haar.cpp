@@ -565,6 +565,13 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
             } else {
                 CHECK(dec->impl.p1.live_item_count == 0u);
             }
+            /* R3-P1-12: Directly verify full head-solver degree on wire_head_S matches d_stop */
+            {
+                uint64_t head_roots[24]{};
+                uint32_t head_deg = 0u;
+                CHECK(sync_core_solve_bch_head(dec->impl.wire_head_S, cfg.head_moments, dec->impl.wire_root_parity, cfg.head_moments, head_roots, head_deg));
+                CHECK(head_deg == d_stop);
+            }
             CHECK(dec->impl.p1.out_count == d_stop);
             CHECK(dec->impl.cached_loc_count == d_stop);
             CHECK(dec->impl.p1.rollbacks_used == 0u);
@@ -584,12 +591,20 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
                 st = poll_sync_once(dec);
             }
             CHECK(st == OCELOT_OK);
-            /* R2-P1-20: Verify split participation, stopping-set head-solver residual degree, and bounded rollback count */
+            /* R2-P1-20 + R3-P1-12: Verify CONSUMED splits (not just receipt), direct head-solver degree, and bounded rollbacks */
             CHECK(dec->impl.parse_p1_split > 0u);
+            CHECK(dec->impl.ingested_p1_split > 0u);
+            CHECK((dec->impl.p1.splits_rx[0] + dec->impl.p1.splits_rx[1]) > 0u);
             if (d_stop == 11u) {
                 CHECK(dec->impl.p1.live_item_count == 3u);
             } else {
                 CHECK(dec->impl.p1.live_item_count == 0u);
+            }
+            {
+                uint64_t head_roots[24]{};
+                uint32_t head_deg = 0u;
+                CHECK(sync_core_solve_bch_head(dec->impl.wire_head_S, cfg.head_moments, dec->impl.wire_root_parity, cfg.head_moments, head_roots, head_deg));
+                CHECK(head_deg == d_stop);
             }
             CHECK(dec->impl.p1.out_count == d_stop);
             CHECK(dec->impl.cached_loc_count == d_stop);

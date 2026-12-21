@@ -127,13 +127,9 @@ static void *ocelot_go_worker_main(void *raw_slot) {
 static void ocelot_go_mt_pool_free(ocelot_go_mt_pool_t *p) {
     if (!p) return;
 #ifndef _WIN32
-    // R2-P1-12: Post-fork child MUST NOT join vanished parent workers or lock/destroy inherited mutexes.
+    // R3-P1-4: Post-fork child MUST NOT join vanished parent workers, lock inherited mutexes,
+    // or call non-async-signal-safe free() on inherited heap blocks; abandon inherited pool memory safely.
     if (getpid() != p->owner_pid) {
-        free(p->worker_cvs);
-        free(p->worker_gens);
-        free(p->threads);
-        free(p->slots);
-        free(p);
         return;
     }
 #endif
@@ -248,7 +244,11 @@ static void ocelot_go_mt_pool_stats(
     uint64_t *out_dispatches,
     uint64_t *out_wakeups
 ) {
-    if (!p) {
+    if (!p
+#ifndef _WIN32
+        || getpid() != p->owner_pid
+#endif
+    ) {
         if (out_num_workers) *out_num_workers = 0u;
         if (out_created) *out_created = 0u;
         if (out_dispatches) *out_dispatches = 0u;
@@ -608,6 +608,8 @@ func (ps *poolState) stats() (workers uint32, created, dispatches, wakeups uint6
 
 // ThreadPool manages persistent auxiliary pthreads failing closed with OCELOT_CAPACITY on spawn errors (O-7)
 // and waking strictly (numThreads - 1) auxiliary slots per job (O-18).
+// Inherited ThreadPools are unsupported across POSIX fork() prior to exec: child processes fall back
+// to serial execution, report zero pool stats, and abandon inherited C pool memory on Close().
 type ThreadPool struct {
 	state *poolState
 }

@@ -275,6 +275,8 @@ static int test_ocelot_stream_c99_abi(void) {
             CHECK(ocelot_stream_decoder_ingest_local_batch(dec_arena, rkeys_all, 5u) == OCELOT_OK);
             CHECK(ocelot_stream_decoder_ingest_frame(dec_arena, bad_f0, flen0) == OCELOT_OK);
             CHECK(ocelot_stream_decoder_poll(dec_arena, UINT32_MAX, 1u, &bad_prog) == OCELOT_CORRUPT);
+            /* R3-P1-11: Error poll return MUST leave caller progress_out untouched */
+            CHECK(bad_prog.kind == OCELOT_PROGRESS_NEED_INPUT && bad_prog.remote_count == 777u && bad_prog.local_count == 888u);
             CHECK(ocelot_stream_decoder_diff_view(dec_arena, &bad_view) == OCELOT_BAD_STATE);
             CHECK(memcmp(&bad_view, &bad_view_snap, sizeof(bad_view)) == 0);
             CHECK(ocelot_stream_decoder_extract_diff(dec_arena, guard_rem, 4u, guard_loc, 4u, &grn, &gln) == OCELOT_BAD_STATE);
@@ -282,11 +284,17 @@ static int test_ocelot_stream_c99_abi(void) {
             CHECK(memcmp(guard_loc, snap_loc, sizeof(guard_loc)) == 0);
             CHECK(grn == 77u && gln == 88u);
         }
-        /* Also verify fresh unanchored dec_arena rejects corrupted magic & truncated frame */
+        /* Also verify fresh unanchored dec_arena rejects corrupted magic & truncated frame and preserves outputs */
         CHECK(ocelot_stream_decoder_reset(dec_arena, &cfg, &dec_exec, 0u) == OCELOT_OK);
         bad_f0[0u] ^= 0xFFu;
         CHECK(ocelot_stream_decoder_ingest_frame(dec_arena, bad_f0, flen0) == OCELOT_CORRUPT);
         CHECK(ocelot_stream_decoder_ingest_frame(dec_arena, frame0, 12u) == OCELOT_INCOMPLETE);
+        CHECK(ocelot_stream_decoder_diff_view(dec_arena, &bad_view) == OCELOT_BAD_STATE);
+        CHECK(memcmp(&bad_view, &bad_view_snap, sizeof(bad_view)) == 0);
+        CHECK(ocelot_stream_decoder_extract_diff(dec_arena, guard_rem, 4u, guard_loc, 4u, &grn, &gln) == OCELOT_BAD_STATE);
+        CHECK(memcmp(guard_rem, snap_rem, sizeof(guard_rem)) == 0);
+        CHECK(memcmp(guard_loc, snap_loc, sizeof(guard_loc)) == 0);
+        CHECK(grn == 77u && gln == 88u);
     }
 
     ocelot_stream_decoder_destroy(dec_arena); /* no-op on non-owned */
@@ -487,9 +495,39 @@ static int test_ocelot_sync_c99_abi(void) {
             CHECK(ocelot_sync_decoder_ingest_frame(dec1, bad_sframe, first_sflen) == OCELOT_OK);
             {
                 ocelot_status_t pst = ocelot_sync_decoder_poll(dec1, &bad_sprog);
-                CHECK((pst == OCELOT_OK && bad_sprog.kind == OCELOT_PROGRESS_NEED_INPUT &&
-                       bad_sprog.remote_count == 0u && bad_sprog.local_count == 0u) ||
-                      pst == OCELOT_CORRUPT);
+                /* R3-P1-11: Verify exact progress invariants on BOTH OCELOT_OK(NEED_INPUT) and OCELOT_CORRUPT error returns */
+                if (pst == OCELOT_OK) {
+                    CHECK(bad_sprog.kind == OCELOT_PROGRESS_NEED_INPUT &&
+                          bad_sprog.remote_count == 0u && bad_sprog.local_count == 0u);
+                } else {
+                    CHECK(pst == OCELOT_CORRUPT);
+                    CHECK(bad_sprog.kind == OCELOT_PROGRESS_VERIFIED &&
+                          bad_sprog.remote_count == 999u && bad_sprog.local_count == 888u);
+                }
+            }
+            /* Also exercise terminal OCELOT_CORRUPT poll directly on an identical-sets sync decoder with flipped VTC */
+            {
+                uint8_t rem_sorted[20u * 32u];
+                ocelot_progress_t err_sprog;
+                err_sprog.kind = OCELOT_PROGRESS_VERIFIED;
+                err_sprog.remote_count = 333u;
+                err_sprog.local_count  = 444u;
+                memcpy(rem_sorted, rem_keys, sizeof(rem_sorted));
+                qsort(rem_sorted, 20u, 32u, c99_cmp_bytes32);
+                CHECK(ocelot_sync_decoder_reset(dec1, &dec_cfg, &dec_exec) == OCELOT_OK);
+                CHECK(ocelot_sync_decoder_set_sorted_local(dec1, rem_sorted, 20u) == OCELOT_OK);
+                CHECK(ocelot_sync_decoder_ingest_frame(dec1, bad_sframe, first_sflen) == OCELOT_OK);
+                {
+                    ocelot_status_t epst = ocelot_sync_decoder_poll(dec1, &err_sprog);
+                    if (epst == OCELOT_OK) {
+                        CHECK(err_sprog.kind == OCELOT_PROGRESS_NEED_INPUT &&
+                              err_sprog.remote_count == 0u && err_sprog.local_count == 0u);
+                    } else {
+                        CHECK(epst == OCELOT_CORRUPT);
+                        CHECK(err_sprog.kind == OCELOT_PROGRESS_VERIFIED &&
+                              err_sprog.remote_count == 333u && err_sprog.local_count == 444u);
+                    }
+                }
             }
             CHECK(ocelot_sync_decoder_diff_view(dec1, &sview_guard) == OCELOT_BAD_STATE);
             CHECK(memcmp(&sview_guard, &sview_snap, sizeof(sview_guard)) == 0);
@@ -503,6 +541,12 @@ static int test_ocelot_sync_c99_abi(void) {
         memcpy(bad_sframe, frame, flen);
         bad_sframe[0u] ^= 0x80u; /* corrupt OCSY magic */
         CHECK(ocelot_sync_decoder_ingest_frame(dec1, bad_sframe, flen) == OCELOT_CORRUPT);
+        CHECK(ocelot_sync_decoder_diff_view(dec1, &sview_guard) == OCELOT_BAD_STATE);
+        CHECK(memcmp(&sview_guard, &sview_snap, sizeof(sview_guard)) == 0);
+        CHECK(ocelot_sync_decoder_extract_diff(dec1, sguard_rem, 4u, sguard_loc, 4u, &srn, &sln) == OCELOT_BAD_STATE);
+        CHECK(memcmp(sguard_rem, ssnap_rem, sizeof(sguard_rem)) == 0);
+        CHECK(memcmp(sguard_loc, ssnap_loc, sizeof(sguard_loc)) == 0);
+        CHECK(srn == 55u && sln == 66u);
     }
 
     ocelot_sync_decoder_destroy(dec1);

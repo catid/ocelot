@@ -1805,43 +1805,52 @@ def scan_avx512_hot_loop_zmm_spills(
             )
             is_nat_loop = lp in natural_loops
             has_zmm_work = (zmm_compute_ops >= 1) or has_call
-            loop_store_slots: Set[str] = set()
+            loop_store_ranges: Set[Tuple[str, int]] = set()
             loop_load_slots: Set[str] = set()
             for idx in body_idxs:
                 mnem, code = insns[idx][1], insns[idx][2]
+                parts = [p.strip() for p in code.split(",")]
+                # R3-P1-7: Track ALL vector stores (XMM 16B / YMM 32B / ZMM 64B) for mixed-width helper overlap!
+                if len(parts) >= 2:
+                    sw = 0
+                    if "%zmm" in parts[0] and ZMM_MOVE_MNEM_RE.match(mnem):
+                        sw = 64
+                    elif "%ymm" in parts[0] and YMM_MOVE_MNEM_RE.match(mnem):
+                        sw = 32
+                    elif "%xmm" in parts[0] and XMM_MOVE_MNEM_RE.match(mnem):
+                        sw = 16
+                    if sw > 0:
+                        sk_st = _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx])
+                        if sk_st is not None:
+                            loop_store_ranges.add((sk_st, sw))
+                            continue
                 if "%zmm" not in code:
                     continue
                 sk = _extract_stack_slot_key(code, has_rbp_frame, aliases_at[idx])
                 if sk is None:
                     continue
-                parts = [p.strip() for p in code.split(",")]
-                if (
-                    ZMM_MOVE_MNEM_RE.match(mnem)
-                    and len(parts) >= 2
-                    and "%zmm" in parts[0]
-                    and _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx]) == sk
-                ):
-                    loop_store_slots.add(sk)
-                elif _zmm_overlaps_any_vec_store(sk):
+                if _zmm_overlaps_any_vec_store(sk):
                     loop_load_slots.add(sk)
-            if not has_zmm_work and not (is_nat_loop and loop_load_slots):
-                continue
             if is_nat_loop:
+                if not has_zmm_work and not loop_load_slots:
+                    continue
                 active_spill_slots = loop_load_slots
             else:
+                # R3-P1-6 + R3-P1-7: Proven overlapping vector store/ZMM reload activates whole-function helpers even without ALU/calls.
                 def _zmm_overlaps_body_store(sk_l: str) -> bool:
-                    if sk_l in loop_store_slots:
-                        return True
                     bo_l = _parse_stack_slot_base_off(sk_l)
-                    if bo_l is None:
-                        return False
-                    for sk_s in loop_store_slots:
-                        bo_s = _parse_stack_slot_base_off(sk_s)
-                        if bo_s is not None and bo_s[0] == bo_l[0]:
-                            if not (bo_s[1] + 64 <= bo_l[1] or bo_l[1] + 64 <= bo_s[1]):
-                                return True
+                    for (sk_s, sw) in loop_store_ranges:
+                        if sk_s == sk_l:
+                            return True
+                        if bo_l is not None:
+                            bo_s = _parse_stack_slot_base_off(sk_s)
+                            if bo_s is not None and bo_s[0] == bo_l[0]:
+                                if not (bo_s[1] + sw <= bo_l[1] or bo_l[1] + 64 <= bo_s[1]):
+                                    return True
                     return False
                 active_spill_slots = {sk_l for sk_l in loop_load_slots if _zmm_overlaps_body_store(sk_l)}
+                if not active_spill_slots and not has_zmm_work:
+                    continue
             for idx in body_idxs:
                 addr, mnem, code, _raw_code, orig = insns[idx][0], insns[idx][1], insns[idx][2], insns[idx][3], insns[idx][4]
                 if addr in seen_addrs or "%zmm" not in code:
@@ -1876,7 +1885,10 @@ def _infer_x86_gpr_store_bytes(mnem: str, src_op: str) -> int:
         return 4
     if mnem.endswith("q"):
         return 8
+    # R3-P1-5: Strip leading mnemonic from AT&T first operand (e.g., "mov %eax" -> "%eax")
     tok = src_op.strip()
+    if tok:
+        tok = tok.split()[-1]
     if re.match(r"^%(?:r(?:ax|bx|cx|dx|si|di|bp|sp)|r(?:[89]|1[0-5]))$", tok):
         return 8
     if re.match(r"^%(?:e(?:ax|bx|cx|dx|si|di|bp|sp)|r(?:[89]|1[0-5])d)$", tok):
@@ -2085,11 +2097,12 @@ def _scan_x86_hot_loop_vec_spills_common(
                         body_iso_stores.add(sk)
                 elif _reach_matches(sk, reach_in[idx]):
                     body_loads.add(sk)
-            if not has_vec_work and not (is_nat and body_loads):
-                continue
             if is_nat:
+                if not has_vec_work and not body_loads:
+                    continue
                 active_slots = body_loads | body_iso_stores
             else:
+                # R3-P1-6: Proven overlapping stack store/reload activates move-only whole-function helpers too!
                 active_slots = {sk for sk in body_loads if _reach_matches(sk, body_store_ranges)}
             if not active_slots:
                 continue
@@ -7308,6 +7321,63 @@ def run_selftest() -> None:
     expect(
         len(scan_x86_hot_loop_xmm_spills(parse_x86_disassembly_funcs(r2_helper_mixed_width))) >= 1,
         "R2-P1-17(b): missed mixed-width YMM->XMM spill/reload in loop-called whole-function helper",
+    )
+
+    # R3-P1-5: Unsuffixed 32-bit `mov %eax, 0x40(%rsp)` + `mov %edx, 0x48(%rsp)` must only kill 4B each,
+    # leaving [0x44, 0x48) and [0x4c, 0x50) live so an XMM reload at 0x40(%rsp) is STILL caught!
+    r3_unsuffixed_gpr_kill_xmm = (
+        "0000000000000000 <tu_r3_unsuffixed_gpr_kill>:\n"
+        "   0:\t48 83 ec 68\tsub    $0x68,%rsp\n"
+        "   4:\tc5 fa 7f 44 24 40\tvmovdqu %xmm0,0x40(%rsp)\n"
+        "   a:\t89 44 24 40\tmov    %eax,0x40(%rsp)\n"
+        "   e:\t89 54 24 48\tmov    %edx,0x48(%rsp)\n"
+        "  12:\tc5 fa 6f 4c 24 40\tvmovdqu 0x40(%rsp),%xmm1\n"
+        "  18:\t48 ff c8\tdec    %rax\n"
+        "  1b:\t75 f5\tjne    12 <tu_r3_unsuffixed_gpr_kill+0x12>\n"
+        "  1d:\t48 83 c4 68\tadd    $0x68,%rsp\n"
+        "  21:\tc3\tret\n"
+    )
+    expect(
+        len(scan_x86_hot_loop_xmm_spills(parse_x86_disassembly_funcs(r3_unsuffixed_gpr_kill_xmm))) >= 1,
+        "R3-P1-5: unsuffixed 32-bit `mov %eax` misinferred as 8B store and hid XMM reload",
+    )
+
+    # R3-P1-6: Move-only whole-function helper (no ALU op, no call) with overlapping YMM->XMM stack spill/reload
+    r3_move_only_helper_xmm = (
+        "0000000000000000 <tu_r3_move_only_callee>:\n"
+        "   0:\t48 83 ec 68\tsub    $0x68,%rsp\n"
+        "   4:\tc5 fe 7f 44 24 40\tvmovdqu %ymm0,0x40(%rsp)\n"
+        "   a:\tc5 fa 6f 4c 24 50\tvmovdqu 0x50(%rsp),%xmm1\n"
+        "  10:\t48 83 c4 68\tadd    $0x68,%rsp\n"
+        "  14:\tc3\tret\n"
+        "0000000000000020 <tu_r3_move_only_caller>:\n"
+        "  20:\te8 db ff ff ff\tcall   0 <tu_r3_move_only_callee>\n"
+        "  25:\t48 ff c8\tdec    %rax\n"
+        "  28:\t75 f6\tjne    20 <tu_r3_move_only_caller+0x0>\n"
+        "  2a:\tc3\tret\n"
+    )
+    expect(
+        len(scan_x86_hot_loop_xmm_spills(parse_x86_disassembly_funcs(r3_move_only_helper_xmm))) >= 1,
+        "R3-P1-6: missed move-only whole-function helper YMM->XMM spill/reload",
+    )
+
+    # R3-P1-6 + R3-P1-7: Move-only whole-function helper storing YMM at 0x50(%rsp) and reloading ZMM at 0x40(%rsp)
+    r3_helper_ymm_to_zmm = (
+        "0000000000000000 <tu_r3_ymm_zmm_callee>:\n"
+        "   0:\t48 83 ec 98\tsub    $0x98,%rsp\n"
+        "   4:\tc5 fe 7f 44 24 50\tvmovdqu %ymm0,0x50(%rsp)\n"
+        "   a:\t62 f1 fe 48 6f 4c 24 01\tvmovdqu64 0x40(%rsp),%zmm1\n"
+        "  12:\t48 83 c4 98\tadd    $0x98,%rsp\n"
+        "  16:\tc3\tret\n"
+        "0000000000000020 <tu_r3_ymm_zmm_caller>:\n"
+        "  20:\te8 db ff ff ff\tcall   0 <tu_r3_ymm_zmm_callee>\n"
+        "  25:\t48 ff c8\tdec    %rax\n"
+        "  28:\t75 f6\tjne    20 <tu_r3_ymm_zmm_caller+0x0>\n"
+        "  2a:\tc3\tret\n"
+    )
+    expect(
+        len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(r3_helper_ymm_to_zmm))) >= 1,
+        "R3-P1-7: missed mixed-width YMM->ZMM spill/reload in move-only whole-function helper",
     )
 
     if failures:
