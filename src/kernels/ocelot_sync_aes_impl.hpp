@@ -568,10 +568,13 @@ OCELOT_NOINLINE static SyncU128Pair sync_vtc128_one(
 
 static inline __attribute__((always_inline)) void sync_locator_hashes_one(
     uint64_t u48, const OcelotSyncPrpCtx* prp, uint64_t* out_coord, uint8_t* out_dc11) noexcept {
-    const uint64_t um = u48 & kSyncGf48Mask;
+    uint64_t um = u48 & kSyncGf48Mask;
     if (out_coord) {
         *out_coord = sync_v128_lo64(sync_v128_aes3(sync_v128_u64(um), prp->coords[0], prp->coords[1], prp->coords[2]));
     }
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+r"(um));
+#endif
     if (out_dc11) {
         const sync_v128_t vd = sync_v128_aes3(sync_v128_u64(um), prp->dense[0], prp->dense[1], prp->dense[2]);
         const uint64_t lo = sync_v128_lo64(vd);
@@ -734,7 +737,7 @@ static inline void sync_xmm_store11(uint8_t* dst, __m128i v) noexcept {
     dst[10] = static_cast<uint8_t>(hi32 >> 16u);
 }
 
-static inline void sync_vaes512_vtc_key8_x8(
+OCELOT_NOINLINE static void sync_vaes512_vtc_key8_x8(
     const void* raw8, const OcelotSyncPrpCtx* prp, uint64_t* out_h0, uint64_t* out_h1) noexcept {
     const __m512i vzero  = _mm512_setzero_si512();
     const __m512i kOne   = _mm512_set1_epi64(1LL);
@@ -754,7 +757,7 @@ static inline void sync_vaes512_vtc_key8_x8(
     _mm512_storeu_si512(out_h1, _mm512_or_si512(_mm512_permutex2var_epi64(v0, idx_od, v1), kOne));
 }
 
-static inline void sync_vaes512_whiten_key8_x8(
+OCELOT_NOINLINE static void sync_vaes512_whiten_key8_x8(
     const void* raw8, const OcelotSyncPrpCtx* prp, uint64_t* out_w8) noexcept {
     const __m512i vzero  = _mm512_setzero_si512();
     const __m512i kMaskL = _mm512_set1_epi64(0x00000000FFFFFFFFLL);
@@ -781,7 +784,7 @@ static inline void sync_vaes512_whiten_key8_x8(
     _mm512_storeu_si512(out_w8, _mm512_or_si512(vL, _mm512_slli_epi64(vR, 32)));
 }
 
-static inline void sync_vaes512_unwhiten_key8_x8(
+OCELOT_NOINLINE static void sync_vaes512_unwhiten_key8_x8(
     const uint64_t* wk8, const OcelotSyncPrpCtx* prp, uint64_t* out_raw8) noexcept {
     const __m512i vzero  = _mm512_setzero_si512();
     const __m512i kMaskL = _mm512_set1_epi64(0x00000000FFFFFFFFLL);
@@ -808,7 +811,7 @@ static inline void sync_vaes512_unwhiten_key8_x8(
     _mm512_storeu_si512(out_raw8, _mm512_or_si512(vL, _mm512_slli_epi64(vR, 32)));
 }
 
-static inline void sync_vaes512_vtc_key8_x8_sum(
+OCELOT_NOINLINE static void sync_vaes512_vtc_key8_x8_sum(
     const uint8_t* raw8, const OcelotSyncPrpCtx* prp, uint64_t& sum_h0, uint64_t& sum_h1) noexcept {
     const __m512i vzero  = _mm512_setzero_si512();
     const __m512i kOne   = _mm512_set1_epi64(1LL);
@@ -830,7 +833,7 @@ static inline void sync_vaes512_vtc_key8_x8_sum(
     sum_h1 = sync_zmm_hsum_u64(_mm512_or_si512(_mm512_permutex2var_epi64(v0, idx_od, v1), kOne));
 }
 
-static inline void sync_vaes512_locator_x8(
+OCELOT_NOINLINE static void sync_vaes512_locator_x8(
     const uint64_t* u8, const OcelotSyncPrpCtx* prp, uint64_t* out_coords, uint8_t* out_dc11) noexcept {
     const __m512i vzero  = _mm512_setzero_si512();
     const __m512i kM48   = _mm512_set1_epi64(static_cast<long long>(kSyncGf48Mask));
@@ -870,7 +873,7 @@ static inline void sync_vaes512_locator_x8(
     }
 }
 
-static inline void sync_vaes512_whiten_vtc_key32_x4_sum(
+OCELOT_NOINLINE static void sync_vaes512_whiten_vtc_key32_x4_sum(
     const uint8_t* raw32, const OcelotSyncPrpCtx* prp, uint8_t* out_w32, uint64_t& sum_h0, uint64_t& sum_h1) noexcept {
     const __m512i idx_L  = _mm512_setr_epi64(0, 1,  4, 5,   8,  9, 12, 13);
     const __m512i idx_R  = _mm512_setr_epi64(2, 3,  6, 7,  10, 11, 14, 15);

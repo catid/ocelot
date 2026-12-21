@@ -348,7 +348,7 @@ OCELOT_NOINLINE static bool commit_newton_d12(
 
 } // namespace
 
-bool ocelot_v2_pinsketch_solve_cap(
+bool ocelot_pinsketch_solve_cap(
     const OcelotKernelTable* kt,
     const uint64_t* syndromes_odd,
     uint32_t cap,
@@ -557,7 +557,7 @@ bool ocelot_pinsketch_solve_d32(
     const uint64_t syndromes_odd[32],
     uint64_t out_roots[32],
     uint32_t& out_root_count) noexcept {
-    return ocelot_v2_pinsketch_solve_cap(kt, syndromes_odd, 32u, -1, out_roots, out_root_count);
+    return ocelot_pinsketch_solve_cap(kt, syndromes_odd, 32u, -1, out_roots, out_root_count);
 }
 
 } // namespace ocelot

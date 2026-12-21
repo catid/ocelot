@@ -62,8 +62,8 @@ case "$ARCH" in
   x86_64|amd64)
     try_simd_tu src/kernels/ocelot_kernels_ssse3.cpp OCELOT_HAS_KERNEL_SSSE3 \
       -mssse3 -mpclmul -mno-avx -mno-avx2 -mno-avx512f -mno-aes -mno-gfni -mno-bmi -mno-bmi2
-    try_simd_tu src/kernels/ocelot_sync_ssse3.cpp OCELOT_HAS_SYNC_SSSE3 \
-      -mssse3 -mno-pclmul -mno-aes -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2 -mno-avx512f -mno-gfni -mno-bmi -mno-bmi2 -mno-lzcnt -mno-popcnt
+    try_simd_tu src/kernels/ocelot_sync_ssse3.cpp OCELOT_HAS_KERNEL_SYNC_SSSE3 \
+      -mssse3 -mno-pclmul -mno-aes -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2 -mno-avx512f -mno-gfni -mno-vaes -mno-vpclmulqdq -mno-bmi -mno-bmi2 -mno-lzcnt -mno-popcnt
     try_simd_tu src/kernels/ocelot_kernels_avx2.cpp OCELOT_HAS_KERNEL_AVX2 \
       -mavx2 -mpclmul -maes -mbmi -mbmi2 -mlzcnt -mpopcnt -mno-avx512f -mno-gfni -mno-vpclmulqdq -mno-vaes
     try_simd_tu src/kernels/ocelot_kernels_avx2_gfni.cpp OCELOT_HAS_KERNEL_AVX2_GFNI \

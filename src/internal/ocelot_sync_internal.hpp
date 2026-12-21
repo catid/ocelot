@@ -18,6 +18,13 @@ enum class SyncEncState : uint32_t {
     kFailed    = 4u
 };
 
+enum SyncStage2aErr : uint32_t {
+    kSyncS2aOk         = 0u,
+    kSyncS2aNeedMore   = 1u,
+    kSyncS2aNullityCap = 2u, /* local nullity > 256 while m_g < 768 (retryable until exhausted, then OCELOT_CAPACITY) */
+    kSyncS2aHardCap    = 3u, /* hard group/row/nullity-at-full-rows/overflow-pool bound exceeded -> OCELOT_CAPACITY */
+};
+
 enum class SyncDecState : uint32_t {
     kLocalBuilding = 1u,
     kReceiving     = 2u,
@@ -144,9 +151,12 @@ struct alignas(64) SyncDecoder {
     SyncPlane2State        p2;
     SyncLocalKeyIndex      owned_index;
 
-    /* Active MT context during `decode_mt` (`1` for `decode`, `1..8` for `decode_mt`) */
+    /* Active MT context & deterministic per-worker Stage-2A status words (`1..8` workers) */
     uint32_t               active_threads;
-    uint32_t               stage2a_failed_atomic;
+    uint32_t               prepare_stage2a_err;
+    uint32_t               worker_stage2a_err[OCELOT_SYNC_MAX_THREADS];
+    uint8_t                last_fail_nullity_cap;
+    uint8_t                pad_s2a[3];
     ocelot_thread_fn_t     active_thread_fn;
     void*                  active_pool_ctx;
     SyncDecWorkerScratch*  worker0;

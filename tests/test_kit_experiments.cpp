@@ -734,6 +734,8 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
 struct SyncBch3SpyState {
     const ocelot::OcelotKernelTable* base = nullptr;
     uint32_t bch3_calls = 0u;
+    uint32_t max_batch_count = 0u;
+    uint32_t max_cubic_in_single_batch = 0u;
 };
 
 static SyncBch3SpyState g_bch3_spy{};
@@ -745,7 +747,15 @@ static void spy_sync_bch3_batch(
     ocelot::OcelotSyncKernelScratch* scratch) noexcept
 {
     ++g_bch3_spy.bch3_calls;
+    if (count > g_bch3_spy.max_batch_count) g_bch3_spy.max_batch_count = count;
     g_bch3_spy.base->sync_bch3_batch(input, output, count, scratch);
+    uint32_t cubic_cnt = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (output[i].valid != 0u && output[i].degree == 3u) ++cubic_cnt;
+    }
+    if (cubic_cnt > g_bch3_spy.max_cubic_in_single_batch) {
+        g_bch3_spy.max_cubic_in_single_batch = cubic_cnt;
+    }
 }
 
 static void test_r5_peel_gate_newton_and_mt_boundaries() {
@@ -808,6 +818,46 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
                 CHECK(ref_r[k] == outs[ci].roots[k]);
             }
         }
+
+        /* SB-P2-03: Also drive the REAL Plane-1 deferred degree-3 peel queue (`sync_drain_peel`) on a live
+         * `SyncDecoder` session (`d = 600`) and verify >= 4 simultaneous cubic candidates execute in one batch! */
+        g_bch3_spy.bch3_calls = 0u;
+        g_bch3_spy.max_batch_count = 0u;
+        g_bch3_spy.max_cubic_in_single_batch = 0u;
+
+        ocelot_sync_config_t cfg_q{};
+        CHECK(ocelot_sync_config_init(&cfg_q, sizeof(cfg_q)) == OCELOT_OK);
+        cfg_q.key_bytes = 8u;
+        cfg_q.max_keys = 0u;
+        cfg_q.max_diff = 768u;
+        cfg_q.mtu_bytes = 1408u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg_q.session_id[i] = static_cast<uint8_t>(0x33u + i);
+
+        size_t q_ews = 0u, q_dws = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg_q, &q_ews) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg_q, &q_dws) == OCELOT_OK);
+        AlignedBuf q_ea(q_ews), q_da(q_dws);
+        ocelot_sync_encoder_t* q_enc = nullptr;
+        ocelot_sync_decoder_t* q_dec = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg_q, q_ea.ptr, q_ews, &q_enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg_q, q_da.ptr, q_dws, &q_dec) == OCELOT_OK);
+        reinterpret_cast<ocelot::SyncDecoder*>(q_dec)->sketch.kt = &spy_kt;
+
+        std::vector<uint64_t> q_keys(600u);
+        for (uint32_t i = 0u; i < 600u; ++i) q_keys[i] = ocelot::sync_core_splitmix64(0x99887700ULL + i);
+        CHECK(ocelot_sync_encoder_ingest_batch(q_enc, q_keys.data(), q_keys.size()) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(q_dec, nullptr, 0u) == OCELOT_OK);
+
+        uint8_t q_frame[1408];
+        ocelot_status_t q_st = OCELOT_NEED_MORE;
+        for (uint32_t f = 0u; f < 64u && q_st == OCELOT_NEED_MORE; ++f) {
+            size_t fl = 0u;
+            CHECK(ocelot_sync_encoder_emit_frame(q_enc, q_frame, sizeof(q_frame), &fl) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(q_dec, q_frame, fl) == OCELOT_OK);
+            q_st = ocelot_sync_decoder_decode(q_dec, nullptr, 0u);
+        }
+        CHECK(q_st == OCELOT_OK);
+        CHECK(g_bch3_spy.bch3_calls >= 1u && g_bch3_spy.max_cubic_in_single_batch >= 4u);
     }
 
     /* 2. R4-P1-05: Stateful (max_keys > 0) gated Packet-0 PinSketch failure MUST latch peel_started & reject set_peel_gate! */

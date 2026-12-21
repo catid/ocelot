@@ -1290,19 +1290,20 @@ struct ArtinByteSliceTable {
 };
 
 consteval ArtinByteSliceTable make_artin_slice_table() noexcept {
+    const ArtinSchreierNibLut as_nib = make_artin_schreier_nib_lut_ce();
     ArtinByteSliceTable out{};
     for (unsigned nib = 0; nib < 16u; ++nib) {
         for (unsigned b = 0; b < 8u; ++b) {
             for (unsigned v = 0; v < 16u; ++v) {
                 out.tbl[nib][b][v] = static_cast<uint8_t>(
-                    (kArtinSchreierNib.tbl[nib][v] >> (b * 8u)) & 0xFFULL);
+                    (as_nib.tbl[nib][v] >> (b * 8u)) & 0xFFULL);
             }
         }
     }
     return out;
 }
 
-inline constexpr ArtinByteSliceTable kArtinSlice = make_artin_slice_table();
+static constexpr ArtinByteSliceTable kArtinSlice = make_artin_slice_table();
 
 OCELOT_NOINLINE void neon_pmull_gf64_artin_schreier_batch(
     const uint64_t* h, uint64_t* out_u, uint8_t* out_valid, size_t count) noexcept {

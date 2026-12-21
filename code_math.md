@@ -9,49 +9,53 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 | Mathematical / Protocol Object | Source Symbol (`include/ocelot.h`) | Exact Layout / Value |
 | :--- | :--- | :--- |
 | Public C99 ABI inventory | `cmake/ocelot.map` | Exact `61` exports (`4` common `ocelot_*` + `35` `ocelot_stream_*` + `22` `ocelot_sync_*`) |
-| Workspace alignment | `OCELOT_WORKSPACE_ALIGNMENT` | `64` bytes (`ArenaSlicer` & `sync_align64`) |
+| Workspace alignment | `OCELOT_WORKSPACE_ALIGNMENT` | `64` bytes (`ArenaSlicer` & `sync_align64_checked`) |
+| Runtime ISA selector enum | `ocelot_isa_t` (`include/ocelot.h:128–140`) | `OCELOT_ISA_{AUTO,SCALAR,SSSE3,AVX2,AVX2_GFNI,AVX512,AVX512_GFNI_VAES,NEON_V80,NEON_PMULL,WASM_SIMD128}` (`0..9`) |
 | Stream session config | `ocelot_stream_config_t` | `128 B` (`sizeof == 128`, `session_id[16]`, `channel_exporter[32]`, `remote_commitment[32]`) |
-| Stream wire headers | `OCELOT_STREAM_WIRE_MAGIC_ANCHOR` / `_CONT` | `0x314C434F` (`"OCL1"` LE, `48 B`) and `0x434C434F` (`"OCLC"` LE, `16 B`) |
+| Stream anchor header | `ocelot_stream_wire_header_t`, `OCELOT_STREAM_WIRE_MAGIC_ANCHOR` | `48 B` (`0x314C434F` `"OCL1"` LE: `magic[4]`, `ver_maj=1`, `ver_min=0`, `profile`, `flags`, `cell_start[4]=0`, `cell_count[4]`, `session_id[16]`, `vtc_sum128[16]`) |
+| Stream continuation header | `ocelot_stream_wire_cont_header_t`, `OCELOT_STREAM_WIRE_MAGIC_CONT` | `16 B` (`0x434C434F` `"OCLC"` LE: `magic[4]` at `0`, `profile` at `4`, `flags` at `5`, `cell_count[2]` at `6`, `session_tag32[4]` at `8`, `cell_start[4]` at `12`) |
 | Sync session config | `ocelot_sync_config_t` | `128 B` (`sizeof == 128`: `mtu_bytes` at `36`, `session_id[16]` at `40`, `channel_exporter[32]` at `56`, `reserved[40]` at `88`) |
 | Sync wire header | `ocelot_sync_wire_header_t`, `OCELOT_SYNC_WIRE_MAGIC` | `16 B` (`sizeof == 16`, `0x5953434F` `"OCSY"` LE: `key_bytes` at `6`, `flags` at `7`, `session_tag32` at `8`, `frame_seq` at `12`, `bit_len` at `14`); Frame 0 followed by `16 B` `DualVtc128` (`vtc0`, `vtc1` LE64) |
-| Sync MTU & worker bounds | `OCELOT_SYNC_{MIN,DEFAULT,MAX}_MTU_BYTES`, `OCELOT_SYNC_MAX_THREADS` | `[96, 8192]` B (default `1408 B`), `1..8` threads |
+| Sync MTU, capacity & worker bounds | `OCELOT_SYNC_{MIN,DEFAULT,MAX}_MTU`, `OCELOT_SYNC_MAX_DIFF`, `OCELOT_SYNC_MAX_THREADS` | `[96, 8192]` B (default `1408`), `max_diff <= 100000`, `1..8` threads |
 
 ---
 
-## 2. `15`-Slot Per-TU Dispatch Table (`src/internal/ocelot_kernels.hpp`)
+## 2. `15`-Slot Per-TU Dispatch Table (`src/internal/ocelot_kernels.hpp:241–355`)
 
-`sizeof(OcelotKernelTable) == 136` on LP64 (`int isa` + padding + `15` function pointers at offsets `8..120`, verified reachable by `scripts/verify_perf_gates.py` dynamic-offset SSA analysis):
+`sizeof(OcelotKernelTable) == 136` on LP64: byte offset `0` holds `ocelot_isa_t isa_id` (`4 B` + `4 B` alignment padding), byte offset `8` holds `const char* isa_name` (`8 B`), and byte offsets `16..128` hold the **`15` non-null kernel function pointers**. Each of the `9` canonical per-TU getters (`ocelot_get_kernels_*`) populates all `15` slots for its target ISA; the isolated pure-`SSSE3` sync TU (`ocelot_get_sync_kernels_ssse3_pure` in `src/kernels/ocelot_sync_ssse3.cpp`, compiled with `-mssse3 -mno-pclmul -mno-aes`) delegates stream slots `1..9` (`16..80`) to scalar fallbacks while populating sync slots `10..15` (`88..128`) with pure-`SSSE3` `PSHUFB` kernels.
 
 | Slot | Offset (LP64) | `OcelotKernelTable` Field | Mathematical Operation |
 | ---: | ---: | :--- | :--- |
-| `1` | `8` | `prf_derive_batch` | Stream key PRF (`SipHash-2-4-128` or `AES-128-MMO`), whitened $`\tilde{x}_0`$, odd `tag32`, `VTC-128` |
-| `2` | `16` | `gf64_mul_s3_batch` | $`\tilde{x}_0^3 \in \mathbb{F}_{2^{64}}`$ (`0x1B`) & upper-limb cross-products $`\tilde{x}_0 x_\ell`$ |
-| `3` | `24` | `cell_xor_add_batch` | Coded-cell XOR payload + wrapping `(tag32, cnt32)` accumulation |
-| `4` | `32` | `cell_peel_sub_batch` | Signed degree-1 / degree-2 cell residual subtraction during peeling |
-| `5` | `40` | `artin_schreier_solve_batch` | $`z^2 \oplus z = h`$ over $`\mathbb{F}_{2^{64}}`$ via `0xA000000000000000` trace + $`H_{\mathrm{AS}}`$ (`GFNI` or LUT) |
-| `6` | `48` | `pinsketch_syndrome_batch` | Batched odd power sums $`S_1, S_3, \dots, S_{63} \in \mathbb{F}_{2^{64}}`$ (`256 B` Frame-0 `PinSketch`) |
-| `7` | `56` | `splitmix64_step_batch` | Role-B `SplitMix64` state stepping for `512`-cell L1D radix slabs |
-| `8` | `64` | `ingest_q24_stream` | Fused L2-resident `Q24 * Q15` skip-jump + cell accumulation (`<= 512 KiB`) |
-| `9` | `72` | `pinsketch_chien_search` | Multi-point reciprocal Chien evaluation of degree-$`\le 32`$ locator $`\Lambda(z^{-1})`$ |
-| `10` | `80` | `sync_whiten_vtc_batch` | Sync key whitening (`8R` Feistel for `8 B`; `AES-128-MMO` for `16/32 B` in FIPS-197 byte order; `vaeseq_u8(s,0)` + `vaesmcq_u8` + `veorq_u8` on ARMv8 Crypto) + odd-forced `DualVtc128` (`vtc0`, `vtc1`) |
-| `11` | `88` | `sync_locator_batch` | 48-bit locator $`u \to (T_1\text{ bit-reversed }\pi_1(u),\text{ Plane-2 group }g\text{ & }3\times 10\text{-bit slot coords},\text{ dense seed})`$ |
-| `12` | `96` | `sync_plane1_moments_batch` | Batched $`(u^3, u^5, \mathrm{chk}_3(u))`$ over $`\mathbb{F}_{2^{48}}`$ (`0x2D`) + global odd head moments $`S_1 \dots S_{2g_{\mathrm{head}}-1}`$ |
-| `13` | `104` | `sync_cubic_roots_batch` | Vectorized depressed-cubic / Artin–Schreier root solver over $`\mathbb{F}_{2^{48}}`$ (`0x2D`) |
-| `14` | `112` | `sync_gf256_fma_batch` | `GF(256)` (`0x11B`) fused multiply-XOR $`\mathrm{dst}[i] \oplus= c \cdot \mathrm{src}[i]`$ (`VGF2P8MULB` or split-nibble `PSHUFB`/`TBL`/`swizzle`) |
-| `15` | `120` | `sync_m4ri_xor_batch` | Slab-major `k = 8` Russian-peasant `M4RI` row-XOR accumulation over `(P + s)`-byte Plane-2 payloads |
+| — | `0` | `isa_id` | `ocelot_isa_t` (`4 B` enum + `4 B` LP64 padding) |
+| — | `8` | `isa_name` | Canonical tier name string pointer (`8 B`) |
+| `1` | `16` | `prf_eval_batch` | Stream key PRF (`SipHash-2-4-128` or `AES-128-MMO`), whitened $`\tilde{x}_0`$, odd `tag32`, `VTC-128` |
+| `2` | `24` | `splitmix64_step_batch` | Role-B `SplitMix64` cursor stepping for `512`-cell L1D radix slabs |
+| `3` | `32` | `gf64_mul_batch` | Batched $`a_i \cdot b_i \in \mathbb{F}_{2^{64}}`$ (`0x1B`), plus `8`-lane SIMD Itoh–Tsujii inverse when `b == nullptr && count == 8` |
+| `4` | `40` | `gf64_cube_batch` | Batched $`\tilde{x}_0^3 \in \mathbb{F}_{2^{64}}`$ (`0x1B`) + optional `global_s3` accumulation |
+| `5` | `48` | `gf64_artin_schreier_batch` | $`u^2 \oplus u = h`$ over $`\mathbb{F}_{2^{64}}`$ via `0xA000000000000000` trace + $`H_{\mathrm{AS}}`$ (`GFNI` or nibble LUT) |
+| `6` | `56` | `gf64_pinsketch_accum_d32` | Batched odd power sums $`S_1, S_3, \dots, S_{63} \in \mathbb{F}_{2^{64}}`$ (`256 B` Frame-0 `PinSketch`) |
+| `7` | `64` | `gf64_mul_scalar_xor_batch` | $`\mathrm{dst}[i] \oplus= c \cdot \mathrm{src}[i]`$ in $`\mathbb{F}_{2^{64}}`$ (`0x1B`) for BM64 & polynomial reduction |
+| `8` | `72` | `cells_combine_homomorphic` | Coded-cell XOR payload + wrapping `(tag32, cnt32)` addition/subtraction across cells |
+| `9` | `80` | `ingest_q24_stream` | Fused L2-resident `Q24 * Q15` skip-jump + linear Cell-0 hoist + cell scatter (`<= 512 KiB`) |
+| `10` | `88` | `sync_ingest_tile` | `4`-round (`2`-`AESENC`/round) Feistel key whitening across `8/16/32 B`, 48-bit $`u(x)`$ + $`P = K - 6`$-byte $`v(x)`$, odd-forced `DualVtc128`, and Plane-1/Plane-2 tile accumulation |
+| `11` | `96` | `sync_locator_batch` | 48-bit locator $`u \to (\text{7-bit group }g \text{ & } 3\times 10\text{-bit slot coords},\; 11\text{-byte GF(256) dense coefficients})`$, `3`-round `AESENC` |
+| `12` | `104` | `sync_bch3_batch` | Vectorized Plane-1 `BCH(3)` cell solver over $`\mathbb{F}_{2^{48}}`$ (`0x2D`) with `3`-bit `SplitMix64` `chk3` verification |
+| `13` | `112` | `sync_binary_factor` | `512`-column (`8 × 64`-bit) slab-major M4RI factorization with adaptive `4`-/`6`-bit Gray tables |
+| `14` | `120` | `sync_binary_backsub` | `512`-column slab-major M4RI back-substitution with `8`-bit (`256`-entry) lookup tables |
+| `15` | `128` | `sync_recover_tile` | Inverse `4`-round Feistel full-key reconstruction from $`(u_i, v_i)`$ + two-lane `DualVtc128` hashing |
 
 ---
 
-## 3. Streaming Engine Mapping (`src/core/ocelot_{sampler,gf64,slab_builder,peel_decoder,pinsketch}.*`)
+## 3. Streaming Engine Mapping (`src/core/ocelot_{dispatch,sampler,gf64,slab_builder,peel_decoder,pinsketch}.*`)
 
 | Mathematical Object (Chapters 1–3) | Source File & Symbol | Notes |
 | :--- | :--- | :--- |
-| `Q24 * Q15` tables & `next_cell_q24` | `src/internal/ocelot_q24_tables.hpp` | `kSchedE_*[64]`, `kSchedM_*[256]` (`1 KiB` each, `0` FP) |
-| `HARMONIC` exact integer bracket | `src/core/ocelot_sampler.hpp` | `div128_by_64` + `isqrt64` (`F(k) = (k+1)(k+2)`) |
-| $`\mathbb{F}_{2^{64}}`$ (`0x1B`) tables & `H_AS` | `src/core/ocelot_gf64.hpp`, `src/internal/ocelot_kernels.hpp` | `kGf64RedTopNib[16]` (`32 B`), `kGf64SqByte[256]` (`512 B`), `kArtinSchreierH[64]` (`512 B`), `kArtinSchreierGfni[8][8]` |
-| `512`-cell L1D radix slab & fused Path A | `src/core/ocelot_slab_builder.cpp` | `kL1SlabCells = 512`, `SlabCursor` (`8 KiB`) |
-| Joint singleton + `PAIR3` peeler & `VTC-128` | `src/core/ocelot_peel_decoder.cpp` | `try_peel_pair3_batch` (`24`-way batched Itoh–Tsujii inversion), atomic `VTC-128` commit |
-| Frame-0 `PinSketch` (`d <= 32`) | `src/core/ocelot_pinsketch.cpp` | Berlekamp–Massey + Chien search + `cell[0].count` zero-key check |
+| `Q24 * Q15` tables & `next_cell_q24` | `src/internal/ocelot_q24_tables.hpp`, `src/core/ocelot_dispatch.cpp` | `kSchedE_*[64]`, `kSchedM_*[256]`, single non-COMDAT `constinit` `kSchedM64_*` (`0` FP) |
+| `HARMONIC` exact integer bracket | `src/core/ocelot_sampler.hpp`, `src/core/ocelot_dispatch.cpp` | `div128_by_64` + `isqrt64` (`kIsqrtSeedTable`, `F(k) = (k+1)(k+2)`) |
+| $`\mathbb{F}_{2^{64}}`$ (`0x1B`) tables & `H_AS` | `src/core/ocelot_gf64.hpp`, `src/core/ocelot_dispatch.cpp` | `kGf64RedTopNib[16]` (`32 B`), non-COMDAT `constinit` `kGf64SqByte[256]`, `kArtinSchreierH[64]`, `kArtinSchreierGfni[8][8]`, `kArtinSchreierNib`, `kGf64Frob{7,14,28}Gfni` |
+| `512`-cell L1D radix slab & fused Path A | `src/core/ocelot_slab_builder.cpp` | `kL1SlabCells = 512`, `SlabCursor` (`8 KiB`), MT worker completion & callback-count atomics |
+| Joint singleton + `PAIR3` peeler & `VTC-128` | `src/core/ocelot_peel_decoder.cpp` | `try_peel_pair3_batch` (`24`-way Montgomery-batched `8`-mul SIMD / `10`-mul scalar Itoh–Tsujii inversion), 6-step `VTC-128` commit |
+| Frame-0 `PinSketch` (`d <= 32` nonzero) | `src/core/ocelot_pinsketch.cpp` | `ocelot_pinsketch_solve_cap`: pre-BM64 `d in {1,2}` Newton shortcut + 64-step inversion-free BM + deterministic Frobenius trace splitting (`0` RNG) |
 
 ---
 
@@ -59,14 +63,14 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 
 | Mathematical Object (Chapters 5–6) | Source File & Symbol | Implementation Details |
 | :--- | :--- | :--- |
-| Immutable session PRP/AES KDF | `src/core/ocelot_sync_prp.cpp`, `src/internal/ocelot_sync_prp.hpp` | `OcelotSyncPrpCtx`, `sync_prp_init` (`0` `thread_local` state; domain-separated Feistel subkeys, AES-128 round keys, `session_tag32`, $`C_1 \in \mathbb{F}_{2^{48}}^\times`$) |
-| Strong `.rodata` algebraic bundle (`0` COMDAT) | `src/internal/ocelot_sync_tables.hpp`, `src/core/ocelot_sync_prp.cpp` | `g_ocelot_sync_tables`: `gf256_mul_{lo,hi}` (`0x11B`), `clmul4x4`, `aes_te0..3`, `as_nibble`, `frob_nibble`, `pi1_nibble`, `pi1_inv_nibble`, byte-sliced SIMD nibble LUTs, `GFNI` 64-bit affine matrices |
-| Two-pass `0x2D` fold & nibble squaring | `src/internal/ocelot_sync_tables.hpp:69–106` | `sync_gf48_fold96`, `sync_gf48_mul_ce`, `sync_gf48_sqr_ce`, `sync_bitrev48_ce` |
-| Checked `Q1`/`Q2` arena overlays & dirty bitmap | `src/core/ocelot_sync_arena.cpp`, `src/internal/ocelot_sync_arena.hpp` | `SyncArenaPlan` (`p1_depth`, `P`, `s`, `ps = P + s`, `p2_dirty` `49 KiB` bitmap avoiding multi-MiB `F_slots` `memset`, overlaid `Q1` Plane-1 / `Q2` Plane-2 decoder buffers `< 16 MiB` @ `100k 8T`) |
-| Single-pass & `8T` key ingestion + `merge_partial` | `src/core/ocelot_sync_ingest.cpp`, `src/core/ocelot_sync_api.cpp` | `sync_ingest_keys`, `sync_ingest_keys_mt` (`SyncEncWorkerScratch`), active-depth Plane-1 rollup & fused 3-sub-tree Global-Tree rollup |
-| Interleaved `OCSY` `1.0` bitstream framing | `src/core/ocelot_sync_wire.cpp`, `src/internal/ocelot_sync_wire.hpp` | Integer Bresenham Plane-1 / Plane-2 bit scheduler (`0` FP), `ocelot_sync_wire_header_decode` |
-| `BCH(3)` solver, transactional rollback & `JTC` | `src/core/ocelot_sync_bch.cpp`, `src/core/ocelot_sync_plane1.cpp` | `sync_solve_cell_bch3`, `SyncP1Event` rollback log (`G1`/`G2`/`G3`), Berlekamp–Massey + Chien/cubic `JTC` over $`g_{\mathrm{head}} \in \{12, 24\}`$ |
-| `128`-group Stage 2A & integer $`\lceil 32\sqrt{b} \rceil`$ schedule | `src/core/ocelot_sync_plane2.cpp`, `src/internal/ocelot_sync_plane2.hpp` | `sync_p2_glob_ord_to_b` (`((k-1)^2 >> 10) + 1`), `sync_p2_prepare_groups`, `sync_build_local` (parallel across workers) |
+| Immutable `320 B` session PRP/AES KDF | `src/core/ocelot_sync_prp.cpp`, `src/internal/ocelot_sync_kernels.hpp:73–84` | `OcelotSyncPrpCtx` (`feistel[8][16]`, `vtc[4][16]`, `coords[3][16]`, `dense[3][16]`, `session_tag[16]`, `pv_bytes = key_bytes - 6`, `g_head in {12, 24}`) |
+| Single non-COMDAT `.rodata` algebraic bundle | `src/internal/ocelot_sync_tables.hpp`, `src/core/ocelot_sync_prp.cpp:14` | `g_sync_tbl` (`OcelotSyncRodataTables`): `gf256_mul_{lo,hi}` & `gf256_inv` (`0x11B`), `clmul4x4`, `as_nibble`, `frob_nibble`, `pi1_nibble`, `pi1_inv_nibble`, `omega`/`zeta9`, `GFNI` 64-bit affine matrices |
+| Two-pass `0x2D` fold & `9`-mul `+` square inverse | `src/internal/ocelot_sync_tables.hpp`, `src/core/ocelot_sync_bch.cpp:298–310` | `sync_gf48_fold96`, `sync_core_gf48_inv` (`1 -> 2 -> 3 -> 6 -> 12 -> 5 -> 11 -> 23 -> 24 -> 47`, then square) |
+| Checked `Q1`/`Q2` arena overlays & `48 KiB` dirty bitmap | `src/core/ocelot_sync_arena.cpp`, `src/internal/ocelot_sync_arena.hpp` | `SyncArenaPlan` (`P = K - 6`, `s in {0,1}`, `ps = P + s`, `p2_dirty` `49,152 B` = `48 KiB` bitmap; `sync_sketch_reset` clears accumulators, active Plane-1 leaves, and dirty Plane-2 slots; `< 16 MiB` `Dec + 8T` @ `max_diff = 100k`) |
+| Single-pass & `8T` key ingestion + `merge_partial` | `src/core/ocelot_sync_ingest.cpp`, `src/core/ocelot_sync_api.cpp` | `sync_ingest_keys`, `sync_ingest_keys_mt` (`SyncEncWorkerScratch` `128 KiB` / `SyncDecWorkerScratch` `256 KiB`), active-depth Plane-1 & Global-Tree rollups |
+| Interleaved `OCSY` `1.0` bitstream framing | `src/core/ocelot_sync_wire.cpp`, `src/internal/ocelot_sync_wire.hpp` | `sync_describe_split` (`(48 - h) + 96 + cb` bits, `cb = 3` for `h <= 3`, `1` for `h >= 4`), integer Bresenham bit scheduler (`0` FP) |
+| `BCH(3)` solver, transactional rollback & `JTC` | `src/core/ocelot_sync_bch.cpp`, `src/core/ocelot_sync_plane1.cpp` | `sync_bch3_batch`, `SyncP1Event` rollback log, Berlekamp–Massey + trace-based Cantor–Zassenhaus splitting (`factor_all_linear_roots`) over $`g_{\mathrm{head}} \in \{12, 24\}`$ |
+| `128`-group local elimination & piecewise global schedule | `src/core/ocelot_sync_plane2.cpp`, `src/internal/ocelot_sync_plane2.hpp` | Low-`7`-bit group index (`tmp_h[i] & 127`), `sync_p2_global_budget` (`min(b, 6133, max(2048, ceil(32*sqrt(b))))`), `sync_p2_glob_ord_to_b` (`g_ord <= 2048 ? g_ord : (((g_ord - 1)^2 >> 10) + 1)`) |
 | Stateless 1-bit $`\mathbb{Z}/4\mathbb{Z} \to \mathbb{F}_2`$ projection | `src/internal/ocelot_sync_plane2.hpp:58–62` | `sync_stateless_rhs_bit(n_inc, rx_a_hi, local_b4)` (`((n_inc - a4 + b4) & 3) >> 1`) applied prior to `owner[]` disjoint-leaf push-down |
-| Stage 2B slab-major `M4RI` & `88`-row `GF(256)` guard | `src/core/ocelot_sync_m4ri.cpp` | `sync_build_gt_worker`, `sync_solve_global` (`k = 8` Gray-code `ws.gray_mat`), `sync_dense_complete` (`88` `0x11B` rows + stateless sign verification) |
-| Owned/borrowed/stateless commit & `DualVtc128` barrier | `src/core/ocelot_sync_commit.cpp` | `sync_verify_commit`: full-key reconstruction, orientation, canonical sort + duplicate check, two-lane `DualVtc128` equality check before publishing `verified_{remote,local}_count` |
+| `512`-col slab-major `M4RI` & `11`-row `GF(256)` completion | `src/core/ocelot_sync_m4ri.cpp`, `src/core/ocelot_sync_plane2.cpp:432–592` | `sync_binary_factor` (`4`-/`6`-bit Gray tables), `sync_binary_backsub` (`8`-bit tables), `sync_dense_complete` (`11` `0x11B` field rows + up to `88` stateless binary orientation equations) |
+| `DualVtc128` barrier, partition, sort & duplicate check | `src/core/ocelot_sync_commit.cpp:210–255` | `sync_verify_commit`: reconstruct keys & `DualVtc128` sums, check `cand_vtc{0,1} == target_vtc{0,1}`, partition directions, `heapsort_keys_lex` + duplicate rejection before `SyncDecState::kVerified` |

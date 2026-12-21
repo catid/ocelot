@@ -6,15 +6,15 @@ Self-contained repository-local bindings for **`catid/ocelot` (`61/61` C99 ABI e
 
 All three bindings expose both engines with identical session validation, bit-for-bit wire compatibility, and zero-allocation steady-state hot paths:
 
-1. **Interactive / Streaming Peeling IBLT (`StreamConfig`, `StreamEncoder`, `StreamDecoder`, `StreamMtScratch`):**
+1. **Interactive / Streaming Peeling IBLT (`StreamConfig`, `StreamEncoder`, `StreamDecoder`, plus `MtScratch` in Rust/Go or `StreamMtScratch` in Python):**
    - 1-RTT `Packet-0` (`PinSketch` algebraic fastpath + rateless peeling cells), dynamic `add_key` / `remove_key` live deltas, and multi-threaded ingestion.
 2. **One-Way Rateless Reconciliation (`SyncConfig`, `SyncEncoder`, `SyncDecoder`, `SyncMtScratch`, `SyncWireHeader`):**
-   - Single-flight rateless `OCSY` 1.0 framing (`mtu_bytes` in `[96, 8192]`, default `1408 B`) over `8 B`, `16 B`, and `32 B` keys (`SyncProfile::GOLD`, optional `G24` flag for dense regimes).
+   - Single-flight rateless `OCSY` 1.0 framing (`mtu_bytes` in `[96, 8192]`, default `1408 B`) over `8 B`, `16 B`, and `32 B` keys (`SyncProfile::Gold` in Rust, `SyncProfileGold` in Go, `SyncProfile.GOLD` in Python; optional `G24` flag for dense regimes).
    - **Three local membership modes:**
      - **Owned local index (`max_keys > 0`, default flags):** Receiver stores an open-addressed local hash index inside its pre-sized workspace (`decode()` / `decode_mt()` take no external slice).
      - **Borrowed sorted slice (`max_keys > 0` with `BORROW_SORTED`):** Receiver omits internal key storage and borrows the caller's strictly sorted unique local key buffer during `decode(sorted_local)` / `decode_mt(..., sorted_local)`.
      - **Stateless mod-4 orientation (`max_keys == 0`):** Receiver resolves directional differences without retaining local keys (`s = 1` mod-4 counter plane).
-   - **Steady-state zero-allocation contract:** Caller-owned pre-sized buffers (`emit_frame_into`, `extract_diff_into`) and reusable `SyncMtScratch` (`1..8` threads) perform **zero** steady-state heap allocations, **zero** per-call thread creation, and **zero** speculative mutation of caller output slices prior to cryptographic `DualVtc128` verification.
+   - **Steady-state zero-allocation contract:** Caller-owned pre-sized buffers (`emit_frame_into`, `extract_diff_into`) and reusable `SyncMtScratch` (`1..8` threads) perform **zero** steady-state native heap allocations, **zero** per-call thread creation, and **zero** speculative mutation of caller output slices prior to algebraic `DualVtc128` reconciliation verification (`DualVtc128` is an accidental/algebraic consistency verifier, not a cryptographic MAC; bind `channel_exporter` over TLS 1.3 / QUIC / Noise / WireGuard on untrusted networks).
 
 ## Distribution & Standalone Packaging
 

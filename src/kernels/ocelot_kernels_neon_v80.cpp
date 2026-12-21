@@ -1198,19 +1198,20 @@ struct ArtinByteSliceTable {
 };
 
 consteval ArtinByteSliceTable make_artin_slice_table() noexcept {
+    const ArtinSchreierNibLut as_nib = make_artin_schreier_nib_lut_ce();
     ArtinByteSliceTable out{};
     for (unsigned nib = 0; nib < 16u; ++nib) {
         for (unsigned b = 0; b < 8u; ++b) {
             for (unsigned v = 0; v < 16u; ++v) {
                 out.tbl[nib][b][v] = static_cast<uint8_t>(
-                    (kArtinSchreierNib.tbl[nib][v] >> (b * 8u)) & 0xFFULL);
+                    (as_nib.tbl[nib][v] >> (b * 8u)) & 0xFFULL);
             }
         }
     }
     return out;
 }
 
-inline constexpr ArtinByteSliceTable kArtinSlice = make_artin_slice_table();
+static constexpr ArtinByteSliceTable kArtinSlice = make_artin_slice_table();
 
 OCELOT_NOINLINE void neon_v80_gf64_artin_schreier_batch(
     const uint64_t* h, uint64_t* out_u, uint8_t* out_valid, size_t count) noexcept {
@@ -1428,10 +1429,7 @@ static inline void tu_gf64_pinsketch_accum_d32(
 }
 #include "ocelot_arm64_ingest_impl.hpp"
 
-/* OCELOT_2.0 (`OC20`) Baseline ARMv8.0-A NEON Kernels (`Slots 10..13`, 0 Crypto, 0 Q-spills!) */
-static inline uint8_t v80_gf_xtime(uint8_t x) noexcept {
-    return static_cast<uint8_t>((static_cast<uint32_t>(x) << 1u) ^ ((x & 0x80u) ? 0x1Bu : 0u));
-}
+/* OCSY 1.0 Baseline ARMv8.0-A NEON Synchronization Kernels (`Slots 10..15`, 0 Crypto, 0 Q-spills) */
 
 
 #define OCELOT_SYNC_ISA_NEON_V80 1

@@ -77,7 +77,10 @@ bool sync_p2_prepare_groups(SyncDecoder& dec) noexcept {
     p2.core_nullity  = 0u;
     p2.synth_grp127  = 0u;
     p2.ng_hi_used_atomic = 0u;
-    dec.stage2a_failed_atomic = 0u;
+    dec.prepare_stage2a_err = kSyncS2aOk;
+    for (uint32_t w = 0u; w < OCELOT_SYNC_MAX_THREADS; ++w) {
+        dec.worker_stage2a_err[w] = kSyncS2aOk;
+    }
 
     if (d == 0u) return true;
 
@@ -93,7 +96,7 @@ bool sync_p2_prepare_groups(SyncDecoder& dec) noexcept {
     p2.grp_off[0] = 0u;
     for (uint32_t g = 0u; g < kSyncP2Groups; ++g) {
         if (g_cnt[g] > 1024u) {
-            dec.stage2a_failed_atomic = 2u;
+            dec.prepare_stage2a_err = kSyncS2aHardCap;
             return false;
         }
         p2.grp_off[g + 1u] = p2.grp_off[g] + g_cnt[g];
@@ -133,12 +136,22 @@ bool sync_p2_prepare_groups(SyncDecoder& dec) noexcept {
     uint32_t c_lb = 0u;
     for (uint32_t g = 0u; g < kSyncP2Groups; ++g) {
         if (loc_rcnt[g] > 768u) {
-            dec.stage2a_failed_atomic = 2u;
+            dec.prepare_stage2a_err = kSyncS2aHardCap;
             return false;
         }
         p2.grp_loc_roff[g + 1u] = p2.grp_loc_roff[g] + loc_rcnt[g];
         const uint32_t n_g = p2.grp_off[g + 1u] - p2.grp_off[g];
-        if (n_g > loc_rcnt[g]) c_lb += (n_g - loc_rcnt[g]);
+        if (n_g > loc_rcnt[g]) {
+            const uint32_t lb_g = n_g - loc_rcnt[g];
+            if (lb_g > 256u) {
+                const uint32_t err = (loc_rcnt[g] >= 768u) ? kSyncS2aHardCap : kSyncS2aNullityCap;
+                if (err > dec.prepare_stage2a_err) dec.prepare_stage2a_err = err;
+            }
+            c_lb += lb_g;
+        }
+    }
+    if (dec.prepare_stage2a_err == kSyncS2aHardCap) {
+        return false;
     }
 
     if (c_lb > p2.g_rows_active + h_rx) {
@@ -233,9 +246,12 @@ OCELOT_NOINLINE bool sync_build_local(
     uint16_t* const sub_cnt  = reinterpret_cast<uint16_t*>(ws.gray_mat + 20480u);
     uint64_t* const item_lw  = reinterpret_cast<uint64_t*>(ws.row_aux64);
 
-    for (uint32_t g = g_begin; g < g_end; ++g) {
-        if (__atomic_load_n(&dec.stage2a_failed_atomic, __ATOMIC_RELAXED) != 0u) return false;
+    const uint32_t wid = dec.group_worker_id[g_begin];
+    auto record_err = [&](uint32_t err) noexcept {
+        if (err > dec.worker_stage2a_err[wid]) dec.worker_stage2a_err[wid] = err;
+    };
 
+    for (uint32_t g = g_begin; g < g_end; ++g) {
         const uint32_t i_start = p2.grp_off[g];
         const uint32_t n_g     = p2.grp_off[g + 1u] - i_start;
         if (n_g == 0u) {
@@ -246,26 +262,27 @@ OCELOT_NOINLINE bool sync_build_local(
         const uint32_t m_g = p2.grp_loc_roff[g + 1u] - p2.grp_loc_roff[g];
         const uint32_t w_g = ((n_g + 511u) >> 9u) << 3u;
         if (n_g > 1024u || m_g > 768u || w_g > 16u) {
-            __atomic_store_n(&dec.stage2a_failed_atomic, 2u, __ATOMIC_RELEASE);
-            return false;
+            record_err(kSyncS2aHardCap);
+            continue;
         }
 
         if (m_g == 0u) {
             if (n_g > 256u) {
-                __atomic_store_n(&dec.stage2a_failed_atomic, 1u, __ATOMIC_RELEASE);
-                return false;
+                record_err(kSyncS2aNullityCap);
+                continue;
             }
             p2.grp_nullity[g] = n_g;
             uint64_t* hi_g = nullptr;
             if (n_g > 128u) {
                 const uint32_t hbase = __atomic_fetch_add(&p2.ng_hi_used_atomic, n_g * 2u, __ATOMIC_RELAXED);
                 if (hbase + n_g * 2u > (kSyncNgHiPoolBytes / sizeof(uint64_t))) {
-                    __atomic_store_n(&dec.stage2a_failed_atomic, 2u, __ATOMIC_RELEASE);
-                    return false;
+                    record_err(kSyncS2aHardCap);
+                    continue;
                 }
                 p2.grp_hi_off[g] = static_cast<int32_t>(hbase);
                 hi_g = p2.item_ng_hi + hbase;
             }
+            if (dec.worker_stage2a_err[wid] != kSyncS2aOk) continue;
             memset(p2.compact_v0 + static_cast<size_t>(i_start) * ps, 0, static_cast<size_t>(n_g) * ps);
             for (uint32_t c = 0u; c < n_g; ++c) {
                 uint64_t* const ng2 = p2.item_ng2 + static_cast<size_t>(i_start + c) * 2u;
@@ -406,10 +423,10 @@ OCELOT_NOINLINE bool sync_build_local(
         }
 
         if (!sync_m4ri_factor_and_backsub_local(dec, ws, g, m_g, n_g, w_g)) {
-            return false;
+            continue;
         }
     }
-    return true;
+    return dec.worker_stage2a_err[wid] == kSyncS2aOk;
 }
 
 OCELOT_NOINLINE bool sync_dense_complete(SyncDecoder& dec) noexcept {

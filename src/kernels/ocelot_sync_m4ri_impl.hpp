@@ -712,7 +712,9 @@ OCELOT_NOINLINE static uint32_t tu_sync_binary_factor(
         if (narrow_rhs) {
             uint16_t* const orig_r16 = reinterpret_cast<uint16_t*>(pmeta + 1152u);
             uint16_t* const piv_r16  = reinterpret_cast<uint16_t*>(pmeta + 1280u);
+            OCELOT_SYNC_NO_AUTOVEC
             for (uint32_t j = 0u; j < b_cnt; ++j) memcpy(&orig_r16[j], rhs[r_piv + j].b, 2u);
+            OCELOT_SYNC_NO_AUTOVEC
             for (uint32_t j = 0u; j < b_cnt; ++j) {
                 uint64_t t = inv_T[j];
                 uint16_t acc = 0u;
@@ -725,9 +727,11 @@ OCELOT_NOINLINE static uint32_t tu_sync_binary_factor(
             }
             if (rem_rows >= 32u) {
                 uint16_t (* const nib_r16)[16] = reinterpret_cast<uint16_t (*)[16]>(scratch->gray_rhs_bytes);
+                OCELOT_SYNC_NO_AUTOVEC
                 for (uint32_t s = 0u; s < 16u; ++s) {
                     const uint32_t bo = s << 2u;
                     nib_r16[s][0] = 0u;
+                    OCELOT_SYNC_NO_AUTOVEC
                     for (uint32_t m = 1u; m < 16u; ++m) {
                         const int8_t j = bit_to_j[bo + sync_ctz32(m)];
                         nib_r16[s][m] = static_cast<uint16_t>(nib_r16[s][m & (m - 1u)] ^ ((j >= 0) ? piv_r16[static_cast<unsigned>(j)] : 0u));
@@ -770,7 +774,9 @@ OCELOT_NOINLINE static uint32_t tu_sync_binary_factor(
             /* Store `orig_r[64]` and `piv_r[64]` in `scratch->gray_mat_bytes` (4 KiB <= 45 KiB!) */
             OcelotSyncRhs256* const orig_r = reinterpret_cast<OcelotSyncRhs256*>(scratch->gray_mat_bytes);
             OcelotSyncRhs256* const piv_r  = orig_r + 64u;
+            OCELOT_SYNC_NO_AUTOVEC
             for (uint32_t j = 0u; j < b_cnt; ++j) sync_rhs256_copy(orig_r[j], rhs[r_piv + j]);
+            OCELOT_SYNC_NO_AUTOVEC
             for (uint32_t j = 0u; j < b_cnt; ++j) {
                 uint64_t t = inv_T[j];
                 sync_rhs256_zero(piv_r[j]);
@@ -782,9 +788,11 @@ OCELOT_NOINLINE static uint32_t tu_sync_binary_factor(
             }
             if (rem_rows >= 32u) {
                 OcelotSyncRhs256 (* const nib_rhs)[16] = reinterpret_cast<OcelotSyncRhs256 (*)[16]>(scratch->gray_rhs_bytes);
+                OCELOT_SYNC_NO_AUTOVEC
                 for (uint32_t s = 0u; s < 16u; ++s) {
                     const uint32_t bo = s << 2u;
                     sync_rhs256_zero(nib_rhs[s][0]);
+                    OCELOT_SYNC_NO_AUTOVEC
                     for (uint32_t m = 1u; m < 16u; ++m) {
                         const uint32_t prev = m & (m - 1u);
                         const int8_t j = bit_to_j[bo + sync_ctz32(m)];
@@ -1134,6 +1142,7 @@ OCELOT_NOINLINE static void tu_sync_binary_backsub(
                 memcpy(row_rhs[r].b, &vr, 2u);
             } else {
                 OcelotSyncRhs256 vr = row_rhs[r];
+                OCELOT_SYNC_NO_AUTOVEC
                 for (uint32_t s = 0u; s < 16u; ++s) {
                     const uint32_t nb = static_cast<uint32_t>((x >> (s * 4u)) & 15ULL);
                     sync_rhs256_xor(vr, nib_v0[s][nb]);

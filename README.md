@@ -1,22 +1,22 @@
 # <img src="docs/logo.svg" alt="Ocelot logo" width="64" height="64" align="absmiddle">&nbsp; Ocelot — Set Reconciliation
 
-**Ocelot is a clean-room, zero-allocation C99/C++20 set-reconciliation library (with Rust, Go, and Python bindings) that synchronizes large sets of fixed-width IDs in one direction without sending both inventories.** It provides two one-way rateless engines in a single library: **streaming coded-cell peeling (`ocelot_stream_*`)** for ultra-fast CPU ingestion and live delta updates (`13.8 B/diff` on `8 B` keys, `2.34 ms` `8T` sender on `1M` keys) and **two-plane rateless sync (`ocelot_sync_*`)** for near-minimum wire bandwidth with zero feedback packets (`8.99–9.73 B/diff` payload on `8 B` keys, `33.74–34.78 B/diff` payload on `32 B` keys).
+**Ocelot is a clean-room, zero-allocation C99/C++20 set-reconciliation library (with Rust, Go, and Python bindings) that synchronizes large sets of fixed-width IDs in one direction without sending both inventories.** It provides two one-way rateless engines in a single library: **streaming coded-cell peeling (`ocelot_stream_*`)** for ultra-fast CPU ingestion and live delta updates (`13.77 B/diff` on `8 B` keys, `2.34 ms` `8T` sender on `1,000,000` keys at `1,000` differences) and **two-plane rateless sync (`ocelot_sync_*`)** for near-minimum wire bandwidth with zero feedback packets (on `1,000,000`-key sides in borrowed-slice mode: `9.73 B/diff` payload at `1,000` differences and `8.99 B/diff` at `100,000` differences on `8 B` keys, reaching `8.70 B/diff` at `75,000`; `34.78 B/diff` at `1,000` differences and `33.74 B/diff` at `100,000` differences on `32 B` keys, reaching `33.40 B/diff` at `1,500`).
 
 ![Ocelot set reconciliation animation: Node A sends one tiny algebraic sketch across the wire so matching items cancel and only the 3 differences sync](docs/charts/ocelot_sync_demo.gif)
 
 ## Choosing Between `ocelot_stream_*` and `ocelot_sync_*`
 
-Both engines operate purely one-way without prior knowledge of the difference count and verify a 128-bit modular checksum before writing a single byte to caller output buffers (`0` silent false reconciliations):
+Both engines operate purely one-way without prior knowledge of the difference count and check a 128-bit wrapping modular verifier before writing a single byte to caller output buffers (exact recovery up to a `2^-128`-scale signed modular verifier collision; `0` observed silent false reconciliations across `3,000,000` full-scale adversarial test sessions):
 
 - **Choose `ocelot_stream_*` (`4 B`, `8 B`, `16 B`, `32 B` keys)** when sender/receiver CPU time or incremental `add_key` / `remove_key` maintenance dominates: `2.34 ms` (`8 B`) and `4.05 ms` (`32 B`) `8T` ingestion over `1,000,000` keys, `265–362 µs` peeling decode at `1,000` differences, an optional `640 B` opening-packet `PinSketch` solver up to `32` differences, and 32-slot burst-loss frame interleaving.
-- **Choose `ocelot_sync_*` (`8 B`, `16 B`, `32 B` keys, `OCSY` wire stream)** when wire bandwidth dominates and you still want a strictly unidirectional datagram stream (`mtu_bytes` configurable from `96 B` to `8,192 B`, default `1,408 B`): resolves `0` to `100` `8 B` differences in a single `1,408 B` datagram, reaches `9.73 B/diff` (`1,000` diffs) down to `8.99 B/diff` (`100,000` diffs) on `8 B` keys (`25.7 ms` `8T` sender, `7.7–10.2 ms` `8T` decode) and `34.78 B/diff` down to `33.74 B/diff` on `32 B` keys (`28.0 ms` `8T` sender, `23.4 ms` `8T` decode), while keeping `8T` decoder engine + worker memory under `16 MiB` (`12.42 MiB` on `8 B` and `15.56 MiB` on `32 B` at `100,000` differences).
+- **Choose `ocelot_sync_*` (`8 B`, `16 B`, `32 B` keys, `OCSY` wire stream)** when wire bandwidth dominates and you still want a strictly unidirectional datagram stream (`mtu_bytes` configurable from `96 B` to `8,192 B`, default `1,408 B`): resolves `0` to `100` `8 B` differences in a single `1,408 B` datagram (`1,376 B` payload). On `1,000,000`-key sides (`9980X`, `8T` oracle-scheduled baseline), `8 B` borrowed mode reaches `9.73 B/diff` at `1,000` differences (`25.7 ms` `8T` sender, `10.2 ms` `8T` decode; stateless mod-4 mode decodes in `7.7 ms` at `9.73 B/diff`, peaking at `10.20 B/diff` around `1,500` differences) and `8.99 B/diff` at `100,000` differences (`33.8 ms` `8T` sender, `119.5 ms` `8T` decode), while `32 B` borrowed mode reaches `34.78 B/diff` at `1,000` differences (`28.0 ms` `8T` sender, `23.4 ms` `8T` decode; `14.7 ms` in stateless mode) and `33.74 B/diff` at `100,000` differences (`53.5 ms` `8T` sender, `149.9 ms` `8T` decode). Combined decoder engine arena plus `8T` worker scratch stays strictly under `16 MiB` up to `max_diff = 100,000` (`12.42 MiB` on `8 B` borrowed, `15.56 MiB` on `32 B` borrowed, and `15.75 MiB` on `32 B` stateless, excluding optional owned local-index storage).
 
 ## How It Works
 
 Both peers summarize their IDs through the same session-seeded linear and modular maps. Subtracting Peer B's local summary from Peer A's streamed frames cancels every shared ID automatically, leaving only the symmetric difference to solve and verify — without exchanging full ID lists, guessing difference capacity up front, or walking multi-round Merkle trees.
 
 - **`ocelot_stream_*` (Coded-Cell Peeling):** Folds `4 B`–`32 B` IDs into rateless coded cells in one `SIMD` pass using pure-integer skip tables (`0` floating-point instructions) and peels both single-key and two-key buckets (`PAIR3`) over a 64-bit binary field.
-- **`ocelot_sync_*` (Two-Plane Haar `BCH(3)` + Grouped `M4RI`):** Separates each key into a whitened 48-bit locator and a residual value payload. Plane 1 peels two decorrelated binary Haar trees up to degree-3 `BCH(3)` cells with zero-bit right-child inference and a global odd-moment endgame; Plane 2 partitions recovered locators across `128` parallel groups, eliminates residual corank via slab-major Russian-peasant `M4RI` plus an `88`-row `GF(256)` dense guard, and orients differences using an owned arena index, a borrowed sorted slice (`OCELOT_SYNC_FLAG_BORROW_SORTED`), or stateless 1-bit mod-4 counters (`max_keys == 0`). Formal derivations and `34` machine-checked Lean 4 theorems live in [`math.md`](math.md), [`math_details.md`](math_details.md), [`docs/math/`](docs/math/01-skip-samplers-and-radix-slab.md), and [`proofs/`](proofs/ocelot_bounds/README.md).
+- **`ocelot_sync_*` (Two-Plane Haar `BCH(3)` + Grouped `M4RI`):** Applies a 4-round `AESENC`-based Feistel permutation across `8 B`, `16 B`, and `32 B` keys to split each key into a 48-bit locator and a `(key_bytes - 6)`-byte residual value payload. Plane 1 peels two decorrelated binary Haar trees up to degree-3 `BCH(3)` cells with zero-bit child parity/right-child inference and a global odd-moment endgame; Plane 2 partitions recovered locators across `128` parallel groups, eliminates residual corank via `512`-column slab-major Four-Russians (`M4RI`) binary elimination plus `11` dense `GF(256)` completion rows (contributing up to `88` binary orientation equations in stateless mode), and orients differences using an owned arena index, a borrowed sorted slice (`OCELOT_SYNC_FLAG_BORROW_SORTED`), or stateless 1-bit mod-4 counters (`max_keys == 0`). Formal derivations and `34` machine-checked Lean 4 theorems live in [`math.md`](math.md), [`math_details.md`](math_details.md), [`docs/math/`](docs/math/01-skip-samplers-and-radix-slab.md), and [`proofs/`](proofs/ocelot_bounds/README.md).
 
 ## Where It's Useful
 
@@ -24,11 +24,11 @@ Measurements come from the pinned `AMD Ryzen Threadripper 9980X` suite in **[BEN
 
 **Blockchain mempools & P2P transaction relay**
 
-Full txid floods waste bandwidth, oracle Minisketch spends `4,587 ms` sender time on `1M` `8 B` txids (`1,000` differences), Rateless IBLT streams `33.4 B/diff` (`2,104 ms` sender), and doubling IBLT sends `61.0 B/diff` across seven round trips. `ocelot_stream_*` sends `13.8 B/diff` (`2.34 ms` `8T` / `18.4 ms` `1T` sender, `265 µs` decode), while one-way `ocelot_sync_*` drops wire payload to `9.73 B/diff` at `1,000` differences and `8.99 B/diff` at `100,000` differences.
+Full txid floods waste bandwidth, oracle Minisketch spends `4,587 ms` sender time on `1M` `8 B` txids (`1,000` differences), Rateless IBLT streams `33.4 B/diff` (`2,104 ms` sender), and doubling IBLT sends `61.0 B/diff` across seven round trips. `ocelot_stream_*` sends `13.8 B/diff` (`2.34 ms` `8T` / `18.4 ms` `1T` sender, `265 µs` decode), while one-way `ocelot_sync_*` (borrowed mode) drops wire payload to `9.73 B/diff` at `1,000` differences (`10.2 ms` `8T` decode) and `8.99 B/diff` at `100,000` differences (`119.5 ms` `8T` decode).
 
 **Nostr relays, distributed KV stores & CRDT sync**
 
-Merkle-tree walks and Negentropy range splits spend multiple round trips (`1,343 B/diff` over three round trips on `1M` uniform `32 B` IDs at `1,000` differences: `355 ms` B-tree / `109.4 ms` vector sender), while Rateless IBLT fixed sketches send `87.2 B/diff` (`299 ms` sender). `ocelot_stream_*` reconciles in `44.8 B/diff` (`4.05 ms` `8T` / `32.2 ms` `1T`, `362 µs` decode), and one-way `ocelot_sync_*` reaches `34.78 B/diff` payload at `1,000` differences (`33.74 B/diff` at `100,000` differences).
+Merkle-tree walks and Negentropy range splits spend multiple round trips (`1,343 B/diff` over three round trips on `1M` uniform `32 B` IDs at `1,000` differences: `355 ms` B-tree / `109.4 ms` vector sender), while Rateless IBLT fixed sketches send `87.2 B/diff` (`299 ms` sender). `ocelot_stream_*` reconciles in `44.8 B/diff` (`4.05 ms` `8T` / `32.2 ms` `1T`, `362 µs` decode), and one-way `ocelot_sync_*` (borrowed mode) reaches `34.78 B/diff` payload at `1,000` differences (`23.4 ms` `8T` decode) and `33.74 B/diff` at `100,000` differences (`149.9 ms` `8T` decode).
 
 **Stateless & zero-index storage replicas**
 
@@ -36,7 +36,7 @@ Read-only storage replicas and memory-mapped SSTable engines can reconcile `1M+`
 
 **Unidirectional, multicast & lossy radio/satellite links**
 
-Broadcast downlinks and high-BDP pipes cannot spare per-bucket feedback round trips. Both `ocelot_stream_*` and `ocelot_sync_*` emit rateless datagrams until the receiver verifies completion; `ocelot_stream_schedule_tx_frame` additionally pairs 32-slot burst interleaving with spaced anchor retry to recover `256/256` sessions across multi-frame packet drops.
+Broadcast downlinks and high-BDP pipes cannot spare per-bucket feedback round trips. Both `ocelot_stream_*` and `ocelot_sync_*` emit rateless datagrams until the receiver verifies completion; `ocelot_stream_schedule_tx_frame` additionally pairs 32-slot burst interleaving with spaced anchor retry to tolerate multi-frame packet-drop bursts without per-frame feedback.
 
 ## Wire Efficiency & Rateless Scaling
 
@@ -44,7 +44,7 @@ Broadcast downlinks and high-BDP pipes cannot spare per-bucket feedback round tr
 
 ![Ocelot One-Way Rateless Sync Wire Efficiency and 8-Core Decode Scaling](docs/charts/ocelot_sync_rateless.png)
 
-Full `9980X` 7-stage timings, datagram vs payload wire accounting, separated workspace memory breakdowns, and `SIMD` scaling across x86-64, ARM64, and WebAssembly live in **[BENCHMARKS.md](BENCHMARKS.md)**.
+Full `9980X` end-to-end timings, datagram vs payload wire accounting, separated workspace memory breakdowns, and `SIMD` scaling across x86-64, ARM64, and WebAssembly live in **[BENCHMARKS.md](BENCHMARKS.md)**.
 
 ## Quick Start
 
@@ -119,10 +119,10 @@ done:
 - **Authenticated Transport Requirement:** `VTC-128`, `DualVtc128`, and `session_tag32` are algebraic reconciliation verifiers, not cryptographic MACs. On untrusted networks, run Ocelot inside an authenticated encrypted transport (TLS 1.3, QUIC, Noise, or WireGuard) and bind a `32`-byte RFC 8446 / RFC 5705 transport secret via `channel_exporter` (see [`include/ocelot.h`](include/ocelot.h)) so adversarial peers cannot craft hash or locator collisions.
 
 > **Production tips:**
-> - **Reuse one workspace and MT scratch pool per worker group:** Pre-sizing arenas once eliminates steady-state allocations across C99, Rust (`MtScratch` / `SyncMtScratch`), Go, and Python (`*_into` PEP 3118 buffers).
+> - **Reuse one workspace and MT scratch pool per worker group:** Pre-sizing arenas once eliminates steady-state allocations across C99, Rust/Go (`MtScratch` / `SyncMtScratch`), and Python (`StreamMtScratch` / `SyncMtScratch` + `*_into` PEP 3118 buffers).
 > - **Pick the lightest receiver membership mode:** Use `OCELOT_SYNC_FLAG_BORROW_SORTED` when your storage engine already maintains a sorted ID view, `max_keys == 0` when streaming cold IDs without retaining them in RAM, or default owned mode (`max_keys > 0`) for unsorted in-memory batches.
 
-- **[BENCHMARKS.md](BENCHMARKS.md)** — `9980X` 7-stage streaming shootout, `ocelot_sync_*` `d = 0..100,000` wire/memory/latency tables, parallel receiver scaling, and `SIMD` charts.
+- **[BENCHMARKS.md](BENCHMARKS.md)** — `9980X` open-source streaming shootout, `ocelot_sync_*` `d = 0..100,000` wire/memory/latency tables, application profiles, and `SIMD` scaling charts.
 - **[bindings/README.md](bindings/README.md)** — Zero-allocation **[Rust](bindings/rust)** (`ocelot` / `ocelot-sys`), **[Go](bindings/go)** (`cgo`), and **[Python](bindings/python)** bindings for `ocelot_stream_*` and `ocelot_sync_*`.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)**, **[code_math.md](code_math.md)** & **[proofs/](proofs/ocelot_bounds/README.md)** — 5-minute overview, [`docs/math/`](docs/math/01-skip-samplers-and-radix-slab.md) chapters, wire/table/kernel mapping, and `34` Lean 4 theorems.
 

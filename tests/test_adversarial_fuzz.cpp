@@ -97,11 +97,28 @@ extern "C" void* calloc(size_t nmemb, size_t size) {
     }
     return __libc_calloc(nmemb, size);
 }
+extern "C" void* __libc_memalign(size_t alignment, size_t size);
 extern "C" void* realloc(void* ptr, size_t size) {
     if (g_forbid_heap_depth > 0) {
         g_hot_heap_violations.fetch_add(1, std::memory_order_relaxed);
     }
     return __libc_realloc(ptr, size);
+}
+extern "C" int posix_memalign(void** memptr, size_t alignment, size_t size) noexcept {
+    if (g_forbid_heap_depth > 0) {
+        g_hot_heap_violations.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (alignment < sizeof(void*) || (alignment & (alignment - 1u)) != 0u) return 22;
+    void* p = __libc_memalign(alignment, size ? size : 1u);
+    if (!p) return 12;
+    *memptr = p;
+    return 0;
+}
+extern "C" void* aligned_alloc(size_t alignment, size_t size) {
+    if (g_forbid_heap_depth > 0) {
+        g_hot_heap_violations.fetch_add(1, std::memory_order_relaxed);
+    }
+    return __libc_memalign(alignment, size ? size : 1u);
 }
 #endif
 
@@ -1043,7 +1060,9 @@ static void run_sync_crafted_adversarial_gate(const std::vector<ocelot_isa_t>& l
                 ocelot_sync_decoder_t* dec = nullptr;
                 FCHECK(ocelot_sync_encoder_init(&cfg, ea, ews, &enc) == OCELOT_OK);
                 FCHECK(ocelot_sync_decoder_init(&cfg, da, dws, &dec) == OCELOT_OK);
-                FCHECK(ocelot_sync_encoder_ingest_batch(enc, rem_k, 3u) == OCELOT_OK);
+                {
+                    HotAllocGuard hot_guard;
+                    FCHECK(ocelot_sync_encoder_ingest_batch(enc, rem_k, 3u) == OCELOT_OK);
                 FCHECK(ocelot_sync_decoder_ingest_local_batch(dec, loc_k, 2u) == OCELOT_OK);
 
                 uint8_t f0[96]{}, f1[96]{};
@@ -1079,11 +1098,147 @@ static void run_sync_crafted_adversarial_gate(const std::vector<ocelot_isa_t>& l
                 size_t rn = 0u, ln = 0u;
                 FCHECK(st == OCELOT_OK);
                 FCHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == 2u && ln == 1u);
+                }
 
                 std::free(eraw);
                 std::free(draw);
             }
         }
+    }
+
+    /* Parallel MT worker-thread zero-allocation check across d=2100 (>= 2048 parallel solve & commit threshold!) */
+    for (ocelot_isa_t isa : live_isas) {
+        ocelot_sync_config_t cfg{};
+        FCHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.isa_override = isa;
+        cfg.key_bytes = 16u;
+        cfg.max_keys = 4096u;
+        cfg.max_diff = 4096u;
+        cfg.mtu_bytes = 1408u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0xA5u ^ i);
+
+        size_t ews = 0u, dws = 0u, emt = 0u, dmt = 0u;
+        FCHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        FCHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        FCHECK(ocelot_sync_encoder_mt_scratch_bytes(&cfg, 4u, &emt) == OCELOT_OK);
+        FCHECK(ocelot_sync_decoder_mt_scratch_bytes(&cfg, 4u, &dmt) == OCELOT_OK);
+
+        void* eraw = std::malloc(ews + 64u);
+        void* draw = std::malloc(dws + 64u);
+        void* emraw = std::malloc(emt + 64u);
+        void* dmraw = std::malloc(dmt + 64u);
+        FCHECK(eraw && draw && emraw && dmraw);
+        uint8_t* ea = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(eraw) + 63u) & ~uintptr_t(63u));
+        uint8_t* da = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(draw) + 63u) & ~uintptr_t(63u));
+        uint8_t* ema = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(emraw) + 63u) & ~uintptr_t(63u));
+        uint8_t* dma = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(dmraw) + 63u) & ~uintptr_t(63u));
+
+        const uint32_t n_sh = 1024u, d_r = 1100u, d_l = 1000u;
+        std::vector<uint8_t> rem_k((n_sh + d_r) * 16u, 0u);
+        std::vector<uint8_t> loc_k((n_sh + d_l) * 16u, 0u);
+        std::vector<uint8_t> out_r(d_r * 16u, 0u);
+        std::vector<uint8_t> out_l(d_l * 16u, 0u);
+        SyncFastRng mrng(0x123456789ABCDEF0ULL);
+        for (uint32_t i = 0u; i < n_sh; ++i) {
+            uint64_t a = (mrng.next_u64() & ~0xFFFFULL) | (0x1000u + i), b = mrng.next_u64();
+            std::memcpy(rem_k.data() + i * 16u, &a, 8u);
+            std::memcpy(rem_k.data() + i * 16u + 8u, &b, 8u);
+            std::memcpy(loc_k.data() + i * 16u, rem_k.data() + i * 16u, 16u);
+        }
+        for (uint32_t i = 0u; i < d_r; ++i) {
+            uint64_t a = (mrng.next_u64() & ~0xFFFFULL) | (0x5000u + i), b = mrng.next_u64();
+            std::memcpy(rem_k.data() + (n_sh + i) * 16u, &a, 8u);
+            std::memcpy(rem_k.data() + (n_sh + i) * 16u + 8u, &b, 8u);
+        }
+        for (uint32_t i = 0u; i < d_l; ++i) {
+            uint64_t a = (mrng.next_u64() & ~0xFFFFULL) | (0x9000u + i), b = mrng.next_u64();
+            std::memcpy(loc_k.data() + (n_sh + i) * 16u, &a, 8u);
+            std::memcpy(loc_k.data() + (n_sh + i) * 16u + 8u, &b, 8u);
+        }
+
+        /* Pre-spawned persistent 4-thread pool that arms HotAllocGuard on every worker thread! */
+        struct GuardedPool {
+            std::thread workers[3];
+            std::atomic<uint64_t> epoch{0};
+            std::atomic<uint32_t> done{0};
+            std::atomic<bool> stop{false};
+            ocelot_task_fn_t fn = nullptr;
+            void* task_ctx = nullptr;
+            uint32_t nt = 1u;
+            GuardedPool() {
+                for (uint32_t w = 0u; w < 3u; ++w) {
+                    workers[w] = std::thread([this, w]() {
+                        uint64_t seen = 0ULL;
+                        while (true) {
+                            uint64_t cur = epoch.load(std::memory_order_acquire);
+                            if (cur == seen) {
+                                if (stop.load(std::memory_order_acquire)) break;
+                                std::this_thread::yield();
+                                continue;
+                            }
+                            seen = cur;
+                            if (stop.load(std::memory_order_acquire)) break;
+                            if (w + 1u < nt) {
+                                HotAllocGuard worker_guard;
+                                fn(task_ctx, w + 1u, nt);
+                            }
+                            done.fetch_add(1u, std::memory_order_release);
+                        }
+                    });
+                }
+            }
+            ~GuardedPool() {
+                stop.store(true, std::memory_order_release);
+                epoch.fetch_add(1ULL, std::memory_order_release);
+                for (auto& t : workers) t.join();
+            }
+            static void dispatch(void* raw, uint32_t num_threads, ocelot_task_fn_t tfn, void* tctx) {
+                auto* self = static_cast<GuardedPool*>(raw);
+                self->fn = tfn;
+                self->task_ctx = tctx;
+                self->nt = num_threads;
+                self->done.store(0u, std::memory_order_relaxed);
+                self->epoch.fetch_add(1ULL, std::memory_order_release);
+                {
+                    HotAllocGuard caller_guard;
+                    tfn(tctx, 0u, num_threads);
+                }
+                while (self->done.load(std::memory_order_acquire) < 3u) {
+                    std::this_thread::yield();
+                }
+            }
+        } pool;
+
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t* dec = nullptr;
+        {
+            HotAllocGuard hot_guard;
+            FCHECK(ocelot_sync_encoder_init(&cfg, ea, ews, &enc) == OCELOT_OK);
+            FCHECK(ocelot_sync_decoder_init(&cfg, da, dws, &dec) == OCELOT_OK);
+            FCHECK(ocelot_sync_encoder_ingest_batch_mt(
+                enc, rem_k.data(), n_sh + d_r, 4u, &GuardedPool::dispatch, &pool, ema, emt) == OCELOT_OK);
+            FCHECK(ocelot_sync_decoder_ingest_local_batch_mt(
+                dec, loc_k.data(), n_sh + d_l, 4u, &GuardedPool::dispatch, &pool, dma, dmt) == OCELOT_OK);
+            uint8_t frame[1408];
+            ocelot_status_t st = OCELOT_NEED_MORE;
+            for (uint32_t f = 0u; f < 64u && st == OCELOT_NEED_MORE; ++f) {
+                size_t fl = 0u;
+                FCHECK(ocelot_sync_encoder_emit_frame(enc, frame, sizeof(frame), &fl) == OCELOT_OK);
+                FCHECK(ocelot_sync_decoder_ingest_frame(dec, frame, fl) == OCELOT_OK);
+                if (f >= 24u) {
+                    st = ocelot_sync_decoder_decode_mt(dec, nullptr, 0u, 4u, &GuardedPool::dispatch, &pool, dma, dmt);
+                }
+            }
+            size_t rn = 0u, ln = 0u;
+            FCHECK(st == OCELOT_OK);
+            FCHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == d_r && ln == d_l);
+            FCHECK(ocelot_sync_decoder_extract_diff(dec, out_r.data(), rn, out_l.data(), ln) == OCELOT_OK);
+        }
+
+        std::free(eraw);
+        std::free(draw);
+        std::free(emraw);
+        std::free(dmraw);
     }
 }
 
@@ -1220,9 +1375,11 @@ static void run_sync_soundness_worker(
 
         ocelot_sync_encoder_t* enc = nullptr;
         ocelot_sync_decoder_t* dec = nullptr;
-        FCHECK(ocelot_sync_encoder_init(&cfg, ea, ews, &enc) == OCELOT_OK);
-        FCHECK(ocelot_sync_decoder_init(&cfg, da, dws, &dec) == OCELOT_OK);
-        FCHECK(ocelot_sync_encoder_ingest_batch(enc, rem_k, n_rem) == OCELOT_OK);
+        {
+            HotAllocGuard hot_guard;
+            FCHECK(ocelot_sync_encoder_init(&cfg, ea, ews, &enc) == OCELOT_OK);
+            FCHECK(ocelot_sync_decoder_init(&cfg, da, dws, &dec) == OCELOT_OK);
+            FCHECK(ocelot_sync_encoder_ingest_batch(enc, rem_k, n_rem) == OCELOT_OK);
         FCHECK(ocelot_sync_decoder_ingest_local_batch(dec, loc_sorted, n_loc) == OCELOT_OK);
 
         ocelot_status_t st = OCELOT_NEED_MORE;
@@ -1282,6 +1439,7 @@ static void run_sync_soundness_worker(
             } else {
                 ++acc.unexpected_valid_reject;
             }
+        }
         }
     }
 
@@ -1353,8 +1511,41 @@ int main(int argc, char** argv) {
         }
     }
 
-    /* Probe all runtime-supported ISAs via public C99 ocelot_active_isa */
+#if defined(OCELOT_FUZZ_ALLOW_NEW_INTERPOSE)
+    /* Positive control (SB-P1-05): verify HotAllocGuard intercepts C++ new[] AND C malloc/calloc/aligned_alloc! */
+    {
+        const uint64_t before_v = g_hot_heap_violations.load(std::memory_order_relaxed);
+        {
+            HotAllocGuard test_guard;
+            volatile char* probe = new char[16];
+            probe[0] = 1;
+            delete[] const_cast<char*>(probe);
+        }
+        const uint64_t after_new = g_hot_heap_violations.load(std::memory_order_relaxed);
+        FCHECK(after_new > before_v);
+#if defined(OCELOT_FUZZ_INTERPOSE_MALLOC)
+        {
+            HotAllocGuard test_guard;
+            void* mp = std::malloc(32u);
+            FCHECK(mp != nullptr);
+            static_cast<volatile uint8_t*>(mp)[0] = 2u;
+            std::free(mp);
+            void* cp = std::calloc(4u, 8u);
+            FCHECK(cp != nullptr);
+            std::free(cp);
+            void* ap = nullptr;
+            FCHECK(posix_memalign(&ap, 64u, 64u) == 0 && ap != nullptr);
+            std::free(ap);
+        }
+        FCHECK(g_hot_heap_violations.load(std::memory_order_relaxed) >= after_new + 3ULL);
+#endif
+        g_hot_heap_violations.store(0ULL, std::memory_order_relaxed);
+    }
+#endif
+
+    /* Probe all runtime-supported ISAs via public C99 ocelot_active_isa (stream) and sync_encoder_workspace_bytes (sync) */
     std::vector<ocelot_isa_t> live_isas;
+    std::vector<ocelot_isa_t> live_sync_isas;
     static constexpr ocelot_isa_t kAllIsas[9] = {
         OCELOT_ISA_SCALAR,
         OCELOT_ISA_SSSE3,
@@ -1371,8 +1562,15 @@ int main(int argc, char** argv) {
         if (ocelot_active_isa(cand, &resolved) == OCELOT_OK && resolved == cand) {
             live_isas.push_back(cand);
         }
+        ocelot_sync_config_t scfg{};
+        (void)ocelot_sync_config_init(&scfg, sizeof(scfg));
+        scfg.isa_override = cand;
+        size_t sews = 0u;
+        if (ocelot_sync_encoder_workspace_bytes(&scfg, &sews) == OCELOT_OK) {
+            live_sync_isas.push_back(cand);
+        }
     }
-    FCHECK(!live_isas.empty());
+    FCHECK(!live_isas.empty() && !live_sync_isas.empty());
 
     const uint32_t total_rand     = 500000u / scale_div;
     const uint32_t total_f2       = 200000u / scale_div;
@@ -1439,7 +1637,7 @@ int main(int argc, char** argv) {
 
     FCHECK(grand_false == 0ULL);
     FCHECK(grand_solved + grand_rejected + grand_false == grand_total);
-    run_sync_adversarial_soundness(live_isas, num_threads, 2000000u / scale_div);
+    run_sync_adversarial_soundness(live_sync_isas, num_threads, 2000000u / scale_div);
     FCHECK(g_hot_heap_violations.load(std::memory_order_relaxed) == 0ULL);
     return 0;
 }

@@ -79,14 +79,14 @@ static inline uint64_t sync_core_mix64(uint64_t x, uint64_t A, uint64_t B) noexc
     return x ^ (x >> 31u);
 }
 
-inline constexpr uint64_t kSyncMixA = 0xBF58476D1CE4E5B9ULL;
-inline constexpr uint64_t kSyncMixB = 0x94D049BB133111EBULL;
-inline constexpr uint64_t kSyncGlobDom[3] = {
+static constexpr uint64_t kSyncMixA = 0xBF58476D1CE4E5B9ULL;
+static constexpr uint64_t kSyncMixB = 0x94D049BB133111EBULL;
+static constexpr uint64_t kSyncGlobDom[3] = {
     0x6A09E667F3BCC908ULL,
     0x3C6EF372FE94F82BULL,
     0xA54FF53A5F1D36F1ULL
 };
-inline constexpr uint64_t kSyncLocDom = 0xBB67AE8584CAA73BULL;
+static constexpr uint64_t kSyncLocDom = 0xBB67AE8584CAA73BULL;
 
 /* Collision-free slot encoding: (g << 18) | (t << 15) | slot */
 static inline uint64_t sync_p2_slot_key(uint32_t g, uint32_t tbl, uint32_t slot) noexcept {

@@ -248,10 +248,12 @@ jobs:
           cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DOCELOT_BUILD_SHARED=OFF -DOCELOT_BUILD_TESTS=OFF -DOCELOT_BUILD_FUZZERS=ON -DOCELOT_WARNINGS_AS_ERRORS=ON -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-fuzz -j
           test "$(ls -1 fuzz/corpus/sync_gold_*.bin | wc -l)" -eq 20
+          test "$(ls -1 fuzz/corpus_sync/ocsy_frame_*.bin | wc -l)" -eq 20
           OCELOT_FUZZ_REQUIRE_GOLD_SEED=1 ./build-fuzz/fuzz_ocelot_wire_and_api fuzz/corpus/sync_gold_*.bin
+          OCELOT_FUZZ_REQUIRE_GOLD_SEED=1 ./build-fuzz/fuzz_ocelot_sync fuzz/corpus_sync/ocsy_frame_*.bin
           mkdir -p "${RUNNER_TEMP}/fuzz-work" "${RUNNER_TEMP}/fuzz-sync-work"
           cp -f fuzz/corpus/* "${RUNNER_TEMP}/fuzz-work/"
-          cp -f fuzz/corpus/* "${RUNNER_TEMP}/fuzz-sync-work/"
+          cp -f fuzz/corpus_sync/* "${RUNNER_TEMP}/fuzz-sync-work/"
           ./build-fuzz/fuzz_ocelot_wire_and_api "${RUNNER_TEMP}/fuzz-work" -max_total_time=10 -max_len=131072 -print_final_stats=1
           ./build-fuzz/fuzz_ocelot_sync "${RUNNER_TEMP}/fuzz-sync-work" -max_total_time=10 -max_len=131072 -print_final_stats=1
 
@@ -277,6 +279,7 @@ jobs:
           RS_OBJS=$(find target/release/build -name 'ocelot_*.o' -print)
           test -n "${RS_OBJS}"
           for o in ${RS_OBJS}; do python3 -B ../../scripts/audit_isa.py --plain-obj "${o}"; done
+          nm -Cu $(find target/release/build -name "*ocelot_dispatch*.o" | head -n 1) | grep "ocelot_get_sync_kernels_ssse3_pure"
       - name: Test Go Bindings (-race, cgocheck2) & Audit Produced Objects
         working-directory: bindings/go
         run: |
@@ -294,6 +297,7 @@ jobs:
           done
           rm -f /tmp/probe_pos.cpp /tmp/probe_neg.cpp /tmp/probe_err.txt
           for o in native/obj/*.o; do python3 -B ../../scripts/audit_isa.py --plain-obj "${o}"; done
+          nm -Cu native/obj/*ocelot_dispatch*.o | grep "ocelot_get_sync_kernels_ssse3_pure"
           go vet ./...
           GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
       - name: Test Python Bindings (Installed & In-Place) & Audit Produced Objects
@@ -306,6 +310,7 @@ jobs:
           PY_OBJS=$(find bindings/python/build -name 'ocelot_*.o' -print)
           test -n "${PY_OBJS}"
           for o in ${PY_OBJS}; do python3 -B scripts/audit_isa.py --plain-obj "${o}"; done
+          nm -Cu $(find bindings/python/build -name "*ocelot_dispatch*.o" | head -n 1) | grep "ocelot_get_sync_kernels_ssse3_pure"
           (cd "${RUNNER_TEMP}" && python3 -B -I "${GITHUB_WORKSPACE}/bindings/python/demo.py")
 
   go-debian12-gcc12:
@@ -333,6 +338,7 @@ jobs:
           done
           rm -f /tmp/probe_pos.cpp /tmp/probe_neg.cpp /tmp/probe_err.txt
           for o in native/obj/*.o; do python3 -B ../../scripts/audit_isa.py --plain-obj "${o}"; done
+          nm -Cu native/obj/*ocelot_dispatch*.o | grep "ocelot_get_sync_kernels_ssse3_pure"
           go vet ./...
           GOEXPERIMENT=cgocheck2 go test -race -count=1 ./...
           go run ./cmd/demo

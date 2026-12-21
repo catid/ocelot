@@ -1,4 +1,4 @@
-# Ocelot Phase-0 Competitor Benchmark Harness (`bench/`)
+# Ocelot Competitor & Rateless Synchronization Benchmark Harness (`bench/`)
 
 Reproducible, native, zero-FFI benchmark harness pinning **9 live 2026 OSS set-reconciliation implementations** by immutable 40-hex Git SHA plus **2 suite-owned C++20 controls** (`fixed_iblt`, `sorted_exchange`).
 
@@ -50,16 +50,15 @@ OCELOT_COMPETITORS_DIR=/tmp/ocelot_competitors \
 3. **`whitewum/self-sizing` `internal/plain` module scope:** Upstream exposes `Plain IBLT` under `internal/plain`; `fetch_and_build_competitors.sh` builds the Go adapter inside an isolated staging copy under `$OCELOT_COMPETITORS_DIR/build/go_self_sizing` using `-mod=vendor`, leaving `$OCELOT_COMPETITORS_DIR/vendor/self_sizing` clean.
 4. **Native field widths:** `minisketch` (`32`/`64`-bit), `bulksketch` (`64`-bit), and `xyz_sketch` (`30`-bit `GF(2^30)`) project wider keys via keyed `SipHash-2-4` with exact reverse-lookup + collision checks over `A union B` and explicitly record `short_id_bits` alongside `key_bytes`.
 
-
 ## Rateless Synchronization Benchmark (`bench/sync/bench_ocelot_sync.cpp`)
 
-Build with `-DOCELOT_BUILD_SYNC_SHOOTOUT=ON` to measure `ocelot_sync_*` (`OCSY` 1.0) across the full difference grid (`d = 0 .. 100,000`), key widths (`8 B`, `16 B`, `32 B`), worker counts (`1 .. 8`), and orientation modes (`stateful_borrowed`, `stateful_owned`, `stateless`):
+Build with `-DOCELOT_BUILD_SYNC_SHOOTOUT=ON` to measure `ocelot_sync_*` (`OCSY` 1.0) across the difference grid (`d = 0 .. 100,000`), key widths (`8 B`, `16 B`, `32 B`), worker counts (`1 .. 8`), and orientation modes (`stateful_borrowed`, `stateful_owned`, `stateless`) using a declared workload-independent capacity (`--max-diff`, default `100000`) and receiver-observable `blind_geom16` retry scheduling:
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOCELOT_BUILD_SYNC_SHOOTOUT=ON
 cmake --build build --target bench_ocelot_sync -j
-./build/bench_ocelot_sync --n 1000000 --key-bytes 8 --threads 8 --output /tmp/ocelot_sync.jsonl
-python3 -B bench/scripts/validate_sync_results.py /tmp/ocelot_sync.jsonl
+./build/bench_ocelot_sync --n 1000000 --max-diff 100000 --key-bytes 8 --threads 8 --output /tmp/ocelot_sync.jsonl
+python3 -B bench/scripts/validate_sync_results.py --self-test /tmp/ocelot_sync.jsonl
 ```
 
-Every `ocelot_sync_v1` JSONL record reports transmitted datagram bytes, consumed payload bytes, final-frame padding bits, and separated memory budgets (`dec_engine_bytes`, `dec_index_bytes`, `enc_workspace_bytes`, `enc_mt_scratch_bytes`, and `dec_mt_scratch_bytes`).
+Every `ocelot_sync_v1` JSONL record reports configured `max_diff`, `schedule_policy`, transmitted datagram bytes, consumed payload bytes, final-frame padding bits, and separated memory budgets (`dec_engine_bytes`, `dec_index_bytes`, `enc_workspace_bytes`, `enc_mt_scratch_bytes`, and `dec_mt_scratch_bytes`).

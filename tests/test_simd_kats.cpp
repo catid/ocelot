@@ -1227,23 +1227,24 @@ static void test_sync_kernels_and_wire_parity(
 
     Rng rng(0x5245494443414E54ULL);
 
-    /* 1. Slots 10, 11, 15: sync_ingest_tile, sync_locator_batch, sync_recover_tile across 8B/16B/32B, G12/G24, stateless/stateful, and tail counts */
+    /* 1. Slots 10, 11, 15: sync_ingest_tile, sync_locator_batch, sync_recover_tile across 8B/16B/32B, decoupled G12/G24 x stateless/stateful, and 0 + all short tails */
     const uint32_t kbs[3] = {8u, 16u, 32u};
-    const uint32_t counts[5] = {1u, 3u, 7u, 17u, 64u};
+    const uint32_t counts[12] = {0u, 1u, 2u, 3u, 4u, 7u, 8u, 15u, 17u, 31u, 63u, 64u};
     for (uint32_t ki = 0u; ki < 3u; ++ki) {
         const uint32_t kb = kbs[ki];
         for (uint32_t g24 = 0u; g24 < 2u; ++g24) {
-            ocelot_sync_config_t cfg{};
-            (void)ocelot_sync_config_init(&cfg, sizeof(cfg));
-            cfg.key_bytes = kb;
-            cfg.max_keys = (g24 != 0u) ? 0u : 256u;
-            cfg.flags = (g24 != 0u) ? OCELOT_SYNC_FLAG_G24 : 0u;
-            cfg.max_diff = 1024u;
-            rng.fill_bytes(cfg.session_id, 16u);
-            ocelot::OcelotSyncPrpCtx prp{};
-            ocelot::sync_prp_init(prp, cfg);
+            for (uint32_t st_mode = 0u; st_mode < 2u; ++st_mode) {
+                ocelot_sync_config_t cfg{};
+                (void)ocelot_sync_config_init(&cfg, sizeof(cfg));
+                cfg.key_bytes = kb;
+                cfg.max_keys = (st_mode != 0u) ? 0u : 256u;
+                cfg.flags = (g24 != 0u) ? OCELOT_SYNC_FLAG_G24 : 0u;
+                cfg.max_diff = 1024u;
+                rng.fill_bytes(cfg.session_id, 16u);
+                ocelot::OcelotSyncPrpCtx prp{};
+                ocelot::sync_prp_init(prp, cfg);
 
-            for (uint32_t ci = 0u; ci < 5u; ++ci) {
+                for (uint32_t ci = 0u; ci < 12u; ++ci) {
                 const uint32_t cnt = counts[ci];
                 alignas(64) uint8_t keys[64 * 32];
                 rng.fill_bytes(keys, static_cast<size_t>(cnt) * kb);
@@ -1293,6 +1294,7 @@ static void test_sync_kernels_and_wire_parity(
                     fail_msg(kt->isa_name, "sync_recover_tile", "bit-exact parity mismatch vs scalar");
                     return;
                 }
+                }
             }
         }
     }
@@ -1341,86 +1343,178 @@ static void test_sync_kernels_and_wire_parity(
         }
     }
 
-    /* 3. Slots 13 & 14: sync_binary_factor + sync_binary_backsub (both Stage-2A local and Stage-2B core modes) */
+    /* 3. Slots 13 & 14: sync_binary_factor + sync_binary_backsub across 1-slab (140x132, narrow & wide RHS) and 2-slab (540x531) consistent systems */
     {
         alignas(64) static uint8_t gm1[45056], gm2[45056];
         alignas(64) static uint8_t gr1[22528], gr2[22528];
-        alignas(64) static uint64_t ow1[1024], ow2[1024], cw1[1024], cw2[1024], ra1[3072], ra2[3072];
-        alignas(64) static uint16_t nz1[3072], nz2[3072];
+        alignas(64) static uint64_t ow1[1024], ow2[1024], cw1[1024], cw2[1024], ra1[4096], ra2[4096];
+        alignas(64) static uint16_t nz1[8192], nz2[8192];
+        alignas(64) static uint64_t m_orig[2u * 600u * 8u], m_ref[2u * 600u * 8u], m_got[2u * 600u * 8u];
+        alignas(64) static ocelot::OcelotSyncRhs256 rhs_orig[600u], rhs_fact[600u], rhs_ref[600u], rhs_got[600u];
+        alignas(64) static ocelot::OcelotSyncRhs256 x_true[600u], v0_ref[600u], v0_got[600u], z0_ref[600u], z0_got[600u];
+        alignas(64) static uint64_t grp_items[600u], ng_ref[1200u], ng_got[1200u], hi_ref[1200u], hi_got[1200u];
+        alignas(64) static uint32_t piv_ref[600u], piv_got[600u];
+        alignas(64) static uint16_t zm_ref[600u], zm_got[600u];
         ocelot::OcelotSyncKernelScratch ks_ref{gm1, gr1, ow1, cw1, ra1, nz1};
         ocelot::OcelotSyncKernelScratch ks_got{gm2, gr2, ow2, cw2, ra2, nz2};
 
-        const uint32_t nrows = 144u, ncols = 132u, slabs = 3u;
-        std::vector<uint64_t> m_ref(slabs * nrows, 0ULL);
-        std::vector<ocelot::OcelotSyncRhs256> rhs_ref(nrows);
-        for (uint32_t r = 0u; r < nrows; ++r) {
-            for (uint32_t s = 0u; s < slabs; ++s) {
-                uint64_t w = rng.next();
-                if (s == 2u) w &= ((1ULL << (ncols - 128u)) - 1ULL);
-                m_ref[static_cast<size_t>(s) * nrows + r] = w;
+        struct M4riCase { uint32_t nrows; uint32_t ncols; uint32_t pv; uint32_t stateless; };
+        const M4riCase mcases[3] = {
+            {120u, 132u,  2u, 0u}, /* 1 slab, narrow 2B RHS, non-trivial nullity >= 12 */
+            {144u, 132u, 26u, 1u}, /* 1 slab, wide 27B RHS, overdetermined consistent */
+            {520u, 531u, 10u, 1u}, /* 2 slabs (531 > 512 cols!), wide 11B RHS, non-trivial nullity >= 11 */
+        };
+
+        for (uint32_t mc = 0u; mc < 3u; ++mc) {
+            const uint32_t nrows     = mcases[mc].nrows;
+            const uint32_t ncols     = mcases[mc].ncols;
+            const uint32_t pv        = mcases[mc].pv;
+            const uint32_t stateless = mcases[mc].stateless;
+            const uint32_t active_b  = pv + stateless;
+            const uint32_t slabs     = (ncols + 511u) >> 9u;
+            const uint32_t stride64  = slabs * 8u;
+            const size_t   m_words   = static_cast<size_t>(slabs) * nrows * 8u;
+
+            for (uint32_t c = 0u; c < ncols; ++c) {
+                memset(x_true[c].b, 0, 32u);
+                rng.fill_bytes(x_true[c].b, pv);
+                if (stateless) x_true[c].b[pv] = static_cast<uint8_t>(rng.next() & 1ULL);
+                /* Non-identity scatter permutation tests grp_items64 index mapping too! */
+                grp_items[c] = static_cast<uint64_t>(ncols - 1u - c);
             }
-            memset(rhs_ref[r].b, 0, 32u);
-            rng.fill_bytes(rhs_ref[r].b, 26u);
-            rhs_ref[r].b[26] = static_cast<uint8_t>(rng.next() & 3ULL);
-        }
-        std::vector<uint64_t> m_got = m_ref;
-        std::vector<ocelot::OcelotSyncRhs256> rhs_got = rhs_ref;
-        uint32_t piv_ref[256]{}, piv_got[256]{};
 
-        ocelot::OcelotSyncBinarySystem sys_ref{m_ref.data(), rhs_ref.data(), piv_ref, nrows, ncols, nrows, 26u, 1u, 0u};
-        ocelot::OcelotSyncBinarySystem sys_got{m_got.data(), rhs_got.data(), piv_got, nrows, ncols, nrows, 26u, 1u, 0u};
-        const uint32_t rnk_ref = ref->sync_binary_factor(&sys_ref, &ks_ref);
-        const uint32_t rnk_got = kt->sync_binary_factor(&sys_got, &ks_got);
-        if (rnk_ref != rnk_got || memcmp(m_ref.data(), m_got.data(), m_ref.size() * sizeof(uint64_t)) != 0 ||
-            memcmp(rhs_ref.data(), rhs_got.data(), rhs_ref.size() * sizeof(ocelot::OcelotSyncRhs256)) != 0 ||
-            memcmp(piv_ref, piv_got, rnk_ref * sizeof(uint32_t)) != 0) {
-            fail_msg(kt->isa_name, "sync_binary_factor", "M4RI slab elimination parity mismatch vs scalar");
-            return;
-        }
+            memset(m_orig, 0, m_words * sizeof(uint64_t));
+            for (uint32_t r = 0u; r < nrows; ++r) {
+                memset(rhs_orig[r].b, 0, 32u);
+                for (uint32_t c = 0u; c < ncols; ++c) {
+                    if ((rng.next() & 3ULL) == 0ULL) {
+                        const uint32_t si = c >> 9u;
+                        const uint32_t wi = (c >> 6u) & 7u;
+                        m_orig[(static_cast<size_t>(si) * nrows + r) * 8u + wi] |= (1ULL << (c & 63u));
+                        for (uint32_t bi = 0u; bi < active_b; ++bi) {
+                            rhs_orig[r].b[bi] ^= x_true[c].b[bi];
+                        }
+                    }
+                }
+            }
 
-        /* Build free_cols */
-        std::vector<uint8_t> is_piv(ncols, 0u);
-        for (uint32_t r = 0u; r < rnk_ref; ++r) is_piv[piv_ref[r]] = 1u;
-        std::vector<uint32_t> free_cols;
-        for (uint32_t c = 0u; c < ncols && free_cols.size() < 16u; ++c) {
-            if (!is_piv[c]) free_cols.push_back(c);
-        }
-        const uint32_t nullity = static_cast<uint32_t>(free_cols.size());
-        std::vector<uint64_t> items(ncols);
-        for (uint32_t c = 0u; c < ncols; ++c) items[c] = c;
+            memcpy(m_ref, m_orig, m_words * sizeof(uint64_t));
+            memcpy(m_got, m_orig, m_words * sizeof(uint64_t));
+            memcpy(rhs_ref, rhs_orig, static_cast<size_t>(nrows) * sizeof(ocelot::OcelotSyncRhs256));
+            memcpy(rhs_got, rhs_orig, static_cast<size_t>(nrows) * sizeof(ocelot::OcelotSyncRhs256));
+            memset(piv_ref, 0, static_cast<size_t>(ncols) * sizeof(uint32_t));
+            memset(piv_got, 0, static_cast<size_t>(ncols) * sizeof(uint32_t));
 
-        /* Local backsub (is_core = 0) */
-        std::vector<ocelot::OcelotSyncRhs256> v0_ref(ncols), v0_got(ncols);
-        std::vector<uint64_t> ng_ref(ncols * 2u, 0ULL), ng_got(ncols * 2u, 0ULL);
-        ocelot::OcelotSyncBinarySolution sol_l_ref{items.data(), free_cols.data(), v0_ref.data(), ng_ref.data(), nullptr, nullptr, nullity, 0u};
-        ocelot::OcelotSyncBinarySolution sol_l_got{items.data(), free_cols.data(), v0_got.data(), ng_got.data(), nullptr, nullptr, nullity, 0u};
-        ref->sync_binary_backsub(&sys_ref, &sol_l_ref, &ks_ref);
-        kt->sync_binary_backsub(&sys_got, &sol_l_got, &ks_got);
-        if (memcmp(v0_ref.data(), v0_got.data(), ncols * sizeof(ocelot::OcelotSyncRhs256)) != 0 ||
-            memcmp(ng_ref.data(), ng_got.data(), ng_ref.size() * sizeof(uint64_t)) != 0) {
-            fail_msg(kt->isa_name, "sync_binary_backsub(local)", "Stage-2A backsub parity mismatch vs scalar");
-            return;
-        }
+            ocelot::OcelotSyncBinarySystem sys_ref{m_ref, rhs_ref, piv_ref, nrows, ncols, stride64, pv, stateless, 0u};
+            ocelot::OcelotSyncBinarySystem sys_got{m_got, rhs_got, piv_got, nrows, ncols, stride64, pv, stateless, 0u};
+            const uint32_t ok_ref = ref->sync_binary_factor(&sys_ref, &ks_ref);
+            const uint32_t ok_got = kt->sync_binary_factor(&sys_got, &ks_got);
+            if (ok_ref != 1u || ok_got != 1u || sys_ref.rank == 0u || sys_ref.rank != sys_got.rank ||
+                memcmp(m_ref, m_got, m_words * sizeof(uint64_t)) != 0 ||
+                memcmp(rhs_ref, rhs_got, static_cast<size_t>(nrows) * sizeof(ocelot::OcelotSyncRhs256)) != 0 ||
+                memcmp(piv_ref, piv_got, sys_ref.rank * sizeof(uint32_t)) != 0) {
+                fail_msg(kt->isa_name, "sync_binary_factor", "M4RI 512b-slab elimination failed or differed vs scalar");
+                return;
+            }
 
-        /* Core backsub (is_core = 1) */
-        std::vector<ocelot::OcelotSyncRhs256> z0_ref(ncols), z0_got(ncols);
-        std::vector<uint16_t> zm_ref(ncols, 0u), zm_got(ncols, 0u);
-        ocelot::OcelotSyncBinarySolution sol_c_ref{nullptr, free_cols.data(), z0_ref.data(), nullptr, nullptr, zm_ref.data(), nullity, 1u};
-        ocelot::OcelotSyncBinarySolution sol_c_got{nullptr, free_cols.data(), z0_got.data(), nullptr, nullptr, zm_got.data(), nullity, 1u};
-        ref->sync_binary_backsub(&sys_ref, &sol_c_ref, &ks_ref);
-        kt->sync_binary_backsub(&sys_got, &sol_c_got, &ks_got);
-        if (memcmp(z0_ref.data(), z0_got.data(), ncols * sizeof(ocelot::OcelotSyncRhs256)) != 0 ||
-            memcmp(zm_ref.data(), zm_got.data(), ncols * sizeof(uint16_t)) != 0) {
-            fail_msg(kt->isa_name, "sync_binary_backsub(core)", "Stage-2B backsub parity mismatch vs scalar");
-            return;
+            memcpy(rhs_fact, rhs_ref, static_cast<size_t>(nrows) * sizeof(ocelot::OcelotSyncRhs256));
+            std::vector<uint8_t> is_piv(ncols, 0u);
+            for (uint32_t r = 0u; r < sys_ref.rank; ++r) is_piv[piv_ref[r]] = 1u;
+            std::vector<uint32_t> free_cols;
+            for (uint32_t c = 0u; c < ncols; ++c) {
+                if (!is_piv[c]) free_cols.push_back(c);
+            }
+            const uint32_t loc_nullity = static_cast<uint32_t>(free_cols.size());
+            if (loc_nullity > 256u) {
+                fail_msg(kt->isa_name, "sync_binary_factor", "unexpected fixture nullity > 256");
+                return;
+            }
+
+            /* Local backsub (is_core = 0) + algebraic verification A_orig * (v0 + N * x_free) == rhs_orig */
+            memset(v0_ref, 0, static_cast<size_t>(ncols) * sizeof(ocelot::OcelotSyncRhs256));
+            memset(v0_got, 0, static_cast<size_t>(ncols) * sizeof(ocelot::OcelotSyncRhs256));
+            memset(ng_ref, 0, static_cast<size_t>(ncols) * 2u * sizeof(uint64_t));
+            memset(ng_got, 0, static_cast<size_t>(ncols) * 2u * sizeof(uint64_t));
+            memset(hi_ref, 0, static_cast<size_t>(ncols) * 2u * sizeof(uint64_t));
+            memset(hi_got, 0, static_cast<size_t>(ncols) * 2u * sizeof(uint64_t));
+            ocelot::OcelotSyncBinarySolution sol_l_ref{
+                grp_items, free_cols.data(), v0_ref, ng_ref,
+                (loc_nullity > 128u) ? hi_ref : nullptr, nullptr, loc_nullity, 0u};
+            ocelot::OcelotSyncBinarySolution sol_l_got{
+                grp_items, free_cols.data(), v0_got, ng_got,
+                (loc_nullity > 128u) ? hi_got : nullptr, nullptr, loc_nullity, 0u};
+            ref->sync_binary_backsub(&sys_ref, &sol_l_ref, &ks_ref);
+            kt->sync_binary_backsub(&sys_got, &sol_l_got, &ks_got);
+            for (uint32_t c = 0u; c < ncols; ++c) {
+                if (memcmp(v0_ref[c].b, v0_got[c].b, active_b) != 0) {
+                    fail_msg(kt->isa_name, "sync_binary_backsub(local v0)", "local backsub v0 mismatch vs scalar");
+                    return;
+                }
+            }
+            if (memcmp(ng_ref, ng_got, static_cast<size_t>(ncols) * 2u * sizeof(uint64_t)) != 0 ||
+                memcmp(hi_ref, hi_got, static_cast<size_t>(ncols) * 2u * sizeof(uint64_t)) != 0) {
+                fail_msg(kt->isa_name, "sync_binary_backsub(local ng)", "local backsub nullspace basis mismatch vs scalar");
+                return;
+            }
+
+            /* Reconstruct x_rec = v0[item_idx] ^ sum_{k < loc_nullity} ng[c][k] * x_true[free_cols[k]] and verify == x_true[c]! */
+            for (uint32_t c = 0u; c < ncols; ++c) {
+                const uint32_t item_idx = static_cast<uint32_t>(grp_items[c]);
+                uint8_t rec[32]{};
+                memcpy(rec, v0_got[item_idx].b, active_b);
+                for (uint32_t k = 0u; k < loc_nullity; ++k) {
+                    uint64_t bit = 0ULL;
+                    if (k < 128u) bit = (ng_got[item_idx * 2u + (k >> 6u)] >> (k & 63u)) & 1ULL;
+                    else          bit = (hi_got[c * 2u + ((k - 128u) >> 6u)] >> ((k - 128u) & 63u)) & 1ULL;
+                    if (bit != 0ULL) {
+                        for (uint32_t bi = 0u; bi < active_b; ++bi) rec[bi] ^= x_true[free_cols[k]].b[bi];
+                    }
+                }
+                if (memcmp(rec, x_true[c].b, active_b) != 0) {
+                    fail_msg(kt->isa_name, "sync_binary_backsub(local solve)", "recovered vector violated ground-truth linear system");
+                    return;
+                }
+            }
+
+            /* Core backsub (is_core = 1, nullity <= 16 for 16-bit zmask; restore post-factorization sys.rhs first!) */
+            if (loc_nullity <= 16u) {
+                memcpy(rhs_ref, rhs_fact, static_cast<size_t>(nrows) * sizeof(ocelot::OcelotSyncRhs256));
+                memcpy(rhs_got, rhs_fact, static_cast<size_t>(nrows) * sizeof(ocelot::OcelotSyncRhs256));
+                memset(z0_ref, 0, static_cast<size_t>(ncols) * sizeof(ocelot::OcelotSyncRhs256));
+                memset(z0_got, 0, static_cast<size_t>(ncols) * sizeof(ocelot::OcelotSyncRhs256));
+                memset(zm_ref, 0, static_cast<size_t>(ncols) * sizeof(uint16_t));
+                memset(zm_got, 0, static_cast<size_t>(ncols) * sizeof(uint16_t));
+                ocelot::OcelotSyncBinarySolution sol_c_ref{nullptr, free_cols.data(), z0_ref, nullptr, nullptr, zm_ref, loc_nullity, 1u};
+                ocelot::OcelotSyncBinarySolution sol_c_got{nullptr, free_cols.data(), z0_got, nullptr, nullptr, zm_got, loc_nullity, 1u};
+                ref->sync_binary_backsub(&sys_ref, &sol_c_ref, &ks_ref);
+                kt->sync_binary_backsub(&sys_got, &sol_c_got, &ks_got);
+                for (uint32_t c = 0u; c < ncols; ++c) {
+                    if (memcmp(z0_ref[c].b, z0_got[c].b, active_b) != 0 || zm_ref[c] != zm_got[c]) {
+                        fail_msg(kt->isa_name, "sync_binary_backsub(core)", "global core backsub parity mismatch vs scalar");
+                        return;
+                    }
+                    uint8_t rec[32]{};
+                    memcpy(rec, z0_got[c].b, active_b);
+                    for (uint32_t k = 0u; k < loc_nullity; ++k) {
+                        if (((zm_got[c] >> k) & 1u) != 0u) {
+                            for (uint32_t bi = 0u; bi < active_b; ++bi) rec[bi] ^= x_true[free_cols[k]].b[bi];
+                        }
+                    }
+                    if (memcmp(rec, x_true[c].b, active_b) != 0) {
+                        fail_msg(kt->isa_name, "sync_binary_backsub(core solve)", "global core recovered vector mismatch");
+                        return;
+                    }
+                }
+            }
         }
     }
 
-    /* 4. End-to-end wire bit-identity & cross-ISA reconciliation (SCALAR <-> kt->isa_id) */
+    /* 4. End-to-end wire bit-identity & cross-ISA reconciliation across 3 widths x 3 membership modes x G12/G24 */
     for (uint32_t ki = 0u; ki < 3u; ++ki) {
         const uint32_t kb = kbs[ki];
-        for (uint32_t stateless = 0u; stateless < 2u; ++stateless) {
-            const uint32_t n_sh = 64u, d_r = 22u, d_l = 17u;
+        for (uint32_t mode = 0u; mode < 3u; ++mode) {
+            for (uint32_t g24 = 0u; g24 < 2u; ++g24) {
+                const uint32_t n_sh = 64u, d_r = 22u, d_l = 17u;
             const uint32_t n_rem = n_sh + d_r, n_loc = n_sh + d_l;
             std::vector<uint8_t> rem_k(static_cast<size_t>(n_rem) * kb);
             std::vector<uint8_t> loc_k(static_cast<size_t>(n_loc) * kb);
@@ -1441,16 +1535,23 @@ static void test_sync_kernels_and_wire_parity(
                 const uint16_t tag = static_cast<uint16_t>(0x8000u + i);
                 memcpy(loc_k.data() + static_cast<size_t>(n_sh + i) * kb, &tag, 2u);
             }
+            std::vector<uint8_t> exp_rem(rem_k.data() + static_cast<size_t>(n_sh) * kb,
+                                         rem_k.data() + static_cast<size_t>(n_rem) * kb);
+            std::vector<uint8_t> exp_loc(loc_k.data() + static_cast<size_t>(n_sh) * kb,
+                                         loc_k.data() + static_cast<size_t>(n_loc) * kb);
+            sort_raw_keys_in_place(exp_rem.data(), d_r, kb);
+            sort_raw_keys_in_place(exp_loc.data(), d_l, kb);
             sort_raw_keys_in_place(loc_k.data(), n_loc, kb);
 
             ocelot_sync_config_t cfg_sc{}, cfg_hw{};
             (void)ocelot_sync_config_init(&cfg_sc, sizeof(cfg_sc));
             cfg_sc.isa_override = OCELOT_ISA_SCALAR;
             cfg_sc.key_bytes = kb;
-            cfg_sc.max_keys = stateless ? 0u : (n_loc + 32u);
+            cfg_sc.max_keys = (mode == 2u) ? 0u : (n_loc + 32u);
             cfg_sc.max_diff = 128u;
             cfg_sc.mtu_bytes = 512u;
-            cfg_sc.flags = (ki == 1u) ? OCELOT_SYNC_FLAG_G24 : 0u;
+            cfg_sc.flags = (g24 ? OCELOT_SYNC_FLAG_G24 : 0u) |
+                           ((mode == 1u) ? OCELOT_SYNC_FLAG_BORROW_SORTED : 0u);
             rng.fill_bytes(cfg_sc.session_id, 16u);
             cfg_hw = cfg_sc;
             cfg_hw.isa_override = kt->isa_id;
@@ -1487,16 +1588,24 @@ static void test_sync_kernels_and_wire_parity(
                 }
                 if (kat_fnv1a64(f_sc, len_sc) != kat_fnv1a64(f_hw, len_hw)) { fail_msg(kt->isa_name, "kat_fnv1a64", "hash mismatch"); free(ea_sc_raw); free(ea_hw_raw); free(da_hw_raw); return; }
                 (void)ocelot_sync_decoder_ingest_frame(dec_hw, f_sc, len_sc);
-                st = ocelot_sync_decoder_decode(dec_hw, nullptr, 0u);
+                st = ocelot_sync_decoder_decode(
+                    dec_hw,
+                    (mode == 1u) ? loc_k.data() : nullptr,
+                    (mode == 1u) ? n_loc : 0u);
             }
             size_t rn = 0u, ln = 0u;
+            std::vector<uint8_t> got_rem(static_cast<size_t>(d_r) * kb, 0u);
+            std::vector<uint8_t> got_loc(static_cast<size_t>(d_l) * kb, 0u);
             if (st != OCELOT_OK || ocelot_sync_decoder_diff_counts(dec_hw, &rn, &ln) != OCELOT_OK ||
-                rn != d_r || ln != d_l) {
-                fail_msg(kt->isa_name, "sync_cross_isa_decode", "SCALAR -> HW decode failed");
+                rn != d_r || ln != d_l ||
+                ocelot_sync_decoder_extract_diff(dec_hw, got_rem.data(), rn, got_loc.data(), ln) != OCELOT_OK ||
+                got_rem != exp_rem || got_loc != exp_loc) {
+                fail_msg(kt->isa_name, "sync_cross_isa_decode", "SCALAR -> HW decode or extracted key bytes mismatched");
                 free(ea_sc_raw); free(ea_hw_raw); free(da_hw_raw);
                 return;
             }
             free(ea_sc_raw); free(ea_hw_raw); free(da_hw_raw);
+            }
         }
     }
 }
@@ -1552,11 +1661,20 @@ int main() {
                 test_gf64_parity(scalar, scalar);
             }
         }
+        if (kt && kt != kt_sync) {
+            /* Exercise SSSE3+PCLMUL sync slots directly in addition to Pure-SSSE3 kt_sync! (SB-P1-04) */
+            test_sync_kernels_and_wire_parity(scalar, kt);
+        }
         if (kt_sync) {
-            if (st_sync != OCELOT_OK || !kt_sync->sync_ingest_tile || !kt_sync->sync_locator_batch ||
+            if (st_sync != OCELOT_OK ||
+                !kt_sync->prf_eval_batch || !kt_sync->splitmix64_step_batch || !kt_sync->gf64_mul_batch ||
+                !kt_sync->gf64_cube_batch || !kt_sync->gf64_artin_schreier_batch ||
+                !kt_sync->gf64_pinsketch_accum_d32 || !kt_sync->gf64_mul_scalar_xor_batch ||
+                !kt_sync->cells_combine_homomorphic || !kt_sync->ingest_q24_stream ||
+                !kt_sync->sync_ingest_tile || !kt_sync->sync_locator_batch ||
                 !kt_sync->sync_bch3_batch || !kt_sync->sync_binary_factor ||
                 !kt_sync->sync_binary_backsub || !kt_sync->sync_recover_tile) {
-                fail_msg(kt_sync->isa_name, "sync_vtable", "null sync slot");
+                fail_msg(kt_sync->isa_name, "sync_vtable", "null slot in resolved sync table");
                 continue;
             }
             test_sync_kernels_and_wire_parity(scalar, kt_sync);

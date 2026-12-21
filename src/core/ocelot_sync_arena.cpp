@@ -154,7 +154,7 @@ static void bind_sketch_f_overlay(SyncSketch& sk, uint8_t* split_base, uint8_t* 
     sk.p2_dirty         = reinterpret_cast<uint64_t*>(f_sl + static_cast<size_t>(kSyncP2TotalSlots) * p.ps);
     sk.worker0_scratch  = w0;
 
-    /* Zero Phase-1 sketch buffers (`p1_leaves`, `p2_slots`, `p2_cnt4`, `p2_dirty`, `accum`) */
+    /* Zero accumulators, active Plane-1 leaves, and the lazy Plane-2 dirty bitmap (`p2_slots`/`p2_cnt4` initialize on first touch) */
     memset(&sk.accum, 0, sizeof(sk.accum));
     sk.accum.subtract_vtc = sk.is_decoder ? 1u : 0u;
     sk.accum.stateless    = p.s;
@@ -424,6 +424,7 @@ struct SyncParLaunchCtx {
     uint32_t         claim_mask;
     uint32_t         done_mask;
     uint32_t         bad_call;
+    uint32_t         worker_status[OCELOT_SYNC_MAX_THREADS];
 };
 
 extern "C" void ocelot_sync_par_trampoline_c(void* raw_ctx, uint32_t worker_idx, uint32_t thread_count);
@@ -437,10 +438,14 @@ extern "C" void ocelot_sync_par_trampoline_c(void* raw_ctx, uint32_t worker_idx,
     const uint32_t prev = __atomic_fetch_or(&ctx->claim_mask, bit, __ATOMIC_ACQ_REL);
     if ((prev & bit) != 0u) {
         /* Duplicate worker index claim: reject before touching worker scratch! */
+        __atomic_store_n(&ctx->worker_status[worker_idx], 2u, __ATOMIC_RELEASE);
         __atomic_store_n(&ctx->bad_call, 1u, __ATOMIC_RELEASE);
         return;
     }
     ctx->body_fn(ctx->body_ctx, worker_idx, ctx->num_workers);
+    uint32_t exp_zero = 0u;
+    (void)__atomic_compare_exchange_n(
+        &ctx->worker_status[worker_idx], &exp_zero, 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     __atomic_fetch_or(&ctx->done_mask, bit, __ATOMIC_RELEASE);
 }
 
@@ -478,6 +483,11 @@ ocelot_status_t sync_run_parallel(
     const uint32_t done     = __atomic_load_n(&lctx.done_mask, __ATOMIC_ACQUIRE);
     if (bad != 0u || claimed != exp_mask || done != exp_mask) {
         return OCELOT_BAD_STATE;
+    }
+    for (uint32_t w = 0u; w < num_threads; ++w) {
+        if (__atomic_load_n(&lctx.worker_status[w], __ATOMIC_ACQUIRE) != 1u) {
+            return OCELOT_BAD_STATE;
+        }
     }
     return OCELOT_OK;
 }

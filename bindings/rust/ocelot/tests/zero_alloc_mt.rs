@@ -361,11 +361,11 @@ fn subcase_decoder_and_sync_131k_parallel_zero_alloc_and_boundaries() {
 
     assert_eq!(
         sync_enc.ingest_batch_mt(one_key, 0).unwrap_err().code(),
-        ocelot_sys::OCELOT_INVALID_SIZE
+        ocelot_sys::OCELOT_INVALID_INPUT
     );
     assert_eq!(
         sync_enc.ingest_batch_mt(one_key, 9).unwrap_err().code(),
-        ocelot_sys::OCELOT_INVALID_SIZE
+        ocelot_sys::OCELOT_INVALID_INPUT
     );
     assert_eq!(
         sync_enc

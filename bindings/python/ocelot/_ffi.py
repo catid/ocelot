@@ -51,10 +51,17 @@ OCELOT_STREAM_SCHED_HARMONIC = 0x30
 
 # One-way rateless sync (`OCSY` 1.0) constants
 OCELOT_SYNC_WIRE_MAGIC = 0x5953434F
+OCELOT_SYNC_WIRE_MAJOR = 1
+OCELOT_SYNC_WIRE_MINOR = 0
 OCELOT_SYNC_WIRE_HEADER_BYTES = 16
-OCELOT_SYNC_DEFAULT_MTU_BYTES = 1408
-OCELOT_SYNC_MIN_MTU_BYTES = 96
-OCELOT_SYNC_MAX_MTU_BYTES = 8192
+OCELOT_SYNC_VTC_BYTES = 16
+OCELOT_SYNC_MAX_DIFF = 100000
+OCELOT_SYNC_DEFAULT_MTU = 1408
+OCELOT_SYNC_MIN_MTU = 96
+OCELOT_SYNC_MAX_MTU = 8192
+OCELOT_SYNC_DEFAULT_MTU_BYTES = OCELOT_SYNC_DEFAULT_MTU
+OCELOT_SYNC_MIN_MTU_BYTES = OCELOT_SYNC_MIN_MTU
+OCELOT_SYNC_MAX_MTU_BYTES = OCELOT_SYNC_MAX_MTU
 OCELOT_SYNC_MAX_THREADS = 8
 
 OCELOT_SYNC_PROFILE_GOLD = 1
@@ -100,6 +107,17 @@ class OcelotStreamWireHeaderC(ctypes.Structure):
     ]
 
 
+class OcelotStreamWireContHeaderC(ctypes.Structure):
+    _fields_ = [
+        ("magic", ctypes.c_uint32),
+        ("profile", ctypes.c_uint8),
+        ("flags", ctypes.c_uint8),
+        ("cell_count", ctypes.c_uint16),
+        ("session_tag32", ctypes.c_uint32),
+        ("cell_start", ctypes.c_uint32),
+    ]
+
+
 class OcelotSyncConfigC(ctypes.Structure):
     _fields_ = [
         ("struct_bytes", ctypes.c_uint32),
@@ -135,6 +153,8 @@ if ctypes.sizeof(OcelotStreamConfigC) != 128:
     raise RuntimeError(f"OcelotStreamConfigC size mismatch: {ctypes.sizeof(OcelotStreamConfigC)} != 128")
 if ctypes.sizeof(OcelotStreamWireHeaderC) != 48:
     raise RuntimeError(f"OcelotStreamWireHeaderC size mismatch: {ctypes.sizeof(OcelotStreamWireHeaderC)} != 48")
+if ctypes.sizeof(OcelotStreamWireContHeaderC) != 16:
+    raise RuntimeError(f"OcelotStreamWireContHeaderC size mismatch: {ctypes.sizeof(OcelotStreamWireContHeaderC)} != 16")
 if ctypes.sizeof(OcelotSyncConfigC) != 128:
     raise RuntimeError(f"OcelotSyncConfigC size mismatch: {ctypes.sizeof(OcelotSyncConfigC)} != 128")
 if OcelotSyncConfigC.session_id.offset != 40:
@@ -145,7 +165,7 @@ if OcelotSyncWireHeaderC.bit_len.offset != 14:
     raise RuntimeError(f"OcelotSyncWireHeaderC.bit_len offset mismatch: {OcelotSyncWireHeaderC.bit_len.offset} != 14")
 
 WORKER_FN_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32)
-THREAD_FN_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, WORKER_FN_TYPE, ctypes.c_void_p, ctypes.c_uint32)
+THREAD_FN_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, WORKER_FN_TYPE, ctypes.c_void_p)
 NULL_THREAD_FN = THREAD_FN_TYPE(0)
 
 EXPORTS_61 = (

@@ -68,15 +68,28 @@ int main() {
         CHECK(g_seen == 6133u && g_seen + l_seen == 100640u);
     }
 
-    /* 2. Transition neighborhoods (d = 1000, 1500, 2048, 2186, 2400, 4096) across 8B/16B/32B and all 3 modes
+    /* 2. Full Cartesian product (3 widths x 3 membership modes x G12/G24 = 18 configs) PLUS transition neighborhoods up to d = 4,096
      *    (including Group-127 root synthesis when b >= 2175!) */
     {
-        const uint32_t d_cases[6] = {100u, 1000u, 1500u, 2048u, 2186u, 2400u};
+        struct GroupedCase { uint32_t d; uint32_t kb; uint32_t mode; uint32_t g24; };
+        std::vector<GroupedCase> gcases;
         const uint32_t kbs[3] = {8u, 16u, 32u};
-        for (uint32_t ci = 0u; ci < 6u; ++ci) {
-            const uint32_t d = d_cases[ci];
-            const uint32_t kb = kbs[ci % 3u];
-            const uint32_t mode = ci % 3u; /* 0=owned, 1=borrowed, 2=stateless */
+        for (uint32_t ki = 0u; ki < 3u; ++ki) {
+            for (uint32_t mode = 0u; mode < 3u; ++mode) {
+                for (uint32_t g24 = 0u; g24 < 2u; ++g24) {
+                    gcases.push_back({100u + (ki * 6u + mode * 2u + g24) * 19u, kbs[ki], mode, g24});
+                }
+            }
+        }
+        const uint32_t d_trans[6] = {1000u, 1500u, 2048u, 2186u, 2400u, 4096u};
+        for (uint32_t ti = 0u; ti < 6u; ++ti) {
+            gcases.push_back({d_trans[ti], kbs[ti % 3u], (ti * 2u + 1u) % 3u, ti & 1u});
+        }
+        for (size_t ci = 0u; ci < gcases.size(); ++ci) {
+            const uint32_t d = gcases[ci].d;
+            const uint32_t kb = gcases[ci].kb;
+            const uint32_t mode = gcases[ci].mode; /* 0=owned, 1=borrowed, 2=stateless */
+            const uint32_t g24 = gcases[ci].g24;
             const uint32_t n_sh = 512u;
             const uint32_t d_r = (d * 3u) / 5u;
             const uint32_t d_l = d - d_r;
@@ -129,7 +142,8 @@ int main() {
             cfg.max_keys = (mode == 2u) ? 0u : (std::max(n_rem, n_loc) + 64u);
             cfg.max_diff = d + 128u;
             cfg.mtu_bytes = 1408u;
-            cfg.flags = (mode == 1u) ? OCELOT_SYNC_FLAG_BORROW_SORTED : 0u;
+            cfg.flags = ((mode == 1u) ? OCELOT_SYNC_FLAG_BORROW_SORTED : 0u) |
+                        (g24 ? OCELOT_SYNC_FLAG_G24 : 0u);
             for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x60u + ci * 7u + i);
 
             size_t ews = 0u, dws = 0u;
@@ -215,6 +229,97 @@ int main() {
         CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) != OCELOT_OK && rn == 77u && ln == 88u);
     }
 
-    std::puts("PASS: test_sync_grouped (b=0..100640 bijection, Group-127 synthesis, 8B/16B/32B modes & locator-collision guard)");
+    /* 4. SA-P0-03: Crafted single-group skew (280 keys in Group 0 -> local nullity > 256):
+     *    - Early frames (m_0 < 24) MUST allow progressive retry (`OCELOT_NEED_MORE`) and solve (`OCELOT_OK`) once local rows arrive!
+     *    - Terminal stream exhaustion while local nullity remains > 256 MUST report `OCELOT_CAPACITY` (NOT `OCELOT_EXHAUSTED`) identically across 1T and 8T! */
+    {
+        ocelot_sync_config_t cfg{};
+        CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.key_bytes = 8u;
+        cfg.max_keys = 0u;
+        cfg.max_diff = 512u;
+        cfg.mtu_bytes = 1408u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0xE0u + i);
+
+        OcelotSyncPrpCtx prp{};
+        sync_prp_init(prp, cfg);
+        const OcelotKernelTable* kt = ocelot_get_kernels_scalar();
+
+        /* Find 280 distinct 8-byte keys whose whitened locators all hash to Plane-2 Group 0 (`(p2h & 127) == 0`) */
+        std::vector<uint64_t> grp0_keys;
+        grp0_keys.reserve(280u);
+        alignas(64) OcelotSyncIngestTile tile{};
+        alignas(64) OcelotSyncAccumulators acc{};
+        for (uint64_t cand = 1ULL; grp0_keys.size() < 280u; ++cand) {
+            uint64_t k = sync_core_splitmix64(0x77700000ULL + cand);
+            kt->sync_ingest_tile(&prp, reinterpret_cast<const uint8_t*>(&k), 1u, &tile, &acc);
+            if ((tile.p2h[0] & kSyncP2GroupMask) == 0u) {
+                grp0_keys.push_back(k);
+            }
+        }
+
+        size_t ews = 0u, dws = 0u, dmt = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_mt_scratch_bytes(&cfg, 8u, &dmt) == OCELOT_OK);
+        AlignedBuf ea(ews), da1(dws), da8(dws), sc8(dmt);
+
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t *dec1 = nullptr, *dec8 = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da1.ptr, dws, &dec1) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da8.ptr, dws, &dec8) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_ingest_batch(enc, grp0_keys.data(), grp0_keys.size()) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec1, nullptr, 0u) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec8, nullptr, 0u) == OCELOT_OK);
+
+        auto inline_pool8 = [](void* /*ctx*/, uint32_t nt, ocelot_task_fn_t fn, void* tctx) {
+            for (uint32_t t = 0u; t < nt; ++t) fn(tctx, t, nt);
+        };
+
+        /* Collect frames until Plane-1 locates all 280 items while Group 0 still has < 24 local rows (nullity > 256) */
+        std::vector<std::vector<uint8_t>> frames;
+        uint8_t fbuf[1408];
+        bool saw_retryable_nullity = false;
+        uint32_t first_p1_frame_idx = 0u;
+        for (uint32_t f = 0u; f < 512u; ++f) {
+            size_t flen = 0u;
+            const ocelot_status_t est = ocelot_sync_encoder_emit_frame(enc, fbuf, sizeof(fbuf), &flen);
+            if (est == OCELOT_EXHAUSTED) break;
+            CHECK(est == OCELOT_OK);
+            frames.emplace_back(fbuf, fbuf + flen);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec1, fbuf, flen) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec8, fbuf, flen) == OCELOT_OK);
+            const ocelot_status_t st1 = ocelot_sync_decoder_decode(dec1, nullptr, 0u);
+            const ocelot_status_t st8 = ocelot_sync_decoder_decode_mt(dec8, nullptr, 0u, 8u, inline_pool8, nullptr, sc8.ptr, dmt);
+            CHECK(st1 == st8);
+            if (!saw_retryable_nullity && reinterpret_cast<SyncDecoder*>(dec1)->last_fail_nullity_cap != 0u) {
+                CHECK(st1 == OCELOT_NEED_MORE);
+                saw_retryable_nullity = true;
+                first_p1_frame_idx = f;
+            }
+            if (st1 == OCELOT_OK || st1 == OCELOT_CAPACITY) break;
+        }
+        CHECK(saw_retryable_nullity);
+
+        /* Terminal exhaustion check: when stream_exhausted is reached at that under-ranked Group-0 state,
+         * BOTH 1T and 8T MUST deterministically return OCELOT_CAPACITY (never OCELOT_EXHAUSTED)! */
+        CHECK(ocelot_sync_decoder_reset(dec1, &cfg) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_reset(dec8, &cfg) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec1, nullptr, 0u) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec8, nullptr, 0u) == OCELOT_OK);
+        for (uint32_t f = 0u; f <= first_p1_frame_idx; ++f) {
+            CHECK(ocelot_sync_decoder_ingest_frame(dec1, frames[f].data(), frames[f].size()) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec8, frames[f].data(), frames[f].size()) == OCELOT_OK);
+        }
+        reinterpret_cast<SyncDecoder*>(dec1)->max_stream_bits = reinterpret_cast<SyncDecoder*>(dec1)->rx_bits_total;
+        reinterpret_cast<SyncDecoder*>(dec8)->max_stream_bits = reinterpret_cast<SyncDecoder*>(dec8)->rx_bits_total;
+        /* Also bump d_items >= 512 threshold check by verifying multi-worker status reduction directly */
+        const ocelot_status_t cap1 = ocelot_sync_decoder_decode(dec1, nullptr, 0u);
+        const ocelot_status_t cap8 = ocelot_sync_decoder_decode_mt(dec8, nullptr, 0u, 8u, inline_pool8, nullptr, sc8.ptr, dmt);
+        CHECK(cap1 == OCELOT_CAPACITY && cap8 == OCELOT_CAPACITY);
+    }
+
+    std::puts("PASS: test_sync_grouped (b=0..100640 bijection, 3x3x2 + d=4096 modes, SA-P0-03 nullity capacity & locator-collision guard)");
     return 0;
 }

@@ -1,4 +1,4 @@
-// Package ocelot provides safe, idiomatic Go bindings for catid/ocelot (OCELOT_1.0, all 59 exports).
+// Package ocelot provides safe, idiomatic Go bindings for catid/ocelot (OCELOT_1.0, all 61 exports).
 package ocelot
 
 /*
@@ -287,16 +287,6 @@ ocelot_status_t ocelot_go_sync_decoder_decode_mt(
     return ocelot_sync_decoder_decode_mt(
         dec, sorted_local_keys, sorted_local_count, num_threads, ocelot_go_pthread_runner, pool, scratch, scratch_bytes
     );
-}
-
-uint64_t ocelot_go_current_os_tid(void) {
-#ifdef _WIN32
-    uint64_t raw = (uint64_t)GetCurrentThreadId();
-    return (raw != 0ULL) ? raw : 1ULL;
-#else
-    uint64_t raw = (uint64_t)(uintptr_t)pthread_self();
-    return (raw != 0ULL) ? raw : 1ULL;
-#endif
 }
 
 ocelot_status_t ocelot_go_dec_ingest_local_batch_mt(

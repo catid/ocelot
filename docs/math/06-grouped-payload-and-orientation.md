@@ -1,60 +1,74 @@
-# Chapter 6: Grouped Payload Recovery (`G_grp = 128`), Slab-Major M4RI & Stateless Mod-4 Orientation
+# Chapter 6: Grouped Payload Recovery (`G_grp = 128`), `512`-Column M4RI & Stateless Mod-4 Orientation
 
 [← Chapter 5: One-Way Rateless Sync — Whitening, GF(2^48) & Two-Tree BCH(3)](05-rateless-sync-haar-bch3.md) | [Index (`math_details.md`)](../../math_details.md)
 
-Once Plane 1 recovers the sorted set of distinct difference locators $`\mathcal{U} = \{u_0 \lt u_1 \lt \dots \lt u_{d-1}\} \subset \mathbb{F}_{2^{48}}`$, **Plane 2 (Payload & Orientation Recovery)** reconstructs each item's $`P`$-byte value payload $`v_i \in \{0, 1\}^{8P}`$ and classifies every recovered full key $`x_i`$ into $`A \setminus B`$ (`only_remote`) or $`B \setminus A`$ (`only_local`), committing caller outputs only after full `DualVtc128` verification.
+Once Plane 1 recovers the sorted set of distinct difference locators $`\mathcal{U} = \{u_0 \lt u_1 \lt \dots \lt u_{d-1}\} \subset \mathbb{F}_{2^{48}}`$, **Plane 2 (Payload & Orientation Recovery)** reconstructs each item's $`P = K - 6`$-byte residual value $`v_i \in \{0, 1\}^{8P}`$ (`2 B`, `10 B`, or `26 B`), applies the inverse 4-round Feistel permutation to recover full $`K`$-byte keys $`x_i`$, classifies each key into $`A \setminus B`$ (`only_remote`) or $`B \setminus A`$ (`only_local`), and verifies `DualVtc128` plus canonical duplicate-free ordering before publishing outputs.
 
 ---
 
-## 6.1 Coupled Two-Stage Architecture (`G_grp = 128`, `Q = 1,024`)
+## 6.1 `128`-Group Local Elimination & Piecewise Integer Global Coupling
 
-Solving a monolithic $`d \times d`$ binary linear system at $`d = 100{,}000`$ would require $`O(d^3 / 64)`$ operations and gigabytes of matrix RAM. Instead, Ocelot partitions locators deterministically into **`128` groups** (`kSyncP2Groups = 128`, indexed by `g = u % 128` / whitened group bits) across three sparse slot tables (`Q = 1,024` slots per table) plus an **88-row dense `GF(256)` (`0x11B`) Cauchy/Vandermonde guard** (`kSyncP2DenseRows = 88`):
+Solving a monolithic $`d \times d`$ binary linear system at $`d = 100{,}000`$ would require $`O(d^3 / 64)`$ operations and gigabytes of matrix RAM. Instead, Ocelot partitions locators across **`128` parallel groups** (`kSyncP2Groups = 128`, `src/internal/ocelot_sync_kernels.hpp:49–66`) backed by `3` sparse slot tables of `1,024` slots per group (`393,216` total slots), `18` depth-`8` local binary Haar trees (`256` leaves), `9` depth-`10` global binary Haar trees (`1,024` leaves), and **`11` dense `GF(256)` (`0x11B`) completion rows** (`kSyncP2DenseRows = 11`):
 
-1. **Stage 2A — Per-Group Local Sparse Peeling & Elimination (`sync_build_local`):**
-   - Each locator $`u_i`$ in group $`g \in \{0, \dots, 127\}`$ hashes via `sync_locator_batch` into local Haar sub-trees (`3` tables) plus `2` cross-group global coupling incidences (`item_ng2`).
-   - Within each group $`g`$, local binary rows are converted from prefix Haar sums to **disjoint leaf equations** and reduced in-L1 via 64-bit / SIMD word-packed Gaussian elimination (`src/core/ocelot_sync_plane2.cpp`), partitioning group $`g`$'s $`n_g`$ items into $`r_g`$ locally pivoted variables and $`c_g = n_g - r_g`$ **corank (free) variables** ($`c_g \ll n_g`$).
-   - Because groups $`g \in \{0, \dots, 127\}`$ are completely independent during Stage 2A, `ocelot_sync_decoder_decode_mt` distributes groups `[gb, ge)` across up to `8` worker threads with zero lock contention.
+1. **Per-Group Local Sparse Elimination (`sync_p2_prepare_groups`, `sync_build_local` in `src/core/ocelot_sync_plane2.cpp`):**
+   - `sync_locator_batch` (Slot 11) evaluates a `3`-round `AESENC` coordinate digest per locator $`u_i`$, assigning group $`g = \mathrm{coord}(u_i) \mathbin{\&} 127 \in \{0, \dots, 127\}`$ via the low `7` bits (`src/core/ocelot_sync_plane2.cpp:89–94`) together with three `10`-bit slot indices (`0..1023`).
+   - Within each group $`g`$, received local Haar prefix rows convert to **disjoint leaf equations** and factor in L1/L2 cache via `sync_binary_factor` / `sync_binary_backsub`, partitioning group $`g`$'s $`n_g`$ items into $`r_g`$ locally pivoted variables and $`c_g = n_g - r_g`$ **corank (free) variables** ($`c_g \le 256`$; exceeding local nullspace or per-group hard caps fails closed with `OCELOT_CAPACITY`).
+   - Because groups $`0 \dots 127`$ are independent, `ocelot_sync_decoder_decode_mt` distributes groups across up to `8` workers without locks (`d >= 2,048`).
 
-2. **Integer Square-Root Global Coupling Schedule (`0` Floating-Point Instructions):**
-   - With `128` groups, purely local sizing suffers Poisson occupancy tail variance ($`\sigma_g = \sqrt{d / 128}`$). Ocelot interleaves local group ordinals with global cross-group Haar tree rows using a deterministic pure-integer quadratic schedule (`sync_p2_glob_ord_to_b` in `src/internal/ocelot_sync_plane2.hpp`):
+2. **Piecewise Pure-Integer Global Coupling Schedule (`0` Floating-Point Instructions):**
+   - To absorb Poisson occupancy tail variance across the `128` groups, Ocelot budgets global cross-group Haar rows according to (`sync_p2_global_budget` in `src/internal/ocelot_sync_arena.hpp:51–59`):
 
 ```math
-b_{\mathrm{glob}}(k) = \left\lfloor \frac{(k - 1)^2}{1024} \right\rfloor + 1 \qquad (k \ge 1),
+G(b) = \min\!\Bigl(b,\; 6133,\; \max\bigl(2048,\; \lceil 32\sqrt{b} \rceil\bigr)\Bigr),
 ```
 
-   giving $`G(b) \approx \lceil 32 \sqrt{b} \rceil`$ global coupling rows after $`b`$ total Plane-2 binary rows (`0` `sqrt()` / FP instructions, verified by `verify_perf_gates.py` S9 `0`-FP disassembly check). These global rows link the $`C = \sum_{g=0}^{127} c_g`$ residual corank variables across all `128` groups.
+   - Mapping global ordinal $`k \in \{1, \dots, 6133\}`$ to its 1-based Plane-2 binary row index $`b_{\mathrm{glob}}(k)`$ uses the exact piecewise integer rule (`sync_p2_glob_ord_to_b` in `src/internal/ocelot_sync_plane2.hpp:40–45`):
+
+```math
+b_{\mathrm{glob}}(k) = \begin{cases}
+k, & 1 \le k \le 2048, \\
+\left\lfloor \dfrac{(k - 1)^2}{1024} \right\rfloor + 1, & 2049 \le k \le 6133,
+\end{cases}
+```
+
+   dedicating the first `2,048` binary rows directly to global coupling and interleaving subsequent global rows quadratically up to the `6,133`-row cap (`0` `sqrt()` or floating-point instructions), coupling the $`C = \sum_{g=0}^{127} c_g`$ residual corank variables across all `128` groups.
 
 ---
 
-## 6.2 Disjoint-Leaf Haar Conversion & Slab-Major `k = 8` Russian-Peasant M4RI
+## 6.2 Disjoint-Leaf Haar Push-Down & `512`-Column Adaptive Four-Russians (`M4RI`)
 
-In both Stage 2A (per-group trees) and Stage 2B (global coupling trees, `src/core/ocelot_sync_m4ri.cpp`), wire frames stream left-child Haar rows top-down as the sender traverses levels of the binary tree:
+In both per-group local trees (`18` depth-`8` trees) and global coupling trees (`9` depth-`10` trees, `src/core/ocelot_sync_m4ri.cpp`), frames stream left-child Haar rows top-down:
 
-- **Disjoint-Leaf Conversion (`owner[]` push-down):** If a parent node $`p`$ owns row `rp` and its left child $`2p`$ arrives in row `rl`, XORing `rhs[rp] ^= rhs[rl]` transfers `rp` cleanly onto the right child $`2p + 1`$ (`owner[2p] = rl`, `owner[2p + 1] = rp`, `owner[p] = -1`). Every active row at the bottom of the received prefix therefore covers a **pairwise disjoint** dyadic interval of leaves, so each item XORs into at most **one** active row per sub-tree!
-- **Stage 2B Global Corank Solve (`sync_solve_global`):** Substituting each group's local affine expression $`v_i = v_{i,0} \oplus \sum_{k=0}^{c_g - 1} A_{i,k} z_{g,k}`$ into the active global rows yields a compact $`M_{\mathrm{glob}} \times C`$ binary system over the global corank vector $`Z \in (\{0, 1\}^{8(P+s)})^C`$. Ocelot stores `core_mat` in **64-column slab-major layout** and eliminates `8` pivot rows at a time via a **`256`-entry Russian-peasant Gray-code table** (`ws.gray_mat`, `sync_m4ri_xor_batch` Slot 15), turning `8` row XORs into a single table lookup + streaming SIMD XOR pass over `(P + s)`-byte RHS rows.
+- **Disjoint-Leaf Conversion (`owner[]` push-down):** Whenever a parent node $`p`$ owns row `rp` and its left child $`2p`$ arrives in row `rl`, XORing `rhs[rp] ^= rhs[rl]` transfers `rp` onto the right child $`2p + 1`$ (`owner[2p] = rl`, `owner[2p + 1] = rp`, `owner[p] = -1`). Every active row at the frontier of the received prefix therefore covers a **pairwise disjoint** dyadic interval of leaves, so each locator XORs into at most **one** active row per tree.
+- **`512`-Column Slab-Major Adaptive M4RI (`src/core/ocelot_sync_m4ri.cpp:31–32`, `src/kernels/ocelot_sync_m4ri_impl.hpp`):** Substituting each group's local affine solution $`v_i = v_{i,0} \oplus \sum_{k=0}^{c_g - 1} A_{i,k} z_{g,k}`$ into the active global rows produces an $`M_{\mathrm{glob}} \times C`$ binary linear system over the global corank vector. `core_mat` is stored in **`512`-column (`8 × 64`-bit word) slab-major layout** (up to `kSyncMaxCoreCols = 6,144` columns = `12` slabs):
+  - **Factorization (`sync_binary_factor`, Slot 13):** Eliminates up to `64` pivots per word step using **adaptive `4`-bit (`16`-entry) and `6`-bit (`64`-entry, activated when `nz_cnt >= 640`) Gray-code tables** (`scratch->gray_mat_bytes`), combining table lookups with `VPTERNLOGQ` / SIMD XOR sweeps across `(P + s)`-byte RHS rows.
+  - **Back-Substitution (`sync_binary_backsub`, Slot 14):** Sweeps right-to-left across `64`-column words using **`8`-bit (`256`-entry) byte lookup tables** (`bv0[4][256]` and `bzm[4][256]`) to express every determined variable and propagate up to `11` unpivoted free-variable bitmasks (`uint16_t out_zmask`).
 
 ---
 
-## 6.3 `88`-Row `GF(256)` (`0x11B`) Dense Completion Guard
+## 6.3 `11`-Row `GF(256)` (`0x11B`) Dense Completion & `88`-Row Binary Orientation Closure
 
-Even if up to `88` global corank variables remain unpivoted after binary M4RI ($`u_{\mathrm{rem}} = C - \mathrm{rank}(M_{\mathrm{glob}}) \le 88`$), Frame 0 + early Plane-2 bits carry `88` dense algebraic rows over the Rijndael field
+When up to `11` global corank variables remain unpivoted after binary M4RI ($`u_{\mathrm{rem}} = \mathrm{core\_nullity} \le h_{\mathrm{rx}} \le 11`$, where $`h_{\mathrm{rx}} \le 11`$ is the number of received dense rows), early Plane-2 bits supply **`11` dense field equations** (`kSyncP2DenseRows = 11`, `sync_dense_complete` in `src/core/ocelot_sync_plane2.cpp:432–592`) over the Rijndael field
 
 ```math
 \mathbb{F}_{2^8} = \mathbb{F}_2[z] / \bigl(z^8 + z^4 + z^3 + z + 1\bigr) \quad (\mathtt{0x11B}),
 ```
 
-matching hardware `VGF2P8MULB` verbatim (`sync_gf256_mul_0x11b`). Substituting all already-determined variables into the `88` dense accumulators leaves an $`88 \times u_{\mathrm{rem}}`$ dense system over $`\mathbb{F}_{2^8}`$ (`sync_dense_complete` in `src/core/ocelot_sync_m4ri.cpp`), eliminated via `sync_gf256_fma_batch` (Slot 14) to close the remaining $`u_{\mathrm{rem}} \le 88`$ variables in sub-millisecond time without waiting for extra sparse rows. Back-substitution into each group's local affine map then reconstructs every $`v_i`$ and full key $`x_i`$.
+with per-item nonzero coefficients derived by `sync_locator_batch` (`3`-round `AESENC` with `prp->dense[0..2]`):
+
+- **Value Completion (`11` `GF(256)` equations):** Substituting all determined variables into the $`h_{\mathrm{rx}}`$ received dense accumulators yields an $`h_{\mathrm{rx}} \times u_{\mathrm{rem}}`$ linear system over $`\mathbb{F}_{2^8}`$ across all $`P = K - 6`$ value bytes. Gaussian elimination over $`\mathbb{F}_{2^8}`$ (`g_sync_tbl.gf256_inv` and `gf256_mul_{lo,hi}`) closes the remaining $`u_{\mathrm{rem}}`$ value variables **if and only if** the $`h_{\mathrm{rx}} \times u_{\mathrm{rem}}`$ dense submatrix has full column rank $`u_{\mathrm{rem}}`$ and every surplus dense row ($`r \ge u_{\mathrm{rem}}`$) reduces to zero (otherwise returning `OCELOT_NEED_MORE` for additional sparse rows).
+- **Stateless Binary Orientation Closure (up to `88` $`\mathbb{F}_2`$ equations):** In stateless mode (`s = 1`), each of the $`h_{\mathrm{rx}} \le 11`$ dense rows partitions items across `8` coefficient-bit buckets (`dense_cnt[0..87]` and 1-bit wire `rx_dense_a_hi[0..87]`), contributing $`8 h_{\mathrm{rx}} \le 88`$ binary orientation equations (`src/core/ocelot_sync_plane2.cpp:553–585`). Binary Gaussian elimination over those $`\le 88`$ rows solves the $`u_{\mathrm{rem}}`$ remaining orientation bits and verifies zero residual across all remaining equations before back-substituting into every group's local affine map.
 
 ---
 
 ## 6.4 Three Local Membership & Orientation Modes (1-Bit Stateless $`\mathbb{Z}/4\mathbb{Z} \to \mathbb{F}_2`$)
 
-Once every full candidate key $`x_i \in \Delta`$ ($`0 \le i \lt d`$) is reconstructed, the receiver must determine whether $`x_i \in A \setminus B`$ or $`x_i \in B \setminus A`$ **without** trusting 48-bit locator membership alone (`src/core/ocelot_sync_commit.cpp`):
+Once every candidate $`K`$-byte key $`x_i \in \Delta`$ ($`0 \le i \lt d`$) is reconstructed via `sync_recover_tile`, the receiver classifies $`x_i \in A \setminus B`$ or $`x_i \in B \setminus A`$ (`src/core/ocelot_sync_commit.cpp`):
 
-1. **Stateful Owned Local Index (`max_keys > 0`, default flags):** During `ingest_local_batch[_mt]`, Peer B inserts full local keys into a 64-byte-aligned open-addressed arena hash table (`owned_index`, sized for `max_keys` with zero heap allocations). At commit time, `owned_index.contains(x_i)` classifies $`x_i \in B \setminus A`$ if present and $`x_i \in A \setminus B`$ otherwise (`s = 0` orientation bytes).
-2. **Stateful Borrowed Sorted Slice (`max_keys > 0` with `OCELOT_SYNC_FLAG_BORROW_SORTED`):** Peer B omits `owned_index` from its workspace (shrinking `1M`-key `8 B` decoder RAM significantly) and passes a read-only strictly sorted unique slice `sorted_local_keys` during `decode` / `decode_mt`. Binary search over `sorted_local_keys` classifies each $`x_i`$ in $`O(\log \lvert B \rvert)`$ time (`s = 0`).
-3. **Stateless 1-Bit Mod-4 Orientation (`max_keys == 0`, `s = 1`):** Neither peer retains a key table! For every raw Haar support $`\mathcal{H}`$ containing $`c = \lvert (A \cap B) \cap \mathcal{H} \rvert`$ common keys, $`r = \lvert (A \setminus B) \cap \mathcal{H} \rvert`$ remote-only keys, and $`\ell = \lvert (B \setminus A) \cap \mathcal{H} \rvert`$ local-only keys:
-   - Peer A has raw count $`a = c + r`$ and transmits **only the single bit** $`\mathrm{rx\_a\_hi} = \lfloor a / 2 \rfloor \bmod 2`$ (`1` bit on the wire!).
+1. **Stateful Owned Local Index (`max_keys > 0`, default flags):** During `ingest_local_batch[_mt]`, Peer B inserts full local keys into a 64-byte-aligned open-addressed arena hash table (`owned_index`, sized for `max_keys` with zero heap allocations). At commit time, `owned_index` classifies $`x_i \in B \setminus A`$ if present and $`x_i \in A \setminus B`$ otherwise (`s = 0` orientation bytes).
+2. **Stateful Borrowed Sorted Slice (`max_keys > 0` with `OCELOT_SYNC_FLAG_BORROW_SORTED`):** Peer B omits `owned_index` from its workspace (`0 B` internal index RAM) and passes a read-only strictly sorted unique slice `sorted_local_keys` during `decode` / `decode_mt`. Binary search classifies each $`x_i`$ in $`O(\log \lvert B \rvert)`$ time (`s = 0`).
+3. **Stateless 1-Bit Mod-4 Orientation (`max_keys == 0`, `s = 1`):** Neither peer retains a key table. For every raw Haar or dense-bit support $`\mathcal{H}`$ containing $`c = \lvert (A \cap B) \cap \mathcal{H} \rvert`$ shared keys, $`r = \lvert (A \setminus B) \cap \mathcal{H} \rvert`$ remote-only keys, and $`\ell = \lvert (B \setminus A) \cap \mathcal{H} \rvert`$ local-only keys:
+   - Peer A has raw count $`a = c + r`$ and transmits **only the single bit** $`\mathrm{rx\_a\_hi} = \lfloor a / 2 \rfloor \bmod 2`$.
    - Peer B tracks its local mod-4 count $`b_4 = (c + \ell) \bmod 4`$ (`p2_cnt4` / `dense_cnt`) and, once Plane 1 resolves $`\mathcal{U}`$, counts the exact difference incidence $`n_{\mathrm{inc}} = r + \ell`$ on $`\mathcal{H}`$.
    - Since $`a + b = 2c + r + \ell \equiv n_{\mathrm{inc}} \pmod 2`$, Peer B reconstructs $`a_4 \equiv a \pmod 4`$ and projects directly onto an **$`\mathbb{F}_2`$ parity equation** over orientation bits $`s_i \in \{0, 1\}`$ ($`s_i = 1 \iff x_i \in B \setminus A`$) via `sync_stateless_rhs_bit` (`src/internal/ocelot_sync_plane2.hpp:58–62`):
 
@@ -62,12 +76,16 @@ Once every full candidate key $`x_i \in \Delta`$ ($`0 \le i \lt d`$) is reconstr
 a_4 = (2 \cdot \mathrm{rx\_a\_hi}) \mathbin{\mid} \bigl((b_4 + n_{\mathrm{inc}}) \mathbin{\&} 1\bigr), \qquad \mathrm{rhs\_bit} = \left\lfloor \frac{(n_{\mathrm{inc}} - a_4 + b_4) \bmod 4}{2} \right\rfloor = \ell \bmod 2 = \bigoplus_{x_i \in \Delta \cap \mathcal{H}} s_i.
 ```
 
-   In [`OcelotBounds/SyncMod4Orient.lean`](../../proofs/ocelot_bounds/OcelotBounds/SyncMod4Orient.lean), Theorem `sync_stateless_1bit_mod4_rhs_exact` proves this identity for all $`(c, r, \ell) \in \mathbb{N}^3`$, and Theorem `sync_haar_disjoint_leaf_and_m4ri_orientation_sound` proves that performing `sync_stateless_rhs_bit` **before** disjoint-leaf XOR subtraction makes `s_i` a standard `(P + 1)`-st payload byte solved alongside $`v_i`$ in the exact same Stage-2A/2B M4RI pass (with all `88` dense sign equations verified for consistency)!
+   In [`OcelotBounds/SyncMod4Orient.lean`](../../proofs/ocelot_bounds/OcelotBounds/SyncMod4Orient.lean), Theorem `sync_stateless_1bit_mod4_rhs_exact` proves this identity for all $`(c, r, \ell) \in \mathbb{N}^3`$, and Theorem `sync_haar_disjoint_leaf_and_m4ri_orientation_sound` proves that applying `sync_stateless_rhs_bit` **before** disjoint-leaf XOR push-down makes `s_i` a standard `(P + 1)`-st payload byte solved alongside $`v_i`$ in the same M4RI pass (with unit-pivot back-substitution and zero-row consistency checks).
 
 ---
 
-## 6.5 Arena Overlays (`Q1` / `Q2`) & Verify-Before-Commit Guarantee
+## 6.5 Arena Overlays (`Q1` / `Q2`), `48 KiB` Dirty Bitmap & Verify-Before-Commit Sequence
 
-To hold decoder memory strictly below `16 MiB` even at `d = 100,000` (`8T`), `SyncArenaPlan` (`src/core/ocelot_sync_arena.cpp`) overlays Plane-1 and Plane-2 transient working storage inside a single 64-byte-aligned caller workspace (`Q1` = two-tree peeling nodes/queues/events during Plane 1; `Q2` = `compact_v0`, `item_ng2`, slab-major `core_mat`, and `core_rhs` during Plane 2) while tracking lazy dirty bitmaps (`p2_dirty`, `49 KiB`) so `reset()` clears `49 KiB` instead of `memset`ting megabytes of `F_slots`.
+To hold combined decoder engine + `8T` worker scratch strictly below `16 MiB` up to `max_diff = 100,000` (`15.75 MiB` maximum on `32 B` stateless, excluding optional `owned_index`), `SyncArenaPlan` (`src/core/ocelot_sync_arena.cpp:54–162`) overlays Plane-1 and Plane-2 transient working storage inside a single 64-byte-aligned caller workspace (`J` = Plane-1 two-tree peeling nodes/queues/events vs `Q2` = `compact_v0`, `item_ng2`, `256 KiB` overflow pool, `512`-column `core_mat`, and `core_rhs`). Lazy dirty tracking (`p2_dirty`: `6,144` 64-bit words = **`49,152 B` = `48 KiB`**, covering all `393,216` Plane-2 slots) lets `ocelot_sync_*_reset()` clear accumulators, active Plane-1 leaves (`2^p1_depth` per tree), and only the touched Plane-2 slots rather than `memset`ting untouched megabytes of `F_slots`.
 
-Finally, `sync_verify_commit` (`src/core/ocelot_sync_commit.cpp`) sorts and deduplicates the candidate remote-only and local-only key sets, recomputes $`\sum_{x \in \hat{R}} h_\ell(x) - \sum_{y \in \hat{L}} h_\ell(y) \pmod{2^{64}}`$ for both lanes $`\ell \in \{0, 1\}`$, and transitions to `kVerified` **if and only if** both 64-bit modular sums match Frame 0's `DualVtc128` residual (`OCELOT_OK`). Unverified decoders leave caller counts and output buffers completely untouched.
+Finally, `sync_verify_commit` (`src/core/ocelot_sync_commit.cpp:210–255`) executes a strict fail-closed commit sequence:
+1. Reconstructs all $`d`$ candidate $`K`$-byte keys via `sync_recover_tile`, classifies each key's direction (`dir_flags[i] in {0, 1}`), and accumulates the candidate signed modular sums $`\sum_{x \in \hat{R}} h_\ell(x) - \sum_{y \in \hat{L}} h_\ell(y) \pmod{2^{64}}`$ across both lanes $`\ell \in \{0, 1\}`$.
+2. Checks `cand_vtc0 == target_vtc0 && cand_vtc1 == target_vtc1` against Frame 0's `DualVtc128` residual, returning `OCELOT_CORRUPT` immediately on any mismatch.
+3. Partitions the verified keys into remote-only (`rem_dst`) and local-only (`loc_dst`) output regions, sorts each side canonically in lexicographic byte order (`heapsort_keys_lex`), and rejects any duplicate key on either side with `OCELOT_CORRUPT`.
+4. Publishes `verified_{remote,local}_{keys,count}` and transitions to `SyncDecState::kVerified` (`OCELOT_OK`). Unverified decoders leave caller counts and output buffers untouched.

@@ -105,7 +105,7 @@ consteval IsqrtSeedTable make_isqrt_seed_table() noexcept {
     return t;
 }
 
-inline constexpr IsqrtSeedTable kIsqrtSeedTable = make_isqrt_seed_table();
+extern const IsqrtSeedTable kIsqrtSeedTable;
 
 /* Exact floor(sqrt(x)) for 64-bit unsigned integer x (0 udivs for x < 65536, 1 for x < 2^30, 2 otherwise) */
 static inline uint64_t isqrt64(uint64_t x) noexcept {

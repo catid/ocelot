@@ -1,4 +1,4 @@
-"""Safe Python bindings for catid/ocelot (OCELOT_1.0, all 59 C99 exports)."""
+"""Safe Python bindings for catid/ocelot (OCELOT_1.0, all 61 C99 exports)."""
 import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
@@ -1175,6 +1175,13 @@ class StreamDecoder:
 
 
 OCELOT_SYNC_WIRE_MAGIC = _ffi.OCELOT_SYNC_WIRE_MAGIC
+OCELOT_SYNC_WIRE_MAJOR = _ffi.OCELOT_SYNC_WIRE_MAJOR
+OCELOT_SYNC_WIRE_MINOR = _ffi.OCELOT_SYNC_WIRE_MINOR
+OCELOT_SYNC_VTC_BYTES = _ffi.OCELOT_SYNC_VTC_BYTES
+OCELOT_SYNC_MAX_DIFF = _ffi.OCELOT_SYNC_MAX_DIFF
+OCELOT_SYNC_DEFAULT_MTU = _ffi.OCELOT_SYNC_DEFAULT_MTU
+OCELOT_SYNC_MIN_MTU = _ffi.OCELOT_SYNC_MIN_MTU
+OCELOT_SYNC_MAX_MTU = _ffi.OCELOT_SYNC_MAX_MTU
 OCELOT_SYNC_WIRE_HEADER_BYTES = _ffi.OCELOT_SYNC_WIRE_HEADER_BYTES
 OCELOT_SYNC_DEFAULT_MTU_BYTES = _ffi.OCELOT_SYNC_DEFAULT_MTU_BYTES
 OCELOT_SYNC_MIN_MTU_BYTES = _ffi.OCELOT_SYNC_MIN_MTU_BYTES
@@ -1261,9 +1268,9 @@ class _FrozenSyncConfig:
 class SyncConfig:
     """One-way rateless reconciliation (`OCSY` 1.0) session configuration mirroring `ocelot_sync_config_t`."""
 
-    key_bytes: int = 32
+    key_bytes: int = 8
     max_keys: int = 0
-    max_diff: int = 64
+    max_diff: int = 1024
     mtu_bytes: int = OCELOT_SYNC_DEFAULT_MTU_BYTES
     profile: SyncProfile = SyncProfile.GOLD
     flags: int = 0
@@ -1394,10 +1401,14 @@ class SyncMtScratch:
 
     @property
     def max_threads(self) -> int:
+        if self._native.is_fork_inherited:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
         return int(self._native.max_threads)
 
     @property
     def byte_len(self) -> int:
+        if self._native.is_fork_inherited:
+            raise OcelotError(_ffi.OCELOT_BAD_STATE)
         return int(self._native.byte_len)
 
     def close(self) -> None:
@@ -1531,6 +1542,7 @@ class SyncEncoder:
         if (
             self._native is None
             or not self._native.is_open
+            or self._native.is_fork_inherited
             or self._handle is None
             or self._handle_addr == 0
             or self._cfg is None
@@ -1846,6 +1858,7 @@ class SyncDecoder:
         if (
             self._native is None
             or not self._native.is_open
+            or self._native.is_fork_inherited
             or self._handle is None
             or self._handle_addr == 0
             or self._cfg is None

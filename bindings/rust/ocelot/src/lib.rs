@@ -676,7 +676,7 @@ impl MtScratch {
     pub fn new_sync(config: SyncConfig, max_threads: u32) -> Result<Self> {
         if max_threads == 0 || max_threads > sys::OCELOT_SYNC_MAX_THREADS {
             return Err(Error {
-                code: sys::OCELOT_INVALID_SIZE,
+                code: sys::OCELOT_INVALID_INPUT,
             });
         }
         let total = config.encoder_mt_scratch_bytes(max_threads)?;
@@ -687,7 +687,7 @@ impl MtScratch {
     pub fn new_sync_decoder(config: SyncConfig, max_threads: u32) -> Result<Self> {
         if max_threads == 0 || max_threads > sys::OCELOT_SYNC_MAX_THREADS {
             return Err(Error {
-                code: sys::OCELOT_INVALID_SIZE,
+                code: sys::OCELOT_INVALID_INPUT,
             });
         }
         let total = config.decoder_mt_scratch_bytes(max_threads)?;
@@ -698,7 +698,7 @@ impl MtScratch {
     pub fn new_sync_bidirectional(config: SyncConfig, max_threads: u32) -> Result<Self> {
         if max_threads == 0 || max_threads > sys::OCELOT_SYNC_MAX_THREADS {
             return Err(Error {
-                code: sys::OCELOT_INVALID_SIZE,
+                code: sys::OCELOT_INVALID_INPUT,
             });
         }
         let enc_b = config.encoder_mt_scratch_bytes(max_threads)?;
@@ -1647,7 +1647,7 @@ impl SyncEncoder {
         }
         if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
             return Err(Error {
-                code: sys::OCELOT_INVALID_SIZE,
+                code: sys::OCELOT_INVALID_INPUT,
             });
         }
         let count = keys.len() / kb;
@@ -1681,7 +1681,7 @@ impl SyncEncoder {
     pub fn ingest_batch_mt(&mut self, keys: &[u8], threads: u32) -> Result<()> {
         if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
             return Err(Error {
-                code: sys::OCELOT_INVALID_SIZE,
+                code: sys::OCELOT_INVALID_INPUT,
             });
         }
         let kb = self.config.key_bytes();
@@ -1832,7 +1832,7 @@ impl SyncDecoder {
         }
         if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
             return Err(Error {
-                code: sys::OCELOT_INVALID_SIZE,
+                code: sys::OCELOT_INVALID_INPUT,
             });
         }
         let count = keys.len() / kb;
@@ -1842,7 +1842,7 @@ impl SyncDecoder {
                 code: sys::OCELOT_BUFFER_TOO_SMALL,
             });
         }
-        if count < 2048 || threads == 1 || self.config.max_keys() > 0 {
+        if count < 2048 || threads == 1 {
             return self.ingest_local_batch(keys);
         }
         let pool_ctx = (&scratch.pool as *const PersistentWorkerPool)
@@ -1866,7 +1866,7 @@ impl SyncDecoder {
     pub fn ingest_local_batch_mt(&mut self, keys: &[u8], threads: u32) -> Result<()> {
         if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
             return Err(Error {
-                code: sys::OCELOT_INVALID_SIZE,
+                code: sys::OCELOT_INVALID_INPUT,
             });
         }
         let kb = self.config.key_bytes();
@@ -1875,7 +1875,7 @@ impl SyncDecoder {
                 code: sys::OCELOT_INVALID_SIZE,
             });
         }
-        if keys.len() / kb < 2048 || threads == 1 || self.config.max_keys() > 0 {
+        if keys.len() / kb < 2048 || threads == 1 {
             return self.ingest_local_batch(keys);
         }
         let needed = self.config.decoder_mt_scratch_bytes(threads)?;
@@ -1942,7 +1942,7 @@ impl SyncDecoder {
     ) -> Result<DecodeProgress> {
         if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
             return Err(Error {
-                code: sys::OCELOT_INVALID_SIZE,
+                code: sys::OCELOT_INVALID_INPUT,
             });
         }
         let needed = self.config.decoder_mt_scratch_bytes(threads)?;
@@ -2003,7 +2003,7 @@ impl SyncDecoder {
     ) -> Result<DecodeProgress> {
         if threads == 0 || threads > sys::OCELOT_SYNC_MAX_THREADS {
             return Err(Error {
-                code: sys::OCELOT_INVALID_SIZE,
+                code: sys::OCELOT_INVALID_INPUT,
             });
         }
         if threads == 1 {

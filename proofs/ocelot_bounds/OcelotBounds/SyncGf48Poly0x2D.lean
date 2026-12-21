@@ -543,18 +543,37 @@ theorem gf48_artin_schreier_kernel (u : BitVec 48) :
       exact Or.inr hu1
   · rintro (rfl | rfl) <;> decide
 
-/-- 9-step Itoh-Tsujii chain `1 -> 2 -> 3 -> 5 -> 10 -> 11 -> 22 -> 23 -> 46 -> 47` computing `a^(2^47 - 1)`. -/
+/-- Exact production 9-multiply Itoh-Tsujii chain `1 -> 2 -> 3 -> 6 -> 12 -> 5 -> 11 -> 23 -> 24 -> 47`
+    computing `a^(2^47 - 1)` (`sync_core_gf48_inv` in `src/core/ocelot_sync_bch.cpp:303-316`). -/
 def gf48Pow2Minus1_47 (a : BitVec 48) : BitVec 48 :=
-  let a1  := a
-  let a2  := gf48Mul (gf48Sq a1) a1
-  let a3  := gf48Mul (gf48Sq a2) a1
-  let a5  := gf48Mul (iterSq48 2 a3) a2
-  let a10 := gf48Mul (iterSq48 5 a5) a5
-  let a11 := gf48Mul (gf48Sq a10) a1
-  let a22 := gf48Mul (iterSq48 11 a11) a11
-  let a23 := gf48Mul (gf48Sq a22) a1
-  let a46 := gf48Mul (iterSq48 23 a23) a23
-  gf48Mul (gf48Sq a46) a1
+  let x1  := a
+  let x2  := gf48Mul (gf48Sq x1) x1
+  let x3  := gf48Mul (gf48Sq x2) x1
+  let x6  := gf48Mul (iterSq48 3 x3) x3
+  let x12 := gf48Mul (iterSq48 6 x6) x6
+  let x5  := gf48Mul (iterSq48 2 x3) x2
+  let x11 := gf48Mul (iterSq48 5 x6) x5
+  let x23 := gf48Mul (iterSq48 11 x12) x11
+  let x24 := gf48Mul (iterSq48 12 x12) x12
+  gf48Mul (iterSq48 23 x24) x23
+
+/-- Monomial power `a^e` in `GF(2^48)` (`0x2D`) and binary square-and-multiply model of `sync_core_gf48_pow`. -/
+def gf48Pow (a : BitVec 48) : Nat → BitVec 48
+  | 0 => 1#48
+  | n + 1 => gf48Mul (gf48Pow a n) a
+
+def gf48PowBinAux : Nat → BitVec 48 → BitVec 48 → Nat → BitVec 48
+  | 0, res, _, _ => res
+  | fuel + 1, res, base, e =>
+      if e == 0 then res
+      else
+        let res' := if e % 2 == 1 then gf48Mul res base else res
+        let e' := e / 2
+        let base' := if e' > 0 then gf48Sq base else base
+        gf48PowBinAux fuel res' base' e'
+
+def gf48PowBin (a : BitVec 48) (e : Nat) : BitVec 48 :=
+  gf48PowBinAux (e + 1) 1#48 a e
 
 def gf48Inv (a : BitVec 48) : BitVec 48 :=
   if a == 0#48 then 0#48 else gf48Sq (gf48Pow2Minus1_47 a)
@@ -592,13 +611,81 @@ private theorem gf48Mul_pow2Minus1_47 (a : BitVec 48) :
   have h1  : gf48Mul a a = iterSq48 1 a := (gf48Sq_eq_mul_self a).symm
   have h2  := itoh48_plus1 h1
   have h3  := itoh48_plus1 h2
+  have h6  := itoh48_add h3 h3
+  have h12 := itoh48_add h6 h6
   have h5  := itoh48_add h3 h2
-  have h10 := itoh48_add h5 h5
-  have h11 := itoh48_plus1 h10
-  have h22 := itoh48_add h11 h11
-  have h23 := itoh48_plus1 h22
-  have h46 := itoh48_add h23 h23
-  exact itoh48_plus1 h46
+  have h11 := itoh48_add h6 h5
+  have h23 := itoh48_add h12 h11
+  have h24 := itoh48_add h12 h12
+  exact itoh48_add h24 h23
+
+theorem gf48Pow_add (a : BitVec 48) (m n : Nat) :
+    gf48Pow a (m + n) = gf48Mul (gf48Pow a m) (gf48Pow a n) := by
+  induction n with
+  | zero =>
+      simp [gf48Pow, gf48Mul_one_right]
+  | succ k ih =>
+      have hsucc : m + (k + 1) = (m + k) + 1 := by omega
+      rw [hsucc]
+      change gf48Mul (gf48Pow a (m + k)) a = gf48Mul (gf48Pow a m) (gf48Mul (gf48Pow a k) a)
+      rw [ih, gf48Mul_assoc]
+
+theorem gf48Pow_two (a : BitVec 48) (k : Nat) :
+    gf48Pow (gf48Sq a) k = gf48Pow a (2 * k) := by
+  induction k with
+  | zero => rfl
+  | succ m ih =>
+      have h2m : 2 * (m + 1) = (2 * m + 1) + 1 := by omega
+      rw [h2m]
+      simp only [gf48Pow, gf48Mul_assoc]
+      rw [ih, gf48Sq_eq_mul_self]
+
+private theorem gf48PowBinAux_correct :
+    ∀ (fuel : Nat) (res base : BitVec 48) (e : Nat),
+      e < fuel → gf48PowBinAux fuel res base e = gf48Mul res (gf48Pow base e)
+  | 0, _, _, _, hlt => False.elim (Nat.not_lt_zero _ hlt)
+  | fuel + 1, res, base, e, hlt => by
+      unfold gf48PowBinAux
+      cases he0 : (e == 0) with
+      | true =>
+          have h0 : e = 0 := beq_iff_eq.mp he0
+          subst h0
+          simp [gf48Pow, gf48Mul_one_right]
+      | false =>
+          have he_ne : e ≠ 0 := by
+            intro h; subst h; cases he0
+          have he_div_lt : e / 2 < fuel := by omega
+          by_cases hgt : e / 2 > 0
+          · simp only [hgt, ↓reduceIte]
+            rw [gf48PowBinAux_correct fuel _ (gf48Sq base) (e / 2) he_div_lt, gf48Pow_two]
+            cases hodd : (e % 2 == 1) with
+            | true =>
+                have hm1 : e % 2 = 1 := beq_iff_eq.mp hodd
+                have he_eq : e = (2 * (e / 2)) + 1 := by omega
+                conv => rhs; arg 2; rw [he_eq]
+                simp only [gf48Pow]
+                change gf48Mul (gf48Mul res base) (gf48Pow base (2 * (e / 2))) =
+                       gf48Mul res (gf48Mul (gf48Pow base (2 * (e / 2))) base)
+                rw [gf48Mul_assoc, gf48Mul_comm base (gf48Pow base (2 * (e / 2)))]
+            | false =>
+                have hm0 : e % 2 = 0 := by
+                  have hlt2 : e % 2 < 2 := Nat.mod_lt e (by omega)
+                  by_cases h1 : e % 2 = 1
+                  · rw [beq_iff_eq.mpr h1] at hodd; cases hodd
+                  · omega
+                have he_eq : e = 2 * (e / 2) := by omega
+                conv => rhs; arg 2; rw [he_eq]
+                rfl
+          · simp only [hgt, ↓reduceIte]
+            have he1 : e = 1 := by omega
+            subst he1
+            rw [gf48PowBinAux_correct fuel _ base 0 (by omega)]
+            simp [gf48Pow, gf48Mul_one_left, gf48Mul_one_right]
+
+theorem gf48PowBin_eq_pow (a : BitVec 48) (e : Nat) :
+    gf48PowBin a e = gf48Pow a e := by
+  unfold gf48PowBin
+  rw [gf48PowBinAux_correct (e + 1) 1#48 a e (Nat.lt_succ_self e), gf48Mul_one_left]
 
 theorem gf48_0x2d_field_mul_inv (a : BitVec 48) (ha : a ≠ 0#48) :
     gf48Mul a (gf48Inv a) = 1#48 := by

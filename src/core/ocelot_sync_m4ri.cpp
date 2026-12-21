@@ -305,15 +305,20 @@ bool sync_m4ri_factor_and_backsub_local(
     ks.row_aux64      = ws.row_aux64;
     ks.nz_r           = ws.nz_r;
 
+    const uint32_t wid = dec.group_worker_id[g];
+    auto record_err = [&](uint32_t err) noexcept {
+        if (err > dec.worker_stage2a_err[wid]) dec.worker_stage2a_err[wid] = err;
+    };
+
     if (invoke_sync_binary_factor(dec.sketch.kt, &sys, &ks) == 0u) {
-        __atomic_store_n(&dec.stage2a_failed_atomic, 1u, __ATOMIC_RELEASE);
+        record_err(kSyncS2aNeedMore);
         return false;
     }
 
     const uint32_t rank_g = sys.rank;
     const uint32_t c_g    = n_g - rank_g;
     if (c_g > 256u) {
-        __atomic_store_n(&dec.stage2a_failed_atomic, 1u, __ATOMIC_RELEASE);
+        record_err((m_g >= 768u) ? kSyncS2aHardCap : kSyncS2aNullityCap);
         return false;
     }
     p2.grp_nullity[g] = c_g;
@@ -322,11 +327,14 @@ bool sync_m4ri_factor_and_backsub_local(
     if (c_g > 128u) {
         const uint32_t hbase = __atomic_fetch_add(&p2.ng_hi_used_atomic, n_g * 2u, __ATOMIC_RELAXED);
         if (hbase + n_g * 2u > (kSyncNgHiPoolBytes / sizeof(uint64_t))) {
-            __atomic_store_n(&dec.stage2a_failed_atomic, 2u, __ATOMIC_RELEASE);
+            record_err(kSyncS2aHardCap);
             return false;
         }
         p2.grp_hi_off[g] = static_cast<int32_t>(hbase);
         hi_g = p2.item_ng_hi + hbase;
+    }
+    if (dec.worker_stage2a_err[wid] != kSyncS2aOk) {
+        return false;
     }
 
     uint8_t* const  is_piv      = ws.gray_mat;

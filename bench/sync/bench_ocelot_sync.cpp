@@ -1,5 +1,5 @@
 /*
- * Wave 2 (`ocelot_sync_*`, `OCSY` 1.0) Pinned-Core Performance, Wire & Memory Benchmark
+ * Ocelot One-Way Rateless Sync (`ocelot_sync_*`, `OCSY` 1.0) Performance, Wire & Memory Benchmark
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -139,6 +141,54 @@ static const char* isa_label(ocelot_isa_t isa) {
     }
 }
 
+static bool parse_u32_strict(const char* s, uint32_t& out) {
+    if (!s || *s == '\0' || *s == '-' || *s == '+') return false;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v > UINT32_MAX) return false;
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+static bool sync_isa_supported(ocelot_isa_t cand) {
+    ocelot_sync_config_t probe{};
+    if (ocelot_sync_config_init(&probe, sizeof(probe)) != OCELOT_OK) return false;
+    probe.isa_override = static_cast<uint32_t>(cand);
+    probe.key_bytes = 8u;
+    probe.max_keys = 0u;
+    probe.max_diff = 16u;
+    probe.mtu_bytes = OCELOT_SYNC_DEFAULT_MTU;
+    size_t ws = 0u;
+    return ocelot_sync_encoder_workspace_bytes(&probe, &ws) == OCELOT_OK;
+}
+
+static bool resolve_sync_active_isa(ocelot_isa_t requested, ocelot_isa_t& active_out) {
+    if (requested != OCELOT_ISA_AUTO) {
+        if (!sync_isa_supported(requested)) return false;
+        active_out = requested;
+        return true;
+    }
+    static const ocelot_isa_t kOrder[] = {
+        OCELOT_ISA_AVX512_GFNI_VAES,
+        OCELOT_ISA_AVX512,
+        OCELOT_ISA_AVX2_GFNI,
+        OCELOT_ISA_AVX2,
+        OCELOT_ISA_SSSE3,
+        OCELOT_ISA_NEON_PMULL,
+        OCELOT_ISA_NEON_V80,
+        OCELOT_ISA_WASM_SIMD128,
+        OCELOT_ISA_SCALAR
+    };
+    for (ocelot_isa_t cand : kOrder) {
+        if (sync_isa_supported(cand)) {
+            active_out = cand;
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -148,26 +198,51 @@ int main(int argc, char** argv) {
     uint32_t reps = 5u;
     uint32_t mtu_bytes = 1408u;
     uint32_t remote_pct = 50u;
+    uint32_t max_diff_cli = OCELOT_SYNC_MAX_DIFF;
     bool stateless = false;
     bool owned = false;
     bool g24 = false;
     bool quick = false;
+    bool oracle_schedule = false;
     ocelot_isa_t isa_override = OCELOT_ISA_AUTO;
     const char* out_jsonl = nullptr;
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--n") == 0 && i + 1 < argc) {
-            n_base = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (std::strcmp(argv[i], "--key-bytes") == 0 && i + 1 < argc) {
-            key_bytes = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
-            threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc) {
-            reps = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (std::strcmp(argv[i], "--mtu") == 0 && i + 1 < argc) {
-            mtu_bytes = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (std::strcmp(argv[i], "--remote-pct") == 0 && i + 1 < argc) {
-            remote_pct = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        if (std::strcmp(argv[i], "--n") == 0) {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], n_base)) {
+                std::fprintf(stderr, "Invalid --n value\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--key-bytes") == 0) {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], key_bytes)) {
+                std::fprintf(stderr, "Invalid --key-bytes value\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--threads") == 0) {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], threads)) {
+                std::fprintf(stderr, "Invalid --threads value\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--reps") == 0) {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], reps)) {
+                std::fprintf(stderr, "Invalid --reps value\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--mtu") == 0) {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], mtu_bytes)) {
+                std::fprintf(stderr, "Invalid --mtu value\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--remote-pct") == 0) {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], remote_pct)) {
+                std::fprintf(stderr, "Invalid --remote-pct value\n");
+                return 2;
+            }
+        } else if (std::strcmp(argv[i], "--max-diff") == 0) {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], max_diff_cli)) {
+                std::fprintf(stderr, "Invalid --max-diff value\n");
+                return 2;
+            }
         } else if (std::strcmp(argv[i], "--stateless") == 0) {
             stateless = true;
         } else if (std::strcmp(argv[i], "--owned") == 0) {
@@ -176,19 +251,65 @@ int main(int argc, char** argv) {
             g24 = true;
         } else if (std::strcmp(argv[i], "--quick") == 0) {
             quick = true;
-        } else if (std::strcmp(argv[i], "--isa") == 0 && i + 1 < argc) {
-            isa_override = static_cast<ocelot_isa_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (std::strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
+        } else if (std::strcmp(argv[i], "--oracle-schedule") == 0) {
+            oracle_schedule = true;
+        } else if (std::strcmp(argv[i], "--isa") == 0) {
+            uint32_t isa_u = 0u;
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], isa_u) || isa_u > OCELOT_ISA_WASM_SIMD128) {
+                std::fprintf(stderr, "Invalid --isa value (expected 0..9)\n");
+                return 2;
+            }
+            isa_override = static_cast<ocelot_isa_t>(isa_u);
+        } else if (std::strcmp(argv[i], "--output") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing --output path\n");
+                return 2;
+            }
             out_jsonl = argv[++i];
+        } else {
+            std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            return 2;
         }
     }
-    if (threads == 0u) threads = 1u;
-    if (threads > OCELOT_SYNC_MAX_THREADS) threads = OCELOT_SYNC_MAX_THREADS;
-    if (reps == 0u) reps = 1u;
+
+    if (key_bytes != 8u && key_bytes != 16u && key_bytes != 32u) {
+        std::fprintf(stderr, "Unsupported --key-bytes=%u (expected 8, 16, or 32)\n", key_bytes);
+        return 2;
+    }
+    if (n_base == 0u || n_base > 0x3FFFFFFFu) {
+        std::fprintf(stderr, "Unsupported --n=%u (expected 1..1073741823)\n", n_base);
+        return 2;
+    }
+    if (threads < 1u || threads > OCELOT_SYNC_MAX_THREADS) {
+        std::fprintf(stderr, "Unsupported --threads=%u (expected 1..%u)\n", threads, OCELOT_SYNC_MAX_THREADS);
+        return 2;
+    }
+    if (reps < 1u || reps > 10000u) {
+        std::fprintf(stderr, "Unsupported --reps=%u (expected 1..10000)\n", reps);
+        return 2;
+    }
+    if (mtu_bytes < OCELOT_SYNC_MIN_MTU || mtu_bytes > OCELOT_SYNC_MAX_MTU) {
+        std::fprintf(stderr, "Unsupported --mtu=%u (expected %u..%u)\n",
+                     mtu_bytes, OCELOT_SYNC_MIN_MTU, OCELOT_SYNC_MAX_MTU);
+        return 2;
+    }
+    if (remote_pct > 100u) {
+        std::fprintf(stderr, "Unsupported --remote-pct=%u (expected 0..100)\n", remote_pct);
+        return 2;
+    }
+    if (max_diff_cli < 1u || max_diff_cli > OCELOT_SYNC_MAX_DIFF) {
+        std::fprintf(stderr, "Unsupported --max-diff=%u (expected 1..%u)\n", max_diff_cli, OCELOT_SYNC_MAX_DIFF);
+        return 2;
+    }
+    if (stateless && owned) {
+        std::fprintf(stderr, "--stateless and --owned are mutually exclusive\n");
+        return 2;
+    }
 
     ocelot_isa_t active = OCELOT_ISA_AUTO;
-    if (ocelot_active_isa(isa_override, &active) != OCELOT_OK) {
-        std::fprintf(stderr, "Requested ISA override %d not supported on this CPU\n", static_cast<int>(isa_override));
+    if (!resolve_sync_active_isa(isa_override, active)) {
+        std::fprintf(stderr, "Requested ISA override %d not supported for ocelot_sync_* on this CPU\n",
+                     static_cast<int>(isa_override));
         return 1;
     }
 
@@ -215,22 +336,29 @@ int main(int argc, char** argv) {
     AlignedArena enc_arena, dec_arena, enc_mt_arena, dec_mt_arena;
 
     const char* mode_name = stateless ? "stateless" : (owned ? "stateful_owned" : "stateful_borrowed");
-    std::printf("# Wave 2 ocelot_sync_* Benchmark: ISA=%s K=%uB mode=%s head=%s N=%u T=%u MTU=%u\n",
-                isa_label(active), key_bytes, mode_name, g24 ? "G24" : "G12", n_base, threads, mtu_bytes);
-    std::printf("%-7s %-9s %-9s %-9s %-10s %-10s %-8s %-10s %-10s\n",
-                "d", "enc_ms", "loc_ms", "dec_ms", "dgram_B", "payload_B", "B/diff", "dec_8T_MiB", "idx_MiB");
+    const char* sched_name = oracle_schedule ? "oracle_d" : "blind_geom16";
+    std::printf("# Ocelot ocelot_sync_* (OCSY 1.0) Benchmark: ISA=%s K=%uB mode=%s head=%s N=%u max_diff=%u sched=%s T=%u MTU=%u\n",
+                isa_label(active), key_bytes, mode_name, g24 ? "G24" : "G12",
+                n_base, max_diff_cli, sched_name, threads, mtu_bytes);
+    std::printf("%-7s %-9s %-9s %-9s %-10s %-10s %-8s %-11s %-10s\n",
+                "d", "enc_ms", "loc_ms", "dec_ms", "dgram_B", "payload_B", "B/diff", "dec_mem_MiB", "idx_MiB");
 
     for (size_t gi = 0u; gi < grid_n; ++gi) {
         const uint32_t d = grid[gi];
+        if (!oracle_schedule && d > max_diff_cli) continue;
+        if (d > 2u * n_base) continue;
+
         const auto wl = ocelot_bench_sync::generate_workload(0x6A09E667F3BCC909ULL + d, key_bytes, n_base, d, remote_pct);
         const uint32_t n_rem = wl.n_shared + wl.d_remote;
         const uint32_t n_loc = wl.n_shared + wl.d_local;
-        const uint32_t max_side_keys = std::max(n_rem, n_loc) + 64u;
-        const uint32_t max_diff_cfg = (d == 0u) ? 64u : std::min<uint32_t>(OCELOT_SYNC_MAX_DIFF, d + std::max<uint32_t>(128u, d / 4u));
+        const uint32_t max_side_keys = n_base + max_diff_cli + 64u;
+        const uint32_t max_diff_cfg = oracle_schedule
+            ? ((d == 0u) ? 64u : std::min<uint32_t>(OCELOT_SYNC_MAX_DIFF, d + std::max<uint32_t>(128u, d / 4u)))
+            : max_diff_cli;
 
         ocelot_sync_config_t cfg{};
         (void)ocelot_sync_config_init(&cfg, sizeof(cfg));
-        cfg.isa_override = isa_override;
+        cfg.isa_override = static_cast<uint32_t>(isa_override);
         cfg.key_bytes = key_bytes;
         cfg.max_keys = stateless ? 0u : max_side_keys;
         cfg.max_diff = max_diff_cfg;
@@ -239,7 +367,6 @@ int main(int argc, char** argv) {
                     ((!stateless && !owned) ? OCELOT_SYNC_FLAG_BORROW_SORTED : 0u);
         for (uint32_t si = 0u; si < 16u; ++si) cfg.session_id[si] = static_cast<uint8_t>(0x20u + si);
 
-        /* Separate engine memory vs owned-index memory by comparing BORROW_SORTED vs OWNED */
         ocelot_sync_config_t borrow_cfg = cfg;
         if (!stateless) {
             borrow_cfg.flags = (g24 ? OCELOT_SYNC_FLAG_G24 : 0u) | OCELOT_SYNC_FLAG_BORROW_SORTED;
@@ -283,22 +410,21 @@ int main(int argc, char** argv) {
 
             if (ocelot_sync_decoder_init(&cfg, dec_arena.ptr, dws, &dec) != OCELOT_OK) return 1;
             const uint8_t* loc_in = (!stateless && !owned) ? wl.local_keys_sorted.data() : wl.local_keys.data();
-            const ocelot_status_t dst_ing = (threads > 1u && stateless)
+            const ocelot_status_t dst_ing = (threads > 1u)
                 ? ocelot_sync_decoder_ingest_local_batch_mt(dec, loc_in, n_loc, threads, PersistentBenchPool::dispatch_cb, &pool, dec_mt_arena.ptr, dmt)
                 : ocelot_sync_decoder_ingest_local_batch(dec, loc_in, n_loc);
             if (dst_ing != OCELOT_OK) return 1;
             const auto t2 = std::chrono::steady_clock::now();
 
-            /* Pre-emit progressive frames up to solve, timing pure receiver ingest_frame + decode separately */
             size_t cur_dgram = 0u, cur_pay = 0u, cur_pad_bits = 0u;
             uint64_t cur_bits = 0ULL;
             uint32_t cur_frames = 0u;
             uint64_t dec_ns_acc = 0ULL;
             uint64_t emit_ns_acc = 0ULL;
 
-            /* Realistic rateless check cadence: first try at information-theoretic floor (~d*(key_bytes+0.7)),
-             * then advance check threshold by +3% (or 1 frame for small d) so large-d transfers don't re-solve on every MTU! */
-            uint64_t next_try_pay = (d == 0u) ? 0ULL : (static_cast<uint64_t>(d) * key_bytes + (static_cast<uint64_t>(d) * 7ULL) / 10ULL);
+            uint64_t next_try_pay = oracle_schedule
+                ? ((d == 0u) ? 0ULL : (static_cast<uint64_t>(d) * key_bytes + (static_cast<uint64_t>(d) * 7ULL) / 10ULL))
+                : 0ULL;
             ocelot_status_t st = OCELOT_NEED_MORE;
             while (st == OCELOT_NEED_MORE) {
                 size_t flen = 0u;
@@ -321,14 +447,15 @@ int main(int argc, char** argv) {
 
                 const auto td0 = std::chrono::steady_clock::now();
                 if (ocelot_sync_decoder_ingest_frame(dec, frame.data(), flen) != OCELOT_OK) return 1;
-                if (cur_pay >= next_try_pay || (cur_frames == 1u && d == 0u)) {
+                if (cur_pay >= next_try_pay || (oracle_schedule && cur_frames == 1u && d == 0u)) {
                     const void* slk = (!stateless && !owned) ? wl.local_keys_sorted.data() : nullptr;
                     const size_t sln = (!stateless && !owned) ? n_loc : 0u;
                     st = (threads > 1u)
                         ? ocelot_sync_decoder_decode_mt(dec, slk, sln, threads, PersistentBenchPool::dispatch_cb, &pool, dec_mt_arena.ptr, dmt)
                         : ocelot_sync_decoder_decode(dec, slk, sln);
                     if (st == OCELOT_NEED_MORE) {
-                        const uint64_t step = std::max<uint64_t>(mtu_bytes - 16u, cur_pay / 32ULL);
+                        const uint64_t div_step = oracle_schedule ? 32ULL : 16ULL;
+                        const uint64_t step = std::max<uint64_t>(mtu_bytes - 16u, cur_pay / div_step);
                         next_try_pay = cur_pay + step;
                     }
                 }
@@ -368,7 +495,7 @@ int main(int argc, char** argv) {
         const double b_per_d   = (d > 0u) ? (static_cast<double>(payload_bytes) / static_cast<double>(d)) : 0.0;
         const size_t dec_engine_and_mt = dws_engine + dmt;
 
-        std::printf("%-7u %-9.3f %-9.3f %-9.3f %-10zu %-10zu %-8.3f %-10.2f %-10.2f\n",
+        std::printf("%-7u %-9.3f %-9.3f %-9.3f %-10zu %-10zu %-8.3f %-11.2f %-10.2f\n",
                     d,
                     static_cast<double>(med_enc) / 1e6,
                     static_cast<double>(med_loc) / 1e6,
@@ -384,6 +511,7 @@ int main(int argc, char** argv) {
                 jf,
                 "{\"schema\":\"ocelot_sync_v1\",\"isa\":\"%s\",\"mode\":\"%s\",\"head\":\"%s\","
                 "\"threads\":%u,\"key_bytes\":%u,\"n_shared\":%u,\"d\":%u,\"d_remote\":%u,\"d_local\":%u,"
+                "\"max_diff\":%u,\"schedule_policy\":\"%s\","
                 "\"mtu_bytes\":%u,\"frames\":%u,\"datagram_bytes\":%zu,\"payload_bytes\":%zu,"
                 "\"consumed_bits\":%llu,\"final_pad_bits\":%zu,"
                 "\"encode_median_ns\":%llu,\"local_ingest_median_ns\":%llu,\"decode_median_ns\":%llu,"
@@ -392,6 +520,7 @@ int main(int argc, char** argv) {
                 "\"status\":\"ok\",\"verification\":\"exact_match\"}\n",
                 isa_label(active), mode_name, g24 ? "G24" : "G12",
                 threads, key_bytes, wl.n_shared, d, wl.d_remote, wl.d_local,
+                max_diff_cfg, sched_name,
                 mtu_bytes, frames_used, datagram_bytes, payload_bytes,
                 static_cast<unsigned long long>(consumed_bits), pad_bits,
                 static_cast<unsigned long long>(med_enc),

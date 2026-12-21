@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <vector>
 
 #define CHECK(cond) do { \
@@ -33,6 +35,157 @@ struct AlignedBuf {
     }
     ~AlignedBuf() { std::free(raw); }
 };
+
+
+#if !defined(__EMSCRIPTEN__)
+static uint8_t hex_nib(char c) {
+    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(10 + (c - 'a'));
+    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(10 + (c - 'A'));
+    CHECK(false);
+    return 0u;
+}
+
+static std::vector<uint8_t> parse_hex_blob(const std::string& h) {
+    if (h == "-" || h.empty()) return {};
+    CHECK((h.size() & 1u) == 0u);
+    std::vector<uint8_t> out(h.size() / 2u);
+    for (size_t i = 0u; i < out.size(); ++i) {
+        out[i] = static_cast<uint8_t>((hex_nib(h[2u * i]) << 4u) | hex_nib(h[2u * i + 1u]));
+    }
+    return out;
+}
+
+static std::vector<std::string> split_char(const std::string& str, char delim) {
+    std::vector<std::string> out;
+    size_t start = 0u;
+    while (true) {
+        const size_t pos = str.find(delim, start);
+        if (pos == std::string::npos) {
+            out.push_back(str.substr(start));
+            break;
+        }
+        out.push_back(str.substr(start, pos - start));
+        start = pos + 1u;
+    }
+    return out;
+}
+
+static void verify_shared_4lang_kats() {
+    std::string src = __FILE__;
+    const size_t sl = src.find_last_of("/\\");
+    const std::string dir = (sl == std::string::npos) ? "." : src.substr(0u, sl);
+    const std::string kat_path = dir + "/vectors/ocsy_4lang_kats.txt";
+    std::ifstream in(kat_path);
+    CHECK(in.is_open());
+
+    uint32_t pos_cnt = 0u, neg_hdr_cnt = 0u, neg_dec_cnt = 0u;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const auto cols = split_char(line, '\t');
+        CHECK(!cols.empty());
+        if (cols[0] == "POS") {
+            CHECK(cols.size() == 15u);
+            const uint32_t kb = static_cast<uint32_t>(std::strtoul(cols[2].c_str(), nullptr, 10));
+            const uint32_t mode = static_cast<uint32_t>(std::strtoul(cols[3].c_str(), nullptr, 10));
+            const uint32_t g24 = static_cast<uint32_t>(std::strtoul(cols[4].c_str(), nullptr, 10));
+            const uint32_t max_keys = static_cast<uint32_t>(std::strtoul(cols[5].c_str(), nullptr, 10));
+            const uint32_t max_diff = static_cast<uint32_t>(std::strtoul(cols[6].c_str(), nullptr, 10));
+            const uint32_t mtu = static_cast<uint32_t>(std::strtoul(cols[7].c_str(), nullptr, 10));
+            const auto sid = parse_hex_blob(cols[8]);
+            const auto exp = parse_hex_blob(cols[9]);
+            const auto rem_k = parse_hex_blob(cols[10]);
+            const auto loc_k = parse_hex_blob(cols[11]);
+            const auto frame_hexes = split_char(cols[12], ',');
+            const auto exp_rem = parse_hex_blob(cols[13]);
+            const auto exp_loc = parse_hex_blob(cols[14]);
+            CHECK(sid.size() == 16u);
+
+            ocelot_sync_config_t cfg{};
+            CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+            cfg.key_bytes = kb;
+            cfg.max_keys = max_keys;
+            cfg.max_diff = max_diff;
+            cfg.mtu_bytes = mtu;
+            cfg.flags = (g24 ? OCELOT_SYNC_FLAG_G24 : 0u) | ((mode == 1u) ? OCELOT_SYNC_FLAG_BORROW_SORTED : 0u);
+            std::memcpy(cfg.session_id, sid.data(), 16u);
+            if (!exp.empty()) {
+                CHECK(exp.size() == 32u);
+                cfg.exporter_bytes = 32u;
+                std::memcpy(cfg.channel_exporter, exp.data(), 32u);
+            }
+
+            size_t ews = 0u, dws = 0u, fb = 0u;
+            CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+            CHECK(ocelot_sync_frame_bytes_bound(&cfg, &fb) == OCELOT_OK);
+            AlignedBuf ea(ews), da(dws);
+            ocelot_sync_encoder_t* enc = nullptr;
+            ocelot_sync_decoder_t* dec = nullptr;
+            CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+            CHECK(ocelot_sync_encoder_ingest_batch(enc, rem_k.empty() ? nullptr : rem_k.data(), rem_k.size() / kb) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_local_batch(dec, loc_k.empty() ? nullptr : loc_k.data(), loc_k.size() / kb) == OCELOT_OK);
+
+            std::vector<uint8_t> fbuf(fb);
+            ocelot_status_t dst = OCELOT_NEED_MORE;
+            for (size_t fi = 0u; fi < frame_hexes.size(); ++fi) {
+                const auto exp_f = parse_hex_blob(frame_hexes[fi]);
+                size_t flen = 0u;
+                CHECK(ocelot_sync_encoder_emit_frame(enc, fbuf.data(), fbuf.size(), &flen) == OCELOT_OK);
+                CHECK(flen == exp_f.size() && std::memcmp(fbuf.data(), exp_f.data(), flen) == 0);
+                CHECK(ocelot_sync_decoder_ingest_frame(dec, exp_f.data(), exp_f.size()) == OCELOT_OK);
+                const void* slk = (mode == 1u) ? (loc_k.empty() ? reinterpret_cast<const void*>(1u) : loc_k.data()) : nullptr;
+                dst = ocelot_sync_decoder_decode(dec, slk, (mode == 1u) ? (loc_k.size() / kb) : 0u);
+                if (fi + 1u < frame_hexes.size()) CHECK(dst == OCELOT_NEED_MORE);
+            }
+            CHECK(dst == OCELOT_OK);
+            size_t rn = 0u, ln = 0u;
+            CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK);
+            CHECK(rn * kb == exp_rem.size() && ln * kb == exp_loc.size());
+            std::vector<uint8_t> got_r(exp_rem.size()), got_l(exp_loc.size());
+            CHECK(ocelot_sync_decoder_extract_diff(dec, rn ? got_r.data() : nullptr, rn, ln ? got_l.data() : nullptr, ln) == OCELOT_OK);
+            CHECK(got_r == exp_rem && got_l == exp_loc);
+            ++pos_cnt;
+        } else if (cols[0] == "NEG_HDR") {
+            CHECK(cols.size() == 3u);
+            const auto raw = parse_hex_blob(cols[2]);
+            ocelot_sync_wire_header_t wh{};
+            CHECK(ocelot_sync_wire_header_decode(raw.data(), raw.size(), &wh) != OCELOT_OK);
+            ++neg_hdr_cnt;
+        } else if (cols[0] == "NEG_DEC") {
+            CHECK(cols.size() == 11u);
+            ocelot_sync_config_t cfg{};
+            CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+            cfg.key_bytes = static_cast<uint32_t>(std::strtoul(cols[2].c_str(), nullptr, 10));
+            const uint32_t mode = static_cast<uint32_t>(std::strtoul(cols[3].c_str(), nullptr, 10));
+            const uint32_t g24 = static_cast<uint32_t>(std::strtoul(cols[4].c_str(), nullptr, 10));
+            cfg.max_keys = static_cast<uint32_t>(std::strtoul(cols[5].c_str(), nullptr, 10));
+            cfg.max_diff = static_cast<uint32_t>(std::strtoul(cols[6].c_str(), nullptr, 10));
+            cfg.mtu_bytes = static_cast<uint32_t>(std::strtoul(cols[7].c_str(), nullptr, 10));
+            cfg.flags = (g24 ? OCELOT_SYNC_FLAG_G24 : 0u) | ((mode == 1u) ? OCELOT_SYNC_FLAG_BORROW_SORTED : 0u);
+            const auto sid = parse_hex_blob(cols[8]);
+            std::memcpy(cfg.session_id, sid.data(), 16u);
+            const auto raw = parse_hex_blob(cols[10]);
+            size_t dws = 0u;
+            CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+            AlignedBuf da(dws);
+            ocelot_sync_decoder_t* dec = nullptr;
+            CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+            if (cols[9] == "ingest") {
+                CHECK(ocelot_sync_decoder_ingest_frame(dec, raw.data(), raw.size()) != OCELOT_OK);
+            } else {
+                CHECK(ocelot_sync_decoder_ingest_frame(dec, raw.data(), raw.size()) == OCELOT_OK);
+                CHECK(ocelot_sync_decoder_decode(dec, nullptr, 0u) != OCELOT_OK);
+            }
+            ++neg_dec_cnt;
+        }
+    }
+    CHECK(pos_cnt == 18u && neg_hdr_cnt == 6u && neg_dec_cnt == 4u);
+}
+#endif
 
 } // namespace
 
@@ -203,6 +356,9 @@ int main() {
         CHECK(ocelot_sync_wire_header_decode(bad, 33u, &wh) != OCELOT_OK);
     }
 
+    #if !defined(__EMSCRIPTEN__)
+    verify_shared_4lang_kats();
+#endif
     std::puts("PASS: test_sync_wire (OCSY 16B header, d=0, arbitrary MTU bit-cut invariance & malformed input gates)");
     return 0;
 }

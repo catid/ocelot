@@ -467,3 +467,254 @@ fn ocelot_sync_rateless_modes_merge_g24_and_tamper_guards() {
         DecodeProgress::Solved
     );
 }
+
+
+fn decode_hex_kat(h: &str) -> Vec<u8> {
+    if h == "-" || h.is_empty() {
+        return Vec::new();
+    }
+    assert_eq!(h.len() % 2, 0);
+    (0..h.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn sync_shared_4lang_kats_ssse3_and_stateful_mt_ingest() {
+    use ocelot::{
+        DecodeProgress, Isa, SyncConfig, SyncDecoder, SyncEncoder, SyncMtScratch,
+        SyncWireHeader, OCELOT_SYNC_FLAG_BORROW_SORTED, OCELOT_SYNC_FLAG_G24,
+    };
+
+    // SC1-P2-01: Invalid thread counts return OCELOT_INVALID_INPUT
+    let cfg_t = SyncConfig::gold(8, 4096, 128).unwrap();
+    for bad_t in [0u32, 9u32, 99u32] {
+        let Err(e1) = SyncMtScratch::new_sync(cfg_t, bad_t) else { panic!("expected err") };
+        assert_eq!(e1.code(), ocelot_sys::OCELOT_INVALID_INPUT);
+        let Err(e2) = SyncMtScratch::new_sync_decoder(cfg_t, bad_t) else { panic!("expected err") };
+        assert_eq!(e2.code(), ocelot_sys::OCELOT_INVALID_INPUT);
+        let mut e_tmp = SyncEncoder::new(cfg_t).unwrap();
+        assert_eq!(
+            e_tmp.ingest_batch_mt(&0u64.to_le_bytes(), bad_t).unwrap_err().code(),
+            ocelot_sys::OCELOT_INVALID_INPUT
+        );
+        let mut d_tmp = SyncDecoder::new(cfg_t).unwrap();
+        assert_eq!(
+            d_tmp.ingest_local_batch_mt(&0u64.to_le_bytes(), bad_t).unwrap_err().code(),
+            ocelot_sys::OCELOT_INVALID_INPUT
+        );
+        assert_eq!(
+            d_tmp.decode_mt(None, bad_t).unwrap_err().code(),
+            ocelot_sys::OCELOT_INVALID_INPUT
+        );
+    }
+
+    // SC1-P0-01: Forced Pure-SSSE3 sync round-trip on x86_64
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ssse3_cfg = SyncConfig::gold(16, 128, 32)
+            .unwrap()
+            .with_isa(Isa::Ssse3)
+            .with_mtu_bytes(192)
+            .with_session_id([0x42; 16]);
+        let mut enc_s = SyncEncoder::new(ssse3_cfg).unwrap();
+        let mut dec_s = SyncDecoder::new(ssse3_cfg).unwrap();
+        let mut rem_s = Vec::new();
+        let mut loc_s = Vec::new();
+        for i in 0u64..20 {
+            rem_s.extend_from_slice(&(0x1000 + i).to_le_bytes());
+            rem_s.extend_from_slice(&0xAAAABBBBCCCCDDDDu64.to_le_bytes());
+            loc_s.extend_from_slice(&(0x1000 + i).to_le_bytes());
+            loc_s.extend_from_slice(&0xAAAABBBBCCCCDDDDu64.to_le_bytes());
+        }
+        for i in 0u64..7 {
+            rem_s.extend_from_slice(&(0x5000 + i).to_le_bytes());
+            rem_s.extend_from_slice(&0x1111222233334444u64.to_le_bytes());
+        }
+        for i in 0u64..5 {
+            loc_s.extend_from_slice(&(0x9000 + i).to_le_bytes());
+            loc_s.extend_from_slice(&0x5555666677778888u64.to_le_bytes());
+        }
+        enc_s.ingest_batch(&rem_s).unwrap();
+        dec_s.ingest_local_batch(&loc_s).unwrap();
+        let mut solved_s = false;
+        for _ in 0..16 {
+            let f = enc_s.emit_frame().unwrap();
+            dec_s.ingest_frame(&f).unwrap();
+            if dec_s.decode(None).unwrap() == DecodeProgress::Solved {
+                solved_s = true;
+                break;
+            }
+        }
+        assert!(solved_s, "forced Pure-SSSE3 sync round-trip failed");
+        assert_eq!(dec_s.diff_counts().unwrap(), (7, 5));
+    }
+
+    // SC1-P1-05: >= 2,048-key (2,560 keys) parallel MT local ingestion in BOTH owned and borrowed-sorted modes
+    for borrow in [false, true] {
+        let mut flags = 0u32;
+        if borrow {
+            flags |= OCELOT_SYNC_FLAG_BORROW_SORTED;
+        }
+        let mt_cfg = SyncConfig::gold(8, 3000, 64)
+            .unwrap()
+            .with_flags(flags)
+            .with_session_id([0x79; 16]);
+        let mut keys_vec: Vec<[u8; 8]> = (0u64..2560)
+            .map(|i| ((i + 1).wrapping_mul(0x9E3779B97F4A7C15)).to_le_bytes())
+            .collect();
+        keys_vec.sort();
+        let loc_flat: Vec<u8> = keys_vec[..2540].iter().flat_map(|k| *k).collect();
+        let rem_flat: Vec<u8> = keys_vec[15..2560].iter().flat_map(|k| *k).collect();
+
+        let mut enc = SyncEncoder::new(mt_cfg).unwrap();
+        let mut dec_1t = SyncDecoder::new(mt_cfg).unwrap();
+        let mut dec_4t = SyncDecoder::new(mt_cfg).unwrap();
+        let mut scr4 = SyncMtScratch::new_sync_bidirectional(mt_cfg, 4).unwrap();
+        enc.ingest_batch_mt_with_scratch(&rem_flat, 4, &mut scr4).unwrap();
+        dec_1t.ingest_local_batch(&loc_flat).unwrap();
+        dec_4t
+            .ingest_local_batch_mt_with_scratch(&loc_flat, 4, &mut scr4)
+            .unwrap();
+        let sl = if borrow { Some(loc_flat.as_slice()) } else { None };
+        let mut s1 = false;
+        let mut s4 = false;
+        for _ in 0..16 {
+            let f = enc.emit_frame().unwrap();
+            if !s1 {
+                dec_1t.ingest_frame(&f).unwrap();
+                s1 = dec_1t.decode(sl).unwrap() == DecodeProgress::Solved;
+            }
+            if !s4 {
+                dec_4t.ingest_frame(&f).unwrap();
+                s4 = dec_4t.decode_mt_with_scratch(sl, 4, &mut scr4).unwrap() == DecodeProgress::Solved;
+            }
+            if s1 && s4 {
+                break;
+            }
+        }
+        assert!(s1 && s4);
+        assert_eq!(dec_1t.extract_diff().unwrap(), dec_4t.extract_diff().unwrap());
+        assert_eq!(dec_4t.diff_counts().unwrap(), (20, 15));
+    }
+
+    // SC1-P1-06: Shared 4-language C99 KAT corpus verification
+    let kat_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/vectors/ocsy_4lang_kats.txt");
+    let content = std::fs::read_to_string(&kat_path).expect("missing ocsy_4lang_kats.txt");
+    let mut pos_cnt = 0usize;
+    let mut neg_hdr_cnt = 0usize;
+    let mut neg_dec_cnt = 0usize;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        match cols[0] {
+            "POS" => {
+                assert_eq!(cols.len(), 15);
+                let kb: u32 = cols[2].parse().unwrap();
+                let mode: u32 = cols[3].parse().unwrap();
+                let g24: u32 = cols[4].parse().unwrap();
+                let max_keys: u32 = cols[5].parse().unwrap();
+                let max_diff: u32 = cols[6].parse().unwrap();
+                let mtu: u32 = cols[7].parse().unwrap();
+                let sid_v = decode_hex_kat(cols[8]);
+                let mut sid = [0u8; 16];
+                sid.copy_from_slice(&sid_v);
+                let exp_v = decode_hex_kat(cols[9]);
+                let rem_k = decode_hex_kat(cols[10]);
+                let loc_k = decode_hex_kat(cols[11]);
+                let frames_exp: Vec<Vec<u8>> = cols[12].split(',').map(decode_hex_kat).collect();
+                let exp_rem = decode_hex_kat(cols[13]);
+                let exp_loc = decode_hex_kat(cols[14]);
+
+                let mut fl = 0u32;
+                if g24 != 0 {
+                    fl |= OCELOT_SYNC_FLAG_G24;
+                }
+                if mode == 1 {
+                    fl |= OCELOT_SYNC_FLAG_BORROW_SORTED;
+                }
+                let mut cfg = SyncConfig::gold(kb, max_keys, max_diff)
+                    .unwrap()
+                    .with_flags(fl)
+                    .with_mtu_bytes(mtu)
+                    .with_session_id(sid);
+                if !exp_v.is_empty() {
+                    let mut exp = [0u8; 32];
+                    exp.copy_from_slice(&exp_v);
+                    cfg = cfg.with_channel_exporter(exp);
+                }
+
+                let mut enc = SyncEncoder::new(cfg).unwrap();
+                let mut dec = SyncDecoder::new(cfg).unwrap();
+                enc.ingest_batch(&rem_k).unwrap();
+                dec.ingest_local_batch(&loc_k).unwrap();
+
+                let sl = if mode == 1 { Some(loc_k.as_slice()) } else { None };
+                let mut prog = DecodeProgress::NeedMore;
+                for (fi, exp_f) in frames_exp.iter().enumerate() {
+                    let got_f = enc.emit_frame().unwrap();
+                    assert_eq!(&got_f, exp_f, "Rust frame {} mismatch on {}", fi, cols[1]);
+                    dec.ingest_frame(exp_f).unwrap();
+                    prog = dec.decode(sl).unwrap();
+                    if fi + 1 < frames_exp.len() {
+                        assert_eq!(prog, DecodeProgress::NeedMore);
+                    }
+                }
+                assert_eq!(prog, DecodeProgress::Solved);
+                let diff = dec.extract_diff().unwrap();
+                assert_eq!(diff.only_remote, exp_rem);
+                assert_eq!(diff.only_local, exp_loc);
+                pos_cnt += 1;
+            }
+            "NEG_HDR" => {
+                let raw = decode_hex_kat(cols[2]);
+                assert!(SyncWireHeader::decode(&raw).is_err(), "expected header error on {}", cols[1]);
+                neg_hdr_cnt += 1;
+            }
+            "NEG_DEC" => {
+                let kb: u32 = cols[2].parse().unwrap();
+                let mode: u32 = cols[3].parse().unwrap();
+                let g24: u32 = cols[4].parse().unwrap();
+                let max_keys: u32 = cols[5].parse().unwrap();
+                let max_diff: u32 = cols[6].parse().unwrap();
+                let mtu: u32 = cols[7].parse().unwrap();
+                let sid_v = decode_hex_kat(cols[8]);
+                let mut sid = [0u8; 16];
+                sid.copy_from_slice(&sid_v);
+                let mut fl = 0u32;
+                if g24 != 0 {
+                    fl |= OCELOT_SYNC_FLAG_G24;
+                }
+                if mode == 1 {
+                    fl |= OCELOT_SYNC_FLAG_BORROW_SORTED;
+                }
+                let cfg = SyncConfig::gold(kb, max_keys, max_diff)
+                    .unwrap()
+                    .with_flags(fl)
+                    .with_mtu_bytes(mtu)
+                    .with_session_id(sid);
+                let mut dec = SyncDecoder::new(cfg).unwrap();
+                let raw = decode_hex_kat(cols[10]);
+                if cols[9] == "ingest" {
+                    assert!(dec.ingest_frame(&raw).is_err(), "expected ingest error on {}", cols[1]);
+                } else if cols[9] == "decode" {
+                    dec.ingest_frame(&raw).unwrap();
+                    assert!(dec.decode(None).is_err(), "expected decode error on {}", cols[1]);
+                } else {
+                    dec.ingest_frame(&raw).unwrap();
+                    assert_ne!(dec.decode(None), Ok(DecodeProgress::Solved));
+                    assert!(dec.diff_counts().is_err());
+                }
+                neg_dec_cnt += 1;
+            }
+            other => panic!("unknown KAT tag {}", other),
+        }
+    }
+    assert_eq!((pos_cnt, neg_hdr_cnt, neg_dec_cnt), (18, 6, 4));
+}

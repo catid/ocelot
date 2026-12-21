@@ -54,7 +54,7 @@ static inline uint32_t core_parity64(uint64_t x) noexcept {
     return static_cast<uint32_t>((0x6996u >> (x & 15ULL)) & 1u);
 }
 
-/* Bounded degree <= 25 polynomial over GF(2^48) (216 B, `.su <= 3 KiB` iterative CZ!) */
+/* Bounded degree <= 25 polynomial over GF(2^48) (216 B; smaller-first `work[8]` = 1,728 B, `.su <= 4,096 B`) */
 struct CorePoly48 {
     int32_t  deg;
     uint64_t c[26];
@@ -191,13 +191,13 @@ static uint64_t poly_eval(const CorePoly48& p, uint64_t x) noexcept {
     return acc;
 }
 
-/* Iterative stack-bounded Cantor-Zassenhaus half-trace split (`0` recursion, `.su <= 2.5 KiB`) */
+/* Iterative stack-bounded Cantor-Zassenhaus half-trace split (`0` recursion, smaller-on-top `work[8]`, `.su <= 4,096 B`) */
 OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint64_t* out_roots, uint32_t& out_cnt) noexcept {
     out_cnt = 0u;
     if (f_in.deg == 0) return true;
     if (f_in.deg < 0) return false;
 
-    CorePoly48 work[24];
+    CorePoly48 work[8];
     uint32_t   wlen = 0u;
     work[wlen++] = f_in;
     uint64_t prng = 0x243F6A8885A308D3ULL ^ f_in.c[0] ^ (static_cast<uint64_t>(f_in.deg) << 40u);
@@ -249,9 +249,14 @@ OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint
             CorePoly48 g = poly_gcd(cur, tr);
             if (g.deg >= 1 && g.deg < cur.deg) {
                 CorePoly48 q = poly_div_exact(cur, g);
-                if (wlen + 2u > 24u) return false;
-                work[wlen++] = g;
-                work[wlen++] = q;
+                if (wlen + 2u > 8u) return false;
+                if (g.deg < q.deg) {
+                    work[wlen++] = q;
+                    work[wlen++] = g;
+                } else {
+                    work[wlen++] = g;
+                    work[wlen++] = q;
+                }
                 split_ok = true;
                 break;
             }

@@ -164,6 +164,52 @@ int main() {
         }
     }
 
-    std::puts("PASS: test_sync_haar (forced u48==0 + raw key==0, G1/G2/G3 + terminal G12/G24 peeling through d=2400)");
+    /* 3. SA-P2-02: Verify Plane-1 rollback bookkeeping leaves zero dangling ev_tok references to dead events */
+    {
+        ocelot_sync_config_t cfg{};
+        CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.key_bytes = 8u;
+        cfg.max_keys = 0u;
+        cfg.max_diff = 512u;
+        cfg.mtu_bytes = 256u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0xA5u ^ i);
+
+        std::vector<uint64_t> rem_k(220u);
+        for (uint32_t i = 0u; i < 220u; ++i) rem_k[i] = sync_core_splitmix64(0xCC0000ULL + i);
+
+        size_t ews = 0u, dws = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        AlignedBuf ea(ews), da(dws);
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t* dec = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_ingest_batch(enc, rem_k.data(), rem_k.size()) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec, nullptr, 0u) == OCELOT_OK);
+
+        uint8_t frame[256];
+        for (uint32_t f = 0u; f < 32u; ++f) {
+            size_t flen = 0u;
+            if (ocelot_sync_encoder_emit_frame(enc, frame, sizeof(frame), &flen) != OCELOT_OK) break;
+            CHECK(ocelot_sync_decoder_ingest_frame(dec, frame, flen) == OCELOT_OK);
+            const ocelot_status_t st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
+            const SyncDecoder& impl = *reinterpret_cast<const SyncDecoder*>(dec);
+            if (impl.active_overlay == 1u) {
+                for (uint32_t t = 0u; t < 2u; ++t) {
+                    for (uint32_t c = 1u; c <= (1u + 2u * impl.p1.splits_rx[t]); ++c) {
+                        const int32_t tok = impl.p1.cells[t][c].ev_tok;
+                        if (!impl.p1.cells[t][c].is_split && tok >= 0) {
+                            const uint32_t idx = static_cast<uint32_t>(tok) & 0x3FFFFFu;
+                            CHECK(idx < impl.p1.num_events_bump && impl.p1.events[idx].alive != 0u);
+                        }
+                    }
+                }
+            }
+            if (st == OCELOT_OK) break;
+        }
+    }
+
+    std::puts("PASS: test_sync_haar (forced u48==0 + raw key==0, rollback ev_tok invariant, G1/G2/G3 + terminal G12/G24 peeling through d=2400)");
     return 0;
 }

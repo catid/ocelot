@@ -13,11 +13,11 @@
 
 namespace ocelot {
 
-inline constexpr size_t kSyncHeaderArenaBytes = 65536u;   /* H = 64 KiB */
-inline constexpr size_t kSyncEncWorkerBytes   = 131072u;  /* 128 KiB per encoder worker */
-inline constexpr size_t kSyncDecWorkerBytes   = 262144u;  /* 256 KiB per decoder worker */
-inline constexpr size_t kSyncP1LeafOverlayMin = 2097152u; /* 2 * 32768 * 32 B = 2.0 MiB */
-inline constexpr size_t kSyncNgHiPoolBytes    = 262144u;  /* 256 KiB overflow pool */
+static constexpr size_t kSyncHeaderArenaBytes = 65536u;   /* H = 64 KiB */
+static constexpr size_t kSyncEncWorkerBytes   = 131072u;  /* 128 KiB per encoder worker */
+static constexpr size_t kSyncDecWorkerBytes   = 262144u;  /* 256 KiB per decoder worker */
+static constexpr size_t kSyncP1LeafOverlayMin = 2097152u; /* 2 * 32768 * 32 B = 2.0 MiB */
+static constexpr size_t kSyncNgHiPoolBytes    = 262144u;  /* 256 KiB overflow pool */
 
 static inline bool sync_align64_checked(size_t n, size_t& out) noexcept {
     if (n > SIZE_MAX - 63u) return false;
@@ -103,7 +103,7 @@ struct alignas(64) SyncMtIngestRec {
 };
 static_assert(sizeof(SyncMtIngestRec) == 64u, "SyncMtIngestRec must be 64 bytes");
 
-inline constexpr uint32_t kSyncMtChunkPerWorker = 1024u;
+static constexpr uint32_t kSyncMtChunkPerWorker = 1024u;
 
 /* 128 KiB per-worker encoder scratch (`sizeof == 131,072 B` exact) */
 struct alignas(64) SyncEncWorkerScratch {

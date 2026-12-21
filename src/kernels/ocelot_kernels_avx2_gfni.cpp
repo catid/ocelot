@@ -199,7 +199,7 @@ static inline __attribute__((always_inline)) void aes128_enc_xor_8x_ymm(
  * ========================================================================== */
 
 template <int R>
-static inline __attribute__((always_inline)) __m256i rotl64_256(__m256i x) noexcept {
+static inline __m256i rotl64_256(__m256i x) noexcept {
     if constexpr (R == 32) {
         return _mm256_shuffle_epi32(x, 0xB1);
     } else {
@@ -207,7 +207,7 @@ static inline __attribute__((always_inline)) __m256i rotl64_256(__m256i x) noexc
     }
 }
 
-static inline __attribute__((always_inline)) void sipround_ymm(__m256i& v0, __m256i& v1, __m256i& v2, __m256i& v3) noexcept {
+static inline void sipround_ymm(__m256i& v0, __m256i& v1, __m256i& v2, __m256i& v3) noexcept {
     v0 = _mm256_add_epi64(v0, v1); v1 = rotl64_256<13>(v1); v1 = _mm256_xor_si256(v1, v0); v0 = rotl64_256<32>(v0);
     v2 = _mm256_add_epi64(v2, v3); v3 = rotl64_256<16>(v3); v3 = _mm256_xor_si256(v3, v2);
     v0 = _mm256_add_epi64(v0, v3); v3 = rotl64_256<21>(v3); v3 = _mm256_xor_si256(v3, v0);
@@ -220,7 +220,7 @@ static inline __attribute__((always_inline)) void sipround_ymm(__m256i& v0, __m2
 #  define OCELOT_NOVEC_ATTR
 #endif
 
-static inline __attribute__((always_inline)) __m256i load_sip_word4_ymm(
+static inline __m256i load_sip_word4_ymm(
     const uint8_t* ptr, size_t base, size_t n, uint32_t kb, uint32_t word_off) noexcept {
     const uint64_t w0 = load_le64(ptr + (base + 0u) * kb + word_off);
     const uint64_t w1 = (n > 1u) ? load_le64(ptr + (base + 1u) * kb + word_off) : 0ULL;
@@ -230,7 +230,7 @@ static inline __attribute__((always_inline)) __m256i load_sip_word4_ymm(
                              static_cast<long long>(w1), static_cast<long long>(w0));
 }
 
-static inline __attribute__((always_inline)) __m256i load_sip_kb4_tail_ymm(const uint8_t* ptr, size_t base, size_t n) noexcept {
+static inline __m256i load_sip_kb4_tail_ymm(const uint8_t* ptr, size_t base, size_t n) noexcept {
     constexpr uint64_t kTag4 = 4ULL << 56;
     const uint64_t w0 = static_cast<uint64_t>(load_le32(ptr + (base + 0u) * 4u)) | kTag4;
     const uint64_t w1 = (n > 1u) ? (static_cast<uint64_t>(load_le32(ptr + (base + 1u) * 4u)) | kTag4) : kTag4;
@@ -450,51 +450,41 @@ static inline __attribute__((always_inline)) void emit_8x128_prng_vec_ymm(
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_tag32_odd + i), tags8);
 }
 
-static inline __attribute__((always_inline)) void accum_vtc_2x128_pos(
-    uint64_t& vlo, uint64_t& vhi, __m256i vv) noexcept {
-    const __m128i lo = _mm256_castsi256_si128(vv);
-    const __m128i hi = _mm256_extracti128_si256(vv, 1);
-    const uint64_t a0 = static_cast<uint64_t>(_mm_cvtsi128_si64(lo));
-    const uint64_t a1 = static_cast<uint64_t>(_mm_extract_epi64(lo, 1));
-    const uint64_t b0 = static_cast<uint64_t>(_mm_cvtsi128_si64(hi));
-    const uint64_t b1 = static_cast<uint64_t>(_mm_extract_epi64(hi, 1));
-    const uint64_t n0 = vlo + a0;
-    vhi += a1 + static_cast<uint64_t>(n0 < vlo);
-    const uint64_t n1 = n0 + b0;
-    vhi += b1 + static_cast<uint64_t>(n1 < n0);
-    vlo = n1;
-}
-
 static inline __attribute__((always_inline)) void accum_vtc_8x128_pos(
     uint64_t& vlo, uint64_t& vhi, __m256i v0, __m256i v1, __m256i v2, __m256i v3) noexcept {
-    accum_vtc_2x128_pos(vlo, vhi, v0);
-    accum_vtc_2x128_pos(vlo, vhi, v1);
-    accum_vtc_2x128_pos(vlo, vhi, v2);
-    accum_vtc_2x128_pos(vlo, vhi, v3);
-}
-
-static inline __attribute__((always_inline)) void accum_vtc_2x128_neg(
-    uint64_t& vlo, uint64_t& vhi, __m256i vv) noexcept {
-    const __m128i lo = _mm256_castsi256_si128(vv);
-    const __m128i hi = _mm256_extracti128_si256(vv, 1);
-    const uint64_t a0 = static_cast<uint64_t>(_mm_cvtsi128_si64(lo));
-    const uint64_t a1 = static_cast<uint64_t>(_mm_extract_epi64(lo, 1));
-    const uint64_t b0 = static_cast<uint64_t>(_mm_cvtsi128_si64(hi));
-    const uint64_t b1 = static_cast<uint64_t>(_mm_extract_epi64(hi, 1));
-    const uint64_t brw0 = static_cast<uint64_t>(vlo < a0);
-    const uint64_t n0 = vlo - a0;
-    vhi -= a1 + brw0;
-    const uint64_t brw1 = static_cast<uint64_t>(n0 < b0);
-    vlo = n0 - b0;
-    vhi -= b1 + brw1;
+    auto add2 = [&](__m256i vv) noexcept {
+        const __m128i lo = _mm256_castsi256_si128(vv);
+        const __m128i hi = _mm256_extracti128_si256(vv, 1);
+        const uint64_t a0 = static_cast<uint64_t>(_mm_cvtsi128_si64(lo));
+        const uint64_t a1 = static_cast<uint64_t>(_mm_extract_epi64(lo, 1));
+        const uint64_t b0 = static_cast<uint64_t>(_mm_cvtsi128_si64(hi));
+        const uint64_t b1 = static_cast<uint64_t>(_mm_extract_epi64(hi, 1));
+        const uint64_t n0 = vlo + a0;
+        vhi += a1 + static_cast<uint64_t>(n0 < vlo);
+        const uint64_t n1 = n0 + b0;
+        vhi += b1 + static_cast<uint64_t>(n1 < n0);
+        vlo = n1;
+    };
+    add2(v0); add2(v1); add2(v2); add2(v3);
 }
 
 static inline __attribute__((always_inline)) void accum_vtc_8x128_neg(
     uint64_t& vlo, uint64_t& vhi, __m256i v0, __m256i v1, __m256i v2, __m256i v3) noexcept {
-    accum_vtc_2x128_neg(vlo, vhi, v0);
-    accum_vtc_2x128_neg(vlo, vhi, v1);
-    accum_vtc_2x128_neg(vlo, vhi, v2);
-    accum_vtc_2x128_neg(vlo, vhi, v3);
+    auto sub2 = [&](__m256i vv) noexcept {
+        const __m128i lo = _mm256_castsi256_si128(vv);
+        const __m128i hi = _mm256_extracti128_si256(vv, 1);
+        const uint64_t a0 = static_cast<uint64_t>(_mm_cvtsi128_si64(lo));
+        const uint64_t a1 = static_cast<uint64_t>(_mm_extract_epi64(lo, 1));
+        const uint64_t b0 = static_cast<uint64_t>(_mm_cvtsi128_si64(hi));
+        const uint64_t b1 = static_cast<uint64_t>(_mm_extract_epi64(hi, 1));
+        const uint64_t brw0 = static_cast<uint64_t>(vlo < a0);
+        const uint64_t n0 = vlo - a0;
+        vhi -= a1 + brw0;
+        const uint64_t brw1 = static_cast<uint64_t>(n0 < b0);
+        vlo = n0 - b0;
+        vhi -= b1 + brw1;
+    };
+    sub2(v0); sub2(v1); sub2(v2); sub2(v3);
 }
 
 alignas(16) static constexpr uint64_t kVtcChainXor128_a2g[2] = {kVtcChainXorLo, kVtcChainXorHi};

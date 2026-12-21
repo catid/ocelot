@@ -1756,7 +1756,8 @@ def scan_avx512_hot_loop_zmm_spills(
                     loop_store_slots.add(sk)
                 elif sk in zmm_store_slots:
                     loop_load_slots.add(sk)
-            active_outer_spill_slots = loop_store_slots & loop_load_slots
+            is_nat_loop = lp in natural_loops
+            active_spill_slots = loop_load_slots if is_nat_loop else (loop_store_slots & loop_load_slots)
             for idx in body_idxs:
                 addr, mnem, code, _raw_code, orig = insns[idx][0], insns[idx][1], insns[idx][2], insns[idx][3], insns[idx][4]
                 if addr in seen_addrs or "%zmm" not in code:
@@ -1764,10 +1765,7 @@ def scan_avx512_hot_loop_zmm_spills(
                 sk = _extract_stack_slot_key(code, has_rbp_frame, aliases_at[idx])
                 if sk is None:
                     continue
-                if is_inner and (ZMM_MOVE_MNEM_RE.match(mnem) or sk in zmm_store_slots):
-                    seen_addrs.add(addr)
-                    spills.append((fn_name, orig))
-                elif not is_inner and sk in active_outer_spill_slots:
+                if (is_inner and (ZMM_MOVE_MNEM_RE.match(mnem) or sk in zmm_store_slots)) or (sk in active_spill_slots):
                     seen_addrs.add(addr)
                     spills.append((fn_name, orig))
     return spills
@@ -1861,18 +1859,18 @@ def scan_avx2_hot_loop_ymm_spills(
     return spills
 
 
-scan_avx2_v2_hot_loop_ymm_spills = scan_avx2_hot_loop_ymm_spills
-
-def scan_sync_hot_loop_xmm_spills(
+def scan_x86_hot_loop_xmm_spills(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
     jtab_targets_by_fn_idx: Optional[Dict[int, Dict[int, Set[int]]]] = None,
 ) -> List[Tuple[str, str]]:
-    """Detect 16-byte %xmm register-allocator stack spills and folded reloads inside
-    synchronization natural loops across x86 SIMD TUs."""
+    """Detect 16-byte %xmm register-allocator stack spills and folded reloads across ALL
+    functions (stream and sync), ALL natural loops (including preheader %xmm stores), and
+    transitive loop callees, using forward CFG reaching-XMM-store tracking so subsequent
+    GPR stack-slot reuse never masks a completed vector spill lifetime."""
     spills: List[Tuple[str, str]] = []
     loop_callees = _collect_x86_loop_called_intra_tu_fns(func_insns, jtab_targets_by_fn_idx)
     for fi, (fn_name, insns) in enumerate(func_insns):
-        if not insns or "sync" not in fn_name:
+        if not insns:
             continue
         has_rbp_frame = any(
             bool(re.match(r"^(?:movq?\s+%rsp\s*,\s*%rbp|leaq?\s+[^,]*\(%rsp\)[^,]*,\s*%rbp)$", ins[2]))
@@ -1885,32 +1883,63 @@ def scan_sync_hot_loop_xmm_spills(
         if not natural_loops and not is_loop_callee:
             continue
 
-        xmm_store_slots: Set[str] = set()
-        gpr_touched_slots: Set[str] = set()
+        n_ins = len(insns)
+        gen_slot: List[Optional[str]] = [None] * n_ins
+        kill_slot: List[Optional[str]] = [None] * n_ins
+        has_any_xmm_store = False
         for idx, ins in enumerate(insns):
             mnem, code = ins[1], ins[2]
+            parts = [pt.strip() for pt in code.split(",")]
             if "%xmm" in code and XMM_MOVE_MNEM_RE.match(mnem):
-                parts = [p.strip() for p in code.split(",")]
                 if len(parts) >= 2 and "%xmm" in parts[0]:
                     sk = _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx])
                     if sk is not None:
-                        xmm_store_slots.add(sk)
+                        gen_slot[idx] = sk
+                        has_any_xmm_store = True
             elif "%xmm" not in code and "%ymm" not in code and "%zmm" not in code:
-                sk = _extract_stack_slot_key(code, has_rbp_frame, aliases_at[idx])
-                if sk is not None:
-                    gpr_touched_slots.add(sk)
-        pure_xmm_slots = xmm_store_slots - gpr_touched_slots
-        if not pure_xmm_slots:
+                if len(parts) >= 2 and mnem.startswith("mov"):
+                    sk = _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx])
+                    if sk is not None:
+                        kill_slot[idx] = sk
+        if not has_any_xmm_store:
             continue
+
+        succs, _preds = _build_x86_cfg(insns, exact_ind)
+        reach_in: List[Set[str]] = [set() for _ in range(n_ins)]
+        wl: List[int] = [0]
+        in_wl: Set[int] = {0}
+        while wl:
+            u = wl.pop()
+            in_wl.discard(u)
+            out_u = set(reach_in[u])
+            ks = kill_slot[u]
+            if ks is not None:
+                out_u.discard(ks)
+            gs = gen_slot[u]
+            if gs is not None:
+                out_u.add(gs)
+            if not out_u:
+                continue
+            for v in succs[u]:
+                if not out_u.issubset(reach_in[v]):
+                    reach_in[v].update(out_u)
+                    if v not in in_wl:
+                        in_wl.add(v)
+                        wl.append(v)
 
         regions: List[FrozenSet[int]] = list(natural_loops)
         if is_loop_callee:
-            regions.append(frozenset(range(len(insns))))
+            regions.append(frozenset(range(n_ins)))
 
         seen_addrs: Set[int] = set()
         for lp in regions:
             body_idxs = sorted(lp)
-            if not any("%xmm" in insns[idx][2] and not XMM_MOVE_MNEM_RE.match(insns[idx][1]) for idx in body_idxs):
+            has_xmm_work = any(
+                ("%xmm" in insns[idx][2] and not XMM_MOVE_MNEM_RE.match(insns[idx][1]))
+                or (insns[idx][1] in ("call", "callq"))
+                for idx in body_idxs
+            )
+            if not has_xmm_work:
                 continue
             body_loads: Set[str] = set()
             body_stores: Set[str] = set()
@@ -1919,18 +1948,11 @@ def scan_sync_hot_loop_xmm_spills(
                 if "%xmm" not in code:
                     continue
                 sk = _extract_stack_slot_key(code, has_rbp_frame, aliases_at[idx])
-                if sk is None or sk not in pure_xmm_slots:
+                if sk is None:
                     continue
-                parts = [p.strip() for p in code.split(",")]
-                is_pure_store = (
-                    bool(XMM_MOVE_MNEM_RE.match(mnem))
-                    and len(parts) >= 2
-                    and "%xmm" in parts[0]
-                    and _extract_stack_slot_key(parts[-1], has_rbp_frame, aliases_at[idx]) == sk
-                )
-                if is_pure_store:
+                if gen_slot[idx] == sk:
                     body_stores.add(sk)
-                else:
+                elif sk in reach_in[idx]:
                     body_loads.add(sk)
             active_loads = body_loads if (lp in natural_loops) else (body_loads & body_stores)
             if not active_loads:
@@ -1944,6 +1966,9 @@ def scan_sync_hot_loop_xmm_spills(
                     seen_addrs.add(addr)
                     spills.append((fn_name, orig))
     return spills
+
+
+scan_sync_hot_loop_xmm_spills = scan_x86_hot_loop_xmm_spills
 
 
 
@@ -2141,8 +2166,8 @@ def check_x86_tu_isa_rules(
             for fn_sp, ln_sp in scan_avx2_hot_loop_ymm_spills(parsed_funcs, jtab_targets_by_fn_idx):
                 errors.append(f"{label}: hot-loop YMM stack spill in '{fn_sp}': '{ln_sp}'")
         if check_zmm_spills and tier in ("SSSE3_PURE", "SSSE3", "SSSE3_PCLMUL", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI"):
-            for fn_sp, ln_sp in scan_sync_hot_loop_xmm_spills(parsed_funcs, jtab_targets_by_fn_idx):
-                errors.append(f"{label}: hot-loop sync XMM stack spill in '{fn_sp}': '{ln_sp}'")
+            for fn_sp, ln_sp in scan_x86_hot_loop_xmm_spills(parsed_funcs, jtab_targets_by_fn_idx):
+                errors.append(f"{label}: hot-loop XMM stack spill in '{fn_sp}': '{ln_sp}'")
     else:
         for line in asm.splitlines():
             toks = line.split()
@@ -2767,8 +2792,9 @@ def audit_obj_hygiene(obj_path: Path, use_llvm: bool = False) -> List[str]:
         else:
             grp = subprocess.run([readelf_bin, "-gW", str(obj_path)], check=True, capture_output=True, text=True)
             for line in grp.stdout.splitlines():
-                if ".text" in line:
-                    errors.append(f"{obj_path}: forbidden executable .text COMDAT group: '{line.strip()}'")
+                sline = line.strip()
+                if sline.startswith("COMDAT group section") or ".text" in sline:
+                    errors.append(f"{obj_path}: forbidden ELF COMDAT group: '{sline}'")
                     break
             syms = subprocess.run([readelf_bin, "-Ws", str(obj_path)], check=True, capture_output=True, text=True)
             for line in syms.stdout.splitlines():
@@ -2889,6 +2915,63 @@ def audit_arm64_obj(
     return errors
 
 
+def scan_wasm_comdat_groups(wasm_bytes: bytes) -> List[str]:
+    """Parse WebAssembly binary custom 'linking' section for WASM_COMDAT_INFO (subsection 7)."""
+    if len(wasm_bytes) < 8 or wasm_bytes[:8] != b"\x00asm\x01\x00\x00\x00":
+        return []
+
+    def read_uleb(buf: bytes, pos: int) -> Tuple[int, int]:
+        val = 0
+        shift = 0
+        while pos < len(buf):
+            b = buf[pos]
+            pos += 1
+            val |= (b & 0x7F) << shift
+            if (b & 0x80) == 0:
+                return val, pos
+            shift += 7
+        return val, pos
+
+    comdats: List[str] = []
+    pos = 8
+    n = len(wasm_bytes)
+    while pos < n:
+        sec_id = wasm_bytes[pos]
+        pos += 1
+        sec_len, pos = read_uleb(wasm_bytes, pos)
+        sec_end = min(n, pos + sec_len)
+        if sec_id == 0 and pos < sec_end:
+            name_len, p2 = read_uleb(wasm_bytes, pos)
+            sec_name = wasm_bytes[p2 : p2 + name_len].decode("utf-8", errors="replace")
+            p2 += name_len
+            if sec_name == "linking" and p2 < sec_end:
+                _ver, p2 = read_uleb(wasm_bytes, p2)
+                while p2 < sec_end:
+                    sub_ty = wasm_bytes[p2]
+                    p2 += 1
+                    sub_len, p2 = read_uleb(wasm_bytes, p2)
+                    sub_end = min(sec_end, p2 + sub_len)
+                    if sub_ty == 7 and p2 < sub_end:  # WASM_COMDAT_INFO (subsection 7; 5 is WASM_SEGMENT_INFO)
+                        cnt, p3 = read_uleb(wasm_bytes, p2)
+                        for _ in range(cnt):
+                            if p3 >= sub_end:
+                                break
+                            clen, p3 = read_uleb(wasm_bytes, p3)
+                            cname = wasm_bytes[p3 : p3 + clen].decode("utf-8", errors="replace")
+                            p3 += clen
+                            _flags, p3 = read_uleb(wasm_bytes, p3)
+                            scnt, p3 = read_uleb(wasm_bytes, p3)
+                            for _ in range(scnt):
+                                if p3 >= sub_end:
+                                    break
+                                p3 += 1  # kind
+                                _idx, p3 = read_uleb(wasm_bytes, p3)
+                            comdats.append(cname)
+                    p2 = sub_end
+        pos = sec_end
+    return comdats
+
+
 def audit_wasm_obj(
     obj_path: Path,
     require_simd_ops: bool = True,
@@ -2899,9 +2982,13 @@ def audit_wasm_obj(
     errors: List[str] = []
     if not obj_path.exists():
         return [f"Missing WASM object {obj_path}"]
-    raw_magic = obj_path.read_bytes()[:4]
+    wasm_bytes = obj_path.read_bytes()
+    raw_magic = wasm_bytes[:4]
     if raw_magic != b"\x00asm":
         return [f"{obj_path}: expected WebAssembly magic \\0asm, got {raw_magic!r}"]
+    wasm_comdats = scan_wasm_comdat_groups(wasm_bytes)
+    if wasm_comdats:
+        errors.append(f"{obj_path}: forbidden WASM COMDAT group(s): {wasm_comdats[:4]}")
     objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump")
     hdr = subprocess.run([objdump_bin, "-h", str(obj_path)], check=True, capture_output=True, text=True)
     if "wasm" not in hdr.stdout.lower():
@@ -4504,15 +4591,15 @@ def run_selftest() -> None:
 
     # Outer-loop folded YMM reload (`vpand 0x40(%rsp), %ymm1, %ymm2`) in v2 AVX2 kernel must fail (R1-P1-15)
     avx2_outer_ymm = (
-        "0000000000000000 <tu_v2_sr_irs_encode_planes128>:\n"
+        "0000000000000000 <tu_sync_outer_ymm_fixture>:\n"
         "       0:\tc5 fd 7f 44 24 40\tvmovdqa %ymm0,0x40(%rsp)\n"
         "      10:\tc5 f5 db 54 24 40\tvpand 0x40(%rsp),%ymm1,%ymm2\n"
         "      20:\tc5 ed ef db\tvpxor %ymm3,%ymm2,%ymm3\n"
-        "      24:\t75 fa\tjne 20 <tu_v2_sr_irs_encode_planes128+0x20>\n"
-        "      28:\t75 e6\tjne 10 <tu_v2_sr_irs_encode_planes128+0x10>\n"
+        "      24:\t75 fa\tjne 20 <tu_sync_outer_ymm_fixture+0x20>\n"
+        "      28:\t75 e6\tjne 10 <tu_sync_outer_ymm_fixture+0x10>\n"
     )
-    expect(len(scan_avx2_v2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(avx2_outer_ymm))) == 1,
-           "missed outer-loop folded vpand YMM spill in tu_v2_sr_irs_encode_planes128")
+    expect(len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(avx2_outer_ymm))) == 1,
+           "missed outer-loop folded vpand YMM spill in tu_sync_outer_ymm_fixture")
     sync_xmm_spill_asm = (
         "0000000000000000 <tu_sync_ingest_tile>:\n"
         "       0:\t66 0f 7f 44 24 30\tmovdqa %xmm0,0x30(%rsp)\n"
@@ -4706,15 +4793,15 @@ def run_selftest() -> None:
 
 
     # 10. R2-P1-02 & R2-P2-03 self-tests:
-    # 10a. Non-v2 AVX2 function YMM spill MUST be caught (no tu_v2_/v2_ name filter!)
-    non_v2_avx2_spill = (
+    # 10a. Stream AVX2 function YMM spill MUST be caught (no function-name filter!)
+    stream_avx2_spill = (
         "0000000000000000 <avx2_prf_eval_batch>:\n"
         "       0:\tc5 fd 7f 44 24 20\tvmovdqa %ymm0,0x20(%rsp)\n"
         "      10:\tc5 f5 ef 54 24 20\tvpxor 0x20(%rsp),%ymm1,%ymm2\n"
         "      18:\t75 f6\tjne 10 <avx2_prf_eval_batch+0x10>\n"
         "      1a:\tc3\tretq\n"
     )
-    expect(len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(non_v2_avx2_spill))) == 1,
+    expect(len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(stream_avx2_spill))) == 1,
            "missed YMM hot-loop spill in non-v2 function avx2_prf_eval_batch")
 
     # 10b. Intra-TU loop-called helper YMM spill + stack-derived GPR alias (%r12 = %rsp + 0x40) MUST be caught!
@@ -6504,6 +6591,69 @@ def run_selftest() -> None:
                 f"R8-P2-03/R10-P2-03: _audit_linked_targets failed library=OK + symlinked executable=REJECT: {dedup_errs}",
             )
 
+    # R2 negative fixtures: preheader ZMM store -> outer loop reload (SB-P0-01),
+    # GPR-reused stack slot XMM spill (SB-P0-02), stream-function XMM spill across call (SB-P0-03),
+    # and WASM linking COMDAT group (SB-P0-05).
+    prehdr_zmm_outer = (
+        "0000000000000000 <tu_sync_ingest_tile>:\n"
+        "   0:\t62 f1 fe 48 7f 84 24 c0 00 00 00\tvmovdqu64 %zmm0,0xc0(%rsp)\n"
+        "  10:\t62 f1 fe 48 6f 8c 24 c0 00 00 00\tvmovdqu64 0xc0(%rsp),%zmm1\n"
+        "  1b:\t62 f1 f5 48 ef d1\tvpxorq %zmm1,%zmm1,%zmm2\n"
+        "  20:\t48 ff c0\tinc    %rax\n"
+        "  23:\t75 fb\tjne    20 <tu_sync_ingest_tile+0x20>\n"
+        "  25:\t75 e9\tjne    10 <tu_sync_ingest_tile+0x10>\n"
+        "  27:\tc3\tret\n"
+    )
+    expect(
+        len(scan_avx512_hot_loop_zmm_spills(parse_x86_disassembly_funcs(prehdr_zmm_outer))) >= 1,
+        "SB-P0-01: missed preheader ZMM store feeding outer-loop reload",
+    )
+
+    gpr_reused_xmm_spill = (
+        "0000000000000000 <tu_sync_binary_backsub>:\n"
+        "  10:\tc5 f9 7f 44 24 30\tvmovdqa %xmm0,0x30(%rsp)\n"
+        "  16:\tc5 f9 ef 4c 24 30\tvpxor  0x30(%rsp),%xmm0,%xmm1\n"
+        "  1c:\t48 89 44 24 30\tmov    %rax,0x30(%rsp)\n"
+        "  21:\t75 ed\tjne    10 <tu_sync_binary_backsub+0x10>\n"
+        "  23:\tc3\tret\n"
+    )
+    expect(
+        len(scan_x86_hot_loop_xmm_spills(parse_x86_disassembly_funcs(gpr_reused_xmm_spill))) >= 1,
+        "SB-P0-02: missed XMM spill on stack slot later reused by GPR store",
+    )
+
+    stream_call_xmm_spill = (
+        "0000000000000000 <ssse3_prf_eval_batch>:\n"
+        "  10:\t66 0f 7f 4c 24 30\tmovdqa %xmm1,0x30(%rsp)\n"
+        "  16:\te8 00 01 00 00\tcall   11b <aes128_mmo_ssse3>\n"
+        "  1b:\t66 0f 6f 4c 24 30\tmovdqa 0x30(%rsp),%xmm1\n"
+        "  21:\t75 ed\tjne    10 <ssse3_prf_eval_batch+0x10>\n"
+        "  23:\tc3\tret\n"
+    )
+    expect(
+        len(scan_x86_hot_loop_xmm_spills(parse_x86_disassembly_funcs(stream_call_xmm_spill))) >= 1,
+        "SB-P0-03: missed stream PRF XMM spill across call",
+    )
+
+    # Synthetic WASM custom 'linking' section with WASM_SEGMENT_INFO (5, allowed) + WASM_COMDAT_INFO (7, forbidden)
+    wasm_seg_sub = b"\x01\x0e.rodata..L.str\x00\x00"
+    wasm_seg_only_payload = b"\x07linking\x02\x05" + bytes([len(wasm_seg_sub)]) + wasm_seg_sub
+    wasm_seg_only_bin = b"\x00asm\x01\x00\x00\x00\x00" + bytes([len(wasm_seg_only_payload)]) + wasm_seg_only_payload
+    expect(
+        scan_wasm_comdat_groups(wasm_seg_only_bin) == [],
+        "SB-P0-05: WASM_SEGMENT_INFO (subsection 5) falsely flagged as COMDAT",
+    )
+    wasm_comdat_sub = b"\x01\x04kFoo\x00\x01\x00\x00"
+    wasm_linking_payload = (
+        b"\x07linking\x02\x05" + bytes([len(wasm_seg_sub)]) + wasm_seg_sub
+        + b"\x07" + bytes([len(wasm_comdat_sub)]) + wasm_comdat_sub
+    )
+    wasm_comdat_bin = b"\x00asm\x01\x00\x00\x00\x00" + bytes([len(wasm_linking_payload)]) + wasm_linking_payload
+    expect(
+        scan_wasm_comdat_groups(wasm_comdat_bin) == ["kFoo"],
+        "SB-P0-05: missed WASM linking WASM_COMDAT_INFO (subsection 7) group",
+    )
+
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))
 
@@ -6741,7 +6891,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     parts: List[str] = []
     if n_objs > 0:
-        parts.append(f"audited {n_objs} object(s) (0 ISA/VEX/EVEX/opmask leaks, 0 ZMM/Q spills, 0 non-GFNI/inv leaks, 0 .init_array/COMDAT/weak-FUNC, .su <= {args.max_stack_bytes} B)")
+        parts.append(f"audited {n_objs} object(s) (0 ISA/VEX/EVEX/opmask leaks, 0 ZMM/YMM/XMM/Q spills, 0 non-GFNI/inv leaks, 0 .init_array/COMDAT-groups/weak-FUNC, .su <= {args.max_stack_bytes} B)")
     if verified_cc:
         parts.append("compile_commands verified (-fno-exceptions -fno-rtti -fno-lto, 0 -march=native)")
     if verified_hooks > 0:

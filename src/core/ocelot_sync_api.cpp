@@ -37,26 +37,35 @@ static void sync_replay_plane1(ocelot::SyncDecoder& dec) noexcept {
     dec.ingested_p1_split = 0u;
 }
 
-static ocelot_status_t sync_try_plane2_and_commit(ocelot::SyncDecoder& dec) noexcept {
+static ocelot_status_t sync_try_plane2_and_commit(
+    ocelot::SyncDecoder& dec,
+    bool stream_exhausted) noexcept
+{
     dec.last_p2_try_r = dec.parse_p2_r;
+    dec.last_fail_nullity_cap = 0u;
     ocelot::sync_bind_plane2_overlay(dec);
     if (!ocelot::sync_p2_prepare_groups(dec)) {
-        if (dec.stage2a_failed_atomic == 2u) {
+        if (dec.prepare_stage2a_err == ocelot::kSyncS2aHardCap ||
+            (dec.prepare_stage2a_err == ocelot::kSyncS2aNullityCap && stream_exhausted)) {
             dec.state = ocelot::SyncDecState::kFailed;
             return OCELOT_CAPACITY;
+        }
+        if (dec.prepare_stage2a_err == ocelot::kSyncS2aNullityCap) {
+            dec.last_fail_nullity_cap = 1u;
         }
         return OCELOT_NEED_MORE;
     }
 
     if (dec.p2.d_items > 0u) {
         const uint32_t nw = dec.active_threads;
-        for (uint32_t w = 0u; w < nw; ++w) {
-            const uint32_t gb = (ocelot::kSyncP2Groups * w) / nw;
-            const uint32_t ge = (ocelot::kSyncP2Groups * (w + 1u)) / nw;
-            for (uint32_t g = gb; g < ge; ++g) dec.group_worker_id[g] = w;
-        }
-
+        uint32_t eff_nw = 1u;
         if (nw > 1u && dec.p2.d_items >= 512u && dec.active_thread_fn != nullptr) {
+            eff_nw = nw;
+            for (uint32_t w = 0u; w < nw; ++w) {
+                const uint32_t gb = (ocelot::kSyncP2Groups * w) / nw;
+                const uint32_t ge = (ocelot::kSyncP2Groups * (w + 1u)) / nw;
+                for (uint32_t g = gb; g < ge; ++g) dec.group_worker_id[g] = w;
+            }
             const ocelot_status_t pst = ocelot::sync_run_parallel(
                 nw, dec.active_thread_fn, dec.active_pool_ctx, &sync_stage2a_par_worker, &dec);
             if (pst != OCELOT_OK) {
@@ -68,12 +77,20 @@ static ocelot_status_t sync_try_plane2_and_commit(ocelot::SyncDecoder& dec) noex
             (void)ocelot::sync_build_local(dec, 0u, ocelot::kSyncP2Groups);
         }
 
-        const uint32_t s2a_err = __atomic_load_n(&dec.stage2a_failed_atomic, __ATOMIC_ACQUIRE);
-        if (s2a_err == 2u) {
+        uint32_t s2a_err = ocelot::kSyncS2aOk;
+        for (uint32_t w = 0u; w < eff_nw; ++w) {
+            if (dec.worker_stage2a_err[w] > s2a_err) s2a_err = dec.worker_stage2a_err[w];
+        }
+        if (s2a_err == ocelot::kSyncS2aHardCap ||
+            (s2a_err == ocelot::kSyncS2aNullityCap && stream_exhausted)) {
             dec.state = ocelot::SyncDecState::kFailed;
             return OCELOT_CAPACITY;
         }
-        if (s2a_err != 0u) {
+        if (s2a_err == ocelot::kSyncS2aNullityCap) {
+            dec.last_fail_nullity_cap = 1u;
+            return OCELOT_NEED_MORE;
+        }
+        if (s2a_err != ocelot::kSyncS2aOk) {
             return OCELOT_NEED_MORE;
         }
         if (!ocelot::sync_solve_global(dec)) {
@@ -179,7 +196,7 @@ static ocelot_status_t sync_decode_common(
 
     if (dec.have_cached_locs != 0u) {
         if (dec.parse_p2_r != dec.last_p2_try_r || stream_exhausted) {
-            const ocelot_status_t st = sync_try_plane2_and_commit(dec);
+            const ocelot_status_t st = sync_try_plane2_and_commit(dec, stream_exhausted);
             if (st == OCELOT_OK || st == OCELOT_CAPACITY || st == OCELOT_BAD_STATE) return st;
             if (st == OCELOT_NEED_MORE && dec.parse_p1_split == dec.last_p1_fail_splits && !stream_exhausted) {
                 return OCELOT_NEED_MORE;
@@ -190,7 +207,7 @@ static ocelot_status_t sync_decode_common(
         } else {
             if (stream_exhausted) {
                 dec.state = ocelot::SyncDecState::kFailed;
-                return OCELOT_EXHAUSTED;
+                return (dec.last_fail_nullity_cap != 0u) ? OCELOT_CAPACITY : OCELOT_EXHAUSTED;
             }
             return OCELOT_NEED_MORE;
         }
@@ -232,13 +249,13 @@ static ocelot_status_t sync_decode_common(
     dec.last_p1_fail_splits = dec.parse_p1_split;
     dec.last_p1_fail_hm     = dec.wire_head_rx;
 
-    const ocelot_status_t pst = sync_try_plane2_and_commit(dec);
+    const ocelot_status_t pst = sync_try_plane2_and_commit(dec, stream_exhausted);
     if (pst == OCELOT_OK || pst == OCELOT_CAPACITY || pst == OCELOT_BAD_STATE) {
         return pst;
     }
     if (stream_exhausted) {
         dec.state = ocelot::SyncDecState::kFailed;
-        return OCELOT_EXHAUSTED;
+        return (dec.last_fail_nullity_cap != 0u) ? OCELOT_CAPACITY : OCELOT_EXHAUSTED;
     }
     return OCELOT_NEED_MORE;
 }

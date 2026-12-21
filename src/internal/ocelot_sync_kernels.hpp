@@ -40,30 +40,30 @@ static inline uint32_t sync_ctz32(uint32_t x) noexcept {
 #endif
 }
 
-inline constexpr uint64_t kSyncGf48Mask      = 0xFFFFFFFFFFFFULL;
-inline constexpr uint64_t kSyncGf48Poly      = 0x2DULL; /* x^48 + x^5 + x^3 + x^2 + 1 */
-inline constexpr uint64_t kSyncC1            = 0x9E3779B97F4BULL;
-inline constexpr uint64_t kSyncC1Inv         = 0x5096475F8E67ULL;
-inline constexpr uint64_t kSyncChkConst      = 0x00C4EC4B175A17E5ULL;
+static constexpr uint64_t kSyncGf48Mask      = 0xFFFFFFFFFFFFULL;
+static constexpr uint64_t kSyncGf48Poly      = 0x2DULL; /* x^48 + x^5 + x^3 + x^2 + 1 */
+static constexpr uint64_t kSyncC1            = 0x9E3779B97F4BULL;
+static constexpr uint64_t kSyncC1Inv         = 0x5096475F8E67ULL;
+static constexpr uint64_t kSyncChkConst      = 0x00C4EC4B175A17E5ULL;
 
-inline constexpr uint32_t kSyncP2Groups      = 128u;
-inline constexpr uint32_t kSyncP2GroupMask   = 127u;
-inline constexpr uint32_t kSyncP2Tables      = 3u;
-inline constexpr uint32_t kSyncP2Slots       = 1024u;
-inline constexpr uint32_t kSyncP2SlotMask    = 1023u;
-inline constexpr uint32_t kSyncP2TotalSlots  = kSyncP2Groups * kSyncP2Tables * kSyncP2Slots; /* 393,216 */
-inline constexpr uint32_t kSyncP2DirtyWords  = kSyncP2TotalSlots / 64u;                      /* 6,144 */
-inline constexpr uint32_t kSyncP2DenseRows   = 11u;
-inline constexpr uint32_t kSyncGlobTrees     = 9u;
-inline constexpr uint32_t kSyncGlobDepth     = 10u;
-inline constexpr uint32_t kSyncGlobLeaves    = 1u << kSyncGlobDepth; /* 1,024 */
-inline constexpr uint32_t kSyncLocTrees      = 18u;
-inline constexpr uint32_t kSyncLocDepth      = 8u;
-inline constexpr uint32_t kSyncLocLeaves     = 1u << kSyncLocDepth;  /* 256 */
-inline constexpr uint32_t kSyncP1Depth       = 15u;
-inline constexpr uint32_t kSyncP1Leaves      = 1u << kSyncP1Depth;   /* 32,768 */
-inline constexpr uint32_t kSyncMaxGlobBudget = 6133u;
-inline constexpr uint32_t kSyncMaxCoreCols   = 6144u;                /* 12 * 512 */
+static constexpr uint32_t kSyncP2Groups      = 128u;
+static constexpr uint32_t kSyncP2GroupMask   = 127u;
+static constexpr uint32_t kSyncP2Tables      = 3u;
+static constexpr uint32_t kSyncP2Slots       = 1024u;
+static constexpr uint32_t kSyncP2SlotMask    = 1023u;
+static constexpr uint32_t kSyncP2TotalSlots  = kSyncP2Groups * kSyncP2Tables * kSyncP2Slots; /* 393,216 */
+static constexpr uint32_t kSyncP2DirtyWords  = kSyncP2TotalSlots / 64u;                      /* 6,144 */
+static constexpr uint32_t kSyncP2DenseRows   = 11u;
+static constexpr uint32_t kSyncGlobTrees     = 9u;
+static constexpr uint32_t kSyncGlobDepth     = 10u;
+static constexpr uint32_t kSyncGlobLeaves    = 1u << kSyncGlobDepth; /* 1,024 */
+static constexpr uint32_t kSyncLocTrees      = 18u;
+static constexpr uint32_t kSyncLocDepth      = 8u;
+static constexpr uint32_t kSyncLocLeaves     = 1u << kSyncLocDepth;  /* 256 */
+static constexpr uint32_t kSyncP1Depth       = 15u;
+static constexpr uint32_t kSyncP1Leaves      = 1u << kSyncP1Depth;   /* 32,768 */
+static constexpr uint32_t kSyncMaxGlobBudget = 6133u;
+static constexpr uint32_t kSyncMaxCoreCols   = 6144u;                /* 12 * 512 */
 
 struct alignas(32) OcelotSyncRhs256 {
     uint8_t b[32];

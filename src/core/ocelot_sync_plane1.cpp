@@ -152,13 +152,16 @@ static void p1_rollback_event_idx(SyncPlane1State& p1, int32_t ev_idx) noexcept 
     const uint8_t  ev_deg  = ev.deg;
     int32_t        iids[3] = {ev.item_ids[0], ev.item_ids[1], ev.item_ids[2]};
 
+    const bool cell_owned_event =
+        (!p1.cells[ev_tree][ev_cell].is_split &&
+         p1_resolve_live_event(p1, p1.cells[ev_tree][ev_cell].ev_tok) == ev_idx);
+
     ev.alive = 0u;
     ev.cell_or_next = static_cast<uint32_t>(p1.free_event_head);
     p1.free_event_head = ev_idx;
     ++p1.rollbacks_used;
 
-    if (!p1.cells[ev_tree][ev_cell].is_split &&
-        p1_resolve_live_event(p1, p1.cells[ev_tree][ev_cell].ev_tok) == ev_idx) {
+    if (cell_owned_event) {
         p1.cells[ev_tree][ev_cell].ev_tok = -1;
     }
 

@@ -508,10 +508,10 @@ func TestR3P214AndP217ValidationAndBoundaryMatrix(t *testing.T) {
 
 	for _, kc := range []int{0, 1, 2} {
 		slice := k2[:kc*8]
-		assertGoStatus(t, syncEnc.IngestBatchMT(slice, 0), StatusInvalidSize)
-		assertGoStatus(t, syncEnc.IngestBatchMT(slice, 9), StatusInvalidSize)
-		assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(slice, 0, syncScr2), StatusInvalidSize)
-		assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(slice, 9, syncScr2), StatusInvalidSize)
+		assertGoStatus(t, syncEnc.IngestBatchMT(slice, 0), StatusInvalidInput)
+		assertGoStatus(t, syncEnc.IngestBatchMT(slice, 9), StatusInvalidInput)
+		assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(slice, 0, syncScr2), StatusInvalidInput)
+		assertGoStatus(t, syncEnc.IngestBatchMTWithScratch(slice, 9, syncScr2), StatusInvalidInput)
 		if err := syncEnc.IngestBatchMT(slice, 1); err != nil {
 			t.Fatalf("Sync IngestBatchMT(kc=%d, 1T) failed: %v", kc, err)
 		}

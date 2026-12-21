@@ -3,6 +3,12 @@ package ocelot_test
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"errors"
 	"math"
 	"runtime"
@@ -970,5 +976,425 @@ func TestOcelotSyncRatelessModesMergeMTAndRejection(t *testing.T) {
 	prog, err := streamDec.StepPeelGated(math.MaxUint32, true)
 	if err != nil || prog != ocelot.ProgressSolved {
 		t.Fatalf("StepPeelGated(force=true) = (%v, %v)", prog, err)
+	}
+}
+
+
+func decodeKatHexGo(t *testing.T, h string) []byte {
+	t.Helper()
+	if h == "-" || h == "" {
+		return nil
+	}
+	b, err := hex.DecodeString(h)
+	if err != nil {
+		t.Fatalf("hex decode %q: %v", h, err)
+	}
+	return b
+}
+
+func TestSyncR2KatsRaceThreadNarrowingAndStatefulMT(t *testing.T) {
+	// SC1-P2-01: Validate original int before narrowing (e.g. 1<<32 + 1 on 64-bit) & return StatusInvalidInput
+	cfgT := ocelot.NewSyncConfig(8, 4096, 128)
+	encT, err := ocelot.NewSyncEncoder(cfgT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encT.Close()
+	decT, err := ocelot.NewSyncDecoder(cfgT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decT.Close()
+	scrT, err := ocelot.NewSyncBidirectionalMtScratch(cfgT, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scrT.Close()
+
+	badInts := []int{0, -1, 9, int(uint64(1)<<32 + 1)}
+	for _, bt := range badInts {
+		assertStatusCode(t, encT.IngestBatchMT(make([]byte, 8), bt), ocelot.StatusInvalidInput)
+		assertStatusCode(t, encT.IngestBatchMTWithScratch(make([]byte, 8), bt, scrT), ocelot.StatusInvalidInput)
+		assertStatusCode(t, decT.IngestLocalBatchMT(make([]byte, 8), bt), ocelot.StatusInvalidInput)
+		assertStatusCode(t, decT.IngestLocalBatchMTWithScratch(make([]byte, 8), bt, scrT), ocelot.StatusInvalidInput)
+		_, derr := decT.DecodeMT(nil, bt)
+		assertStatusCode(t, derr, ocelot.StatusInvalidInput)
+		_, derr2 := decT.DecodeMTWithScratch(nil, bt, scrT)
+		assertStatusCode(t, derr2, ocelot.StatusInvalidInput)
+	}
+	_, serr := ocelot.NewSyncMtScratch(cfgT, 0)
+	assertStatusCode(t, serr, ocelot.StatusInvalidInput)
+	_, serr = ocelot.NewSyncDecoderMtScratch(cfgT, 9)
+	assertStatusCode(t, serr, ocelot.StatusInvalidInput)
+
+	// SC1-P0-01: Forced Pure-SSSE3 sync round-trip on amd64
+	if runtime.GOARCH == "amd64" {
+		sCfg := ocelot.NewSyncConfig(16, 128, 32)
+		sCfg.ISAOverride = ocelot.ISASSSE3
+		sCfg.MTUBytes = 192
+		for i := range sCfg.SessionID {
+			sCfg.SessionID[i] = 0x42
+		}
+		se, err := ocelot.NewSyncEncoder(sCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer se.Close()
+		sd, err := ocelot.NewSyncDecoder(sCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sd.Close()
+		remS := make([]byte, 0, 27*16)
+		locS := make([]byte, 0, 25*16)
+		var buf16 [16]byte
+		for i := uint64(0); i < 20; i++ {
+			binary.LittleEndian.PutUint64(buf16[0:8], 0x1000+i)
+			binary.LittleEndian.PutUint64(buf16[8:16], 0xAAAABBBBCCCCDDDD)
+			remS = append(remS, buf16[:]...)
+			locS = append(locS, buf16[:]...)
+		}
+		for i := uint64(0); i < 7; i++ {
+			binary.LittleEndian.PutUint64(buf16[0:8], 0x5000+i)
+			binary.LittleEndian.PutUint64(buf16[8:16], 0x1111222233334444)
+			remS = append(remS, buf16[:]...)
+		}
+		for i := uint64(0); i < 5; i++ {
+			binary.LittleEndian.PutUint64(buf16[0:8], 0x9000+i)
+			binary.LittleEndian.PutUint64(buf16[8:16], 0x5555666677778888)
+			locS = append(locS, buf16[:]...)
+		}
+		if err := se.IngestBatch(remS); err != nil {
+			t.Fatal(err)
+		}
+		if err := sd.IngestLocalBatch(locS); err != nil {
+			t.Fatal(err)
+		}
+		solvedS := false
+		for step := 0; step < 16; step++ {
+			fr, err := se.EmitFrame()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sd.IngestFrame(fr); err != nil {
+				t.Fatal(err)
+			}
+			prog, err := sd.Decode(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if prog == ocelot.ProgressSolved {
+				solvedS = true
+				break
+			}
+		}
+		if !solvedS {
+			t.Fatal("forced Pure-SSSE3 sync round-trip did not solve")
+		}
+	}
+
+	// SC1-P1-05: >= 2,048-key (2,560 keys) parallel MT local ingestion in BOTH owned and borrowed-sorted modes
+	for _, borrow := range []bool{false, true} {
+		mtCfg := ocelot.NewSyncConfig(8, 3000, 64)
+		if borrow {
+			mtCfg.Flags |= ocelot.SyncFlagBorrowSorted
+		}
+		for i := range mtCfg.SessionID {
+			mtCfg.SessionID[i] = 0x79
+		}
+		keysArr := make([][8]byte, 2560)
+		for i := range keysArr {
+			binary.LittleEndian.PutUint64(keysArr[i][:], uint64(i+1)*0x9E3779B97F4A7C15)
+		}
+		sort.Slice(keysArr, func(i, j int) bool {
+			return bytes.Compare(keysArr[i][:], keysArr[j][:]) < 0
+		})
+		locFlat := make([]byte, 0, 2540*8)
+		for _, k := range keysArr[:2540] {
+			locFlat = append(locFlat, k[:]...)
+		}
+		remFlat := make([]byte, 0, 2545*8)
+		for _, k := range keysArr[15:2560] {
+			remFlat = append(remFlat, k[:]...)
+		}
+
+		encM, err := ocelot.NewSyncEncoder(mtCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec1, err := ocelot.NewSyncDecoder(mtCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec4, err := ocelot.NewSyncDecoder(mtCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scr4, err := ocelot.NewSyncBidirectionalMtScratch(mtCfg, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := encM.IngestBatchMTWithScratch(remFlat, 4, scr4); err != nil {
+			t.Fatal(err)
+		}
+		if err := dec1.IngestLocalBatch(locFlat); err != nil {
+			t.Fatal(err)
+		}
+		if err := dec4.IngestLocalBatchMTWithScratch(locFlat, 4, scr4); err != nil {
+			t.Fatal(err)
+		}
+		var sl []byte
+		if borrow {
+			sl = locFlat
+		}
+		s1, s4 := false, false
+		for step := 0; step < 16 && (!s1 || !s4); step++ {
+			fr, err := encM.EmitFrame()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !s1 {
+				if err := dec1.IngestFrame(fr); err != nil {
+					t.Fatal(err)
+				}
+				p1, err := dec1.Decode(sl)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s1 = (p1 == ocelot.ProgressSolved)
+			}
+			if !s4 {
+				if err := dec4.IngestFrame(fr); err != nil {
+					t.Fatal(err)
+				}
+				p4, err := dec4.DecodeMTWithScratch(sl, 4, scr4)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s4 = (p4 == ocelot.ProgressSolved)
+			}
+		}
+		if !s1 || !s4 {
+			t.Fatal("stateful 2560-key MT sync round-trip did not solve")
+		}
+		r1, l1, err := dec1.ExtractDiff()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r4, l4, err := dec4.ExtractDiff()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(r1, r4) || !bytes.Equal(l1, l4) {
+			t.Fatal("1T vs 4T stateful local ingest diff mismatch")
+		}
+		scr4.Close()
+		dec4.Close()
+		dec1.Close()
+		encM.Close()
+	}
+
+	// SC1-P1-01: Concurrent SyncDecoder.Reset(newKeyWidth) vs SyncDecoder.ExtractDiff() under -race
+	{
+		cfg8 := ocelot.NewSyncConfig(8, 0, 32)
+		cfg32 := ocelot.NewSyncConfig(32, 0, 32)
+		// Pre-allocate with 32B workspace so in-place Reset between 8B and 32B succeeds!
+		raceDec, err := ocelot.NewSyncDecoder(cfg32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raceDec.Close()
+		enc8, err := ocelot.NewSyncEncoder(cfg8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer enc8.Close()
+		if err := enc8.IngestBatch(u64SliceToBytes([]uint64{0x1111, 0x2222})); err != nil {
+			t.Fatal(err)
+		}
+		f8, err := enc8.EmitFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for it := 0; it < 200; it++ {
+				_ = raceDec.Reset(&cfg8)
+				if raceDec.IngestFrame(f8) == nil {
+					_, _ = raceDec.Decode(nil)
+				}
+				_ = raceDec.Reset(&cfg32)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for it := 0; it < 200; it++ {
+				rem, loc, err := raceDec.ExtractDiff()
+				if err == nil {
+					if len(rem)%8 != 0 || len(loc)%8 != 0 {
+						t.Errorf("corrupted ExtractDiff slice length: rem=%d loc=%d", len(rem), len(loc))
+					}
+				}
+			}
+		}()
+		wg.Wait()
+	}
+
+	// SC1-P1-06: Shared 4-language C99 KAT corpus verification
+	katBytes, err := os.ReadFile(filepath.Join("..", "..", "tests", "vectors", "ocsy_4lang_kats.txt"))
+	if err != nil {
+		t.Fatalf("read ocsy_4lang_kats.txt: %v", err)
+	}
+	posCnt, negHdrCnt, negDecCnt := 0, 0, 0
+	for _, rawLine := range strings.Split(string(katBytes), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		cols := strings.Split(line, "\t")
+		switch cols[0] {
+		case "POS":
+			if len(cols) != 15 {
+				t.Fatalf("bad POS line %s", cols[1])
+			}
+			kb, _ := strconv.Atoi(cols[2])
+			mode, _ := strconv.Atoi(cols[3])
+			g24, _ := strconv.Atoi(cols[4])
+			maxKeys, _ := strconv.Atoi(cols[5])
+			maxDiff, _ := strconv.Atoi(cols[6])
+			mtu, _ := strconv.Atoi(cols[7])
+			sidB := decodeKatHexGo(t, cols[8])
+			expB := decodeKatHexGo(t, cols[9])
+			remK := decodeKatHexGo(t, cols[10])
+			locK := decodeKatHexGo(t, cols[11])
+			frameParts := strings.Split(cols[12], ",")
+			expRem := decodeKatHexGo(t, cols[13])
+			expLoc := decodeKatHexGo(t, cols[14])
+
+			cfg := ocelot.NewSyncConfig(uint32(kb), uint32(maxKeys), uint32(maxDiff))
+			cfg.MTUBytes = uint32(mtu)
+			if g24 != 0 {
+				cfg.Flags |= ocelot.SyncFlagG24
+			}
+			if mode == 1 {
+				cfg.Flags |= ocelot.SyncFlagBorrowSorted
+			}
+			copy(cfg.SessionID[:], sidB)
+			if len(expB) == 32 {
+				var expArr [32]byte
+				copy(expArr[:], expB)
+				cfg.ChannelExporter = &expArr
+			}
+
+			enc, err := ocelot.NewSyncEncoder(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dec, err := ocelot.NewSyncDecoder(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := enc.IngestBatch(remK); err != nil {
+				t.Fatal(err)
+			}
+			if err := dec.IngestLocalBatch(locK); err != nil {
+				t.Fatal(err)
+			}
+			var sl []byte
+			if mode == 1 {
+				sl = locK
+			}
+			prog := ocelot.ProgressNeedMore
+			for fi, fh := range frameParts {
+				expF := decodeKatHexGo(t, fh)
+				gotF, err := enc.EmitFrame()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(gotF, expF) {
+					t.Fatalf("Go frame %d mismatch on %s", fi, cols[1])
+				}
+				if err := dec.IngestFrame(expF); err != nil {
+					t.Fatal(err)
+				}
+				prog, err = dec.Decode(sl)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fi+1 < len(frameParts) && prog != ocelot.ProgressNeedMore {
+					t.Fatalf("unexpected early solve on %s", cols[1])
+				}
+			}
+			if prog != ocelot.ProgressSolved {
+				t.Fatalf("expected solved on %s", cols[1])
+			}
+			gotR, gotL, err := dec.ExtractDiff()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotR, expRem) || !bytes.Equal(gotL, expLoc) {
+				t.Fatalf("diff mismatch on %s", cols[1])
+			}
+			dec.Close()
+			enc.Close()
+			posCnt++
+		case "NEG_HDR":
+			raw := decodeKatHexGo(t, cols[2])
+			if _, err := ocelot.DecodeSyncWireHeader(raw); err == nil {
+				t.Fatalf("expected DecodeSyncWireHeader error on %s", cols[1])
+			}
+			negHdrCnt++
+		case "NEG_DEC":
+			kb, _ := strconv.Atoi(cols[2])
+			mode, _ := strconv.Atoi(cols[3])
+			g24, _ := strconv.Atoi(cols[4])
+			maxKeys, _ := strconv.Atoi(cols[5])
+			maxDiff, _ := strconv.Atoi(cols[6])
+			mtu, _ := strconv.Atoi(cols[7])
+			cfg := ocelot.NewSyncConfig(uint32(kb), uint32(maxKeys), uint32(maxDiff))
+			cfg.MTUBytes = uint32(mtu)
+			if g24 != 0 {
+				cfg.Flags |= ocelot.SyncFlagG24
+			}
+			if mode == 1 {
+				cfg.Flags |= ocelot.SyncFlagBorrowSorted
+			}
+			copy(cfg.SessionID[:], decodeKatHexGo(t, cols[8]))
+			dec, err := ocelot.NewSyncDecoder(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := decodeKatHexGo(t, cols[10])
+			if cols[9] == "ingest" {
+				if err := dec.IngestFrame(raw); err == nil {
+					t.Fatalf("expected IngestFrame error on %s", cols[1])
+				}
+			} else if cols[9] == "decode" {
+				if err := dec.IngestFrame(raw); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := dec.Decode(nil); err == nil {
+					t.Fatalf("expected Decode error on %s", cols[1])
+				}
+			} else {
+				if err := dec.IngestFrame(raw); err != nil {
+					t.Fatal(err)
+				}
+				if progN, err := dec.Decode(nil); err == nil && progN == ocelot.ProgressSolved {
+					t.Fatalf("tampered VTC unexpectedly solved on %s", cols[1])
+				}
+				if _, _, err := dec.DiffCounts(); err == nil {
+					t.Fatalf("expected DiffCounts rejection on %s", cols[1])
+				}
+			}
+			dec.Close()
+			negDecCnt++
+		}
+	}
+	if posCnt != 18 || negHdrCnt != 6 || negDecCnt != 4 {
+		t.Fatalf("unexpected KAT counts: %d %d %d", posCnt, negHdrCnt, negDecCnt)
 	}
 }

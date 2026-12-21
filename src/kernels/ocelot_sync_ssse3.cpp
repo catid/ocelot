@@ -26,21 +26,80 @@ namespace sync_ssse3_pure {
 #include "ocelot_sync_generic_impl.hpp"
 #undef OCELOT_SYNC_ISA_SSSE3_PURE
 
+static void sync_ssse3_scalar_prf_eval_batch(
+    const OcelotPrfCtx* ctx, const void* keys, size_t count,
+    uint64_t* out_prng_lo, uint64_t* out_prng_hi, uint32_t* out_tag32_odd,
+    uint64_t* out_whitened_x0, uint64_t* io_vtc_lo, uint64_t* io_vtc_hi,
+    int32_t vtc_sign) noexcept {
+    ocelot_get_kernels_scalar()->prf_eval_batch(
+        ctx, keys, count, out_prng_lo, out_prng_hi, out_tag32_odd,
+        out_whitened_x0, io_vtc_lo, io_vtc_hi, vtc_sign);
+}
+
+static void sync_ssse3_scalar_splitmix64_step_batch(
+    uint64_t* io_state, const uint64_t* inc_odd, uint64_t* out_rand, size_t count) noexcept {
+    ocelot_get_kernels_scalar()->splitmix64_step_batch(io_state, inc_odd, out_rand, count);
+}
+
+static void sync_ssse3_scalar_gf64_mul_batch(
+    const uint64_t* a, const uint64_t* b, uint64_t* out, size_t count) noexcept {
+    ocelot_get_kernels_scalar()->gf64_mul_batch(a, b, out, count);
+}
+
+static void sync_ssse3_scalar_gf64_cube_batch(
+    const uint64_t* x, uint64_t* out_x3, uint64_t* io_global_s3, size_t count) noexcept {
+    ocelot_get_kernels_scalar()->gf64_cube_batch(x, out_x3, io_global_s3, count);
+}
+
+static void sync_ssse3_scalar_gf64_artin_schreier_batch(
+    const uint64_t* h, uint64_t* out_u, uint8_t* out_valid, size_t count) noexcept {
+    ocelot_get_kernels_scalar()->gf64_artin_schreier_batch(h, out_u, out_valid, count);
+}
+
+static void sync_ssse3_scalar_gf64_pinsketch_accum_d32(
+    const uint64_t* x, size_t count, uint64_t syndromes_odd[32]) noexcept {
+    ocelot_get_kernels_scalar()->gf64_pinsketch_accum_d32(x, count, syndromes_odd);
+}
+
+static void sync_ssse3_scalar_gf64_mul_scalar_xor_batch(
+    uint64_t scalar_c, const uint64_t* src, uint64_t* io_dst, size_t count) noexcept {
+    ocelot_get_kernels_scalar()->gf64_mul_scalar_xor_batch(scalar_c, src, io_dst, count);
+}
+
+static void sync_ssse3_scalar_cells_combine_homomorphic(
+    void* dst_cells, const void* src_cells, size_t cell_count,
+    uint32_t cell_stride_bytes, int32_t sign) noexcept {
+    ocelot_get_kernels_scalar()->cells_combine_homomorphic(
+        dst_cells, src_cells, cell_count, cell_stride_bytes, sign);
+}
+
+static void sync_ssse3_scalar_ingest_q24_stream(
+    const OcelotPrfCtx* prf_ctx, const void* keys, size_t key_count, int32_t sign,
+    uint32_t sched_id, uint32_t max_cells, uint32_t cell_stride_bytes, uint32_t is_pair3,
+    uint32_t upper_limbs, uint32_t want_global_s3, uint32_t want_pinsketch,
+    uint8_t* io_cells, uint64_t* io_vtc_lo, uint64_t* io_vtc_hi,
+    uint64_t* io_global_s3, uint64_t* io_pinsketch_odd) noexcept {
+    ocelot_get_kernels_scalar()->ingest_q24_stream(
+        prf_ctx, keys, key_count, sign, sched_id, max_cells, cell_stride_bytes,
+        is_pair3, upper_limbs, want_global_s3, want_pinsketch,
+        io_cells, io_vtc_lo, io_vtc_hi, io_global_s3, io_pinsketch_odd);
+}
+
 } // namespace sync_ssse3_pure
 } // namespace
 
-static const OcelotKernelTable kSyncSsse3PureKernels = {
+static constexpr OcelotKernelTable kSyncSsse3PureKernels = {
     OCELOT_ISA_SSSE3,
     "SSSE3",
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
+    &sync_ssse3_pure::sync_ssse3_scalar_prf_eval_batch,
+    &sync_ssse3_pure::sync_ssse3_scalar_splitmix64_step_batch,
+    &sync_ssse3_pure::sync_ssse3_scalar_gf64_mul_batch,
+    &sync_ssse3_pure::sync_ssse3_scalar_gf64_cube_batch,
+    &sync_ssse3_pure::sync_ssse3_scalar_gf64_artin_schreier_batch,
+    &sync_ssse3_pure::sync_ssse3_scalar_gf64_pinsketch_accum_d32,
+    &sync_ssse3_pure::sync_ssse3_scalar_gf64_mul_scalar_xor_batch,
+    &sync_ssse3_pure::sync_ssse3_scalar_cells_combine_homomorphic,
+    &sync_ssse3_pure::sync_ssse3_scalar_ingest_q24_stream,
     &sync_ssse3_pure::tu_sync_ingest_tile,
     &sync_ssse3_pure::tu_sync_locator_batch,
     &sync_ssse3_pure::tu_sync_bch3_batch,

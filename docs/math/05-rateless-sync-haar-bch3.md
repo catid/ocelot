@@ -1,36 +1,40 @@
-# Chapter 5: One-Way Rateless Sync — Domain-Separated Whitening, $`\mathbb{F}_{2^{48}}`$ (`0x2D`) & Two-Tree Haar `BCH(3)` Peeling
+# Chapter 5: One-Way Rateless Sync — 4-Round `AESENC` Feistel Whitening, $`\mathbb{F}_{2^{48}}`$ (`0x2D`) & Two-Tree Haar `BCH(3)` Peeling
 
 [← Chapter 4: Lean 4 Theorems, ISA Dispatch & Wire Framing](04-lean4-theorems-isa-and-references.md) | [Index (`math_details.md`)](../../math_details.md) | [Chapter 6: Grouped Payload Recovery & Orientation →](06-grouped-payload-and-orientation.md)
 
-This chapter derives **Plane 1 (Locator Discovery)** of Ocelot's one-way rateless reconciliation engine (`ocelot_sync_*`, wire magic `OCSY` `1.0`): domain-separated Feistel/AES-MMO key whitening, the binary extension field $`\mathbb{F}_{2^{48}}`$ (`0x2D`), zero-bit right-child inference on binary Haar trees, two-tree `BCH(3)` transactional peeling with 8-bit nonlinear checksums (`chk3`), joint head-moment cubic recovery (`JTC`), zero-locator parity disambiguation, and locator collision handling.
+This chapter derives **Plane 1 (Locator Discovery)** of Ocelot's one-way rateless reconciliation engine (`ocelot_sync_*`, wire magic `OCSY` `1.0`): the common 4-round `AESENC` Feistel key bijection across `8 B`, `16 B`, and `32 B` keys, the binary extension field $`\mathbb{F}_{2^{48}}`$ (`0x2D`), zero-bit child parity and right-child inference on binary Haar trees, two-tree `BCH(3)` transactional peeling with 3-bit `SplitMix64` nonlinear checks (`chk3`), joint head-moment trace-factorized recovery (`JTC`), zero-locator parity disambiguation, and 48-bit locator collision analysis.
 
 ---
 
-## 5.1 Key Whitening, `DualVtc128` & Locator/Payload Decomposition
+## 5.1 Common 4-Round `AESENC` Feistel Whitening, `DualVtc128` & $`P = K - 6`$ Payload Split
 
-Let $`A, B \subset \{0, 1\}^{8K}`$ be finite sets of distinct $`K`$-byte keys ($`K \in \{8, 16, 32\}`$) with symmetric difference $`\Delta = A \bigtriangleup B`$ and true cardinality $`d = \lvert \Delta \rvert`$. Both peers derive an immutable per-session context `OcelotSyncPrpCtx` (`src/core/ocelot_sync_prp.cpp`) from `session_id[16]` and optional `channel_exporter[32]` (`0` `thread_local` caches):
+Let $`A, B \subset \{0, 1\}^{8K}`$ be finite sets of distinct $`K`$-byte keys ($`K \in \{8, 16, 32\}`$) with symmetric difference $`\Delta = A \bigtriangleup B`$ and cardinality $`d = \lvert \Delta \rvert`$. Both peers derive an immutable `320 B` per-session context `OcelotSyncPrpCtx` (`src/core/ocelot_sync_prp.cpp`, `src/internal/ocelot_sync_kernels.hpp:73–84`) via HKDF-SHA-256 over `session_id[16]` and optional `channel_exporter[32]` (`0` `thread_local` state):
 
-1. **64-bit Keys ($`K = 8`$):** An 8-round balanced Feistel bijection $`\Pi_{64} : \{0, 1\}^{64} \to \{0, 1\}^{64}`$ maps each raw 64-bit key $`x`$ to a whitened 64-bit word $`w = \Pi_{64}(x)`$, splitting into a **48-bit Plane-1 locator** and a **16-bit residual value**:
+1. **Common 4-Round Balanced Feistel Permutation ($`K \in \{8, 16, 32\}`$):** Across all three supported widths, `sync_ingest_tile` (`src/kernels/ocelot_sync_aes_impl.hpp:444–505` and portable `ocelot_sync_generic_impl.hpp`) partitions each raw $`K`$-byte key $`x = (L_0, R_0)`$ into two equal $`(4K)`$-bit halves (`32+32` bits for `8 B`, `64+64` bits for `16 B`, `128+128` bits for `32 B`) and executes **4 Feistel rounds**, where round $`r \in \{0, 1, 2, 3\}`$ applies **two sequential AES round transformations** (`AESENC` with `prp->feistel[2r]` and `prp->feistel[2r + 1]`):
 
 ```math
-u(x) = w \mathbin{\&} \mathtt{0xFFFFFFFFFFFF} \in \mathbb{F}_{2^{48}}, \qquad v_{\mathrm{hi}}(x) = (w \gg 48) \in \{0, 1\}^{16}.
+L_{r+1} = R_r, \qquad R_{r+1} = L_r \oplus \mathrm{trunc}_{4K}\!\Bigl(\mathrm{AESRound}\bigl(\mathrm{AESRound}(\mathrm{pad}_{128}(R_r),\; k_{2r}),\; k_{2r+1}\bigr)\Bigr).
 ```
 
-   Since $`\Pi_{64}`$ is a bijection on $`\{0, 1\}^{64}`$, reconstructing the 64-bit pair $`(u(x), v_{\mathrm{hi}}(x))`$ inverts $`\Pi_{64}^{-1}`$ deterministically to recover $`x`$.
+2. **48-Bit Locator & $`P = K - 6`$-Byte Residual Value (`src/core/ocelot_sync_arena.cpp:60`):** Concatenating the whitened output $`w = (L_4, R_4) \in \{0, 1\}^{8K}`$ in little-endian byte order splits every key uniformly into its **low 48-bit Plane-1 locator** and its **remaining $`P = K - 6`$ Plane-2 residual bytes**:
 
-2. **128-bit & 256-bit Keys ($`K \in \{16, 32\}`$):** AES-128 Davies–Meyer / Matyas–Meyer–Oseas (`MMO`) compression derives a 48-bit locator $`u(x) \in \mathbb{F}_{2^{48}}`$ while a session-seeded bijective whitening mask $`M(u(x)) \in \{0, 1\}^{8K}`$ forms the $`P = K`$-byte Plane-2 value $`v(x) = x \oplus M(u(x))`$. In stateful local-index modes ($`P = 2`$ for $`K = 8`$, or $`P = K`$ in stateless/wide modes; specifically `plan.P = 2` for stateful `8 B` and `plan.P = K` otherwise, wait — in stateful owned/borrowed receiver mode for $`K \in \{16, 32\}`$ when local keys are matched via `owned_index` or `sorted_local_keys`, the sender still emits the full $`P = K`$-byte Plane-2 payload so remote-only keys $`x \in A \setminus B`$ are reconstructed directly without a second flight!). Concretely, `SyncArenaPlan::P` equals `2` for $`K = 8`$ (`v_hi16`) and equals $`K`$ (`16` or `32`) for $`K \in \{16, 32\}`$.
+```math
+u(x) = \mathrm{le48}(w[0..5]) \in \mathbb{F}_{2^{48}}, \qquad v(x) = w[6..K-1] \in \{0, 1\}^{8(K - 6)} \quad \bigl(P \in \{2,\; 10,\; 26\}\text{ bytes}\bigr).
+```
 
-3. **Odd-Forced `DualVtc128` Reconciliation Verification:** Every ingested key contributes two independent odd-forced 64-bit hashes $`h_0(x), h_1(x) \in 2\mathbb{Z} + 1`$ accumulated modulo $`2^{64}`$:
+   Once Plane 1 recovers $`u(x)`$ and Plane 2 recovers the $`P = K - 6`$ bytes $`v(x)`$, `sync_recover_tile` (`sync_unwhiten_key8_one` / `sync_unwhiten_wide_one`) runs the 4 Feistel rounds in reverse ($`r = 3, 2, 1, 0`$) to reconstruct the full $`K`$-byte key $`x`$ without transmitting the 6 locator bytes twice.
+
+3. **Odd-Forced `DualVtc128` Reconciliation Verifier:** Every ingested key contributes two independent odd-forced 64-bit hashes $`h_0(x), h_1(x) \in 2\mathbb{Z} + 1`$ (derived via `prp->vtc[0..3]`) accumulated modulo $`2^{64}`$:
 
 ```math
 V_0(S) = \sum_{x \in S} h_0(x) \pmod{2^{64}}, \qquad V_1(S) = \sum_{x \in S} h_1(x) \pmod{2^{64}}.
 ```
 
-   Frame 0 carries $`(V_0(A), V_1(A))`$ (`16 B` immediately after the `16 B` `OCSY` header). Subtracting Peer B's local sum gives $`\Delta V_\ell \equiv \sum_{x \in A \setminus B} h_\ell(x) - \sum_{y \in B \setminus A} h_\ell(y) \pmod{2^{64}}`$. Because odd forcing pins bit `0` of both lanes, `DualVtc128` serves strictly as an algebraic reconciliation verifier (providing $`\approx 2^{-126}`$ random collision discrimination across non-cancelling candidate differences, not cryptographic message authentication; hostile networks MUST run over TLS 1.3, QUIC, Noise, or WireGuard).
+   Frame 0 carries $`(V_0(A), V_1(A))`$ (`16 B` immediately after the `16 B` `OCSY` header). Subtracting Peer B's local sum gives $`\Delta V_\ell \equiv \sum_{x \in A \setminus B} h_\ell(x) - \sum_{y \in B \setminus A} h_\ell(y) \pmod{2^{64}}`$. Because odd forcing pins bit `0` of both 64-bit lanes, `DualVtc128` is an algebraic reconciliation consistency check (providing $`\approx 2^{-126}`$ random collision discrimination across non-cancelling candidate differences, not cryptographic message authentication; untrusted networks MUST run over TLS 1.3, QUIC, Noise, or WireGuard with `channel_exporter`).
 
 ---
 
-## 5.2 $`\mathbb{F}_{2^{48}}`$ (`0x2D`) Arithmetic & Two-Pass Carryless Reduction
+## 5.2 $`\mathbb{F}_{2^{48}}`$ (`0x2D`) Arithmetic, Two-Pass Carryless Fold & 9-Multiply Inversion
 
 Plane 1 operates over the degree-48 binary extension field
 
@@ -38,7 +42,7 @@ Plane 1 operates over the degree-48 binary extension field
 \mathbb{F}_{2^{48}} = \mathbb{F}_2[x] / \bigl(P_{48}(x)\bigr), \qquad P_{48}(x) = x^{48} + x^5 + x^3 + x^2 + 1 \quad (\mathtt{0x2D}).
 ```
 
-In [`OcelotBounds/SyncGf48Poly0x2D.lean`](../../proofs/ocelot_bounds/OcelotBounds/SyncGf48Poly0x2D.lean), Theorem `irreducible_x48_x5_x3_x2_1` proves that $`P_{48}(x)`$ is irreducible over $`\mathbb{F}_2[x]`$ and certifies the 10-multiply Itoh–Tsujii multiplicative inverse chain (`1 -> 2 -> 3 -> 5 -> 10 -> 11 -> 22 -> 23 -> 46 -> 47` followed by squaring).
+In [`OcelotBounds/SyncGf48Poly0x2D.lean`](../../proofs/ocelot_bounds/OcelotBounds/SyncGf48Poly0x2D.lean), Theorem `irreducible_x48_x5_x3_x2_1` proves that $`P_{48}(x)`$ is irreducible over $`\mathbb{F}_2[x]`$ and certifies the exact production **9-multiply + final square** Itoh–Tsujii multiplicative inverse chain (`sync_core_gf48_inv` in `src/core/ocelot_sync_bch.cpp:298–310`: exponents `1 -> 2 -> 3 -> 6 -> 12 -> 5 -> 11 -> 23 -> 24 -> 47`, followed by one squaring to $`2^{48} - 2`$).
 
 Given any 95-bit carryless product $`C(x) = A(x) \cdot B(x) = C_{\mathrm{lo}}(x) + x^{48} C_{\mathrm{hi}}(x)`$ with $`\deg C_{\mathrm{lo}}, \deg C_{\mathrm{hi}} \le 47`$, substituting $`x^{48} \equiv x^5 + x^3 + x^2 + 1 \pmod{P_{48}}`$ twice eliminates all bits at degree $`\ge 48`$ (`sync_gf48_fold96` in `src/internal/ocelot_sync_tables.hpp`):
 
@@ -50,63 +54,53 @@ R &= (M \mathbin{\&} \mathtt{0xFFFFFFFFFFFF}) \oplus T \oplus (T \ll 2) \oplus (
 \end{aligned}
 ```
 
-Since $`\deg T \le 4`$, $`\deg(T \cdot \mathtt{0x2D}) \le 4 + 5 = 9 \lt 48`$, so the second fold never overflows bit `47`. Theorem `gf48_0x2d_two_pass_clmul_reduction_exact` proves $`R = C \bmod P_{48}`$ across all $`2^{96}`$ 96-bit polynomials. On `GFNI` targets (`AVX2+GFNI+VAES` and `AVX-512+GFNI+VAES`), linear maps over $`\mathbb{F}_{2^{48}}`$ (Frobenius powers $`u^{2^k}`$, Artin–Schreier solver $`H_{\mathrm{AS},48}`$, and bit-reversal $`\pi_1`$) evaluate as 6-byte `VGF2P8AFFINEQB` matrix-vector products; on non-GFNI SIMD tiers (`SSSE3`, `AVX2`, `AVX-512`, `NEON`, `WASM SIMD128`), byte-sliced `16`-entry nibble tables (`PSHUFB` / `VPSHUFB` / `TBL` / `i8x16.swizzle`) evaluate the exact same linear maps in register.
+Since $`\deg T \le 4`$, $`\deg(T \cdot \mathtt{0x2D}) \le 9 \lt 48`$, so the second fold never overflows bit `47`. Theorem `gf48_0x2d_two_pass_clmul_reduction_exact` proves $`R = C \bmod P_{48}`$ across all $`2^{96}`$ 96-bit inputs. On `GFNI` targets (`OCELOT_ISA_AVX2_GFNI` and `OCELOT_ISA_AVX512_GFNI_VAES`), $`\mathbb{F}_2`$-linear maps over $`\mathbb{F}_{2^{48}}`$ (Frobenius powers $`u^{2^k}`$, Artin–Schreier solver $`H_{\mathrm{AS},48}`$, and bit-reversal $`\pi_1`$) evaluate via `VGF2P8AFFINEQB`; on non-GFNI SIMD tiers, byte-sliced `16`-entry nibble tables in `g_sync_tbl` (`PSHUFB` / `VPSHUFB` / `TBL` / `i8x16.swizzle`) evaluate the same linear maps in register.
 
 ---
 
-## 5.3 Two-Tree Binary Haar Splits, Zero-Bit Right-Child Conservation & `chk3`
+## 5.3 Two-Tree Binary Haar Splits, 3-Bit `SplitMix64` `chk3` & Zero-Bit Child Parity
 
-Plane 1 partitions $`\mathbb{F}_{2^{48}}`$ along two independent binary Haar radix trees $`T_0`$ and $`T_1`$ up to active depth $`h_{\max} = \mathrm{p1\_depth} \le 15`$ (`32,768` leaves per tree at maximum depth, scaled to `max_diff` so small sessions touch only $`2^{h_{\max}}`$ leaves):
+Plane 1 partitions $`\mathbb{F}_{2^{48}}`$ along two binary Haar radix trees $`T_0`$ and $`T_1`$ up to active depth $`h_{\max} = \mathrm{p1\_depth} \le 15`$ (`32,768` leaves per tree at maximum depth, scaled to `max_diff`):
 - **Tree 0 ($`T_0`$):** Routes locator $`u`$ by the top $`h_{\max}`$ bits of $`u`$.
-- **Tree 1 ($`T_1`$):** Routes locator $`u`$ by the top $`h_{\max}`$ bits of the bit-reversed linear bijection $`\pi_1(u) = \mathrm{bitrev}_{48}(C_1 \cdot u)`$ over $`\mathbb{F}_{2^{48}}`$, decorrelating dyadic prefixes between $`T_0`$ and $`T_1`$.
+- **Tree 1 ($`T_1`$):** Routes locator $`u`$ by the top $`h_{\max}`$ bits of $`\pi_1(u) = \mathrm{bitrev}_{48}(\mathtt{0x9E3779B97F4B} \cdot u)`$ over $`\mathbb{F}_{2^{48}}`$ (`kSyncC1`), decorrelating dyadic prefixes between $`T_0`$ and $`T_1`$.
 
-Each Haar cell $`\mathcal{C}`$ accumulates five XOR-additive statistics over $`u \in \Delta \cap \mathcal{C}`$:
-
-```math
-s_1(\mathcal{C}) = \bigoplus_{u} u, \quad p(\mathcal{C}) = \lvert \Delta \cap \mathcal{C} \rvert \bmod 2, \quad s_3(\mathcal{C}) = \bigoplus_{u} u^3, \quad s_5(\mathcal{C}) = \bigoplus_{u} u^5, \quad \mathrm{chk}_3(\mathcal{C}) = \bigoplus_{u} \psi_8(u),
-```
-
-where $`\psi_8 : \mathbb{F}_{2^{48}} \to \{0, 1\}^8`$ is a nonlinear 8-bit cubic/quintic trace digest (`sync_chk3_u48`). In memory, $`s_1`$ and $`p`$ pack into a single 64-bit word `s1_t = (s1 << 1) | p`.
-
-**Zero-Bit Right-Child Conservation (Theorem `sync_haar_split_right_child_conservation`):** Whenever an internal node $`P`$ splits into disjoint children $`L \sqcup R`$, the sender transmits **only** the left-child delta $`(s_{1,L}, p_L, s_{3,L}, s_{5,L}, \mathrm{chk}_{3,L})`$ (omitting prefix bits of $`s_{1,L}`$ already fixed by $`L`$'s dyadic path when $`p_L = 1`$), and the receiver recovers the right child algebraically with **zero** extra wire bits:
+Each Haar cell $`\mathcal{C}`$ (`OcelotSyncP1Cell`) stores unshifted 48-bit field moments $`(s_1, s_3, s_5)`$, a **separate 1-bit occupancy parity** $`p \in \{0, 1\}`$, and a **3-bit nonlinear check** (`sync_core_nonlinear_chk3` in `src/internal/ocelot_sync_prp.hpp:72–74`):
 
 ```math
-(s_{1,R}, p_R, s_{3,R}, s_{5,R}, \mathrm{chk}_{3,R}) = (s_{1,P} \oplus s_{1,L},\; p_P \oplus p_L,\; s_{3,P} \oplus s_{3,L},\; s_{5,P} \oplus s_{5,L},\; \mathrm{chk}_{3,P} \oplus \mathrm{chk}_{3,L}).
+s_k(\mathcal{C}) = \bigoplus_{u \in \Delta \cap \mathcal{C}} u^k \; (k \in \{1, 3, 5\}), \qquad p(\mathcal{C}) = \lvert \Delta \cap \mathcal{C} \rvert \bmod 2, \qquad \mathrm{chk}_3(\mathcal{C}) = \bigoplus_{u \in \Delta \cap \mathcal{C}} \bigl(\mathrm{SplitMix64}(u \oplus \mathtt{0x00C4EC4B175A17E5}) \mathbin{\&} 7\bigr).
 ```
+
+**Zero-Bit Child Parity & Right-Child Conservation (`sync_describe_split` in `src/internal/ocelot_sync_wire.hpp:25–54`, Lean `sync_haar_split_right_child_conservation`):**
+- Root cells transmit `3` check bits (`0x7`). When parent node $`P`$ at depth $`h - 1`$ splits into left child $`L`$ (`bit (48 - h) == 0`) and right child $`R`$ (`bit (48 - h) == 1`) at child depth $`h \in \{1, \dots, 15\}`$, the wire carries **only** the truncated left-child `(48 - h)`-bit suffix $`w_{1,L} = s_{1,L} \mathbin{\&} (2^{48-h} - 1)`$, `96` bits for $`(s_{3,L}, s_{5,L})`$, and $`\mathrm{cb}`$ check bits (`cb = 3` for $`h \in \{1, 2, 3\}`$, `cb = 1` for $`h \in \{4, \dots, 15\}`$), totaling **$`(48 - h) + 96 + \mathrm{cb}`$ bits** (`0` explicit parity bits on wire!).
+- Because every element routed to $`L`$ has bit $`(48 - h)`$ equal to `0` and every element routed to $`R`$ has bit $`(48 - h)`$ equal to `1` (in tree coordinate $`u`$ on $`T_0`$, or $`\pi_1(u)`$ on $`T_1`$), bit $`(48 - h)`$ of the parent sum $`s_{1,P}`$ equals the right child's occupancy parity:
+
+```math
+p_R = \bigl(s_{1,P} \gg (48 - h)\bigr) \mathbin{\&} 1, \qquad p_L = p_P \oplus p_R.
+```
+
+- When $`p_L = 1`$, XORing the known $`h`$-bit dyadic prefix of $`L`$ onto $`w_{1,L}`$ restores the full 48-bit $`s_{1,L}`$ (when $`p_L = 0`$, the $`h`$-bit prefix cancels to `0`), and XOR conservation recovers the right child in **zero** extra wire bits: $`s_{k,R} = s_{k,P} \oplus s_{k,L}`$ ($`k \in \{1, 3, 5\}`$) and $`\mathrm{chk}_R = (\mathrm{chk}_P \oplus \mathrm{chk}_L) \mathbin{\&} \mathrm{mask}(h)`$ (`0x7` for $`h \le 3`$, `0x1` for $`h \ge 4`$).
 
 ---
 
-## 5.4 Transactional `BCH(3)` Cell Solver, Zero-Locator Parity & `JTC` Endgame
+## 5.4 Transactional `BCH(3)` Cell Solver, Zero-Locator Parity & Trace-Factorized `JTC`
 
-For any active Haar cell $`\mathcal{C}`$ whose true residual multiplicity is $`m = \lvert \Delta_{\mathrm{res}} \cap \mathcal{C} \rvert \le 3`$, Newton's identities over characteristic `2` determine the elementary symmetric polynomials $`\sigma_1, \sigma_2, \sigma_3 \in \mathbb{F}_{2^{48}}`$ of the unknown cell roots (`src/core/ocelot_sync_bch.cpp`):
+For any active Haar cell $`\mathcal{C}`$ at depth $`h`$ with active check mask $`M_h \in \{7, 1\}`$ whose residual multiplicity is $`m = \lvert \Delta_{\mathrm{res}} \cap \mathcal{C} \rvert \le 3`$, Newton's identities over characteristic `2` determine the elementary symmetric polynomials $`\sigma_1, \sigma_2, \sigma_3 \in \mathbb{F}_{2^{48}}`$ (`src/core/ocelot_sync_bch.cpp`, `sync_bch3_batch` Slot 12):
 
-1. **Empty ($`m = 0`$):** $`p = 0, s_1 = s_3 = s_5 = 0, \mathrm{chk}_3 = 0`$.
-2. **Singleton ($`m = 1`$):** $`p = 1`$, candidate root $`u_1 = s_1`$. Accepted iff $`u_1 \in \mathcal{C}`$, $`u_1^3 = s_3`$, $`u_1^5 = s_5`$, and $`\psi_8(u_1) = \mathrm{chk}_3`$ (note that $`u_1 = 0`$ has $`s_1 = s_3 = s_5 = 0`$ and $`p = 1`$, cleanly distinguished from $`m = 0`$ by Theorem `sync_zero_locator_parity_disambiguation`).
-3. **Pair ($`m = 2`$):** $`p = 0`$. If $`s_1 = 0`$, no two distinct elements of $`\mathbb{F}_{2^{48}}`$ sum to `0`. For $`s_1 \ne 0`$:
+1. **Empty ($`m = 0`$):** $`p = 0`$, $`s_1 = s_3 = s_5 = 0`$, $`(\mathrm{chk}_3 \mathbin{\&} M_h) = 0`$.
+2. **Singleton ($`m = 1`$):** $`p = 1`$, candidate root $`u_1 = s_1`$. Accepted iff $`u_1 \in \mathcal{C}`$, $`u_1^3 = s_3`$, $`u_1^5 = s_5`$, and $`(\mathrm{chk}_3(u_1) \mathbin{\&} M_h) = (\mathrm{chk}_3 \mathbin{\&} M_h)`$ ($`u_1 = 0`$ has $`s_1 = s_3 = s_5 = 0`$ and $`p = 1`$, distinguished from $`m = 0`$ by Theorem `sync_zero_locator_parity_disambiguation`).
+3. **Pair ($`m = 2`$):** $`p = 0, s_1 \ne 0`$. Setting $`\sigma_1 = s_1`$ and $`\sigma_2 = (s_3 \oplus s_1^3) / s_1`$, $`\sigma_2 = 0`$ yields $`\{0, s_1\}`$ directly; otherwise $`z^2 \oplus z = \sigma_2 / \sigma_1^2`$ solves in $`O(1)`$ via `Tr48` + $`H_{\mathrm{AS},48}`$, gated by $`u_1, u_2 \in \mathcal{C}`$, $`s_5`$, and masked `chk3`.
+4. **Triple ($`m = 3`$):** $`p = 1`$. Setting $`D_3 = s_3 \oplus s_1^3 \ne 0`$ and $`D_5 = s_5 \oplus s_1^5`$, Newton's identities give $`\sigma_1 = s_1`$, $`\sigma_2 = (D_5 / D_3) \oplus s_1^2`$, and depressed cubic $`w^3 \oplus (s_1^2 \oplus \sigma_2) w \oplus D_3 = 0`$ ($`u = w \oplus s_1`$), solved via quadratic resolvent and cube-root extraction (`g_sync_tbl.omega`, `zeta9`) and verified against prefix confinement in $`\mathcal{C}`$, distinctness, $`s_5`$, and masked `chk3`.
 
-```math
-\sigma_1 = s_1, \qquad \sigma_2 = \frac{s_3 \oplus s_1^3}{s_1}.
-```
-
-   Note that if one root is `0` ($`\{0, u_2\}`$), then $`\sigma_2 = 0`$ ($`s_3 = s_1^3`$), yielding $`\{0, s_1\}`$ directly! Otherwise $`u^2 \oplus \sigma_1 u \oplus \sigma_2 = 0`$ transforms via $`u = \sigma_1 z`$ into $`z^2 \oplus z = \sigma_2 / \sigma_1^2`$, solved in $`O(1)`$ via `Tr48` + $`H_{\mathrm{AS},48}`$, and verified against $`s_5 = u_1^5 \oplus u_2^5`$, dyadic prefix membership $`u_1, u_2 \in \mathcal{C}`$, and $`\psi_8(u_1) \oplus \psi_8(u_2) = \mathrm{chk}_3`$.
-4. **Triple ($`m = 3`$):** $`p = 1`$. Setting $`D_3 = s_3 \oplus s_1^3`$ and $`D_5 = s_5 \oplus s_1^5`$, Newton's identities require $`D_3 \ne 0`$ (since distinct $`u_1, u_2, u_3`$ over $`\mathbb{F}_{2^{48}}`$ satisfy $`(u_1 \oplus u_2)(u_1 \oplus u_3)(u_2 \oplus u_3) = D_3 \ne 0`$) and give
-
-```math
-\sigma_1 = s_1, \qquad \sigma_2 = \frac{D_5}{D_3} \oplus s_1^2, \qquad \sigma_3 = D_3 \oplus s_1 \sigma_2.
-```
-
-   Shifting $`u = w \oplus s_1`$ yields the depressed cubic $`w^3 \oplus (s_1^2 \oplus \sigma_2) w \oplus D_3 = 0`$, solved in $`O(1)`$ via projective quadratic resolvent + 16-entry / Frobenius cube-root tables (`sync_solve_cubic_gf48`), and gated by prefix confinement in $`\mathcal{C}`$, distinctness, $`s_5`$, and the 8-bit nonlinear `chk3` guard ($`2^{-8}`$ extra rejection on top of prefix + $`s_5`$ constraints).
-
-**Transactional Rollback & Joint Head-Moment Endgame (`JTC`):** Because an overloaded cell ($`m \ge 5`$) can occasionally masquerade as a valid degree-$`\le 3`$ tuple before deeper splits arrive, `ocelot_sync_plane1.cpp` maintains a bounded event log (`SyncP1Event`) and rolls back invalidated deductions cleanly whenever a newly split child exposes a contradiction (`G1`/`G2`/`G3` consistency invariants). In parallel, Frame 0 and early continuation bits stream $`g_{\mathrm{head}}`$ global odd power sums $`S_1, S_3, \dots, S_{2g_{\mathrm{head}}-1}`$ (`Gold` default $`g_{\mathrm{head}} = 12`$, or $`g_{\mathrm{head}} = 24`$ with `OCELOT_SYNC_FLAG_G24`). Whenever two-tree peeling reduces the unpeeled residual core to $`r \le g_{\mathrm{head}}`$ locators, Berlekamp–Massey + Chien/cubic factorization over the residual global odd moments (restoring a zero root via root parity $`p_{\mathrm{root}}`$ when $`\deg \Lambda = r - 1`$) closes the stopping set immediately without waiting for deep single-item Haar splits.
+**Transactional Rollback & Trace-Factorized Global-Moment Endgame (`JTC`):** Because an overloaded cell ($`m \ge 5`$) can occasionally pass local checks before deeper splits arrive, `ocelot_sync_plane1.cpp` logs deductions in `SyncP1Event` and rolls back invalidated chains whenever a child split exposes a contradiction. In parallel, Frame 0 and early continuation bits stream $`g_{\mathrm{head}}`$ global odd power sums $`S_1, S_3, \dots, S_{2g_{\mathrm{head}}-1}`$ (`Gold` default $`g_{\mathrm{head}} = 12`$, or $`24`$ with `OCELOT_SYNC_FLAG_G24`). Whenever peeling reduces the residual core to $`r \le g_{\mathrm{head}}`$ locators, binary Berlekamp–Massey plus **deterministic Frobenius trace-based Cantor–Zassenhaus polynomial splitting** (`factor_all_linear_roots` in `src/core/ocelot_sync_bch.cpp:194–225, 508–565`, restoring a zero root via global parity when $`\deg P = r - 1`$) closes the stopping set without exhaustive Chien search.
 
 ---
 
-## 5.5 48-Bit Locator Collision Bound & Fail-Closed Recovery
+## 5.5 48-Bit Locator Collision Model & Conditional Commit Rejection
 
-Two distinct raw keys $`x \ne y \in \Delta`$ share the same 48-bit locator $`u(x) = u(y)`$ with probability $`2^{-48}`$ (`0` collisions are possible for $`K = 8`$ only if $`v_{\mathrm{hi}}`$ also matched, which bijectivity of $`\Pi_{64}`$ forbids, whereas distinct $`x \ne y`$ sharing $`u(x) = u(y)`$ cancel $`u`$ in $`\mathbb{F}_{2^{48}}`$ parity sums!). At the maximum benchmarked difference count $`d = 100{,}000`$, the expected number of colliding locator pairs is
+Under a uniform 48-bit locator model for distinct keys $`x \ne y \in \Delta`$, two difference keys share $`u(x) = u(y)`$ with probability $`2^{-48}`$. At $`d = 100{,}000`$, the expected number of colliding difference-locator pairs is
 
 ```math
 \mathbb{E}[\text{colliding pairs}] = \binom{d}{2} 2^{-48} \approx \frac{10^{10}}{2 \cdot 2.815 \times 10^{14}} \approx 1.776 \times 10^{-5}.
 ```
 
-Crucially, a 48-bit locator collision **never** causes a silent false reconciliation: if two difference keys collide in $`u`$, their missing/XORed contribution violates `DualVtc128` at commit time (`src/core/ocelot_sync_commit.cpp`), causing the decoder to reject the candidate solution and request additional rateless frames (or signal session restart under a fresh `session_id` if exhausted), preserving **`0` silent false reconciliations**.
+If two difference keys collide in $`u`$, their even-multiplicity contributions cancel in Plane-1 XOR accumulators while leaving a nonzero residual discrepancy in Frame 0's two-lane wrapping `DualVtc128` verifier (`src/core/ocelot_sync_commit.cpp:217–219`). Up to `DualVtc128`'s $`\approx 2^{-126}`$ signed modular collision probability, `sync_verify_commit` rejects the incomplete candidate (`OCELOT_CORRUPT` / retry under a fresh `session_id`), matching the `0` observed silent false reconciliations across `2,000,000` full-scale adversarial `ocelot_sync_*` sessions (`3,000,000` combined sessions across both engines).

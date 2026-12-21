@@ -3970,9 +3970,11 @@ def test_sync_mt_zero_alloc_reset_interruption_and_fork_isolation() -> None:
         assert ei_poison.value.code == ocelot._ffi.OCELOT_BAD_STATE
         dec_rst.close()
 
-    # POSIX fork() isolation with active SyncMtScratch pool
+    # POSIX fork() isolation (SC1-P1-03): inherited SyncEncoder, SyncDecoder, and SyncMtScratch MUST be rejected in child while fresh child handles succeed and close() remains safe!
     if hasattr(os, "fork"):
         parent_enc = ocelot.SyncEncoder(cfg)
+        parent_dec = ocelot.SyncDecoder(cfg)
+        parent_scr = ocelot.SyncMtScratch.for_bidirectional(cfg, 4)
         parent_enc.reserve_mt_scratch(4)
         parent_enc.ingest_batch_mt(big_keys, 4)
         pid = os.fork()
@@ -3982,16 +3984,288 @@ def test_sync_mt_zero_alloc_reset_interruption_and_fork_isolation() -> None:
                 child_enc = ocelot.SyncEncoder(cfg)
                 child_enc.ingest_batch_mt(big_keys[:1024], 2)
                 _ = child_enc.emit_frame()
+
+                # Inherited handles and scratch MUST reject operational calls and reset with OCELOT_BAD_STATE
+                for fn in (
+                    lambda: parent_enc.emit_frame(),
+                    lambda: parent_enc.ingest_batch(b"\x00" * 8),
+                    lambda: parent_enc.reset(cfg),
+                    lambda: parent_dec.diff_counts(),
+                    lambda: parent_dec.reset(cfg),
+                    lambda: parent_scr.max_threads,
+                    lambda: child_enc.ingest_batch_mt_with_scratch(big_keys[:64], 2, parent_scr),
+                ):
+                    try:
+                        fn()
+                        code = 21
+                        break
+                    except ocelot.OcelotError as oe:
+                        if oe.code != ocelot._ffi.OCELOT_BAD_STATE:
+                            code = 22
+                            break
+
                 child_enc.close()
-                parent_enc.reset(cfg)
                 parent_enc.close()
+                parent_dec.close()
+                parent_scr.close()
             except BaseException:
                 code = 17
             os._exit(code)
         _, status = os.waitpid(pid, 0)
+        parent_scr.close()
+        parent_dec.close()
         parent_enc.close()
         assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
 
     gc.collect()
     assert _py_mt.live_worker_count() == base_workers
     assert _py_mt.live_arena_bytes() == base_bytes
+
+
+
+def test_sync_r2_callback_abi_reentrancy_contiguous_ssse3_and_4lang_kats() -> None:
+    import platform
+    import struct
+    import ctypes
+    from pathlib import Path
+    from ocelot import _ffi
+
+    # SC1-P2-02: Restored _ffi constants, continuation header layout (16B), and C-aligned SyncConfig() defaults
+    assert ctypes.sizeof(_ffi.OcelotStreamWireContHeaderC) == 16
+    assert _ffi.OCELOT_SYNC_WIRE_MAJOR == 1
+    assert _ffi.OCELOT_SYNC_WIRE_MINOR == 0
+    assert _ffi.OCELOT_SYNC_VTC_BYTES == 16
+    assert _ffi.OCELOT_SYNC_MAX_DIFF == 100000
+    def_py = ocelot.SyncConfig()
+    raw_c = _ffi.OcelotSyncConfigC()
+    assert _ffi.lib.ocelot_sync_config_init(ctypes.byref(raw_c), ctypes.sizeof(raw_c)) == 0
+    assert def_py.key_bytes == raw_c.key_bytes == 8
+    assert def_py.max_keys == raw_c.max_keys == 0
+    assert def_py.max_diff == raw_c.max_diff == 1024
+
+    # SC1-P0-02: Direct ctypes THREAD_FN_TYPE callback ABI test across sync & stream MT C99 entry points
+    cb_calls = []
+
+    @_ffi.THREAD_FN_TYPE
+    def _direct_pool_cb(pool_ctx, num_threads, task_fn, task_ctx):
+        cb_calls.append((pool_ctx, int(num_threads), bool(task_fn), int(task_ctx or 0)))
+        for tid in range(num_threads):
+            task_fn(task_ctx, tid, num_threads)
+
+    sc_raw = ocelot.SyncConfig(key_bytes=8, max_keys=0, max_diff=32, session_id=b"\x31" * 16)._to_c()
+    ews, dws, emt, dmt, fb = (ctypes.c_size_t() for _ in range(5))
+    assert _ffi.lib.ocelot_sync_encoder_workspace_bytes(ctypes.byref(sc_raw), ctypes.byref(ews)) == 0
+    assert _ffi.lib.ocelot_sync_decoder_workspace_bytes(ctypes.byref(sc_raw), ctypes.byref(dws)) == 0
+    assert _ffi.lib.ocelot_sync_encoder_mt_scratch_bytes(ctypes.byref(sc_raw), 2, ctypes.byref(emt)) == 0
+    assert _ffi.lib.ocelot_sync_decoder_mt_scratch_bytes(ctypes.byref(sc_raw), 2, ctypes.byref(dmt)) == 0
+    assert _ffi.lib.ocelot_sync_frame_bytes_bound(ctypes.byref(sc_raw), ctypes.byref(fb)) == 0
+
+    ea = (ctypes.c_uint8 * (ews.value + 64))()
+    da = (ctypes.c_uint8 * (dws.value + 64))()
+    esa = (ctypes.c_uint8 * (emt.value + 64))()
+    dsa = (ctypes.c_uint8 * (dmt.value + 64))()
+    enc_p, dec_p = ctypes.c_void_p(), ctypes.c_void_p()
+    assert _ffi.lib.ocelot_sync_encoder_init(ctypes.byref(sc_raw), (ctypes.addressof(ea) + 63) & ~63, ews.value, ctypes.byref(enc_p)) == 0
+    assert _ffi.lib.ocelot_sync_decoder_init(ctypes.byref(sc_raw), (ctypes.addressof(da) + 63) & ~63, dws.value, ctypes.byref(dec_p)) == 0
+
+    k_rem = (ctypes.c_uint8 * 24)(*(_pack_u64s([101, 202, 303])))
+    k_loc = (ctypes.c_uint8 * 16)(*(_pack_u64s([101, 404])))
+    assert _ffi.lib.ocelot_sync_encoder_ingest_batch_mt(
+        enc_p, k_rem, 3, 2, _direct_pool_cb, 0xCAFE, (ctypes.addressof(esa) + 63) & ~63, emt.value
+    ) == 0
+    assert _ffi.lib.ocelot_sync_decoder_ingest_local_batch_mt(
+        dec_p, k_loc, 2, 2, _direct_pool_cb, 0xBEEF, (ctypes.addressof(dsa) + 63) & ~63, dmt.value
+    ) == 0
+    f_arr = (ctypes.c_uint8 * fb.value)()
+    f_len = ctypes.c_size_t()
+    assert _ffi.lib.ocelot_sync_encoder_emit_frame(enc_p, f_arr, fb.value, ctypes.byref(f_len)) == 0
+    assert _ffi.lib.ocelot_sync_decoder_ingest_frame(dec_p, f_arr, f_len.value) == 0
+    assert _ffi.lib.ocelot_sync_decoder_decode_mt(
+        dec_p, None, 0, 2, _direct_pool_cb, 0x1234, (ctypes.addressof(dsa) + 63) & ~63, dmt.value
+    ) == 0
+    assert len(cb_calls) >= 2 and all(nt == 2 and tf and tctx > 0xFFFF for _, nt, tf, tctx in cb_calls)
+
+    # SC1-P1-04: Non-contiguous strided views MUST raise BufferError (zero native malloc+copy fallback!)
+    raw_contig = bytearray(_pack_u64s(list(range(1, 33))))
+    strided_ro = memoryview(raw_contig)[::2]
+    assert not strided_ro.c_contiguous
+    cfg_b = ocelot.SyncConfig(
+        key_bytes=8,
+        max_keys=64,
+        max_diff=32,
+        flags=ocelot.OCELOT_SYNC_FLAG_BORROW_SORTED,
+        session_id=b"\x52" * 16,
+    )
+    with ocelot.SyncEncoder(cfg_b) as eb, ocelot.SyncDecoder(cfg_b) as db:
+        with pytest.raises(BufferError):
+            eb.ingest_batch(strided_ro)
+        with pytest.raises(BufferError):
+            eb.ingest_batch_mt(strided_ro, 2)
+        with pytest.raises(BufferError):
+            db.ingest_local_batch(strided_ro)
+        with pytest.raises(BufferError):
+            db.ingest_local_batch_mt(strided_ro, 2)
+        eb.ingest_batch(raw_contig[:64])
+        db.ingest_local_batch(raw_contig[:64])
+        frm = eb.emit_frame()
+        with pytest.raises(BufferError):
+            db.ingest_frame(memoryview(frm)[::2])
+        db.ingest_frame(frm)
+        with pytest.raises(BufferError):
+            db.decode(strided_ro)
+        with pytest.raises(BufferError):
+            db.decode_mt(2, strided_ro)
+
+    # SC1-P1-02: Buffer exporter __buffer__ and __release_buffer__ reentrancy guards (works under -O too!)
+    if sys.version_info >= (3, 12):
+        class _ReentrantExporter:
+            def __init__(self, payload: bytearray, on_get=None, on_rel=None):
+                self._buf = payload
+                self._on_get = on_get
+                self._on_rel = on_rel
+                self.get_err = None
+                self.rel_err = None
+
+            def __buffer__(self, flags: int) -> memoryview:
+                if self._on_get is not None:
+                    try:
+                        self._on_get()
+                    except BaseException as exc:
+                        self.get_err = exc
+                return memoryview(self._buf)
+
+            def __release_buffer__(self, view: memoryview) -> None:
+                if self._on_rel is not None:
+                    try:
+                        self._on_rel()
+                    except BaseException as exc:
+                        self.rel_err = exc
+
+        with ocelot.SyncEncoder(cfg_b) as re_enc, ocelot.SyncDecoder(cfg_b) as re_dec:
+            k64 = bytearray(raw_contig[:64])
+            re_enc.ingest_batch(k64)
+            re_dec.ingest_local_batch(k64)
+
+            # Nested emit_frame during outer emit_frame_into (__buffer__ & __release_buffer__) MUST fail closed with BAD_STATE
+            f_out = bytearray(cfg_b.frame_bytes_bound())
+            exp_emit = _ReentrantExporter(
+                f_out,
+                on_get=lambda: re_enc.emit_frame(),
+                on_rel=lambda: re_enc.reset(None),
+            )
+            n_emitted = re_enc.emit_frame_into(exp_emit)
+            assert n_emitted > 0
+            assert isinstance(exp_emit.get_err, ocelot.OcelotError) and exp_emit.get_err.code == _ffi.OCELOT_BAD_STATE
+            assert isinstance(exp_emit.rel_err, ocelot.OcelotError) and exp_emit.rel_err.code == _ffi.OCELOT_BAD_STATE
+
+            # Decoder reset from __release_buffer__ during decode() MUST fail closed and leave SOLVED state intact!
+            re_dec.ingest_frame(memoryview(f_out)[:n_emitted])
+            exp_dec = _ReentrantExporter(
+                k64,
+                on_get=lambda: re_dec.diff_counts(),
+                on_rel=lambda: re_dec.reset(None),
+            )
+            assert re_dec.decode(exp_dec) == ocelot.DecodeProgress.SOLVED
+            assert isinstance(exp_dec.get_err, ocelot.OcelotError) and exp_dec.get_err.code == _ffi.OCELOT_BAD_STATE
+            assert isinstance(exp_dec.rel_err, ocelot.OcelotError) and exp_dec.rel_err.code == _ffi.OCELOT_BAD_STATE
+            assert re_dec.diff_counts() == (0, 0)
+
+    # SC1-P0-01: Forced Pure-SSSE3 sync round-trip on x86_64
+    if platform.machine().lower() in ("x86_64", "amd64"):
+        cfg_s = ocelot.SyncConfig(
+            key_bytes=16,
+            max_keys=128,
+            max_diff=32,
+            mtu_bytes=192,
+            isa_override=ocelot.Isa.SSSE3,
+            session_id=b"\x42" * 16,
+        )
+        with ocelot.SyncEncoder(cfg_s) as es, ocelot.SyncDecoder(cfg_s) as ds:
+            rem_s = b"".join(struct.pack("<QQ", 0x1000 + i, 0xAAAABBBBCCCCDDDD) for i in range(20))
+            loc_s = rem_s + b"".join(struct.pack("<QQ", 0x9000 + i, 0x5555666677778888) for i in range(5))
+            rem_s += b"".join(struct.pack("<QQ", 0x5000 + i, 0x1111222233334444) for i in range(7))
+            es.ingest_batch(rem_s)
+            ds.ingest_local_batch(loc_s)
+            solved_s = False
+            for _ in range(16):
+                ds.ingest_frame(es.emit_frame())
+                if ds.decode() == ocelot.DecodeProgress.SOLVED:
+                    solved_s = True
+                    break
+            assert solved_s and ds.diff_counts() == (7, 5)
+
+    # SC1-P1-06: Shared 4-language C99 KAT corpus verification
+    kat_path = Path(__file__).resolve().parents[3] / "tests" / "vectors" / "ocsy_4lang_kats.txt"
+    pos_cnt = neg_hdr_cnt = neg_dec_cnt = 0
+    for raw_line in kat_path.read_text().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if cols[0] == "POS":
+            kb, mode, g24, max_keys, max_diff, mtu = (int(x) for x in cols[2:8])
+            sid = bytes.fromhex(cols[8])
+            exp = None if cols[9] == "-" else bytes.fromhex(cols[9])
+            rem_k = b"" if cols[10] == "-" else bytes.fromhex(cols[10])
+            loc_k = b"" if cols[11] == "-" else bytes.fromhex(cols[11])
+            frames_exp = [bytes.fromhex(fh) for fh in cols[12].split(",")]
+            exp_rem = b"" if cols[13] == "-" else bytes.fromhex(cols[13])
+            exp_loc = b"" if cols[14] == "-" else bytes.fromhex(cols[14])
+
+            fl = (ocelot.OCELOT_SYNC_FLAG_G24 if g24 else 0) | (ocelot.OCELOT_SYNC_FLAG_BORROW_SORTED if mode == 1 else 0)
+            cfg_k = ocelot.SyncConfig(
+                key_bytes=kb,
+                max_keys=max_keys,
+                max_diff=max_diff,
+                mtu_bytes=mtu,
+                flags=fl,
+                session_id=sid,
+                channel_exporter=exp,
+            )
+            with ocelot.SyncEncoder(cfg_k) as ek, ocelot.SyncDecoder(cfg_k) as dk:
+                ek.ingest_batch(rem_k)
+                dk.ingest_local_batch(loc_k)
+                prog = ocelot.DecodeProgress.NEED_MORE
+                for fi, exp_f in enumerate(frames_exp):
+                    got_f = ek.emit_frame()
+                    assert got_f == exp_f, f"Python frame {fi} mismatch on {cols[1]}"
+                    dk.ingest_frame(exp_f)
+                    prog = dk.decode(loc_k if mode == 1 else None)
+                    if fi + 1 < len(frames_exp):
+                        assert prog == ocelot.DecodeProgress.NEED_MORE
+                assert prog == ocelot.DecodeProgress.SOLVED
+                diff_res = dk.extract_diff()
+                got_r, got_l = diff_res.only_remote, diff_res.only_local
+                assert got_r == exp_rem and got_l == exp_loc
+            pos_cnt += 1
+        elif cols[0] == "NEG_HDR":
+            with pytest.raises(ocelot.OcelotError):
+                ocelot.SyncWireHeader.decode(bytes.fromhex(cols[2]))
+            neg_hdr_cnt += 1
+        elif cols[0] == "NEG_DEC":
+            kb, mode, g24, max_keys, max_diff, mtu = (int(x) for x in cols[2:8])
+            fl = (ocelot.OCELOT_SYNC_FLAG_G24 if g24 else 0) | (ocelot.OCELOT_SYNC_FLAG_BORROW_SORTED if mode == 1 else 0)
+            cfg_n = ocelot.SyncConfig(
+                key_bytes=kb,
+                max_keys=max_keys,
+                max_diff=max_diff,
+                mtu_bytes=mtu,
+                flags=fl,
+                session_id=bytes.fromhex(cols[8]),
+            )
+            raw_f = bytes.fromhex(cols[10])
+            with ocelot.SyncDecoder(cfg_n) as dn:
+                if cols[9] == "ingest":
+                    with pytest.raises(ocelot.OcelotError):
+                        dn.ingest_frame(raw_f)
+                elif cols[9] == "decode":
+                    dn.ingest_frame(raw_f)
+                    with pytest.raises(ocelot.OcelotError):
+                        dn.decode()
+                else:
+                    dn.ingest_frame(raw_f)
+                    assert dn.decode() != ocelot.DecodeProgress.SOLVED
+                    with pytest.raises(ocelot.OcelotError):
+                        dn.diff_counts()
+            neg_dec_cnt += 1
+    assert (pos_cnt, neg_hdr_cnt, neg_dec_cnt) == (18, 6, 4)

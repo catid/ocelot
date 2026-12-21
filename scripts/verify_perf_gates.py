@@ -277,6 +277,7 @@ DOCUMENTED_CORE_ALGORITHMS: Tuple[str, ...] = (
     "ocelot_unpack_and_accum_wire_cells",
     "ocelot_accum_keys_into_sketch",
     "try_vtc_and_commit",
+    "ocelot_pinsketch_solve_cap",
     *SYNC_CORE_ALGORITHMS,
 )
 
@@ -301,6 +302,7 @@ CORE_ALGORITHM_PARAM_REGEX: Dict[str, re.Pattern[str]] = {
         rf"^PKNS_12OcelotPrfCtxEPKNS_17OcelotKernelTableERKNS_11ProfileSpecEjjjPKv{_ITANIUM_SIZE_T}iPhR{_ITANIUM_U64}SC_P{_ITANIUM_U64}SD_SD_jPNS_10SlabCursorE$"
     ),
     "try_vtc_and_commit": re.compile(r"^P(?:NS_)?23ocelot_stream_decoder_t$"),
+    "ocelot_pinsketch_solve_cap": re.compile(rf"^PKNS_17OcelotKernelTableEPK{_ITANIUM_U64}jiP{_ITANIUM_U64}Rj$"),
     "sync_prp_init": re.compile(r"^RNS_16OcelotSyncPrpCtxERK20ocelot_sync_config_t$"),
     "sync_ingest_keys": re.compile(rf"^RNS_10SyncSketchEPKv{_ITANIUM_SIZE_T}$"),
     "sync_finalize_sketch": re.compile(r"^RNS_10SyncSketchE$"),
@@ -2290,8 +2292,6 @@ def verify_kernel_tu_initializer(
     tu_with_local_includes_active: str,
     getter_name: str,
     expected_slot_count: int,
-    *,
-    sync_only_helper: bool = False,
 ) -> List[str]:
     errs: List[str] = []
     m_init = re.search(r"\bOcelotKernelTable\s+([A-Za-z_]\w*)\s*=\s*\{(.*?)\}\s*;", tu_active, re.DOTALL)
@@ -2310,10 +2310,6 @@ def verify_kernel_tu_initializer(
     forbidden_slot_idents = {"nullptr", "NULL", "false", "true"}
 
     for idx, fn_expr in enumerate(entries[2:], 1):
-        if sync_only_helper and idx <= 9:
-            if fn_expr not in ("nullptr", "0", "NULL"):
-                errs.append(f"pure-SSSE3 sync helper slot #{idx} must be nullptr (got {fn_expr!r})")
-            continue
         m_fn = re.fullmatch(r"&?\s*(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)", fn_expr)
         if not m_fn or m_fn.group(1) in forbidden_slot_idents:
             errs.append(f"OcelotKernelTable slot #{idx} is invalid/null ({fn_expr!r})")
@@ -3656,18 +3652,44 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
     """
     errs: List[str] = []
 
+    # Exact frozen Spec Anchor synchronization topology constants (SB-P1-02)
+    sk_hdr_rel = "src/internal/ocelot_sync_kernels.hpp" if fs.exists("src/internal/ocelot_sync_kernels.hpp") else (
+        "src/internal/ocelot_kernels.hpp" if fs.exists("src/internal/ocelot_kernels.hpp") else None
+    )
+    if sk_hdr_rel is not None:
+        sk_hdr_clean = strip_comments_and_strings(fs.read_text(sk_hdr_rel))
+        expected_sync_consts = (
+            ("kSyncP2Groups", 128),
+            ("kSyncP2GroupMask", 127),
+            ("kSyncP2Tables", 3),
+            ("kSyncP2Slots", 1024),
+            ("kSyncP2SlotMask", 1023),
+            ("kSyncP2DenseRows", 11),
+            ("kSyncGlobTrees", 9),
+            ("kSyncGlobDepth", 10),
+            ("kSyncLocTrees", 18),
+            ("kSyncLocDepth", 8),
+            ("kSyncP1Depth", 15),
+            ("kSyncMaxGlobBudget", 6133),
+            ("kSyncMaxCoreCols", 6144),
+        )
+        for cname, cval in expected_sync_consts:
+            if not re.search(rf"\b{cname}\s*=\s*{cval}u?\s*;", sk_hdr_clean):
+                errs.append(f"S7-SYNC: {sk_hdr_rel} missing frozen Spec Anchor constant `{cname} = {cval}u`")
+    else:
+        errs.append("S7-SYNC: missing ocelot_sync_kernels.hpp for topology constant enforcement")
+
     prp_rel = "src/core/ocelot_sync_prp.cpp" if fs.exists("src/core/ocelot_sync_prp.cpp") else (
         "src/core/ocelot_engine.cpp" if fs.exists("src/core/ocelot_engine.cpp") else None
     )
     if prp_rel is not None:
         prp_clean = strip_comments_and_strings(fs.read_text(prp_rel))
         prp_body = _extract_named_cpp_fn_body(prp_clean, "sync_prp_init")
-        if prp_body is None or not (
-            re.search(r"\bOCELOT_SYNC_FLAG_G24\b", prp_body)
-            and re.search(r"\b24u?\b", prp_body)
-            and re.search(r"\b12u?\b", prp_body)
+        if prp_body is None or not re.search(
+            r"\(\s*[A-Za-z0-9_.>]*flags\s*&\s*OCELOT_SYNC_FLAG_G24\s*\)\s*!=\s*0u?\s*\)\s*\?\s*24u?\s*:\s*12u?\b",
+            prp_body,
         ):
-            errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing active G12 (12) / G24 (24) head-size selection via OCELOT_SYNC_FLAG_G24")
+            errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing exact `((flags & OCELOT_SYNC_FLAG_G24) != 0u) ? 24u : 12u` selection polarity")
         if prp_body is None or not re.search(r"\bmax_keys\s*==\s*0u?\b", prp_body):
             errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing stateless (max_keys == 0) vs stateful orientation derivation")
     else:
@@ -3711,7 +3733,7 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
     else:
         errs.append("S7-SYNC: missing ocelot_sync_commit.cpp for DualVtc128 verification check")
 
-    # Scalar tails in generic kernel implementation
+    # SIMD 8-key / 4-key batch fast paths (within 64-key tile) + scalar tails in generic kernel implementation (SB-P1-02)
     gen_rel = "src/kernels/ocelot_sync_generic_impl.hpp" if fs.exists("src/kernels/ocelot_sync_generic_impl.hpp") else (
         "src/core/ocelot_engine.cpp" if fs.exists("src/core/ocelot_engine.cpp") else None
     )
@@ -3721,6 +3743,27 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
             kbody = _extract_named_cpp_fn_body(gen_clean, kfn)
             if kbody is None or not re.search(r"\bfor\s*\(\s*;\s*i\s*<\s*count\s*;\s*\+\+i\s*\)", kbody):
                 errs.append(f"S7-SYNC: {gen_rel}:{kfn} missing active scalar cleanup tail `for (; i < count; ++i)`")
+                continue
+            if not re.search(r"\bfor\s*\(\s*;\s*i\s*\+\s*8u?\s*<=\s*count\s*;\s*i\s*\+=\s*8u?\s*\)", kbody):
+                errs.append(f"S7-SYNC: {gen_rel}:{kfn} missing active 8-key SIMD batch loop `for (; i + 8u <= count; i += 8u)`")
+            if kfn == "tu_sync_ingest_tile" and not re.search(r"\bfor\s*\(\s*;\s*i\s*\+\s*4u?\s*<=\s*count\s*;\s*i\s*\+=\s*4u?\s*\)", kbody):
+                errs.append(f"S7-SYNC: {gen_rel}:{kfn} missing active 4-key SIMD batch loop `for (; i + 4u <= count; i += 4u)`")
+            for m_step in re.finditer(r"\bi\s*\+\s*(\d+)u?\s*<=\s*count\b", kbody):
+                step_n = int(m_step.group(1))
+                if step_n not in (2, 4, 8, 16, 32, 64):
+                    errs.append(f"S7-SYNC: {gen_rel}:{kfn} invalid/unreachable SIMD batch threshold `i + {step_n} <= count` (exceeds 64-key tile or non-power-of-two)")
+
+    # Retained stream O3 PinSketch pre-BM64 Newton fastpath guard `if (cap >= 3u)` in `ocelot_pinsketch_solve_cap` (SD-P0-01)
+    pin_rel = "src/core/ocelot_pinsketch.cpp" if fs.exists("src/core/ocelot_pinsketch.cpp") else (
+        "src/core/ocelot_engine.cpp" if fs.exists("src/core/ocelot_engine.cpp") else None
+    )
+    if pin_rel is not None:
+        pin_clean = strip_comments_and_strings(fs.read_text(pin_rel))
+        pin_body = _extract_named_cpp_fn_body(pin_clean, "ocelot_pinsketch_solve_cap")
+        if pin_body is None or not re.search(r"\bif\s*\(\s*cap\s*>=\s*3u?\s*\)", pin_body):
+            errs.append(
+                f"S7-FASTPATH: {pin_rel}:ocelot_pinsketch_solve_cap missing exact `if (cap >= 3u)` O3 Newton fastpath guard"
+            )
 
     # Retained stream O2 `count == 1u` scalar fallback in `gf64_batch_inv_simd64` (R3-P1-02)
     peel_rel = "src/core/ocelot_peel_decoder.cpp" if fs.exists("src/core/ocelot_peel_decoder.cpp") else (
@@ -3891,7 +3934,6 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
     )
 
     for ktu, getter in (*EXPECTED_9_KERNEL_TUS, *EXPECTED_SYNC_HELPER_TUS):
-        is_sync_helper = ktu in dict(EXPECTED_SYNC_HELPER_TUS)
         if not fs.exists(ktu) or ktu not in registered_all_cpp:
             errors.append(f"S5: missing or unbuilt isolated SIMD/scalar kernel TU {ktu!r}")
             continue
@@ -3904,7 +3946,7 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         exp_pp, _ = strip_disabled_pp_blocks(expanded_nocomment)
         exp_active, _ = strip_dead_runtime_if_blocks(exp_pp)
         for kerr in verify_kernel_tu_initializer(
-            tu_active, exp_active, getter, len(EXPECTED_15_KERNEL_SLOTS), sync_only_helper=is_sync_helper
+            tu_active, exp_active, getter, len(EXPECTED_15_KERNEL_SLOTS)
         ):
             errors.append(f"S5: {ktu}: {kerr}")
         if dispatch_active and getter not in dispatch_inbody_calls:
@@ -4632,6 +4674,19 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "#ifndef OCELOT_INTERNAL_KERNELS_HPP\n#define OCELOT_INTERNAL_KERNELS_HPP\n"
         '#include "ocelot.h"\n'
         "namespace ocelot {\n"
+        "static constexpr uint32_t kSyncP2Groups = 128u;\n"
+        "static constexpr uint32_t kSyncP2GroupMask = 127u;\n"
+        "static constexpr uint32_t kSyncP2Tables = 3u;\n"
+        "static constexpr uint32_t kSyncP2Slots = 1024u;\n"
+        "static constexpr uint32_t kSyncP2SlotMask = 1023u;\n"
+        "static constexpr uint32_t kSyncP2DenseRows = 11u;\n"
+        "static constexpr uint32_t kSyncGlobTrees = 9u;\n"
+        "static constexpr uint32_t kSyncGlobDepth = 10u;\n"
+        "static constexpr uint32_t kSyncLocTrees = 18u;\n"
+        "static constexpr uint32_t kSyncLocDepth = 8u;\n"
+        "static constexpr uint32_t kSyncP1Depth = 15u;\n"
+        "static constexpr uint32_t kSyncMaxGlobBudget = 6133u;\n"
+        "static constexpr uint32_t kSyncMaxCoreCols = 6144u;\n"
         "struct OcelotPrfCtx { uint32_t _x; };\n"
         "struct OcelotSyncPrpCtx { uint32_t g_head; uint32_t stateless; };\n"
         "struct SyncSketch { uint32_t _x; };\n"
@@ -4671,8 +4726,8 @@ def _make_clean_virtual_repo() -> VirtualFS:
             "}\n"
         )
 
-    sync_ssse3_stubs = "\n".join(f"static void impl_{sl}(int x) {{ (void)x; }}" for sl in EXPECTED_15_KERNEL_SLOTS[9:])
-    sync_ssse3_init = ", ".join(["1", '"SSSE3"', *(["nullptr"] * 9), *(f"&impl_{sl}" for sl in EXPECTED_15_KERNEL_SLOTS[9:])])
+    sync_ssse3_stubs = "\n".join(f"static void impl_{sl}(int x) {{ (void)x; }}" for sl in EXPECTED_15_KERNEL_SLOTS)
+    sync_ssse3_init = ", ".join(["1", '"SSSE3"', *(f"&impl_{sl}" for sl in EXPECTED_15_KERNEL_SLOTS)])
     files["src/kernels/ocelot_sync_ssse3.cpp"] = (
         '#include "internal/ocelot_kernels.hpp"\n'
         "namespace ocelot {\n"
@@ -4757,7 +4812,8 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "static bool gf64_solve_pair3_lane0(const OcelotKernelTable* kt, uint64_t s1, uint64_t s3, uint64_t& a, uint64_t& b, uint64_t& u) { (void)kt; a = s1; b = s3; u = 0; return true; }\n"
         "static void gf64_recover_upper_limbs(uint64_t a, uint64_t b, uint64_t inv, const uint64_t* x1, const uint64_t* x2, uint32_t l, uint64_t* oa, uint64_t* ob) { (void)a; (void)b; (void)inv; (void)x1; (void)x2; (void)l; oa[0] = 0; ob[0] = 0; }\n"
         "static void core_vtc128_accum(uint64_t& lo, uint64_t& hi, uint64_t x, uint64_t y, int32_t sgn) { (void)sgn; lo ^= x; hi ^= y; }\n"
-        "bool ocelot_pinsketch_solve_d32(const OcelotKernelTable* kt, const uint64_t* syn, uint64_t* roots, uint32_t& cnt) { (void)kt; roots[0] = syn[0]; cnt = 1; return true; }\n"
+        "bool ocelot_pinsketch_solve_cap(const OcelotKernelTable* kt, const uint64_t* syn, uint32_t cap, int32_t ep, uint64_t* roots, uint32_t& cnt) { (void)kt; (void)ep; if (cap >= 3u) { roots[0] = syn[0]; } cnt = 1; return true; }\n"
+        "bool ocelot_pinsketch_solve_d32(const OcelotKernelTable* kt, const uint64_t* syn, uint64_t* roots, uint32_t& cnt) { return ocelot_pinsketch_solve_cap(kt, syn, 32u, -1, roots, cnt); }\n"
         "void ocelot_accum_keys_into_sketch(const OcelotPrfCtx* pc, const OcelotKernelTable* kt, const ProfileSpec& sp, uint32_t fl, uint32_t sc, uint32_t mc, const void* k, size_t kc, int32_t sg, uint8_t* ic, uint64_t& vl, uint64_t& vh, uint64_t* gs, uint64_t* ps, uint64_t* cm, uint32_t cb, SlabCursor* cs) {\n"
         "    (void)pc; (void)kt; (void)sp; (void)fl; (void)sc; (void)mc; (void)k; (void)kc; (void)sg; (void)ic; (void)vl; (void)vh; (void)gs; (void)ps; (void)cm; (void)cb; (void)cs;\n"
         "}\n"
@@ -4801,9 +4857,9 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "    if (cand_vtc0 != target_vtc0 || cand_vtc1 != target_vtc1) return -1;\n"
         "    return 0;\n"
         "}\n"
-        "static void tu_sync_ingest_tile(uint32_t count) { uint32_t i = 0u; for (; i < count; ++i) {} }\n"
-        "static void tu_sync_locator_batch(uint32_t count) { uint32_t i = 0u; for (; i < count; ++i) {} }\n"
-        "static void tu_sync_recover_tile(uint32_t count) { uint32_t i = 0u; for (; i < count; ++i) {} }\n"
+        "static void tu_sync_ingest_tile(uint32_t count) { uint32_t i = 0u; for (; i + 8u <= count; i += 8u) {} for (; i + 4u <= count; i += 4u) {} for (; i < count; ++i) {} }\n"
+        "static void tu_sync_locator_batch(uint32_t count) { uint32_t i = 0u; for (; i + 8u <= count; i += 8u) {} for (; i + 4u <= count; i += 4u) {} for (; i < count; ++i) {} }\n"
+        "static void tu_sync_recover_tile(uint32_t count) { uint32_t i = 0u; for (; i + 8u <= count; i += 8u) {} for (; i + 4u <= count; i += 4u) {} for (; i < count; ++i) {} }\n"
         "int run_enc_only(const OcelotKernelTable* kt) {\n"
         "    (void)kt; SyncEncoder enc{}; uint8_t buf[16]{};\n"
         "    tu_sync_ingest_tile(1u);\n"
@@ -5069,7 +5125,7 @@ def run_self_tests() -> int:
     # (4) Remove scalar cleanup tail -> MUST reject!
     mfs = clean.clone()
     mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-        "static void tu_sync_recover_tile(uint32_t count) { uint32_t i = 0u; for (; i < count; ++i) {} }",
+        "static void tu_sync_recover_tile(uint32_t count) { uint32_t i = 0u; for (; i + 8u <= count; i += 8u) {} for (; i + 4u <= count; i += 4u) {} for (; i < count; ++i) {} }",
         "static void tu_sync_recover_tile(uint32_t count) { (void)count; }",
     )
     expect(any("S7-SYNC:" in e and "tu_sync_recover_tile" in e for e in audit_source_tree(mfs)), "missing scalar tail in tu_sync_recover_tile not rejected")
@@ -5121,6 +5177,54 @@ def run_self_tests() -> int:
     )
     expect(any("S4:" in e and "ocelot_sync_ssse3.cpp" in e for e in audit_source_tree(mfs)),
            "leaking -mpclmul into ocelot_sync_ssse3.cpp not rejected")
+
+    # (10) SA-P0-02: Nullptr stream slot in ocelot_sync_ssse3.cpp -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/kernels/ocelot_sync_ssse3.cpp"] = mfs.files["src/kernels/ocelot_sync_ssse3.cpp"].replace(
+        "&impl_prf_eval_batch", "nullptr", 1
+    )
+    expect(any("S5:" in e and "ocelot_sync_ssse3.cpp" in e and "invalid/null" in e for e in audit_source_tree(mfs)),
+           "SA-P0-02: nullptr slot in ocelot_sync_ssse3.cpp not rejected")
+
+    # (11) SD-P0-01: Disabling O3 PinSketch Newton fastpath (`cap >= 3u` -> `cap >= 99u`) -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "if (cap >= 3u)", "if (cap >= 99u)", 1
+    )
+    expect(any("S7-FASTPATH:" in e and "ocelot_pinsketch_solve_cap" in e for e in audit_source_tree(mfs)),
+           "SD-P0-01: O3 PinSketch cap >= 99u not rejected")
+
+    # (12) SB-P1-02 negative control 1: Groups 128 -> 64 -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/internal/ocelot_kernels.hpp"] = mfs.files["src/internal/ocelot_kernels.hpp"].replace(
+        "kSyncP2Groups = 128u;", "kSyncP2Groups = 64u;", 1
+    )
+    expect(any("S7-SYNC:" in e and "kSyncP2Groups = 128u" in e for e in audit_source_tree(mfs)),
+           "SB-P1-02(1): Groups 128 -> 64 not rejected")
+
+    # (13) SB-P1-02 negative control 2: Local trees 18 -> 17 -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/internal/ocelot_kernels.hpp"] = mfs.files["src/internal/ocelot_kernels.hpp"].replace(
+        "kSyncLocTrees = 18u;", "kSyncLocTrees = 17u;", 1
+    )
+    expect(any("S7-SYNC:" in e and "kSyncLocTrees = 18u" in e for e in audit_source_tree(mfs)),
+           "SB-P1-02(2): Local trees 18 -> 17 not rejected")
+
+    # (14) SB-P1-02 negative control 3: Reverse G12/G24 selection -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "? 24u : 12u", "? 12u : 24u", 1
+    )
+    expect(any("S7-SYNC:" in e and "sync_prp_init" in e for e in audit_source_tree(mfs)),
+           "SB-P1-02(3): Reversed G12/G24 selection not rejected")
+
+    # (15) SB-P1-02 negative control 4: Change 8-key eligibility to 80 (disabling 64-key tile fast path) -> MUST reject!
+    mfs = clean.clone()
+    mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
+        "i + 8u <= count; i += 8u", "i + 80u <= count; i += 80u", 1
+    )
+    expect(any("S7-SYNC:" in e and "tu_sync_ingest_tile" in e for e in audit_source_tree(mfs)),
+           "SB-P1-02(4): 8-key SIMD batch eligibility -> 80 not rejected")
 
     real_hdr_path = pathlib.Path(__file__).resolve().parent.parent / "include" / "ocelot.h"
     if real_hdr_path.is_file():

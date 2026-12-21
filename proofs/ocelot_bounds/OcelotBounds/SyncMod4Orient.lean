@@ -152,20 +152,73 @@ theorem syncF2Dot_zeroRow (len : Nat) (s : List (BitVec 1)) :
       rw [hz, hrec]
       rfl
 
+private theorem syncF2UnitRow_zero (len : Nat) :
+    syncF2UnitRow (len + 1) 0 = 1#1 :: syncF2ZeroRow len := by
+  unfold syncF2UnitRow syncF2ZeroRow
+  rw [List.range_succ_eq_map]
+  simp only [List.map_cons, beq_self_eq_true, ↓reduceIte, List.cons.injEq, true_and, List.map_map]
+  have hfn : ((fun i => if i == 0 then (1#1 : BitVec 1) else 0#1) ∘ Nat.succ) = (fun _ => 0#1) := by
+    funext i
+    simp
+  rw [hfn]
+  induction len with
+  | zero => rfl
+  | succ m ih =>
+      rw [List.range_succ, List.map_append, ih, List.replicate_succ']
+      rfl
+
+private theorem syncF2UnitRow_succ (len k : Nat) :
+    syncF2UnitRow (len + 1) (k + 1) = 0#1 :: syncF2UnitRow len k := by
+  unfold syncF2UnitRow
+  rw [List.range_succ_eq_map, List.map_cons, List.map_map]
+  have h0 : (if (0 == k + 1) = true then (1#1 : BitVec 1) else 0#1) = 0#1 := by simp
+  rw [h0]
+  have hfn : ((fun i => if i == k + 1 then (1#1 : BitVec 1) else 0#1) ∘ Nat.succ) =
+             (fun i => if i == k then (1#1 : BitVec 1) else 0#1) := by
+    funext i
+    simp [beq_iff_eq]
+  rw [hfn]
+
+/-- Unit pivot row `e_p` of length `s.length` projects the exact `p`-th direction bit `s[p]`. -/
+theorem syncF2Dot_unitRow (s : List (BitVec 1)) (p : Nat) (hp : p < s.length) :
+    syncF2Dot (syncF2UnitRow s.length p) s = s.get ⟨p, hp⟩ := by
+  induction s generalizing p with
+  | nil => exact False.elim (Nat.not_lt_zero _ hp)
+  | cons x xs ih =>
+      cases p with
+      | zero =>
+          simp only [List.length_cons]
+          rw [syncF2UnitRow_zero xs.length]
+          simp only [syncF2Dot, syncF2Dot_zeroRow, BitVec.xor_zero, List.get_eq_getElem, List.getElem_cons_zero]
+          have h1x : ∀ v : BitVec 1, (1#1 &&& v) = v := by decide
+          exact h1x x
+      | succ k =>
+          simp only [List.length_cons] at hp ⊢
+          have hk : k < xs.length := Nat.lt_of_succ_lt_succ hp
+          rw [syncF2UnitRow_succ xs.length k]
+          simp only [syncF2Dot, List.get_eq_getElem, List.getElem_cons_succ]
+          have hz : ∀ v : BitVec 1, (0#1 &&& v) = 0#1 := by decide
+          rw [hz x, BitVec.zero_xor]
+          exact ih k hk
+
 /-- Theorem (`sync_haar_disjoint_leaf_and_m4ri_orientation_sound`):
-    Certifies disjoint-leaf XOR parity preservation, M4RI `F_2` row-elimination invariance,
-    and fail-closed inconsistent-row rejection for stateless `s = 1` orientation. -/
+    Certifies disjoint-leaf XOR parity preservation, equal-dimension M4RI `F_2` row-elimination
+    invariance, exact unit-pivot direction recovery (`e_p · s = s[p]`), and algebraic
+    inconsistency of any all-zero row paired with RHS `1#1`. -/
 theorem sync_haar_disjoint_leaf_and_m4ri_orientation_sound
     (locL locR : Nat)
     (r1 r2 s : List (BitVec 1)) (rhs1 rhs2 : BitVec 1) :
     (BitVec.ofNat 1 ((locL + locR) % 2) ^^^ BitVec.ofNat 1 (locL % 2) =
       BitVec.ofNat 1 (locR % 2)) ∧
-    (r1.length = r2.length →
+    (r1.length = s.length →
+      r2.length = s.length →
       syncF2Dot r1 s = rhs1 →
       syncF2Dot r2 s = rhs2 →
       syncF2Dot (syncF2RowXor r1 r2) s = (rhs1 ^^^ rhs2)) ∧
+    (∀ p : Nat, ∀ hp : p < s.length,
+      syncF2Dot (syncF2UnitRow s.length p) s = rhs1 → s.get ⟨p, hp⟩ = rhs1) ∧
     (∀ len : Nat, syncF2Dot (syncF2ZeroRow len) s ≠ 1#1) := by
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · have hL : locL % 2 = 0 ∨ locL % 2 = 1 := by omega
     have hR : locR % 2 = 0 ∨ locR % 2 = 1 := by omega
     have hLR : (locL + locR) % 2 = (locL % 2 + locR % 2) % 2 := Nat.add_mod locL locR 2
@@ -175,8 +228,10 @@ theorem sync_haar_disjoint_leaf_and_m4ri_orientation_sound
     · rw [hL0, hR1]; decide
     · rw [hL1, hR0]; decide
     · rw [hL1, hR1]; decide
-  · intro hlen h1 h2
-    rw [syncF2Dot_rowXor r1 r2 s hlen, h1, h2]
+  · intro hr1 hr2 h1 h2
+    rw [syncF2Dot_rowXor r1 r2 s (hr1.trans hr2.symm), h1, h2]
+  · intro p hp hdot
+    rw [← syncF2Dot_unitRow s p hp, hdot]
   · intro len
     rw [syncF2Dot_zeroRow len s]
     decide

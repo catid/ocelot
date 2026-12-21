@@ -27,10 +27,11 @@ const X86_SIMD_TUS: &[SimdTu] = &[
     },
     SimdTu {
         rel_path: "src/kernels/ocelot_sync_ssse3.cpp",
-        define: "OCELOT_HAS_SYNC_SSSE3=1",
+        define: "OCELOT_HAS_KERNEL_SYNC_SSSE3=1",
         flags: &[
             "-mssse3", "-mno-pclmul", "-mno-aes", "-mno-sse4.1", "-mno-sse4.2",
             "-mno-avx", "-mno-avx2", "-mno-avx512f", "-mno-gfni",
+            "-mno-vaes", "-mno-vpclmulqdq",
             "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-popcnt",
         ],
     },
