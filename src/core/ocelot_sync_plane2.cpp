@@ -105,11 +105,16 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
     }
 
     memcpy(tmp_locs, dec.locators, static_cast<size_t>(d) * sizeof(uint64_t));
+    uint16_t* const slots_lo16 = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(p2.core_z0) + 36864u);
     uint32_t cur_pos[kSyncP2Groups];
     memcpy(cur_pos, p2.grp_off, sizeof(cur_pos));
     for (uint32_t i = 0u; i < d; ++i) {
-        const uint32_t g = static_cast<uint32_t>(tmp_h[i] & kSyncP2GroupMask);
-        dec.locators[cur_pos[g]++] = tmp_locs[i];
+        const uint64_t h   = tmp_h[i];
+        const uint32_t g   = static_cast<uint32_t>(h & kSyncP2GroupMask);
+        const uint32_t s30 = static_cast<uint32_t>((h >> 7u) & 0x3FFFFFFFu);
+        const uint32_t dst = cur_pos[g]++;
+        dec.locators[dst]  = (tmp_locs[i] & kSyncGf48Mask) | (static_cast<uint64_t>(s30 >> 16u) << 48u);
+        slots_lo16[dst]    = static_cast<uint16_t>(s30 & 0xFFFFu);
     }
 
     p2.synth_grp127 = (b_rx >= 2175u) ? 1u : 0u;
@@ -118,18 +123,22 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
         loc_rcnt[127u] = 1u;
     }
 
-    uint32_t prev_gb = 0u;
-    for (uint32_t b = 1u; b <= b_rx; ++b) {
-        const uint32_t cur_gb = sync_p2_global_budget(b);
-        if (cur_gb == prev_gb) {
-            const uint32_t l   = b - cur_gb;
-            const uint32_t grp = (l <= 127u) ? (l - 1u) : ((l - 128u) & 127u);
-            ++loc_rcnt[grp];
-        }
-        prev_gb = cur_gb;
-    }
-
     const uint32_t total_gb = sync_p2_global_budget(b_rx);
+    const uint32_t total_lb = b_rx - total_gb;
+    if (total_lb > 0u) {
+        const uint32_t root_l = (total_lb < 127u) ? total_lb : 127u;
+        for (uint32_t g = 0u; g < root_l; ++g) {
+            ++loc_rcnt[g];
+        }
+        if (total_lb > 127u) {
+            const uint32_t rem  = total_lb - 127u;
+            const uint32_t full = rem >> 7u;
+            const uint32_t tail = rem & 127u;
+            for (uint32_t g = 0u; g < kSyncP2Groups; ++g) {
+                loc_rcnt[g] += full + ((g < tail) ? 1u : 0u);
+            }
+        }
+    }
     p2.g_rows_active = (p2.synth_grp127 != 0u && total_gb >= 1u) ? (total_gb - 1u) : total_gb;
 
     p2.grp_loc_roff[0] = 0u;
@@ -151,11 +160,13 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
         }
     }
     if (dec.prepare_stage2a_err == kSyncS2aHardCap) {
+        for (uint32_t i = 0u; i < d; ++i) dec.locators[i] &= kSyncGf48Mask;
         return false;
     }
 
     p2.underdetermined_lb = (c_lb > p2.g_rows_active + h_rx) ? 1u : 0u;
     if (p2.underdetermined_lb != 0u && !allow_underdetermined) {
+        for (uint32_t i = 0u; i < d; ++i) dec.locators[i] &= kSyncGf48Mask;
         return false;
     }
 
@@ -189,37 +200,33 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
         loc_b_flat[loc_rpos[127u]++] = (31u << 17u);
     }
 
-    prev_gb = 0u;
     uint32_t g_pos = 0u;
-    for (uint32_t b = 1u; b <= b_rx; ++b) {
-        const uint32_t cur_gb = sync_p2_global_budget(b);
-        if (cur_gb > prev_gb) {
-            if (cur_gb == 1u && p2.synth_grp127 != 0u) {
-                prev_gb = cur_gb;
-                continue;
-            }
-            uint32_t tree5 = 31u, p10 = 0u;
-            if (cur_gb > 1u) {
-                const uint32_t k = cur_gb - 2u;
-                tree5 = k % kSyncGlobTrees;
-                p10   = (k / kSyncGlobTrees) + 1u;
-            }
-            p2.s2b_gbids[g_pos++] = (b & 0x1FFFFu) | (tree5 << 17u) | (p10 << 22u);
-        } else {
-            const uint32_t l = b - cur_gb;
-            uint32_t grp = 0u, tree5 = 31u, p10 = 0u;
-            if (l <= 127u) {
-                grp = l - 1u;
-            } else {
-                const uint32_t u    = l - 128u;
-                grp                 = u & 127u;
-                const uint32_t step = u >> 7u;
-                tree5               = step % kSyncLocTrees;
-                p10                 = (step / kSyncLocTrees) + 1u;
-            }
-            loc_b_flat[loc_rpos[grp]++] = (b & 0x1FFFFu) | (tree5 << 17u) | (p10 << 22u);
+    for (uint32_t g_ord = 1u; g_ord <= total_gb; ++g_ord) {
+        if (g_ord == 1u && p2.synth_grp127 != 0u) continue;
+        const uint32_t b = sync_p2_glob_ord_to_b(g_ord);
+        uint32_t tree5 = 31u, p10 = 0u;
+        if (g_ord > 1u) {
+            const uint32_t k = g_ord - 2u;
+            tree5 = k % kSyncGlobTrees;
+            p10   = (k / kSyncGlobTrees) + 1u;
         }
-        prev_gb = cur_gb;
+        p2.s2b_gbids[g_pos++] = (b & 0x1FFFFu) | (tree5 << 17u) | (p10 << 22u);
+    }
+
+    uint32_t g_cur = 2048u;
+    for (uint32_t l = 1u; l <= total_lb; ++l) {
+        const uint32_t b = sync_p2_loc_ord_to_b(l, g_cur);
+        uint32_t grp = 0u, tree5 = 31u, p10 = 0u;
+        if (l <= 127u) {
+            grp = l - 1u;
+        } else {
+            const uint32_t u    = l - 128u;
+            grp                 = u & 127u;
+            const uint32_t step = u >> 7u;
+            tree5               = step % kSyncLocTrees;
+            p10                 = (step / kSyncLocTrees) + 1u;
+        }
+        loc_b_flat[loc_rpos[grp]++] = (b & 0x1FFFFu) | (tree5 << 17u) | (p10 << 22u);
     }
 
     return true;
@@ -343,13 +350,15 @@ OCELOT_NOINLINE bool sync_build_local(
         }
 
         if (max_tree_used > 0u) {
-            invoke_sync_locator_batch(dec.sketch.kt, &dec.sketch.prp, dec.locators + i_start, n_g, ws.coords_tmp, nullptr);
+            const uint16_t* const slots_lo16 = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(p2.core_z0) + 36864u) + i_start;
+            const uint64_t* const locs_g     = dec.locators + i_start;
             const uint32_t max_tbl = (max_tree_used + 5u) / 6u;
             for (uint32_t c = 0u; c < n_g; ++c) {
-                const uint64_t h = ws.coords_tmp[c];
-                item_lw[0u * 1024u + c] = sync_p2_loc_word(g, 0u, static_cast<uint32_t>((h >>  7u) & kSyncP2SlotMask));
-                if (max_tbl > 1u) item_lw[1u * 1024u + c] = sync_p2_loc_word(g, 1u, static_cast<uint32_t>((h >> 17u) & kSyncP2SlotMask));
-                if (max_tbl > 2u) item_lw[2u * 1024u + c] = sync_p2_loc_word(g, 2u, static_cast<uint32_t>((h >> 27u) & kSyncP2SlotMask));
+                const uint32_t s30 = static_cast<uint32_t>(slots_lo16[c]) |
+                                     (static_cast<uint32_t>(locs_g[c] >> 48u) << 16u);
+                item_lw[0u * 1024u + c] = sync_p2_loc_word(g, 0u, s30 & kSyncP2SlotMask);
+                if (max_tbl > 1u) item_lw[1u * 1024u + c] = sync_p2_loc_word(g, 1u, (s30 >> 10u) & kSyncP2SlotMask);
+                if (max_tbl > 2u) item_lw[2u * 1024u + c] = sync_p2_loc_word(g, 2u, (s30 >> 20u) & kSyncP2SlotMask);
             }
         }
 
@@ -373,24 +382,6 @@ OCELOT_NOINLINE bool sync_build_local(
                     const uint32_t lt = tbl * 6u + j;
                     if (lt >= max_tree_used) break;
 
-                    if (s_mode != 0u) {
-                        memset(sub_cnt + eff_leaves, 0, eff_leaves * sizeof(uint16_t));
-                        for (uint32_t c = 0u; c < n_g; ++c) {
-                            const uint32_t lf = (sync_p2_loc_leaf(lw_tbl[c], j) >> rshift_leaf) & mk;
-                            ++sub_cnt[eff_leaves | lf];
-                        }
-                        for (uint32_t p = eff_leaves - 1u; p >= 1u; --p) {
-                            sub_cnt[p] = static_cast<uint16_t>(sub_cnt[p << 1u] + sub_cnt[(p << 1u) | 1u]);
-                            const int16_t rl = node_to_row[lt][p << 1u];
-                            if (rl >= 0) {
-                                const uint32_t b_id = ws.row_ids[rl] & 0x1FFFFu;
-                                uint8_t a_hi = 0u, b4 = 0u;
-                                p2_load_binary_sign_meta(dec, b_id, a_hi, b4);
-                                ws.u.s2a.loc_rhs[rl].b[pv] = sync_stateless_rhs_bit(sub_cnt[p << 1u], a_hi, b4);
-                            }
-                        }
-                    }
-
                     memset(owner, -1, (2u * eff_leaves) * sizeof(int16_t));
                     if (lt == 0u && root_row >= 0) owner[1] = static_cast<int16_t>(root_row);
                     for (uint32_t p = 1u; p < eff_leaves; ++p) {
@@ -400,7 +391,9 @@ OCELOT_NOINLINE bool sync_build_local(
                         owner[lc] = rl;
                         const int16_t rp = owner[p];
                         if (rp >= 0) {
-                            p2_rhs_xor(ws.u.s2a.loc_rhs[rp], ws.u.s2a.loc_rhs[rl]);
+                            if (s_mode == 0u) {
+                                p2_rhs_xor(ws.u.s2a.loc_rhs[rp], ws.u.s2a.loc_rhs[rl]);
+                            }
                             owner[lc | 1u] = rp;
                             owner[p]       = -1;
                         }
@@ -411,12 +404,43 @@ OCELOT_NOINLINE bool sync_build_local(
                         leaf_row[u] = (owner[u] >= 0) ? owner[u] : leaf_row[u >> 1u];
                     }
 
+                    if (s_mode != 0u) {
+                        memset(sub_cnt + eff_leaves, 0, eff_leaves * sizeof(uint16_t));
+                    }
                     for (uint32_t c = 0u; c < n_g; ++c) {
                         const uint32_t lf    = eff_leaves | ((sync_p2_loc_leaf(lw_tbl[c], j) >> rshift_leaf) & mk);
+                        if (s_mode != 0u) ++sub_cnt[lf];
                         const int16_t  r_dst = leaf_row[lf];
                         if (r_dst >= 0) {
                             p2_slab_word(ws.u.s2a.loc_mat, m_g, static_cast<uint32_t>(r_dst), c >> 6u) |=
                                 (1ULL << (c & 63u));
+                        }
+                    }
+
+                    if (s_mode != 0u) {
+                        for (uint32_t p = eff_leaves - 1u; p >= 1u; --p) {
+                            sub_cnt[p] = static_cast<uint16_t>(sub_cnt[p << 1u] + sub_cnt[(p << 1u) | 1u]);
+                            const int16_t rl = node_to_row[lt][p << 1u];
+                            if (rl >= 0) {
+                                const uint32_t b_id = ws.row_ids[rl] & 0x1FFFFu;
+                                uint8_t a_hi = 0u, b4 = 0u;
+                                p2_load_binary_sign_meta(dec, b_id, a_hi, b4);
+                                ws.u.s2a.loc_rhs[rl].b[pv] = sync_stateless_rhs_bit(sub_cnt[p << 1u], a_hi, b4);
+                            }
+                        }
+                        memset(owner, -1, (2u * eff_leaves) * sizeof(int16_t));
+                        if (lt == 0u && root_row >= 0) owner[1] = static_cast<int16_t>(root_row);
+                        for (uint32_t p = 1u; p < eff_leaves; ++p) {
+                            const uint32_t lc = p << 1u;
+                            const int16_t  rl = node_to_row[lt][lc];
+                            if (rl < 0) continue;
+                            owner[lc] = rl;
+                            const int16_t rp = owner[p];
+                            if (rp >= 0) {
+                                p2_rhs_xor(ws.u.s2a.loc_rhs[rp], ws.u.s2a.loc_rhs[rl]);
+                                owner[lc | 1u] = rp;
+                                owner[p]       = -1;
+                            }
                         }
                     }
                 }
@@ -472,7 +496,7 @@ OCELOT_NOINLINE bool sync_dense_complete(SyncDecoder& dec) noexcept {
             for (uint32_t r = 0u; r < h_rx; ++r) {
                 const uint8_t cr = c11[r];
                 uint8_t* const bdst = bkt_val[r][cr].b;
-                for (uint32_t b = 0u; b < pv; ++b) bdst[b] ^= vptr[b];
+                sync_fast_xor_bytes(bdst, vptr, pv);
                 bkt_wmk[r][cr] ^= wmask;
                 if (s_m != 0u) {
                     ++bkt_cnt[r][cr];

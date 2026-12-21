@@ -249,6 +249,11 @@ bool sync_bind_decoder_arena(SyncDecoder& dec, uint64_t sk0, uint64_t sk1) noexc
     dec.locators             = reinterpret_cast<uint64_t*>(ov_base + p.X_bytes);
     dec.borrowed_sorted_keys = nullptr;
     dec.borrowed_sorted_count= 0u;
+    dec.validated_sorted_keys = nullptr;
+    dec.validated_sorted_count= 0u;
+    dec.validated_thread_fn   = nullptr;
+    dec.validated_pool_ctx    = nullptr;
+    dec.validated_num_threads = 0u;
     dec.verified_remote_keys = nullptr;
     dec.verified_local_keys  = nullptr;
     dec.verified_remote_count= 0u;

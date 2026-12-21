@@ -85,6 +85,9 @@ static ocelot_status_t sync_try_plane2_and_commit(
         for (uint32_t w = 0u; w < eff_nw; ++w) {
             if (dec.worker_stage2a_err[w] > s2a_err) s2a_err = dec.worker_stage2a_err[w];
         }
+        if (s2a_err != ocelot::kSyncS2aOk || dec.p2.underdetermined_lb != 0u) {
+            for (uint32_t i = 0u; i < dec.p2.d_items; ++i) dec.locators[i] &= ocelot::kSyncGf48Mask;
+        }
         if (s2a_err == ocelot::kSyncS2aHardCap ||
             (s2a_err == ocelot::kSyncS2aNullityCap && stream_exhausted)) {
             dec.state = ocelot::SyncDecState::kFailed;
@@ -155,13 +158,6 @@ static ocelot_status_t sync_decode_common(
             if (ocelot::spans_overlap(sorted_local_keys, span_b, dec.workspace_base, dec.sketch.plan.dec_ws)) {
                 return OCELOT_INVALID_INPUT;
             }
-            const uint8_t* const sk = static_cast<const uint8_t*>(sorted_local_keys);
-            const uint32_t kb = dec.cfg.key_bytes;
-            for (size_t i = 1u; i < sorted_local_count; ++i) {
-                const int cmp = memcmp(sk + (i - 1u) * kb, sk + i * kb, kb);
-                if (cmp == 0) return OCELOT_DUPLICATE_KEY;
-                if (cmp > 0)  return OCELOT_INVALID_INPUT;
-            }
         }
     }
 
@@ -181,12 +177,95 @@ static ocelot_status_t sync_decode_common(
                 return OCELOT_INVALID_INPUT;
             }
         }
+    }
+
+    bool pool_ran_now = false;
+    if (borrow_mode && sorted_local_count > 1u &&
+        (dec.validated_sorted_keys != sorted_local_keys || dec.validated_sorted_count != sorted_local_count)) {
+        struct BorrowSortCheckCtx {
+            const uint8_t* sk;
+            size_t         n;
+            uint32_t       kb;
+            uint32_t       err[OCELOT_SYNC_MAX_THREADS];
+        } bctx{static_cast<const uint8_t*>(sorted_local_keys), sorted_local_count, dec.cfg.key_bytes, {0}};
+
+        auto check_slice = [](void* raw, uint32_t wid, uint32_t nw) noexcept {
+            BorrowSortCheckCtx* const c = static_cast<BorrowSortCheckCtx*>(raw);
+            const size_t beg = (wid == 0u) ? 1u : ((c->n * wid) / nw);
+            const size_t end = (c->n * (wid + 1u)) / nw;
+            if (beg >= end || beg == 0u) return;
+            const uint8_t* const sk = c->sk;
+            const uint32_t kb = c->kb;
+            auto load_be64 = [](const uint8_t* p) noexcept -> uint64_t {
+                uint64_t v = 0ULL;
+                memcpy(&v, p, 8u);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                return __builtin_bswap64(v);
+#else
+                return v;
+#endif
+            };
+            uint32_t local_err = 0u;
+            uint64_t prev_w0 = load_be64(sk + (beg - 1u) * kb);
+            for (size_t i = beg; i < end; ++i) {
+                const uint8_t* const cur = sk + i * kb;
+                const uint64_t cur_w0 = load_be64(cur);
+                if (prev_w0 < cur_w0) {
+                    prev_w0 = cur_w0;
+                    continue;
+                }
+                if (prev_w0 > cur_w0) {
+                    local_err = 2u;
+                    break;
+                }
+                if (kb == 8u) {
+                    if (local_err == 0u) local_err = 1u;
+                } else {
+                    const int cmp = memcmp(cur - kb + 8u, cur + 8u, kb - 8u);
+                    if (cmp > 0) { local_err = 2u; break; }
+                    if (cmp == 0 && local_err == 0u) local_err = 1u;
+                }
+            }
+            c->err[wid] = local_err;
+        };
+
+        if (num_threads > 1u && sorted_local_count >= 4096u) {
+            const ocelot_status_t pst = ocelot::sync_run_parallel(
+                dec.sketch.par_ctx, num_threads, thread_fn, pool_ctx, check_slice, &bctx);
+            if (pst != OCELOT_OK) {
+                dec.state = ocelot::SyncDecState::kFailed;
+                return pst;
+            }
+            pool_ran_now = true;
+            dec.validated_thread_fn   = thread_fn;
+            dec.validated_pool_ctx    = pool_ctx;
+            dec.validated_num_threads = num_threads;
+        } else {
+            check_slice(&bctx, 0u, 1u);
+        }
+        bool saw_dup = false;
+        for (uint32_t w = 0u; w < num_threads; ++w) {
+            if (bctx.err[w] == 2u) return OCELOT_INVALID_INPUT;
+            if (bctx.err[w] == 1u) saw_dup = true;
+        }
+        if (saw_dup) return OCELOT_DUPLICATE_KEY;
+        dec.validated_sorted_keys  = sorted_local_keys;
+        dec.validated_sorted_count = sorted_local_count;
+    }
+
+    if (num_threads > 1u && !pool_ran_now &&
+        (dec.validated_thread_fn != thread_fn ||
+         dec.validated_pool_ctx != pool_ctx ||
+         dec.validated_num_threads != num_threads)) {
         const ocelot_status_t ping_st = ocelot::sync_run_parallel(
             dec.sketch.par_ctx, num_threads, thread_fn, pool_ctx, &sync_noop_worker, nullptr);
         if (ping_st != OCELOT_OK) {
             dec.state = ocelot::SyncDecState::kFailed;
             return ping_st;
         }
+        dec.validated_thread_fn   = thread_fn;
+        dec.validated_pool_ctx    = pool_ctx;
+        dec.validated_num_threads = num_threads;
     }
 
     struct ScopedDecodeCtx {

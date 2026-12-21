@@ -1121,7 +1121,8 @@ const OcelotKernelTable* ocelot_resolve_sync_kernels(
             if (status_out) *status_out = OCELOT_OK;
             return skt;
         }
-    } else if (isa_override == OCELOT_ISA_AUTO) {
+    } else if (isa_override == OCELOT_ISA_AUTO && (!kt || kt->isa_id == OCELOT_ISA_SCALAR)) {
+        /* Fast path above avoids spinlock whenever `kt` resolved to any SIMD ISA (>= SSSE3+PCLMUL/AVX2/AVX512) */
         uint64_t cur_epoch = 0ULL;
         ocelot_isa_t env_req = OCELOT_ISA_AUTO;
         if (try_current_fork_epoch(cur_epoch)) {

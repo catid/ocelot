@@ -26,63 +26,187 @@ OCELOT_NOINLINE static void invoke_sync_recover_tile(
 }
 
 
+static inline uint64_t commit_load_be64(const uint8_t* p) noexcept {
+    uint64_t v = 0ULL;
+    memcpy(&v, p, 8u);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return __builtin_bswap64(v);
+#else
+    return v;
+#endif
+}
+
+static inline int commit_cmp_key(const uint8_t* a, const uint8_t* b, uint32_t kb) noexcept {
+    const uint64_t aw0 = commit_load_be64(a);
+    const uint64_t bw0 = commit_load_be64(b);
+    if (aw0 != bw0) return (aw0 < bw0) ? -1 : 1;
+    if (kb == 8u) return 0;
+    const uint64_t aw1 = commit_load_be64(a + 8u);
+    const uint64_t bw1 = commit_load_be64(b + 8u);
+    if (aw1 != bw1) return (aw1 < bw1) ? -1 : 1;
+    if (kb == 16u) return 0;
+    const uint64_t aw2 = commit_load_be64(a + 16u);
+    const uint64_t bw2 = commit_load_be64(b + 16u);
+    if (aw2 != bw2) return (aw2 < bw2) ? -1 : 1;
+    const uint64_t aw3 = commit_load_be64(a + 24u);
+    const uint64_t bw3 = commit_load_be64(b + 24u);
+    if (aw3 != bw3) return (aw3 < bw3) ? -1 : 1;
+    return 0;
+}
+
 static bool borrowed_sorted_contains(
     const uint8_t* sorted_keys, size_t count, uint32_t kb, const uint8_t* target) noexcept
 {
+    const uint64_t tw0 = commit_load_be64(target);
     size_t lo = 0u, hi = count;
     while (lo < hi) {
         const size_t mid = lo + ((hi - lo) >> 1u);
-        const int cmp = memcmp(sorted_keys + mid * kb, target, kb);
-        if (cmp == 0) return true;
-        if (cmp < 0)  lo = mid + 1u;
-        else          hi = mid;
+        const uint8_t* const mk = sorted_keys + mid * kb;
+        const uint64_t mw0 = commit_load_be64(mk);
+        if (mw0 < tw0) {
+            lo = mid + 1u;
+        } else if (mw0 > tw0) {
+            hi = mid;
+        } else if (kb == 8u) {
+            return true;
+        } else {
+            const int cmp = memcmp(mk + 8u, target + 8u, kb - 8u);
+            if (cmp == 0) return true;
+            if (cmp < 0)  lo = mid + 1u;
+            else          hi = mid;
+        }
     }
     return false;
 }
 
-static inline void swap_key_bytes(uint8_t* a, uint8_t* b, uint32_t kb) noexcept {
+static void small_sort_keys_lex(uint8_t* arr, size_t n, uint32_t kb) noexcept {
+    if (n < 2u) return;
+    static constexpr size_t kGaps[] = {701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u};
     if (kb == 8u) {
-        uint64_t t;
-        memcpy(&t, a, 8u);
-        memcpy(a, b, 8u);
-        memcpy(b, &t, 8u);
-    } else {
-        uint8_t tmp[32];
-        memcpy(tmp, a, kb);
-        memcpy(a, b, kb);
-        memcpy(b, tmp, kb);
+        for (size_t gi = 0u; gi < 8u; ++gi) {
+            const size_t gap = kGaps[gi];
+            if (gap >= n) continue;
+            for (size_t i = gap; i < n; ++i) {
+                uint64_t cur_raw = 0ULL;
+                memcpy(&cur_raw, arr + i * 8u, 8u);
+                const uint64_t cur_be = commit_load_be64(arr + i * 8u);
+                size_t j = i;
+                while (j >= gap && commit_load_be64(arr + (j - gap) * 8u) > cur_be) {
+                    memcpy(arr + j * 8u, arr + (j - gap) * 8u, 8u);
+                    j -= gap;
+                }
+                memcpy(arr + j * 8u, &cur_raw, 8u);
+            }
+        }
+        return;
+    }
+    uint8_t cur_buf[32];
+    for (size_t gi = 0u; gi < 8u; ++gi) {
+        const size_t gap = kGaps[gi];
+        if (gap >= n) continue;
+        for (size_t i = gap; i < n; ++i) {
+            memcpy(cur_buf, arr + i * kb, kb);
+            size_t j = i;
+            while (j >= gap && commit_cmp_key(arr + (j - gap) * kb, cur_buf, kb) > 0) {
+                memcpy(arr + j * kb, arr + (j - gap) * kb, kb);
+                j -= gap;
+            }
+            memcpy(arr + j * kb, cur_buf, kb);
+        }
     }
 }
 
-static void heapsort_keys_lex(uint8_t* arr, size_t n, uint32_t kb) noexcept {
-    if (n < 2u) return;
+struct SyncRadixSortCtx {
+    uint8_t*       dst;
+    const uint8_t* tmp;
+    const size_t*  b0_off;
+    uint32_t       kb;
+};
 
-    auto sift_down = [&](size_t start, size_t end_excl) noexcept {
-        size_t root = start;
-        for (;;) {
-            size_t child = (root << 1u) + 1u;
-            if (child >= end_excl) break;
-            if (child + 1u < end_excl &&
-                memcmp(arr + child * kb, arr + (child + 1u) * kb, kb) < 0) {
-                ++child;
-            }
-            if (memcmp(arr + root * kb, arr + child * kb, kb) < 0) {
-                swap_key_bytes(arr + root * kb, arr + child * kb, kb);
-                root = child;
-            } else {
-                break;
+static void sync_radix_bucket_worker(void* raw, uint32_t wid, uint32_t nw) noexcept {
+    const SyncRadixSortCtx* const ctx = static_cast<const SyncRadixSortCtx*>(raw);
+    const uint32_t bb = (256u * wid) / nw;
+    const uint32_t be = (256u * (wid + 1u)) / nw;
+    const uint32_t kb = ctx->kb;
+
+    for (uint32_t b0 = bb; b0 < be; ++b0) {
+        const size_t off0 = ctx->b0_off[b0];
+        const size_t cnt0 = ctx->b0_off[b0 + 1u] - off0;
+        if (cnt0 == 0u) continue;
+        const uint8_t* const src_b = ctx->tmp + off0 * kb;
+        uint8_t* const       dst_b = ctx->dst + off0 * kb;
+        if (cnt0 <= 64u) {
+            memcpy(dst_b, src_b, cnt0 * kb);
+            small_sort_keys_lex(dst_b, cnt0, kb);
+            continue;
+        }
+        uint32_t c1[256] = {0};
+        for (size_t i = 0u; i < cnt0; ++i) {
+            ++c1[src_b[i * kb + 1u]];
+        }
+        uint32_t o1[257];
+        uint32_t p1[256];
+        uint32_t s = 0u;
+        for (uint32_t v = 0u; v < 256u; ++v) {
+            o1[v] = s;
+            p1[v] = s;
+            s += c1[v];
+        }
+        o1[256] = s;
+        for (size_t i = 0u; i < cnt0; ++i) {
+            const uint8_t* const kp = src_b + i * kb;
+            const uint32_t pos = p1[kp[1u]]++;
+            memcpy(dst_b + static_cast<size_t>(pos) * kb, kp, kb);
+        }
+        for (uint32_t v = 0u; v < 256u; ++v) {
+            const uint32_t sub_n = o1[v + 1u] - o1[v];
+            if (sub_n > 1u) {
+                small_sort_keys_lex(dst_b + static_cast<size_t>(o1[v]) * kb, sub_n, kb);
             }
         }
-    };
+    }
+}
 
-    for (size_t start = (n - 2u) >> 1u;; --start) {
-        sift_down(start, n);
-        if (start == 0u) break;
+static bool radix_sort_keys_lex(
+    SyncDecoder& dec, uint8_t* arr, uint8_t* scratch, size_t n, uint32_t kb, uint32_t nw_used) noexcept
+{
+    if (n < 2u) return true;
+    if (n <= 128u) {
+        small_sort_keys_lex(arr, n, kb);
+        return true;
     }
-    for (size_t end = n - 1u; end > 0u; --end) {
-        swap_key_bytes(arr, arr + end * kb, kb);
-        sift_down(0u, end);
+
+    size_t b0_cnt[256] = {0};
+    for (size_t i = 0u; i < n; ++i) {
+        ++b0_cnt[arr[i * kb]];
     }
+    size_t b0_off[257];
+    size_t b0_pos[256];
+    size_t acc = 0u;
+    for (uint32_t b = 0u; b < 256u; ++b) {
+        b0_off[b] = acc;
+        b0_pos[b] = acc;
+        acc += b0_cnt[b];
+    }
+    b0_off[256] = acc;
+
+    for (size_t i = 0u; i < n; ++i) {
+        const uint8_t* const kp = arr + i * kb;
+        const size_t pos = b0_pos[kp[0u]]++;
+        memcpy(scratch + pos * kb, kp, kb);
+    }
+
+    SyncRadixSortCtx sctx{arr, scratch, b0_off, kb};
+    if (nw_used > 1u && n >= 4096u && dec.active_thread_fn != nullptr) {
+        if (sync_run_parallel(dec.sketch.par_ctx, nw_used, dec.active_thread_fn, dec.active_pool_ctx,
+                              &sync_radix_bucket_worker, &sctx) != OCELOT_OK) {
+            dec.state = SyncDecState::kFailed;
+            return false;
+        }
+    } else {
+        sync_radix_bucket_worker(&sctx, 0u, 1u);
+    }
+    return true;
 }
 
 struct SyncRecParCtx {
@@ -236,14 +360,18 @@ OCELOT_NOINLINE ocelot_status_t sync_verify_commit(SyncDecoder& dec) noexcept {
         }
     }
 
-    heapsort_keys_lex(rem_dst, n_rem, kb);
+    if (!radix_sort_keys_lex(dec, rem_dst, raw_keys, n_rem, kb, nw_used)) {
+        return OCELOT_BAD_STATE;
+    }
     for (size_t i = 1u; i < n_rem; ++i) {
-        if (memcmp(rem_dst + (i - 1u) * kb, rem_dst + i * kb, kb) == 0) return OCELOT_CORRUPT;
+        if (commit_cmp_key(rem_dst + (i - 1u) * kb, rem_dst + i * kb, kb) == 0) return OCELOT_CORRUPT;
     }
 
-    heapsort_keys_lex(loc_dst, n_loc, kb);
+    if (!radix_sort_keys_lex(dec, loc_dst, raw_keys, n_loc, kb, nw_used)) {
+        return OCELOT_BAD_STATE;
+    }
     for (size_t i = 1u; i < n_loc; ++i) {
-        if (memcmp(loc_dst + (i - 1u) * kb, loc_dst + i * kb, kb) == 0) return OCELOT_CORRUPT;
+        if (commit_cmp_key(loc_dst + (i - 1u) * kb, loc_dst + i * kb, kb) == 0) return OCELOT_CORRUPT;
     }
 
     dec.verified_remote_keys  = (n_rem > 0u) ? rem_dst : nullptr;

@@ -114,14 +114,24 @@ static void sync_mt_init_worker_accum(void* raw, uint32_t wid, uint32_t /*nw*/) 
     ws->rec_count          = 0u;
 }
 
+struct SyncMtBucketScratch {
+    uint32_t off[kSyncMaxParWorkers + 1u];
+    uint16_t entries[3u * kSyncMtChunkPerWorker]; /* bits 0..9: rec_idx, bit 10: l0, bit 11: l1, bit 12: p2 */
+};
+static_assert(sizeof(SyncMtBucketScratch) <= sizeof(SyncEncWorkerScratch::tree_scratch),
+              "SyncMtBucketScratch must fit inside SyncEncWorkerScratch::tree_scratch");
+
 static void sync_mt_compute_stage(void* raw, uint32_t wid, uint32_t nw) noexcept {
     const SyncMtMacroCtx* const ctx = static_cast<const SyncMtMacroCtx*>(raw);
     SyncEncWorkerScratch* const ws  = ctx->get_worker(wid);
+    SyncMtBucketScratch* const  bkt = reinterpret_cast<SyncMtBucketScratch*>(ws->tree_scratch);
+
     const uint32_t total = ctx->chunk_count;
     const uint32_t per_w = (total + nw - 1u) / nw;
     const uint32_t beg   = wid * per_w;
     if (beg >= total) {
         ws->rec_count = 0u;
+        for (uint32_t w = 0u; w <= nw; ++w) bkt->off[w] = 0u;
         return;
     }
     uint32_t end = beg + per_w;
@@ -129,21 +139,27 @@ static void sync_mt_compute_stage(void* raw, uint32_t wid, uint32_t nw) noexcept
     const uint32_t cnt = end - beg;
     ws->rec_count = cnt;
 
-    const uint32_t kb = ctx->sk->prp.key_bytes;
-    const uint32_t pv = ctx->sk->prp.pv_bytes;
+    const uint32_t kb       = ctx->sk->prp.key_bytes;
+    const uint32_t pv       = ctx->sk->prp.pv_bytes;
+    const uint32_t p1_depth = ctx->sk->plan.p1_depth;
+    const uint32_t kRsh     = 48u - p1_depth;
     const uint8_t* const kbase = ctx->chunk_keys + static_cast<size_t>(beg) * kb;
 
+    uint32_t bcnt[kSyncMaxParWorkers] = {0};
     uint32_t off = 0u;
     while (off < cnt) {
         const uint32_t blk = (cnt - off > 64u) ? 64u : (cnt - off);
         ctx->sk->kt->sync_ingest_tile(&ctx->sk->prp, kbase + static_cast<size_t>(off) * kb, blk, &ws->tile, &ws->accum);
         for (uint32_t i = 0u; i < blk; ++i) {
+            const uint64_t u48 = ws->tile.u48[i] & kSyncGf48Mask;
+            const uint64_t ut  = ws->tile.ut[i];
+            const uint64_t p2h = ws->tile.p2h[i];
             SyncMtIngestRec& r = ws->recs[off + i];
-            r.u48_chk = (ws->tile.u48[i] & kSyncGf48Mask) | ((ws->tile.chk[i] & 7ULL) << 48u);
-            r.ut      = ws->tile.ut[i];
+            r.u48_chk = u48 | ((ws->tile.chk[i] & 7ULL) << 48u);
+            r.ut      = ut;
             r.u3      = ws->tile.u3[i];
             sync_core_store_le48(r.u5_le,  ws->tile.u5[i]);
-            sync_core_store_le48(r.p2h_le, ws->tile.p2h[i]);
+            sync_core_store_le48(r.p2h_le, p2h);
             if (kb == 8u) {
                 const uint16_t v16 = static_cast<uint16_t>(ws->tile.w8[i] >> 48u);
                 r.pay[0] = static_cast<uint8_t>(v16);
@@ -151,8 +167,51 @@ static void sync_mt_compute_stage(void* raw, uint32_t wid, uint32_t nw) noexcept
             } else {
                 memcpy(r.pay, ws->tile.wbuf + static_cast<size_t>(i) * 32u + 6u, pv);
             }
+
+            const uint32_t l0 = static_cast<uint32_t>(u48 >> kRsh);
+            const uint32_t l1 = static_cast<uint32_t>(ut >> kRsh);
+            const uint32_t g  = static_cast<uint32_t>(p2h & kSyncP2GroupMask);
+            const uint32_t w0 = static_cast<uint32_t>((static_cast<uint64_t>(l0 + 1u) * nw - 1ULL) >> p1_depth);
+            const uint32_t w1 = static_cast<uint32_t>((static_cast<uint64_t>(l1 + 1u) * nw - 1ULL) >> p1_depth);
+            const uint32_t wg = ((g + 1u) * nw - 1u) >> 7u;
+            ++bcnt[w0];
+            if (w1 != w0) ++bcnt[w1];
+            if (wg != w0 && wg != w1) ++bcnt[wg];
         }
         off += blk;
+    }
+
+    uint32_t cur_pos[kSyncMaxParWorkers];
+    uint32_t sum = 0u;
+    for (uint32_t w = 0u; w < nw; ++w) {
+        bkt->off[w] = sum;
+        cur_pos[w]  = sum;
+        sum += bcnt[w];
+    }
+    bkt->off[nw] = sum;
+
+    for (uint32_t idx = 0u; idx < cnt; ++idx) {
+        const SyncMtIngestRec& r = ws->recs[idx];
+        const uint32_t l0 = static_cast<uint32_t>((r.u48_chk & kSyncGf48Mask) >> kRsh);
+        const uint32_t l1 = static_cast<uint32_t>(r.ut >> kRsh);
+        const uint32_t g  = static_cast<uint32_t>(r.p2h_le[0] & kSyncP2GroupMask);
+        const uint32_t w0 = static_cast<uint32_t>((static_cast<uint64_t>(l0 + 1u) * nw - 1ULL) >> p1_depth);
+        const uint32_t w1 = static_cast<uint32_t>((static_cast<uint64_t>(l1 + 1u) * nw - 1ULL) >> p1_depth);
+        const uint32_t wg = ((g + 1u) * nw - 1u) >> 7u;
+
+        uint32_t m0 = 1u;
+        if (w1 == w0) m0 |= 2u;
+        if (wg == w0) m0 |= 4u;
+        bkt->entries[cur_pos[w0]++] = static_cast<uint16_t>(idx | (m0 << 10u));
+
+        if (w1 != w0) {
+            uint32_t m1 = 2u;
+            if (wg == w1) m1 |= 4u;
+            bkt->entries[cur_pos[w1]++] = static_cast<uint16_t>(idx | (m1 << 10u));
+        }
+        if (wg != w0 && wg != w1) {
+            bkt->entries[cur_pos[wg]++] = static_cast<uint16_t>(idx | (4u << 10u));
+        }
     }
 }
 
@@ -161,37 +220,38 @@ static void sync_mt_scatter_stage(void* raw, uint32_t wid, uint32_t nw) noexcept
     SyncSketch& sk = *ctx->sk;
     const uint32_t pv        = sk.prp.pv_bytes;
     const uint32_t stateless = sk.plan.s;
-    const uint32_t n_p1_lf = 1u << sk.plan.p1_depth;
-    const uint32_t kRsh    = 48u - sk.plan.p1_depth;
-
-    const uint32_t lf_beg = (n_p1_lf * wid) / nw;
-    const uint32_t lf_end = (n_p1_lf * (wid + 1u)) / nw;
-    const uint32_t g_beg  = (kSyncP2Groups * wid) / nw;
-    const uint32_t g_end  = (kSyncP2Groups * (wid + 1u)) / nw;
+    const uint32_t kRsh      = 48u - sk.plan.p1_depth;
 
     for (uint32_t src_w = 0u; src_w < nw; ++src_w) {
         const SyncEncWorkerScratch* const sw = ctx->get_worker(src_w);
-        const uint32_t n = sw->rec_count;
-        for (uint32_t i = 0u; i < n; ++i) {
-            const SyncMtIngestRec& r = sw->recs[i];
-            const uint64_t u48 = r.u48_chk & kSyncGf48Mask;
-            const uint8_t  chk = static_cast<uint8_t>((r.u48_chk >> 48u) & 7ULL);
-            const uint64_t u5  = sync_core_load_le48(r.u5_le);
-            const uint32_t l0  = static_cast<uint32_t>(u48 >> kRsh);
-            if (l0 >= lf_beg && l0 < lf_end) {
-                sync_p1_xor_leaf(sk.p1_leaves[0][l0], u48, r.u3, u5, chk);
+        if (sw->rec_count == 0u) continue;
+        const SyncMtBucketScratch* const bkt = reinterpret_cast<const SyncMtBucketScratch*>(sw->tree_scratch);
+        const uint32_t eb = bkt->off[wid];
+        const uint32_t ee = bkt->off[wid + 1u];
+        for (uint32_t e = eb; e < ee; ++e) {
+            const uint32_t ent = bkt->entries[e];
+            const uint32_t ops = ent >> 10u;
+            const SyncMtIngestRec& r = sw->recs[ent & 1023u];
+            if ((ops & 3u) != 0u) {
+                const uint64_t u48 = r.u48_chk & kSyncGf48Mask;
+                const uint8_t  chk = static_cast<uint8_t>((r.u48_chk >> 48u) & 7ULL);
+                const uint64_t u5  = sync_core_load_le48(r.u5_le);
+                if ((ops & 1u) != 0u) {
+                    const uint32_t l0 = static_cast<uint32_t>(u48 >> kRsh);
+                    sync_p1_xor_leaf(sk.p1_leaves[0][l0], u48, r.u3, u5, chk);
+                }
+                if ((ops & 2u) != 0u) {
+                    const uint32_t l1 = static_cast<uint32_t>(r.ut >> kRsh);
+                    sync_p1_xor_leaf(sk.p1_leaves[1][l1], r.ut, r.u3, u5, chk);
+                }
             }
-            const uint32_t l1 = static_cast<uint32_t>(r.ut >> kRsh);
-            if (l1 >= lf_beg && l1 < lf_end) {
-                sync_p1_xor_leaf(sk.p1_leaves[1][l1], r.ut, r.u3, u5, chk);
-            }
-            const uint64_t h = sync_core_load_le48(r.p2h_le);
-            const uint32_t g = static_cast<uint32_t>(h & kSyncP2GroupMask);
-            if (g >= g_beg && g < g_end) {
-                const uint32_t i0 = static_cast<uint32_t>((h >>  7u) & kSyncP2SlotMask);
-                const uint32_t i1 = static_cast<uint32_t>((h >> 17u) & kSyncP2SlotMask);
-                const uint32_t i2 = static_cast<uint32_t>((h >> 27u) & kSyncP2SlotMask);
-                const size_t base = static_cast<size_t>(g) * (kSyncP2Tables * kSyncP2Slots);
+            if ((ops & 4u) != 0u) {
+                const uint64_t p2h  = sync_core_load_le48(r.p2h_le);
+                const uint32_t g    = static_cast<uint32_t>(p2h & kSyncP2GroupMask);
+                const uint32_t i0   = static_cast<uint32_t>((p2h >>  7u) & kSyncP2SlotMask);
+                const uint32_t i1   = static_cast<uint32_t>((p2h >> 17u) & kSyncP2SlotMask);
+                const uint32_t i2   = static_cast<uint32_t>((p2h >> 27u) & kSyncP2SlotMask);
+                const size_t   base = static_cast<size_t>(g) * (kSyncP2Tables * kSyncP2Slots);
                 sync_p2_scatter_slot(sk, base + i0,                     r.pay, pv, stateless);
                 sync_p2_scatter_slot(sk, base + kSyncP2Slots + i1,      r.pay, pv, stateless);
                 sync_p2_scatter_slot(sk, base + 2u * kSyncP2Slots + i2, r.pay, pv, stateless);
@@ -371,10 +431,10 @@ OCELOT_NOINLINE void sync_finalize_sketch(SyncSketch& sk) noexcept {
         }
     }
 
-    /* 3. Plane-2 local tree & group/global root expansion using `worker0_scratch` (6 trees = 3,072 nodes <= 102 KiB!) */
+    /* 3. Plane-2 local tree & group/global root expansion using `worker0_scratch`
+     *    (bounded to active `h_loc <= 6`, `node_stride in {4, 16, 32}` -> fits inside L1D!) */
     uint8_t* const w0_raw = static_cast<uint8_t*>(sk.worker0_scratch);
-    OcelotSyncRhs256* const loc_val = reinterpret_cast<OcelotSyncRhs256*>(w0_raw);                 /* 3072 * 32 = 98,304 B */
-    uint8_t* const          loc_c4  = w0_raw + (6u * 2u * kSyncLocLeaves * sizeof(OcelotSyncRhs256)); /* 3,072 B */
+    const uint32_t node_stride = (ps <= 4u) ? 4u : ((ps <= 16u) ? 16u : 32u);
 
     OcelotSyncRhs256 glob_root_val{};
     memset(&glob_root_val, 0, sizeof(glob_root_val));
@@ -383,6 +443,15 @@ OCELOT_NOINLINE void sync_finalize_sketch(SyncSketch& sk) noexcept {
     constexpr uint32_t kWordsPerTbl = kSyncP2Slots / 64u; /* 16 */
     const uint32_t L_max = B_max - M_max;
     const bool need_loc_trees = (L_max > 127u);
+    const uint32_t max_loc_steps = need_loc_trees ? (((L_max - 128u) >> 7u) + 1u) : 0u;
+    const uint32_t max_loc_par   = (max_loc_steps > 0u) ? (1u + (max_loc_steps - 1u) / kSyncLocTrees) : 0u;
+    uint32_t h_loc = 1u;
+    while (h_loc < kSyncLocDepth && (1u << h_loc) <= max_loc_par) {
+        ++h_loc;
+    }
+    const uint32_t n_loc_lf   = 1u << h_loc;
+    const uint32_t loc_lsh    = kSyncLocDepth - h_loc;
+    const size_t   loc_tbytes = static_cast<size_t>(2u * n_loc_lf) * node_stride;
     uint64_t tbl_any_glob[kSyncP2Tables] = {0ULL, 0ULL, 0ULL};
 
     for (uint32_t g = 0u; g < kSyncP2Groups; ++g) {
@@ -401,13 +470,16 @@ OCELOT_NOINLINE void sync_finalize_sketch(SyncSketch& sk) noexcept {
             if (tbl_dirty_or == 0ULL) continue;
             tbl_any_glob[tbl] |= tbl_dirty_or;
 
-            if (!need_loc_trees && tbl > 0u) continue;
+            const uint32_t tbl_min_ord = 128u + ((tbl * 6u) << 7u) + g;
+            const bool need_this_tbl_loc = need_loc_trees && (tbl_min_ord <= L_max);
+            if (!need_this_tbl_loc && tbl > 0u) continue;
 
-            if (need_loc_trees) {
-                memset(loc_val, 0, 6u * 2u * kSyncLocLeaves * sizeof(OcelotSyncRhs256));
-                if (s_mode != 0u) {
-                    memset(loc_c4, 0, 6u * 2u * kSyncLocLeaves);
+            uint32_t active_j = 0u;
+            if (need_this_tbl_loc) {
+                while (active_j < 6u && (128u + (((tbl * 6u + active_j)) << 7u) + g) <= L_max) {
+                    ++active_j;
                 }
+                memset(w0_raw, 0, static_cast<size_t>(active_j) * loc_tbytes);
             }
 
             for (uint32_t w = 0u; w < kWordsPerTbl; ++w) {
@@ -425,44 +497,44 @@ OCELOT_NOINLINE void sync_finalize_sketch(SyncSketch& sk) noexcept {
                         if (s_mode != 0u) grp_root_c4 = static_cast<uint8_t>((grp_root_c4 + sc4) & 3u);
                     }
 
-                    if (need_loc_trees) {
+                    if (need_this_tbl_loc) {
                         const uint64_t lword = sync_p2_loc_word(g, tbl, slot);
-                        for (uint32_t j = 0u; j < 6u; ++j) {
-                            const uint32_t leaf = kSyncLocLeaves | sync_p2_loc_leaf(lword, j);
-                            const size_t   nidx = static_cast<size_t>(j) * (2u * kSyncLocLeaves) + leaf;
-                            sync_xor_bytes(loc_val[nidx].b, sval, pv);
-                            if (s_mode != 0u) loc_c4[nidx] = static_cast<uint8_t>((loc_c4[nidx] + sc4) & 3u);
+                        for (uint32_t j = 0u; j < active_j; ++j) {
+                            const uint32_t leaf = n_loc_lf | (sync_p2_loc_leaf(lword, j) >> loc_lsh);
+                            uint8_t* const ndst = w0_raw + static_cast<size_t>(j) * loc_tbytes +
+                                                  static_cast<size_t>(leaf) * node_stride;
+                            sync_xor_bytes(ndst, sval, pv);
+                            if (s_mode != 0u) ndst[pv] = static_cast<uint8_t>((ndst[pv] + sc4) & 3u);
                         }
                     }
                 }
             }
 
-            if (!need_loc_trees) continue;
+            if (!need_this_tbl_loc) continue;
 
-            /* Roll up the 6 local trees `lt = 6*tbl + j` and scatter active left-child rows directly into `X` */
-            for (uint32_t j = 0u; j < 6u; ++j) {
+            for (uint32_t j = 0u; j < active_j; ++j) {
                 const uint32_t lt = tbl * 6u + j;
-                OcelotSyncRhs256* const t_val = loc_val + static_cast<size_t>(j) * (2u * kSyncLocLeaves);
-                uint8_t* const          t_c4  = loc_c4  + static_cast<size_t>(j) * (2u * kSyncLocLeaves);
-                for (uint32_t par = kSyncLocLeaves - 1u; par >= 1u; --par) {
-                    const uint32_t lc = par << 1u;
-                    const uint32_t rc = lc | 1u;
-                    memcpy(t_val[par].b, t_val[lc].b, pv);
-                    sync_xor_bytes(t_val[par].b, t_val[rc].b, pv);
-                    if (s_mode != 0u) t_c4[par] = static_cast<uint8_t>((t_c4[lc] + t_c4[rc]) & 3u);
+                uint8_t* const t_base = w0_raw + static_cast<size_t>(j) * loc_tbytes;
+                for (uint32_t par = n_loc_lf - 1u; par >= 1u; --par) {
+                    uint8_t* const       pdst = t_base + static_cast<size_t>(par) * node_stride;
+                    const uint8_t* const lsrc = t_base + static_cast<size_t>(par << 1u) * node_stride;
+                    const uint8_t* const rsrc = t_base + static_cast<size_t>((par << 1u) | 1u) * node_stride;
+                    memcpy(pdst, lsrc, pv);
+                    sync_xor_bytes(pdst, rsrc, pv);
+                    if (s_mode != 0u) pdst[pv] = static_cast<uint8_t>((lsrc[pv] + rsrc[pv]) & 3u);
                 }
 
                 uint32_t g_cur = 2048u;
-                for (uint32_t par = 1u; par < kSyncLocLeaves; ++par) {
+                for (uint32_t par = 1u; par < n_loc_lf; ++par) {
                     const uint32_t step  = (par - 1u) * kSyncLocTrees + lt;
                     const uint32_t l_ord = 128u + (step << 7u) + g;
                     if (l_ord > L_max) break;
                     const uint32_t b_id = sync_p2_loc_ord_to_b(l_ord, g_cur);
                     if (b_id > B_max) break;
-                    uint8_t* const rdst = sk.row_table + static_cast<size_t>(10u + b_id) * ps;
-                    const uint32_t lc   = par << 1u;
-                    memcpy(rdst, t_val[lc].b, pv);
-                    if (s_mode != 0u) rdst[pv] = t_c4[lc] & 3u;
+                    uint8_t* const       rdst = sk.row_table + static_cast<size_t>(10u + b_id) * ps;
+                    const uint8_t* const lsrc = t_base + static_cast<size_t>(par << 1u) * node_stride;
+                    memcpy(rdst, lsrc, pv);
+                    if (s_mode != 0u) rdst[pv] = lsrc[pv] & 3u;
                 }
             }
         }
@@ -491,78 +563,93 @@ OCELOT_NOINLINE void sync_finalize_sketch(SyncSketch& sk) noexcept {
         if (s_mode != 0u) rdst[pv] = glob_root_c4 & 3u;
     }
 
-    /* 4. 3-Domain Global Tree expansion (`gt = 0..8`): fused 3-sub-tree single pass for `ps <= 16`
-     *    (`3 * 2048 * 16 B = 98,304 B <= 128 KiB` in `worker0_scratch` -> 3x fewer SplitMix64 calls!) */
+    /* 4. 3-Domain Global Tree expansion (`gt = 0..8`): fused 3-sub-tree single pass for ALL key sizes!
+     *    Store `3 * n_glob_lf` leaves (`<= 3 * 1024 * 32 B = 98,304 B`) + `1 * n_glob_lf` shared parent
+     *    rollup buffer (`<= 32,768 B`), totaling `<= 131,072 B == kSyncEncWorkerBytes` exact! */
     uint32_t h_glob = 1u;
     const uint32_t max_glob_par = (M_max >= 2u) ? (1u + (M_max - 2u) / kSyncGlobTrees) : 0u;
     while (h_glob < kSyncGlobDepth && (1u << h_glob) <= max_glob_par) {
         ++h_glob;
     }
-    const uint32_t n_glob_lf = 1u << h_glob;
-    const uint32_t glob_lsh  = kSyncGlobDepth - h_glob;
-    const uint32_t node_stride = (ps <= 4u) ? 4u : ((ps <= 16u) ? 16u : 32u);
-    const uint32_t batch_subs  = (node_stride <= 16u) ? 3u : 1u;
-    const size_t   tree_bytes  = static_cast<size_t>(2u * n_glob_lf) * node_stride;
+    const uint32_t n_glob_lf  = 1u << h_glob;
+    const uint32_t glob_lsh   = kSyncGlobDepth - h_glob;
+    const size_t   leaf_bytes = static_cast<size_t>(n_glob_lf) * node_stride;
+    uint8_t* const par_buf    = w0_raw + 3u * leaf_bytes;
 
     for (uint32_t tbl = 0u; tbl < kSyncP2Tables; ++tbl) {
         if (tbl_any_glob[tbl] == 0ULL) continue;
-        for (uint32_t sub_beg = 0u; sub_beg < 3u; sub_beg += batch_subs) {
-            const uint32_t sub_end = (sub_beg + batch_subs <= 3u) ? (sub_beg + batch_subs) : 3u;
-            const uint32_t n_sub   = sub_end - sub_beg;
-            if (M_max < 2u + tbl * 3u + sub_beg) break;
+        if (M_max < 2u + tbl * 3u) break;
+        uint32_t n_sub = 3u;
+        while (n_sub > 0u && M_max < 2u + tbl * 3u + (n_sub - 1u)) {
+            --n_sub;
+        }
+        if (n_sub == 0u) break;
 
-            memset(w0_raw, 0, n_sub * tree_bytes);
+        memset(w0_raw, 0, static_cast<size_t>(n_sub) * leaf_bytes);
 
-            for (uint32_t g = 0u; g < kSyncP2Groups; ++g) {
-                const size_t tbl_slot_base = (static_cast<size_t>(g) * kSyncP2Tables + tbl) * kSyncP2Slots;
-                const size_t tbl_word_base = tbl_slot_base >> 6u;
-                for (uint32_t w = 0u; w < kWordsPerTbl; ++w) {
-                    uint64_t mask = sk.p2_dirty[tbl_word_base + w];
-                    while (mask != 0ULL) {
-                        const uint32_t bit  = sync_ctz64(mask);
-                        mask &= (mask - 1ULL);
-                        const uint32_t slot = (w << 6u) | bit;
-                        const size_t   fidx = tbl_slot_base + slot;
-                        const uint8_t* sval = sk.p2_slots + fidx * pv;
-                        const uint8_t  sc4  = (s_mode != 0u) ? (sk.p2_cnt4[fidx] & 3u) : 0u;
+        for (uint32_t g = 0u; g < kSyncP2Groups; ++g) {
+            const size_t tbl_slot_base = (static_cast<size_t>(g) * kSyncP2Tables + tbl) * kSyncP2Slots;
+            const size_t tbl_word_base = tbl_slot_base >> 6u;
+            for (uint32_t w = 0u; w < kWordsPerTbl; ++w) {
+                uint64_t mask = sk.p2_dirty[tbl_word_base + w];
+                while (mask != 0ULL) {
+                    const uint32_t bit  = sync_ctz64(mask);
+                    mask &= (mask - 1ULL);
+                    const uint32_t slot = (w << 6u) | bit;
+                    const size_t   fidx = tbl_slot_base + slot;
+                    const uint8_t* sval = sk.p2_slots + fidx * pv;
+                    const uint8_t  sc4  = (s_mode != 0u) ? (sk.p2_cnt4[fidx] & 3u) : 0u;
 
-                        for (uint32_t d = 0u; d < 3u; ++d) {
-                            const uint64_t g3 = sync_p2_glob_triple(g, tbl, slot, d);
-                            for (uint32_t si = 0u; si < n_sub; ++si) {
-                                const uint32_t sub    = sub_beg + si;
-                                const uint32_t leaf10 = static_cast<uint32_t>((g3 >> (sub * 10u)) & (kSyncGlobLeaves - 1u));
-                                const uint32_t leaf   = n_glob_lf | (leaf10 >> glob_lsh);
-                                uint8_t* const ndst   = w0_raw + si * tree_bytes + static_cast<size_t>(leaf) * node_stride;
-                                sync_xor_bytes(ndst, sval, pv);
-                                if (s_mode != 0u) ndst[pv] = static_cast<uint8_t>((ndst[pv] + sc4) & 3u);
-                            }
+                    for (uint32_t d = 0u; d < 3u; ++d) {
+                        const uint64_t g3 = sync_p2_glob_triple(g, tbl, slot, d);
+                        for (uint32_t si = 0u; si < n_sub; ++si) {
+                            const uint32_t leaf10 = static_cast<uint32_t>((g3 >> (si * 10u)) & (kSyncGlobLeaves - 1u));
+                            const uint32_t leaf   = leaf10 >> glob_lsh;
+                            uint8_t* const ndst   = w0_raw + static_cast<size_t>(si) * leaf_bytes +
+                                                    static_cast<size_t>(leaf) * node_stride;
+                            sync_xor_bytes(ndst, sval, pv);
+                            if (s_mode != 0u) ndst[pv] = static_cast<uint8_t>((ndst[pv] + sc4) & 3u);
                         }
                     }
                 }
             }
+        }
 
-            for (uint32_t si = 0u; si < n_sub; ++si) {
-                const uint32_t gt = tbl * 3u + sub_beg + si;
-                if (M_max < 2u + gt) continue;
-                uint8_t* const t_base = w0_raw + si * tree_bytes;
-                for (uint32_t par = n_glob_lf - 1u; par >= 1u; --par) {
-                    uint8_t* const pdst       = t_base + static_cast<size_t>(par) * node_stride;
-                    const uint8_t* const lsrc = t_base + static_cast<size_t>(par << 1u) * node_stride;
-                    const uint8_t* const rsrc = t_base + static_cast<size_t>((par << 1u) | 1u) * node_stride;
+        const uint32_t half_lf = n_glob_lf >> 1u;
+        for (uint32_t si = 0u; si < n_sub; ++si) {
+            const uint32_t gt = tbl * 3u + si;
+            const uint8_t* const lf_base = w0_raw + static_cast<size_t>(si) * leaf_bytes;
+
+            for (uint32_t par = n_glob_lf - 1u; par >= half_lf && par >= 1u; --par) {
+                const uint32_t l_idx      = (par << 1u) - n_glob_lf;
+                uint8_t* const       pdst = par_buf + static_cast<size_t>(par) * node_stride;
+                const uint8_t* const lsrc = lf_base + static_cast<size_t>(l_idx) * node_stride;
+                const uint8_t* const rsrc = lf_base + static_cast<size_t>(l_idx + 1u) * node_stride;
+                memcpy(pdst, lsrc, pv);
+                sync_xor_bytes(pdst, rsrc, pv);
+                if (s_mode != 0u) pdst[pv] = static_cast<uint8_t>((lsrc[pv] + rsrc[pv]) & 3u);
+            }
+            if (half_lf > 1u) {
+                for (uint32_t par = half_lf - 1u; par >= 1u; --par) {
+                    uint8_t* const       pdst = par_buf + static_cast<size_t>(par) * node_stride;
+                    const uint8_t* const lsrc = par_buf + static_cast<size_t>(par << 1u) * node_stride;
+                    const uint8_t* const rsrc = par_buf + static_cast<size_t>((par << 1u) | 1u) * node_stride;
                     memcpy(pdst, lsrc, pv);
                     sync_xor_bytes(pdst, rsrc, pv);
                     if (s_mode != 0u) pdst[pv] = static_cast<uint8_t>((lsrc[pv] + rsrc[pv]) & 3u);
                 }
-                for (uint32_t par = 1u; par < n_glob_lf; ++par) {
-                    const uint32_t g_ord = 2u + (par - 1u) * kSyncGlobTrees + gt;
-                    if (g_ord > M_max) break;
-                    const uint32_t b_id = sync_p2_glob_ord_to_b(g_ord);
-                    if (b_id > B_max) break;
-                    uint8_t* const rdst       = sk.row_table + static_cast<size_t>(10u + b_id) * ps;
-                    const uint8_t* const lsrc = t_base + static_cast<size_t>(par << 1u) * node_stride;
-                    memcpy(rdst, lsrc, pv);
-                    if (s_mode != 0u) rdst[pv] = lsrc[pv] & 3u;
-                }
+            }
+            for (uint32_t par = 1u; par < n_glob_lf; ++par) {
+                const uint32_t g_ord = 2u + (par - 1u) * kSyncGlobTrees + gt;
+                if (g_ord > M_max) break;
+                const uint32_t b_id = sync_p2_glob_ord_to_b(g_ord);
+                if (b_id > B_max) break;
+                uint8_t* const       rdst = sk.row_table + static_cast<size_t>(10u + b_id) * ps;
+                const uint8_t* const lsrc = (par < half_lf)
+                    ? (par_buf + static_cast<size_t>(par << 1u) * node_stride)
+                    : (lf_base + static_cast<size_t>((par << 1u) - n_glob_lf) * node_stride);
+                memcpy(rdst, lsrc, pv);
+                if (s_mode != 0u) rdst[pv] = lsrc[pv] & 3u;
             }
         }
     }

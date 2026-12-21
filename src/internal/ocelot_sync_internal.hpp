@@ -108,6 +108,38 @@ struct alignas(64) SyncEncoder {
 };
 static_assert(sizeof(SyncEncoder) <= kSyncHeaderArenaBytes, "SyncEncoder must fit inside 64 KiB H header");
 
+
+static inline void sync_fast_xor_bytes(uint8_t* dst, const uint8_t* src, uint32_t n) noexcept {
+    uint32_t off = 0u;
+    while (off + 8u <= n) {
+        uint64_t a = 0ULL, b = 0ULL;
+        memcpy(&a, dst + off, 8u);
+        memcpy(&b, src + off, 8u);
+        a ^= b;
+        memcpy(dst + off, &a, 8u);
+        off += 8u;
+    }
+    if (off + 4u <= n) {
+        uint32_t a = 0u, b = 0u;
+        memcpy(&a, dst + off, 4u);
+        memcpy(&b, src + off, 4u);
+        a ^= b;
+        memcpy(dst + off, &a, 4u);
+        off += 4u;
+    }
+    if (off + 2u <= n) {
+        uint16_t a = 0u, b = 0u;
+        memcpy(&a, dst + off, 2u);
+        memcpy(&b, src + off, 2u);
+        a ^= b;
+        memcpy(dst + off, &a, 2u);
+        off += 2u;
+    }
+    if (off < n) {
+        dst[off] ^= src[off];
+    }
+}
+
 /* Concrete `ocelot::SyncDecoder` (`sizeof <= 65,536 B` inside `H`) */
 struct alignas(64) SyncDecoder {
     ::ocelot_sync_config_t cfg;
@@ -173,6 +205,11 @@ struct alignas(64) SyncDecoder {
     /* Borrowed sorted local keys view (valid ONLY during `decode` / `decode_mt`!) */
     const uint8_t*         borrowed_sorted_keys;
     size_t                 borrowed_sorted_count;
+    const void*            validated_sorted_keys;
+    size_t                 validated_sorted_count;
+    ocelot_thread_fn_t     validated_thread_fn;
+    void*                  validated_pool_ctx;
+    uint32_t               validated_num_threads;
 
     /* Verified terminal output slices (parked inside `Q2` after `DualVtc128` passes!) */
     uint8_t*               verified_remote_keys;
