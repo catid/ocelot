@@ -3092,11 +3092,11 @@ static void test_r2_613_hardening_regressions() {
         const uint64_t h32 = ocelot::hash_key_local(buf32, 32u, k0, k1);
         /* Domain separation `v2 ^= key_bytes << 56` MUST separate 4B from zero-extended 8B! */
         TCHECK(h4 != h8 && h8 != h16 && h16 != h32);
-        /* Exact deterministic KAT values across repeats */
-        TCHECK(h4  == ocelot::hash_key_local(buf32, 4u,  k0, k1));
-        TCHECK(h8  == ocelot::hash_key_local(buf32, 8u,  k0, k1));
-        TCHECK(h16 == ocelot::hash_key_local(buf32, 16u, k0, k1));
-        TCHECK(h32 == ocelot::hash_key_local(buf32, 32u, k0, k1));
+        /* P1-25e: Independently computed SipHash-1-3 KAT vectors (not self-comparing) */
+        TCHECK(h4  == 0x074641FF58BBCB3DULL);
+        TCHECK(h8  == 0x4F1565DB461C163EULL);
+        TCHECK(h16 == 0x24ACD98A4F32AB58ULL);
+        TCHECK(h32 == 0x1888D2B16CF1103EULL);
 
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
 #  if defined(__has_feature)
@@ -3241,13 +3241,20 @@ static void test_r3_613_and_fable_regressions() {
             TCHECK(dec->peeled_set.salt_epoch == 1u);
 
             const uint64_t two_k[2] = {101ULL, 202ULL};
-            TCHECK(ocelot_stream_encoder_ingest_batch_mt(
-                       enc, two_k, 2u, 2u, std_thread_runner, nullptr,
-                       static_cast<uint8_t*>(mta.ptr) + 1u, mtws) == OCELOT_UNALIGNED_ARENA);
-            TCHECK(ocelot_stream_encoder_ingest_batch_mt(
-                       enc, two_k, 2u, 2u, std_thread_runner, nullptr,
-                       mta.ptr, mtws - 1u) == OCELOT_BUFFER_TOO_SMALL);
-
+            /* P1-25d: Direct production C99 API validation for unaligned, short, and arena-overlapping exec scratch */
+            {
+                ::ocelot_stream_config_t pcfg{};
+                TCHECK(sc_to_public_cfg(&cfg, pcfg) == OCELOT_OK);
+                AlignedBuf ea_chk(ews);
+                ocelot_stream_encoder_t* enc_chk = nullptr;
+                const ocelot_exec_t bad_unaligned = {2u, std_thread_runner, nullptr, static_cast<uint8_t*>(mta.ptr) + 1u, mtws};
+                const ocelot_exec_t bad_short     = {2u, std_thread_runner, nullptr, mta.ptr, mtws - 1u};
+                const ocelot_exec_t bad_overlap   = {2u, std_thread_runner, nullptr, ea_chk.ptr, ews};
+                TCHECK(::ocelot_stream_encoder_init(&pcfg, ea_chk.ptr, ews, &bad_unaligned, &enc_chk) == OCELOT_UNALIGNED_ARENA);
+                TCHECK(::ocelot_stream_encoder_init(&pcfg, ea_chk.ptr, ews, &bad_short, &enc_chk) == OCELOT_BUFFER_TOO_SMALL);
+                TCHECK(::ocelot_stream_encoder_init(&pcfg, ea_chk.ptr, ews, &bad_overlap, &enc_chk) == OCELOT_INVALID_INPUT);
+                TCHECK(enc_chk == nullptr);
+            }
             /* Disjoint-span overlap rejections across C99 ABI entrypoints */
             TCHECK(ocelot_stream_encoder_ingest_batch(enc, ea.ptr, 1u) == OCELOT_INVALID_INPUT);
             TCHECK(ocelot_stream_encoder_ingest_batch_mt(
@@ -4338,18 +4345,23 @@ static void test_r4_613_closure_regressions() {
         std::vector<uint8_t> ea_before(static_cast<uint8_t*>(ea.ptr), static_cast<uint8_t*>(ea.ptr) + ea.len);
         std::vector<uint8_t> da_before(static_cast<uint8_t*>(da.ptr), static_cast<uint8_t*>(da.ptr) + da.len);
         ScStreamCfg cfg_before = cfg;
-        TCHECK(ocelot_stream_encoder_init(
-                   &cfg, ea.ptr, ews, reinterpret_cast<ocelot_stream_encoder_t**>(ea.ptr)) == OCELOT_INVALID_INPUT);
+        /* P1-25d: Direct production ::ocelot_stream_{encoder,decoder}_init overlap & immutability checks */
+        ::ocelot_stream_config_t pub_cfg{};
+        TCHECK(sc_to_public_cfg(&cfg, pub_cfg) == OCELOT_OK);
+        const ::ocelot_stream_config_t pub_before = pub_cfg;
+        TCHECK(::ocelot_stream_encoder_init(
+                   &pub_cfg, ea.ptr, ews, nullptr, reinterpret_cast<ocelot_stream_encoder_t**>(ea.ptr)) == OCELOT_INVALID_INPUT);
         TCHECK(std::memcmp(ea.ptr, ea_before.data(), ea.len) == 0);
-        TCHECK(ocelot_stream_encoder_init(
-                   &cfg, ea.ptr, ews, reinterpret_cast<ocelot_stream_encoder_t**>(&cfg)) == OCELOT_INVALID_INPUT);
-        TCHECK(std::memcmp(&cfg, &cfg_before, sizeof(cfg)) == 0);
-        TCHECK(ocelot_stream_decoder_init(
-                   &cfg, da.ptr, dws, reinterpret_cast<ocelot_stream_decoder_t**>(da.ptr)) == OCELOT_INVALID_INPUT);
+        TCHECK(::ocelot_stream_encoder_init(
+                   &pub_cfg, ea.ptr, ews, nullptr, reinterpret_cast<ocelot_stream_encoder_t**>(&pub_cfg)) == OCELOT_INVALID_INPUT);
+        TCHECK(std::memcmp(&pub_cfg, &pub_before, sizeof(pub_cfg)) == 0);
+        TCHECK(::ocelot_stream_decoder_init(
+                   &pub_cfg, da.ptr, dws, nullptr, reinterpret_cast<ocelot_stream_decoder_t**>(da.ptr)) == OCELOT_INVALID_INPUT);
         TCHECK(std::memcmp(da.ptr, da_before.data(), da.len) == 0);
-        TCHECK(ocelot_stream_decoder_init(
-                   &cfg, da.ptr, dws, reinterpret_cast<ocelot_stream_decoder_t**>(&cfg)) == OCELOT_INVALID_INPUT);
-        TCHECK(std::memcmp(&cfg, &cfg_before, sizeof(cfg)) == 0);
+        TCHECK(::ocelot_stream_decoder_init(
+                   &pub_cfg, da.ptr, dws, nullptr, reinterpret_cast<ocelot_stream_decoder_t**>(&pub_cfg)) == OCELOT_INVALID_INPUT);
+        TCHECK(std::memcmp(&pub_cfg, &pub_before, sizeof(pub_cfg)) == 0);
+        (void)cfg_before;
 
         TCHECK(ocelot_stream_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK && enc != nullptr);
         TCHECK(ocelot_stream_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK && dec != nullptr);
@@ -4379,12 +4391,19 @@ static void test_r4_613_closure_regressions() {
         TCHECK(std::memcmp(ea.ptr, enc_snap.data(), ews) == 0);
         TCHECK(std::memcmp(key_arena.ptr, key_snap.data(), key_arena.len) == 0);
 
-        /* R3-P1-01b: mt_scratch overlapping keys buffer -> byte-for-byte identical keys & encoder! */
-        TCHECK(ocelot_stream_encoder_ingest_batch_mt(
-                   enc, aligned_keys, 8u, 4u, std_thread_runner, nullptr,
-                   key_arena.ptr, mtws) == OCELOT_INVALID_INPUT);
-        TCHECK(std::memcmp(ea.ptr, enc_snap.data(), ews) == 0);
-        TCHECK(std::memcmp(key_arena.ptr, key_snap.data(), key_arena.len) == 0);
+        /* R3-P1-01b + P1-25d: Direct production C99 API with bound exec overlapping keys -> byte-for-byte identical! */
+        {
+            AlignedBuf ea_ov(ews);
+            ocelot_stream_encoder_t* enc_ov = nullptr;
+            const ocelot_exec_t ov_exec = {4u, std_thread_runner, nullptr, key_arena.ptr, mtws};
+            TCHECK(::ocelot_stream_encoder_init(&pub_cfg, ea_ov.ptr, ews, &ov_exec, &enc_ov) == OCELOT_OK);
+            std::vector<uint8_t> ov_snap(static_cast<uint8_t*>(ea_ov.ptr), static_cast<uint8_t*>(ea_ov.ptr) + ews);
+            TCHECK(::ocelot_stream_encoder_ingest_batch(enc_ov, aligned_keys, 8u) == OCELOT_INVALID_INPUT);
+            TCHECK(std::memcmp(ea_ov.ptr, ov_snap.data(), ews) == 0);
+            TCHECK(std::memcmp(key_arena.ptr, key_snap.data(), key_arena.len) == 0);
+            /* Also test direct production ::ocelot_stream_decoder_diff_view overlapping decoder arena */
+            TCHECK(::ocelot_stream_decoder_diff_view(dec, reinterpret_cast<ocelot_diff_view_t*>(da.ptr)) == OCELOT_INVALID_INPUT);
+        }
     }
 
     /* 3. [R3-P1-02 & R3-P1-03] Honest max_diff=4 phantom-pair full drain + bounded pauses + speculative replay capacity! */
@@ -5220,10 +5239,8 @@ static void test_ocelot_sync_scalar_core() {
         for (uint32_t mode = 0u; mode < 3u; ++mode) {
             /* mode 0: stateful owned, mode 1: stateful borrowed sorted, mode 2: stateless mod-4 */
             for (uint32_t g24 = 0u; g24 < 2u; ++g24) {
-                if (g24 == 1u && mode == 1u && kb == 16u) continue;
                 for (uint32_t di = 0u; di < 8u; ++di) {
                     const uint32_t d = diffs[di];
-                    if (d == 320u && (kw_i != 0u || g24 != 0u)) continue;
 
                     const uint32_t shared_n = 128u;
                     const uint32_t rem_only = (d * 3u) / 5u;

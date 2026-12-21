@@ -200,12 +200,17 @@ int main() {
     {
         /* Forced gamma_1 = 0 quartics: pick x0, x1, x2 distinct non-zero, set x3 = x0 * x1 * x2^-1 */
         uint64_t seed_q = 0x22446688AACCEE11ULL;
+        auto next_q = [&seed_q]() noexcept -> uint64_t {
+            seed_q += 0x9E3779B97F4A7C15ULL;
+            return sync_core_splitmix64(seed_q);
+        };
+        uint32_t ran_q = 0u, ran_c = 0u;
         for (uint32_t trial = 0u; trial < 64u; ++trial) {
             uint64_t r4[4]{};
-            r4[0] = (sync_core_splitmix64(seed_q) & kSyncGf48Mask) | 1ULL;
-            r4[1] = (sync_core_splitmix64(seed_q) & kSyncGf48Mask) | 2ULL;
+            r4[0] = (next_q() & kSyncGf48Mask) | 1ULL;
+            r4[1] = (next_q() & kSyncGf48Mask) | 2ULL;
             if (r4[1] == r4[0]) r4[1] ^= 4ULL;
-            r4[2] = (sync_core_splitmix64(seed_q) & kSyncGf48Mask) | 8ULL;
+            r4[2] = (next_q() & kSyncGf48Mask) | 8ULL;
             while (r4[2] == r4[0] || r4[2] == r4[1]) r4[2] = (r4[2] + 3ULL) & kSyncGf48Mask;
             r4[3] = sync_core_gf48_mul(sync_core_gf48_mul(r4[0], r4[1]), sync_core_gf48_inv(r4[2]));
             if (r4[3] == 0ULL || r4[3] == r4[0] || r4[3] == r4[1] || r4[3] == r4[2]) continue;
@@ -230,13 +235,15 @@ int main() {
             CHECK(cnt4 == 4u);
             std::sort(out4, out4 + 4u);
             for (uint32_t i = 0u; i < 4u; ++i) CHECK(out4[i] == r4[i]);
+            ++ran_q;
         }
+        CHECK(ran_q >= 60u);
 
         /* Forced a == 0 cubics: x0 + x1 + x2 == 0 => x2 = x0 ^ x1 */
         for (uint32_t trial = 0u; trial < 32u; ++trial) {
             uint64_t r3[3]{};
-            r3[0] = (sync_core_splitmix64(seed_q) & kSyncGf48Mask) | 1ULL;
-            r3[1] = (sync_core_splitmix64(seed_q) & kSyncGf48Mask) | 2ULL;
+            r3[0] = (next_q() & kSyncGf48Mask) | 1ULL;
+            r3[1] = (next_q() & kSyncGf48Mask) | 2ULL;
             if (r3[1] == r3[0]) r3[1] ^= 4ULL;
             r3[2] = r3[0] ^ r3[1];
             std::sort(r3, r3 + 3);
@@ -252,6 +259,23 @@ int main() {
             CHECK(cnt3 == 3u);
             std::sort(out3, out3 + 3u);
             for (uint32_t i = 0u; i < 3u; ++i) CHECK(out3[i] == r3[i]);
+            ++ran_c;
+        }
+        CHECK(ran_c == 32u);
+
+        /* P2-17: Exhaustive cross-check of all 10 Frobenius shifts x all 48 GF(2^48) basis images */
+        static constexpr uint32_t kFrobShifts[10] = {1u, 2u, 3u, 4u, 5u, 6u, 11u, 12u, 18u, 23u};
+        for (uint32_t si = 0u; si < 10u; ++si) {
+            const uint64_t exp_pow = 1ULL << kFrobShifts[si];
+            for (uint32_t b = 0u; b < 48u; ++b) {
+                const uint64_t basis = 1ULL << b;
+                uint64_t tbl_img = 0ULL;
+                for (uint32_t nib = 0u; nib < 12u; ++nib) {
+                    tbl_img ^= g_sync_tbl.frob_nibble[si][nib][(basis >> (nib * 4u)) & 15ULL];
+                }
+                const uint64_t pow_img = sync_core_gf48_pow(basis, exp_pow);
+                CHECK(tbl_img == pow_img);
+            }
         }
     }
 

@@ -266,6 +266,13 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
         CHECK(st == OCELOT_CORRUPT);
         size_t rn = 77u, ln = 88u;
         CHECK(get_sync_counts(dec, &rn, &ln) != OCELOT_OK && rn == 77u && ln == 88u);
+        {
+            ocelot_diff_view_t dv_sent{}, dv_snap{};
+            std::memset(&dv_sent, 0xA5, sizeof(dv_sent));
+            dv_snap = dv_sent;
+            CHECK(::ocelot_sync_decoder_diff_view(dec, &dv_sent) == OCELOT_BAD_STATE);
+            CHECK(std::memcmp(&dv_sent, &dv_snap, sizeof(dv_sent)) == 0);
+        }
     }
 
     /* 4. SA-P0-03: Crafted single-group skew (280 keys in Group 0 -> local nullity > 256):
@@ -696,6 +703,14 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
             CHECK(ocelot_sync_decoder_ingest_local_batch(dec, loc_k.data(), loc_k.size()) == OCELOT_OK);
         }
 
+        std::vector<uint64_t> exp_rem(rem_k.begin() + 1000u, rem_k.end());
+        std::vector<uint64_t> exp_loc;
+        exp_loc.reserve(700u);
+        for (uint32_t i = 0u; i < 700u; ++i) exp_loc.push_back(sync_core_splitmix64(0x800000ULL + i));
+        auto cmp8 = [](uint64_t a, uint64_t b) { return std::memcmp(&a, &b, 8u) < 0; };
+        std::sort(exp_rem.begin(), exp_rem.end(), cmp8);
+        std::sort(exp_loc.begin(), exp_loc.end(), cmp8);
+
         uint8_t fbuf[1408];
         ocelot_status_t st = OCELOT_NEED_MORE;
         uint32_t frames = 0u;
@@ -707,9 +722,110 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
             st = poll_sync_once(dec);
         }
         CHECK(st == OCELOT_OK && frames >= 3u);
+        std::vector<uint64_t> got_rem(800u, 0ULL), got_loc(700u, 0ULL);
         size_t rn = 0u, ln = 0u;
-        CHECK(get_sync_counts(dec, &rn, &ln) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_extract_diff(dec, got_rem.data(), 800u, got_loc.data(), 700u, &rn, &ln) == OCELOT_OK);
         CHECK(rn == 800u && ln == 700u);
+        CHECK(got_rem == exp_rem && got_loc == exp_loc);
+    }
+
+    /* P2-16: Verify O-20 rank-deficit gate deterministically skips underdetermined Plane-2 solves and preserves exact key parity */
+    for (uint32_t m_idx : {0u, 1u, 2u}) {
+        ocelot_sync_config_t enc_cfg{};
+        enc_cfg.key_bytes     = 32u;
+        enc_cfg.orientation   = static_cast<uint8_t>((m_idx == 2u) ? OCELOT_ORIENT_MOD4 : OCELOT_ORIENT_MEMBER_INDEX);
+        enc_cfg.storage       = static_cast<uint8_t>(OCELOT_STORAGE_NONE);
+        enc_cfg.head_moments  = 24u;
+        enc_cfg.flags         = OCELOT_SYNC_FLAG_PUBLIC_SESSION;
+        enc_cfg.max_diff      = 128u;
+        enc_cfg.mtu_bytes     = 128u;
+        enc_cfg.session_id[0] = static_cast<uint8_t>(0xE1u + m_idx);
+
+        ocelot_sync_config_t dec_cfg = enc_cfg;
+        dec_cfg.storage  = static_cast<uint8_t>(
+            (m_idx == 2u) ? OCELOT_STORAGE_NONE : ((m_idx == 1u) ? OCELOT_STORAGE_SORTED_VIEW : OCELOT_STORAGE_OWNED_INDEX));
+        dec_cfg.max_keys = (m_idx == 0u) ? 128u : 0u;
+
+        /* Construct 66 keys (36 remote-only, 30 local-only) placed in depth-3 Tree-0/Tree-1 leaves:
+         * - 21 keys (3 in each Tree-0 top-3-bit bucket 1..7) peel on Tree-0 splits 1..7;
+         * - 21 keys (Tree-0 bucket 0, 3 in each Tree-1 top-3-bit bucket 1..7) peel on Tree-1 splits 1..7;
+         * - 24 keys (Tree-0 bucket 0, Tree-1 bucket 0) solve via G24 head!
+         * Plane-1 finishes all 66 locators at ~14 splits (~53 P2 rows < 66 -> rank_deficit >= 13),
+         * so O-20 min_useful_p2_r skips >= 2 intermediate 128B frames before Plane-2 solves cleanly! */
+        OcelotSyncPrpCtx prp{};
+        sync_prp_init(prp, enc_cfg);
+        const OcelotKernelTable* kt = ocelot_get_kernels_scalar();
+        uint32_t t0_cnt[8] = {}, t1_cnt[8] = {}, both0 = 0u;
+        std::vector<uint8_t> rem_only, loc_only;
+        alignas(64) OcelotSyncIngestTile tile{};
+        alignas(64) OcelotSyncAccumulators acc{};
+        uint32_t total_picked = 0u;
+        for (uint64_t cand = 1ULL; total_picked < 66u; ++cand) {
+            uint8_t key[32];
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                const uint64_t v = sync_core_splitmix64((cand << 4u) ^ w ^ (static_cast<uint64_t>(m_idx) << 40u) ^ 0x42420000ULL);
+                std::memcpy(key + w * 8u, &v, 8u);
+            }
+            kt->sync_ingest_tile(&prp, key, 1u, &tile, &acc);
+            const uint64_t u  = tile.u48[0];
+            const uint64_t ut = sync_core_pi1(u);
+            const uint32_t b0 = static_cast<uint32_t>(u >> 45u) & 7u;
+            const uint32_t b1 = static_cast<uint32_t>(ut >> 45u) & 7u;
+            bool take = false;
+            if (b0 > 0u && t0_cnt[b0] < 3u) { ++t0_cnt[b0]; take = true; }
+            else if (b0 == 0u && b1 > 0u && t1_cnt[b1] < 3u) { ++t1_cnt[b1]; take = true; }
+            else if (b0 == 0u && b1 == 0u && both0 < 24u) { ++both0; take = true; }
+            if (!take) continue;
+            if (total_picked < 36u) rem_only.insert(rem_only.end(), key, key + 32u);
+            else                    loc_only.insert(loc_only.end(), key, key + 32u);
+            ++total_picked;
+        }
+        auto sort32 = [](std::vector<uint8_t>& v) {
+            const size_t n = v.size() / 32u;
+            std::vector<size_t> ord(n);
+            for (size_t i = 0u; i < n; ++i) ord[i] = i;
+            std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+                return std::memcmp(v.data() + a * 32u, v.data() + b * 32u, 32u) < 0;
+            });
+            std::vector<uint8_t> tmp(v.size());
+            for (size_t i = 0u; i < n; ++i) std::memcpy(tmp.data() + i * 32u, v.data() + ord[i] * 32u, 32u);
+            v.swap(tmp);
+        };
+        sort32(rem_only);
+        sort32(loc_only);
+
+        ocelot_sync_plan_t ep{}, dp{};
+        CHECK(ocelot_sync_plan(&enc_cfg, 1u, &ep) == OCELOT_OK);
+        CHECK(ocelot_sync_plan(&dec_cfg, 1u, &dp) == OCELOT_OK);
+        AlignedBuf ea(ep.encoder_workspace_bytes), da(dp.decoder_workspace_bytes);
+        ocelot_sync_encoder_t* enc = nullptr; ocelot_sync_decoder_t* dec = nullptr;
+        CHECK(ocelot_sync_encoder_init(&enc_cfg, ea.ptr, ep.encoder_workspace_bytes, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&dec_cfg, da.ptr, dp.decoder_workspace_bytes, nullptr, &dec) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_ingest_batch(enc, rem_only.data(), 36u) == OCELOT_OK);
+        if (m_idx == 1u) CHECK(ocelot_sync_decoder_set_sorted_local(dec, loc_only.data(), 30u) == OCELOT_OK);
+        else             CHECK(ocelot_sync_decoder_ingest_local_batch(dec, loc_only.data(), 30u) == OCELOT_OK);
+
+        uint8_t fbuf[128];
+        ocelot_status_t st = OCELOT_NEED_MORE;
+        uint32_t rank_deficit_skips = 0u;
+        uint32_t p2_attempts = 0u;
+        while (st == OCELOT_NEED_MORE) {
+            size_t fl = 0u;
+            CHECK(ocelot_sync_encoder_emit_frame(enc, fbuf, sizeof(fbuf), &fl) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec, fbuf, fl) == OCELOT_OK);
+            const uint32_t prev_try_r = dec->impl.last_p2_try_r;
+            const bool gated = (dec->impl.have_cached_locs != 0u && dec->impl.parse_p2_r < dec->impl.min_useful_p2_r);
+            st = poll_sync_once(dec);
+            if (dec->impl.last_p2_try_r != prev_try_r) ++p2_attempts;
+            if (gated && st == OCELOT_NEED_MORE && dec->impl.last_p2_try_r == prev_try_r) ++rank_deficit_skips;
+        }
+        CHECK(st == OCELOT_OK);
+        CHECK(rank_deficit_skips >= 2u && p2_attempts >= 2u);
+        std::vector<uint8_t> got_rem(36u * 32u, 0u), got_loc(30u * 32u, 0u);
+        size_t rn = 0u, ln = 0u;
+        CHECK(ocelot_sync_decoder_extract_diff(dec, got_rem.data(), 36u, got_loc.data(), 30u, &rn, &ln) == OCELOT_OK);
+        CHECK(rn == 36u && ln == 30u);
+        CHECK(got_rem == rem_only && got_loc == loc_only);
     }
 
     std::puts("PASS: test_sync_grouped (b=0..100640 bijection, 3x3x2 + d=4096 modes, SA-P0-03 nullity capacity & locator-collision guard)");

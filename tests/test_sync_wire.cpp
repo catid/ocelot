@@ -586,6 +586,7 @@ int main() {
                   dv.remote_only.count == d_rem && dv.local_only.count == d_loc);
         }
     }
+#endif /* !__EMSCRIPTEN__ (heavy d=100k test only) */
 
     /* 5. Universal max_diff-Free Unicast & 1-to-3 Heterogeneous Multicast + Security/Storage Validation */
     {
@@ -759,7 +760,6 @@ int main() {
     }
 
     verify_shared_4lang_kats();
-#endif
     std::puts("PASS: test_sync_wire (OCSY 16B header, d=0, MTU invariance, heterogeneous unicast & 1-to-3 multicast, 4-lang KATs)");
     return 0;
 }

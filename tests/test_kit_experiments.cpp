@@ -226,7 +226,7 @@ static uint64_t next_u64(uint64_t& s) {
 
 static void test_decoder_layout_and_interleave_anchor() {
 #if INTPTR_MAX == INT64_MAX
-    CHECK(sizeof(ocelot_stream_decoder_t) <= 1728u && (sizeof(ocelot_stream_decoder_t) % 64u) == 0u);
+    CHECK(sizeof(ocelot_stream_decoder_t) == 1728u && (sizeof(ocelot_stream_decoder_t) % 64u) == 0u);
 #endif
     CHECK(ocelot_stream_burst_interleave32_frame(0u) == 0u);
     CHECK(ocelot_stream_burst_interleave32_frame(1u) == 1u);
@@ -377,20 +377,23 @@ static void test_mt_receiver_guard_and_large_parallel_directional() {
         CHECK(ocelot_stream_encoder_init(&cfg, ea.ptr, ea.cap, nullptr, &enc) == OCELOT_OK);
         CHECK(ocelot_stream_decoder_init(&cfg, da.ptr, da.cap, nullptr, &dec) == OCELOT_OK);
 
-        /* Misaligned and short scratch MUST still fail closed below 131,072 keys */
+        /* P1-25d: Misaligned and short scratch MUST fail closed directly through production ocelot_stream_decoder_init */
         PoolTrace trace{};
-        CHECK(kit_ingest_dec_mt(
-                  dec, b_keys.data(), b_keys.size(), 4u,
-                  real_thread_pool_cb, &trace, scr.bytes() + 1u, mt_bytes) == OCELOT_UNALIGNED_ARENA);
-        CHECK(kit_ingest_dec_mt(
-                  dec, b_keys.data(), b_keys.size(), 4u,
-                  real_thread_pool_cb, &trace, scr.bytes(), mt_bytes - 1u) == OCELOT_BUFFER_TOO_SMALL);
-        CHECK(trace.pool_invocations.load() == 0u);
+        {
+            AlignedBuf da_bad(d_ws);
+            ocelot_stream_decoder_t* bad_dec = nullptr;
+            const ocelot_exec_t unaligned_ex = {4u, real_thread_pool_cb, &trace, scr.bytes() + 1u, mt_bytes};
+            const ocelot_exec_t short_ex     = {4u, real_thread_pool_cb, &trace, scr.bytes(), mt_bytes - 1u};
+            CHECK(ocelot_stream_decoder_init(&cfg, da_bad.ptr, da_bad.cap, &unaligned_ex, &bad_dec) == OCELOT_UNALIGNED_ARENA);
+            CHECK(ocelot_stream_decoder_init(&cfg, da_bad.ptr, da_bad.cap, &short_ex, &bad_dec) == OCELOT_BUFFER_TOO_SMALL);
+            CHECK(bad_dec == nullptr);
+            CHECK(trace.pool_invocations.load() == 0u);
+        }
 
-        /* Valid call below 131,072 keys delegates to 1T without waking worker pool */
-        CHECK(kit_ingest_dec_mt(
-                  dec, b_keys.data(), b_keys.size(), 4u,
-                  real_thread_pool_cb, &trace, scr.bytes(), mt_bytes) == OCELOT_OK);
+        /* Valid bound 4T exec below 131,072 keys delegates to 1T directly in production ingest without waking worker pool */
+        const ocelot_exec_t valid_ex = {4u, real_thread_pool_cb, &trace, scr.bytes(), mt_bytes};
+        CHECK(ocelot_stream_decoder_init(&cfg, da.ptr, da.cap, &valid_ex, &dec) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_ingest_local_batch(dec, b_keys.data(), b_keys.size()) == OCELOT_OK);
         CHECK(trace.pool_invocations.load() == 0u);
 
         CHECK(ocelot_stream_encoder_ingest_batch(enc, a_keys.data(), a_keys.size()) == OCELOT_OK);
@@ -1822,6 +1825,88 @@ static void test_duplicate_datagrams_and_cont_tag64() {
     CHECK(ocelot_stream_decoder_ingest_frame(dec, f0_bad_vtc, l0) == OCELOT_CORRUPT);
 }
 
+static void test_r2_pinsketch_invalidation_and_s3_cache() {
+    /* P1-8: stateful_pinsketch_tried MUST invalidate when local batch shrinks diff from >32 to <=32 */
+    {
+        ocelot_stream_config_t cfg{};
+        cfg.key_bytes = 8u;
+        cfg.cell_kind = static_cast<uint8_t>(OCELOT_CELL_PAIR3);
+        cfg.flags     = OCELOT_STREAM_FLAG_PINSKETCH_D32;
+        cfg.max_keys       = 64u;
+        cfg.max_cells      = 64u;
+        cfg.max_diff       = 64u;
+        cfg.peel_gate_x100 = 115u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x41u + i);
+
+        ocelot_stream_plan_t pl{};
+        CHECK(ocelot_stream_plan(&cfg, 1u, &pl) == OCELOT_OK);
+        AlignedBuf ea(pl.encoder_workspace_bytes), da(pl.decoder_workspace_bytes);
+        ocelot_stream_encoder_t* enc = nullptr;
+        ocelot_stream_decoder_t* dec = nullptr;
+        CHECK(ocelot_stream_encoder_init(&cfg, ea.ptr, ea.cap, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_init(&cfg, da.ptr, da.cap, nullptr, &dec) == OCELOT_OK);
+
+        uint64_t rng = 0x51515151ULL;
+        std::vector<uint64_t> rkeys(40u);
+        for (uint32_t i = 0u; i < 40u; ++i) rkeys[i] = next_u64(rng);
+        CHECK(ocelot_stream_encoder_ingest_batch(enc, rkeys.data(), 40u) == OCELOT_OK);
+
+        std::vector<uint8_t> f0(pl.packet0_frame_bytes);
+        size_t l0 = 0u;
+        CHECK(ocelot_stream_encoder_emit_cells(enc, 0u, 16u, f0.data(), f0.size(), &l0) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_ingest_frame(dec, f0.data(), l0) == OCELOT_OK);
+
+        ocelot_progress_t prog{};
+        CHECK(ocelot_stream_decoder_poll(dec, UINT32_MAX, 0u, &prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_NEED_INPUT);
+        CHECK(dec->stateful_pinsketch_tried == 1u && !dec->peel_started);
+
+        /* Now ingest 20 overlapping local keys -> true diff shrinks from 40 to 20 (<= 32) */
+        CHECK(ocelot_stream_decoder_ingest_local_batch(dec, rkeys.data(), 20u) == OCELOT_OK);
+        CHECK(dec->stateful_pinsketch_tried == 0u);
+        CHECK(ocelot_stream_decoder_poll(dec, UINT32_MAX, 0u, &prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 20u && prog.local_count == 0u);
+    }
+
+    /* P2-6: Cached failed S3 escape prevents poll(0, 0) from falsely claiming MORE_WORK forever */
+    {
+        ocelot_stream_config_t cfg{};
+        cfg.key_bytes = 8u;
+        cfg.cell_kind = static_cast<uint8_t>(OCELOT_CELL_PAIR3);
+        cfg.flags     = 0u;
+        cfg.max_keys  = 64u;
+        cfg.max_cells = 64u;
+        cfg.max_diff  = 64u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x61u + i);
+
+        ocelot_stream_plan_t pl{};
+        CHECK(ocelot_stream_plan(&cfg, 1u, &pl) == OCELOT_OK);
+        AlignedBuf ea(pl.encoder_workspace_bytes), da(pl.decoder_workspace_bytes);
+        ocelot_stream_encoder_t* enc = nullptr;
+        ocelot_stream_decoder_t* dec = nullptr;
+        CHECK(ocelot_stream_encoder_init(&cfg, ea.ptr, ea.cap, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_init(&cfg, da.ptr, da.cap, nullptr, &dec) == OCELOT_OK);
+
+        uint64_t rng = 0x71717171ULL;
+        std::vector<uint64_t> rkeys(30u);
+        for (uint32_t i = 0u; i < 30u; ++i) rkeys[i] = next_u64(rng);
+        CHECK(ocelot_stream_encoder_ingest_batch(enc, rkeys.data(), 30u) == OCELOT_OK);
+
+        /* Feed only 16 cells (far too dense for 30 diffs -> peel stalls & S3 fails) */
+        std::vector<uint8_t> f0(pl.packet0_frame_bytes);
+        size_t l0 = 0u;
+        CHECK(ocelot_stream_encoder_emit_cells(enc, 0u, 16u, f0.data(), f0.size(), &l0) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_ingest_frame(dec, f0.data(), l0) == OCELOT_OK);
+
+        ocelot_progress_t prog{};
+        CHECK(ocelot_stream_decoder_poll(dec, UINT32_MAX, 1u, &prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_NEED_INPUT);
+        /* Dry-run poll(0, 0) MUST now report NEED_INPUT (not spin on MORE_WORK) */
+        CHECK(ocelot_stream_decoder_poll(dec, 0u, 0u, &prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_NEED_INPUT);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1830,6 +1915,7 @@ int main() {
     test_mt_receiver_guard_and_large_parallel_directional();
     test_peel_gate_128bit_and_newton_pinsketch_parity();
     test_r5_peel_gate_newton_and_mt_boundaries();
-    std::printf("PASS: test_kit_experiments (1536B layout, interleave32/anchor, <131072 1T-guard + >=131072 MT directional oracle, 128b peel gate, PS24/{0,1} Newton & GF48x18b mul)\n");
+    test_r2_pinsketch_invalidation_and_s3_cache();
+    std::printf("PASS: test_kit_experiments (1728B layout, interleave32/anchor, <131072 1T-guard + >=131072 MT directional oracle, 128b peel gate, PS24/{0,1} Newton, P1-8/P2-6 & GF48x18b mul)\n");
     return 0;
 }

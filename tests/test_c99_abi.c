@@ -169,6 +169,15 @@ static int test_ocelot_stream_c99_abi(void) {
     CHECK(plan.encoder_scratch_bytes > 0u && plan.decoder_scratch_bytes > 0u);
     CHECK(ocelot_stream_frame_bytes(&plan, 0u, 16u, &fb0) == OCELOT_OK && fb0 == plan.packet0_frame_bytes);
     CHECK(ocelot_stream_frame_bytes(&plan, 16u, 16u, &fbc) == OCELOT_OK && fbc == 20u + 16u * 21u);
+    /* P1-10: wide-key PinSketch plan MUST be rejected even on continuation cell_start > 0 */
+    {
+        ocelot_stream_plan_t wide_ps_plan = plan;
+        size_t bad_fb = 999u;
+        wide_ps_plan.wire_profile = 0x12u; /* KEY128_PAIR3 */
+        wide_ps_plan.wire_flags   = (uint8_t)OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32;
+        CHECK(ocelot_stream_frame_bytes(&wide_ps_plan, 16u, 16u, &bad_fb) == OCELOT_UNSUPPORTED_FLAGS);
+        CHECK(bad_fb == 999u);
+    }
 
     /* Negative validation checks */
     bad = cfg; bad.isa = 77u;
@@ -237,6 +246,34 @@ static int test_ocelot_stream_c99_abi(void) {
     CHECK(view.remote_only.count == 3u && view.local_only.count == 1u && view.remote_only.key_bytes == 8u);
     CHECK(ocelot_stream_decoder_extract_diff(dec_owned, orem, 8u, oloc, 8u, &rn, &ln) == OCELOT_OK);
     CHECK(rn == 3u && ln == 1u && oloc[0] == 205ULL);
+
+    /* P1-25a: Direct C99 corrupted-frame rejection & output-buffer immutability on stream decoder */
+    {
+        uint8_t bad_f0[1024];
+        uint64_t guard_rem[4] = {0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL, 0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL};
+        uint64_t guard_loc[4] = {0x1111111111111111ULL, 0x2222222222222222ULL, 0x3333333333333333ULL, 0x4444444444444444ULL};
+        uint64_t snap_rem[4], snap_loc[4];
+        size_t grn = 77u, gln = 88u;
+        ocelot_diff_view_t bad_view;
+        ocelot_diff_view_t bad_view_snap;
+        memcpy(snap_rem, guard_rem, sizeof(guard_rem));
+        memcpy(snap_loc, guard_loc, sizeof(guard_loc));
+        memset(&bad_view, 0x5A, sizeof(bad_view));
+        bad_view_snap = bad_view;
+        memcpy(bad_f0, frame0, flen0);
+        bad_f0[32u] ^= 0x01u; /* corrupt VTC on already-anchored stream decoder */
+        CHECK(ocelot_stream_decoder_ingest_frame(dec_owned, bad_f0, flen0) == OCELOT_CORRUPT);
+        /* Fresh unanchored dec_arena rejects corrupted magic/truncated frame and never mutates outputs */
+        bad_f0[0u] ^= 0xFFu;
+        CHECK(ocelot_stream_decoder_ingest_frame(dec_arena, bad_f0, flen0) == OCELOT_CORRUPT);
+        CHECK(ocelot_stream_decoder_ingest_frame(dec_arena, frame0, 12u) == OCELOT_INCOMPLETE);
+        CHECK(ocelot_stream_decoder_diff_view(dec_arena, &bad_view) == OCELOT_BAD_STATE);
+        CHECK(memcmp(&bad_view, &bad_view_snap, sizeof(bad_view)) == 0);
+        CHECK(ocelot_stream_decoder_extract_diff(dec_arena, guard_rem, 4u, guard_loc, 4u, &grn, &gln) == OCELOT_BAD_STATE);
+        CHECK(memcmp(guard_rem, snap_rem, sizeof(guard_rem)) == 0);
+        CHECK(memcmp(guard_loc, snap_loc, sizeof(guard_loc)) == 0);
+        CHECK(grn == 77u && gln == 88u);
+    }
 
     ocelot_stream_decoder_destroy(dec_arena); /* no-op on non-owned */
     ocelot_stream_encoder_destroy(enc_arena); /* no-op on non-owned */
@@ -401,6 +438,32 @@ static int test_ocelot_sync_c99_abi(void) {
     CHECK(rn == 6u && ln == 4u);
     CHECK(memcmp(view.remote_only.data, out_rem, 6u * 32u) == 0);
     CHECK(memcmp(view.local_only.data, out_loc, 4u * 32u) == 0);
+
+    /* P1-25a: Direct C99 corrupted-frame rejection & output-buffer immutability on sync decoder */
+    {
+        uint8_t bad_sframe[1408];
+        uint8_t sguard_rem[32u * 4u], sguard_loc[32u * 4u];
+        uint8_t ssnap_rem[32u * 4u], ssnap_loc[32u * 4u];
+        ocelot_diff_view_t sview_guard, sview_snap;
+        size_t srn = 55u, sln = 66u;
+        memset(sguard_rem, 0xC3, sizeof(sguard_rem));
+        memset(sguard_loc, 0x3C, sizeof(sguard_loc));
+        memcpy(ssnap_rem, sguard_rem, sizeof(sguard_rem));
+        memcpy(ssnap_loc, sguard_loc, sizeof(sguard_loc));
+        memset(&sview_guard, 0xA5, sizeof(sview_guard));
+        sview_snap = sview_guard;
+        CHECK(ocelot_sync_decoder_reset(dec1, &dec_cfg, &dec_exec) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_set_sorted_local(dec1, loc_keys, 18u) == OCELOT_OK);
+        memcpy(bad_sframe, frame, flen);
+        bad_sframe[0u] ^= 0x80u; /* corrupt OCSY magic */
+        CHECK(ocelot_sync_decoder_ingest_frame(dec1, bad_sframe, flen) == OCELOT_CORRUPT);
+        CHECK(ocelot_sync_decoder_diff_view(dec1, &sview_guard) == OCELOT_BAD_STATE);
+        CHECK(memcmp(&sview_guard, &sview_snap, sizeof(sview_guard)) == 0);
+        CHECK(ocelot_sync_decoder_extract_diff(dec1, sguard_rem, 4u, sguard_loc, 4u, &srn, &sln) == OCELOT_BAD_STATE);
+        CHECK(memcmp(sguard_rem, ssnap_rem, sizeof(sguard_rem)) == 0);
+        CHECK(memcmp(sguard_loc, ssnap_loc, sizeof(sguard_loc)) == 0);
+        CHECK(srn == 55u && sln == 66u);
+    }
 
     ocelot_sync_decoder_destroy(dec1);
     ocelot_sync_decoder_destroy(dec2);
