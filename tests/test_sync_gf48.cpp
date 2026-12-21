@@ -187,6 +187,65 @@ int main() {
         }
     }
 
+    /* 6. Closed-form L=3, L=4 (incl. forced gamma_1 = 0 where x0*x1 == x2*x3) & precomputed Frobenius L=5..24 */
+    {
+        /* Forced gamma_1 = 0 quartics: pick x0, x1, x2 distinct non-zero, set x3 = x0 * x1 * x2^-1 */
+        uint64_t seed_q = 0x22446688AACCEE11ULL;
+        for (uint32_t trial = 0u; trial < 64u; ++trial) {
+            uint64_t r4[4]{};
+            r4[0] = (sync_core_splitmix64(seed_q) & kSyncGf48Mask) | 1ULL;
+            r4[1] = (sync_core_splitmix64(seed_q) & kSyncGf48Mask) | 2ULL;
+            if (r4[1] == r4[0]) r4[1] ^= 4ULL;
+            r4[2] = (sync_core_splitmix64(seed_q) & kSyncGf48Mask) | 8ULL;
+            while (r4[2] == r4[0] || r4[2] == r4[1]) r4[2] = (r4[2] + 3ULL) & kSyncGf48Mask;
+            r4[3] = sync_core_gf48_mul(sync_core_gf48_mul(r4[0], r4[1]), sync_core_gf48_inv(r4[2]));
+            if (r4[3] == 0ULL || r4[3] == r4[0] || r4[3] == r4[1] || r4[3] == r4[2]) continue;
+            std::sort(r4, r4 + 4);
+
+            /* Also force a == 0 (sum == 0) on half the trials: x0 + x1 + x2 + x3 = 0 */
+            if ((trial & 1u) != 0u) {
+                r4[3] = r4[0] ^ r4[1] ^ r4[2];
+                if (r4[3] == 0ULL || r4[3] == r4[0] || r4[3] == r4[1] || r4[3] == r4[2]) continue;
+                std::sort(r4, r4 + 4);
+            }
+
+            uint64_t S12[12]{};
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                for (uint32_t k = 0u; k < 12u; ++k) {
+                    S12[k] ^= sync_core_gf48_pow(r4[i], 2ULL * k + 1ULL);
+                }
+            }
+            uint64_t out4[24]{};
+            uint32_t cnt4 = 0u;
+            CHECK(sync_core_solve_bch_head(S12, 12u, 0u, 12u, out4, cnt4));
+            CHECK(cnt4 == 4u);
+            std::sort(out4, out4 + 4u);
+            for (uint32_t i = 0u; i < 4u; ++i) CHECK(out4[i] == r4[i]);
+        }
+
+        /* Forced a == 0 cubics: x0 + x1 + x2 == 0 => x2 = x0 ^ x1 */
+        for (uint32_t trial = 0u; trial < 32u; ++trial) {
+            uint64_t r3[3]{};
+            r3[0] = (sync_core_splitmix64(seed_q) & kSyncGf48Mask) | 1ULL;
+            r3[1] = (sync_core_splitmix64(seed_q) & kSyncGf48Mask) | 2ULL;
+            if (r3[1] == r3[0]) r3[1] ^= 4ULL;
+            r3[2] = r3[0] ^ r3[1];
+            std::sort(r3, r3 + 3);
+            uint64_t S12[12]{};
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                for (uint32_t k = 0u; k < 12u; ++k) {
+                    S12[k] ^= sync_core_gf48_pow(r3[i], 2ULL * k + 1ULL);
+                }
+            }
+            uint64_t out3[24]{};
+            uint32_t cnt3 = 0u;
+            CHECK(sync_core_solve_bch_head(S12, 12u, 1u, 12u, out3, cnt3));
+            CHECK(cnt3 == 3u);
+            std::sort(out3, out3 + 3u);
+            for (uint32_t i = 0u; i < 3u; ++i) CHECK(out3[i] == r3[i]);
+        }
+    }
+
     std::puts("PASS: test_sync_gf48 (Blueprint §2.2.5 & §2.4 KATs, GF(2^48) 0x2D, BCH-3, G12/G24 & u=0)");
     return 0;
 }

@@ -141,8 +141,10 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
     }
     p2.g_rows_active = (p2.synth_grp127 != 0u && total_gb >= 1u) ? (total_gb - 1u) : total_gb;
 
+    p2.rank_deficit    = 0u;
     p2.grp_loc_roff[0] = 0u;
     uint32_t c_lb = 0u;
+    uint32_t null_def_lb = 0u;
     for (uint32_t g = 0u; g < kSyncP2Groups; ++g) {
         if (loc_rcnt[g] > 768u) {
             dec.prepare_stage2a_err = kSyncS2aHardCap;
@@ -155,6 +157,7 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
             if (lb_g > 256u) {
                 const uint32_t err = (loc_rcnt[g] >= 768u) ? kSyncS2aHardCap : kSyncS2aNullityCap;
                 if (err > dec.prepare_stage2a_err) dec.prepare_stage2a_err = err;
+                null_def_lb += (lb_g - 256u);
             }
             c_lb += lb_g;
         }
@@ -164,7 +167,9 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
         return false;
     }
 
-    p2.underdetermined_lb = (c_lb > p2.g_rows_active + h_rx) ? 1u : 0u;
+    const uint32_t tot_def_lb = (c_lb > p2.g_rows_active + h_rx) ? (c_lb - (p2.g_rows_active + h_rx)) : 0u;
+    p2.rank_deficit = (tot_def_lb > null_def_lb) ? tot_def_lb : null_def_lb;
+    p2.underdetermined_lb = (tot_def_lb > 0u) ? 1u : 0u;
     if (p2.underdetermined_lb != 0u && !allow_underdetermined) {
         for (uint32_t i = 0u; i < d; ++i) dec.locators[i] &= kSyncGf48Mask;
         return false;
@@ -463,8 +468,10 @@ OCELOT_NOINLINE bool sync_dense_complete(SyncDecoder& dec) noexcept {
     const uint32_t   s_m  = dec.sketch.plan.s;
     const uint32_t   ps   = dec.sketch.plan.ps;
 
+    p2.inconsistent_rhs = 0u;
     if (d == 0u) return true;
-    if (nu > h_rx || nu > kSyncP2DenseRows) return false;
+    if (nu > kSyncP2DenseRows) { p2.inconsistent_rhs = 1u; return false; }
+    if (nu > h_rx) { p2.rank_deficit = nu - h_rx; return false; }
 
     SyncDecWorkerScratch& w0 = *dec.worker0;
     OcelotSyncRhs256 (* const bkt_val)[256] = reinterpret_cast<OcelotSyncRhs256 (*)[256]>(w0.u.s2a.loc_mat);
@@ -509,7 +516,6 @@ OCELOT_NOINLINE bool sync_dense_complete(SyncDecoder& dec) noexcept {
 
     uint8_t          A[kSyncP2DenseRows][kSyncP2DenseRows] = {{0}};
     OcelotSyncRhs256 B[kSyncP2DenseRows];
-    uint32_t         s_mat[88]      = {0};
     uint32_t         s_nc[88]       = {0};
     uint8_t          s_base_xor[88] = {0};
 
@@ -529,16 +535,27 @@ OCELOT_NOINLINE bool sync_dense_complete(SyncDecoder& dec) noexcept {
             if (s_m != 0u && bkt_cnt[r][cr] != 0u) {
                 const uint32_t cnt = bkt_cnt[r][cr];
                 const uint8_t  sgn = bkt_sgn[r][cr];
-                const uint16_t wm  = bkt_wmk[r][cr];
                 for (uint32_t bit = 0u; bit < 8u; ++bit) {
                     if (((cr >> bit) & 1u) != 0u) {
                         const uint32_t sr = r * 8u + bit;
                         s_nc[sr]       += cnt;
                         s_base_xor[sr] ^= sgn;
-                        s_mat[sr]      ^= wm;
                     }
                 }
             }
+        }
+        if (s_m != 0u) {
+            /* Pack the 8 binary orientation bits of row r into 1 GF(256) byte B[r].b[pv] (O-21a):
+             * since z_k in {0, 1} subset GF(256), A * z == b_sign over GF(256) iff all 8 bitplanes match! */
+            uint8_t packed_sign = 0u;
+            for (uint32_t bit = 0u; bit < 8u; ++bit) {
+                const uint32_t sr = r * 8u + bit;
+                const uint8_t local_b4 = static_cast<uint8_t>(dec.sketch.accum.dense_cnt[sr] & 3u);
+                const uint8_t rhs_bit  = static_cast<uint8_t>(
+                    (sync_stateless_rhs_bit(s_nc[sr], dec.rx_dense_a_hi[sr], local_b4) ^ s_base_xor[sr]) & 1u);
+                packed_sign |= static_cast<uint8_t>(rhs_bit << bit);
+            }
+            B[r].b[pv] = packed_sign;
         }
     }
 
@@ -548,7 +565,10 @@ OCELOT_NOINLINE bool sync_dense_complete(SyncDecoder& dec) noexcept {
         for (uint32_t r = piv_row; r < h_rx; ++r) {
             if (A[r][col] != 0u) { sel = r; break; }
         }
-        if (sel == UINT32_MAX) return false;
+        if (sel == UINT32_MAX) {
+            p2.rank_deficit = nu - piv_row;
+            return false;
+        }
         if (sel != piv_row) {
             for (uint32_t j = 0u; j < nu; ++j) {
                 const uint8_t t = A[piv_row][j]; A[piv_row][j] = A[sel][j]; A[sel][j] = t;
@@ -557,56 +577,29 @@ OCELOT_NOINLINE bool sync_dense_complete(SyncDecoder& dec) noexcept {
         }
         const uint8_t inv = g_sync_tbl.gf256_inv[A[piv_row][col]];
         for (uint32_t j = col; j < nu; ++j) A[piv_row][j] = p2_gf256_mul(A[piv_row][j], inv);
-        for (uint32_t b = 0u; b < pv; ++b)  B[piv_row].b[b] = p2_gf256_mul(B[piv_row].b[b], inv);
+        for (uint32_t b = 0u; b < ps; ++b)  B[piv_row].b[b] = p2_gf256_mul(B[piv_row].b[b], inv);
 
         for (uint32_t r = 0u; r < h_rx; ++r) {
             if (r == piv_row || A[r][col] == 0u) continue;
             const uint8_t f = A[r][col];
             for (uint32_t j = col; j < nu; ++j) A[r][j] ^= p2_gf256_mul(f, A[piv_row][j]);
-            for (uint32_t b = 0u; b < pv; ++b)  B[r].b[b] ^= p2_gf256_mul(f, B[piv_row].b[b]);
+            for (uint32_t b = 0u; b < ps; ++b)  B[r].b[b] ^= p2_gf256_mul(f, B[piv_row].b[b]);
         }
         ++piv_row;
     }
-    if (piv_row < nu) return false;
-
-    for (uint32_t r = nu; r < h_rx; ++r) {
-        for (uint32_t b = 0u; b < pv; ++b) {
-            if (B[r].b[b] != 0u) return false;
-        }
+    if (piv_row < nu) {
+        p2.rank_deficit = nu - piv_row;
+        return false;
     }
 
+    for (uint32_t r = nu; r < h_rx; ++r) {
+        for (uint32_t b = 0u; b < ps; ++b) {
+            if (B[r].b[b] != 0u) { p2.inconsistent_rhs = 1u; return false; }
+        }
+    }
     if (s_m != 0u) {
-        const uint32_t s_rows = h_rx * 8u;
-        uint8_t s_rhs[88] = {0};
-        for (uint32_t sr = 0u; sr < s_rows; ++sr) {
-            const uint8_t local_b4 = static_cast<uint8_t>(dec.sketch.accum.dense_cnt[sr] & 3u);
-            s_rhs[sr] = static_cast<uint8_t>(sync_stateless_rhs_bit(s_nc[sr], dec.rx_dense_a_hi[sr], local_b4) ^ s_base_xor[sr]);
-        }
-        uint32_t pr = 0u;
-        for (uint32_t col = 0u; col < nu && pr < s_rows; ++col) {
-            uint32_t sel = UINT32_MAX;
-            for (uint32_t r = pr; r < s_rows; ++r) {
-                if (((s_mat[r] >> col) & 1u) != 0u) { sel = r; break; }
-            }
-            if (sel == UINT32_MAX) return false;
-            if (sel != pr) {
-                const uint32_t tm = s_mat[pr]; s_mat[pr] = s_mat[sel]; s_mat[sel] = tm;
-                const uint8_t  tb = s_rhs[pr]; s_rhs[pr] = s_rhs[sel]; s_rhs[sel] = tb;
-            }
-            for (uint32_t r = 0u; r < s_rows; ++r) {
-                if (r != pr && ((s_mat[r] >> col) & 1u) != 0u) {
-                    s_mat[r] ^= s_mat[pr];
-                    s_rhs[r] ^= s_rhs[pr];
-                }
-            }
-            ++pr;
-        }
-        if (pr < nu) return false;
-        for (uint32_t r = nu; r < s_rows; ++r) {
-            if ((s_rhs[r] & 1u) != 0u) return false;
-        }
         for (uint32_t k = 0u; k < nu; ++k) {
-            B[k].b[pv] = static_cast<uint8_t>(s_rhs[k] & 1u);
+            if ((B[k].b[pv] & ~uint8_t{1u}) != 0u) { p2.inconsistent_rhs = 1u; return false; }
         }
     }
 

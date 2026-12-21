@@ -380,19 +380,21 @@ uint64_t SyncLocalKeyIndex::hash_key(const uint8_t* kptr) const noexcept {
 
 bool SyncLocalKeyIndex::contains(const uint8_t* kptr) const noexcept {
     if (!occupied || cap_mask == 0u) return false;
-    const size_t kb        = key_bytes;
-    const size_t max_steps = cap_mask + 1u;
-    size_t slot            = static_cast<size_t>(hash_key(kptr)) & cap_mask;
+    const size_t   kb = key_bytes;
+    const uint64_t h  = hash_key(kptr);
+    size_t sbase = 0u, smask = 0u;
+    shard_bounds(h, sbase, smask);
+    const size_t max_steps = smask + 1u;
+    size_t slot            = sbase | (static_cast<size_t>(h) & smask);
     for (size_t step = 0u; step < max_steps; ++step) {
         const uint8_t st = occupied[slot];
         if (st == 0u) return false;
         if (memcmp(keys + slot * kb, kptr, kb) == 0) return true;
-        slot = (slot + 1u) & cap_mask;
+        slot = sbase | ((slot + 1u) & smask);
     }
     return false;
 }
 
-/* Re-salt & in-place cycle-chase reindex of committed (`occupied == 1`) keys when probe cap is hit! */
 bool SyncLocalKeyIndex::resalt_and_reindex() noexcept {
     if (!occupied || cap_mask == 0u) return false;
     const size_t cap = cap_mask + 1u;
@@ -408,7 +410,6 @@ bool SyncLocalKeyIndex::resalt_and_reindex() noexcept {
         salt_k0 = nk0;
         salt_k1 = nk1;
 
-        /* Mark all committed entries (`1u`) as pending re-placement (`3u`) */
         for (size_t s = 0u; s < cap; ++s) {
             if (occupied[s] == 1u) occupied[s] = 3u;
         }
@@ -420,10 +421,14 @@ bool SyncLocalKeyIndex::resalt_and_reindex() noexcept {
             memcpy(cur_k, keys + s * kb, kb);
             occupied[s] = 0u;
             for (;;) {
-                size_t dst = static_cast<size_t>(hash_key(cur_k)) & cap_mask;
+                const uint64_t h = hash_key(cur_k);
+                size_t sbase = 0u, smask = 0u;
+                shard_bounds(h, sbase, smask);
+                const size_t scap = smask + 1u;
+                size_t dst = sbase | (static_cast<size_t>(h) & smask);
                 size_t probes = 0u;
                 bool placed = false;
-                for (; probes < cap; ++probes) {
+                for (; probes < scap; ++probes) {
                     const uint8_t dst_st = occupied[dst];
                     if (dst_st == 0u) {
                         occupied[dst] = 1u;
@@ -433,7 +438,6 @@ bool SyncLocalKeyIndex::resalt_and_reindex() noexcept {
                         break;
                     }
                     if (dst_st == 3u) {
-                        /* Evict pending entry `3u` and place `cur_k` immediately */
                         memcpy(tmp_k, keys + dst * kb, kb);
                         occupied[dst] = 1u;
                         memcpy(keys + dst * kb, cur_k, kb);
@@ -442,9 +446,9 @@ bool SyncLocalKeyIndex::resalt_and_reindex() noexcept {
                         placed = false;
                         break;
                     }
-                    dst = (dst + 1u) & cap_mask;
+                    dst = sbase | ((dst + 1u) & smask);
                 }
-                if (probes >= cap) {
+                if (probes >= scap) {
                     corrupt_full = true;
                     break;
                 }
@@ -452,9 +456,10 @@ bool SyncLocalKeyIndex::resalt_and_reindex() noexcept {
             }
         }
         if (corrupt_full) return false;
-        if (max_probe_seen < kMaxProbeLimit) return true;
+        if (max_probe_seen < kMaxProbeLimit || attempt + 1u == kMaxResaltAttempts) {
+            return true;
+        }
     }
-    /* Table remains valid with `occupied in {0, 1}` even after max resalt attempts */
     return true;
 }
 
@@ -467,72 +472,68 @@ ocelot_status_t SyncLocalKeyIndex::insert_batch_transactional(
     if (count == 0u || !occupied) return OCELOT_OK;
     if (cap_mask == 0u) return OCELOT_CORRUPT;
 
-    const size_t kb        = key_bytes;
-    const size_t max_steps = cap_mask + 1u;
-    bool need_resalt       = false;
+    const size_t  kb     = key_bytes;
+    const size_t  cap    = cap_mask + 1u;
+    const uint8_t marker = (cur_total == 0u) ? 1u : 2u;
+    bool need_resalt     = false;
 
-    auto rollback_prefix = [&](size_t done_cnt) noexcept -> bool {
-        bool ok = true;
-        for (size_t r = 0u; r < done_cnt; ++r) {
-            const uint8_t* const rk = batch_keys + r * kb;
-            size_t rslot = static_cast<size_t>(hash_key(rk)) & cap_mask;
-            bool found = false;
-            for (size_t step = 0u; step < max_steps; ++step) {
-                const uint8_t rst = occupied[rslot];
-                if (rst == 0u) break;
-                if (rst == 2u && memcmp(keys + rslot * kb, rk, kb) == 0) {
-                    occupied[rslot] = 0u;
-                    found = true;
-                    break;
-                }
-                rslot = (rslot + 1u) & cap_mask;
-            }
-            if (!found) ok = false;
+    auto rollback_tentative = [&]() noexcept {
+        if (cur_total == 0u) {
+            memset(occupied, 0, cap);
+            return;
         }
-        return ok;
+        for (size_t s = 0u; s < cap; ++s) {
+            if (occupied[s] == 2u) occupied[s] = 0u;
+        }
     };
 
     for (size_t i = 0u; i < count; ++i) {
         const uint8_t* const kptr = batch_keys + i * kb;
-        size_t slot  = static_cast<size_t>(hash_key(kptr)) & cap_mask;
+        const uint64_t h = hash_key(kptr);
+        size_t sbase = 0u, smask = 0u;
+        shard_bounds(h, sbase, smask);
+        const size_t max_steps = smask + 1u;
+        size_t slot  = sbase | (static_cast<size_t>(h) & smask);
         bool placed  = false;
         for (size_t step = 0u; step < max_steps; ++step) {
             const uint8_t st = occupied[slot];
             if (st == 0u) {
-                occupied[slot] = 2u; /* tentative */
+                occupied[slot] = marker;
                 memcpy(keys + slot * kb, kptr, kb);
                 if (step >= kMaxProbeLimit) need_resalt = true;
                 placed = true;
                 break;
             }
             if (memcmp(keys + slot * kb, kptr, kb) == 0) {
-                if (!rollback_prefix(i)) return OCELOT_CORRUPT;
+                rollback_tentative();
                 return OCELOT_DUPLICATE_KEY;
             }
-            slot = (slot + 1u) & cap_mask;
+            slot = sbase | ((slot + 1u) & smask);
         }
         if (!placed) {
-            (void)rollback_prefix(i);
+            if (cur_total > 0u) rollback_tentative();
+            else {
+                for (size_t r = 0u; r < i; ++r) {
+                    const uint8_t* const rk = batch_keys + r * kb;
+                    const uint64_t rh = hash_key(rk);
+                    size_t rb = 0u, rm = 0u;
+                    shard_bounds(rh, rb, rm);
+                    size_t rs = rb | (static_cast<size_t>(rh) & rm);
+                    for (size_t stp = 0u; stp <= rm; ++stp) {
+                        if (occupied[rs] == 0u) break;
+                        if (memcmp(keys + rs * kb, rk, kb) == 0) { occupied[rs] = 0u; break; }
+                        rs = rb | ((rs + 1u) & rm);
+                    }
+                }
+            }
             return OCELOT_CORRUPT;
         }
     }
 
-    /* Commit tentative `2u -> 1u` */
-    for (size_t i = 0u; i < count; ++i) {
-        const uint8_t* const kptr = batch_keys + i * kb;
-        size_t slot = static_cast<size_t>(hash_key(kptr)) & cap_mask;
-        bool committed = false;
-        for (size_t step = 0u; step < max_steps; ++step) {
-            const uint8_t st = occupied[slot];
-            if (st == 0u) break;
-            if (st == 2u && memcmp(keys + slot * kb, kptr, kb) == 0) {
-                occupied[slot] = 1u;
-                committed = true;
-                break;
-            }
-            slot = (slot + 1u) & cap_mask;
+    if (marker == 2u) {
+        for (size_t s = 0u; s < cap; ++s) {
+            if (occupied[s] == 2u) occupied[s] = 1u;
         }
-        if (!committed) return OCELOT_CORRUPT;
     }
 
     if (need_resalt) {
@@ -541,9 +542,100 @@ ocelot_status_t SyncLocalKeyIndex::insert_batch_transactional(
     return OCELOT_OK;
 }
 
-/* ==========================================================================
- * Fail-Closed Synchronous `ocelot_thread_fn_t` Parallel-For Runner (O-11)
- * ========================================================================== */
+namespace {
+
+struct SyncMtIndexChunkCtx {
+    SyncLocalKeyIndex* idx;
+    const uint8_t*     chunk_keys;
+    uint32_t           chunk_cnt;
+    uint8_t            marker;
+    uint64_t*          hashes;
+    uint8_t*           shard_ids;
+    uint32_t           worker_err[OCELOT_SYNC_MAX_THREADS];
+};
+
+static void sync_mt_idx_hash_stage(void* raw, uint32_t wid, uint32_t nw) noexcept {
+    SyncMtIndexChunkCtx* const c = static_cast<SyncMtIndexChunkCtx*>(raw);
+    const uint32_t beg = (c->chunk_cnt * wid) / nw;
+    const uint32_t end = (c->chunk_cnt * (wid + 1u)) / nw;
+    const uint32_t kb  = c->idx->key_bytes;
+    for (uint32_t i = beg; i < end; ++i) {
+        const uint64_t h = c->idx->hash_key(c->chunk_keys + static_cast<size_t>(i) * kb);
+        c->hashes[i]    = h;
+        c->shard_ids[i] = static_cast<uint8_t>(h >> 59u);
+    }
+}
+
+static void sync_mt_idx_insert_stage(void* raw, uint32_t wid, uint32_t nw) noexcept {
+    SyncMtIndexChunkCtx* const c = static_cast<SyncMtIndexChunkCtx*>(raw);
+    c->worker_err[wid] = 0u;
+    const uint32_t s_beg = (32u * wid) / nw;
+    const uint32_t s_end = (32u * (wid + 1u)) / nw;
+    if (s_beg >= s_end) return;
+
+    SyncLocalKeyIndex& idx = *c->idx;
+    const size_t smask     = idx.cap_mask >> 5u;
+    const size_t scap      = smask + 1u;
+    const size_t kb        = idx.key_bytes;
+    const uint8_t marker   = c->marker;
+    uint32_t local_err     = 0u;
+
+    for (uint32_t i = 0u; i < c->chunk_cnt; ++i) {
+        const uint32_t sh = c->shard_ids[i];
+        if (sh < s_beg || sh >= s_end) continue;
+
+        const uint8_t* const kptr = c->chunk_keys + static_cast<size_t>(i) * kb;
+        const size_t sbase = static_cast<size_t>(sh) * scap;
+        size_t slot        = sbase | (static_cast<size_t>(c->hashes[i]) & smask);
+        bool placed        = false;
+        for (size_t step = 0u; step < scap; ++step) {
+            const uint8_t st = idx.occupied[slot];
+            if (st == 0u) {
+                idx.occupied[slot] = marker;
+                memcpy(idx.keys + slot * kb, kptr, kb);
+                if (step >= SyncLocalKeyIndex::kMaxProbeLimit && local_err == 0u) {
+                    local_err = 2u;
+                }
+                placed = true;
+                break;
+            }
+            if (memcmp(idx.keys + slot * kb, kptr, kb) == 0) {
+                c->worker_err[wid] = 1u;
+                return;
+            }
+            slot = sbase | ((slot + 1u) & smask);
+        }
+        if (!placed) {
+            c->worker_err[wid] = 3u;
+            return;
+        }
+    }
+    c->worker_err[wid] = local_err;
+}
+
+struct SyncMtOccSweepCtx {
+    uint8_t* occupied;
+    size_t   cap;
+    uint8_t  from_val;
+    uint8_t  to_val;
+};
+
+static void sync_mt_occ_sweep_stage(void* raw, uint32_t wid, uint32_t nw) noexcept {
+    const SyncMtOccSweepCtx* const c = static_cast<const SyncMtOccSweepCtx*>(raw);
+    const size_t beg = (c->cap * wid) / nw;
+    const size_t end = (c->cap * (wid + 1u)) / nw;
+    uint8_t* const occ = c->occupied;
+    if (c->from_val == 0xFFu) {
+        memset(occ + beg, 0, end - beg);
+    } else {
+        const uint8_t fv = c->from_val, tv = c->to_val;
+        for (size_t s = beg; s < end; ++s) {
+            if (occ[s] == fv) occ[s] = tv;
+        }
+    }
+}
+
+} // namespace
 
 namespace {
 
@@ -648,6 +740,89 @@ ocelot_status_t sync_run_parallel(
         if (__atomic_load_n(&lctx.worker_status[w], __ATOMIC_ACQUIRE) != 1u) {
             return OCELOT_BAD_STATE;
         }
+    }
+    return OCELOT_OK;
+}
+
+
+ocelot_status_t SyncLocalKeyIndex::insert_batch_transactional_mt(
+    const uint8_t* batch_keys,
+    size_t count,
+    size_t cur_total,
+    SyncParLaunchCtx& par_ctx,
+    uint32_t num_threads,
+    ocelot_thread_fn_t thread_fn,
+    void* pool_ctx,
+    void* staging_64k) noexcept
+{
+    if (count > static_cast<size_t>(max_keys) || cur_total > static_cast<size_t>(max_keys) - count) {
+        return OCELOT_CAPACITY;
+    }
+    if (count == 0u || !occupied) return OCELOT_OK;
+    if (cap_mask == 0u) return OCELOT_CORRUPT;
+
+    if (num_threads <= 1u || !thread_fn || !staging_64k || cap_mask < kShardedMaskMin || count < 2048u) {
+        return insert_batch_transactional(batch_keys, count, cur_total);
+    }
+
+    const uint32_t eff_nw = (num_threads > 32u) ? 32u : num_threads;
+    const size_t   cap    = cap_mask + 1u;
+    const size_t   kb     = key_bytes;
+    const uint8_t  marker = (cur_total == 0u) ? 1u : 2u;
+
+    uint64_t* const hashes    = static_cast<uint64_t*>(staging_64k);
+    uint8_t* const  shard_ids = reinterpret_cast<uint8_t*>(hashes + 4096u);
+
+    auto sweep_rollback = [&]() noexcept {
+        SyncMtOccSweepCtx sc{occupied, cap, (cur_total == 0u) ? uint8_t{0xFFu} : uint8_t{2u}, 0u};
+        if (sync_run_parallel(par_ctx, eff_nw, thread_fn, pool_ctx, &sync_mt_occ_sweep_stage, &sc) != OCELOT_OK) {
+            sync_mt_occ_sweep_stage(&sc, 0u, 1u);
+        }
+    };
+
+    bool need_resalt = false;
+    size_t off = 0u;
+    while (off < count) {
+        const uint32_t take = (count - off > 4096u) ? 4096u : static_cast<uint32_t>(count - off);
+        SyncMtIndexChunkCtx cctx{this, batch_keys + off * kb, take, marker, hashes, shard_ids, {0}};
+
+        ocelot_status_t pst = sync_run_parallel(par_ctx, eff_nw, thread_fn, pool_ctx, &sync_mt_idx_hash_stage, &cctx);
+        if (pst != OCELOT_OK) {
+            sweep_rollback();
+            return pst;
+        }
+        pst = sync_run_parallel(par_ctx, eff_nw, thread_fn, pool_ctx, &sync_mt_idx_insert_stage, &cctx);
+        if (pst != OCELOT_OK) {
+            sweep_rollback();
+            return pst;
+        }
+
+        bool saw_dup = false, saw_corrupt = false;
+        for (uint32_t w = 0u; w < eff_nw; ++w) {
+            if (cctx.worker_err[w] == 1u) saw_dup = true;
+            else if (cctx.worker_err[w] == 3u) saw_corrupt = true;
+            else if (cctx.worker_err[w] == 2u) need_resalt = true;
+        }
+        if (saw_corrupt || saw_dup) {
+            if (cur_total == 0u && saw_corrupt && !saw_dup) {
+                return OCELOT_CORRUPT;
+            }
+            sweep_rollback();
+            return saw_corrupt ? OCELOT_CORRUPT : OCELOT_DUPLICATE_KEY;
+        }
+        off += take;
+    }
+
+    if (marker == 2u) {
+        SyncMtOccSweepCtx sc{occupied, cap, 2u, 1u};
+        const ocelot_status_t pst = sync_run_parallel(par_ctx, eff_nw, thread_fn, pool_ctx, &sync_mt_occ_sweep_stage, &sc);
+        if (pst != OCELOT_OK) {
+            sync_mt_occ_sweep_stage(&sc, 0u, 1u);
+            return pst;
+        }
+    }
+    if (need_resalt) {
+        if (!resalt_and_reindex()) return OCELOT_CORRUPT;
     }
     return OCELOT_OK;
 }

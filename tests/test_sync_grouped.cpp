@@ -620,6 +620,60 @@ int main() {
         CHECK(term1 == OCELOT_CAPACITY && term8 == OCELOT_CAPACITY);
     }
 
+    /* Progressive per-frame decode() polling with rank-deficit gate & packed 1-col stateless orientation */
+    for (uint32_t m_idx : {0u, 1u, 2u}) {
+        ocelot_sync_config_t cfg{};
+        ocelot_sync_config_init(&cfg, sizeof(cfg));
+        cfg.profile    = OCELOT_SYNC_PROFILE_GOLD;
+        cfg.key_bytes  = 8u;
+        cfg.max_keys   = (m_idx == 2u) ? 0u : 4096u;
+        cfg.flags      = (m_idx == 1u) ? OCELOT_SYNC_FLAG_BORROW_SORTED : 0u;
+        cfg.max_diff   = 2048u;
+        cfg.session_id[0] = static_cast<uint8_t>(0xC1u + m_idx);
+
+        size_t ews = 0u, dws = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        AlignedBuf ea(ews), da(dws);
+
+        std::vector<uint64_t> loc_k, rem_k;
+        for (uint32_t i = 0u; i < 1000u; ++i) {
+            const uint64_t v = sync_core_splitmix64(0x700000ULL + i);
+            loc_k.push_back(v);
+            rem_k.push_back(v);
+        }
+        for (uint32_t i = 0u; i < 700u; ++i) loc_k.push_back(sync_core_splitmix64(0x800000ULL + i));
+        for (uint32_t i = 0u; i < 800u; ++i) rem_k.push_back(sync_core_splitmix64(0x900000ULL + i));
+        std::sort(loc_k.begin(), loc_k.end(), [](uint64_t a, uint64_t b) {
+            return std::memcmp(&a, &b, 8u) < 0;
+        });
+
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t* dec = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_ingest_batch(enc, rem_k.data(), rem_k.size()) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec, loc_k.data(), loc_k.size()) == OCELOT_OK);
+
+        uint8_t fbuf[1408];
+        ocelot_status_t st = OCELOT_NEED_MORE;
+        uint32_t frames = 0u;
+        while (st == OCELOT_NEED_MORE) {
+            size_t fl = 0u;
+            CHECK(ocelot_sync_encoder_emit_frame(enc, fbuf, sizeof(fbuf), &fl) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec, fbuf, fl) == OCELOT_OK);
+            ++frames;
+            st = ocelot_sync_decoder_decode(
+                dec,
+                (m_idx == 1u) ? loc_k.data() : nullptr,
+                (m_idx == 1u) ? loc_k.size() : 0u);
+        }
+        CHECK(st == OCELOT_OK && frames >= 3u);
+        size_t rn = 0u, ln = 0u;
+        CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK);
+        CHECK(rn == 800u && ln == 700u);
+    }
+
     std::puts("PASS: test_sync_grouped (b=0..100640 bijection, 3x3x2 + d=4096 modes, SA-P0-03 nullity capacity & locator-collision guard)");
     return 0;
 }

@@ -767,6 +767,14 @@ OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
             return false;
         }
 
+        const uint32_t max_t = (p1.head_moments_rx >= dec.sketch.prp.g_head)
+                                   ? p1.head_moments_rx
+                                   : (p1.head_moments_rx - 2u);
+        /* Exact pigeonhole necessary bound (O-20a): <= max_t residual keys can touch at most 2*max_t frontier leaves! */
+        if (p1.active_nonzero_leaves > 2u * max_t) {
+            return false;
+        }
+
         p1_sync_lazy_head_moments(p1);
         p1.last_try_hm     = p1.head_moments_rx;
         p1.last_try_splits = cur_splits;
@@ -774,9 +782,6 @@ OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
 
         uint64_t R[25] = {0};
         uint32_t r_cnt = 0u;
-        const uint32_t max_t = (p1.head_moments_rx >= dec.sketch.prp.g_head)
-                                   ? p1.head_moments_rx
-                                   : (p1.head_moments_rx - 2u);
         if (!sync_core_solve_bch_head(p1.r_head_S, p1.head_moments_rx, p1.r_root_parity,
                                       max_t, R, r_cnt)) {
             return false;

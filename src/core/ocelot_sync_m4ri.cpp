@@ -398,13 +398,13 @@ OCELOT_NOINLINE bool sync_solve_global(SyncDecoder& dec) noexcept {
     const uint32_t c_total = p2.grp_c_off[kSyncP2Groups];
     p2.c_total = c_total;
 
-    if (c_total > G_cnt + h_rx) return false;
+    if (c_total > G_cnt + h_rx) { p2.rank_deficit = c_total - (G_cnt + h_rx); return false; }
     if (c_total > dec.sketch.plan.C) return false;
 
     if (G_cnt == 0u) {
         p2.core_rank    = 0u;
         p2.core_nullity = c_total;
-        if (c_total > h_rx) return false;
+        if (c_total > h_rx) { p2.rank_deficit = c_total - h_rx; return false; }
         for (uint32_t k = 0u; k < c_total; ++k) {
             memset(&p2.core_z0[k], 0, sizeof(OcelotSyncRhs256));
             p2.core_zmask[k] = static_cast<uint16_t>(1u << k);

@@ -270,6 +270,100 @@ int main() {
 #endif
     }
 
+    /* Sharded OWNED local-index 8T parallel ingestion, multi-batch commit & atomic rollback */
+    {
+        const uint32_t n_loc = 18000u;
+        const uint32_t n_rem = 18050u;
+        ocelot_sync_config_t cfg{};
+        ocelot_sync_config_init(&cfg, sizeof(cfg));
+        cfg.profile      = OCELOT_SYNC_PROFILE_GOLD;
+        cfg.key_bytes    = 16u;
+        cfg.max_keys     = 20000u;
+        cfg.max_diff     = 512u;
+        cfg.session_id[0] = 0x91u;
+
+        size_t ews = 0u, dws = 0u, emt = 0u, dmt = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_mt_scratch_bytes(&cfg, 8u, &emt) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_mt_scratch_bytes(&cfg, 8u, &dmt) == OCELOT_OK);
+        AlignedBuf ea(ews), da1(dws), da8(dws), esc(emt), dsc(dmt);
+
+        std::vector<uint8_t> loc_keys(static_cast<size_t>(n_loc) * 16u, 0u);
+        std::vector<uint8_t> rem_keys(static_cast<size_t>(n_rem) * 16u, 0u);
+        for (uint32_t i = 0u; i < 17900u; ++i) {
+            const uint64_t lo = sync_core_splitmix64(0x11110000ULL + i);
+            const uint64_t hi = sync_core_splitmix64(0x22220000ULL + i);
+            std::memcpy(loc_keys.data() + static_cast<size_t>(i) * 16u, &lo, 8u);
+            std::memcpy(loc_keys.data() + static_cast<size_t>(i) * 16u + 8u, &hi, 8u);
+            std::memcpy(rem_keys.data() + static_cast<size_t>(i) * 16u, &lo, 8u);
+            std::memcpy(rem_keys.data() + static_cast<size_t>(i) * 16u + 8u, &hi, 8u);
+        }
+        for (uint32_t i = 17900u; i < n_loc; ++i) {
+            const uint64_t lo = sync_core_splitmix64(0x33330000ULL + i);
+            const uint64_t hi = sync_core_splitmix64(0x44440000ULL + i);
+            std::memcpy(loc_keys.data() + static_cast<size_t>(i) * 16u, &lo, 8u);
+            std::memcpy(loc_keys.data() + static_cast<size_t>(i) * 16u + 8u, &hi, 8u);
+        }
+        for (uint32_t i = 17900u; i < n_rem; ++i) {
+            const uint64_t lo = sync_core_splitmix64(0x55550000ULL + i);
+            const uint64_t hi = sync_core_splitmix64(0x66660000ULL + i);
+            std::memcpy(rem_keys.data() + static_cast<size_t>(i) * 16u, &lo, 8u);
+            std::memcpy(rem_keys.data() + static_cast<size_t>(i) * 16u + 8u, &hi, 8u);
+        }
+
+        auto good_pool = [](void* /*ctx*/, uint32_t nt, ocelot_task_fn_t fn, void* tctx) {
+            for (uint32_t t = 0u; t < nt; ++t) fn(tctx, t, nt);
+        };
+        auto skip_last_pool = [](void* /*ctx*/, uint32_t nt, ocelot_task_fn_t fn, void* tctx) {
+            for (uint32_t t = 0u; t + 1u < nt; ++t) fn(tctx, t, nt);
+        };
+
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t *dec1 = nullptr, *dec8 = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da1.ptr, dws, &dec1) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da8.ptr, dws, &dec8) == OCELOT_OK);
+
+        CHECK(ocelot_sync_encoder_ingest_batch_mt(enc, rem_keys.data(), n_rem, 8u, good_pool, nullptr, esc.ptr, emt) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec1, loc_keys.data(), n_loc) == OCELOT_OK);
+
+        /* Bad pool callback must fail closed & poison session; fresh init recovers cleanly */
+        CHECK(ocelot_sync_decoder_ingest_local_batch_mt(dec8, loc_keys.data(), 10000u, 8u, skip_last_pool, nullptr, dsc.ptr, dmt) == OCELOT_BAD_STATE);
+        CHECK(ocelot_sync_decoder_init(&cfg, da8.ptr, dws, &dec8) == OCELOT_OK);
+        /* Intra-batch duplicate at index 5000 (chunk 1) must roll back cleanly */
+        std::vector<uint8_t> dup_batch(loc_keys.begin(), loc_keys.begin() + 6000u * 16u);
+        std::memcpy(dup_batch.data() + 5000u * 16u, dup_batch.data() + 17u * 16u, 16u);
+        CHECK(ocelot_sync_decoder_ingest_local_batch_mt(dec8, dup_batch.data(), 6000u, 8u, good_pool, nullptr, dsc.ptr, dmt) == OCELOT_DUPLICATE_KEY);
+
+        /* Valid two-batch incremental MT ingestion (10,000 + 8,000) + cross-batch duplicate rejection */
+        CHECK(ocelot_sync_decoder_ingest_local_batch_mt(dec8, loc_keys.data(), 10000u, 8u, good_pool, nullptr, dsc.ptr, dmt) == OCELOT_OK);
+        std::vector<uint8_t> cross_dup(loc_keys.begin() + 10000u * 16u, loc_keys.end());
+        std::memcpy(cross_dup.data() + 4500u * 16u, loc_keys.data() + 42u * 16u, 16u);
+        CHECK(ocelot_sync_decoder_ingest_local_batch_mt(dec8, cross_dup.data(), 8000u, 8u, good_pool, nullptr, dsc.ptr, dmt) == OCELOT_DUPLICATE_KEY);
+        CHECK(ocelot_sync_decoder_ingest_local_batch_mt(dec8, loc_keys.data() + 10000u * 16u, 8000u, 8u, good_pool, nullptr, dsc.ptr, dmt) == OCELOT_OK);
+
+        uint8_t fr[1408];
+        ocelot_status_t st1 = OCELOT_NEED_MORE, st8 = OCELOT_NEED_MORE;
+        for (uint32_t f = 0u; f < 64u && (st1 == OCELOT_NEED_MORE || st8 == OCELOT_NEED_MORE); ++f) {
+            size_t fl = 0u;
+            CHECK(ocelot_sync_encoder_emit_frame(enc, fr, sizeof(fr), &fl) == OCELOT_OK);
+            if (st1 == OCELOT_NEED_MORE) {
+                CHECK(ocelot_sync_decoder_ingest_frame(dec1, fr, fl) == OCELOT_OK);
+                st1 = ocelot_sync_decoder_decode(dec1, nullptr, 0u);
+            }
+            if (st8 == OCELOT_NEED_MORE) {
+                CHECK(ocelot_sync_decoder_ingest_frame(dec8, fr, fl) == OCELOT_OK);
+                st8 = ocelot_sync_decoder_decode_mt(dec8, nullptr, 0u, 8u, good_pool, nullptr, dsc.ptr, dmt);
+            }
+        }
+        CHECK(st1 == OCELOT_OK && st8 == OCELOT_OK);
+        size_t r1 = 0u, l1 = 0u, r8 = 0u, l8 = 0u;
+        CHECK(ocelot_sync_decoder_diff_counts(dec1, &r1, &l1) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_diff_counts(dec8, &r8, &l8) == OCELOT_OK);
+        CHECK(r1 == 150u && l1 == 100u && r8 == 150u && l8 == 100u);
+    }
+
     std::puts("PASS: test_sync_mt (1T==2T==4T==8T==merge_partial wire parity, 8T decode_mt, malformed pool & concurrent sessions)");
     return 0;
 }

@@ -393,6 +393,116 @@ static void test_mt_receiver_guard_and_large_parallel_directional() {
         std::sort(got_l.begin(), got_l.end());
         CHECK(got_r == want_rem && got_l == want_loc);
     }
+
+    /* Part C: Stateful (max_keys >= 16,384) 32-shard ArenaKeySet parallel MT ingestion, multi-batch & rollback */
+    {
+        const size_t n_common = 20000u, n_rem = 120u, n_loc = 140u;
+        std::vector<uint64_t> a_keys, b_keys, want_rem, want_loc;
+        a_keys.reserve(n_common + n_rem);
+        b_keys.reserve(n_common + n_loc);
+        for (size_t i = 0; i < n_common; ++i) {
+            const uint64_t k = next_u64(rng) ^ (0x9900000000000000ULL + i * 29ULL);
+            a_keys.push_back(k);
+            b_keys.push_back(k);
+        }
+        for (size_t i = 0; i < n_rem; ++i) {
+            const uint64_t k = 0xA100000000000000ULL + i * 47ULL;
+            a_keys.push_back(k);
+            want_rem.push_back(k);
+        }
+        for (size_t i = 0; i < n_loc; ++i) {
+            const uint64_t k = 0xB200000000000000ULL + i * 53ULL;
+            b_keys.push_back(k);
+            want_loc.push_back(k);
+        }
+        std::sort(want_rem.begin(), want_rem.end());
+        std::sort(want_loc.begin(), want_loc.end());
+
+        ocelot_stream_config_t cfg{};
+        CHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
+        cfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_FLAG_PINSKETCH_D32;
+        cfg.key_bytes = 8u;
+        cfg.max_keys = 24000u;
+        cfg.max_cells = 1024u;
+        cfg.max_diff = 1024u;
+        cfg.commitment_bytes = 32u;
+        cfg.session_id[4] = 0x71u;
+
+        size_t e_ws = 0u, d_ws = 0u, enc_mt_ws = 0u, dec_mt_ws = 0u, fb = 0u, wlen = 0u;
+        CHECK(ocelot_stream_encoder_workspace_bytes(&cfg, &e_ws) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_workspace_bytes(&cfg, &d_ws) == OCELOT_OK);
+        CHECK(ocelot_stream_encoder_mt_scratch_bytes(&cfg, 4u, &enc_mt_ws) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_mt_scratch_bytes(&cfg, 4u, &dec_mt_ws) == OCELOT_OK);
+        CHECK(ocelot_stream_frame_bytes_bound(static_cast<ocelot_stream_profile_t>(cfg.profile), cfg.flags, 0u, cfg.max_cells, &fb) == OCELOT_OK);
+
+        AlignedBuf ea(e_ws), da_ref(d_ws), da_mt(d_ws), enc_scr(enc_mt_ws), dec_scr(dec_mt_ws);
+        ocelot_stream_encoder_t* enc = nullptr;
+        ocelot_stream_decoder_t* dec_ref = nullptr;
+        ocelot_stream_decoder_t* dec_mt = nullptr;
+        CHECK(ocelot_stream_encoder_init(&cfg, ea.ptr, ea.cap, &enc) == OCELOT_OK);
+        CHECK(ocelot_stream_encoder_ingest_batch_mt(
+                  enc, a_keys.data(), a_keys.size(), 4u,
+                  real_thread_pool_cb, nullptr, enc_scr.ptr, enc_mt_ws) == OCELOT_OK);
+        for (uint32_t cw = 0u; cw < 4u; ++cw) {
+            ocelot::core_store_le64(cfg.remote_commitment + cw * 8u, enc->commit_acc[cw]);
+        }
+        CHECK(ocelot_stream_decoder_init(&cfg, da_ref.ptr, da_ref.cap, &dec_ref) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_init(&cfg, da_mt.ptr, da_mt.cap, &dec_mt) == OCELOT_OK);
+
+        CHECK(ocelot_stream_decoder_ingest_local_batch(dec_ref, b_keys.data(), b_keys.size()) == OCELOT_OK);
+
+        /* Bad worker callback & intra-batch duplicate in chunk 1 must roll back ArenaKeySet cleanly */
+        CHECK(ocelot_stream_decoder_ingest_local_batch_mt(
+                  dec_mt, b_keys.data(), b_keys.size(), 4u,
+                  bad_missing_worker_cb, nullptr, dec_scr.ptr, dec_mt_ws) == OCELOT_BAD_STATE);
+        CHECK(dec_mt->local_set.num_keys == 0u);
+
+        std::vector<uint64_t> dup_b(b_keys.begin(), b_keys.begin() + 18000u);
+        dup_b[5100] = dup_b[19];
+        CHECK(ocelot_stream_decoder_ingest_local_batch_mt(
+                  dec_mt, dup_b.data(), dup_b.size(), 4u,
+                  real_thread_pool_cb, nullptr, dec_scr.ptr, dec_mt_ws) == OCELOT_DUPLICATE_KEY);
+        CHECK(dec_mt->local_set.num_keys == 0u);
+
+        /* Valid two-batch stateful MT ingestion (17,000 + remainder) + cross-batch duplicate rollback */
+        PoolTrace trace{};
+        CHECK(ocelot_stream_decoder_ingest_local_batch_mt(
+                  dec_mt, b_keys.data(), 17000u, 4u,
+                  real_thread_pool_cb, &trace, dec_scr.ptr, dec_mt_ws) == OCELOT_OK);
+        CHECK(trace.pool_invocations.load() > 1u && dec_mt->local_set.num_keys == 17000u);
+
+        std::vector<uint64_t> tail_dup(b_keys.begin() + 17000u, b_keys.end());
+        tail_dup[2000] = b_keys[77];
+        CHECK(ocelot_stream_decoder_ingest_local_batch_mt(
+                  dec_mt, tail_dup.data(), tail_dup.size(), 4u,
+                  real_thread_pool_cb, nullptr, dec_scr.ptr, dec_mt_ws) == OCELOT_DUPLICATE_KEY);
+        CHECK(dec_mt->local_set.num_keys == 17000u);
+
+        CHECK(ocelot_stream_decoder_ingest_local_batch_mt(
+                  dec_mt, b_keys.data() + 17000u, b_keys.size() - 17000u, 4u,
+                  real_thread_pool_cb, nullptr, dec_scr.ptr, dec_mt_ws) == OCELOT_OK);
+        CHECK(dec_mt->local_set.num_keys == b_keys.size());
+
+        const size_t cell_bytes = static_cast<size_t>(cfg.max_cells) * dec_ref->spec.ram_cell_stride;
+        CHECK(dec_mt->diff_vtc_lo == dec_ref->diff_vtc_lo && dec_mt->diff_vtc_hi == dec_ref->diff_vtc_hi);
+        CHECK(std::memcmp(dec_mt->local_commit, dec_ref->local_commit, sizeof(dec_ref->local_commit)) == 0);
+        CHECK(std::memcmp(dec_mt->diff_cells, dec_ref->diff_cells, cell_bytes) == 0);
+
+        std::vector<uint8_t> wire(fb);
+        CHECK(ocelot_stream_encoder_emit_cells(enc, 0u, cfg.max_cells, wire.data(), wire.size(), &wlen) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_ingest_remote_frame(dec_mt, wire.data(), wlen) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_step_peel(dec_mt, UINT32_MAX) == OCELOT_OK);
+
+        size_t nr = 0u, nl = 0u;
+        CHECK(ocelot_stream_decoder_diff_counts(dec_mt, &nr, &nl) == OCELOT_OK);
+        CHECK(nr == n_rem && nl == n_loc);
+        std::vector<uint64_t> got_r(nr), got_l(nl);
+        CHECK(ocelot_stream_decoder_extract_diff(dec_mt, got_r.data(), nr, got_l.data(), nl) == OCELOT_OK);
+        std::sort(got_r.begin(), got_r.end());
+        std::sort(got_l.begin(), got_l.end());
+        CHECK(got_r == want_rem && got_l == want_loc);
+    }
 }
 
 static void test_peel_gate_128bit_and_newton_pinsketch_parity() {

@@ -44,6 +44,17 @@ struct SyncLocalKeyIndex {
 
     static constexpr size_t kMaxProbeLimit = 256u;
     static constexpr uint32_t kMaxResaltAttempts = 4u;
+    static constexpr size_t kShardedMaskMin = 16383u; /* cap >= 16,384 => 32 lock-free SipHash shards */
+
+    inline void shard_bounds(uint64_t h, size_t& out_base, size_t& out_mask) const noexcept {
+        if (cap_mask >= kShardedMaskMin) {
+            out_mask = cap_mask >> 5u;
+            out_base = static_cast<size_t>(h >> 59u) * (out_mask + 1u);
+        } else {
+            out_mask = cap_mask;
+            out_base = 0u;
+        }
+    }
 
     void init(uint8_t* occ_buf, uint8_t* key_buf, size_t cap_pow2, uint32_t kb, uint32_t mk,
               uint64_t sk0, uint64_t sk1) noexcept;
@@ -53,6 +64,15 @@ struct SyncLocalKeyIndex {
     bool resalt_and_reindex() noexcept;
     /* Transactional batch insert: returns OCELOT_OK, OCELOT_DUPLICATE_KEY (with 0 net table changes!), OCELOT_CAPACITY, or OCELOT_CORRUPT */
     ocelot_status_t insert_batch_transactional(const uint8_t* batch_keys, size_t count, size_t cur_total) noexcept;
+    ocelot_status_t insert_batch_transactional_mt(
+        const uint8_t* batch_keys,
+        size_t count,
+        size_t cur_total,
+        SyncParLaunchCtx& par_ctx,
+        uint32_t num_threads,
+        ocelot_thread_fn_t thread_fn,
+        void* pool_ctx,
+        void* staging_64k) noexcept;
 };
 
 /*
@@ -179,6 +199,7 @@ struct alignas(64) SyncDecoder {
     uint8_t                have_cached_locs;
     uint32_t               cached_loc_count;
     uint32_t               last_p2_try_r;
+    uint32_t               min_useful_p2_r;
     uint32_t               last_p1_fail_splits;
     uint32_t               last_p1_fail_hm;
 

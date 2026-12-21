@@ -86,7 +86,8 @@ struct SyncPlane2State {
     uint32_t          core_nullity;  /* c_total - core_rank (must be <= h_rows_rx <= 11) */
     uint8_t           synth_grp127;  /* 1 iff b_rows_rx >= 2175 (Group-127 root synthesized from b=1 ^ g=0..126) */
     uint8_t           underdetermined_lb;
-    uint8_t           pad[2];
+    uint8_t           inconsistent_rhs;
+    uint8_t           pad[1];
     OcelotSyncRhs256  grp127_root_rhs;
 
     uint32_t          grp_off[kSyncP2Groups + 1u];
@@ -95,6 +96,7 @@ struct SyncPlane2State {
     uint32_t          grp_nullity[kSyncP2Groups];
     int32_t           grp_hi_off[kSyncP2Groups];
     uint32_t          ng_hi_used_atomic;
+    uint32_t          rank_deficit;
 };
 
 } // namespace ocelot

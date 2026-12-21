@@ -191,26 +191,111 @@ static uint64_t poly_eval(const CorePoly48& p, uint64_t x) noexcept {
     return acc;
 }
 
-/* Deterministic 48-Frobenius trace basis polynomial splitter with 48-squaring complete-splitting pre-check (`0` failure subspace, `.su <= 4,096 B`) */
-OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint64_t* out_roots, uint32_t& out_cnt) noexcept {
-    out_cnt = 0u;
-    if (f_in.deg == 0) return true;
-    if (f_in.deg < 0 || f_in.deg > 24) return false;
+static bool solve_monic_quad48(uint64_t a, uint64_t b, uint64_t& r0_out, uint64_t& r1_out) noexcept {
+    a &= kSyncGf48Mask;
+    b &= kSyncGf48Mask;
+    if (a == 0ULL) return false;
+    const uint64_t inv_a = sync_core_gf48_inv(a);
+    const uint64_t ratio = sync_core_gf48_mul(b, sync_core_gf48_sqr(inv_a));
+    uint64_t z = 0ULL;
+    if (!sync_core_solve_quad_unit(ratio, z)) return false;
+    const uint64_t r0 = sync_core_gf48_mul(a, z);
+    r0_out = r0;
+    r1_out = r0 ^ a;
+    return r0_out != r1_out;
+}
 
-    CorePoly48 root_p = f_in;
-    poly_make_monic(root_p);
-    if (root_p.deg >= 3) {
-        /* Complete-splitting pre-check (O-9): P(X) splits into distinct linear factors in GF(2^48) iff X^(2^48) == X (mod P) */
-        CorePoly48 xpow{};
-        xpow.deg  = 1;
-        xpow.c[0] = 0ULL;
-        xpow.c[1] = 1ULL;
-        for (uint32_t j = 0u; j < 48u; ++j) {
-            xpow = poly_sqr_mod(xpow, root_p);
+static bool solve_cbrt48(uint64_t z, uint64_t& r_out) noexcept {
+    z &= kSyncGf48Mask;
+    if (z == 0ULL) { r_out = 0ULL; return true; }
+    const uint64_t base = core_pow_inv3modM(z);
+    const uint64_t b3   = sync_core_gf48_mul(sync_core_gf48_sqr(base), base);
+    if (b3 == z) { r_out = base; return true; }
+    if (sync_core_gf48_mul(b3, g_sync_tbl.omega) == z)  { r_out = sync_core_gf48_mul(base, g_sync_tbl.zeta9[1]); return true; }
+    if (sync_core_gf48_mul(b3, g_sync_tbl.omega2) == z) { r_out = sync_core_gf48_mul(base, g_sync_tbl.zeta9[2]); return true; }
+    return false;
+}
+
+/* Closed-form monic cubic X^3 + a X^2 + b X + c = 0 with 3 distinct roots in GF(2^48) (0 GCDs!) */
+OCELOT_NOINLINE static bool solve_monic_cubic48(
+    uint64_t a, uint64_t b, uint64_t c, uint64_t out3[3]) noexcept
+{
+    a &= kSyncGf48Mask; b &= kSyncGf48Mask; c &= kSyncGf48Mask;
+    const uint64_t p = sync_core_gf48_sqr(a) ^ b;
+    const uint64_t q = sync_core_gf48_mul(a, b) ^ c;
+    if (q == 0ULL) return false; /* in char 2, q == 0 implies Y_1 = 0 and Y_2 == Y_3 */
+
+    if (p == 0ULL) {
+        uint64_t r0 = 0ULL;
+        if (!solve_cbrt48(q, r0) || r0 == 0ULL) return false;
+        out3[0] = r0 ^ a;
+        out3[1] = sync_core_gf48_mul(r0, g_sync_tbl.omega)  ^ a;
+        out3[2] = sync_core_gf48_mul(r0, g_sync_tbl.omega2) ^ a;
+    } else {
+        const uint64_t p3    = sync_core_gf48_mul(sync_core_gf48_sqr(p), p);
+        const uint64_t q_inv = sync_core_gf48_inv(q);
+        const uint64_t rhs   = sync_core_gf48_mul(p3, sync_core_gf48_sqr(q_inv));
+        uint64_t w0 = 0ULL;
+        if (!sync_core_solve_quad_unit(rhs, w0)) return false;
+        const uint64_t z = sync_core_gf48_mul(q, w0);
+        uint64_t t0 = 0ULL;
+        if (!solve_cbrt48(z, t0) || t0 == 0ULL) return false;
+        const uint64_t pt = sync_core_gf48_mul(p, sync_core_gf48_inv(t0));
+        out3[0] = t0 ^ pt ^ a;
+        out3[1] = sync_core_gf48_mul(t0, g_sync_tbl.omega)  ^ sync_core_gf48_mul(pt, g_sync_tbl.omega2) ^ a;
+        out3[2] = sync_core_gf48_mul(t0, g_sync_tbl.omega2) ^ sync_core_gf48_mul(pt, g_sync_tbl.omega)  ^ a;
+    }
+    return (out3[0] != out3[1]) && (out3[0] != out3[2]) && (out3[1] != out3[2]);
+}
+
+/* Closed-form monic quartic X^4 + a X^3 + b X^2 + c X + d = 0 via cubic resolvent + Artin-Schreier quadratics (O-22, 0 GCDs!) */
+OCELOT_NOINLINE static bool solve_monic_quartic48(
+    uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t out4[4]) noexcept
+{
+    a &= kSyncGf48Mask; b &= kSyncGf48Mask; c &= kSyncGf48Mask; d &= kSyncGf48Mask;
+    const uint64_t rc1 = sync_core_gf48_mul(a, c);
+    const uint64_t rc0 = sync_core_gf48_mul(sync_core_gf48_sqr(a), d) ^ sync_core_gf48_sqr(c);
+    uint64_t gammas[3] = {0};
+    if (!solve_monic_cubic48(b, rc1, rc0, gammas)) return false;
+
+    /* At least two of the 3 distinct resolvent roots are nonzero! */
+    const uint64_t g = (gammas[0] != 0ULL) ? gammas[0] : gammas[1];
+    if (g == 0ULL) return false;
+
+    uint64_t u1 = 0ULL, u2 = 0ULL;
+    if (!solve_monic_quad48(g, d, u1, u2)) return false;
+
+    const uint64_t s1 = sync_core_gf48_mul(c ^ sync_core_gf48_mul(a, u1), sync_core_gf48_inv(g));
+    const uint64_t s2 = s1 ^ a;
+    if (sync_core_gf48_mul(s1, s2) != (b ^ g)) return false;
+
+    if (!solve_monic_quad48(s1, u1, out4[0], out4[1])) return false;
+    if (!solve_monic_quad48(s2, u2, out4[2], out4[3])) return false;
+    return (out4[0] != out4[2]) && (out4[0] != out4[3]) &&
+           (out4[1] != out4[2]) && (out4[1] != out4[3]);
+}
+
+/* Precomputed X^(2^j) mod root_p(X) Frobenius table splitter for 5 <= deg <= 24 (6,912 B packed table, .su <= 9,200 B!) */
+OCELOT_NOINLINE static bool factor_frobenius_table48(
+    const CorePoly48& root_p, uint64_t* out_roots, uint32_t& out_cnt) noexcept
+{
+    const int32_t L = root_p.deg;
+    uint8_t xpow_tbl[48][24][6];
+    memset(xpow_tbl, 0, sizeof(xpow_tbl));
+
+    CorePoly48 xpow{};
+    xpow.deg  = 1;
+    xpow.c[0] = 0ULL;
+    xpow.c[1] = 1ULL;
+    for (uint32_t j = 0u; j < 48u; ++j) {
+        for (int32_t k = 0; k <= xpow.deg && k < L; ++k) {
+            sync_core_store_le48(xpow_tbl[j][k], xpow.c[k]);
         }
-        if (xpow.deg != 1 || xpow.c[1] != 1ULL || xpow.c[0] != 0ULL) {
-            return false;
-        }
+        xpow = poly_sqr_mod(xpow, root_p);
+    }
+    /* Complete-splitting pre-check (O-9): X^(2^48) == X (mod root_p) */
+    if (xpow.deg != 1 || xpow.c[1] != 1ULL || xpow.c[0] != 0ULL) {
+        return false;
     }
 
     struct WorkItem {
@@ -231,43 +316,50 @@ OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint
             continue;
         }
         if (cur.deg == 2) {
-            if (cur.c[1] == 0ULL) return false; /* repeated root in char 2 */
-            const uint64_t inv1  = sync_core_gf48_inv(cur.c[1]);
-            const uint64_t ratio = sync_core_gf48_mul(cur.c[0], sync_core_gf48_sqr(inv1));
-            uint64_t z = 0ULL;
-            if (!sync_core_solve_quad_unit(ratio, z)) return false;
-            const uint64_t r0 = sync_core_gf48_mul(cur.c[1], z);
+            uint64_t r0 = 0ULL, r1 = 0ULL;
+            if (!solve_monic_quad48(cur.c[1], cur.c[0], r0, r1)) return false;
             out_roots[out_cnt++] = r0;
-            out_roots[out_cnt++] = r0 ^ cur.c[1];
+            out_roots[out_cnt++] = r1;
+            continue;
+        }
+        if (cur.deg == 3) {
+            uint64_t r3[3] = {0};
+            if (!solve_monic_cubic48(cur.c[2], cur.c[1], cur.c[0], r3)) return false;
+            out_roots[out_cnt++] = r3[0];
+            out_roots[out_cnt++] = r3[1];
+            out_roots[out_cnt++] = r3[2];
+            continue;
+        }
+        if (cur.deg == 4) {
+            uint64_t r4[4] = {0};
+            if (!solve_monic_quartic48(cur.c[3], cur.c[2], cur.c[1], cur.c[0], r4)) return false;
+            for (unsigned u = 0u; u < 4u; ++u) out_roots[out_cnt++] = r4[u];
             continue;
         }
 
-        /* Deterministic Frobenius trace basis Tr_{48}(T^b * X) = sum_{j=0}^{47} (T^b * X)^{2^j} mod cur(X):
-         * non-degeneracy of the GF(2^48) trace pairing guarantees at least one b in [0, 47] separates
-         * every pair of distinct roots in <= 48 steps with zero failure subspace! */
         bool split_ok = false;
         for (uint32_t b = item.next_b; b < 48u; ++b) {
-            const uint64_t alpha = uint64_t{1} << b;
-            CorePoly48 term{};
-            term.deg  = 1;
-            term.c[0] = 0ULL;
-            term.c[1] = alpha;
-            term = poly_mod(term, cur);
+            CorePoly48 tr_root{};
+            tr_root.deg = L - 1;
+            for (int32_t k = 0; k < L; ++k) tr_root.c[k] = 0ULL;
 
-            CorePoly48 tr = term;
-            for (uint32_t j = 1u; j < 48u; ++j) {
-                term = poly_sqr_mod(term, cur);
-                const int32_t mx = (tr.deg > term.deg) ? tr.deg : term.deg;
-                for (int32_t k = 0; k <= mx; ++k) {
-                    const uint64_t ca = (k <= tr.deg)   ? tr.c[k]   : 0ULL;
-                    const uint64_t cb = (k <= term.deg) ? term.c[k] : 0ULL;
-                    tr.c[k] = ca ^ cb;
+            uint64_t alpha_j = uint64_t{1} << b;
+            for (uint32_t j = 0u; j < 48u; ++j) {
+                if (alpha_j == 1ULL) {
+                    for (int32_t k = 0; k < L; ++k) {
+                        tr_root.c[k] ^= sync_core_load_le48(xpow_tbl[j][k]);
+                    }
+                } else {
+                    for (int32_t k = 0; k < L; ++k) {
+                        const uint64_t cjk = sync_core_load_le48(xpow_tbl[j][k]);
+                        if (cjk != 0ULL) tr_root.c[k] ^= sync_core_gf48_mul(alpha_j, cjk);
+                    }
                 }
-                tr.deg = mx;
-                poly_norm(tr);
+                alpha_j = sync_core_gf48_sqr(alpha_j);
             }
-
-            CorePoly48 g = poly_gcd(cur, tr);
+            poly_norm(tr_root);
+            CorePoly48 tr = (cur.deg < L) ? poly_mod(tr_root, cur) : tr_root;
+            CorePoly48 g  = poly_gcd(cur, tr);
             if (g.deg >= 1 && g.deg < cur.deg) {
                 CorePoly48 q = poly_div_exact(cur, g);
                 if (wlen + 2u > 8u) return false;
@@ -287,6 +379,41 @@ OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint
     return true;
 }
 
+/* Closed-form L <= 4 + deterministic precomputed-Frobenius splitter for 5 <= L <= 24 (O-9 + O-22) */
+OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint64_t* out_roots, uint32_t& out_cnt) noexcept {
+    out_cnt = 0u;
+    if (f_in.deg == 0) return true;
+    if (f_in.deg < 0 || f_in.deg > 24) return false;
+
+    CorePoly48 cur = f_in;
+    poly_make_monic(cur);
+    if (cur.deg == 1) {
+        out_roots[out_cnt++] = cur.c[0];
+        return true;
+    }
+    if (cur.deg == 2) {
+        uint64_t r0 = 0ULL, r1 = 0ULL;
+        if (!solve_monic_quad48(cur.c[1], cur.c[0], r0, r1)) return false;
+        out_roots[out_cnt++] = r0;
+        out_roots[out_cnt++] = r1;
+        return true;
+    }
+    if (cur.deg == 3) {
+        uint64_t r3[3] = {0};
+        if (!solve_monic_cubic48(cur.c[2], cur.c[1], cur.c[0], r3)) return false;
+        out_roots[out_cnt++] = r3[0];
+        out_roots[out_cnt++] = r3[1];
+        out_roots[out_cnt++] = r3[2];
+        return true;
+    }
+    if (cur.deg == 4) {
+        uint64_t r4[4] = {0};
+        if (!solve_monic_quartic48(cur.c[3], cur.c[2], cur.c[1], cur.c[0], r4)) return false;
+        for (unsigned u = 0u; u < 4u; ++u) out_roots[out_cnt++] = r4[u];
+        return true;
+    }
+    return factor_frobenius_table48(cur, out_roots, out_cnt);
+}
 } // namespace
 
 uint64_t sync_core_gf48_mul(uint64_t a, uint64_t b) noexcept {

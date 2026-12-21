@@ -3672,6 +3672,135 @@ ocelot_status_t ocelot_stream_decoder_extract_diff(
 namespace ocelot {
 
 static constexpr size_t kMinMtDecoderKeys = 131072u;
+static constexpr size_t kMinMtStatefulDecoderKeys = 8192u;
+static constexpr size_t kMtStatefulStageBytes     = 57344u; /* 56 KiB: hashes[4096] + placed[4096] + shard_id[4096] */
+
+struct MtStreamKsChunkCtx {
+    ArenaKeySet*   ks;
+    const uint8_t* src_keys;
+    uint32_t       base_idx;
+    uint32_t       chunk_cnt;
+    size_t         max_steps;
+    uint64_t*      hashes;        /* [4096] */
+    uint32_t*      placed_slots;  /* [4096] */
+    uint8_t*       shard_ids;     /* [4096] */
+    uint32_t       expected_nw;
+    uint32_t       bad_cb;
+    uint32_t       done[32];
+    uint32_t       err[32];       /* 0=ok, 1=dup, 2=probe_cap */
+    size_t         max_probe[32];
+};
+
+static void mt_stream_ks_hash_cb(void* raw, uint32_t tid, uint32_t tcount) noexcept {
+    MtStreamKsChunkCtx* const c = static_cast<MtStreamKsChunkCtx*>(raw);
+    if (!c || tcount != c->expected_nw || tid >= tcount) {
+        if (c) __atomic_store_n(&c->bad_cb, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (__atomic_exchange_n(&c->done[tid], 1u, __ATOMIC_ACQ_REL) != 0u) {
+        __atomic_store_n(&c->bad_cb, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint32_t beg = (c->chunk_cnt * tid) / tcount;
+    const uint32_t end = (c->chunk_cnt * (tid + 1u)) / tcount;
+    const uint32_t kb  = c->ks->key_bytes;
+    uint8_t* const kstore = c->ks->key_store + static_cast<size_t>(c->base_idx) * kb;
+    for (uint32_t i = beg; i < end; ++i) {
+        uint8_t* const dst = kstore + static_cast<size_t>(i) * kb;
+        memcpy(dst, c->src_keys + static_cast<size_t>(i) * kb, kb);
+        const uint64_t h  = c->ks->hash_of(dst);
+        c->hashes[i]      = h;
+        c->shard_ids[i]   = static_cast<uint8_t>(h >> 59u);
+        c->placed_slots[i]= UINT32_MAX;
+    }
+    __atomic_store_n(&c->done[tid], 2u, __ATOMIC_RELEASE);
+}
+
+static void mt_stream_ks_insert_cb(void* raw, uint32_t tid, uint32_t tcount) noexcept {
+    MtStreamKsChunkCtx* const c = static_cast<MtStreamKsChunkCtx*>(raw);
+    if (!c || tcount != c->expected_nw || tid >= tcount) {
+        if (c) __atomic_store_n(&c->bad_cb, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (__atomic_exchange_n(&c->done[tid], 1u, __ATOMIC_ACQ_REL) != 0u) {
+        __atomic_store_n(&c->bad_cb, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    c->err[tid]       = 0u;
+    c->max_probe[tid] = 0u;
+    const uint32_t s_beg = (32u * tid) / tcount;
+    const uint32_t s_end = (32u * (tid + 1u)) / tcount;
+    if (s_beg >= s_end) {
+        __atomic_store_n(&c->done[tid], 2u, __ATOMIC_RELEASE);
+        return;
+    }
+
+    ArenaKeySet& ks        = *c->ks;
+    const size_t smask     = ks.slot_mask >> 5u;
+    const size_t scap      = smask + 1u;
+    const size_t kb        = ks.key_bytes;
+    const size_t max_steps = c->max_steps;
+    const size_t prev_maxp = ks.max_probe_seen;
+    size_t local_maxp      = 0u;
+
+    for (uint32_t i = 0u; i < c->chunk_cnt; ++i) {
+        const uint32_t sh = c->shard_ids[i];
+        if (sh < s_beg || sh >= s_end) continue;
+
+        const uint32_t idx  = c->base_idx + i;
+        const uint8_t* kptr = ks.key_store + static_cast<size_t>(idx) * kb;
+        const size_t sbase  = static_cast<size_t>(sh) * scap;
+        size_t pos          = sbase | (static_cast<size_t>(c->hashes[i]) & smask);
+        bool placed         = false;
+        for (size_t probes = 0u;; ++probes) {
+            const int32_t v = ks.slots[pos];
+            if (v == -1) {
+                ks.slots[pos]       = static_cast<int32_t>(idx);
+                c->placed_slots[i]  = static_cast<uint32_t>(pos);
+                if (probes > local_maxp) local_maxp = probes;
+                placed = true;
+                break;
+            }
+            if (v >= 0) {
+                const uint8_t* cand = ks.key_store + static_cast<size_t>(v) * kb;
+                if (memcmp(cand, kptr, kb) == 0) {
+                    c->err[tid] = 1u;
+                    __atomic_store_n(&c->done[tid], 2u, __ATOMIC_RELEASE);
+                    return;
+                }
+            }
+            if (probes >= max_steps) {
+                break;
+            }
+            pos = sbase | ((pos + 1u) & smask);
+        }
+        if (!placed) {
+            /* Check beyond max_steps up to max(prev_maxp, local_maxp) for duplicates before requesting resalt! */
+            const size_t dmax = (prev_maxp > local_maxp) ? prev_maxp : local_maxp;
+            if (dmax > max_steps) {
+                size_t dpos = sbase | ((pos + 1u) & smask);
+                const size_t dlim = (dmax < smask) ? dmax : smask;
+                for (size_t probes = max_steps + 1u; probes <= dlim; ++probes) {
+                    const int32_t v = ks.slots[dpos];
+                    if (v == -1) break;
+                    if (v >= 0 && memcmp(ks.key_store + static_cast<size_t>(v) * kb, kptr, kb) == 0) {
+                        c->err[tid] = 1u;
+                        __atomic_store_n(&c->done[tid], 2u, __ATOMIC_RELEASE);
+                        return;
+                    }
+                    dpos = sbase | ((dpos + 1u) & smask);
+                }
+            }
+            c->err[tid] = 2u;
+            __atomic_store_n(&c->done[tid], 2u, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    c->max_probe[tid] = local_maxp;
+    __atomic_store_n(&c->done[tid], 2u, __ATOMIC_RELEASE);
+}
+
+
 
 struct MtDecIngestTaskCtx {
     ocelot_stream_decoder_t* dec;
@@ -3815,7 +3944,6 @@ ocelot_status_t ocelot_stream_decoder_mt_scratch_bytes(
     ocelot::ProfileSpec spec{};
     const ocelot_status_t st = ocelot::validate_session_config(config, &spec, nullptr);
     if (st != OCELOT_OK) return st;
-    if (config->max_keys != 0u) return OCELOT_INVALID_INPUT;
     if (num_threads == 1u) {
         *bytes_out = 0u;
         return OCELOT_OK;
@@ -3832,7 +3960,12 @@ ocelot_status_t ocelot_stream_decoder_mt_scratch_bytes(
     if (unit_bytes > 0u && aux_workers > (SIZE_MAX / unit_bytes)) {
         return OCELOT_INVALID_SIZE;
     }
-    *bytes_out = unit_bytes * aux_workers;
+    size_t total_sc = unit_bytes * aux_workers;
+    if (config->max_keys != 0u) {
+        if (total_sc > SIZE_MAX - ocelot::kMtStatefulStageBytes) return OCELOT_INVALID_SIZE;
+        total_sc += ocelot::kMtStatefulStageBytes;
+    }
+    *bytes_out = total_sc;
     return OCELOT_OK;
 }
 
@@ -3847,7 +3980,6 @@ ocelot_status_t ocelot_stream_decoder_ingest_local_batch_mt(
     size_t mt_scratch_bytes) {
     if (!decoder) return OCELOT_INVALID_INPUT;
     if (decoder->peel_started || decoder->reconciled) return OCELOT_BAD_STATE;
-    if (decoder->cfg.max_keys != 0u) return OCELOT_INVALID_INPUT;
     if (num_threads == 0u) return OCELOT_INVALID_SIZE;
     if (key_count == 0u) return OCELOT_OK;
     if (!keys) return OCELOT_INVALID_INPUT;
@@ -3886,6 +4018,9 @@ ocelot_status_t ocelot_stream_decoder_ingest_local_batch_mt(
         (void)sz_slicer.alloc(decoder->cfg.max_cells, decoder->spec.ram_cell_stride);
         (void)sz_slicer.alloc(64u, sizeof(ocelot::SlabCursor));
     }
+    if (decoder->cfg.max_keys != 0u) {
+        (void)sz_slicer.alloc(ocelot::kMtStatefulStageBytes, 1u);
+    }
     size_t used_scratch_bytes = 0u;
     if (!sz_slicer.finish_bytes(used_scratch_bytes)) return OCELOT_INVALID_SIZE;
     if (mt_scratch_bytes < used_scratch_bytes) return OCELOT_BUFFER_TOO_SMALL;
@@ -3894,7 +4029,11 @@ ocelot_status_t ocelot_stream_decoder_ingest_local_batch_mt(
         return OCELOT_INVALID_INPUT;
     }
 
-    if (key_count < ocelot::kMinMtDecoderKeys) {
+    const size_t min_mt_keys = (decoder->cfg.max_keys != 0u)
+                                   ? ocelot::kMinMtStatefulDecoderKeys
+                                   : ocelot::kMinMtDecoderKeys;
+    if (key_count < min_mt_keys ||
+        (decoder->cfg.max_keys != 0u && decoder->local_set.slot_mask < ocelot::ArenaKeySet::kShardedMaskMin)) {
         return ocelot_stream_decoder_ingest_local_batch(decoder, keys, key_count);
     }
 
@@ -3910,6 +4049,110 @@ ocelot_status_t ocelot_stream_decoder_ingest_local_batch_mt(
             slicer.alloc(64u, sizeof(ocelot::SlabCursor)));
         workers[w].completed = 0u;
         if (slicer.overflow) return OCELOT_BUFFER_TOO_SMALL;
+    }
+
+    const uint32_t saved_local_num = decoder->local_set.num_keys;
+    if (decoder->cfg.max_keys != 0u) {
+        if (key_count > decoder->cfg.max_keys - saved_local_num) {
+            return OCELOT_CAPACITY;
+        }
+        uint8_t* const stage_raw = static_cast<uint8_t*>(slicer.alloc(ocelot::kMtStatefulStageBytes, 1u));
+        if (slicer.overflow || !stage_raw) return OCELOT_BUFFER_TOO_SMALL;
+
+        if (decoder->local_set.tombstones > 0u) {
+            if (!decoder->local_set.reindex_retained()) return OCELOT_CORRUPT;
+        }
+
+        const uint32_t ks_nw = (eff_threads > 32u) ? 32u : eff_threads;
+        uint64_t* const st_hashes = reinterpret_cast<uint64_t*>(stage_raw);
+        uint32_t* const st_placed = reinterpret_cast<uint32_t*>(st_hashes + 4096u);
+        uint8_t* const  st_shards = reinterpret_cast<uint8_t*>(st_placed + 4096u);
+        const size_t saved_max_probe = decoder->local_set.max_probe_seen;
+
+        auto rollback_ks_all = [&]() noexcept -> bool {
+            decoder->local_set.num_keys = saved_local_num;
+            decoder->local_set.max_probe_seen = saved_max_probe;
+            if (saved_local_num == 0u) {
+                decoder->local_set.clear();
+                return true;
+            }
+            return decoder->local_set.reindex_retained();
+        };
+
+        size_t off = 0u;
+        while (off < key_count) {
+            const uint32_t take = (key_count - off > 4096u) ? 4096u : static_cast<uint32_t>(key_count - off);
+            ocelot::MtStreamKsChunkCtx kctx{};
+            kctx.ks           = &decoder->local_set;
+            kctx.src_keys     = ptr + off * kb;
+            kctx.base_idx     = saved_local_num + static_cast<uint32_t>(off);
+            kctx.chunk_cnt    = take;
+            kctx.max_steps    = decoder->local_set.effective_probe_limit();
+            kctx.hashes       = st_hashes;
+            kctx.placed_slots = st_placed;
+            kctx.shard_ids    = st_shards;
+            kctx.expected_nw  = ks_nw;
+
+            thread_fn(pool_ctx, ks_nw, ocelot::mt_stream_ks_hash_cb, &kctx);
+            bool cb_ok = (__atomic_load_n(&kctx.bad_cb, __ATOMIC_ACQUIRE) == 0u);
+            for (uint32_t w = 0u; w < ks_nw && cb_ok; ++w) {
+                if (__atomic_load_n(&kctx.done[w], __ATOMIC_ACQUIRE) != 2u) cb_ok = false;
+                kctx.done[w] = 0u;
+            }
+            if (!cb_ok) {
+                (void)rollback_ks_all();
+                return OCELOT_BAD_STATE;
+            }
+
+            thread_fn(pool_ctx, ks_nw, ocelot::mt_stream_ks_insert_cb, &kctx);
+            cb_ok = (__atomic_load_n(&kctx.bad_cb, __ATOMIC_ACQUIRE) == 0u);
+            for (uint32_t w = 0u; w < ks_nw && cb_ok; ++w) {
+                if (__atomic_load_n(&kctx.done[w], __ATOMIC_ACQUIRE) != 2u) cb_ok = false;
+            }
+            if (!cb_ok) {
+                (void)rollback_ks_all();
+                return OCELOT_BAD_STATE;
+            }
+
+            bool saw_dup = false, saw_probe_cap = false;
+            size_t chunk_maxp = decoder->local_set.max_probe_seen;
+            for (uint32_t w = 0u; w < ks_nw; ++w) {
+                if (kctx.err[w] == 1u) saw_dup = true;
+                else if (kctx.err[w] == 2u) saw_probe_cap = true;
+                if (kctx.max_probe[w] > chunk_maxp) chunk_maxp = kctx.max_probe[w];
+            }
+            if (saw_dup) {
+                if (off == 0u) {
+                    for (uint32_t i = 0u; i < take; ++i) {
+                        if (st_placed[i] != UINT32_MAX) decoder->local_set.slots[st_placed[i]] = -1;
+                    }
+                    decoder->local_set.num_keys = saved_local_num;
+                    decoder->local_set.max_probe_seen = saved_max_probe;
+                } else {
+                    if (!rollback_ks_all()) return OCELOT_CORRUPT;
+                }
+                return OCELOT_DUPLICATE_KEY;
+            }
+            if (saw_probe_cap) {
+                for (uint32_t i = 0u; i < take; ++i) {
+                    if (st_placed[i] != UINT32_MAX) decoder->local_set.slots[st_placed[i]] = -1;
+                }
+                decoder->local_set.num_keys = kctx.base_idx;
+                for (uint32_t i = 0u; i < take; ++i) {
+                    const ocelot_status_t ist = decoder->local_set.insert(ptr + (off + i) * kb);
+                    if (ist != OCELOT_OK) {
+                        const bool rok = rollback_ks_all();
+                        if (!rok && ist != OCELOT_CAPACITY) return OCELOT_CORRUPT;
+                        return ist;
+                    }
+                }
+            } else {
+                decoder->local_set.num_keys = kctx.base_idx + take;
+                decoder->local_set.max_probe_seen = chunk_maxp;
+            }
+            off += take;
+        }
+        ptr = decoder->local_set.key_store + static_cast<size_t>(saved_local_num) * kb;
     }
 
     ocelot::MtDecIngestTaskCtx task{decoder, ptr, key_count, workers, eff_threads, 0u, 0u, 0u, 0u};
@@ -3946,6 +4189,11 @@ ocelot_status_t ocelot_stream_decoder_ingest_local_batch_mt(
             if (decoder->cfg.commitment_bytes == 32u) {
                 ocelot::ocelot_commitment_accum_batch(w0_ptr, task.worker0_cnt, kb, -1, decoder->local_commit);
             }
+        }
+        if (decoder->cfg.max_keys != 0u) {
+            decoder->local_set.num_keys = saved_local_num;
+            if (saved_local_num == 0u) decoder->local_set.clear();
+            else (void)decoder->local_set.reindex_retained();
         }
         return OCELOT_BAD_STATE;
     }
