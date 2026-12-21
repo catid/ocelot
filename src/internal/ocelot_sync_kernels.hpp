@@ -162,7 +162,7 @@ struct alignas(64) OcelotSyncKernelScratch {
     uint64_t*              orig_w0;          /* >= max(max_loc_rows, max_core_rows) + 16 */
     uint64_t*              cur_w0;           /* >= max(max_loc_rows, max_core_rows) + 16 */
     uint64_t*              row_aux64;        /* >= max_loc_rows * 4 words (reused as uint16_t row_zmask in core backsub) */
-    uint16_t*              nz_r;             /* nz_r[3072] entries (6 KiB) */
+    uint16_t*              nz_r;             /* Stage-2A: ws.nz_r[3072] (6 KiB); Stage-2B: p2.core_nz_r[C] (<= 6,144) */
     void*                  par_owner = nullptr;        /* optional SyncDecoder* for Stage-2B parallel trailing slab sweeps */
     OcelotSyncParSlabRunFn par_run_slabs = nullptr;    /* nullptr in 1T / Stage-2A local */
     uint32_t               par_max_workers = 0u;       /* 0/1 = serial; 2..4 = parallel trailing slabs */

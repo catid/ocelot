@@ -51,21 +51,21 @@ This chapter catalogs all **`34` machine-checked Lean 4 theorems** (`31` primary
 
 ## 4.2 Per-TU ISA Isolation & `15`-Slot `OcelotKernelTable`
 
-Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` constructors, `0` hot-path heap allocations, `0` floating-point instructions, exact `61` C99 exports: `4` common + `35` `ocelot_stream_*` + `22` `ocelot_sync_*`) populating `OcelotKernelTable` (`sizeof == 136` on LP64: `isa_id` at offset `0`, `isa_name` pointer at offset `8`, and `15` function pointers at offsets `16..128`):
+Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` constructors, `0` hot-path heap allocations, `0` floating-point instructions, exact `50` `OCELOT_1.0` C99 exports: `4` common + `27` `ocelot_stream_*` + `19` `ocelot_sync_*`) populating `OcelotKernelTable` (`sizeof == 136` on LP64: `isa_id` at offset `0`, `isa_name` pointer at offset `8`, and `15` function pointers at offsets `16..128`):
 - **Slots `1..9` (`16..80`, `ocelot_stream_*`):** `prf_eval_batch`, `splitmix64_step_batch`, `gf64_mul_batch`, `gf64_cube_batch`, `gf64_artin_schreier_batch`, `gf64_pinsketch_accum_d32`, `gf64_mul_scalar_xor_batch`, `cells_combine_homomorphic`, `ingest_q24_stream`.
 - **Slots `10..15` (`88..128`, `ocelot_sync_*`):** `sync_ingest_tile`, `sync_locator_batch`, `sync_bch3_batch`, `sync_binary_factor`, `sync_binary_backsub`, `sync_recover_tile`.
-- **Pure-SSSE3 Split (`ocelot_sync_ssse3.cpp`):** Because `ocelot_kernels_ssse3.cpp` requires `-mssse3 -mpclmul` for stream `GF(2^64)` kernels while `ocelot_sync_*` supports pure `SSSE3` CPUs lacking `PCLMULQDQ` / `AES-NI`, `ocelot_get_sync_kernels_ssse3_pure()` compiles in a separate `-mssse3 -mno-pclmul -mno-aes` TU that delegates stream slots `1..9` to scalar fallbacks and populates sync slots `10..15` with `16`-entry `PSHUFB` nibble-table kernels.
+- **Pure-SSSE3 Split (`ocelot_sync_ssse3.cpp`):** Because `ocelot_kernels_ssse3.cpp` requires `-mssse3 -mpclmul` for stream `GF(2^64)` kernels while `ocelot_sync_*` supports pure `SSSE3` CPUs lacking `PCLMULQDQ` / `AES-NI`, `ocelot_get_sync_kernels_ssse3_pure()` compiles in a separate `-mssse3 -mno-pclmul -mno-aes` TU that delegates stream slots `1..9` to scalar fallbacks and populates sync slots `10..15` with 8-lane Karatsuba `clmul8` / `PSHUFB` nibble-table kernels (selected only when `PCLMULQDQ` is absent; when `PCLMULQDQ` is present, `OCELOT_ISA_SSSE3` uses `kSsse3Kernels`).
 
 | `ocelot_isa_t` Enum | Architecture & Required CPU Features | Key SIMD Primitives (`stream` + `sync`) |
 | :--- | :--- | :--- |
 | `OCELOT_ISA_SCALAR` | Portable baseline C++20 (`0` SIMD opcodes) | `Q24*Q15`, `.rodata` byte/nibble LUTs, 64-bit word M4RI |
-| `OCELOT_ISA_SSSE3` | x86-64 `SSSE3` (`+PCLMUL` gated for stream; pure `SSSE3` for sync) | `PSHUFB` split-nibble `GF(256)` / `GF(2^48)` / `clmul4x4`, `16 B` M4RI |
-| `OCELOT_ISA_AVX2` | x86-64 `AVX2 + PCLMUL + AES-NI + BMI1/2 + LZCNT + POPCNT` (`XCR0` `0x06`) | `VAESENC` Feistel/MMO, `VPCLMULQDQ` `0x1B`/`0x2D`, `32 B` `VPSHUFB` + M4RI |
-| `OCELOT_ISA_AVX2_GFNI` | x86-64 `AVX2 + GFNI + VAES + VPCLMULQDQ` | Multi-lane `VAESENC`, `VGF2P8AFFINEQB` Frobenius/AS/`bitrev48`, `VGF2P8MULB` |
+| `OCELOT_ISA_SSSE3` | x86-64 `SSSE3` (`+PCLMUL` `kSsse3Kernels` when present; pure `SSSE3` fallback when absent) | `PCLMULQDQ` or 8-lane Karatsuba `clmul8`, `PSHUFB` split-nibble `GF(256)` / `GF(2^48)`, `16 B` M4RI |
+| `OCELOT_ISA_AVX2` | x86-64 `AVX2 + PCLMUL + AES-NI + BMI1/2 + LZCNT + POPCNT` (`XCR0` `0x06`) | 4-way interleaved `AES-NI` Feistel/MMO, `PCLMULQDQ` `0x1B`/`0x2D`, `32 B` `VPSHUFB` + `6`-bit Gray M4RI |
+| `OCELOT_ISA_AVX2_GFNI` | x86-64 `AVX2 + GFNI + VAES + VPCLMULQDQ` | 256-bit `VAESENC`, `VGF2P8AFFINEQB` (`bitrev48`/Frobenius/AS), `VGF2P8MULB` `11`-row `GF(256)` dense MAC, `6`-bit Gray M4RI |
 | `OCELOT_ISA_AVX512` | x86-64 `AVX-512F/BW/VL/DQ + VPCLMULQDQ + AES-NI` (`XCR0` `0xE6`) | `VPEXPANDQ`, 512-bit `VPCLMULQDQ`, `VPTERNLOGQ` 3-way XOR M4RI |
-| `OCELOT_ISA_AVX512_GFNI_VAES` | x86-64 `AVX-512 + GFNI + VAES + VPCLMULQDQ` | 512-bit `VAESENC`, 64-byte `VGF2P8AFFINEQB` & `VGF2P8MULB`, `64 B` M4RI |
+| `OCELOT_ISA_AVX512_GFNI_VAES` | x86-64 `AVX-512 + GFNI + VAES + VPCLMULQDQ` | 512-bit `VAESENC` (`8/16/32 B` keys), `VGF2P8AFFINEQB` (`bitrev48`/Frobenius/AS) & `VGF2P8MULB` dense11 MAC, `64 B` `6`-bit Gray M4RI |
 | `OCELOT_ISA_NEON_V80` | Baseline `ARMv8.0-A` `ASIMD` (`+simd+nocrypto`, `-mno-outline-atomics`) | `vmull_p8` 8-bit poly mul + `vtbl1q_u8` nibble tables (`0` Crypto/EOR3/SVE) |
-| `OCELOT_ISA_NEON_PMULL` | `ARMv8-A` `NEON + PMULL64 + AES` (runtime `HWCAP_PMULL` & `HWCAP_AES`) | `vaeseq_u8`/`vaesmcq_u8` Feistel/MMO, `vmull_p64` `0x1B`/`0x2D` carryless mul |
+| `OCELOT_ISA_NEON_PMULL` | `ARMv8-A` `NEON + PMULL64 + AES` (runtime `HWCAP_PMULL` & `HWCAP_AES`) | 4-way interleaved `vaeseq_u8`/`vaesmcq_u8` Feistel/MMO, `vmull_p64` `0x1B`/`0x2D` carryless mul |
 | `OCELOT_ISA_WASM_SIMD128` | WebAssembly `simd128` (`-msimd128`, decoupled from baseline `dispatch.o`) | `i8x16.swizzle` split-nibble `GF(256)`, `clmul4x4`, `16 B` M4RI |
 
 ---
@@ -74,18 +74,18 @@ Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rt
 
 All multibyte wire integers are **little-endian**:
 
-1. **Streaming Anchor (`OCL1`, `0x314C434F`, `48 B` header) & Continuation (`OCLC`, `0x434C434F`, `16 B` header):**
-   - **Anchor (`ocelot_stream_wire_header_t`, `48 B`):** `0..3` `magic` (`"OCL1"`), `4` `version_major=1`, `5` `version_minor=0`, `6` `profile`, `7` `flags`, `8..11` `cell_start` (`0`), `12..15` `cell_count`, `16..31` `session_id[16]`, `32..47` `vtc_sum128[16]`, followed by optional `256 B` `PinSketch` (`OCELOT_STREAM_FLAG_PINSKETCH_D32`), optional `global_s3` (`0/8/16/32 B`), and `cell_count * wb` packed cells (`0` trailing bytes).
-   - **Continuation (`ocelot_stream_wire_cont_header_t`, `16 B`, `include/ocelot.h:199–206`):**
+1. **Streaming Anchor (`OCL1`, `0x314C434F`, `48 B` header) & Continuation (`OCLC`, `0x434C434F`, `20 B` header):**
+   - **Anchor (`ocelot_stream_wire_header_t`, `48 B`):** `0..3` `magic` (`"OCL1"`), `4` `version_major=1`, `5` `version_minor=0`, `6` `profile`, `7` `flags`, `8..11` `cell_start` (`0`), `12..15` `cell_count`, `16..31` `session_id[16]`, `32..47` `vtc_sum128[16]`, followed by optional `256 B` `PinSketch` (`OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32`), optional `global_s3` (`0/8/16/32 B`), and `cell_count * wb` packed cells (`0` trailing bytes).
+   - **Continuation (`ocelot_stream_wire_cont_header_t`, `20 B`, `include/ocelot.h:290–298`):**
 
 | Offset | Bytes | Field | Wire Meaning |
 | ---: | ---: | :--- | :--- |
 | `0` | `4` | `magic` | `0x434C434F` (`"OCLC"` LE) |
-| `4` | `1` | `profile` | Serialized `ocelot_stream_profile_t` |
-| `5` | `1` | `flags` | Serialized `OCELOT_STREAM_FLAG_*` low byte |
+| `4` | `1` | `profile` | Serialized stream wire profile byte (`0x01..0x22`) |
+| `5` | `1` | `flags` | Serialized `OCELOT_STREAM_WIRE_FLAG_*` byte |
 | `6` | `2` | `cell_count` | `1..65535` coded cells in this continuation frame (`uint16_t` LE) |
-| `8` | `4` | `session_tag32` | Low `32` bits of `session_id` (`uint32_t` LE) |
-| `12` | `4` | `cell_start` | First coded-cell index in `[1, OCELOT_MAX_CELL]` (`uint32_t` LE) |
+| `8` | `4` | `cell_start` | First coded-cell index in `[1, OCELOT_MAX_CELL]` (`uint32_t` LE) |
+| `12` | `8` | `session_tag[8]` | Low `64` bits of `session_id` (raw byte prefix `session_id[0..7]`) |
 
 2. **One-Way Rateless Sync (`OCSY`, `0x5953434F`, `16 B` header, `mtu_bytes` in `[96, 8192]`, default `1408 B`):**
 
@@ -95,9 +95,9 @@ All multibyte wire integers are **little-endian**:
 | `4` | `1` | `version_major` | `1` |
 | `5` | `1` | `version_minor` | `0` |
 | `6` | `1` | `key_bytes` | Key width $`K \in \{8, 16, 32\}`$ |
-| `7` | `1` | `flags` | Bit `0`: `OCELOT_SYNC_WIRE_STATELESS` (`0x01`); Bit `1`: `OCELOT_SYNC_WIRE_G24` (`0x02`); Bits `2..7` must be `0` |
-| `8` | `4` | `session_tag32` | HKDF-SHA-256 session discriminator derived from `session_id` + `channel_exporter` |
-| `12` | `2` | `frame_seq` | Monotone frame index `0, 1, ..., 65535` |
+| `7` | `1` | `flags` | Bit `0`: `OCELOT_SYNC_WIRE_STATELESS` (`0x01`); Bit `1`: `OCELOT_SYNC_WIRE_G24` (`0x02`); Bits `2..7`: sender canonical `D` tier `0..59` (`60..63` reserved) |
+| `8` | `4` | `session_tag32` | `max_diff`-free HKDF-SHA-256 session discriminator (`PRK = HKDF-Extract(session_id, exporter_32 \| 0^32)`, `info = "OCSY" \|\| 1 \|\| 0 \|\| mode_flags \|\| key_bytes \|\| exporter_bytes`) |
+| `12` | `2` | `frame_seq` | Ordered contiguous-prefix frame index `0, 1, ..., 65535` |
 | `14` | `2` | `bit_len` | Exact bit count of packed bitstream payload in this frame |
 | `16` | `16` *(Frame 0 only)* | `dual_vtc128` | `vtc0` (`8 B` LE) + `vtc1` (`8 B` LE) odd-forced `DualVtc128` sender checksum |
 | `32` *(Frame 0)* / `16` *(Frame > 0)* | `ceil(bit_len / 8)` | `bitstream[]` | Interleaved Plane-1 head/Haar-split bits and Plane-2 dense/Haar-row bits (zero-padded final byte) |

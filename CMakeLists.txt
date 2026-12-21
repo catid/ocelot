@@ -5,7 +5,7 @@ project(ocelot
     LANGUAGES C CXX
 )
 
-option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 61-export OCELOT_1.0 version script" ON)
+option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 50-export OCELOT_1.0 version script" ON)
 option(OCELOT_BUILD_TESTS "Build C99 ABI & C++20 unit/differential test suite" ON)
 option(OCELOT_BUILD_SYNC_SHOOTOUT "Build algebraic sync benchmark harness" OFF)
 option(OCELOT_BUILD_BENCH "Build native OCELOT01 JSONL benchmark adapter (requires OpenSSL libcrypto)" OFF)
@@ -185,7 +185,7 @@ elseif(OCELOT_NEEDS_POSIX_THREADS)
     target_link_libraries(ocelot PUBLIC Threads::Threads)
 endif()
 
-# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with unified 61-export OCELOT_1.0 map)
+# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with unified 50-export OCELOT_1.0 map)
 if(OCELOT_BUILD_SHARED)
     add_library(ocelot_shared SHARED ${OCELOT_OBJ_TARGETS})
     add_library(ocelot::ocelot_shared ALIAS ocelot_shared)

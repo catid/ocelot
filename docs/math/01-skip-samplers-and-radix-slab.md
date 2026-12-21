@@ -8,7 +8,7 @@
 
 In rateless set reconciliation ([Yang–Gilad–Alizadeh 2024](04-lean4-theorems-isa-and-references.md#ref-yang24)) — extending fixed-capacity Invertible Bloom Lookup Tables ([Eppstein–Goodrich–Uyeda–Varghese 2011](04-lean4-theorems-isa-and-references.md#ref-eguv11)) without the multi-round ordering assumptions of Range-Based Set Reconciliation ([Meyer 2022](04-lean4-theorems-isa-and-references.md#ref-rbsr22)) — an encoder emits coded cells $`c = 0, 1, 2, \dots`$ without knowing the symmetric difference cardinality $`d = \lvert A \bigtriangleup B \rvert`$ in advance. To remain scale-free across orders of magnitude in $`d`$, item $`x`$ maps into cell $`k`$ with marginal hit probability decaying as $`\rho(k) = \Theta(1 / k)`$.
 
-Let $`F : \mathbb{N} \to \mathbb{N}_{\gt 0}`$ be any strictly increasing cumulative denominator sequence ($`0 \lt F(0) \lt F(1) \lt \dots`$). Define the ideal marginal hit probability at cell $`k \ge 1`$ as:
+Let $`F : \mathbb{N} \to \mathbb{N}_{\gt 0}`$ be any strictly increasing cumulative denominator sequence ($`0 \lt F(0) \lt F(1) \lt \dots`$ with $`\lim_{k \to \infty} F(k) = \infty`$, e.g., polynomial growth $`F(k) = \Theta((k + c)^\beta)`$). Under the ideal independent conditional-hazard model where, conditional on no hit in $`(i, k)`$, an item hits cell $`k \ge 1`$ with hazard
 
 ```math
 \rho(k) = 1 - \frac{F(k-1)}{F(k)} = \frac{F(k) - F(k-1)}{F(k)}, \qquad \rho(0) = 1.
@@ -27,13 +27,13 @@ Let $`F : \mathbb{N} \to \mathbb{N}_{\gt 0}`$ be any strictly increasing cumulat
 \mathrm{cell}[0].\mathrm{keyXor} = \bigoplus_{x \in A \bigtriangleup B} \tilde{x}_0 = S_1(\Delta), \qquad \mathrm{cell}[0].\mathrm{count} \equiv \lvert A \rvert - \lvert B \rvert.
 ```
 
-**Inverse-Transform Sampling Without Loops.** Drawing a uniform deviate $`U \in (0, 1)`$ (`0 < U < 1`) and selecting the unique integer $`j \ge i + 1`$ satisfying:
+**Inverse-Transform Sampling Without Loops.** Drawing a continuous uniform deviate $`U \in (0, 1)`$ and selecting the unique integer $`j \ge i + 1`$ satisfying:
 
 ```math
 \frac{F(i)}{F(j)} \le U \lt \frac{F(i)}{F(j - 1)} \quad \Longleftrightarrow \quad F(j - 1) \lt \frac{F(i)}{U} \le F(j)
 ```
 
-jumps directly to the next hit cell in $`O(1)`$ work per emitted hit — an average of $`O(\log m)`$ hits per item across a prefix of $`m`$ cells. In the finite 32-bit cell domain, every cursor terminates at the exhaustion sentinel `OCELOT_CELL_END = 0xFFFFFFFF` once a jump exceeds `OCELOT_MAX_CELL = 0xFFFFFFFE`.
+jumps directly to the next hit cell in $`O(1)`$ work per emitted hit. In Ocelot's discrete 64-bit integer realization with $`u \in \{1, \dots, 2^{64} - 1\}`$ (`U = u / 2^{64}`), the exact discrete survival threshold at cell $`j`$ is $`\lceil 2^{64} F(i) / F(j) \rceil / 2^{64}`$ (within $`\lt 2^{-64}`$ of the continuous ratio for `HARMONIC`), while the `Q24*Q15` schedules additionally quantize $`U^{-1/\beta}`$ onto the `16,384`-bucket `(e, m)` lookup grid and round `step >= 1` via integer floor — an average of $`O(\log m)`$ hits per item across a prefix of $`m`$ cells. In the finite 32-bit cell domain, every cursor terminates at the exhaustion sentinel `OCELOT_CELL_END = 0xFFFFFFFF` once a jump exceeds `OCELOT_MAX_CELL = 0xFFFFFFFE`.
 
 ---
 
@@ -63,10 +63,10 @@ Floating-point `pow()` / `sqrt()` / `fma()` calls can diverge by 1 ULP across li
 
 | Schedule ID & Wire Flag | Target Profile | Approximate Power Law | Exact Wire-Pinned Integer Mechanism |
 | :--- | :--- | :--- | :--- |
-| `kSchedBeta150` (`OCELOT_STREAM_SCHED_AUTO` for `PAIR3`) | All `PAIR3` profiles | $`\beta = 1.50`$, $`c = 1.0`$ ($`2c = 2`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta150Est`, `kSchedM_Beta150Est`) |
-| `kSchedBeta120` (`OCELOT_STREAM_SCHED_BETA_120`) | Asymptotic `PAIR3` | $`\beta = 1.20`$, $`c = 1.0`$ ($`2c = 2`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta120`, `kSchedM_Beta120`) |
-| `kSchedBeta162` (`OCELOT_STREAM_SCHED_AUTO` for `SINGLETON` / `OCELOT_STREAM_SCHED_BETA_162`) | All `SINGLETON` profiles | $`\beta = 1.62`$, $`c = 1.5`$ ($`2c = 3`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta162`, `kSchedM_Beta162`) |
-| `kSchedHarmonic` (`OCELOT_STREAM_SCHED_HARMONIC`) | Classical Yang compatibility | $`\beta = 2.00`$ ($`\rho(k) = 2/(k+2)`$) | Exact 128-bit division + `isqrt64` bracket on $`F(k) = (k+1)(k+2)`$ |
+| `kSchedBeta150` (`OCELOT_SCHED_AUTO` for `PAIR3`) | All `PAIR3` profiles | $`\beta = 1.50`$, $`c = 1.0`$ ($`2c = 2`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta150Est`, `kSchedM_Beta150Est`) |
+| `kSchedBeta120` (`OCELOT_SCHED_BETA_120`) | Asymptotic `PAIR3` | $`\beta = 1.20`$, $`c = 1.0`$ ($`2c = 2`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta120`, `kSchedM_Beta120`) |
+| `kSchedBeta162` (`OCELOT_SCHED_AUTO` for `SINGLETON` / `OCELOT_SCHED_BETA_162`) | All `SINGLETON` profiles | $`\beta = 1.62`$, $`c = 1.5`$ ($`2c = 3`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta162`, `kSchedM_Beta162`) |
+| `kSchedHarmonic` (`OCELOT_SCHED_HARMONIC`) | Classical Yang compatibility | $`\beta = 2.00`$ ($`\rho(k) = 2/(k+2)`$) | Exact 128-bit division + `isqrt64` bracket on $`F(k) = (k+1)(k+2)`$ |
 
 ### Empirical Schedule Selection (`PAIR3` vs `SINGLETON`)
 
@@ -102,7 +102,7 @@ Two distinct guards enforce exact 32-bit bounds: `(p_hi >> 25) != 0` traps produ
 
 ### Exact `HARMONIC` ($`\beta = 2.00`$) & `isqrt64` Bracket
 
-For `OCELOT_STREAM_SCHED_HARMONIC`, $`F(k) = (k+1)(k+2)`$ satisfies Yang's exact survival ratio $`F(i)/F(i+s) = (i+1)(i+2)/((i+s+1)(i+s+2))`$ (Lean `sampler_nonhit_telescopes`). Setting $`W = u`$, $`N = 2^{64} F(i) - 1`$, and $`q = \lfloor N / W \rfloor`$ (`div128_by_64(F(i) - 1, UINT64_MAX, u)`), Ocelot enforces the exact upper bracket $`q \lt F_{\max} = F(2^{32} - 2) = (2^{32} - 1) 2^{32} = \mathtt{0xFFFFFFFF00000000}`$ (`src/core/ocelot_sampler.hpp:155-159`, returning `OCELOT_CELL_END` whenever $`u \lt F(i)`$ or $`q \ge F_{\max}`$), then solves $`j(j+1) \le q \lt (j+1)(j+2)`$ via $`s = \lfloor \sqrt{q} \rfloor`$ (`isqrt64`) and one test $`s(s+1) \le q`$.
+For `OCELOT_SCHED_HARMONIC`, $`F(k) = (k+1)(k+2)`$ satisfies Yang's exact survival ratio $`F(i)/F(i+s) = (i+1)(i+2)/((i+s+1)(i+s+2))`$ (Lean `sampler_nonhit_telescopes`). Setting $`W = u`$, $`N = 2^{64} F(i) - 1`$, and $`q = \lfloor N / W \rfloor`$ (`div128_by_64(F(i) - 1, UINT64_MAX, u)`), Ocelot enforces the exact upper bracket $`q \lt F_{\max} = F(2^{32} - 2) = (2^{32} - 1) 2^{32} = \mathtt{0xFFFFFFFF00000000}`$ (`src/core/ocelot_sampler.hpp:155-159`, returning `OCELOT_CELL_END` whenever $`u \lt F(i)`$ or $`q \ge F_{\max}`$), then solves $`j(j+1) \le q \lt (j+1)(j+2)`$ via $`s = \lfloor \sqrt{q} \rfloor`$ (`isqrt64`) and one test $`s(s+1) \le q`$.
 
 **Theorem 1.2 (Harmonic Bracket Monotonicity & No-Overflow Preconditions; Lean `sampler_isqrt_step_monotone`, `sampler_step_no_overflow`).**
 *Let $`F(k) = (k+1)(k+2)`$, $`0 \le i \le 2^{32} - 2`$, $`W = u \in [F(i), 2^{64} - 1]`$, $`N = 2^{64} F(i) - 1`$, and $`F_{\max} = (2^{32} - 1) 2^{32} = \mathtt{0xFFFFFFFF00000000}`$. Whenever the non-exhausted condition $`q = \lfloor N / W \rfloor \lt F_{\max}`$ holds (equivalently $`N \lt W F_{\max}`$), there is a unique integer $`j`$ satisfying the bracket:*
