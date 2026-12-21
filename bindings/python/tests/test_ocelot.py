@@ -4023,7 +4023,222 @@ def test_sync_mt_zero_alloc_reset_interruption_and_fork_isolation() -> None:
 
 
 
+def _run_r5_reset_conversion_deadlock_cases() -> None:
+    """R4-S2A-P1-01 / R5-S2A-P2-01: Subprocess-isolated deadlock regression suite for explicit
+    reset(cfg) configuration conversion callbacks across both merge directions on SyncEncoder
+    and StreamEncoder, plus reciprocal SyncDecoder and StreamDecoder reset(cfg) callbacks."""
+
+    def _req_dl(cond: bool, msg: str) -> None:
+        if not cond:
+            raise AssertionError(msg)
+
+    def _abort_if_alive(threads, msg: str) -> None:
+        if any(t.is_alive() for t in threads):
+            sys.stderr.write(f"DEADLOCK: {msg}\n")
+            sys.stderr.flush()
+            os._exit(99)
+
+    class _CallbackBytes16:
+        def __init__(self, raw16: bytes, fn) -> None:
+            self._raw = raw16
+            self._fn = fn
+
+        def __bytes__(self) -> bytes:
+            self._fn()
+            return self._raw
+
+    cfg_rst_spin = ocelot.SyncConfig(
+        key_bytes=8, max_keys=0, max_diff=32, mtu_bytes=192, session_id=b"\x7A" * 16
+    )
+    k_rst = b"".join(struct.pack("<Q", 0xABC000 + i) for i in range(8))
+
+    # (a) SyncEncoder.reset(cfg) + merge_partial in BOTH merge directions across BOTH handle address orders!
+    with ocelot.SyncEncoder(cfg_rst_spin) as sy_x, ocelot.SyncEncoder(cfg_rst_spin) as sy_y:
+        sy_x.ingest_batch(k_rst[:8])
+        sy_y.ingest_batch(k_rst[8:16])
+        for rst_target, peer_h in ((sy_x, sy_y), (sy_y, sy_x)):
+            for merge_dir in ("peer_into_rst", "rst_into_peer"):
+                bar_m = threading.Barrier(2, timeout=2.0)
+                errs_m = []
+
+                def _on_sid_bytes():
+                    bar_m.wait()
+                    peer_h.ingest_batch(k_rst[:8])
+
+                cb_cfg = ocelot.SyncConfig(
+                    key_bytes=8,
+                    max_keys=0,
+                    max_diff=32,
+                    mtu_bytes=192,
+                    session_id=_CallbackBytes16(b"\x7A" * 16, _on_sid_bytes),
+                )
+
+                def _t_rst():
+                    try:
+                        rst_target.reset(cb_cfg)
+                    except Exception as ex_r:
+                        errs_m.append(("rst", ex_r))
+
+                def _t_mrg():
+                    try:
+                        bar_m.wait()
+                        if merge_dir == "peer_into_rst":
+                            rst_target.merge_partial(peer_h)
+                        else:
+                            peer_h.merge_partial(rst_target)
+                    except Exception as ex_m:
+                        errs_m.append(("mrg", ex_m))
+
+                tr_m = threading.Thread(target=_t_rst)
+                tm_m = threading.Thread(target=_t_mrg)
+                tr_m.start()
+                tm_m.start()
+                tr_m.join(timeout=2.0)
+                tm_m.join(timeout=2.0)
+                _abort_if_alive((tr_m, tm_m), f"SyncEncoder reset(cfg)+merge_partial deadlocked ({merge_dir})")
+                _req_dl(not errs_m, f"SyncEncoder reset(cfg)+merge_partial error ({merge_dir}): {errs_m!r}")
+
+    # (b) StreamEncoder.reset(cfg) + merge_partial in BOTH merge directions across BOTH id() orders!
+    st_cfg_base = ocelot.StreamConfig(
+        profile=ocelot.StreamProfile.PAIR3_21B,
+        key_bytes=8,
+        max_keys=0,
+        max_cells=64,
+        max_diff=16,
+        session_id=b"\x5C" * 16,
+    )
+    with ocelot.StreamEncoder(st_cfg_base) as st_x, ocelot.StreamEncoder(st_cfg_base) as st_y:
+        for rst_target, peer_h in ((st_x, st_y), (st_y, st_x)):
+            for merge_dir in ("peer_into_rst", "rst_into_peer"):
+                bar_sm = threading.Barrier(2, timeout=2.0)
+                errs_sm = []
+
+                def _on_st_sid_bytes():
+                    bar_sm.wait()
+                    peer_h.ingest_batch(k_rst[:8])
+
+                st_cb_cfg = ocelot.StreamConfig(
+                    profile=ocelot.StreamProfile.PAIR3_21B,
+                    key_bytes=8,
+                    max_keys=0,
+                    max_cells=64,
+                    max_diff=16,
+                    session_id=_CallbackBytes16(b"\x5C" * 16, _on_st_sid_bytes),
+                )
+
+                def _t_st_rst():
+                    try:
+                        rst_target.reset(st_cb_cfg, keep_keys=False)
+                    except Exception as ex_r:
+                        errs_sm.append(("rst", ex_r))
+
+                def _t_st_mrg():
+                    try:
+                        bar_sm.wait()
+                        if merge_dir == "peer_into_rst":
+                            rst_target.merge_partial(peer_h)
+                        else:
+                            peer_h.merge_partial(rst_target)
+                    except Exception as ex_m:
+                        errs_sm.append(("mrg", ex_m))
+
+                tr_sm = threading.Thread(target=_t_st_rst)
+                tm_sm = threading.Thread(target=_t_st_mrg)
+                tr_sm.start()
+                tm_sm.start()
+                tr_sm.join(timeout=2.0)
+                tm_sm.join(timeout=2.0)
+                _abort_if_alive((tr_sm, tm_sm), f"StreamEncoder reset(cfg)+merge_partial deadlocked ({merge_dir})")
+                _req_dl(not errs_sm, f"StreamEncoder reset(cfg)+merge_partial error ({merge_dir}): {errs_sm!r}")
+
+    # (c) Reciprocal SyncDecoder.reset(cfg) & reciprocal StreamDecoder.reset(cfg) conversion callbacks invoking peer ingestion!
+    with ocelot.SyncDecoder(cfg_rst_spin) as syd_1, ocelot.SyncDecoder(cfg_rst_spin) as syd_2:
+        bar_dc = threading.Barrier(2, timeout=2.0)
+        errs_dc = []
+
+        def _cb_d1():
+            bar_dc.wait()
+            syd_2.ingest_local_batch(k_rst[:8])
+
+        def _cb_d2():
+            bar_dc.wait()
+            syd_1.ingest_local_batch(k_rst[8:16])
+
+        dcfg_1 = ocelot.SyncConfig(
+            key_bytes=8,
+            max_keys=0,
+            max_diff=32,
+            mtu_bytes=192,
+            session_id=_CallbackBytes16(b"\x7A" * 16, _cb_d1),
+        )
+        dcfg_2 = ocelot.SyncConfig(
+            key_bytes=8,
+            max_keys=0,
+            max_diff=32,
+            mtu_bytes=192,
+            session_id=_CallbackBytes16(b"\x7A" * 16, _cb_d2),
+        )
+
+        def _run_d(dec_h, dc_cfg):
+            try:
+                dec_h.reset(dc_cfg)
+            except Exception as ex_d:
+                errs_dc.append(ex_d)
+
+        td1 = threading.Thread(target=_run_d, args=(syd_1, dcfg_1))
+        td2 = threading.Thread(target=_run_d, args=(syd_2, dcfg_2))
+        td1.start()
+        td2.start()
+        td1.join(timeout=2.0)
+        td2.join(timeout=2.0)
+        _abort_if_alive((td1, td2), "Reciprocal SyncDecoder.reset(cfg) deadlocked")
+        _req_dl(not errs_dc, f"Reciprocal SyncDecoder.reset(cfg) failed: {errs_dc!r}")
+
+    with ocelot.StreamDecoder(st_cfg_base) as std_1, ocelot.StreamDecoder(st_cfg_base) as std_2:
+        bar_sdc = threading.Barrier(2, timeout=2.0)
+        errs_sdc = []
+        scfg_1 = ocelot.StreamConfig(
+            profile=ocelot.StreamProfile.PAIR3_21B,
+            key_bytes=8,
+            max_keys=0,
+            max_cells=64,
+            max_diff=16,
+            session_id=_CallbackBytes16(
+                b"\x5C" * 16, lambda: (bar_sdc.wait(), std_2.ingest_local_batch(k_rst[:8]))
+            ),
+        )
+        scfg_2 = ocelot.StreamConfig(
+            profile=ocelot.StreamProfile.PAIR3_21B,
+            key_bytes=8,
+            max_keys=0,
+            max_cells=64,
+            max_diff=16,
+            session_id=_CallbackBytes16(
+                b"\x5C" * 16, lambda: (bar_sdc.wait(), std_1.ingest_local_batch(k_rst[8:16]))
+            ),
+        )
+
+        def _run_sd(dec_h, dc_cfg):
+            try:
+                dec_h.reset(dc_cfg, keep_keys=False)
+            except Exception as ex_sd:
+                errs_sdc.append(ex_sd)
+
+        tsd1 = threading.Thread(target=_run_sd, args=(std_1, scfg_1))
+        tsd2 = threading.Thread(target=_run_sd, args=(std_2, scfg_2))
+        tsd1.start()
+        tsd2.start()
+        tsd1.join(timeout=2.0)
+        tsd2.join(timeout=2.0)
+        _abort_if_alive((tsd1, tsd2), "Reciprocal StreamDecoder.reset(cfg) deadlocked")
+        _req_dl(not errs_sdc, f"Reciprocal StreamDecoder.reset(cfg) failed: {errs_sdc!r}")
+
+
 def test_sync_r2_callback_abi_reentrancy_contiguous_ssse3_and_4lang_kats() -> None:
+    if os.environ.get("OCELOT_ONLY_R5_RESET_CONV_DEADLOCK") == "1":
+        _run_r5_reset_conversion_deadlock_cases()
+        return
+
     import platform
     import struct
     import ctypes
@@ -4495,154 +4710,48 @@ def test_sync_r2_callback_abi_reentrancy_contiguous_ssse3_and_4lang_kats() -> No
             _req(all(not st_t.is_alive() for st_t in st_threads), "concurrent reset stress threads hung")
             _req(not stress_errs, f"spurious errors during concurrent valid reset stress: {stress_errs!r}")
 
-        # R4-S2A-P1-01: Explicit reset(cfg) configuration conversion callbacks must NEVER hold native monitor
-        # (covering both merge directions on SyncEncoder & StreamEncoder, plus reciprocal SyncDecoder & StreamDecoder reset(cfg) callbacks!)
-        class _CallbackBytes16:
-            def __init__(self, raw16: bytes, fn) -> None:
-                self._raw = raw16
-                self._fn = fn
-            def __bytes__(self) -> bytes:
-                self._fn()
-                return self._raw
-
-        # (a) SyncEncoder.reset(cfg) + merge_partial in BOTH merge directions across BOTH handle address orders!
-        with ocelot.SyncEncoder(cfg_rst_spin) as sy_x, ocelot.SyncEncoder(cfg_rst_spin) as sy_y:
-            sy_x.ingest_batch(k_rst[:8])
-            sy_y.ingest_batch(k_rst[8:16])
-            for rst_target, peer_h in ((sy_x, sy_y), (sy_y, sy_x)):
-                for merge_dir in ("peer_into_rst", "rst_into_peer"):
-                    bar_m = threading.Barrier(2, timeout=2.0)
-                    errs_m = []
-
-                    def _on_sid_bytes():
-                        bar_m.wait()
-                        peer_h.ingest_batch(k_rst[:8])
-
-                    cb_cfg = ocelot.SyncConfig(
-                        key_bytes=8, max_keys=0, max_diff=32, mtu_bytes=192,
-                        session_id=_CallbackBytes16(b"\x7A" * 16, _on_sid_bytes),
-                    )
-
-                    def _t_rst():
-                        try:
-                            rst_target.reset(cb_cfg)
-                        except BaseException as ex_r:
-                            errs_m.append(("rst", ex_r))
-
-                    def _t_mrg():
-                        try:
-                            bar_m.wait()
-                            if merge_dir == "peer_into_rst":
-                                rst_target.merge_partial(peer_h)
-                            else:
-                                peer_h.merge_partial(rst_target)
-                        except BaseException as ex_m:
-                            errs_m.append(("mrg", ex_m))
-
-                    tr_m = threading.Thread(target=_t_rst)
-                    tm_m = threading.Thread(target=_t_mrg)
-                    tr_m.start()
-                    tm_m.start()
-                    tr_m.join(timeout=2.0)
-                    tm_m.join(timeout=2.0)
-                    _req(not tr_m.is_alive() and not tm_m.is_alive(), f"SyncEncoder reset(cfg)+merge_partial deadlocked ({merge_dir})")
-                    _req(not errs_m, f"SyncEncoder reset(cfg)+merge_partial error ({merge_dir}): {errs_m!r}")
-
-        # (b) StreamEncoder.reset(cfg) + merge_partial in BOTH merge directions across BOTH id() orders!
-        st_cfg_base = ocelot.StreamConfig(
-            profile=ocelot.StreamProfile.PAIR3_21B, key_bytes=8, max_keys=0, max_cells=64, max_diff=16,
-            session_id=b"\x5C" * 16,
+    # R4-S2A-P1-01 / R5-S2A-P2-01: Run explicit reset(cfg) conversion callback deadlock regressions
+    # inside a timeout-bounded subprocess (matching test_ocelot.py:3526-3546) so a lock-order
+    # regression cannot hang CI during context-manager cleanup or interpreter thread shutdown.
+    active_ocelot_file = Path(ocelot.__file__).resolve()
+    active_pkg_root = str(active_ocelot_file.parents[1])
+    dl_env = os.environ.copy()
+    dl_env["OCELOT_ONLY_R5_RESET_CONV_DEADLOCK"] = "1"
+    dl_env["PYTHONPATH"] = active_pkg_root + (
+        os.pathsep + dl_env["PYTHONPATH"] if dl_env.get("PYTHONPATH") else ""
+    )
+    dl_boot = "\n".join([
+        "import pathlib, sys",
+        "sys.path.insert(0, sys.argv[1])",
+        "import ocelot",
+        "if pathlib.Path(ocelot.__file__).resolve() != pathlib.Path(sys.argv[2]).resolve():",
+        "    raise RuntimeError(f'subprocess resolved wrong ocelot: {ocelot.__file__} != {sys.argv[2]}')",
+        "import pytest",
+        "raise SystemExit(pytest.main(['-q', '-o', 'addopts=', '-o', 'pythonpath=', sys.argv[3]]))",
+    ])
+    dl_opt = ["-O"] if not __debug__ else []
+    dl_cmd = [
+        sys.executable,
+        *dl_opt,
+        "-B",
+        "-c",
+        dl_boot,
+        active_pkg_root,
+        str(active_ocelot_file),
+        f"{Path(__file__).resolve()}::test_sync_r2_callback_abi_reentrancy_contiguous_ssse3_and_4lang_kats",
+    ]
+    try:
+        dl_res = subprocess.run(dl_cmd, env=dl_env, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired as exc_dl_to:
+        raise AssertionError(
+            f"reset(cfg) conversion deadlock subprocess timed out after {exc_dl_to.timeout}s:\n"
+            f"STDOUT:\n{exc_dl_to.stdout}\nSTDERR:\n{exc_dl_to.stderr}"
+        ) from exc_dl_to
+    if dl_res.returncode != 0:
+        raise AssertionError(
+            f"reset(cfg) conversion deadlock subprocess failed (rc={dl_res.returncode}):\n"
+            f"STDOUT:\n{dl_res.stdout}\nSTDERR:\n{dl_res.stderr}"
         )
-        with ocelot.StreamEncoder(st_cfg_base) as st_x, ocelot.StreamEncoder(st_cfg_base) as st_y:
-            for rst_target, peer_h in ((st_x, st_y), (st_y, st_x)):
-                for merge_dir in ("peer_into_rst", "rst_into_peer"):
-                    bar_sm = threading.Barrier(2, timeout=2.0)
-                    errs_sm = []
-
-                    def _on_st_sid_bytes():
-                        bar_sm.wait()
-                        peer_h.ingest_batch(k_rst[:8])
-
-                    st_cb_cfg = ocelot.StreamConfig(
-                        profile=ocelot.StreamProfile.PAIR3_21B, key_bytes=8, max_keys=0, max_cells=64, max_diff=16,
-                        session_id=_CallbackBytes16(b"\x5C" * 16, _on_st_sid_bytes),
-                    )
-
-                    def _t_st_rst():
-                        try:
-                            rst_target.reset(st_cb_cfg, keep_keys=False)
-                        except BaseException as ex_r:
-                            errs_sm.append(("rst", ex_r))
-
-                    def _t_st_mrg():
-                        try:
-                            bar_sm.wait()
-                            if merge_dir == "peer_into_rst":
-                                rst_target.merge_partial(peer_h)
-                            else:
-                                peer_h.merge_partial(rst_target)
-                        except BaseException as ex_m:
-                            errs_sm.append(("mrg", ex_m))
-
-                    tr_sm = threading.Thread(target=_t_st_rst)
-                    tm_sm = threading.Thread(target=_t_st_mrg)
-                    tr_sm.start()
-                    tm_sm.start()
-                    tr_sm.join(timeout=2.0)
-                    tm_sm.join(timeout=2.0)
-                    _req(not tr_sm.is_alive() and not tm_sm.is_alive(), f"StreamEncoder reset(cfg)+merge_partial deadlocked ({merge_dir})")
-                    _req(not errs_sm, f"StreamEncoder reset(cfg)+merge_partial error ({merge_dir}): {errs_sm!r}")
-
-        # (c) Reciprocal SyncDecoder.reset(cfg) & reciprocal StreamDecoder.reset(cfg) conversion callbacks invoking peer ingestion!
-        with ocelot.SyncDecoder(cfg_rst_spin) as syd_1, ocelot.SyncDecoder(cfg_rst_spin) as syd_2:
-            bar_dc = threading.Barrier(2, timeout=2.0)
-            errs_dc = []
-
-            def _cb_d1():
-                bar_dc.wait()
-                syd_2.ingest_local_batch(k_rst[:8])
-
-            def _cb_d2():
-                bar_dc.wait()
-                syd_1.ingest_local_batch(k_rst[8:16])
-
-            dcfg_1 = ocelot.SyncConfig(key_bytes=8, max_keys=0, max_diff=32, mtu_bytes=192, session_id=_CallbackBytes16(b"\x7A" * 16, _cb_d1))
-            dcfg_2 = ocelot.SyncConfig(key_bytes=8, max_keys=0, max_diff=32, mtu_bytes=192, session_id=_CallbackBytes16(b"\x7A" * 16, _cb_d2))
-            td1 = threading.Thread(target=lambda: (lambda: syd_1.reset(dcfg_1))() if not errs_dc else None)
-            def _run_d(dec_h, dc_cfg):
-                try:
-                    dec_h.reset(dc_cfg)
-                except BaseException as ex_d:
-                    errs_dc.append(ex_d)
-            td1 = threading.Thread(target=_run_d, args=(syd_1, dcfg_1))
-            td2 = threading.Thread(target=_run_d, args=(syd_2, dcfg_2))
-            td1.start(); td2.start()
-            td1.join(timeout=2.0); td2.join(timeout=2.0)
-            _req(not td1.is_alive() and not td2.is_alive(), "Reciprocal SyncDecoder.reset(cfg) deadlocked")
-            _req(not errs_dc, f"Reciprocal SyncDecoder.reset(cfg) failed: {errs_dc!r}")
-
-        with ocelot.StreamDecoder(st_cfg_base) as std_1, ocelot.StreamDecoder(st_cfg_base) as std_2:
-            bar_sdc = threading.Barrier(2, timeout=2.0)
-            errs_sdc = []
-            scfg_1 = ocelot.StreamConfig(
-                profile=ocelot.StreamProfile.PAIR3_21B, key_bytes=8, max_keys=0, max_cells=64, max_diff=16,
-                session_id=_CallbackBytes16(b"\x5C" * 16, lambda: (bar_sdc.wait(), std_2.ingest_local_batch(k_rst[:8]))),
-            )
-            scfg_2 = ocelot.StreamConfig(
-                profile=ocelot.StreamProfile.PAIR3_21B, key_bytes=8, max_keys=0, max_cells=64, max_diff=16,
-                session_id=_CallbackBytes16(b"\x5C" * 16, lambda: (bar_sdc.wait(), std_1.ingest_local_batch(k_rst[8:16]))),
-            )
-            def _run_sd(dec_h, dc_cfg):
-                try:
-                    dec_h.reset(dc_cfg, keep_keys=False)
-                except BaseException as ex_sd:
-                    errs_sdc.append(ex_sd)
-            tsd1 = threading.Thread(target=_run_sd, args=(std_1, scfg_1))
-            tsd2 = threading.Thread(target=_run_sd, args=(std_2, scfg_2))
-            tsd1.start(); tsd2.start()
-            tsd1.join(timeout=2.0); tsd2.join(timeout=2.0)
-            _req(not tsd1.is_alive() and not tsd2.is_alive(), "Reciprocal StreamDecoder.reset(cfg) deadlocked")
-            _req(not errs_sdc, f"Reciprocal StreamDecoder.reset(cfg) failed: {errs_sdc!r}")
 
     # SC1-P0-01 + R2-SC1-P2-02: Forced SSSE3 sync round-trip when runtime SSSE3 is present, UNSUPPORTED_ISA otherwise
     cfg_s = ocelot.SyncConfig(
@@ -4753,26 +4862,61 @@ def test_sync_r2_callback_abi_reentrancy_contiguous_ssse3_and_4lang_kats() -> No
 
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="PEP 688 Python-level __buffer__ protocol requires Python >= 3.12",
+)
 def test_r5_shared_gil_subinterpreter_ocelot_error_isolation(tmp_path) -> None:
-    """R4-S2A-P2-01: Verify genuine child subinterpreter import, distinct child OcelotError identity/code,
-    and main-interpreter OcelotError identity before and after child destruction (explicitly skipping
-    only if the runtime lacks shared-GIL subinterpreters supporting stdlib _ctypes)."""
+    """R4-S2A-P2-01 / R5-S2A-P1-01 / R5-S2A-P2-02: Verify genuine child subinterpreter import of the
+    exact active installed/in-place ocelot package artifact, distinct child OcelotError identity/code,
+    and main-interpreter OcelotError identity before and after child destruction."""
+    import json
     from pathlib import Path
-    import struct
     from ocelot import _ffi
 
+    if sys.version_info < (3, 12):
+        pytest.skip("PEP 688 Python-level __buffer__ protocol requires Python >= 3.12")
+
     sub_mod = None
-    create_fn = None
     for mod_name in ("_xxsubinterpreters", "_interpreters"):
         try:
             cand = __import__(mod_name)
-        except ImportError:
-            continue
+        except ModuleNotFoundError as exc_mod:
+            if exc_mod.name == mod_name:
+                continue
+            raise
         if hasattr(cand, "create") and hasattr(cand, "run_string") and hasattr(cand, "destroy"):
             sub_mod = cand
             break
     if sub_mod is None:
-        pytest.skip("CPython subinterpreter C test module (_xxsubinterpreters/_interpreters) unavailable")
+        pytest.skip("CPython subinterpreter C module (_xxsubinterpreters/_interpreters) unavailable")
+
+    def _is_unsupported_shared_gil_error(exc: Exception) -> bool:
+        msg_l = str(exc).lower()
+        return any(
+            tok in msg_l
+            for tok in ("isolated", "legacy", "shared", "not supported", "unsupported")
+        )
+
+    def _is_unsupported_subinterp_ctypes_msg(type_hint: str, msg: str) -> bool:
+        msg_l = msg.lower()
+        is_imp = ("importerror" in type_hint.lower()) or ("importerror" in msg_l)
+        return is_imp and any(
+            tok in msg_l
+            for tok in (
+                "does not support loading in subinterpreters",
+                "single-phase initialization",
+                "multi-phase init",
+                "subinterpreter",
+            )
+        )
+
+    run_failed_types = tuple(
+        cls
+        for name in ("RunFailedError", "ExecutionFailed")
+        for cls in (getattr(sub_mod, name, None),)
+        if isinstance(cls, type) and issubclass(cls, Exception)
+    )
 
     sid = None
     try:
@@ -4782,21 +4926,55 @@ def test_r5_shared_gil_subinterpreter_ocelot_error_isolation(tmp_path) -> None:
             try:
                 sid = sub_mod.create("legacy")
             except TypeError:
-                pytest.skip("Python runtime does not expose legacy shared-GIL subinterpreter creation for _ctypes")
-        # Probe whether stdlib _ctypes itself is permitted in this subinterpreter configuration
-        try:
-            sub_mod.run_string(sid, "import _ctypes")
-        except BaseException as exc_ct:
-            pytest.skip(f"stdlib _ctypes unavailable in subinterpreter on this runtime: {exc_ct}")
+                pytest.skip(
+                    "CPython subinterpreter API lacks shared-GIL create(isolated=False)/create('legacy')"
+                )
+            except (ValueError, RuntimeError) as exc_cr:
+                if _is_unsupported_shared_gil_error(exc_cr):
+                    pytest.skip(f"shared-GIL subinterpreters unsupported by this runtime: {exc_cr}")
+                raise
+        except (ValueError, RuntimeError) as exc_cr0:
+            if _is_unsupported_shared_gil_error(exc_cr0):
+                pytest.skip(f"shared-GIL subinterpreters unsupported by this runtime: {exc_cr0}")
+            raise
 
-        receipt_file = tmp_path / "subinterp_ocelot_receipt.txt"
-        pkg_root = str(Path(__file__).resolve().parents[1])
+        # Narrowly probe whether stdlib _ctypes supports loading in this subinterpreter configuration;
+        # propagate all unexpected interpreter errors!
+        try:
+            ct_res = sub_mod.run_string(sid, "import _ctypes")
+        except run_failed_types as exc_ct:
+            if _is_unsupported_subinterp_ctypes_msg(type(exc_ct).__name__, str(exc_ct)):
+                pytest.skip(f"stdlib _ctypes unsupported in subinterpreter on this runtime: {exc_ct}")
+            raise
+        if ct_res is not None:
+            ct_type = getattr(getattr(ct_res, "type", None), "__name__", "")
+            ct_msg = str(getattr(ct_res, "msg", ct_res))
+            if _is_unsupported_subinterp_ctypes_msg(ct_type, ct_msg):
+                pytest.skip(f"stdlib _ctypes unsupported in subinterpreter on this runtime: {ct_msg}")
+            raise RuntimeError(f"unexpected _ctypes subinterpreter probe failure: {ct_res!r}")
+
+        receipt_file = tmp_path / "subinterp_ocelot_receipt.json"
+        parent_ocelot_file = Path(ocelot.__file__).resolve()
+        pkg_root = str(parent_ocelot_file.parents[1])
         child_code = f"""
+import json
+from pathlib import Path
 import struct
 import sys
+
+if sys.version_info < (3, 12):
+    raise RuntimeError("PEP 688 __buffer__ subinterpreter check requires Python >= 3.12")
+
 sys.path.insert(0, {pkg_root!r})
-import ocelot
+import ocelot as child_ocelot
 from ocelot import _ffi
+
+child_ocelot_file = Path(child_ocelot.__file__).resolve()
+expected_ocelot_file = Path({str(parent_ocelot_file)!r}).resolve()
+if child_ocelot_file != expected_ocelot_file:
+    raise RuntimeError(
+        f"child resolved wrong ocelot package artifact: {{child_ocelot_file}} != {{expected_ocelot_file}}"
+    )
 
 class _ChildExp:
     def __init__(self, raw, cb):
@@ -4806,28 +4984,46 @@ class _ChildExp:
         self._cb()
         return self._mv.__buffer__(flags)
 
-cfg = ocelot.SyncConfig(key_bytes=8, max_keys=64, max_diff=16, mtu_bytes=192, session_id=b"\\x33" * 16)
+cfg = child_ocelot.SyncConfig(key_bytes=8, max_keys=64, max_diff=16, mtu_bytes=192, session_id=b"\\x33" * 16)
 keys = b"".join(struct.pack("<Q", 0x900 + i) for i in range(4))
 caught = []
-with ocelot.SyncEncoder(cfg) as enc:
+with child_ocelot.SyncEncoder(cfg) as enc:
     def _reent():
         try:
             enc.close()
-        except BaseException as e:
-            caught.append((type(e) is ocelot.OcelotError, id(type(e)), getattr(e, "code", -999)))
+        except Exception as e:
+            caught.append((type(e) is child_ocelot.OcelotError, id(type(e)), getattr(e, "code", -999)))
     enc.ingest_batch(_ChildExp(keys, _reent))
-if len(caught) != 1 or not caught[0][0] or caught[0][1] != id(ocelot.OcelotError) or caught[0][2] != _ffi.OCELOT_BAD_STATE:
+if (
+    len(caught) != 1
+    or not caught[0][0]
+    or caught[0][1] != id(child_ocelot.OcelotError)
+    or caught[0][2] != _ffi.OCELOT_BAD_STATE
+):
     raise RuntimeError(f"child OcelotError mismatch: {{caught!r}}")
 with open({str(receipt_file)!r}, "w", encoding="utf-8") as fp:
-    fp.write(f"{{id(ocelot.OcelotError)}}:{{caught[0][2]}}")
+    json.dump(
+        {{
+            "err_id": id(child_ocelot.OcelotError),
+            "err_code": int(caught[0][2]),
+            "ocelot_file": str(child_ocelot_file),
+        }},
+        fp,
+    )
 """
         # Must succeed WITHOUT swallowing exceptions!
-        sub_mod.run_string(sid, child_code)
+        child_res = sub_mod.run_string(sid, child_code)
+        if child_res is not None:
+            raise AssertionError(f"child subinterpreter execution failed: {child_res!r}")
         if not receipt_file.is_file():
             raise AssertionError("child subinterpreter did not write verification receipt")
-        child_id_s, child_code_s = receipt_file.read_text(encoding="utf-8").strip().split(":")
-        child_err_id = int(child_id_s)
-        child_err_code = int(child_code_s)
+        receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+        if Path(receipt["ocelot_file"]).resolve() != parent_ocelot_file:
+            raise AssertionError(
+                f"parent/child package artifact mismatch: {receipt['ocelot_file']!r} != {str(parent_ocelot_file)!r}"
+            )
+        child_err_id = int(receipt["err_id"])
+        child_err_code = int(receipt["err_code"])
         if child_err_code != _ffi.OCELOT_BAD_STATE:
             raise AssertionError(f"unexpected child error code: {child_err_code}")
         if child_err_id == id(ocelot.OcelotError):
@@ -4841,17 +5037,20 @@ with open({str(receipt_file)!r}, "w", encoding="utf-8") as fp:
             def __init__(self, raw, cb):
                 self._mv = memoryview(raw)
                 self._cb = cb
+
             def __buffer__(self, flags):
                 self._cb()
                 return self._mv.__buffer__(flags)
 
         with ocelot.SyncEncoder(cfg_m) as me1:
             got_live = []
+
             def _try1():
                 try:
                     me1.close()
-                except BaseException as em:
+                except Exception as em:
                     got_live.append((type(em) is ocelot.OcelotError, id(type(em)), getattr(em, "code", -999)))
+
             me1.ingest_batch(_MainExp(k_m, _try1))
             if got_live != [(True, id(ocelot.OcelotError), _ffi.OCELOT_BAD_STATE)]:
                 raise AssertionError(f"main OcelotError corrupted while child alive: {got_live!r}")
@@ -4867,17 +5066,20 @@ with open({str(receipt_file)!r}, "w", encoding="utf-8") as fp:
         def __init__(self, raw, cb):
             self._mv = memoryview(raw)
             self._cb = cb
+
         def __buffer__(self, flags):
             self._cb()
             return self._mv.__buffer__(flags)
 
     with ocelot.SyncEncoder(cfg_m2) as me2:
         got_after = []
+
         def _try2():
             try:
                 me2.close()
-            except BaseException as em2:
+            except Exception as em2:
                 got_after.append((type(em2) is ocelot.OcelotError, id(type(em2)), getattr(em2, "code", -999)))
+
         me2.ingest_batch(_MainExp2(k_m2, _try2))
         if got_after != [(True, id(ocelot.OcelotError), _ffi.OCELOT_BAD_STATE)]:
             raise AssertionError(f"main OcelotError corrupted after child destroy: {got_after!r}")
