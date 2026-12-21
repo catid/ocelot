@@ -4303,6 +4303,7 @@ def test_sync_r2_callback_abi_reentrancy_contiguous_ssse3_and_4lang_kats() -> No
                 lambda: p_enc.reset(None),
                 lambda: p_enc.merge_partial(p_aux),
                 lambda: p_aux.merge_partial(p_enc),
+                lambda: p_enc.close(),
             ]
             exp_peer_ing = _ReentrantExporter(
                 k64p,
@@ -4326,6 +4327,7 @@ def test_sync_r2_callback_abi_reentrancy_contiguous_ssse3_and_4lang_kats() -> No
                 lambda: p_dec.diff_counts(),
                 lambda: p_dec.extract_diff(),
                 lambda: p_dec.reset(None),
+                lambda: p_dec.close(),
             ]
             exp_peer_dec = _ReentrantExporter(
                 k64p,
@@ -4340,6 +4342,194 @@ def test_sync_r2_callback_abi_reentrancy_contiguous_ssse3_and_4lang_kats() -> No
                     f"expected peer BAD_STATE during decoder callback, got {exc_item!r}",
                 )
             _req(p_dec.diff_counts() == (0, 0), "decoder unusable after peer-callback rejections")
+
+        # R3-SC-P1-01: Reciprocal cross-thread close() during __buffer__ and __release_buffer__ must reject immediately (never deadlock!)
+        for close_in_rel in (False, True):
+            with ocelot.SyncEncoder(cfg_b) as rc_e1, ocelot.SyncEncoder(cfg_b) as rc_e2:
+                bar_rc = threading.Barrier(2, timeout=2.0)
+                bar_rc_done = threading.Barrier(2, timeout=2.0)
+                rc_errs = [None, None]
+                thread_errs = []
+
+                def _make_recip_close_cb(idx, peer_handle):
+                    def _cb():
+                        bar_rc.wait()
+                        try:
+                            peer_handle.close()
+                            rc_errs[idx] = "UNEXPECTED_OK"
+                        except BaseException as exc_rc:
+                            rc_errs[idx] = exc_rc
+                        finally:
+                            bar_rc_done.wait()
+                    return _cb
+
+                cb1 = _make_recip_close_cb(0, rc_e2)
+                cb2 = _make_recip_close_cb(1, rc_e1)
+                exp_rc1 = _ReentrantExporter(b"\x31" * 64, on_get=None if close_in_rel else cb1, on_rel=cb1 if close_in_rel else None)
+                exp_rc2 = _ReentrantExporter(b"\x32" * 64, on_get=None if close_in_rel else cb2, on_rel=cb2 if close_in_rel else None)
+
+                def _run_rc(enc_h, exp_h):
+                    try:
+                        enc_h.ingest_batch(exp_h)
+                    except BaseException as exc_t:
+                        thread_errs.append(exc_t)
+
+                t1 = threading.Thread(target=_run_rc, args=(rc_e1, exp_rc1))
+                t2 = threading.Thread(target=_run_rc, args=(rc_e2, exp_rc2))
+                t1.start()
+                t2.start()
+                t1.join(timeout=2.0)
+                t2.join(timeout=2.0)
+                _req(not t1.is_alive() and not t2.is_alive(), f"reciprocal close() deadlocked (close_in_rel={close_in_rel})")
+                _req(not thread_errs, f"unexpected ingest failure during reciprocal close: {thread_errs!r}")
+                _req(exp_rc1.get_err is None and exp_rc1.rel_err is None, "exp_rc1 callback crashed")
+                _req(exp_rc2.get_err is None and exp_rc2.rel_err is None, "exp_rc2 callback crashed")
+                for got_rc in rc_errs:
+                    _req(
+                        isinstance(got_rc, ocelot.OcelotError) and got_rc.code == _ffi.OCELOT_BAD_STATE,
+                        f"expected BAD_STATE on reciprocal close(), got {got_rc!r}",
+                    )
+                _req(len(rc_e1.emit_frame()) == rc_e1.frame_bytes_bound, "rc_e1 closed/damaged after rejected reciprocal close")
+                _req(len(rc_e2.emit_frame()) == rc_e2.frame_bytes_bound, "rc_e2 closed/damaged after rejected reciprocal close")
+
+        # R3-SC-P1-02: Concurrent reset() publication must serialize cleanly with encoder ingest, merge_partial, and decoder ingest (0 spurious BAD_STATE!)
+        cfg_rst = ocelot.SyncConfig(key_bytes=8, max_keys=128, max_diff=32, mtu_bytes=192, session_id=b"\x7A" * 16)
+        k_rst = b"".join(struct.pack("<Q", 0xABC000 + i) for i in range(8))
+        if hasattr(_py_mt, "_arm_test_pause"):
+            with ocelot.SyncEncoder(cfg_rst) as pe, ocelot.SyncEncoder(cfg_rst) as paux, ocelot.SyncDecoder(cfg_rst) as pd:
+                paux.ingest_batch(k_rst[:16])
+                for target_kind in ("enc", "dec"):
+                    op_errs = []
+                    rst_errs = []
+                    _py_mt._arm_test_pause(11)
+                    try:
+                        def _do_rst():
+                            try:
+                                if target_kind == "enc":
+                                    pe.reset(cfg_rst)
+                                else:
+                                    pd.reset(cfg_rst)
+                            except BaseException as exc_r:
+                                rst_errs.append(exc_r)
+
+                        tr = threading.Thread(target=_do_rst)
+                        tr.start()
+                        _req(_py_mt._wait_test_pause_hit(2000), f"PY_MT_PAUSE_EXEC_RESET not hit for {target_kind}")
+
+                        def _wrap_w(w_fn):
+                            def _run():
+                                try:
+                                    w_fn()
+                                except BaseException as exc_w:
+                                    op_errs.append(exc_w)
+                            return _run
+
+                        if target_kind == "enc":
+                            w_threads = [
+                                threading.Thread(target=_wrap_w(lambda: pe.ingest_batch(k_rst[:16]))),
+                                threading.Thread(target=_wrap_w(lambda: pe.merge_partial(paux))),
+                            ]
+                        else:
+                            w_threads = [
+                                threading.Thread(target=_wrap_w(lambda: pd.ingest_local_batch(k_rst[:16]))),
+                            ]
+                        for wt in w_threads:
+                            wt.start()
+                        time.sleep(0.02)
+                        _py_mt._release_test_pause()
+                        tr.join(timeout=2.0)
+                        for wt in w_threads:
+                            wt.join(timeout=2.0)
+                        _req(not tr.is_alive() and all(not wt.is_alive() for wt in w_threads), "paused reset/workers hung")
+                        _req(not rst_errs and not op_errs, f"concurrent operation during paused {target_kind}.reset() failed: rst={rst_errs!r} op={op_errs!r}")
+                    finally:
+                        _py_mt._release_test_pause()
+
+        cfg_rst_spin = ocelot.SyncConfig(key_bytes=8, max_keys=0, max_diff=32, mtu_bytes=192, session_id=b"\x7A" * 16)
+        with ocelot.SyncEncoder(cfg_rst_spin) as se_r, ocelot.SyncEncoder(cfg_rst_spin) as sa_r, ocelot.SyncDecoder(cfg_rst_spin) as sd_r:
+            sa_r.ingest_batch(k_rst[:8])
+            stress_errs = []
+            stop_ev = threading.Event()
+
+            def _rst_loop():
+                try:
+                    for _ in range(64):
+                        se_r.reset(cfg_rst_spin)
+                        sd_r.reset(cfg_rst_spin)
+                except BaseException as exc_rl:
+                    stress_errs.append(("reset", exc_rl))
+                finally:
+                    stop_ev.set()
+
+            def _enc_ing_loop():
+                try:
+                    while not stop_ev.is_set():
+                        se_r.ingest_batch(k_rst[:8])
+                except BaseException as exc_ei:
+                    stress_errs.append(("enc_ingest", exc_ei))
+
+            def _enc_mrg_loop():
+                try:
+                    while not stop_ev.is_set():
+                        se_r.merge_partial(sa_r)
+                except BaseException as exc_em:
+                    stress_errs.append(("enc_merge", exc_em))
+
+            def _dec_ing_loop():
+                try:
+                    while not stop_ev.is_set():
+                        sd_r.ingest_local_batch(k_rst[:8])
+                except BaseException as exc_di:
+                    stress_errs.append(("dec_ingest", exc_di))
+
+            st_threads = [
+                threading.Thread(target=_rst_loop),
+                threading.Thread(target=_enc_ing_loop),
+                threading.Thread(target=_enc_mrg_loop),
+                threading.Thread(target=_dec_ing_loop),
+            ]
+            for st_t in st_threads:
+                st_t.start()
+            for st_t in st_threads:
+                st_t.join(timeout=5.0)
+            _req(all(not st_t.is_alive() for st_t in st_threads), "concurrent reset stress threads hung")
+            _req(not stress_errs, f"spurious errors during concurrent valid reset stress: {stress_errs!r}")
+
+        # R3-SC-P2-01: Sub-interpreter import must never overwrite main interpreter's OcelotError registration
+        _subinterp_mod = None
+        for _mod_name in ("_interpreters", "_xxsubinterpreters"):
+            try:
+                _subinterp_mod = __import__(_mod_name)
+                break
+            except ImportError:
+                pass
+        if _subinterp_mod is not None and hasattr(_subinterp_mod, "create") and hasattr(_subinterp_mod, "run_string"):
+            _sid = None
+            try:
+                _sid = _subinterp_mod.create()
+                _subinterp_mod.run_string(
+                    _sid,
+                    f"import sys; sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r}); import ocelot",
+                )
+            except BaseException:
+                pass
+            finally:
+                if _sid is not None and hasattr(_subinterp_mod, "destroy"):
+                    try:
+                        _subinterp_mod.destroy(_sid)
+                    except BaseException:
+                        pass
+            with ocelot.SyncEncoder(cfg_rst) as sub_e:
+                sub_caught = []
+                def _try_sub_close():
+                    try:
+                        sub_e.close()
+                    except ocelot.OcelotError as exc_sub:
+                        sub_caught.append(exc_sub.code)
+                exp_sub2 = _ReentrantExporter(k_rst, on_get=_try_sub_close)
+                sub_e.ingest_batch(exp_sub2)
+                _req(exp_sub2.get_err is None and sub_caught == [_ffi.OCELOT_BAD_STATE],
+                     f"main interpreter OcelotError broken after sub-interpreter import: get_err={exp_sub2.get_err!r} caught={sub_caught!r}")
 
     # SC1-P0-01 + R2-SC1-P2-02: Forced SSSE3 sync round-trip when runtime SSSE3 is present, UNSUPPORTED_ISA otherwise
     cfg_s = ocelot.SyncConfig(

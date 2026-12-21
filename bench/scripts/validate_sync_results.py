@@ -127,12 +127,20 @@ def validate_records(lines: list[str], source_label: str = "<memory>", require_p
                 print(f"{source_label}:{lineno}: invalid int {k}={v!r}", file=sys.stderr)
                 errs += 1
                 bad_int = True
-        if "max_diff" in rec:
+        has_md = "max_diff" in rec
+        has_sp = "schedule_policy" in rec
+        if has_md != has_sp:
+            print(
+                f"{source_label}:{lineno}: max_diff and schedule_policy must either both be present (modern record) or both be omitted (historical record)",
+                file=sys.stderr,
+            )
+            errs += 1
+        if has_md:
             md = rec["max_diff"]
             if not isinstance(md, int) or isinstance(md, bool) or not (1 <= md <= 100000) or md < rec.get("d", 0):
                 print(f"{source_label}:{lineno}: invalid max_diff {md!r}", file=sys.stderr)
                 errs += 1
-        if "schedule_policy" in rec and rec["schedule_policy"] not in VALID_SCHEDULES:
+        if has_sp and rec["schedule_policy"] not in VALID_SCHEDULES:
             print(f"{source_label}:{lineno}: invalid schedule_policy {rec['schedule_policy']!r}", file=sys.stderr)
             errs += 1
 
@@ -271,9 +279,14 @@ def validate_records(lines: list[str], source_label: str = "<memory>", require_p
         errs += 1
         return errs, recs
 
-    # Enforce homogeneous scheduling metadata across all rows in one dataset (never mix blind, oracle, and historical!)
+    # Enforce homogeneous scheduling & capacity metadata across all rows in one dataset (never mix blind, oracle, and historical!)
     sched_tags = {
-        (r.get("schedule_policy"), "max_diff" in r)
+        (
+            r.get("schedule_policy"),
+            "max_diff" in r,
+            "schedule_policy" in r,
+            r.get("max_diff") if r.get("schedule_policy") != "oracle_d" else "oracle_var",
+        )
         for r in recs
     }
     if len(sched_tags) > 1:
@@ -282,12 +295,13 @@ def validate_records(lines: list[str], source_label: str = "<memory>", require_p
             file=sys.stderr,
         )
         errs += 1
-    if any(r.get("schedule_policy") == "oracle_d" for r in recs) and require_pub_grid:
-        print(f"{source_label}: oracle_d schedule is forbidden in publication grid", file=sys.stderr)
-        errs += 1
-    if any(r.get("schedule_policy") == "blind_geom16" and r.get("max_diff") != 100000 for r in recs) and require_pub_grid:
-        print(f"{source_label}: blind_geom16 publication grid requires fixed max_diff == 100000", file=sys.stderr)
-        errs += 1
+    if require_pub_grid and any(("max_diff" in r or "schedule_policy" in r) for r in recs):
+        if any(r.get("schedule_policy") != "blind_geom16" or r.get("max_diff") != 100000 for r in recs):
+            print(
+                f"{source_label}: modern publication grid requires schedule_policy == 'blind_geom16' and fixed max_diff == 100000 on every row",
+                file=sys.stderr,
+            )
+            errs += 1
 
     if require_pub_grid:
         expected_full = expected_pub_grid_keys()
@@ -413,6 +427,8 @@ def run_self_test() -> int:
         ("missing_owned_idx", [json.dumps({**good, "mode": "stateful_owned", "dec_index_bytes": 0})]),
         ("nonzero_borrowed_idx", [json.dumps({**good, "dec_index_bytes": 65536})]),
         ("bad_mt_scratch", [json.dumps({**good, "dec_mt_scratch_bytes": 12345})]),
+        ("max_diff_without_schedule_policy", [json.dumps({**good, "max_diff": 100000})]),
+        ("schedule_policy_without_max_diff", [json.dumps({**good, "schedule_policy": "blind_geom16"})]),
     ]
     for name, payload in negatives:
         buf = io.StringIO()
@@ -435,6 +451,18 @@ def run_self_test() -> int:
     mut_mix_sched = [dict(r) for r in hist_194]
     mut_mix_sched[idx_1000] = {**mut_mix_sched[idx_1000], "max_diff": 100000, "schedule_policy": "blind_geom16"}
 
+    # R3-SD-P1-01: 193 blind (max_diff=100000) + 1 oracle (max_diff=1250) with schedule_policy stripped throughout
+    mut_omitted_sp_mixed_cap = []
+    for i, r in enumerate(blind_194):
+        rc = dict(r)
+        rc.pop("schedule_policy", None)
+        if i == idx_1000:
+            rc["max_diff"] = 1250
+        mut_omitted_sp_mixed_cap.append(rc)
+
+    mut_blind_bad_cap = [dict(r) for r in blind_194]
+    mut_blind_bad_cap[idx_1000] = {**mut_blind_bad_cap[idx_1000], "max_diff": 1250}
+
     pub_negatives = [
         ("incomplete_grid", [json.dumps(good)]),
         ("wrong_n_shared_99500", [json.dumps(r) for r in mut_shared]),
@@ -442,6 +470,8 @@ def run_self_test() -> int:
         ("appended_diff_cardinality", [json.dumps(r) for r in mut_append_card]),
         ("appended_g24_point", [json.dumps(r) for r in mut_append_g24]),
         ("mixed_blind_and_historical", [json.dumps(r) for r in mut_mix_sched]),
+        ("omitted_schedule_policy_mixed_max_diff", [json.dumps(r) for r in mut_omitted_sp_mixed_cap]),
+        ("blind_nonfixed_max_diff", [json.dumps(r) for r in mut_blind_bad_cap]),
     ]
     for name, payload in pub_negatives:
         buf = io.StringIO()
@@ -466,8 +496,19 @@ def run_self_test() -> int:
             if proc.returncode == 0 or out_png.exists():
                 print("SELF-TEST FAIL: plot_sync_benchmarks.py rendered PNG on partial grid with --skip-pub-grid-check!", file=sys.stderr)
                 return 1
+            mixed_jsonl = pathlib.Path(td) / "mixed_no_sp.jsonl"
+            mixed_png = pathlib.Path(td) / "mixed_no_sp.png"
+            mixed_jsonl.write_text("\n".join(json.dumps(r) for r in mut_omitted_sp_mixed_cap) + "\n")
+            proc2 = subprocess.run(
+                [sys.executable, "-B", str(plot_script), str(mixed_jsonl), "--out-png", str(mixed_png)],
+                capture_output=True,
+                text=True,
+            )
+            if proc2.returncode == 0 or mixed_png.exists():
+                print("SELF-TEST FAIL: plot_sync_benchmarks.py rendered PNG on omitted-schedule_policy mixed-capacity dataset!", file=sys.stderr)
+                return 1
 
-    total_fx = 3 + len(negatives) + len(pub_negatives) + 1
+    total_fx = 3 + len(negatives) + len(pub_negatives) + 2
     print(f"PASS: validate_sync_results.py --self-test ({total_fx}/{total_fx} fixtures)")
     return 0
 

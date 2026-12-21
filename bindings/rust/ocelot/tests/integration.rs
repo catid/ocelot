@@ -512,9 +512,9 @@ fn sync_shared_4lang_kats_ssse3_and_stateful_mt_ingest() {
 
     // SC1-P0-01 + R2-SC1-P2-02: Forced SSSE3 sync round-trip when runtime CPU supports SSSE3, UNSUPPORTED_ISA otherwise
     {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         let has_ssse3 = std::arch::is_x86_feature_detected!("ssse3");
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(not(target_arch = "x86_64"))]
         let has_ssse3 = false;
 
         let ssse3_cfg = SyncConfig::gold(16, 128, 32)

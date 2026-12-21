@@ -1684,6 +1684,40 @@ def _collect_x86_loop_called_intra_tu_fns(
     return visited
 
 
+def _collect_x86_kt_slot_callees(
+    func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
+) -> Set[str]:
+    """Return transitive closure of intra-TU helpers called from any OcelotKernelTable slot entrypoint."""
+    fn_map = {fn: insns for fn, insns in func_insns}
+    seeds: Set[str] = set()
+    all_calls_by_fn: Dict[str, Set[str]] = {fn: set() for fn, _ in func_insns}
+    for fn, insns in func_insns:
+        is_kt_slot = bool(
+            re.search(
+                r"(?:_batch|_tile|_stream|_factor|_backsub|_homomorphic|_accum_d32)(?:$|[^A-Za-z0-9_])",
+                fn,
+            )
+        )
+        for ins in insns:
+            mc = X86_CALL_TARGET_RE.match(ins[3])
+            if not mc:
+                continue
+            tgt = re.sub(r"\+0x[0-9a-fA-F]+$", "", mc.group(1).strip())
+            if tgt in fn_map and tgt != fn:
+                all_calls_by_fn[fn].add(tgt)
+                if is_kt_slot:
+                    seeds.add(tgt)
+    visited: Set[str] = set(seeds)
+    stack = list(seeds)
+    while stack:
+        cur = stack.pop()
+        for nxt in all_calls_by_fn.get(cur, ()):
+            if nxt not in visited:
+                visited.add(nxt)
+                stack.append(nxt)
+    return visited
+
+
 def scan_avx512_hot_loop_zmm_spills(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
     jtab_targets_by_fn_idx: Optional[Dict[int, Dict[int, Set[int]]]] = None,
@@ -1692,6 +1726,7 @@ def scan_avx512_hot_loop_zmm_spills(
     across ALL loop nesting levels AND transitive intra-TU loop-called helpers."""
     spills: List[Tuple[str, str]] = []
     loop_callees = _collect_x86_loop_called_intra_tu_fns(func_insns, jtab_targets_by_fn_idx)
+    kt_callees = _collect_x86_kt_slot_callees(func_insns)
     for fi, (fn_name, insns) in enumerate(func_insns):
         if not insns:
             continue
@@ -1703,7 +1738,8 @@ def scan_avx512_hot_loop_zmm_spills(
         aliases_at = _compute_x86_stack_alias_at_insns(insns, has_rbp_frame, exact_ind)
         natural_loops = _find_natural_loops(insns, exact_ind)
         is_loop_callee = fn_name in loop_callees
-        if not natural_loops and not is_loop_callee:
+        is_unrolled_kt_callee = (not natural_loops) and (fn_name in kt_callees)
+        if not natural_loops and not is_loop_callee and not is_unrolled_kt_callee:
             continue
 
         zmm_store_slots: Set[str] = set()
@@ -1776,8 +1812,11 @@ XMM_MOVE_MNEM_RE = re.compile(r"^v?mov(?:dqa(?:32|64)?|dqu(?:8|16|32|64)?|ap[sd]
 
 
 def _parse_stack_slot_base_off(sk: str) -> Optional[Tuple[str, int]]:
-    m = re.match(r"^(rsp|rbp):(-?\d+)$", sk)
-    return (m.group(1), int(m.group(2))) if m else None
+    m = re.match(r"^(cfa|rsp|rbp):(-?\d+)$", sk)
+    if not m:
+        return None
+    base = "rsp" if m.group(1) == "cfa" else m.group(1)
+    return (base, int(m.group(2)))
 
 
 def _scan_x86_hot_loop_vec_spills_common(
@@ -1801,6 +1840,7 @@ def _scan_x86_hot_loop_vec_spills_common(
     """
     spills: List[Tuple[str, str]] = []
     loop_callees = _collect_x86_loop_called_intra_tu_fns(func_insns, jtab_targets_by_fn_idx)
+    kt_callees = _collect_x86_kt_slot_callees(func_insns)
     for fi, (fn_name, insns) in enumerate(func_insns):
         if not insns:
             continue
@@ -1812,7 +1852,8 @@ def _scan_x86_hot_loop_vec_spills_common(
         aliases_at = _compute_x86_stack_alias_at_insns(insns, has_rbp_frame, exact_ind)
         natural_loops = _find_natural_loops(insns, exact_ind)
         is_loop_callee = fn_name in loop_callees
-        if not natural_loops and not is_loop_callee:
+        is_unrolled_kt_callee = (not natural_loops) and (fn_name in kt_callees)
+        if not natural_loops and not is_loop_callee and not is_unrolled_kt_callee:
             continue
 
         n_ins = len(insns)
@@ -1830,8 +1871,10 @@ def _scan_x86_hot_loop_vec_spills_common(
                     if sk is not None:
                         gen_slot[idx] = sk
                         has_any_vec_store = True
-                    dsk = _extract_stack_slot_key(parts[-1], has_rbp_frame, None)
-                    if dsk is not None:
+                    dsk_raw = _extract_stack_slot_key(parts[-1], has_rbp_frame, None)
+                    if dsk_raw is not None:
+                        bo_d = _parse_stack_slot_base_off(dsk_raw)
+                        dsk = f"{bo_d[0]}:{bo_d[1]}" if bo_d is not None else dsk_raw
                         direct_store_slot[idx] = dsk
                         all_direct_store_slots.add(dsk)
             elif "%xmm" not in code and "%ymm" not in code and "%zmm" not in code:
@@ -1892,7 +1935,7 @@ def _scan_x86_hot_loop_vec_spills_common(
             return True
 
         regions: List[FrozenSet[int]] = list(natural_loops)
-        if is_loop_callee:
+        if is_loop_callee or is_unrolled_kt_callee:
             regions.append(frozenset(range(n_ins)))
 
         seen_addrs: Set[int] = set()
@@ -2763,6 +2806,14 @@ def check_wasm_simd128_disassembly_rules(label: str, text: str, require_simd_ops
 # 5. Object Hygiene, Stack Usage (.su), Compile Commands & Hooks-OFF
 # ============================================================================
 
+def _find_forbidden_elf_group_line(readelf_g_text: str) -> Optional[str]:
+    for line in readelf_g_text.splitlines():
+        sline = line.strip()
+        if re.match(r"^(?:COMDAT\s+|\([^)]+\)\s+)?group section\s+\[", sline, re.IGNORECASE):
+            return sline
+    return None
+
+
 def audit_obj_hygiene(obj_path: Path, use_llvm: bool = False) -> List[str]:
     errors: List[str] = []
     objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "aarch64-linux-gnu-objdump", "objdump") if use_llvm else "objdump"
@@ -2781,11 +2832,16 @@ def audit_obj_hygiene(obj_path: Path, use_llvm: bool = False) -> List[str]:
             errors.append(f"{obj_path}: 'readelf' tool not found; cannot verify ELF COMDAT / weak-FUNC hygiene")
         else:
             grp = subprocess.run([readelf_bin, "-gW", str(obj_path)], check=True, capture_output=True, text=True)
-            for line in grp.stdout.splitlines():
-                sline = line.strip()
-                if re.match(r"^(?:COMDAT\s+)?group section\s+\[", sline, re.IGNORECASE):
-                    errors.append(f"{obj_path}: forbidden ELF section group: '{sline}'")
-                    break
+            bad_grp = _find_forbidden_elf_group_line(grp.stdout)
+            if bad_grp is not None:
+                errors.append(f"{obj_path}: forbidden ELF section group: '{bad_grp}'")
+            else:
+                shdr = subprocess.run([readelf_bin, "-SW", str(obj_path)], check=True, capture_output=True, text=True)
+                for line in shdr.stdout.splitlines():
+                    sline = line.strip()
+                    if re.search(r"\[\s*\d+\]\s+\S+\s+GROUP\b", sline):
+                        errors.append(f"{obj_path}: forbidden ELF SHT_GROUP section: '{sline}'")
+                        break
             syms = subprocess.run([readelf_bin, "-Ws", str(obj_path)], check=True, capture_output=True, text=True)
             for line in syms.stdout.splitlines():
                 parts = line.split()
@@ -6867,6 +6923,131 @@ def run_selftest() -> None:
         any("forbidden Crypto AES" in e for e in lld_rogue_errs),
         f"rogue AES instruction past st_size missed: {lld_rogue_errs}",
     )
+
+    # R4 self-tests: R3-SB-P0-01 (%rsp store-only spills via assembled objects + negative controls),
+    # R3-SB-P0-02 (loop-free unrolled cross-TU SIMD helper spill/reload), and R3-SB-P2-01 (LLVM readelf (unknown) group section).
+    expect(
+        _find_forbidden_elf_group_line("group section [    1] `.group' [my_noncomdat_grp] contains 1 sections:") is not None,
+        "R3-SB-P2-01: missed GNU readelf non-COMDAT group section line",
+    )
+    expect(
+        _find_forbidden_elf_group_line("(unknown) group section [    1] `.group' [my_noncomdat_grp] contains 1 sections:") is not None,
+        "R3-SB-P2-01: missed LLVM readelf (unknown) non-COMDAT group section line",
+    )
+    expect(
+        _find_forbidden_elf_group_line("There are no section groups in this file.") is None,
+        "R3-SB-P2-01: falsely matched no-group readelf line",
+    )
+
+    unrolled_inv8_xmm = (
+        "0000000000000000 <tu_gf64_inv8_batch>:\n"
+        "   0:\t66 0f 7f 4c 24 e8\tmovdqa %xmm1,-0x18(%rsp)\n"
+        "   6:\t66 0f ef c2\tpxor   %xmm2,%xmm0\n"
+        "   a:\t66 0f 6f 6c 24 e8\tmovdqa -0x18(%rsp),%xmm5\n"
+        "  10:\tc3\tret\n"
+        "\n"
+        "0000000000000020 <ssse3_gf64_mul_batch>:\n"
+        "  20:\t48 85 f6\ttest   %rsi,%rsi\n"
+        "  23:\t75 06\tjne    2b <ssse3_gf64_mul_batch+0xb>\n"
+        "  25:\te8 d6 ff ff ff\tcall   0 <tu_gf64_inv8_batch>\n"
+        "  2a:\tc3\tret\n"
+        "  2b:\tc3\tret\n"
+    )
+    expect(
+        len(scan_x86_hot_loop_xmm_spills(parse_x86_disassembly_funcs(unrolled_inv8_xmm))) >= 1,
+        "R3-SB-P0-02: missed loop-free unrolled SIMD helper XMM spill/reload pair",
+    )
+
+    rsp_multislot_neg = (
+        "0000000000000000 <explicit_rsp_arr_ok>:\n"
+        "   0:\t48 81 ec 80 00 00 00\tsub    $0x80,%rsp\n"
+        "  10:\tc5 fd 7f 44 24 20\tvmovdqa %ymm0,0x20(%rsp)\n"
+        "  16:\tc5 fd 7f 4c 24 40\tvmovdqa %ymm1,0x40(%rsp)\n"
+        "  1c:\tc5 fd ef d2\tvpxor  %ymm2,%ymm0,%ymm2\n"
+        "  20:\t48 8b 44 c4 20\tmov    0x20(%rsp,%rax,8),%rax\n"
+        "  25:\t75 e9\tjne    10 <explicit_rsp_arr_ok+0x10>\n"
+        "  27:\t48 81 c4 80 00 00 00\tadd    $0x80,%rsp\n"
+        "  2e:\tc3\tret\n"
+    )
+    expect(
+        len(scan_avx2_hot_loop_ymm_spills(parse_x86_disassembly_funcs(rsp_multislot_neg))) == 0,
+        "R3-SB-P0-01: falsely flagged explicit multi-slot %rsp C++ local array",
+    )
+
+    rsp_call_arg_neg = (
+        "0000000000000000 <sysv_rsp_arg_ok>:\n"
+        "   0:\t48 83 ec 40\tsub    $0x40,%rsp\n"
+        "  10:\tc5 f9 7f 04 24\tvmovdqa %xmm0,(%rsp)\n"
+        "  15:\tc5 f9 ef c9\tvpxor  %xmm1,%xmm0,%xmm1\n"
+        "  19:\te8 e2 00 00 00\tcall   100 <callee_fn>\n"
+        "  1e:\t75 f0\tjne    10 <sysv_rsp_arg_ok+0x10>\n"
+        "  20:\t48 83 c4 40\tadd    $0x40,%rsp\n"
+        "  24:\tc3\tret\n"
+    )
+    expect(
+        len(scan_x86_hot_loop_xmm_spills(parse_x86_disassembly_funcs(rsp_call_arg_neg))) == 0,
+        "R3-SB-P0-01: falsely flagged SysV outgoing %rsp stack call argument",
+    )
+
+    if host_cc and platform.system() == "Linux" and platform.machine() in ("x86_64", "amd64"):
+        with tempfile.TemporaryDirectory() as td_rsp:
+            asm_rsp = Path(td_rsp) / "rsp_store_only.s"
+            obj_rsp = Path(td_rsp) / "rsp_store_only.o"
+            asm_rsp_lines = [
+                ".text",
+                ".globl rsp_xmm_store_only",
+                ".type rsp_xmm_store_only, @function",
+                "rsp_xmm_store_only:",
+                "    subq $128, %rsp",
+                ".Lloop_xmm:",
+                "    vmovdqa %xmm3, 0x58(%rsp)",
+                "    vpxor %xmm1, %xmm3, %xmm1",
+                "    decq %rdi",
+                "    jne .Lloop_xmm",
+                "    addq $128, %rsp",
+                "    ret",
+                ".size rsp_xmm_store_only, .-rsp_xmm_store_only",
+                "",
+                ".globl rsp_ymm_store_only",
+                ".type rsp_ymm_store_only, @function",
+                "rsp_ymm_store_only:",
+                "    subq $128, %rsp",
+                ".Lloop_ymm:",
+                "    vmovdqa %ymm3, 0x48(%rsp)",
+                "    vpxor %ymm1, %ymm3, %ymm1",
+                "    decq %rdi",
+                "    jne .Lloop_ymm",
+                "    addq $128, %rsp",
+                "    ret",
+                ".size rsp_ymm_store_only, .-rsp_ymm_store_only",
+                "",
+                '.section .rodata.kTestGrpLlvm,"aG",@progbits,my_noncomdat_grp_llvm',
+                ".align 4",
+                ".long 0x12345678",
+                "",
+            ]
+            asm_rsp.write_text("\n".join(asm_rsp_lines), encoding="utf-8")
+            if subprocess.run([host_cc, "-c", str(asm_rsp), "-o", str(obj_rsp)], capture_output=True).returncode == 0:
+                dis_tools = [t for t in (shutil.which("objdump"), shutil.which("llvm-objdump-20"), shutil.which("llvm-objdump")) if t]
+                for dt in dict.fromkeys(dis_tools):
+                    dis_txt = subprocess.run([dt, "-d", str(obj_rsp)], check=True, capture_output=True, text=True).stdout
+                    p_funcs = parse_x86_disassembly_funcs(dis_txt)
+                    expect(
+                        any(fn == "rsp_xmm_store_only" for fn, _ in scan_x86_hot_loop_xmm_spills(p_funcs)),
+                        f"R3-SB-P0-01 ({Path(dt).name}): missed assembled %rsp store-only XMM spill",
+                    )
+                    expect(
+                        any(fn == "rsp_ymm_store_only" for fn, _ in scan_avx2_hot_loop_ymm_spills(p_funcs)),
+                        f"R3-SB-P0-01 ({Path(dt).name}): missed assembled %rsp store-only YMM spill",
+                    )
+                for re_cand in ("readelf", "llvm-readelf-20", "llvm-readelf"):
+                    re_bin = shutil.which(re_cand)
+                    if re_bin:
+                        g_out = subprocess.run([re_bin, "-gW", str(obj_rsp)], check=True, capture_output=True, text=True).stdout
+                        expect(
+                            _find_forbidden_elf_group_line(g_out) is not None,
+                            f"R3-SB-P2-01 ({re_cand}): missed assembled non-COMDAT ELF section group",
+                        )
 
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))

@@ -132,7 +132,7 @@ where $`F_{\mathrm{mix}}`$ is `SipHash-2-4-64(sip_mix, x[8..K-1])` in SipHash mo
 For each upper limb $`\ell \in \{1, \dots, w - 1\}`$, a multi-limb `PAIR3` cell stores both the XOR sum $`\Delta_\ell = \bigoplus x_\ell`$ and the bilinear cross-product $`M_\ell = \bigoplus \tilde{x}_0 x_\ell`$ over $`\mathbb{F}_{2^{64}}`$.
 
 **Theorem 2.3 (Linear Upper-Limb Separation; Lean `multi_limb_whitened_linear_recovery`).**
-*Given two colliding keys $`(\tilde{a}_0, a_1, \dots, a_{w-1})`$ and $`(\tilde{b}_0, b_1, \dots, b_{w-1})`$ with **distinct whitened low limbs** $`\tilde{a}_0 \ne \tilde{b}_0`$ (so $`s_1 = \tilde{a}_0 \oplus \tilde{b}_0 \ne 0`$), once Theorem 2.2 recovers $`\{\tilde{a}_0, \tilde{b}_0\}`$ and $`s_1^{-1}`$, each upper limb separates in **two field multiplications and two XORs** (`ocelot_gf64.hpp:285-289`):*
+*Given two colliding keys $`(\tilde{a}_0, a_1, \dots, a_{w-1})`$ and $`(\tilde{b}_0, b_1, \dots, b_{w-1})`$ with **distinct whitened low limbs** $`\tilde{a}_0 \ne \tilde{b}_0`$ (so $`s_1 = \tilde{a}_0 \oplus \tilde{b}_0 \ne 0`$), once Theorem 2.2 recovers $`\{\tilde{a}_0, \tilde{b}_0\}`$ and $`s_1^{-1}`$, each upper limb separates in **two field multiplications and two XORs** (`src/core/ocelot_gf64.hpp:318–334`):*
 
 ```math
 M_\ell \oplus \tilde{b}_0 \Delta_\ell = (\tilde{a}_0 a_\ell \oplus \tilde{b}_0 b_\ell) \oplus \tilde{b}_0 (a_\ell \oplus b_\ell) = (\tilde{a}_0 \oplus \tilde{b}_0) a_\ell = s_1 a_\ell,

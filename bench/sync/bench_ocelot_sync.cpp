@@ -338,8 +338,13 @@ int main(int argc, char** argv) {
         10000u, 36721u, 50000u, 75000u, 100000u
     };
     static const uint32_t kQuickGrid[] = {0u, 10u, 100u, 1000u, 10000u, 100000u};
-    if (has_only_d && only_d > max_diff_cli) {
+    if (has_only_d && !oracle_schedule && only_d > max_diff_cli) {
         std::fprintf(stderr, "--only-d=%u exceeds --max-diff=%u\n", only_d, max_diff_cli);
+        return 2;
+    }
+    if (has_only_d && static_cast<uint64_t>(only_d) > 2ULL * static_cast<uint64_t>(n_base)) {
+        std::fprintf(stderr, "--only-d=%u exceeds maximum feasible difference 2*N=%llu for --n=%u\n",
+                     only_d, 2ULL * static_cast<unsigned long long>(n_base), n_base);
         return 2;
     }
     const uint32_t* grid = has_only_d ? &only_d : (quick ? kQuickGrid : kFullGrid);
@@ -366,6 +371,7 @@ int main(int argc, char** argv) {
     std::printf("%-7s %-9s %-9s %-9s %-10s %-10s %-8s %-11s %-10s\n",
                 "d", "enc_ms", "loc_ms", "dec_ms", "dgram_B", "payload_B", "B/diff", "dec_mem_MiB", "idx_MiB");
 
+    size_t ran_cells = 0u;
     for (size_t gi = 0u; gi < grid_n; ++gi) {
         const uint32_t d = grid[gi];
         if (!oracle_schedule && d > max_diff_cli) continue;
@@ -545,6 +551,7 @@ int main(int argc, char** argv) {
                     static_cast<double>(dec_engine_and_mt) / 1048576.0,
                     static_cast<double>(idx_bytes) / 1048576.0);
 
+        ++ran_cells;
         if (jf) {
             std::fprintf(
                 jf,
@@ -571,5 +578,9 @@ int main(int argc, char** argv) {
     }
 
     if (jf) std::fclose(jf);
+    if (ran_cells == 0u) {
+        std::fprintf(stderr, "ERROR: benchmark produced 0 feasible difference points\n");
+        return 2;
+    }
     return 0;
 }

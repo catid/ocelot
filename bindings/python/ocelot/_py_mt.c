@@ -22,7 +22,7 @@
 #include <Python.h>
 
 #include "ocelot.h"
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if defined(__x86_64__) || defined(_M_X64)
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
@@ -448,19 +448,25 @@ typedef struct {
     uint32_t sync_cb_depth;
 } PyMtExecCtx;
 
-static PyObject *g_ocelot_error_type = NULL;
+#define OCELOT_PY_INTERP_ERR_KEY "__ocelot_py_mt_error_type__"
 
 static void raise_sync_bad_state(void) {
-    if (g_ocelot_error_type != NULL) {
+    PyInterpreterState *interp = PyInterpreterState_Get();
+    PyObject *idict = interp ? PyInterpreterState_GetDict(interp) : NULL;
+    PyObject *err_type = idict ? PyDict_GetItemString(idict, OCELOT_PY_INTERP_ERR_KEY) : NULL;
+    if (err_type != NULL) {
+        Py_INCREF(err_type);
         PyObject *arg = PyLong_FromLong((long)OCELOT_BAD_STATE);
         if (arg != NULL) {
-            PyErr_SetObject(g_ocelot_error_type, arg);
+            PyErr_SetObject(err_type, arg);
             Py_DECREF(arg);
+            Py_DECREF(err_type);
             return;
         }
+        Py_DECREF(err_type);
         PyErr_Clear();
     }
-    PyErr_SetString(PyExc_RuntimeError, "OCELOT_BAD_STATE (-4)");
+    PyErr_Format(PyExc_RuntimeError, "OCELOT_BAD_STATE (%d)", (int)OCELOT_BAD_STATE);
 }
 
 static _Atomic uint64_t g_next_tid = 1ULL;
@@ -1138,6 +1144,7 @@ typedef struct {
     int poisoned;
     int fork_invalidated;
     uint64_t reset_epoch;
+    uint64_t reset_owner_tid;
     int reset_active;
     int reset_publishing;
     ocelot_sync_config_t sync_cfg;
@@ -1187,7 +1194,7 @@ static void arena_unwind_abandoned_py_mut_locked(NativeArenaInner *in) {
         in->reset_publishing = 0;
         in->poisoned = 1;
     }
-    in->reset_active = 0;
+    in->reset_active = 0; in->reset_owner_tid = 0ULL;
 }
 
 /* Must be called with in->sync->mu held (or exclusive refcnt == 0); atomically detaches live pointer
@@ -1217,7 +1224,7 @@ static DetachedArenaResources native_arena_detach_if_ready_locked(NativeArenaInn
     in->alloc_bytes = 0u;
     in->handle = NULL;
     in->poisoned = 0;
-    in->reset_active = 0;
+    in->reset_active = 0; in->reset_owner_tid = 0ULL;
     in->reset_publishing = 0;
     in->sync_op_active = 0;
     in->sync_cb_active = 0;
@@ -1297,7 +1304,7 @@ static PyMtOsSync *arena_ensure_gen(NativeArenaInner *in) {
         if (had_in_flight > 0u) {
             in->fork_invalidated = 1;
             in->poisoned = 1;
-            in->reset_active = 0;
+            in->reset_active = 0; in->reset_owner_tid = 0ULL;
             in->reset_publishing = 0;
         }
 
@@ -1312,7 +1319,7 @@ static PyMtOsSync *arena_ensure_gen(NativeArenaInner *in) {
                 if (in->py_mut_depth > 0u || in->sync_op_active != 0) {
                     in->fork_invalidated = 1;
                     in->poisoned = 1;
-                    in->reset_active = 0;
+                    in->reset_active = 0; in->reset_owner_tid = 0ULL;
                     in->reset_publishing = 0;
                     in->sync_op_active = 0;
                     in->sync_cb_active = 0;
@@ -1339,7 +1346,7 @@ static PyMtOsSync *arena_ensure_gen(NativeArenaInner *in) {
                 in->active_ops = 0u;
                 in->in_flight_mut = 0u;
                 in->py_mut_depth = 0u;
-                in->reset_active = 0;
+                in->reset_active = 0; in->reset_owner_tid = 0ULL;
                 in->reset_publishing = 0;
             }
         } else {
@@ -1352,7 +1359,7 @@ static PyMtOsSync *arena_ensure_gen(NativeArenaInner *in) {
             in->sync_cb_active = 0;
             in->sync_op_tid = 0ULL;
             in->sync_op_os_tid = 0ULL;
-            in->reset_active = 0;
+            in->reset_active = 0; in->reset_owner_tid = 0ULL;
             in->owner_tid = 0ULL;
             in->owner_os_tid = 0ULL;
             in->active_ops = 0u;
@@ -1804,6 +1811,7 @@ static PyObject *NativeArena_close(NativeArenaObject *self, PyObject *Py_UNUSED(
         return NULL;
     }
     uint64_t cur_os_tid = py_mt_os_tid();
+    uint32_t caller_cb_depth = py_mt_sync_cb_depth();
     int same_os_err = 0;
     int reentrant_sync_err = 0;
     Py_BEGIN_ALLOW_THREADS
@@ -1811,21 +1819,19 @@ static PyObject *NativeArena_close(NativeArenaObject *self, PyObject *Py_UNUSED(
     DetachedArenaResources d;
     memset(&d, 0, sizeof(d));
     if (s && py_mt_os_lock(s) == 0) {
-        if (in->sync_op_active && in->sync_op_tid == me) {
+        if ((in->sync_op_active && (in->sync_op_tid == me || in->sync_cb_active || caller_cb_depth > 0u)) ||
+            (in->owner_tid != me && (in->active_ops > 0u || in->lock_depth > 0u) && caller_cb_depth > 0u)) {
             reentrant_sync_err = 1;
         } else if (in->owner_tid != me || (in->sync_op_active && in->sync_op_tid != me)) {
             while ((in->owner_tid != me && in->active_ops > 0u) ||
                    (in->sync_op_active && in->sync_op_tid != me)) {
-                if ((in->owner_tid != me && in->owner_os_tid != 0ULL && in->owner_os_tid == cur_os_tid) ||
-                    (in->sync_op_active && in->sync_op_tid == me)) {
-                    if (in->sync_op_active && in->sync_op_tid == me) {
-                        reentrant_sync_err = 1;
-                    } else {
-                        same_os_err = 1;
-                    }
+                if ((in->sync_op_active && (in->sync_op_tid == me || in->sync_cb_active || caller_cb_depth > 0u)) ||
+                    (in->owner_tid != me && in->active_ops > 0u && caller_cb_depth > 0u)) {
+                    reentrant_sync_err = 1;
                     break;
                 }
-                if (in->sync_op_active && in->sync_op_os_tid != 0ULL && in->sync_op_os_tid == cur_os_tid) {
+                if ((in->owner_tid != me && in->owner_os_tid != 0ULL && in->owner_os_tid == cur_os_tid) ||
+                    (in->sync_op_active && in->sync_op_os_tid != 0ULL && in->sync_op_os_tid == cur_os_tid)) {
                     same_os_err = 1;
                     break;
                 }
@@ -1835,7 +1841,9 @@ static PyObject *NativeArena_close(NativeArenaObject *self, PyObject *Py_UNUSED(
                 py_mt_os_wait(s);
             }
             if (!same_os_err && !reentrant_sync_err && in->owner_tid != me && in->lock_depth > 0u) {
-                if (in->owner_os_tid != 0ULL && in->owner_os_tid == cur_os_tid) {
+                if (caller_cb_depth > 0u) {
+                    reentrant_sync_err = 1;
+                } else if (in->owner_os_tid != 0ULL && in->owner_os_tid == cur_os_tid) {
                     same_os_err = 1;
                 } else {
 #if OCELOT_PY_ENABLE_TEST_HOOKS
@@ -1849,11 +1857,11 @@ static PyObject *NativeArena_close(NativeArenaObject *self, PyObject *Py_UNUSED(
 #else
                     (void)timed_out;
 #endif
-                    /* R5-P1-08 & R7-P2-06: Recheck active_ops under native mutex after timed wait; record
-                     * post-timeout active wait strictly when the 50 ms wait actually expired! */
+                    /* R5-P1-08 & R7-P2-06 & R3-SC-P1-01: Recheck active_ops & callback conflicts under native mutex after timed wait! */
                     while ((in->owner_tid != me && in->active_ops > 0u) ||
                            (in->sync_op_active && in->sync_op_tid != me)) {
-                        if (in->sync_op_active && in->sync_op_tid == me) {
+                        if ((in->sync_op_active && (in->sync_op_tid == me || in->sync_cb_active || caller_cb_depth > 0u)) ||
+                            (in->owner_tid != me && in->active_ops > 0u && caller_cb_depth > 0u)) {
                             reentrant_sync_err = 1;
                             break;
                         }
@@ -2064,7 +2072,7 @@ static PyObject *NativeArena_begin_reset(NativeArenaObject *self, PyObject *Py_U
             !in->sync_op_active && !(in->has_sync_cfg && in->origin_fork_gen != current_fork_gen())) {
             in->reset_epoch += 1ULL;
             if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
-            in->reset_active = 1;
+            in->reset_active = 1; in->reset_owner_tid = in->owner_tid;
             out_epoch = in->reset_epoch;
         }
         arena_monitor_release(in, 0, 0);
@@ -2075,7 +2083,7 @@ static PyObject *NativeArena_begin_reset(NativeArenaObject *self, PyObject *Py_U
         Py_BEGIN_ALLOW_THREADS
         if (arena_monitor_acquire(in, 0, 0) == 0) {
             if (in->reset_epoch == out_epoch && !in->reset_publishing) {
-                in->reset_active = 0;
+                in->reset_active = 0; in->reset_owner_tid = 0ULL;
             }
             arena_monitor_release(in, 0, 0);
         }
@@ -2157,7 +2165,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
                         in->reset_epoch += 1ULL;
                         if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                     }
-                    in->reset_active = 1;
+                    in->reset_active = 1; in->reset_owner_tid = in->owner_tid;
                     in->reset_publishing = 1;
                     out_reset_epoch = in->reset_epoch;
                     out_handle_addr = (uintptr_t)new_enc;
@@ -2179,7 +2187,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
                         in->reset_epoch += 1ULL;
                         if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                     }
-                    in->reset_active = 1;
+                    in->reset_active = 1; in->reset_owner_tid = in->owner_tid;
                     in->reset_publishing = 1;
                     out_reset_epoch = in->reset_epoch;
                     out_handle_addr = (uintptr_t)new_dec;
@@ -2202,7 +2210,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
                         in->reset_epoch += 1ULL;
                         if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                     }
-                    in->reset_active = 1;
+                    in->reset_active = 1; in->reset_owner_tid = in->owner_tid;
                     in->reset_publishing = 1;
                     out_reset_epoch = in->reset_epoch;
                     out_handle_addr = (uintptr_t)in->handle;
@@ -2221,7 +2229,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
                         in->reset_epoch += 1ULL;
                         if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                     }
-                    in->reset_active = 1;
+                    in->reset_active = 1; in->reset_owner_tid = in->owner_tid;
                     in->reset_publishing = 1;
                     out_reset_epoch = in->reset_epoch;
                     out_handle_addr = (uintptr_t)in->handle;
@@ -2243,7 +2251,7 @@ static PyObject *NativeArena_exec_reset(NativeArenaObject *self, PyObject *const
         Py_BEGIN_ALLOW_THREADS
         if (arena_monitor_acquire(in, 0, 0) == 0) {
             if (in->reset_epoch == out_reset_epoch) {
-                in->reset_active = 0;
+                in->reset_active = 0; in->reset_owner_tid = 0ULL;
                 in->reset_publishing = 0;
                 in->poisoned = 1;
             }
@@ -2404,7 +2412,7 @@ static PyObject *NativeArena_exec_sync_reset(NativeArenaObject *self, PyObject *
                             in->reset_epoch += 1ULL;
                             if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                         }
-                        in->reset_active = 1;
+                        in->reset_active = 1; in->reset_owner_tid = in->owner_tid;
                         in->reset_publishing = 1;
                         out_reset_epoch = in->reset_epoch;
                         out_handle_addr = (uintptr_t)new_enc;
@@ -2430,7 +2438,7 @@ static PyObject *NativeArena_exec_sync_reset(NativeArenaObject *self, PyObject *
                             in->reset_epoch += 1ULL;
                             if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                         }
-                        in->reset_active = 1;
+                        in->reset_active = 1; in->reset_owner_tid = in->owner_tid;
                         in->reset_publishing = 1;
                         out_reset_epoch = in->reset_epoch;
                         out_handle_addr = (uintptr_t)new_dec;
@@ -2459,7 +2467,7 @@ static PyObject *NativeArena_exec_sync_reset(NativeArenaObject *self, PyObject *
                         in->reset_epoch += 1ULL;
                         if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                     }
-                    in->reset_active = 1;
+                    in->reset_active = 1; in->reset_owner_tid = in->owner_tid;
                     in->reset_publishing = 1;
                     out_reset_epoch = in->reset_epoch;
                     out_handle_addr = (uintptr_t)in->handle;
@@ -2482,7 +2490,7 @@ static PyObject *NativeArena_exec_sync_reset(NativeArenaObject *self, PyObject *
                         in->reset_epoch += 1ULL;
                         if (in->reset_epoch == 0ULL) in->reset_epoch = 1ULL;
                     }
-                    in->reset_active = 1;
+                    in->reset_active = 1; in->reset_owner_tid = in->owner_tid;
                     in->reset_publishing = 1;
                     out_reset_epoch = in->reset_epoch;
                     out_handle_addr = (uintptr_t)in->handle;
@@ -2504,7 +2512,7 @@ static PyObject *NativeArena_exec_sync_reset(NativeArenaObject *self, PyObject *
         Py_BEGIN_ALLOW_THREADS
         if (arena_monitor_acquire(in, 0, 0) == 0) {
             if (in->reset_epoch == out_reset_epoch) {
-                in->reset_active = 0;
+                in->reset_active = 0; in->reset_owner_tid = 0ULL;
                 in->reset_publishing = 0;
                 in->poisoned = 1;
             }
@@ -2534,7 +2542,7 @@ static PyObject *NativeArena_commit_reset(NativeArenaObject *self, PyObject *con
         if (!atomic_load_explicit(&in->closed, memory_order_relaxed) &&
             in->ptr != NULL && !in->fork_invalidated &&
             in->reset_publishing && in->reset_epoch == (uint64_t)req_epoch) {
-            in->reset_active = 0;
+            in->reset_active = 0; in->reset_owner_tid = 0ULL;
             in->reset_publishing = 0;
             in->poisoned = 0;
             ok = 1;
@@ -2575,7 +2583,7 @@ static PyObject *NativeArena_abort_reset(NativeArenaObject *self, PyObject *cons
                 in->poisoned = 1;
                 did_poison = 1;
             } else {
-                in->reset_active = 0;
+                in->reset_active = 0; in->reset_owner_tid = 0ULL;
             }
         }
         arena_monitor_release(in, 0, 0);
@@ -2604,7 +2612,7 @@ static PyObject *NativeArena_release_reset(NativeArenaObject *self, PyObject *co
                 in->reset_publishing = 0;
                 in->poisoned = 1;
             }
-            in->reset_active = 0;
+            in->reset_active = 0; in->reset_owner_tid = 0ULL;
         }
         arena_monitor_release(in, 0, 0);
     }
@@ -4348,7 +4356,6 @@ static int sync_op_has_immediate_conflict(NativeArenaInner *in, uint64_t me, uin
     }
     int conflict = 0;
     if (atomic_load_explicit(&in->closed, memory_order_relaxed) ||
-        in->fork_invalidated || in->poisoned || !in->handle ||
         in->origin_fork_gen != current_fork_gen()) {
         conflict = 1;
     } else if (in->sync_op_active) {
@@ -4356,20 +4363,26 @@ static int sync_op_has_immediate_conflict(NativeArenaInner *in, uint64_t me, uin
             (in->sync_op_os_tid != 0ULL && in->sync_op_os_tid == cur_os_tid)) {
             conflict = 1;
         }
-    } else if ((in->lock_depth > 0u && in->owner_tid != me) || in->reset_active || in->reset_publishing) {
+    } else if (in->lock_depth > 0u && in->owner_tid != me) {
+        /* R3-SC-P1-02: Never inspect mutable reset/poisoned/handle fields while a foreign monitor owner holds lock_depth > 0! */
         if (caller_cb_depth > 0u ||
-            ((in->reset_active || in->reset_publishing) && in->owner_tid == me) ||
-            (in->lock_depth > 0u && in->owner_tid != me && in->owner_os_tid != 0ULL && in->owner_os_tid == cur_os_tid)) {
+            (in->owner_os_tid != 0ULL && in->owner_os_tid == cur_os_tid)) {
             conflict = 1;
         }
+    } else if (in->reset_active || in->reset_publishing) {
+        if (caller_cb_depth > 0u || in->owner_tid == me || in->reset_owner_tid == me) {
+            conflict = 1;
+        }
+    } else if (in->fork_invalidated || in->poisoned || !in->handle) {
+        conflict = 1;
     }
     py_mt_os_unlock(s);
     return conflict;
 }
 
 /* Reserve exclusive sync-operation ownership under the short native mutex BEFORE invoking any
- * Python buffer callbacks, rejecting conflicting callback/reentrant operations immediately without
- * entering a blocking monitor wait [R2-SC1-P1-01, R2-SC1-P1-02]. */
+ * Python buffer callbacks, resolving foreign monitor ownership before inspecting mutable reset
+ * state while rejecting conflicting callback/reentrant operations immediately [R2-SC1-P1-01..02, R3-SC-P1-02]. */
 static int sync_op_reserve(NativeArenaInner *in, int is_mut, int has_cb) {
     if (!in || atomic_load_explicit(&in->closed, memory_order_acquire) ||
         in->origin_fork_gen != current_fork_gen()) {
@@ -4388,7 +4401,6 @@ static int sync_op_reserve(NativeArenaInner *in, int is_mut, int has_cb) {
     if (s && py_mt_os_lock(s) == 0) {
         for (;;) {
             if (atomic_load_explicit(&in->closed, memory_order_relaxed) ||
-                in->fork_invalidated || in->poisoned || !in->handle ||
                 in->origin_fork_gen != current_fork_gen()) {
                 break;
             }
@@ -4400,15 +4412,23 @@ static int sync_op_reserve(NativeArenaInner *in, int is_mut, int has_cb) {
                 py_mt_os_wait(s);
                 continue;
             }
-            if ((in->lock_depth > 0u && in->owner_tid != me) || in->reset_active || in->reset_publishing) {
+            if (in->lock_depth > 0u && in->owner_tid != me) {
                 if (caller_cb_depth > 0u ||
-                    ((in->reset_active || in->reset_publishing) && in->owner_tid == me) ||
-                    (in->lock_depth > 0u && in->owner_tid != me &&
-                     in->owner_os_tid != 0ULL && in->owner_os_tid == cur_os_tid)) {
+                    (in->owner_os_tid != 0ULL && in->owner_os_tid == cur_os_tid)) {
                     break;
                 }
                 py_mt_os_wait(s);
                 continue;
+            }
+            if (in->reset_active || in->reset_publishing) {
+                if (caller_cb_depth > 0u || in->owner_tid == me || in->reset_owner_tid == me) {
+                    break;
+                }
+                py_mt_os_wait(s);
+                continue;
+            }
+            if (in->fork_invalidated || in->poisoned || !in->handle) {
+                break;
             }
             in->sync_op_active = 1;
             in->sync_cb_active = has_cb ? 1 : 0;
@@ -5967,15 +5987,21 @@ static PyObject *py_set_error_type(PyObject *self, PyObject *err_cls) {
         PyErr_SetString(PyExc_TypeError, "set_error_type expects an exception class");
         return NULL;
     }
-    Py_INCREF(err_cls);
-    Py_XDECREF(g_ocelot_error_type);
-    g_ocelot_error_type = err_cls;
+    PyInterpreterState *interp = PyInterpreterState_Get();
+    PyObject *idict = interp ? PyInterpreterState_GetDict(interp) : NULL;
+    if (!idict) {
+        PyErr_SetString(PyExc_RuntimeError, "ocelot._py_mt failed to access interpreter dictionary");
+        return NULL;
+    }
+    if (PyDict_SetItemString(idict, OCELOT_PY_INTERP_ERR_KEY, err_cls) < 0) {
+        return NULL;
+    }
     Py_RETURN_NONE;
 }
 
 static PyObject *py_cpu_has_ssse3(PyObject *self, PyObject *Py_UNUSED(ignored)) {
     (void)self;
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if defined(__x86_64__) || defined(_M_X64)
 #if defined(_MSC_VER)
     int info[4] = {0, 0, 0, 0};
     __cpuid(info, 1);

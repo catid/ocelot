@@ -35,6 +35,15 @@ def _select_pub_series(recs: list[dict], key_bytes: int, mode: str) -> list[dict
 
 
 def render_chart(recs: list[dict], out_png: pathlib.Path, cpu_label: str) -> None:
+    if not recs:
+        raise ValueError("cannot render chart from empty record list")
+    for idx, r in enumerate(recs):
+        if ("max_diff" in r) != ("schedule_policy" in r):
+            raise ValueError(f"row {idx}: max_diff and schedule_policy must appear together or neither")
+    has_modern = any("max_diff" in r or "schedule_policy" in r for r in recs)
+    if has_modern:
+        if not all(r.get("schedule_policy") == "blind_geom16" and r.get("max_diff") == 100000 for r in recs):
+            raise ValueError("modern publication chart requires schedule_policy == 'blind_geom16' and max_diff == 100000 on every row")
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt

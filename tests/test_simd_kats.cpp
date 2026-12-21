@@ -1574,6 +1574,10 @@ static void test_sync_kernels_and_wire_parity(
             (void)ocelot_sync_encoder_init(&cfg_sc, ea_sc, ews, &enc_sc);
             (void)ocelot_sync_encoder_init(&cfg_hw, ea_hw, ews, &enc_hw);
             (void)ocelot_sync_decoder_init(&cfg_hw, da_hw, dws, &dec_hw);
+            /* Bind exact kernel table pointer directly so pure-SSSE3 (-mno-pclmul) wire parity
+             * executes `pure_s3` rather than re-resolving shared OCELOT_ISA_SSSE3 to hardware PCLMUL! */
+            if (enc_hw) enc_hw->impl.sketch.kt = kt;
+            if (dec_hw) dec_hw->impl.sketch.kt = kt;
             (void)ocelot_sync_encoder_ingest_batch(enc_sc, rem_k.data(), n_rem);
             (void)ocelot_sync_encoder_ingest_batch(enc_hw, rem_k.data(), n_rem);
             (void)ocelot_sync_decoder_ingest_local_batch(dec_hw, loc_k.data(), n_loc);
@@ -1671,15 +1675,32 @@ int main() {
 #if defined(OCELOT_HAS_KERNEL_SYNC_SSSE3) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
         if (id == static_cast<int>(OCELOT_ISA_SSSE3) && kt_sync != nullptr) {
             /* On PCLMUL-capable CPUs, OCELOT_ISA_SSSE3 resolves to hardware-PCLMUL kSsse3Kernels (OC-BUG-01);
-             * also directly exercise pure-SSSE3 (-mno-pclmul) kSyncSsse3PureKernels across all 20 counts + wire KATs! */
-            if (kt != nullptr) {
+             * on PCLMUL-disabled SSSE3 CPUs, stream returns OCELOT_UNSUPPORTED_ISA while sync resolves to pure_s3! */
+            const ocelot::OcelotKernelTable* pure_s3 = ocelot::ocelot_get_sync_kernels_ssse3_pure();
+            if (!pure_s3) {
+                fail_msg("SSSE3_PURE", "ocelot_get_sync_kernels_ssse3_pure", "returned null table");
+            } else if (kt != nullptr) {
                 if (kt_sync != kt) {
                     fail_msg("SSSE3", "ocelot_resolve_sync_kernels", "expected hardware-PCLMUL kSsse3Kernels when PCLMUL is present");
                 }
-            }
-            const ocelot::OcelotKernelTable* pure_s3 = ocelot::ocelot_get_sync_kernels_ssse3_pure();
-            if (pure_s3 && pure_s3 != kt_sync) {
-                test_sync_kernels_and_wire_parity(scalar, pure_s3);
+                if (pure_s3 == kt_sync) {
+                    fail_msg("SSSE3_PURE", "table_distinctness", "pure-SSSE3 table unexpectedly aliased hardware-PCLMUL table");
+                } else {
+                    const int before_pure = g_failures;
+                    test_sync_kernels_and_wire_parity(scalar, pure_s3);
+                    if (g_failures == before_pure) {
+                        printf("[PASS] SSSE3_PURE (-mno-pclmul direct sync kernels & 18-case OCSY wire parity)\n");
+                    }
+                }
+            } else {
+                if (st != OCELOT_UNSUPPORTED_ISA) {
+                    fail_msg("SSSE3", "ocelot_resolve_kernels", "expected OCELOT_UNSUPPORTED_ISA on PCLMUL-disabled CPU");
+                }
+                if (kt_sync != pure_s3) {
+                    fail_msg("SSSE3_PURE", "ocelot_resolve_sync_kernels", "expected pure-SSSE3 fallback table on PCLMUL-disabled CPU");
+                } else {
+                    printf("[PASS] SSSE3_PURE (PCLMUL-disabled runtime fallback resolved to pure-SSSE3 sync)\n");
+                }
             }
         }
 #endif

@@ -78,7 +78,7 @@ static ocelot_status_t sync_try_plane2_and_commit(
             (void)ocelot::sync_build_local(dec, 0u, ocelot::kSyncP2Groups);
         }
 
-        uint32_t s2a_err = ocelot::kSyncS2aOk;
+        uint32_t s2a_err = dec.prepare_stage2a_err;
         for (uint32_t w = 0u; w < eff_nw; ++w) {
             if (dec.worker_stage2a_err[w] > s2a_err) s2a_err = dec.worker_stage2a_err[w];
         }

@@ -310,15 +310,15 @@ bool sync_m4ri_factor_and_backsub_local(
         if (err > dec.worker_stage2a_err[wid]) dec.worker_stage2a_err[wid] = err;
     };
 
-    if (invoke_sync_binary_factor(dec.sketch.kt, &sys, &ks) == 0u) {
-        record_err(kSyncS2aNeedMore);
-        return false;
-    }
-
-    const uint32_t rank_g = sys.rank;
-    const uint32_t c_g    = n_g - rank_g;
+    const uint32_t factor_ok = invoke_sync_binary_factor(dec.sketch.kt, &sys, &ks);
+    const uint32_t rank_g    = sys.rank;
+    const uint32_t c_g       = n_g - rank_g;
     if (c_g > 256u) {
         record_err((m_g >= 768u) ? kSyncS2aHardCap : kSyncS2aNullityCap);
+        return false;
+    }
+    if (factor_ok == 0u) {
+        record_err(kSyncS2aNeedMore);
         return false;
     }
     p2.grp_nullity[g] = c_g;
