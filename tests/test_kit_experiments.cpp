@@ -1933,6 +1933,97 @@ static void test_r2_pinsketch_invalidation_and_s3_cache() {
         CHECK(ocelot_stream_decoder_poll(dec, 0u, 0u, &prog) == OCELOT_OK);
         CHECK(prog.kind == OCELOT_PROGRESS_NEED_INPUT);
     }
+
+    /* R7: Stateful PinSketch does NOT re-fire on intermediate continuation polls during active peeling,
+     * yet still rescues a residual reduced to <= 32 when hitting force_attempt=1 or max_cells! */
+    {
+        ocelot_stream_config_t cfg{};
+        cfg.key_bytes = 4u;
+        cfg.cell_kind = static_cast<uint8_t>(OCELOT_CELL_PAIR3);
+        cfg.prf       = OCELOT_PRF_AES128_MMO;
+        cfg.flags     = OCELOT_STREAM_FLAG_PINSKETCH_D32;
+        cfg.max_keys  = 128u;
+        cfg.max_cells = 128u;
+        cfg.max_diff  = 128u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x81u + i);
+
+        ocelot_stream_plan_t pl{};
+        CHECK(ocelot_stream_plan(&cfg, 1u, &pl) == OCELOT_OK);
+        AlignedBuf ea(pl.encoder_workspace_bytes), da(pl.decoder_workspace_bytes);
+        ocelot_stream_encoder_t* enc = nullptr;
+        ocelot_stream_decoder_t* dec = nullptr;
+        CHECK(ocelot_stream_encoder_init(&cfg, ea.ptr, ea.cap, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_init(&cfg, da.ptr, da.cap, nullptr, &dec) == OCELOT_OK);
+
+        /* Use d = 64 (> 32) so Packet-0 (16 cells) cleanly latches stateful_pinsketch_tried = 1 */
+        uint64_t rng = 0x91919191ULL;
+        std::vector<uint32_t> rkeys(64u);
+        for (uint32_t i = 0u; i < 64u; ++i) rkeys[i] = static_cast<uint32_t>(next_u64(rng) | 1ULL);
+        CHECK(ocelot_stream_encoder_ingest_batch(enc, rkeys.data(), 64u) == OCELOT_OK);
+
+        std::vector<uint8_t> frame(pl.packet0_frame_bytes + 4096u);
+        size_t flen = 0u;
+        CHECK(ocelot_stream_encoder_emit_cells(enc, 0u, 16u, frame.data(), frame.size(), &flen) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_ingest_frame(dec, frame.data(), flen) == OCELOT_OK);
+        ocelot_progress_t prog{};
+        CHECK(ocelot_stream_decoder_poll(dec, UINT32_MAX, 0u, &prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_NEED_INPUT && dec->stateful_pinsketch_tried == 1u);
+
+        /* Stream 1 cell at a time: once peeling reduces residual to <= 32 (peeled >= 32) while still NEED_INPUT,
+         * poll(0, 0) must stay NEED_INPUT (no intermediate PinSketch re-fire), poll(0, 1) reports MORE_WORK,
+         * and poll(UINT32_MAX, 1) rescues all 64 keys via stateful PinSketch! */
+        uint32_t sent = 16u;
+        bool saw_forced_rescue = false;
+        while (sent < cfg.max_cells && prog.kind != OCELOT_PROGRESS_VERIFIED) {
+            CHECK(ocelot_stream_encoder_emit_cells(enc, sent, 1u, frame.data(), frame.size(), &flen) == OCELOT_OK);
+            CHECK(ocelot_stream_decoder_ingest_frame(dec, frame.data(), flen) == OCELOT_OK);
+            sent += 1u;
+            CHECK(ocelot_stream_decoder_poll(dec, UINT32_MAX, 0u, &prog) == OCELOT_OK);
+            if (prog.kind == OCELOT_PROGRESS_NEED_INPUT && dec->peeled_set.num_keys >= 32u) {
+                CHECK(dec->stateful_pinsketch_tried == 0u);
+                ocelot_progress_t p0{};
+                CHECK(ocelot_stream_decoder_poll(dec, 0u, 0u, &p0) == OCELOT_OK);
+                CHECK(p0.kind == OCELOT_PROGRESS_NEED_INPUT);
+                CHECK(ocelot_stream_decoder_poll(dec, 0u, 1u, &p0) == OCELOT_OK);
+                CHECK(p0.kind == OCELOT_PROGRESS_MORE_WORK);
+                CHECK(ocelot_stream_decoder_poll(dec, UINT32_MAX, 1u, &prog) == OCELOT_OK);
+                CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 64u && prog.local_count == 0u);
+                saw_forced_rescue = true;
+                break;
+            }
+        }
+        CHECK(saw_forced_rescue);
+        CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 64u && prog.local_count == 0u);
+
+        /* Also verify failed terminal PinSketch (residual > 32 at rx == max_cells) latches stateful_pinsketch_tried=1
+         * so subsequent poll(0, 0) returns EXHAUSTED instead of spinning on MORE_WORK! */
+        ocelot_stream_config_t cfg_ex = cfg;
+        cfg_ex.max_keys  = 96u;
+        cfg_ex.max_cells = 24u;
+        cfg_ex.max_diff  = 96u;
+        ocelot_stream_plan_t pl_ex{};
+        CHECK(ocelot_stream_plan(&cfg_ex, 1u, &pl_ex) == OCELOT_OK);
+        AlignedBuf ea_ex(pl_ex.encoder_workspace_bytes), da_ex(pl_ex.decoder_workspace_bytes);
+        ocelot_stream_encoder_t* enc_ex = nullptr;
+        ocelot_stream_decoder_t* dec_ex = nullptr;
+        CHECK(ocelot_stream_encoder_init(&cfg_ex, ea_ex.ptr, ea_ex.cap, nullptr, &enc_ex) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_init(&cfg_ex, da_ex.ptr, da_ex.cap, nullptr, &dec_ex) == OCELOT_OK);
+        std::vector<uint32_t> rkeys60(60u);
+        for (uint32_t i = 0u; i < 60u; ++i) rkeys60[i] = static_cast<uint32_t>(next_u64(rng) | 1ULL);
+        CHECK(ocelot_stream_encoder_ingest_batch(enc_ex, rkeys60.data(), 60u) == OCELOT_OK);
+        std::vector<uint8_t> fex(pl_ex.packet0_frame_bytes + 4096u);
+        size_t lex = 0u;
+        CHECK(ocelot_stream_encoder_emit_cells(enc_ex, 0u, 16u, fex.data(), fex.size(), &lex) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_ingest_frame(dec_ex, fex.data(), lex) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_poll(dec_ex, UINT32_MAX, 0u, &prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_NEED_INPUT && dec_ex->stateful_pinsketch_tried == 1u);
+        CHECK(ocelot_stream_encoder_emit_cells(enc_ex, 16u, 8u, fex.data(), fex.size(), &lex) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_ingest_frame(dec_ex, fex.data(), lex) == OCELOT_OK);
+        dec_ex->stateful_pinsketch_tried = false;
+        CHECK(ocelot_stream_decoder_poll(dec_ex, UINT32_MAX, 0u, &prog) == OCELOT_EXHAUSTED);
+        CHECK(dec_ex->stateful_pinsketch_tried == 1u);
+        CHECK(ocelot_stream_decoder_poll(dec_ex, 0u, 0u, &prog) == OCELOT_EXHAUSTED);
+    }
 }
 
 } // namespace

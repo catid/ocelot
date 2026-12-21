@@ -372,7 +372,32 @@ __attribute__((always_inline)) static inline uint64_t hash_key_local(
 }
 
 /* Open-addressed dense key set living entirely in caller arena (-1 = empty, -2 = tombstone) */
-struct ArenaKeySet {
+__attribute__((noinline)) static inline int32_t find_with_hash_sharded_static(
+    const int32_t* slots,
+    const uint8_t* key_store,
+    uint32_t key_bytes,
+    size_t slot_mask,
+    size_t max_probe_seen,
+    const uint8_t* key,
+    uint64_t h) noexcept {
+    const size_t smask = slot_mask >> 5u;
+    const size_t sbase = static_cast<size_t>(h >> 59u) * (smask + 1u);
+    size_t pos = sbase | (static_cast<size_t>(h) & smask);
+    const size_t limit = (max_probe_seen < smask) ? max_probe_seen : smask;
+    for (size_t probes = 0u; probes <= limit; ++probes) {
+        const int32_t v = slots[pos];
+        if (v == -1) return -1;
+        if (v >= 0) {
+            const uint8_t* cand = key_store + static_cast<size_t>(v) * key_bytes;
+            if (memcmp(cand, key, key_bytes) == 0) return v;
+        }
+        pos = sbase | ((pos + 1u) & smask);
+    }
+    return -1;
+}
+
+template <bool AllowSharding = false>
+struct ArenaKeySetBase {
     static constexpr size_t kMaxProbeLimit = 256u;
     static constexpr uint32_t kDefaultResaltAttempts = 4u;
 
@@ -399,17 +424,24 @@ struct ArenaKeySet {
     static constexpr size_t kShardedMaskMin = 16383u; /* cap >= 16,384 => 32 shards of >= 512 slots (overflow < 2^-142) */
 
     __attribute__((always_inline)) inline size_t shard_mask() const noexcept {
-        return (slot_mask >= kShardedMaskMin) ? (slot_mask >> 5u) : slot_mask;
+        if constexpr (AllowSharding) {
+            return (slot_mask >= kShardedMaskMin) ? (slot_mask >> 5u) : slot_mask;
+        } else {
+            return slot_mask;
+        }
     }
 
     __attribute__((always_inline)) inline void shard_bounds(uint64_t h, size_t& out_base, size_t& out_mask) const noexcept {
-        if (slot_mask >= kShardedMaskMin) {
-            out_mask = slot_mask >> 5u;
-            out_base = static_cast<size_t>(h >> 59u) * (out_mask + 1u);
-        } else {
-            out_mask = slot_mask;
-            out_base = 0u;
+        if constexpr (AllowSharding) {
+            if (slot_mask >= kShardedMaskMin) {
+                out_mask = slot_mask >> 5u;
+                out_base = static_cast<size_t>(h >> 59u) * (out_mask + 1u);
+                return;
+            }
         }
+        (void)h;
+        out_mask = slot_mask;
+        out_base = 0u;
     }
 
     __attribute__((always_inline)) inline size_t effective_probe_limit() const noexcept {
@@ -541,10 +573,13 @@ struct ArenaKeySet {
 
     __attribute__((always_inline)) inline int32_t find_with_hash(const uint8_t* key, uint64_t h) const noexcept {
         if (!slots || num_keys == 0u) return -1;
-        size_t sbase = 0u, smask = 0u;
-        shard_bounds(h, sbase, smask);
-        size_t pos = sbase | (static_cast<size_t>(h) & smask);
-        const size_t limit = (max_probe_seen < smask) ? max_probe_seen : smask;
+        if constexpr (AllowSharding) {
+            if (slot_mask >= kShardedMaskMin) {
+                return find_with_hash_sharded_static(slots, key_store, key_bytes, slot_mask, max_probe_seen, key, h);
+            }
+        }
+        size_t pos = static_cast<size_t>(h) & slot_mask;
+        const size_t limit = (max_probe_seen < slot_mask) ? max_probe_seen : slot_mask;
         for (size_t probes = 0u; probes <= limit; ++probes) {
             const int32_t v = slots[pos];
             if (v == -1) return -1;
@@ -552,7 +587,7 @@ struct ArenaKeySet {
                 const uint8_t* cand = key_store + static_cast<size_t>(v) * key_bytes;
                 if (memcmp(cand, key, key_bytes) == 0) return v;
             }
-            pos = sbase | ((pos + 1u) & smask);
+            pos = (pos + 1u) & slot_mask;
         }
         return -1;
     }
@@ -748,6 +783,9 @@ struct ArenaKeySet {
     }
 };
 
+using ArenaKeySet        = ArenaKeySetBase<false>;
+using ShardedArenaKeySet = ArenaKeySetBase<true>;
+
 /* Continuation cursor for L1D 512-cell slab builder (`max_cells > 512`) */
 struct alignas(64) SlabCursor {
     uint64_t prng_state;
@@ -834,10 +872,6 @@ void ocelot_accum_keys_into_sketch(
 
 struct alignas(64) ocelot_stream_encoder_t {
     ocelot::InternalStreamConfig      cfg;
-    ocelot_stream_config_t            pub_cfg;
-    ocelot_exec_t                     bound_exec;
-    ocelot_allocator_t                owned_alloc;
-    bool                              owns_arena;
     ocelot::OcelotPrfCtx              prf_ctx;
     const ocelot::OcelotKernelTable*  kt;
     ocelot::ProfileSpec               spec;
@@ -852,16 +886,15 @@ struct alignas(64) ocelot_stream_encoder_t {
     uint8_t*                          cells;
     ocelot::SlabCursor*               cursor_scratch; /* 64 cursors in arena (8 KiB, 0 stack!) */
     ocelot::ArenaKeySet               key_set;
+    /* Cold configuration / lifecycle fields kept at struct tail to preserve hot cacheline layout */
+    ocelot_stream_config_t            pub_cfg;
+    ocelot_exec_t                     bound_exec;
+    ocelot_allocator_t                owned_alloc;
+    bool                              owns_arena;
 };
 
 struct alignas(64) ocelot_stream_decoder_t {
     ocelot::InternalStreamConfig      cfg;
-    ocelot_stream_config_t            pub_cfg;
-    ocelot_exec_t                     bound_exec;
-    ocelot_allocator_t                owned_alloc;
-    uint64_t                          anchor_remote_vtc_lo;
-    uint64_t                          anchor_remote_vtc_hi;
-    bool                              owns_arena;
     ocelot::OcelotPrfCtx              prf_ctx;
     const ocelot::OcelotKernelTable*  kt;
     ocelot::ProfileSpec               spec;
@@ -888,7 +921,7 @@ struct alignas(64) ocelot_stream_decoder_t {
     uint32_t                          max_rx_cell_plus1;
 
     ocelot::SlabCursor*               cursor_scratch; /* 64 cursors in arena */
-    ocelot::ArenaKeySet               local_set;
+    ocelot::ShardedArenaKeySet        local_set;
     ocelot::ArenaKeySet               peeled_set;
     int8_t*                           peeled_signs;   /* +1 = only_remote (A\B), -1 = only_local (B\A) */
 
@@ -933,6 +966,13 @@ struct alignas(64) ocelot_stream_decoder_t {
     uint64_t                          local_keys_ingested;
     uint64_t                          gate_adj_energy_lo;
     uint64_t                          gate_adj_energy_hi;
+    /* Cold configuration / lifecycle fields kept at struct tail to preserve hot cacheline layout */
+    ocelot_stream_config_t            pub_cfg;
+    ocelot_exec_t                     bound_exec;
+    ocelot_allocator_t                owned_alloc;
+    uint64_t                          anchor_remote_vtc_lo;
+    uint64_t                          anchor_remote_vtc_hi;
+    bool                              owns_arena;
 };
 #if INTPTR_MAX == INT64_MAX
 static_assert(sizeof(ocelot_stream_decoder_t) <= 1728u, "ocelot_stream_decoder_t must remain <= 1728 B");

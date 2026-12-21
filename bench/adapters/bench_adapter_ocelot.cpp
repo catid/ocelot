@@ -450,6 +450,7 @@ int main(int argc, char** argv) {
                     auto poll_stream = [&](ocelot_stream_decoder_t* d) -> ocelot_status_t {
                         ocelot_progress_t prog{};
                         const ocelot_status_t st = ocelot_stream_decoder_poll(d, UINT32_MAX, 0u, &prog);
+                        if (st == OCELOT_EXHAUSTED || st == OCELOT_STALLED) return st;
                         if (st != OCELOT_OK) {
                             throw std::runtime_error(std::string("ocelot_stream_decoder_poll failed: ") + ocelot_status_string(st));
                         }
