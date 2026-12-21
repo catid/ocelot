@@ -111,10 +111,10 @@ static inline uint32_t sync_p2_loc_leaf(uint64_t loc_word, uint32_t j) noexcept 
            static_cast<uint32_t>((loc_word >> (42u + j)) & 1ULL);
 }
 
-/* Compute serialized wire flags from configuration */
-static inline uint8_t sync_wire_flags_from_config(const ::ocelot_sync_config_t& cfg) noexcept {
-    uint8_t wf = (cfg.max_keys == 0u) ? OCELOT_SYNC_WIRE_STATELESS : 0u;
-    if ((cfg.flags & OCELOT_SYNC_FLAG_G24) != 0u) wf |= OCELOT_SYNC_WIRE_G24;
+/* Compute serialized 2-bit wire mode flags (excludes 6-bit sender D tier so HKDF is max_diff-free) */
+static inline uint8_t sync_wire_mode_flags(const ::ocelot_sync_config_t& cfg) noexcept {
+    uint8_t wf = (cfg.orientation == static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) ? OCELOT_SYNC_WIRE_STATELESS : 0u;
+    if (cfg.head_moments == 24u) wf |= OCELOT_SYNC_WIRE_G24;
     return wf;
 }
 

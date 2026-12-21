@@ -35,26 +35,38 @@ extern "C" {
  * Version, Alignment & Wire Framing Constants
  * -------------------------------------------------------------------------- */
 
-#define OCELOT_VERSION_MAJOR            1u
-#define OCELOT_VERSION_MINOR            0u
-#define OCELOT_VERSION_PATCH            0u
-#define OCELOT_API_VERSION              1u
+#define OCELOT_VERSION_MAJOR                   1u
+#define OCELOT_VERSION_MINOR                   0u
+#define OCELOT_VERSION_PATCH                   0u
+#define OCELOT_API_VERSION                     1u
 
-#define OCELOT_STREAM_WIRE_MAGIC_ANCHOR        0x314C434Fu /* "OCL1" LE */
-#define OCELOT_STREAM_WIRE_MAGIC_CONT          0x434C434Fu /* "OCLC" LE */
+#define OCELOT_WORKSPACE_ALIGNMENT             64u
+
+#define OCELOT_STREAM_WIRE_MAGIC_ANCHOR        UINT32_C(0x314C434F) /* "OCL1" LE */
+#define OCELOT_STREAM_WIRE_MAGIC_CONT          UINT32_C(0x434C434F) /* "OCLC" LE */
 #define OCELOT_STREAM_WIRE_MAJOR               1u
 #define OCELOT_STREAM_WIRE_MINOR               0u
 #define OCELOT_STREAM_WIRE_HEADER_BYTES        48u
-#define OCELOT_STREAM_WIRE_CONT_HEADER_BYTES   16u
-#define OCELOT_WORKSPACE_ALIGNMENT      64u
+#define OCELOT_STREAM_WIRE_CONT_HEADER_BYTES   20u /* 8 B continuation session tag */
 #define OCELOT_STREAM_PACKET0_CELLS            16u
 #define OCELOT_STREAM_PINSKETCH_D32_CAPACITY   32u
 #define OCELOT_STREAM_PINSKETCH_BYTES          256u
-#define OCELOT_CELL_END                 UINT32_C(0xffffffff)
-#define OCELOT_MAX_CELL                 UINT32_C(0xfffffffe)
+#define OCELOT_CELL_END                        UINT32_C(0xffffffff)
+#define OCELOT_MAX_CELL                        UINT32_C(0xfffffffe)
+
+#define OCELOT_SYNC_WIRE_MAGIC                 UINT32_C(0x5953434f) /* "OCSY" LE */
+#define OCELOT_SYNC_WIRE_MAJOR                 1u
+#define OCELOT_SYNC_WIRE_MINOR                 0u
+#define OCELOT_SYNC_WIRE_HEADER_BYTES          16u
+#define OCELOT_SYNC_VTC_BYTES                  16u
+#define OCELOT_SYNC_MAX_DIFF                   100000u
+#define OCELOT_SYNC_DEFAULT_MTU                1408u
+#define OCELOT_SYNC_MIN_MTU                    96u
+#define OCELOT_SYNC_MAX_MTU                    8192u
+#define OCELOT_SYNC_MAX_THREADS                64u
 
 /* --------------------------------------------------------------------------
- * Status Codes (4-byte fixed width)
+ * Status Codes & Incremental Poll Progress Model
  * -------------------------------------------------------------------------- */
 
 typedef enum ocelot_status_t OCELOT_ENUM_U32 {
@@ -77,52 +89,27 @@ typedef enum ocelot_status_t OCELOT_ENUM_U32 {
     OCELOT_CORRUPT             = 16,
     OCELOT_OUT_OF_ORDER        = 17,
     OCELOT_SESSION_MISMATCH    = 18,
-    OCELOT_EXHAUSTED           = 19, /* All provisioned max_cells received without closing residual */
-    OCELOT_MORE_WORK           = 20, /* pop_budget reached; call step_peel again to resume */
-    OCELOT_STALLED             = 21, /* Peeling stalled beyond profile envelope without progress */
+    OCELOT_EXHAUSTED           = 19,
+    OCELOT_MORE_WORK           = 20,
+    OCELOT_STALLED             = 21,
     OCELOT_STATUS_PADDING      = 0x7fffffff
 } ocelot_status_t;
 
-/* --------------------------------------------------------------------------
- * Coded Cell Profiles & Wire Feature Flags
- * -------------------------------------------------------------------------- */
+typedef enum ocelot_progress_kind_t OCELOT_ENUM_U32 {
+    OCELOT_PROGRESS_NEED_INPUT = 0,
+    OCELOT_PROGRESS_MORE_WORK  = 1,
+    OCELOT_PROGRESS_VERIFIED   = 2,
+    OCELOT_PROGRESS_PADDING    = 0x7fffffff
+} ocelot_progress_kind_t;
 
-typedef enum ocelot_stream_profile_t OCELOT_ENUM_U32 {
-    /* 4B / 8B keys: 3-core degree-2 algebraic cells (key_xor64 + s3_64 + tag + cnt) */
-    OCELOT_STREAM_PROFILE_PAIR3_21B     = 0x01, /* 21 B packed wire (tag32 + cnt8), 32 B RAM */
-    OCELOT_STREAM_PROFILE_PAIR3_20B     = 0x02, /* 20 B packed wire (tag24 + cnt8), 32 B RAM */
-    OCELOT_STREAM_PROFILE_PAIR3_24B     = 0x03, /* 24 B aligned wire (tag32 + cnt32), 32 B RAM */
-
-    /* 4B / 8B keys: 2-core singleton cells (key_xor64 + tag32 + cnt) */
-    OCELOT_STREAM_PROFILE_SINGLETON_13B = 0x04, /* 13 B packed wire (tag32 + cnt8), 16 B RAM */
-    OCELOT_STREAM_PROFILE_SINGLETON_16B = 0x05, /* 16 B aligned wire (tag32 + cnt32), 16 B RAM */
-
-    /* Native 16B (128-bit) & 32B (256-bit) multi-limb keys (Feistel lane-0 whitened) */
-    OCELOT_STREAM_PROFILE_KEY128_24B    = 0x11, /* 24 B wire singleton + global (S_3, M_1) */
-    OCELOT_STREAM_PROFILE_KEY128_PAIR3  = 0x12, /* 37 B packed wire 3-core pair (val16+s3+m1+tag32+cnt8) */
-    OCELOT_STREAM_PROFILE_KEY256_40B    = 0x21, /* 40 B wire singleton + global (S_3, M_1..M_3) */
-    OCELOT_STREAM_PROFILE_KEY256_PAIR3  = 0x22, /* 69 B packed wire 3-core pair (val32+s3+m1..3+tag32+cnt8) */
-
-    OCELOT_STREAM_PROFILE_PADDING       = 0x7fffffff
-} ocelot_stream_profile_t;
-
-/* Wire feature & schedule flags (serialized into 1-byte wire header flags [0..7]) */
-#define OCELOT_STREAM_FLAG_S3_ESCAPE         0x01u /* Include global S_3 (+ M_1..w-1) trailer on singleton profiles */
-#define OCELOT_STREAM_FLAG_PINSKETCH_D32     0x02u /* Include 256 B Packet-0 PinSketch (d <= 32, 4B/8B keys) */
-#define OCELOT_STREAM_FLAG_PRF_AES128_MMO    0x04u /* 0 = SipHash-2-4-128 (universal), 1 = 10R FIPS-197 AES-128-MMO */
-
-/* Deterministic integer skip-sampler schedule selector (bits [4..5]) */
-#define OCELOT_STREAM_FLAG_SCHED_SHIFT       4u
-#define OCELOT_STREAM_FLAG_SCHED_MASK        0x30u
-#define OCELOT_STREAM_SCHED_AUTO             0x00u /* Profile default: beta=1.50 int power (PAIR3), beta=1.62 Q24 (SINGLETON) */
-#define OCELOT_STREAM_SCHED_BETA_120         0x10u /* Asymptotic PAIR3 beta=1.20 Q24 clz64 schedule */
-#define OCELOT_STREAM_SCHED_BETA_162         0x20u /* Finite-stabilized beta=1.62 Q24 clz64 schedule */
-#define OCELOT_STREAM_SCHED_HARMONIC         0x30u /* Classical Yang beta=2.00 exact 128-bit isqrt schedule rho(k)=2/(k+2) */
-
-#define OCELOT_STREAM_WIRE_FLAGS_VALID_MASK  0x37u
+typedef struct ocelot_progress_t {
+    ocelot_progress_kind_t kind;
+    size_t                 remote_count;
+    size_t                 local_count;
+} ocelot_progress_t;
 
 /* --------------------------------------------------------------------------
- * Runtime ISA Dispatch Selector (Local execution policy; never serialized)
+ * Runtime ISA Dispatch, Allocator, Executor & Zero-Copy Diff View
  * -------------------------------------------------------------------------- */
 
 typedef enum ocelot_isa_t OCELOT_ENUM_U32 {
@@ -133,18 +120,11 @@ typedef enum ocelot_isa_t OCELOT_ENUM_U32 {
     OCELOT_ISA_AVX2_GFNI        = 4,
     OCELOT_ISA_AVX512           = 5,
     OCELOT_ISA_AVX512_GFNI_VAES = 6,
-    OCELOT_ISA_NEON_V80         = 7, /* Baseline ARMv8.0-A AdvSIMD (0 +crypto; 57-vmull_p8 Karatsuba) */
+    OCELOT_ISA_NEON_V80         = 7, /* Baseline ARMv8.0-A AdvSIMD (0 +crypto) */
     OCELOT_ISA_NEON_PMULL       = 8, /* Runtime-gated ARMv8 Crypto (FEAT_PMULL + FEAT_AES) */
     OCELOT_ISA_WASM_SIMD128     = 9, /* WebAssembly SIMD128 */
     OCELOT_ISA_PADDING          = 0x7fffffff
 } ocelot_isa_t;
-
-/* --------------------------------------------------------------------------
- * Opaque Handles, Thread-Pool Hook & Fixed-Size Public ABI Structs
- * -------------------------------------------------------------------------- */
-
-typedef struct ocelot_stream_encoder_t ocelot_stream_encoder_t;
-typedef struct ocelot_stream_decoder_t ocelot_stream_decoder_t;
 
 typedef void (*ocelot_task_fn_t)(
     void *task_ctx,
@@ -155,7 +135,6 @@ typedef void (*ocelot_task_fn_t)(
  * Synchronous parallel-for hook: `thread_fn` MUST invoke
  * `task_fn(task_ctx, thread_idx, num_threads)` synchronously and EXACTLY ONCE
  * for every `thread_idx` in `[0, num_threads)` before returning.
- * Incomplete or duplicate worker invocations fail closed with `OCELOT_BAD_STATE`.
  */
 typedef void (*ocelot_thread_fn_t)(
     void *pool_ctx,
@@ -163,60 +142,43 @@ typedef void (*ocelot_thread_fn_t)(
     ocelot_task_fn_t task_fn,
     void *task_ctx);
 
-/* Exact 128-byte session configuration structure */
-typedef struct ocelot_stream_config_t {
-    uint32_t struct_bytes;            /* Must be sizeof(ocelot_stream_config_t) == 128 */
-    uint32_t api_version;             /* Must be OCELOT_API_VERSION == 1 */
-    uint32_t profile;                 /* ocelot_stream_profile_t */
-    uint32_t flags;                   /* OCELOT_STREAM_FLAG_* bitmask */
-    uint32_t isa_override;            /* ocelot_isa_t (0 = OCELOT_ISA_AUTO) */
-    uint32_t key_bytes;               /* 4, 8, 16, or 32 */
-    uint32_t max_keys;                /* 0 = stateless O(m) mode (caller guarantees unique keys); >0 = tracked (<= 0x3FFFFFFF) */
-    uint32_t max_cells;               /* Provisioned coded-cell prefix bound in [1, 16777216] */
-    uint32_t max_diff;                /* Max total recovered items across both directions (<= 0x3FFFFFFF) */
-    uint32_t exporter_bytes;          /* 0 or 32 */
-    uint32_t commitment_bytes;        /* 0 or 32 */
-    uint32_t reserved;                /* Must be 0 */
-    uint8_t  session_id[16];          /* 128-bit session nonce / salt ID */
-    uint8_t  channel_exporter[32];    /* Optional 256-bit authenticated channel exporter (never on wire) */
-    uint8_t  remote_commitment[32];   /* Optional 256-bit whole-set consistency commitment */
-} ocelot_stream_config_t;
+/*
+ * Optional bound execution policy (`NULL` or `num_threads <= 1` selects serial 1T).
+ * When `num_threads > 1`, `thread_fn` and 64 B-aligned `scratch` (`>= plan.*_scratch_bytes`)
+ * are required. The descriptor fields are copied by value on `init`/`create`/`reset`.
+ */
+typedef struct ocelot_exec_t {
+    uint32_t           num_threads;
+    ocelot_thread_fn_t thread_fn;
+    void              *pool_ctx;
+    void              *scratch;
+    size_t             scratch_bytes;
+} ocelot_exec_t;
 
-/* Exact 48-byte Frame-0 Session Anchor Wire Header (cell_start == 0) */
-typedef struct ocelot_stream_wire_header_t {
-    uint32_t magic;                   /* OCELOT_STREAM_WIRE_MAGIC_ANCHOR ("OCL1" LE) or CONT ("OCLC" LE) */
-    uint8_t  version_major;           /* 1 */
-    uint8_t  version_minor;           /* 0 */
-    uint8_t  profile;                 /* Serialized ocelot_stream_profile_t low byte */
-    uint8_t  flags;                   /* Serialized OCELOT_STREAM_FLAG_* low byte */
-    uint32_t cell_start;              /* 0 for anchor frame; >= 1 for continuation frame */
-    uint32_t cell_count;              /* Number of coded cells carried in this frame (>= 1) */
-    uint8_t  session_id[16];          /* Full 128-bit session_id (low 32b echoed in cont frames) */
-    uint8_t  vtc_sum128[16];          /* Z/2^128Z wrapping VTC sum (LE lo64, hi64) */
-} ocelot_stream_wire_header_t;
+/*
+ * Caller-supplied aligned memory allocator for `*_create` / `*_destroy` convenience
+ * constructors (`libocelot` itself links zero heap symbols).
+ * `alloc(ctx, size, align)` must return `align`-byte-aligned memory (`align == 64`).
+ */
+typedef struct ocelot_allocator_t {
+    void *(*alloc)(void *ctx, size_t size, size_t align);
+    void  (*free)(void *ctx, void *ptr);
+    void   *ctx;
+} ocelot_allocator_t;
 
-/* Exact 16-byte Continuation Frame Wire Layout (cell_start >= 1) */
-typedef struct ocelot_stream_wire_cont_header_t {
-    uint32_t magic;                   /* OCELOT_STREAM_WIRE_MAGIC_CONT ("OCLC" LE) */
-    uint8_t  profile;                 /* Serialized ocelot_stream_profile_t */
-    uint8_t  flags;                   /* Serialized OCELOT_STREAM_FLAG_* */
-    uint16_t cell_count;              /* 1..65535 coded cells in this continuation frame */
-    uint32_t session_tag32;           /* Low 32 bits of session_id (LE) */
-    uint32_t cell_start;              /* First coded-cell index in [1, OCELOT_MAX_CELL] */
-} ocelot_stream_wire_cont_header_t;
+typedef struct ocelot_keys_view_t {
+    const void *data;
+    size_t      count;
+    uint32_t    key_bytes;
+} ocelot_keys_view_t;
 
-/* Strict-C99 compile-time ABI width assertions */
-typedef char ocelot_stream_abi_static_checks[
-    (sizeof(ocelot_status_t) == 4 &&
-     sizeof(ocelot_stream_profile_t) == 4 &&
-     sizeof(ocelot_isa_t) == 4 &&
-     sizeof(ocelot_stream_config_t) == 128 &&
-     sizeof(ocelot_stream_wire_header_t) == 48 &&
-     sizeof(ocelot_stream_wire_cont_header_t) == 16)
-    ? 1 : -1];
+typedef struct ocelot_diff_view_t {
+    ocelot_keys_view_t remote_only; /* A \ B: ascending unsigned bytewise order */
+    ocelot_keys_view_t local_only;  /* B \ A: ascending unsigned bytewise order */
+} ocelot_diff_view_t;
 
 /* --------------------------------------------------------------------------
- * 1. Version, Diagnostics & Configuration (5 exports)
+ * 1. Global Diagnostics & Alignment (4 exports)
  * -------------------------------------------------------------------------- */
 
 OCELOT_API uint32_t ocelot_api_version(void);
@@ -228,79 +190,182 @@ OCELOT_API ocelot_status_t ocelot_active_isa(
     ocelot_isa_t isa_override,
     ocelot_isa_t *isa_out);
 
-OCELOT_API ocelot_status_t ocelot_stream_config_init(
-    ocelot_stream_config_t *config_out,
-    size_t config_bytes);
-
-OCELOT_API uint32_t ocelot_stream_recommended_max_diff(
-    uint32_t set_cardinality,
-    uint32_t key_bytes,
-    ocelot_stream_profile_t profile);
-
-/* --------------------------------------------------------------------------
- * 2. Checked Workspace Requirements (5 exports)
- * -------------------------------------------------------------------------- */
-
 OCELOT_API size_t ocelot_workspace_alignment(void);
 
-OCELOT_API ocelot_status_t ocelot_stream_encoder_workspace_bytes(
-    const ocelot_stream_config_t *config,
-    size_t *bytes_out);
+/* ==========================================================================
+ * 2. Algebraic Coded-Cell Streaming Engine (`ocelot_stream_*`, `OCL1`/`OCLC`)
+ * ========================================================================== */
+
+typedef enum ocelot_cell_kind_t OCELOT_ENUM_U32 {
+    OCELOT_CELL_PAIR3     = 0, /* Degree-2 GF(2^64) PAIR3 algebraic cell (default) */
+    OCELOT_CELL_SINGLETON = 1, /* Degree-1 singleton peeling cell (S3 escape default-ON) */
+    OCELOT_CELL_PADDING   = 0x7fffffff
+} ocelot_cell_kind_t;
+
+typedef enum ocelot_count_width_t OCELOT_ENUM_U32 {
+    OCELOT_COUNT_PACKED8       = 0, /* Default compact wire cell (21B/13B/37B/69B; 24B/40B on 16B/32B singleton) */
+    OCELOT_COUNT_ALIGNED32     = 1, /* 32-bit aligned wire count (24B PAIR3 / 16B SINGLETON on 4B/8B keys) */
+    OCELOT_COUNT_PACKED8_TAG24 = 2, /* 20B compact 24-bit tag PAIR3 wire cell (4B/8B keys) */
+    OCELOT_COUNT_PADDING       = 0x7fffffff
+} ocelot_count_width_t;
+
+typedef enum ocelot_schedule_t OCELOT_ENUM_U32 {
+    OCELOT_SCHED_AUTO     = 0, /* Default: Beta=1.50 (PAIR3), Beta=1.62 (SINGLETON) */
+    OCELOT_SCHED_BETA_120 = 1, /* Asymptotic PAIR3 Beta=1.20 Q24 schedule */
+    OCELOT_SCHED_BETA_162 = 2, /* Finite-stabilized Beta=1.62 Q24 schedule */
+    OCELOT_SCHED_HARMONIC = 3, /* Exact 128-bit integer isqrt Yang rho(k)=2/(k+2) schedule */
+    OCELOT_SCHED_PADDING  = 0x7fffffff
+} ocelot_schedule_t;
+
+typedef enum ocelot_prf_t OCELOT_ENUM_U32 {
+    OCELOT_PRF_AES128_MMO = 0, /* 10-round FIPS-197 AES-128-MMO (default) */
+    OCELOT_PRF_SIPHASH24  = 1, /* Universal SipHash-2-4-128 */
+    OCELOT_PRF_PADDING    = 0x7fffffff
+} ocelot_prf_t;
+
+/* Stream feature flags (S3 escape is enabled by default on OCELOT_CELL_SINGLETON). */
+#define OCELOT_STREAM_FLAG_NO_S3_ESCAPE   0x0001u /* Disable global S3 trailer on OCELOT_CELL_SINGLETON */
+#define OCELOT_STREAM_FLAG_PINSKETCH_D32  0x0002u /* Include 256 B Packet-0 PinSketch (d <= 32, 4B/8B keys) */
+
+/* Low-level serialized 1-byte wire header flags (used in ocelot_stream_wire_header_t). */
+#define OCELOT_STREAM_WIRE_FLAG_S3_ESCAPE      0x01u
+#define OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32  0x02u
+#define OCELOT_STREAM_WIRE_FLAG_PRF_AES128_MMO 0x04u
+#define OCELOT_STREAM_WIRE_FLAG_SCHED_SHIFT    4u
+#define OCELOT_STREAM_WIRE_FLAG_SCHED_MASK     0x30u
+#define OCELOT_STREAM_WIRE_FLAGS_VALID_MASK    0x37u
+
+typedef struct ocelot_stream_encoder_t ocelot_stream_encoder_t;
+typedef struct ocelot_stream_decoder_t ocelot_stream_decoder_t;
 
 /*
- * Compute exact 64-byte-aligned scratch buffer size in O(1) for `ocelot_stream_encoder_ingest_batch_mt`.
- * Returns `OCELOT_INVALID_SIZE` if `num_threads == 0` or requested worker slices overflow `size_t`,
- * and sets `*bytes_out = 0` when `num_threads == 1`.
+ * Zero-init-friendly typed streaming session configuration (`ocelot_stream_config_t cfg = { ... };`).
+ * `exporter_32` and `remote_commitment_32` are nullable pointers to 32-byte buffers (`NULL` = absent),
+ * copied during `init`/`create`/`reset`.
  */
-OCELOT_API ocelot_status_t ocelot_stream_encoder_mt_scratch_bytes(
+typedef struct ocelot_stream_config_t {
+    uint8_t        key_bytes;             /* 4, 8 (or 0 -> 8), 16, or 32 */
+    uint8_t        cell_kind;             /* ocelot_cell_kind_t */
+    uint8_t        count_width;           /* ocelot_count_width_t */
+    uint8_t        schedule;              /* ocelot_schedule_t */
+    uint8_t        prf;                   /* ocelot_prf_t */
+    uint8_t        isa;                   /* ocelot_isa_t (0 = OCELOT_ISA_AUTO) */
+    uint16_t       flags;                 /* OCELOT_STREAM_FLAG_* bitmask */
+    uint32_t       max_keys;              /* 0 = stateless O(m); >0 = tracked local/encoder key capacity */
+    uint32_t       max_cells;             /* Provisioned coded-cell prefix bound in [1, 16777216] */
+    uint32_t       max_diff;              /* Max total recovered items across both directions (1..0x3FFFFFFF) */
+    uint32_t       peel_gate_x100;        /* 0 = disabled; >0 = contiguous-prefix energy gate threshold x100 */
+    uint8_t        session_id[16];        /* 128-bit session nonce (full 16 B in Frame 0, low 8 B in cont frames) */
+    const uint8_t *exporter_32;           /* Optional 32 B authenticated channel exporter (`NULL` = absent) */
+    const uint8_t *remote_commitment_32;  /* Optional 32 B whole-set consistency commitment (`NULL` = absent) */
+} ocelot_stream_config_t;
+
+typedef struct ocelot_stream_plan_t {
+    size_t       encoder_workspace_bytes;
+    size_t       decoder_workspace_bytes;
+    size_t       encoder_scratch_bytes;
+    size_t       decoder_scratch_bytes;
+    size_t       alignment;
+    size_t       packet0_frame_bytes;
+    uint32_t     wire_cell_bytes;
+    uint8_t      wire_profile;
+    uint8_t      wire_flags;
+    uint16_t     reserved_pad;
+    ocelot_isa_t resolved_isa;
+} ocelot_stream_plan_t;
+
+/* Exact 48-byte Frame-0 Session Anchor Wire Header (`cell_start == 0`) */
+typedef struct ocelot_stream_wire_header_t {
+    uint32_t magic;          /* OCELOT_STREAM_WIRE_MAGIC_ANCHOR ("OCL1") or CONT ("OCLC") */
+    uint8_t  version_major;  /* 1 */
+    uint8_t  version_minor;  /* 0 */
+    uint8_t  profile;        /* Serialized wire profile byte */
+    uint8_t  flags;          /* Serialized OCELOT_STREAM_WIRE_FLAG_* byte */
+    uint32_t cell_start;     /* 0 for anchor frame; >= 1 for continuation frame */
+    uint32_t cell_count;     /* Number of coded cells carried in this frame (>= 1) */
+    uint8_t  session_id[16]; /* Full 128-bit session_id (low 64 bits echoed in continuation frames) */
+    uint8_t  vtc_sum128[16]; /* Z/2^128Z wrapping VTC sum (LE lo64, hi64) */
+} ocelot_stream_wire_header_t;
+
+/* Exact 20-byte Continuation Frame Wire Layout (`cell_start >= 1`, 64-bit session tag) */
+typedef struct ocelot_stream_wire_cont_header_t {
+    uint32_t magic;          /* OCELOT_STREAM_WIRE_MAGIC_CONT ("OCLC" LE) */
+    uint8_t  profile;        /* Serialized wire profile byte */
+    uint8_t  flags;          /* Serialized OCELOT_STREAM_WIRE_FLAG_* byte */
+    uint16_t cell_count;     /* 1..65535 coded cells in this continuation frame */
+    uint32_t cell_start;     /* First coded-cell index in [1, OCELOT_MAX_CELL] */
+    uint8_t  session_tag[8]; /* Low 64 bits of session_id */
+} ocelot_stream_wire_cont_header_t;
+
+typedef char ocelot_stream_abi_static_checks[
+    (sizeof(ocelot_status_t) == 4 &&
+     sizeof(ocelot_isa_t) == 4 &&
+     sizeof(ocelot_stream_wire_header_t) == 48 &&
+     sizeof(ocelot_stream_wire_cont_header_t) == 20)
+    ? 1 : -1];
+
+OCELOT_API ocelot_status_t ocelot_stream_plan(
     const ocelot_stream_config_t *config,
-    uint32_t num_threads,
+    uint32_t max_threads,
+    ocelot_stream_plan_t *plan_out);
+
+OCELOT_API ocelot_status_t ocelot_stream_frame_bytes(
+    const ocelot_stream_plan_t *plan,
+    uint32_t cell_start,
+    uint32_t cell_count,
     size_t *bytes_out);
 
-OCELOT_API ocelot_status_t ocelot_stream_decoder_workspace_bytes(
-    const ocelot_stream_config_t *config,
-    size_t *bytes_out);
+OCELOT_API uint32_t ocelot_stream_estimated_wire_crossover(
+    uint32_t set_cardinality,
+    uint32_t key_bytes,
+    ocelot_cell_kind_t cell_kind);
 
-OCELOT_API ocelot_status_t ocelot_stream_pinsketch_workspace_bytes(
-    const ocelot_stream_config_t *config,
-    size_t *encoder_bytes_out,
-    size_t *decoder_bytes_out);
+OCELOT_API uint32_t ocelot_stream_burst_interleave32_frame(
+    uint32_t slot_idx);
 
-/* --------------------------------------------------------------------------
- * 3. Encoder Construction, Live Maintenance & Frame Emission (9 exports)
- * -------------------------------------------------------------------------- */
+OCELOT_API uint32_t ocelot_stream_schedule_tx_frame(
+    uint32_t tx_slot,
+    uint32_t anchor_dup_slot,
+    uint32_t use_interleave32);
+
+OCELOT_API ocelot_status_t ocelot_stream_wire_header_encode(
+    const ocelot_stream_wire_header_t *header,
+    void *dst,
+    size_t dst_bytes,
+    size_t *written_out);
+
+OCELOT_API ocelot_status_t ocelot_stream_wire_header_decode(
+    const void *src,
+    size_t src_bytes,
+    ocelot_stream_wire_header_t *header_out,
+    size_t *header_bytes_out);
 
 OCELOT_API ocelot_status_t ocelot_stream_encoder_init(
     const ocelot_stream_config_t *config,
     void *arena,
     size_t arena_bytes,
+    const ocelot_exec_t *exec,
     ocelot_stream_encoder_t **encoder_out);
 
-/*
- * Reset encoder for a new session within its originally provisioned arena.
- * `keep_keys == 1` requires stateful mode (`max_keys > 0`); returns `OCELOT_INVALID_INPUT` when `max_keys == 0`.
- */
+OCELOT_API ocelot_status_t ocelot_stream_encoder_create(
+    const ocelot_stream_config_t *config,
+    const ocelot_allocator_t *alloc,
+    const ocelot_exec_t *exec,
+    ocelot_stream_encoder_t **encoder_out);
+
+OCELOT_API void ocelot_stream_encoder_destroy(
+    ocelot_stream_encoder_t *encoder);
+
 OCELOT_API ocelot_status_t ocelot_stream_encoder_reset(
     ocelot_stream_encoder_t *encoder,
     const ocelot_stream_config_t *config,
+    const ocelot_exec_t *exec,
     uint32_t keep_keys);
 
-/* `keys` points to `key_count` contiguous elements of width `config->key_bytes` (4, 8, 16, or 32 B) */
 OCELOT_API ocelot_status_t ocelot_stream_encoder_ingest_batch(
     ocelot_stream_encoder_t *encoder,
     const void *keys,
     size_t key_count);
-
-/* Lock-free multi-threaded batch ingestion using caller thread pool & scratch buffer */
-OCELOT_API ocelot_status_t ocelot_stream_encoder_ingest_batch_mt(
-    ocelot_stream_encoder_t *encoder,
-    const void *keys,
-    size_t key_count,
-    uint32_t num_threads,
-    ocelot_thread_fn_t thread_fn,
-    void *pool_ctx,
-    void *mt_scratch,
-    size_t mt_scratch_bytes);
 
 OCELOT_API ocelot_status_t ocelot_stream_encoder_add_key(
     ocelot_stream_encoder_t *encoder,
@@ -322,29 +387,26 @@ OCELOT_API ocelot_status_t ocelot_stream_encoder_emit_cells(
     size_t dst_bytes,
     size_t *written_out);
 
-OCELOT_API ocelot_status_t ocelot_stream_encoder_emit_packet0(
-    ocelot_stream_encoder_t *encoder,
-    void *dst,
-    size_t dst_bytes,
-    size_t *written_out);
-
-/* --------------------------------------------------------------------------
- * 4. Streaming Resumable Decoder & Verified Directional Extraction (9 exports)
- * -------------------------------------------------------------------------- */
-
 OCELOT_API ocelot_status_t ocelot_stream_decoder_init(
     const ocelot_stream_config_t *config,
     void *arena,
     size_t arena_bytes,
+    const ocelot_exec_t *exec,
     ocelot_stream_decoder_t **decoder_out);
 
-/*
- * Reset decoder for a new session within its originally provisioned arena (`max_cells`/`max_diff` may shrink or regrow).
- * `keep_keys == 1` requires stateful mode (`max_keys > 0`); returns `OCELOT_INVALID_INPUT` when `max_keys == 0`.
- */
+OCELOT_API ocelot_status_t ocelot_stream_decoder_create(
+    const ocelot_stream_config_t *config,
+    const ocelot_allocator_t *alloc,
+    const ocelot_exec_t *exec,
+    ocelot_stream_decoder_t **decoder_out);
+
+OCELOT_API void ocelot_stream_decoder_destroy(
+    ocelot_stream_decoder_t *decoder);
+
 OCELOT_API ocelot_status_t ocelot_stream_decoder_reset(
     ocelot_stream_decoder_t *decoder,
     const ocelot_stream_config_t *config,
+    const ocelot_exec_t *exec,
     uint32_t keep_keys);
 
 OCELOT_API ocelot_status_t ocelot_stream_decoder_ingest_local_batch(
@@ -352,200 +414,170 @@ OCELOT_API ocelot_status_t ocelot_stream_decoder_ingest_local_batch(
     const void *keys,
     size_t key_count);
 
-OCELOT_API ocelot_status_t ocelot_stream_decoder_ingest_remote_frame(
+/*
+ * Ingest a remote `OCL1` anchor or `OCLC` continuation datagram.
+ * Duplicate retransmissions of an already-ingested frame cell range are treated
+ * as benign `OCELOT_OK` no-ops (0 state mutation).
+ */
+OCELOT_API ocelot_status_t ocelot_stream_decoder_ingest_frame(
     ocelot_stream_decoder_t *decoder,
     const void *frame,
     size_t frame_bytes);
 
-/*
- * Attempt 1-RTT Packet-0 reconciliation (PinSketch d <= 32 + coded-cell peeling + S_3 escape).
- * Returns `OCELOT_OK`, `OCELOT_NEED_MORE`, `OCELOT_CAPACITY`, `OCELOT_CORRUPT`, or terminal
- * `OCELOT_STALLED` / `OCELOT_EXHAUSTED` when the provisioned cell budget is already spent.
- */
-OCELOT_API ocelot_status_t ocelot_stream_decoder_try_packet0(
-    ocelot_stream_decoder_t *decoder);
+OCELOT_API uint32_t ocelot_stream_decoder_has_anchor(
+    const ocelot_stream_decoder_t *decoder);
+
+OCELOT_API uint32_t ocelot_stream_decoder_contiguous_prefix_cells(
+    const ocelot_stream_decoder_t *decoder);
 
 /*
- * Execute up to `pop_budget` bounded coded-cell queue pops / conservative-recovery work units
- * (`pop_budget == 0` performs zero queue pops). Returns `OCELOT_MORE_WORK` when `pop_budget` is
- * reached with queued pops or paused recovery remaining; pass `UINT32_MAX` to drain the current
- * frame to a quiescent status (`OCELOT_OK`, `OCELOT_NEED_MORE`, `OCELOT_CORRUPT`, `OCELOT_CAPACITY`,
- * `OCELOT_STALLED`, or `OCELOT_EXHAUSTED`).
+ * Advance streaming reconciliation (Packet-0 PinSketch, coded-cell peeling, and S3 escape)
+ * by up to `work_budget` cell pops (`UINT32_MAX` drains until quiescent).
+ * Returns `OCELOT_OK` with `progress_out->kind` in `{NEED_INPUT, MORE_WORK, VERIFIED}`,
+ * or an error status (`OCELOT_CORRUPT`, `OCELOT_CAPACITY`, `OCELOT_EXHAUSTED`, `OCELOT_STALLED`).
  */
-OCELOT_API ocelot_status_t ocelot_stream_decoder_step_peel(
+OCELOT_API ocelot_status_t ocelot_stream_decoder_poll(
     ocelot_stream_decoder_t *decoder,
-    uint32_t pop_budget);
+    uint32_t work_budget,
+    uint32_t force_attempt,
+    ocelot_progress_t *progress_out);
 
-OCELOT_API ocelot_status_t ocelot_stream_decoder_try_s3_escape(
-    ocelot_stream_decoder_t *decoder);
-
-/*
- * Directional semantics (remote set A reconciled against local set B):
- *   only_remote (need_only) = A \ B  (keys remote peer has that local lacks)
- *   only_local  (have_only) = B \ A  (keys local peer has that remote lacks)
- * Extracted keys are written as sorted ascending fixed-width `key_bytes` records.
- */
-OCELOT_API ocelot_status_t ocelot_stream_decoder_diff_counts(
+OCELOT_API ocelot_status_t ocelot_stream_decoder_diff_view(
     const ocelot_stream_decoder_t *decoder,
-    size_t *only_remote_count_out,
-    size_t *only_local_count_out);
+    ocelot_diff_view_t *view_out);
 
 OCELOT_API ocelot_status_t ocelot_stream_decoder_extract_diff(
     const ocelot_stream_decoder_t *decoder,
-    void *only_remote,
+    void *remote_only,
     size_t remote_capacity,
-    void *only_local,
-    size_t local_capacity);
-
-/* --------------------------------------------------------------------------
- * 5. Wire Header Serialization & Frame Sizing (3 exports)
- * -------------------------------------------------------------------------- */
-
-OCELOT_API ocelot_status_t ocelot_stream_wire_header_encode(
-    const ocelot_stream_wire_header_t *header,
-    void *dst,
-    size_t dst_bytes,
-    size_t *written_out);
-
-OCELOT_API ocelot_status_t ocelot_stream_wire_header_decode(
-    const void *src,
-    size_t src_bytes,
-    ocelot_stream_wire_header_t *header_out,
-    size_t *header_bytes_out);
-
-OCELOT_API ocelot_status_t ocelot_stream_frame_bytes_bound(
-    ocelot_stream_profile_t profile,
-    uint32_t flags,
-    uint32_t cell_start,
-    uint32_t cell_count,
-    size_t *bytes_out);
-
+    void *local_only,
+    size_t local_capacity,
+    size_t *remote_count_out,
+    size_t *local_count_out);
 
 /* ==========================================================================
- * 6. One-Way Rateless Coupled Haar & Grouped Sync C99 API (`ocelot_sync_*`, `OCSY`)
- *    (22 sync exports within the unified 61-symbol `OCELOT_1.0` ABI)
+ * 3. One-Way Rateless Coupled Haar & Grouped Sync Engine (`ocelot_sync_*`, `OCSY`)
+ *
+ * Security, Ordering & Transport Contract:
+ * - `session_id[16]` MUST be non-zero (e.g., 128-bit CSPRNG session nonce).
+ * - `exporter_32` SHOULD hold a 32-byte authenticated channel exporter (RFC 8446 / Noise)
+ *   so the 4-round AES Feistel locator PRP and forced-odd `DualVtc128` verifier keys are
+ *   secret (`<= 2^-126` adversarial forgery probability). If `exporter_32 == NULL`, callers
+ *   MUST explicitly set `OCELOT_SYNC_FLAG_PUBLIC_SESSION` (public keys: resilient against
+ *   random channel noise, not against an adversary crafting colliding 48-bit locators).
+ * - HKDF-SHA256 transcript: `PRK = HKDF-Extract(salt = session_id[16], IKM = exporter_32 ? exporter_32 : 0^32)`,
+ *   `info = "OCSY" || U8(1) || U8(0) || U8(mode_flags) || U8(key_bytes) || U8(has_exporter ? 32 : 0)`.
+ *   `max_diff` is excluded from HKDF so heterogeneous peers (`1,024 .. 100,000`) interoperate
+ *   in unicast and 1-to-many multicast without matching `max_diff`.
+ * - `OCSY` requires ordered contiguous-prefix frame delivery (`frame_seq = 0, 1, 2, ...`).
+ * - `OCELOT_STORAGE_SORTED_VIEW` (`ocelot_sync_decoder_set_sorted_local`) requires strictly
+ *   ascending unsigned lexicographic (`memcmp`) key order and immutable lifetime until
+ *   `reset` or `destroy`.
  * ========================================================================== */
 
-#define OCELOT_SYNC_WIRE_MAGIC           UINT32_C(0x5953434f) /* "OCSY" LE */
-#define OCELOT_SYNC_WIRE_MAJOR           1u
-#define OCELOT_SYNC_WIRE_MINOR           0u
-#define OCELOT_SYNC_WIRE_HEADER_BYTES    16u
-#define OCELOT_SYNC_VTC_BYTES            16u
+typedef enum ocelot_orientation_t OCELOT_ENUM_U32 {
+    OCELOT_ORIENT_MEMBER_INDEX = 0, /* Stateful receiver membership lookup (`OWNED_INDEX` or `SORTED_VIEW`) */
+    OCELOT_ORIENT_MOD4         = 1, /* Wire carries 1-bit mod-4 counts (supports `STORAGE_NONE` stateless receivers) */
+    OCELOT_ORIENT_PADDING      = 0x7fffffff
+} ocelot_orientation_t;
 
-#define OCELOT_SYNC_MAX_DIFF             100000u
-#define OCELOT_SYNC_DEFAULT_MTU          1408u
-#define OCELOT_SYNC_MIN_MTU              96u
-#define OCELOT_SYNC_MAX_MTU              8192u
-#define OCELOT_SYNC_MAX_THREADS          8u
+typedef enum ocelot_storage_t OCELOT_ENUM_U32 {
+    OCELOT_STORAGE_NONE        = 0, /* No local key index (valid for encoders and `MOD4` decoders) */
+    OCELOT_STORAGE_OWNED_INDEX = 1, /* Salted SipHash-1-3 arena hash table (`max_keys > 0` required) */
+    OCELOT_STORAGE_SORTED_VIEW = 2, /* Immutable caller-owned sorted slice bound once via `set_sorted_local` (decoders) */
+    OCELOT_STORAGE_PADDING     = 0x7fffffff
+} ocelot_storage_t;
 
-typedef enum ocelot_sync_profile_t OCELOT_ENUM_U32 {
-    OCELOT_SYNC_PROFILE_GOLD    = 1,
-    OCELOT_SYNC_PROFILE_PADDING = 0x7fffffff
-} ocelot_sync_profile_t;
+/* Explicit opt-in required when `exporter_32 == NULL` (unauthenticated public Feistel/DualVtc128 keys). */
+#define OCELOT_SYNC_FLAG_PUBLIC_SESSION  0x01u
 
-/* Session configuration flags. */
-#define OCELOT_SYNC_FLAG_G24             UINT32_C(0x00000002) /* 24-moment BCH head instead of default G12 */
-#define OCELOT_SYNC_FLAG_BORROW_SORTED   UINT32_C(0x00000100) /* Stateful membership via caller's sorted local slice */
-
-/* Serialized 1-byte wire header flags. */
+/* Serialized 1-byte `OCSY` wire header flags (`bits 0..1` = mode, `bits 2..7` = sender canonical D tier `0..59`; `60..63` reserved). */
 #define OCELOT_SYNC_WIRE_STATELESS       0x01u
 #define OCELOT_SYNC_WIRE_G24             0x02u
+#define OCELOT_SYNC_WIRE_MODE_MASK       0x03u
+#define OCELOT_SYNC_WIRE_TIER_SHIFT      2u
 
 typedef struct ocelot_sync_encoder_t ocelot_sync_encoder_t;
 typedef struct ocelot_sync_decoder_t ocelot_sync_decoder_t;
 
-/* Exact 128-byte pointer-free rateless synchronization configuration structure */
 typedef struct ocelot_sync_config_t {
-    uint32_t struct_bytes;          /*   0..3:   Must be sizeof(ocelot_sync_config_t) == 128 */
-    uint32_t api_version;           /*   4..7:   Must be OCELOT_API_VERSION == 1 */
-    uint32_t profile;               /*   8..11:  ocelot_sync_profile_t (OCELOT_SYNC_PROFILE_GOLD) */
-    uint32_t flags;                 /*  12..15:  OCELOT_SYNC_FLAG_* bitmask */
-    uint32_t isa_override;          /*  16..19:  ocelot_isa_t (0 = OCELOT_ISA_AUTO) */
-    uint32_t key_bytes;             /*  20..23:  8, 16, or 32 */
-    uint32_t max_keys;              /*  24..27:  0 = stateless mod-4 orientation; >0 = stateful exact membership */
-    uint32_t max_diff;              /*  28..31:  Provisioned symmetric difference ceiling in [1, 100000] */
-    uint32_t exporter_bytes;        /*  32..35:  0 or 32 */
-    uint32_t mtu_bytes;             /*  36..39:  Maximum wire frame size in [96, 8192] (default 1408) */
-    uint8_t  session_id[16];        /*  40..55:  128-bit session nonce / salt ID */
-    uint8_t  channel_exporter[32];  /*  56..87:  Optional 256-bit authenticated channel exporter */
-    uint8_t  reserved[40];          /*  88..127: Must be 0 */
+    uint8_t        key_bytes;     /* 8 (or 0 -> 8), 16, or 32 */
+    uint8_t        orientation;   /* ocelot_orientation_t */
+    uint8_t        storage;       /* ocelot_storage_t */
+    uint8_t        head_moments;  /* 12 (or 0 -> 12, Gold G12) or 24 (G24) */
+    uint8_t        isa;           /* ocelot_isa_t (0 = OCELOT_ISA_AUTO) */
+    uint8_t        flags;         /* OCELOT_SYNC_FLAG_* bitmask */
+    uint16_t       mtu_bytes;     /* 0 -> OCELOT_SYNC_DEFAULT_MTU (1408), else [96, 8192] */
+    uint32_t       max_keys;      /* Provisioned key-index capacity (required >0 for `OWNED_INDEX`) */
+    uint32_t       max_diff;      /* Provisioned symmetric difference ceiling in [1, 100000] */
+    uint8_t        session_id[16];/* Mandatory non-zero 128-bit session nonce */
+    const uint8_t *exporter_32;   /* 32 B authenticated channel exporter (`NULL` requires `PUBLIC_SESSION`) */
 } ocelot_sync_config_t;
+
+typedef struct ocelot_sync_plan_t {
+    size_t       encoder_workspace_bytes;
+    size_t       decoder_workspace_bytes;
+    size_t       encoder_scratch_bytes;
+    size_t       decoder_scratch_bytes;
+    size_t       alignment;
+    size_t       max_frame_bytes;
+    uint32_t     canonical_max_diff;
+    ocelot_isa_t resolved_isa;
+} ocelot_sync_plan_t;
 
 /* Exact 16-byte decoded OCSY wire frame header (Frame 0 is followed by 16 B DualVtc128) */
 typedef struct ocelot_sync_wire_header_t {
-    uint32_t magic;                 /*   0..3:   OCELOT_SYNC_WIRE_MAGIC ("OCSY" LE) */
-    uint8_t  version_major;         /*   4:      1 */
-    uint8_t  version_minor;         /*   5:      0 */
-    uint8_t  key_bytes;             /*   6:      8, 16, or 32 */
-    uint8_t  flags;                 /*   7:      OCELOT_SYNC_WIRE_* */
-    uint32_t session_tag32;         /*   8..11:  32-bit HKDF session binding tag (LE) */
-    uint16_t frame_seq;             /*  12..13:  0-based monotonic frame sequence number */
-    uint16_t bit_len;               /*  14..15:  Valid bitstream bits carried in this frame */
+    uint32_t magic;         /* OCELOT_SYNC_WIRE_MAGIC ("OCSY" LE) */
+    uint8_t  version_major; /* 1 */
+    uint8_t  version_minor; /* 0 */
+    uint8_t  key_bytes;     /* 8, 16, or 32 */
+    uint8_t  flags;         /* OCELOT_SYNC_WIRE_* | (sender_tier << 2) */
+    uint32_t session_tag32; /* 32-bit HKDF session binding tag (LE) */
+    uint16_t frame_seq;     /* 0-based monotonic frame sequence number */
+    uint16_t bit_len;       /* Valid bitstream bits carried in this frame */
 } ocelot_sync_wire_header_t;
 
 typedef char ocelot_sync_abi_static_checks[
-    (sizeof(ocelot_sync_profile_t) == 4 &&
-     sizeof(ocelot_sync_config_t) == 128 &&
-     sizeof(ocelot_sync_wire_header_t) == 16 &&
-     offsetof(ocelot_sync_config_t, session_id) == 40 &&
-     offsetof(ocelot_sync_config_t, channel_exporter) == 56 &&
-     offsetof(ocelot_sync_config_t, reserved) == 88 &&
+    (sizeof(ocelot_sync_wire_header_t) == 16 &&
      offsetof(ocelot_sync_wire_header_t, session_tag32) == 8 &&
      offsetof(ocelot_sync_wire_header_t, frame_seq) == 12 &&
      offsetof(ocelot_sync_wire_header_t, bit_len) == 14) ? 1 : -1];
 
-/* Configuration & checked workspace sizing (6 exports) */
-OCELOT_API ocelot_status_t ocelot_sync_config_init(
-    ocelot_sync_config_t *config_out,
-    size_t config_bytes);
-
-OCELOT_API ocelot_status_t ocelot_sync_encoder_workspace_bytes(
+OCELOT_API ocelot_status_t ocelot_sync_plan(
     const ocelot_sync_config_t *config,
-    size_t *bytes_out);
+    uint32_t max_threads,
+    ocelot_sync_plan_t *plan_out);
 
-OCELOT_API ocelot_status_t ocelot_sync_encoder_mt_scratch_bytes(
-    const ocelot_sync_config_t *config,
-    uint32_t num_threads,
-    size_t *bytes_out);
+OCELOT_API ocelot_status_t ocelot_sync_wire_header_decode(
+    const void *frame,
+    size_t frame_bytes,
+    ocelot_sync_wire_header_t *header_out);
 
-OCELOT_API ocelot_status_t ocelot_sync_decoder_workspace_bytes(
-    const ocelot_sync_config_t *config,
-    size_t *bytes_out);
-
-OCELOT_API ocelot_status_t ocelot_sync_decoder_mt_scratch_bytes(
-    const ocelot_sync_config_t *config,
-    uint32_t num_threads,
-    size_t *bytes_out);
-
-OCELOT_API ocelot_status_t ocelot_sync_frame_bytes_bound(
-    const ocelot_sync_config_t *config,
-    size_t *bytes_out);
-
-/* Sender / encoder lifecycle, batch ingestion, shard merge & rateless emission (6 exports) */
 OCELOT_API ocelot_status_t ocelot_sync_encoder_init(
     const ocelot_sync_config_t *config,
     void *workspace,
     size_t workspace_bytes,
+    const ocelot_exec_t *exec,
     ocelot_sync_encoder_t **encoder_out);
+
+OCELOT_API ocelot_status_t ocelot_sync_encoder_create(
+    const ocelot_sync_config_t *config,
+    const ocelot_allocator_t *alloc,
+    const ocelot_exec_t *exec,
+    ocelot_sync_encoder_t **encoder_out);
+
+OCELOT_API void ocelot_sync_encoder_destroy(
+    ocelot_sync_encoder_t *encoder);
 
 OCELOT_API ocelot_status_t ocelot_sync_encoder_reset(
     ocelot_sync_encoder_t *encoder,
-    const ocelot_sync_config_t *config);
+    const ocelot_sync_config_t *config,
+    const ocelot_exec_t *exec);
 
 OCELOT_API ocelot_status_t ocelot_sync_encoder_ingest_batch(
     ocelot_sync_encoder_t *encoder,
     const void *keys,
     size_t key_count);
-
-OCELOT_API ocelot_status_t ocelot_sync_encoder_ingest_batch_mt(
-    ocelot_sync_encoder_t *encoder,
-    const void *keys,
-    size_t key_count,
-    uint32_t num_threads,
-    ocelot_thread_fn_t thread_fn,
-    void *pool_ctx,
-    void *scratch,
-    size_t scratch_bytes);
 
 OCELOT_API ocelot_status_t ocelot_sync_encoder_merge_partial(
     ocelot_sync_encoder_t *dst,
@@ -557,131 +589,64 @@ OCELOT_API ocelot_status_t ocelot_sync_encoder_emit_frame(
     size_t frame_capacity,
     size_t *frame_bytes_out);
 
-/* Receiver / decoder lifecycle, local ingestion, progressive decode & verified extraction (9 exports) */
 OCELOT_API ocelot_status_t ocelot_sync_decoder_init(
     const ocelot_sync_config_t *config,
     void *workspace,
     size_t workspace_bytes,
+    const ocelot_exec_t *exec,
     ocelot_sync_decoder_t **decoder_out);
+
+OCELOT_API ocelot_status_t ocelot_sync_decoder_create(
+    const ocelot_sync_config_t *config,
+    const ocelot_allocator_t *alloc,
+    const ocelot_exec_t *exec,
+    ocelot_sync_decoder_t **decoder_out);
+
+OCELOT_API void ocelot_sync_decoder_destroy(
+    ocelot_sync_decoder_t *decoder);
 
 OCELOT_API ocelot_status_t ocelot_sync_decoder_reset(
     ocelot_sync_decoder_t *decoder,
-    const ocelot_sync_config_t *config);
+    const ocelot_sync_config_t *config,
+    const ocelot_exec_t *exec);
 
 OCELOT_API ocelot_status_t ocelot_sync_decoder_ingest_local_batch(
     ocelot_sync_decoder_t *decoder,
     const void *keys,
     size_t key_count);
 
-OCELOT_API ocelot_status_t ocelot_sync_decoder_ingest_local_batch_mt(
+/*
+ * Bind an immutable, strictly ascending unsigned bytewise (`memcmp`) sorted local key slice
+ * for `OCELOT_STORAGE_SORTED_VIEW`, validating order once and ingesting into the local sketch.
+ * The caller MUST keep `[sorted_keys, sorted_keys + key_count * key_bytes)` alive and unmodified
+ * until `ocelot_sync_decoder_reset` or `ocelot_sync_decoder_destroy`.
+ */
+OCELOT_API ocelot_status_t ocelot_sync_decoder_set_sorted_local(
     ocelot_sync_decoder_t *decoder,
-    const void *keys,
-    size_t key_count,
-    uint32_t num_threads,
-    ocelot_thread_fn_t thread_fn,
-    void *pool_ctx,
-    void *scratch,
-    size_t scratch_bytes);
+    const void *sorted_keys,
+    size_t key_count);
 
 OCELOT_API ocelot_status_t ocelot_sync_decoder_ingest_frame(
     ocelot_sync_decoder_t *decoder,
     const void *frame,
     size_t frame_bytes);
 
-OCELOT_API ocelot_status_t ocelot_sync_decoder_decode(
+OCELOT_API ocelot_status_t ocelot_sync_decoder_poll(
     ocelot_sync_decoder_t *decoder,
-    const void *sorted_local_keys,
-    size_t sorted_local_count);
+    ocelot_progress_t *progress_out);
 
-OCELOT_API ocelot_status_t ocelot_sync_decoder_decode_mt(
-    ocelot_sync_decoder_t *decoder,
-    const void *sorted_local_keys,
-    size_t sorted_local_count,
-    uint32_t num_threads,
-    ocelot_thread_fn_t thread_fn,
-    void *pool_ctx,
-    void *scratch,
-    size_t scratch_bytes);
-
-OCELOT_API ocelot_status_t ocelot_sync_decoder_diff_counts(
+OCELOT_API ocelot_status_t ocelot_sync_decoder_diff_view(
     const ocelot_sync_decoder_t *decoder,
-    size_t *remote_only_count,
-    size_t *local_only_count);
+    ocelot_diff_view_t *view_out);
 
 OCELOT_API ocelot_status_t ocelot_sync_decoder_extract_diff(
     const ocelot_sync_decoder_t *decoder,
-    void *remote_only_keys,
-    size_t remote_only_capacity,
-    void *local_only_keys,
-    size_t local_only_capacity);
-
-/* Wire header inspection helper (1 export) */
-OCELOT_API ocelot_status_t ocelot_sync_wire_header_decode(
-    const void *frame,
-    size_t frame_bytes,
-    ocelot_sync_wire_header_t *header_out);
-
-/* --------------------------------------------------------------------------
- * 1-Way Rateless Streaming Transport Helpers, Parallel Stateless Receiver &
- * Zero-Overhead Contiguous-Prefix Peel Gate (`OCL1` Sessions)
- * -------------------------------------------------------------------------- */
-
-/* 4x8 burst-aware frame bijection on slots 1..32 (`0`, then `1,9,17,25,2,10,...`, then `33,34,...`). */
-OCELOT_API uint32_t ocelot_stream_burst_interleave32_frame(
-    uint32_t slot_idx);
-
-/* Map transmission slot `tx_slot` to logical 16-cell frame index with optional spaced anchor retry. */
-OCELOT_API uint32_t ocelot_stream_schedule_tx_frame(
-    uint32_t tx_slot,
-    uint32_t anchor_dup_slot,
-    uint32_t use_interleave32);
-
-/* Return 1 if Frame-0 session anchor has been ingested into `decoder`, else 0. */
-OCELOT_API uint32_t ocelot_stream_decoder_has_anchor(
-    const ocelot_stream_decoder_t *decoder);
-
-/* Return exact gap-free contiguous received prefix length `[0, n)` in coded cells. */
-OCELOT_API uint32_t ocelot_stream_decoder_contiguous_prefix_cells(
-    const ocelot_stream_decoder_t *decoder);
-
-/* Compute exact 64 B-aligned scratch buffer size in O(1) for stateless (`max_keys == 0`) parallel receiver ingestion. */
-OCELOT_API ocelot_status_t ocelot_stream_decoder_mt_scratch_bytes(
-    const ocelot_stream_config_t *config,
-    uint32_t num_threads,
-    size_t *bytes_out);
-
-/*
- * Stateless (`max_keys == 0`) lock-free multi-threaded receiver local-key ingestion:
- *   - Empty (`key_count == 0`) and single-key (`key_count < 2`) batches delegate immediately to 1T;
- *     for `key_count >= 2`, validates `mt_scratch` fail-closed whenever `num_threads > 1 && thread_fn != NULL`,
- *     then delegates `2 <= key_count < 131072` to serial 1T ingestion (0 worker-wake jitter).
- *   - For `key_count >= 131072`, builds positive auxiliary worker sketches and merges in deterministic
- *     ascending worker order with exact atomic rollback on malformed thread-pool callbacks.
- */
-OCELOT_API ocelot_status_t ocelot_stream_decoder_ingest_local_batch_mt(
-    ocelot_stream_decoder_t *decoder,
-    const void *keys,
-    size_t key_count,
-    uint32_t num_threads,
-    ocelot_thread_fn_t thread_fn,
-    void *pool_ctx,
-    void *mt_scratch,
-    size_t mt_scratch_bytes);
-
-/* Configure zero-overhead contiguous-prefix adjacent-count peel gate (`0` = stock disabled). */
-OCELOT_API ocelot_status_t ocelot_stream_decoder_set_peel_gate(
-    ocelot_stream_decoder_t *decoder,
-    uint32_t threshold_x100);
-
-/* Gated streaming peel step (bypasses suppression on any gap, full receipt, or `force_final_peel != 0`).
- * `pop_budget` uses the same coded-cell queue-pop / recovery-step units as `ocelot_stream_decoder_step_peel`:
- * `pop_budget == 0` performs non-committing definitive corruption checks only, whereas `pop_budget > 0`
- * authorizes Packet-0 PinSketch algebraic insertion (0 queue pops) and threads remaining `pop_budget`
- * into nested residual cell-queue peeling, returning `OCELOT_MORE_WORK` when queued or paused work remains. */
-OCELOT_API ocelot_status_t ocelot_stream_decoder_step_peel_gated(
-    ocelot_stream_decoder_t *decoder,
-    uint32_t pop_budget,
-    uint32_t force_final_peel);
+    void *remote_only,
+    size_t remote_capacity,
+    void *local_only,
+    size_t local_capacity,
+    size_t *remote_count_out,
+    size_t *local_count_out);
 
 #ifdef __cplusplus
 }

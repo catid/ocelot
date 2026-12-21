@@ -1,5 +1,5 @@
 /*
- * Ocelot C99 Public ABI Diagnostics, Config & Wire Framing Entrypoints (`OCELOT_1.0`)
+ * Ocelot C99 Public ABI Diagnostics, Planning & Wire Framing Entrypoints (`OCELOT_1.0`)
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
@@ -8,12 +8,8 @@
 
 #include "ocelot_core_internal.hpp"
 
-static_assert(sizeof(ocelot_stream_config_t) == 128, "ocelot_stream_config_t must be 128 bytes");
 static_assert(sizeof(ocelot_stream_wire_header_t) == 48, "ocelot_stream_wire_header_t must be 48 bytes");
-static_assert(sizeof(ocelot_stream_wire_cont_header_t) == 16, "ocelot_stream_wire_cont_header_t must be 16 bytes");
-static_assert(offsetof(ocelot_stream_config_t, session_id) == 48, "session_id offset");
-static_assert(offsetof(ocelot_stream_config_t, channel_exporter) == 64, "channel_exporter offset");
-static_assert(offsetof(ocelot_stream_config_t, remote_commitment) == 96, "remote_commitment offset");
+static_assert(sizeof(ocelot_stream_wire_cont_header_t) == 20, "ocelot_stream_wire_cont_header_t must be 20 bytes");
 
 namespace {
 
@@ -21,7 +17,57 @@ static inline uint16_t rd_le16(const uint8_t* p) noexcept {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
 }
 
+static inline ocelot_status_t validate_wire_frame_fields(
+    uint32_t raw_profile,
+    uint32_t flags,
+    uint32_t cell_start,
+    uint32_t cell_count,
+    bool is_wire_decode,
+    ocelot::ProfileSpec& spec_out) noexcept
+{
+    if (!ocelot::get_profile_spec_raw(raw_profile, spec_out)) return OCELOT_UNSUPPORTED_PROFILE;
+    if ((flags & ~OCELOT_STREAM_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
+    if ((flags & ocelot::kStreamWireFlagPinsketchD32) != 0u && spec_out.key_bytes_max > 8u) {
+        return OCELOT_UNSUPPORTED_FLAGS;
+    }
+    const ocelot_status_t sz_err = is_wire_decode ? OCELOT_CORRUPT : OCELOT_INVALID_SIZE;
+    if (cell_count == 0u || cell_start > OCELOT_MAX_CELL) return sz_err;
+    if (static_cast<uint64_t>(cell_start) + static_cast<uint64_t>(cell_count) - 1ULL > OCELOT_MAX_CELL) {
+        return sz_err;
+    }
+    if (cell_start > 0u && cell_count > 65535u) return sz_err;
+    return OCELOT_OK;
+}
+
 } // namespace
+
+namespace ocelot {
+
+ocelot_status_t stream_frame_bytes_internal(
+    uint32_t raw_profile,
+    uint32_t wire_flags,
+    uint32_t cell_start,
+    uint32_t cell_count,
+    size_t* bytes_out) noexcept
+{
+    if (!bytes_out) return OCELOT_INVALID_INPUT;
+    ProfileSpec spec{};
+    const ocelot_status_t vst = validate_wire_frame_fields(
+        raw_profile, wire_flags, cell_start, cell_count, /*is_wire_decode=*/false, spec);
+    if (vst != OCELOT_OK) return vst;
+
+    uint64_t total = (cell_start == 0u) ? OCELOT_STREAM_WIRE_HEADER_BYTES : OCELOT_STREAM_WIRE_CONT_HEADER_BYTES;
+    if (cell_start == 0u) {
+        if ((wire_flags & kStreamWireFlagPinsketchD32) != 0u) total += OCELOT_STREAM_PINSKETCH_BYTES;
+        total += get_s3_trailer_bytes(spec, wire_flags);
+    }
+    total += static_cast<uint64_t>(cell_count) * static_cast<uint64_t>(spec.wire_cell_bytes);
+    if (total > static_cast<uint64_t>(SIZE_MAX)) return OCELOT_INVALID_SIZE;
+    *bytes_out = static_cast<size_t>(total);
+    return OCELOT_OK;
+}
+
+} // namespace ocelot
 
 extern "C" {
 
@@ -68,37 +114,98 @@ ocelot_status_t ocelot_active_isa(ocelot_isa_t isa_override, ocelot_isa_t *isa_o
     return OCELOT_OK;
 }
 
-ocelot_status_t ocelot_stream_config_init(ocelot_stream_config_t *config_out, size_t config_bytes) {
-    if (!config_out) return OCELOT_INVALID_INPUT;
-    if (config_bytes != sizeof(ocelot_stream_config_t)) return OCELOT_INVALID_SIZE;
-    memset(config_out, 0, sizeof(*config_out));
-    config_out->struct_bytes = static_cast<uint32_t>(sizeof(ocelot_stream_config_t));
-    config_out->api_version  = OCELOT_API_VERSION;
-    config_out->profile      = OCELOT_STREAM_PROFILE_PAIR3_21B;
-    config_out->flags        = OCELOT_STREAM_FLAG_S3_ESCAPE;
-    config_out->isa_override = OCELOT_ISA_AUTO;
-    config_out->key_bytes    = 8u;
-    config_out->max_keys     = 1024u;
-    config_out->max_cells    = 2048u;
-    config_out->max_diff     = 1024u;
+size_t ocelot_workspace_alignment(void) {
+    return OCELOT_WORKSPACE_ALIGNMENT;
+}
+
+ocelot_status_t ocelot_stream_plan(
+    const ocelot_stream_config_t *config,
+    uint32_t max_threads,
+    ocelot_stream_plan_t *plan_out)
+{
+    if (!config || !plan_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(config, sizeof(*config), plan_out, sizeof(*plan_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
+    if (max_threads == 0u) max_threads = 1u;
+    if (max_threads > OCELOT_SYNC_MAX_THREADS) return OCELOT_INVALID_SIZE;
+    if (config->exporter_32 && ocelot::spans_overlap(config->exporter_32, 32u, plan_out, sizeof(*plan_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
+    if (config->remote_commitment_32 &&
+        ocelot::spans_overlap(config->remote_commitment_32, 32u, plan_out, sizeof(*plan_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
+
+    ocelot::InternalStreamConfig icfg{};
+    ocelot::ProfileSpec spec{};
+    const ocelot::OcelotKernelTable* kt = nullptr;
+    const ocelot_status_t vst = ocelot::resolve_public_stream_config(config, icfg, &spec, &kt);
+    if (vst != OCELOT_OK) return vst;
+
+    size_t enc_ws = 0u, enc_sc = 0u, dec_ws = 0u, dec_sc = 0u, pkt0_b = 0u;
+    ocelot_status_t st = ocelot::stream_compute_encoder_sizes(icfg, spec, max_threads, enc_ws, enc_sc);
+    if (st != OCELOT_OK) return st;
+    st = ocelot::stream_compute_decoder_sizes(icfg, spec, max_threads, dec_ws, dec_sc);
+    if (st != OCELOT_OK) return st;
+    const uint32_t n0 = (icfg.max_cells < OCELOT_STREAM_PACKET0_CELLS) ? icfg.max_cells : OCELOT_STREAM_PACKET0_CELLS;
+    st = ocelot::stream_frame_bytes_internal(icfg.profile, icfg.flags, 0u, n0, &pkt0_b);
+    if (st != OCELOT_OK) return st;
+
+    ocelot_stream_plan_t out{};
+    out.encoder_workspace_bytes = enc_ws;
+    out.decoder_workspace_bytes = dec_ws;
+    out.encoder_scratch_bytes   = enc_sc;
+    out.decoder_scratch_bytes   = dec_sc;
+    out.alignment               = OCELOT_WORKSPACE_ALIGNMENT;
+    out.packet0_frame_bytes     = pkt0_b;
+    out.wire_cell_bytes         = spec.wire_cell_bytes;
+    out.wire_profile            = static_cast<uint8_t>(icfg.profile);
+    out.wire_flags              = static_cast<uint8_t>(icfg.flags);
+    out.reserved_pad            = 0u;
+    out.resolved_isa            = kt->isa_id;
+    *plan_out = out;
     return OCELOT_OK;
 }
 
-uint32_t ocelot_stream_recommended_max_diff(
+ocelot_status_t ocelot_stream_frame_bytes(
+    const ocelot_stream_plan_t *plan,
+    uint32_t cell_start,
+    uint32_t cell_count,
+    size_t *bytes_out)
+{
+    if (!plan || !bytes_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(plan, sizeof(*plan), bytes_out, sizeof(*bytes_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
+    const uint32_t fflags = (cell_start == 0u)
+                                ? static_cast<uint32_t>(plan->wire_flags)
+                                : (static_cast<uint32_t>(plan->wire_flags) & ~ocelot::kStreamWireFlagPinsketchD32);
+    return ocelot::stream_frame_bytes_internal(plan->wire_profile, fflags, cell_start, cell_count, bytes_out);
+}
+
+uint32_t ocelot_stream_estimated_wire_crossover(
     uint32_t set_cardinality,
     uint32_t key_bytes,
-    ocelot_stream_profile_t profile) {
-    ocelot::ProfileSpec spec{};
-    if (!ocelot::get_profile_spec(profile, spec) || key_bytes == 0u || set_cardinality == 0u) {
-        return 0u;
-    }
-    /* Pure-integer analytic raw-transfer crossover: (mult_pct * cell_b) * d <= 100 * N * key_bytes */
-    const uint64_t mult_pct = spec.is_pair3 ? 65ULL : 136ULL;
-    const uint64_t b_per_diff_x100 = mult_pct * static_cast<uint64_t>(spec.wire_cell_bytes);
+    ocelot_cell_kind_t cell_kind)
+{
+    if (set_cardinality == 0u) return 0u;
+    const uint32_t kb = (key_bytes == 0u) ? 8u : key_bytes;
+    if (kb != 4u && kb != 8u && kb != 16u && kb != 32u) return 0u;
+    if (static_cast<uint32_t>(cell_kind) > static_cast<uint32_t>(OCELOT_CELL_SINGLETON)) return 0u;
+
+    const bool is_pair3 = (cell_kind == OCELOT_CELL_PAIR3);
+    uint32_t wire_cell_bytes = 21u;
+    if (kb <= 8u) wire_cell_bytes = is_pair3 ? 21u : 13u;
+    else if (kb == 16u) wire_cell_bytes = is_pair3 ? 37u : 24u;
+    else wire_cell_bytes = is_pair3 ? 69u : 40u;
+
+    const uint64_t mult_pct = is_pair3 ? 65ULL : 136ULL;
+    const uint64_t b_per_diff_x100 = mult_pct * static_cast<uint64_t>(wire_cell_bytes);
     uint64_t hi = 0ULL, lo = 0ULL;
     ocelot::mul64x64_128(
         static_cast<uint64_t>(set_cardinality) * 100ULL,
-        static_cast<uint64_t>(key_bytes),
+        static_cast<uint64_t>(kb),
         hi,
         lo);
     if (hi >= b_per_diff_x100) return set_cardinality;
@@ -108,59 +215,12 @@ uint32_t ocelot_stream_recommended_max_diff(
                : static_cast<uint32_t>(d_max);
 }
 
-size_t ocelot_workspace_alignment(void) {
-    return OCELOT_WORKSPACE_ALIGNMENT;
-}
-
-static inline ocelot_status_t validate_wire_frame_fields(
-    uint32_t raw_profile,
-    uint32_t flags,
-    uint32_t cell_start,
-    uint32_t cell_count,
-    bool is_wire_decode,
-    ocelot::ProfileSpec& spec_out) noexcept {
-    if (!ocelot::get_profile_spec_raw(raw_profile, spec_out)) return OCELOT_UNSUPPORTED_PROFILE;
-    if ((flags & ~OCELOT_STREAM_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
-    if ((flags & OCELOT_STREAM_FLAG_PINSKETCH_D32) != 0u && spec_out.key_bytes_max > 8u) {
-        return OCELOT_UNSUPPORTED_FLAGS;
-    }
-    const ocelot_status_t sz_err = is_wire_decode ? OCELOT_CORRUPT : OCELOT_INVALID_SIZE;
-    if (cell_count == 0u || cell_start > OCELOT_MAX_CELL) return sz_err;
-    if (static_cast<uint64_t>(cell_start) + static_cast<uint64_t>(cell_count) - 1ULL > OCELOT_MAX_CELL) {
-        return sz_err;
-    }
-    if (cell_start > 0u && cell_count > 65535u) return sz_err;
-    return OCELOT_OK;
-}
-
-ocelot_status_t ocelot_stream_frame_bytes_bound(
-    ocelot_stream_profile_t profile,
-    uint32_t flags,
-    uint32_t cell_start,
-    uint32_t cell_count,
-    size_t *bytes_out) {
-    if (!bytes_out) return OCELOT_INVALID_INPUT;
-    ocelot::ProfileSpec spec{};
-    const ocelot_status_t vst = validate_wire_frame_fields(
-        static_cast<uint32_t>(profile), flags, cell_start, cell_count, /*is_wire_decode=*/false, spec);
-    if (vst != OCELOT_OK) return vst;
-
-    uint64_t total = (cell_start == 0u) ? OCELOT_STREAM_WIRE_HEADER_BYTES : OCELOT_STREAM_WIRE_CONT_HEADER_BYTES;
-    if (cell_start == 0u) {
-        if ((flags & OCELOT_STREAM_FLAG_PINSKETCH_D32) != 0u) total += OCELOT_STREAM_PINSKETCH_BYTES;
-        total += ocelot::get_s3_trailer_bytes(spec, flags);
-    }
-    total += static_cast<uint64_t>(cell_count) * static_cast<uint64_t>(spec.wire_cell_bytes);
-    if (total > static_cast<uint64_t>(SIZE_MAX)) return OCELOT_INVALID_SIZE;
-    *bytes_out = static_cast<size_t>(total);
-    return OCELOT_OK;
-}
-
 ocelot_status_t ocelot_stream_wire_header_encode(
     const ocelot_stream_wire_header_t *header,
     void *dst,
     size_t dst_bytes,
-    size_t *written_out) {
+    size_t *written_out)
+{
     if (!header || !dst || !written_out) return OCELOT_INVALID_INPUT;
     if (ocelot::spans_overlap(header, sizeof(*header), written_out, sizeof(*written_out))) {
         return OCELOT_INVALID_INPUT;
@@ -216,8 +276,8 @@ ocelot_status_t ocelot_stream_wire_header_encode(
         out[4] = header->profile;
         out[5] = header->flags;
         ocelot::core_store_le16(out + 6, static_cast<uint16_t>(header->cell_count));
-        memcpy(out + 8, header->session_id, 4);
-        ocelot::core_store_le32(out + 12, header->cell_start);
+        ocelot::core_store_le32(out + 8, header->cell_start);
+        memcpy(out + 12, header->session_id, 8);
         *written_out = OCELOT_STREAM_WIRE_CONT_HEADER_BYTES;
         return OCELOT_OK;
     }
@@ -227,7 +287,8 @@ ocelot_status_t ocelot_stream_wire_header_decode(
     const void *src,
     size_t src_bytes,
     ocelot_stream_wire_header_t *header_out,
-    size_t *header_bytes_out) {
+    size_t *header_bytes_out)
+{
     if (!src || !header_out || !header_bytes_out) return OCELOT_INVALID_INPUT;
     const size_t pre_chk = (src_bytes < 4u) ? src_bytes : 4u;
     if (ocelot::spans_overlap(header_out, sizeof(*header_out), header_bytes_out, sizeof(*header_bytes_out)) ||
@@ -286,8 +347,8 @@ ocelot_status_t ocelot_stream_wire_header_decode(
         tmp.profile       = in[4];
         tmp.flags         = in[5];
         tmp.cell_count    = rd_le16(in + 6);
-        memcpy(tmp.session_id, in + 8, 4);
-        tmp.cell_start    = ocelot::core_load_le32(in + 12);
+        tmp.cell_start    = ocelot::core_load_le32(in + 8);
+        memcpy(tmp.session_id, in + 12, 8);
         if (tmp.cell_start == 0u) return OCELOT_CORRUPT;
         const ocelot_status_t vst = validate_wire_frame_fields(
             static_cast<uint32_t>(tmp.profile),

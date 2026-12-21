@@ -28,6 +28,300 @@
 #  include <unistd.h>
 #endif
 
+
+/* --------------------------------------------------------------------------
+ * Test-Harness Translation Helpers Over the 50-Symbol OCELOT_1.0 Public ABI
+ * -------------------------------------------------------------------------- */
+using ocelot::ocelot_stream_profile_t;
+using ocelot::OCELOT_STREAM_PROFILE_PAIR3_21B;
+using ocelot::OCELOT_STREAM_PROFILE_PAIR3_20B;
+using ocelot::OCELOT_STREAM_PROFILE_PAIR3_24B;
+using ocelot::OCELOT_STREAM_PROFILE_SINGLETON_13B;
+using ocelot::OCELOT_STREAM_PROFILE_SINGLETON_16B;
+using ocelot::OCELOT_STREAM_PROFILE_KEY128_24B;
+using ocelot::OCELOT_STREAM_PROFILE_KEY128_PAIR3;
+using ocelot::OCELOT_STREAM_PROFILE_KEY256_40B;
+using ocelot::OCELOT_STREAM_PROFILE_KEY256_PAIR3;
+
+static constexpr uint32_t OCELOT_STREAM_FLAG_S3_ESCAPE      = ocelot::kStreamWireFlagS3Escape;
+static constexpr uint32_t OCELOT_STREAM_FLAG_PRF_AES128_MMO = ocelot::kStreamWireFlagPrfAes128Mmo;
+static constexpr uint32_t OCELOT_STREAM_SCHED_AUTO          = 0u << OCELOT_STREAM_WIRE_FLAG_SCHED_SHIFT;
+static constexpr uint32_t OCELOT_STREAM_SCHED_BETA_120      = 1u << OCELOT_STREAM_WIRE_FLAG_SCHED_SHIFT;
+static constexpr uint32_t OCELOT_STREAM_SCHED_BETA_162      = 2u << OCELOT_STREAM_WIRE_FLAG_SCHED_SHIFT;
+static constexpr uint32_t OCELOT_STREAM_SCHED_HARMONIC      = 3u << OCELOT_STREAM_WIRE_FLAG_SCHED_SHIFT;
+
+struct ScStreamCfg : ocelot::InternalStreamConfig {};
+
+static inline ocelot_status_t sc_to_public_cfg(const ScStreamCfg* in, ::ocelot_stream_config_t& pub) noexcept {
+    if (!in) return OCELOT_INVALID_INPUT;
+    std::memset(&pub, 0, sizeof(pub));
+    ocelot::ProfileSpec sp{};
+    if (!ocelot::get_profile_spec_raw(in->profile, sp)) return OCELOT_UNSUPPORTED_PROFILE;
+    if (in->key_bytes < sp.key_bytes_min || in->key_bytes > sp.key_bytes_max) return OCELOT_INVALID_SIZE;
+    if ((in->flags & ~uint32_t{0x37u}) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
+    if (in->exporter_bytes != 0u && in->exporter_bytes != 32u) return OCELOT_INVALID_SIZE;
+    if (in->commitment_bytes != 0u && in->commitment_bytes != 32u) return OCELOT_INVALID_SIZE;
+
+    pub.key_bytes   = static_cast<uint8_t>(in->key_bytes);
+    pub.cell_kind   = sp.is_pair3 ? OCELOT_CELL_PAIR3 : OCELOT_CELL_SINGLETON;
+    if (in->profile == OCELOT_STREAM_PROFILE_PAIR3_20B) {
+        pub.count_width = OCELOT_COUNT_PACKED8_TAG24;
+    } else if (!sp.is_cnt8 && in->key_bytes <= 8u) {
+        pub.count_width = OCELOT_COUNT_ALIGNED32;
+    } else {
+        pub.count_width = OCELOT_COUNT_PACKED8;
+    }
+    pub.schedule = static_cast<uint8_t>((in->flags >> OCELOT_STREAM_WIRE_FLAG_SCHED_SHIFT) & 3u);
+    pub.prf      = ((in->flags & ocelot::kStreamWireFlagPrfAes128Mmo) != 0u)
+                       ? OCELOT_PRF_AES128_MMO
+                       : OCELOT_PRF_SIPHASH24;
+    pub.isa      = static_cast<uint8_t>(in->isa_override);
+    uint16_t pf  = 0u;
+    if ((in->flags & ocelot::kStreamWireFlagPinsketchD32) != 0u) {
+        pf |= OCELOT_STREAM_FLAG_PINSKETCH_D32;
+    }
+    if (!sp.is_pair3 && (in->flags & ocelot::kStreamWireFlagS3Escape) == 0u) {
+        pf |= OCELOT_STREAM_FLAG_NO_S3_ESCAPE;
+    }
+    pub.flags          = pf;
+    pub.max_keys       = in->max_keys;
+    pub.max_cells      = in->max_cells;
+    pub.max_diff       = in->max_diff;
+    pub.peel_gate_x100 = in->peel_gate_x100;
+    std::memcpy(pub.session_id, in->session_id, 16u);
+    pub.exporter_32          = (in->exporter_bytes == 32u) ? in->channel_exporter : nullptr;
+    pub.remote_commitment_32 = (in->commitment_bytes == 32u) ? in->remote_commitment : nullptr;
+    return OCELOT_OK;
+}
+
+static inline ocelot_status_t ocelot_stream_config_init(ScStreamCfg* c, size_t cb) noexcept {
+    if (!c) return OCELOT_INVALID_INPUT;
+    if (cb != sizeof(ScStreamCfg)) return OCELOT_INVALID_SIZE;
+    std::memset(c, 0, sizeof(*c));
+    c->profile      = OCELOT_STREAM_PROFILE_PAIR3_21B;
+    c->flags        = OCELOT_STREAM_FLAG_S3_ESCAPE;
+    c->isa_override = OCELOT_ISA_AUTO;
+    c->key_bytes    = 8u;
+    c->max_keys     = 1024u;
+    c->max_cells    = 2048u;
+    c->max_diff     = 1024u;
+    return OCELOT_OK;
+}
+
+static inline ocelot_status_t ocelot_stream_encoder_workspace_bytes(const ScStreamCfg* c, size_t* out) noexcept {
+    if (!c || !out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(c, sizeof(*c), out, sizeof(*out))) return OCELOT_INVALID_INPUT;
+    ::ocelot_stream_config_t pub{};
+    const ocelot_status_t cst = sc_to_public_cfg(c, pub);
+    if (cst != OCELOT_OK) return cst;
+    ocelot_stream_plan_t pl{};
+    const ocelot_status_t pst = ocelot_stream_plan(&pub, 1u, &pl);
+    if (pst == OCELOT_OK) *out = pl.encoder_workspace_bytes;
+    return pst;
+}
+
+static inline ocelot_status_t ocelot_stream_decoder_workspace_bytes(const ScStreamCfg* c, size_t* out) noexcept {
+    if (!c || !out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(c, sizeof(*c), out, sizeof(*out))) return OCELOT_INVALID_INPUT;
+    ::ocelot_stream_config_t pub{};
+    const ocelot_status_t cst = sc_to_public_cfg(c, pub);
+    if (cst != OCELOT_OK) return cst;
+    ocelot_stream_plan_t pl{};
+    const ocelot_status_t pst = ocelot_stream_plan(&pub, 1u, &pl);
+    if (pst == OCELOT_OK) *out = pl.decoder_workspace_bytes;
+    return pst;
+}
+
+static inline ocelot_status_t ocelot_stream_encoder_mt_scratch_bytes(const ScStreamCfg* c, uint32_t nt, size_t* out) noexcept {
+    if (!c || !out) return OCELOT_INVALID_INPUT;
+    if (nt == 0u) return OCELOT_INVALID_SIZE;
+    if (ocelot::spans_overlap(c, sizeof(*c), out, sizeof(*out))) return OCELOT_INVALID_INPUT;
+    ::ocelot_stream_config_t pub{};
+    const ocelot_status_t cst = sc_to_public_cfg(c, pub);
+    if (cst != OCELOT_OK) return cst;
+    ocelot_stream_plan_t pl{};
+    const ocelot_status_t pst = ocelot_stream_plan(&pub, nt, &pl);
+    if (pst == OCELOT_OK) *out = pl.encoder_scratch_bytes;
+    return pst;
+}
+
+static inline ocelot_status_t ocelot_stream_frame_bytes_bound(
+    ocelot_stream_profile_t p, uint32_t wf, uint32_t cs, uint32_t cc, size_t* out) noexcept {
+    return ocelot::stream_frame_bytes_internal(static_cast<uint32_t>(p), wf, cs, cc, out);
+}
+
+static inline ocelot_status_t ocelot_stream_encoder_init(
+    const ScStreamCfg* c, void* ws, size_t wsb, ocelot_stream_encoder_t** out) noexcept {
+    if (!c || !out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(c, sizeof(*c), out, sizeof(*out)) ||
+        (ws && ocelot::spans_overlap(c, sizeof(*c), ws, wsb))) {
+        return OCELOT_INVALID_INPUT;
+    }
+    ::ocelot_stream_config_t pub{};
+    const ocelot_status_t cst = sc_to_public_cfg(c, pub);
+    if (cst != OCELOT_OK) return cst;
+    return ::ocelot_stream_encoder_init(&pub, ws, wsb, nullptr, out);
+}
+
+static inline ocelot_status_t ocelot_stream_decoder_init(
+    const ScStreamCfg* c, void* ws, size_t wsb, ocelot_stream_decoder_t** out) noexcept {
+    if (!c || !out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(c, sizeof(*c), out, sizeof(*out)) ||
+        (ws && ocelot::spans_overlap(c, sizeof(*c), ws, wsb))) {
+        return OCELOT_INVALID_INPUT;
+    }
+    ::ocelot_stream_config_t pub{};
+    const ocelot_status_t cst = sc_to_public_cfg(c, pub);
+    if (cst != OCELOT_OK) return cst;
+    return ::ocelot_stream_decoder_init(&pub, ws, wsb, nullptr, out);
+}
+
+static inline ocelot_status_t ocelot_stream_encoder_reset(
+    ocelot_stream_encoder_t* enc, const ScStreamCfg* c, int retain) noexcept {
+    if (!enc) return OCELOT_INVALID_INPUT;
+    if (!c) return ::ocelot_stream_encoder_reset(enc, nullptr, nullptr, retain);
+    if (ocelot::spans_overlap(c, sizeof(*c), enc, enc->init_arena_bytes)) return OCELOT_INVALID_INPUT;
+    ::ocelot_stream_config_t pub{};
+    const ocelot_status_t cst = sc_to_public_cfg(c, pub);
+    if (cst != OCELOT_OK) return cst;
+    return ::ocelot_stream_encoder_reset(enc, &pub, nullptr, retain);
+}
+
+static inline ocelot_status_t ocelot_stream_decoder_reset(
+    ocelot_stream_decoder_t* dec, const ScStreamCfg* c, int retain) noexcept {
+    if (!dec) return OCELOT_INVALID_INPUT;
+    if (!c) return ::ocelot_stream_decoder_reset(dec, nullptr, nullptr, retain);
+    if (ocelot::spans_overlap(c, sizeof(*c), dec, dec->init_arena_bytes)) return OCELOT_INVALID_INPUT;
+    ::ocelot_stream_config_t pub{};
+    const ocelot_status_t cst = sc_to_public_cfg(c, pub);
+    if (cst != OCELOT_OK) return cst;
+    return ::ocelot_stream_decoder_reset(dec, &pub, nullptr, retain);
+}
+
+static inline ocelot_status_t ocelot_stream_encoder_ingest_batch_mt(
+    ocelot_stream_encoder_t* enc,
+    const void* keys,
+    size_t cnt,
+    uint32_t nt,
+    ocelot_thread_fn_t fn,
+    void* pctx,
+    void* scr,
+    size_t scrb) noexcept
+{
+    if (!enc) return OCELOT_INVALID_INPUT;
+    if (nt == 0u || nt > OCELOT_SYNC_MAX_THREADS) return OCELOT_INVALID_SIZE;
+    if (nt > 1u) {
+        if (!fn || !scr) return OCELOT_INVALID_INPUT;
+        if ((reinterpret_cast<uintptr_t>(scr) & (OCELOT_WORKSPACE_ALIGNMENT - 1u)) != 0u) {
+            return OCELOT_UNALIGNED_ARENA;
+        }
+        size_t req_ws = 0u, req_sc = 0u;
+        const ocelot_status_t sz_st = ocelot::stream_compute_encoder_sizes(enc->cfg, enc->spec, nt, req_ws, req_sc);
+        if (sz_st != OCELOT_OK) return sz_st;
+        if (ocelot::spans_overlap(scr, scrb, enc, enc->init_arena_bytes)) return OCELOT_INVALID_INPUT;
+        size_t kspan = 0u;
+        if (cnt > 0u && keys) {
+            if (!ocelot::ArenaSlicer::mul_checked(cnt, enc->cfg.key_bytes, kspan)) return OCELOT_INVALID_SIZE;
+            if (ocelot::spans_overlap(scr, scrb, keys, kspan)) return OCELOT_INVALID_INPUT;
+        }
+        if (scrb < req_sc && cnt > 1u) {
+            const uint32_t eff = (static_cast<size_t>(nt) > cnt) ? static_cast<uint32_t>(cnt) : nt;
+            size_t ews = 0u, esc = 0u;
+            if (eff > 1u && ocelot::stream_compute_encoder_sizes(enc->cfg, enc->spec, eff, ews, esc) == OCELOT_OK && scrb < esc) {
+                return OCELOT_BUFFER_TOO_SMALL;
+            }
+        }
+    }
+    const ocelot_exec_t saved = enc->bound_exec;
+    enc->bound_exec = ocelot_exec_t{nt, fn, pctx, scr, scrb};
+    const ocelot_status_t st = ::ocelot_stream_encoder_ingest_batch(enc, keys, cnt);
+    enc->bound_exec = saved;
+    return st;
+}
+
+static inline ocelot_status_t ocelot_stream_encoder_emit_packet0(
+    ocelot_stream_encoder_t* enc, void* dst, size_t cap, size_t* wout) noexcept {
+    const uint32_t n = (enc && enc->cfg.max_cells < OCELOT_STREAM_PACKET0_CELLS)
+                           ? enc->cfg.max_cells
+                           : OCELOT_STREAM_PACKET0_CELLS;
+    return ::ocelot_stream_encoder_emit_cells(enc, 0u, n, dst, cap, wout);
+}
+
+static inline ocelot_status_t ocelot_stream_decoder_ingest_remote_frame(
+    ocelot_stream_decoder_t* dec, const void* f, size_t fb) noexcept {
+    return ::ocelot_stream_decoder_ingest_frame(dec, f, fb);
+}
+
+static inline ocelot_status_t ocelot_stream_decoder_step_peel(
+    ocelot_stream_decoder_t* dec, uint32_t budget) noexcept {
+    return ocelot::stream_decoder_step_peel_internal(dec, budget);
+}
+
+static inline ocelot_status_t ocelot_stream_decoder_set_peel_gate(
+    ocelot_stream_decoder_t* dec, uint32_t thresh_x100) noexcept {
+    if (!dec) return OCELOT_INVALID_INPUT;
+    if (dec->peel_started || dec->reconciled || dec->capacity_exceeded) return OCELOT_BAD_STATE;
+    dec->gate_threshold_x100 = thresh_x100;
+    dec->gate_awake          = (thresh_x100 == 0u);
+    dec->gate_adj_cursor     = 65u;
+    dec->gate_adj_energy_lo  = 0ULL;
+    dec->gate_adj_energy_hi  = 0ULL;
+    return OCELOT_OK;
+}
+
+static inline ocelot_status_t ocelot_stream_decoder_step_peel_gated(
+    ocelot_stream_decoder_t* dec, uint32_t budget, uint32_t force) noexcept {
+    ocelot_progress_t prog{};
+    const ocelot_status_t st = ::ocelot_stream_decoder_poll(dec, budget, force, &prog);
+    if (st != OCELOT_OK) return st;
+    if (prog.kind == OCELOT_PROGRESS_VERIFIED) return OCELOT_OK;
+    if (prog.kind == OCELOT_PROGRESS_MORE_WORK) return OCELOT_MORE_WORK;
+    return OCELOT_NEED_MORE;
+}
+
+static inline ocelot_status_t ocelot_stream_decoder_try_packet0(ocelot_stream_decoder_t* dec) noexcept {
+    if (!dec) return OCELOT_INVALID_INPUT;
+    if (!dec->peel_started && dec->rx_cell_count < dec->cfg.max_cells &&
+        dec->rx_cell_count <= OCELOT_STREAM_PACKET0_CELLS &&
+        dec->rx_cell_count == dec->max_rx_cell_plus1) {
+        const uint32_t saved_t = dec->gate_threshold_x100;
+        const bool saved_a = dec->gate_awake;
+        dec->gate_threshold_x100 = 250u;
+        dec->gate_awake = false;
+        const ocelot_status_t st = ocelot_stream_decoder_step_peel_gated(dec, UINT32_MAX, 0u);
+        if (!dec->reconciled && st == OCELOT_NEED_MORE) {
+            dec->gate_threshold_x100 = saved_t;
+            dec->gate_awake = saved_a;
+        }
+        return st;
+    }
+    return ocelot_stream_decoder_step_peel_gated(dec, UINT32_MAX, 1u);
+}
+
+static inline ocelot_status_t ocelot_stream_decoder_try_s3_escape(ocelot_stream_decoder_t* dec) noexcept {
+    return ocelot::stream_decoder_try_s3_escape_internal(dec);
+}
+
+static inline ocelot_status_t ocelot_stream_decoder_diff_counts(
+    const ocelot_stream_decoder_t* dec, size_t* r, size_t* l) noexcept {
+    if (!dec || !r || !l) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(r, sizeof(*r), l, sizeof(*l)) ||
+        ocelot::spans_overlap(r, sizeof(*r), dec, dec->init_arena_bytes) ||
+        ocelot::spans_overlap(l, sizeof(*l), dec, dec->init_arena_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
+    ocelot_diff_view_t v{};
+    const ocelot_status_t st = ::ocelot_stream_decoder_diff_view(dec, &v);
+    if (st == OCELOT_OK) { *r = v.remote_only.count; *l = v.local_only.count; }
+    return st;
+}
+
+static inline ocelot_status_t ocelot_stream_decoder_extract_diff(
+    const ocelot_stream_decoder_t* dec, void* r, size_t rc, void* l, size_t lc) noexcept {
+    size_t ro = 0u, lo = 0u;
+    return ::ocelot_stream_decoder_extract_diff(dec, r, rc, l, lc, &ro, &lo);
+}
+
 /* --------------------------------------------------------------------------
  * Thread-Local Hot-Path Zero-Allocation Guard
  * -------------------------------------------------------------------------- */
@@ -465,7 +759,7 @@ static void run_reconcile_roundtrip(
     uint32_t* out_cells_used = nullptr,
     size_t* out_wire_bytes = nullptr) {
     const uint32_t d_tot = static_cast<uint32_t>(exp_rem.size() + exp_loc.size());
-    ocelot_stream_config_t cfg{};
+    ScStreamCfg cfg{};
     TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
     cfg.profile = profile;
     cfg.flags = flags;
@@ -732,7 +1026,7 @@ static void test_pinsketch_and_escalation() {
                 std::vector<uint8_t> rawA, rawB;
                 pack_key_vec(A, kb, rawA);
                 pack_key_vec(B, kb, rawB);
-                ocelot_stream_config_t cfg{};
+                ScStreamCfg cfg{};
                 TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
                 cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
                 cfg.flags = OCELOT_STREAM_FLAG_PINSKETCH_D32;
@@ -799,7 +1093,7 @@ static void test_mt_churn_merge_and_reset() {
     pack_key_vec(A, 32u, raw_A);
     pack_key_vec(B, 32u, raw_B);
 
-    ocelot_stream_config_t cfg{};
+    ScStreamCfg cfg{};
     TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
     cfg.profile = OCELOT_STREAM_PROFILE_KEY256_PAIR3;
     cfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO;
@@ -896,7 +1190,7 @@ static void test_mt_churn_merge_and_reset() {
 static void test_100k_adversarial_soundness() {
     TestRng rng(0xFEEDFACECAFEBEEFULL);
 
-    ocelot_stream_config_t base_cfg{};
+    ScStreamCfg base_cfg{};
     TCHECK(ocelot_stream_config_init(&base_cfg, sizeof(base_cfg)) == OCELOT_OK);
     base_cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
     base_cfg.flags = OCELOT_STREAM_FLAG_S3_ESCAPE;
@@ -934,7 +1228,7 @@ static void test_100k_adversarial_soundness() {
     };
 
     for (uint32_t trial = 0; trial < 50000u; ++trial) {
-        ocelot_stream_config_t cfg = base_cfg;
+        ScStreamCfg cfg = base_cfg;
         cfg.profile = kProfs[trial & 3u];
         cfg.flags = ((trial & 4u) ? OCELOT_STREAM_FLAG_PRF_AES128_MMO : 0u) |
                     ((trial & 8u) ? OCELOT_STREAM_FLAG_S3_ESCAPE : 0u);
@@ -1021,7 +1315,7 @@ static void test_100k_adversarial_soundness() {
 
     /* Part B: 25,000 Crafted yangl1996/riblt#3 F_2-Kernel & All-Zero-Cell Forgery Trials! */
     for (uint32_t trial = 0; trial < 25000u; ++trial) {
-        ocelot_stream_config_t cfg = base_cfg;
+        ScStreamCfg cfg = base_cfg;
         cfg.profile = OCELOT_STREAM_PROFILE_SINGLETON_13B;
         cfg.flags = (trial & 1u) ? OCELOT_STREAM_FLAG_PRF_AES128_MMO : 0u;
         const uint64_t sid0 = rng.next_u64();
@@ -1076,7 +1370,7 @@ static void test_100k_adversarial_soundness() {
 
     /* Part C: 25,000 Bit-Flip / Truncation / Session-Mismatch / Bad-Commitment Tamper Trials! */
     for (uint32_t trial = 0; trial < 25000u; ++trial) {
-        ocelot_stream_config_t cfg = base_cfg;
+        ScStreamCfg cfg = base_cfg;
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         cfg.flags = OCELOT_STREAM_FLAG_PINSKETCH_D32;
         const uint64_t sid0 = rng.next_u64();
@@ -1119,9 +1413,11 @@ static void test_100k_adversarial_soundness() {
             const ocelot_status_t pst = ocelot_stream_decoder_try_packet0(dec);
             if (pst == OCELOT_OK) ++silent_false_recon;
         } else if (trial % 5u == 3u) {
-            /* Duplicate Frame 0 rejection */
+            /* Benign duplicate Frame 0 is idempotent (OCELOT_OK); conflicting-VTC duplicate rejects (OCELOT_CORRUPT) */
             TCHECK(ocelot_stream_decoder_ingest_remote_frame(dec, frame.data(), w) == OCELOT_OK);
-            TCHECK(ocelot_stream_decoder_ingest_remote_frame(dec, frame.data(), w) == OCELOT_OUT_OF_ORDER);
+            TCHECK(ocelot_stream_decoder_ingest_remote_frame(dec, frame.data(), w) == OCELOT_OK);
+            frame[32u] ^= 0x01u;
+            TCHECK(ocelot_stream_decoder_ingest_remote_frame(dec, frame.data(), w) == OCELOT_CORRUPT);
         } else {
             /* Tampered remote_commitment[32] rejection */
             TCHECK(ocelot_stream_decoder_ingest_remote_frame(dec, frame.data(), w) == OCELOT_OK);
@@ -1243,7 +1539,7 @@ static void test_sampler_fastpath_and_stateless_om_mode() {
                 pack_key_vec(A, 8u, rawA);
                 pack_key_vec(B, 8u, rawB);
 
-                ocelot_stream_config_t cfg{};
+                ScStreamCfg cfg{};
                 TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
                 cfg.profile = prof;
                 cfg.flags = OCELOT_STREAM_FLAG_S3_ESCAPE | OCELOT_STREAM_FLAG_PRF_AES128_MMO | pkt0;
@@ -1316,7 +1612,7 @@ static void duplicate_thread_runner(void*, uint32_t num_threads, ocelot_task_fn_
 static void test_613_edge_case_regressions() {
     /* 1. [P0-5] Stateless (max_keys == 0) reset(keep_keys=1) MUST fail closed without wiping local state */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         cfg.key_bytes = 8u;
@@ -1373,7 +1669,7 @@ static void test_613_edge_case_regressions() {
         }
         TCHECK(total_cov == big_n32);
 
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.key_bytes = 8u;
         cfg.max_keys = 64u;
@@ -1398,7 +1694,7 @@ static void test_613_edge_case_regressions() {
         TCHECK(w_empty == w_after && std::memcmp(f_empty.data(), f_after.data(), w_empty) == 0);
         TCHECK(ocelot_stream_encoder_ingest_batch(enc, keys16, 16u) == OCELOT_OK);
 
-        ocelot_stream_config_t cfg_c = cfg;
+        ScStreamCfg cfg_c = cfg;
         cfg_c.commitment_bytes = 32u;
         TCHECK(ocelot_stream_encoder_init(&cfg_c, ea2.ptr, ea2.len, &enc2) == OCELOT_OK);
         TCHECK(ocelot_stream_encoder_merge_partial(enc2, enc) == OCELOT_SESSION_MISMATCH);
@@ -1406,7 +1702,7 @@ static void test_613_edge_case_regressions() {
 
     /* 3. [P1-7] Stateless 22-root Packet-0 forced-sign propagation (only cell[0] received, count == +22) */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         cfg.flags = OCELOT_STREAM_FLAG_PINSKETCH_D32 | OCELOT_STREAM_FLAG_PRF_AES128_MMO;
@@ -1438,7 +1734,7 @@ static void test_613_edge_case_regressions() {
 
     /* 4. [P1-8] Residual PinSketch solving when peeled_set.num_keys > 0 (d = 35 -> partial peel -> try_packet0 solves residual <= 32!) */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         cfg.flags = OCELOT_STREAM_FLAG_PINSKETCH_D32 | OCELOT_STREAM_FLAG_PRF_AES128_MMO;
@@ -1471,7 +1767,7 @@ static void test_613_edge_case_regressions() {
 
     /* 5. [Carbon P2 / P2-1, P2-4, P2-5] Bidirectional reset shrink-and-regrow + latched OCELOT_CAPACITY + canary preservation */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         cfg.key_bytes = 8u;
@@ -1489,7 +1785,7 @@ static void test_613_edge_case_regressions() {
         TCHECK(ocelot_stream_encoder_init(&cfg, ea.ptr, ea.len, &enc) == OCELOT_OK);
         TCHECK(ocelot_stream_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
 
-        ocelot_stream_config_t small_cfg = cfg;
+        ScStreamCfg small_cfg = cfg;
         small_cfg.max_cells = 128u;
         small_cfg.max_diff = 1u;
         TCHECK(ocelot_stream_encoder_reset(enc, &small_cfg, 0u) == OCELOT_OK);
@@ -1798,7 +2094,7 @@ static bool textbook_ref_pinsketch_solve_d32(
 static void test_wave_a_101_hardening_regressions() {
     /* 1. [C1] Per-instance 128-bit CSPRNG SipHash-1-3 salt + probe cap + automatic emergency re-salt */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         cfg.key_bytes = 8u;
@@ -1880,7 +2176,7 @@ static void test_wave_a_101_hardening_regressions() {
     /* 2. [C3 + C4] Untampered PAIR3_20B False-Pair-Peel Undo Recovery + Live STALLED / EXHAUSTED */
     {
         /* Exact untampered 4-key witness where cell 0 solves to phantom pair (0x111111, 0x222222) */
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_20B;
         cfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO;
@@ -1940,7 +2236,7 @@ static void test_wave_a_101_hardening_regressions() {
 
         /* [C4a] Live OCELOT_EXHAUSTED when rx_cell_count == max_cells < stall_cells */
         {
-            ocelot_stream_config_t ecfg{};
+            ScStreamCfg ecfg{};
             TCHECK(ocelot_stream_config_init(&ecfg, sizeof(ecfg)) == OCELOT_OK);
             ecfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
             ecfg.key_bytes = 8u;
@@ -1967,7 +2263,7 @@ static void test_wave_a_101_hardening_regressions() {
 
         /* [C4b] Live OCELOT_STALLED when peeling stalls across >= stall_cells (< max_cells) */
         {
-            ocelot_stream_config_t scfg{};
+            ScStreamCfg scfg{};
             TCHECK(ocelot_stream_config_init(&scfg, sizeof(scfg)) == OCELOT_OK);
             scfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
             scfg.key_bytes = 8u;
@@ -2007,7 +2303,7 @@ static void test_wave_a_101_hardening_regressions() {
 
     /* 3. [C5] End-to-End 32 B KEY256_PAIR3 + AES-128-MMO Reconciliation on Crafted t0^m1 Collision Triple */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_KEY256_PAIR3;
         cfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO;
@@ -2065,7 +2361,7 @@ static void test_wave_a_101_hardening_regressions() {
 
     /* 4. [C8] ocelot_stream_encoder_mt_scratch_bytes 255x reduction & exact-sized 8T ingest parity */
     {
-        ocelot_stream_config_t big_cfg{};
+        ScStreamCfg big_cfg{};
         TCHECK(ocelot_stream_config_init(&big_cfg, sizeof(big_cfg)) == OCELOT_OK);
         big_cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         big_cfg.key_bytes = 8u;
@@ -2082,7 +2378,7 @@ static void test_wave_a_101_hardening_regressions() {
         TCHECK(ocelot_stream_encoder_mt_scratch_bytes(&big_cfg, 8u, &out) == OCELOT_OK && out == 518784u);
 
         /* Run real 8T ingest using an arena of EXACT ocelot_stream_encoder_mt_scratch_bytes(&sm_cfg, 8) size */
-        ocelot_stream_config_t sm_cfg = big_cfg;
+        ScStreamCfg sm_cfg = big_cfg;
         sm_cfg.max_keys = 1024u;
         sm_cfg.max_cells = 256u;
         sm_cfg.max_diff = 128u;
@@ -2123,7 +2419,7 @@ static void test_wave_a_101_hardening_regressions() {
          *   d = 16 -> k_left = 8, k_right = 8 (<= 256 subsets/half) -> Packet-0 solves (OCELOT_OK);
          *   d = 18 -> k_left = 9, k_right = 9 (> 8-bit cap) -> skips exponential search (OCELOT_NEED_MORE). */
         for (uint32_t d_cnt : {16u, 18u}) {
-            ocelot_stream_config_t pcfg{};
+            ScStreamCfg pcfg{};
             TCHECK(ocelot_stream_config_init(&pcfg, sizeof(pcfg)) == OCELOT_OK);
             pcfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
             pcfg.flags = OCELOT_STREAM_FLAG_PINSKETCH_D32;
@@ -2163,7 +2459,7 @@ static void test_wave_a_101_hardening_regressions() {
 
         /* [C10] Concurrent threads querying ocelot_active_isa + ocelot_stream_encoder_init (TSan race guard) */
         {
-            ocelot_stream_config_t tcfg{};
+            ScStreamCfg tcfg{};
             TCHECK(ocelot_stream_config_init(&tcfg, sizeof(tcfg)) == OCELOT_OK);
             tcfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
             tcfg.key_bytes = 8u;
@@ -2198,7 +2494,7 @@ static void test_wave_a_101_hardening_regressions() {
 
         /* [C12a] Direct ocelot_stream_decoder_try_s3_escape OCELOT_CAPACITY must latch sticky capacity_exceeded */
         {
-            ocelot_stream_config_t c12{};
+            ScStreamCfg c12{};
             TCHECK(ocelot_stream_config_init(&c12, sizeof(c12)) == OCELOT_OK);
             c12.profile = OCELOT_STREAM_PROFILE_SINGLETON_16B;
             c12.flags = OCELOT_STREAM_FLAG_S3_ESCAPE;
@@ -2309,7 +2605,7 @@ static void test_r2_613_hardening_regressions() {
     {
         const uint64_t rem5[5] = {3ULL, 5ULL, 6ULL, 11ULL, 12ULL};
         for (uint32_t max_k : {0u, 16u}) {
-            ocelot_stream_config_t cfg{};
+            ScStreamCfg cfg{};
             TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
             cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
             cfg.flags = OCELOT_STREAM_FLAG_S3_ESCAPE;
@@ -2369,7 +2665,7 @@ static void test_r2_613_hardening_regressions() {
 
     /* 2. [P2-05 + P0-01] Resumable pop_budget == 1 across PAIR3_20B conservative undo (single frame AND 1-cell split) */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_20B;
         cfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO;
@@ -2435,7 +2731,7 @@ static void test_r2_613_hardening_regressions() {
      *    and atomic (ins_a, ins_b) pair rollback on ins_b probe-cap failure! */
     {
         /* 3a. Mid-singleton-batch emergency re-salt */
-        ocelot_stream_config_t scfg{};
+        ScStreamCfg scfg{};
         TCHECK(ocelot_stream_config_init(&scfg, sizeof(scfg)) == OCELOT_OK);
         scfg.profile = OCELOT_STREAM_PROFILE_SINGLETON_16B;
         scfg.key_bytes = 8u;
@@ -2488,7 +2784,7 @@ static void test_r2_613_hardening_regressions() {
 
         /* 3b. Mid-pair emergency re-salt (ins_a(11) triggers re-salt right before ins_b(12)) AND
          * 3c. Atomic (ins_a, ins_b) rollback when ins_b fails under disable_resalt=true! */
-        ocelot_stream_config_t pcfg{};
+        ScStreamCfg pcfg{};
         TCHECK(ocelot_stream_config_init(&pcfg, sizeof(pcfg)) == OCELOT_OK);
         pcfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         pcfg.flags = OCELOT_STREAM_FLAG_S3_ESCAPE;
@@ -2579,7 +2875,7 @@ static void test_r2_613_hardening_regressions() {
     /* 4. [P0-03 + P1-01] ocelot_stream_encoder_merge_partial rollback at first, middle, and last key
      *    + same-salt erase swap-order probe overflow recovery in ArenaKeySet! */
     {
-        ocelot_stream_config_t mcfg{};
+        ScStreamCfg mcfg{};
         TCHECK(ocelot_stream_config_init(&mcfg, sizeof(mcfg)) == OCELOT_OK);
         mcfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         mcfg.flags = OCELOT_STREAM_FLAG_PINSKETCH_D32;
@@ -2693,7 +2989,7 @@ static void test_r2_613_hardening_regressions() {
     /* 5. [P1-03] Tampered remote_commitment[32] & tampered vtc_sum128[16] MUST return OCELOT_CORRUPT
      *    (never downgraded to OCELOT_NEED_MORE or OCELOT_EXHAUSTED by conservative recovery!) */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         cfg.key_bytes = 8u;
@@ -2744,7 +3040,7 @@ static void test_r2_613_hardening_regressions() {
 
     /* 6. [P1-04] Wide-key (32B KEY256_PAIR3) upper-limb / mixed-moment / tag batch freshness check */
     {
-        ocelot_stream_config_t wcfg{};
+        ScStreamCfg wcfg{};
         TCHECK(ocelot_stream_config_init(&wcfg, sizeof(wcfg)) == OCELOT_OK);
         wcfg.profile = OCELOT_STREAM_PROFILE_KEY256_PAIR3;
         wcfg.key_bytes = 32u;
@@ -2859,7 +3155,7 @@ static void test_r2_613_hardening_regressions() {
     /* 8. [P2-01 + P2-04] Direct 1-key S_3 escape sticky OCELOT_CAPACITY + O(1) mt_scratch_bytes(UINT32_MAX) */
     {
         /* P2-01: max_diff == 0 with 1-key residual hits cnt0 == 1 branch in ocelot_stream_decoder_try_s3_escape */
-        ocelot_stream_config_t c1{};
+        ScStreamCfg c1{};
         TCHECK(ocelot_stream_config_init(&c1, sizeof(c1)) == OCELOT_OK);
         c1.profile = OCELOT_STREAM_PROFILE_SINGLETON_16B;
         c1.flags = OCELOT_STREAM_FLAG_S3_ESCAPE;
@@ -2896,11 +3192,7 @@ static void test_r2_613_hardening_regressions() {
         const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - t0).count();
         TCHECK(elapsed_us < 10000); /* < 10 ms (actual < 5 us!) */
-        if (static_cast<size_t>(UINT32_MAX - 1u) <= (SIZE_MAX / mt_u2)) {
-            TCHECK(big_st == OCELOT_OK && mt_big == mt_u2 * static_cast<size_t>(UINT32_MAX - 1u));
-        } else {
-            TCHECK(big_st == OCELOT_INVALID_SIZE);
-        }
+        TCHECK(big_st == OCELOT_INVALID_SIZE);
         TCHECK(ocelot_stream_encoder_mt_scratch_bytes(&c1, 0u, &mt_big) == OCELOT_INVALID_SIZE);
         const uint64_t two_k[2] = {1ULL, 2ULL};
         TCHECK(ocelot_stream_encoder_ingest_batch_mt(
@@ -2915,7 +3207,7 @@ static void test_r3_613_and_fable_regressions() {
      *    plus need - 1 (OCELOT_BUFFER_TOO_SMALL), arena + 1 (OCELOT_UNALIGNED_ARENA), and disjoint-span overlaps! */
     {
         for (uint8_t poison_byte : {static_cast<uint8_t>(0xDEu), static_cast<uint8_t>(0xFFu)}) {
-            ocelot_stream_config_t cfg{};
+            ScStreamCfg cfg{};
             TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
             cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
             cfg.key_bytes = 8u;
@@ -3004,7 +3296,7 @@ static void test_r3_613_and_fable_regressions() {
     /* 2. [R2-P1-02 + R2-P1-04 + Fable N5] Post-fork aliased-PID lock/salt reseed AND transactional
      *    encoder_reset / decoder_reset preserving 100% of live state on post-fork entropy failure! */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         cfg.flags = OCELOT_STREAM_FLAG_PINSKETCH_D32 | OCELOT_STREAM_FLAG_PRF_AES128_MMO;
@@ -3072,7 +3364,7 @@ static void test_r3_613_and_fable_regressions() {
         if (c2 == 0) {
             alarm(3);
             g_test_fail_entropy.store(1, std::memory_order_relaxed);
-            ocelot_stream_config_t alt_cfg = cfg;
+            ScStreamCfg alt_cfg = cfg;
             alt_cfg.profile = OCELOT_STREAM_PROFILE_SINGLETON_16B;
             alt_cfg.flags = 0u;
             alt_cfg.session_id[0] ^= 0xFFu;
@@ -3121,7 +3413,7 @@ static void test_r3_613_and_fable_regressions() {
     {
         const uint64_t k11_12[2] = {11ULL, 12ULL};
         for (uint32_t add_ps : {0u, OCELOT_STREAM_FLAG_PINSKETCH_D32}) {
-            ocelot_stream_config_t cfg{};
+            ScStreamCfg cfg{};
             TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
             cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
             cfg.flags = add_ps;
@@ -3202,7 +3494,7 @@ static void test_r3_613_and_fable_regressions() {
 
         /* 3e. [§5 Hardening] Interrupted phantom-pair unwind under tight terminal capacity max_diff == 4! */
         {
-            ocelot_stream_config_t pcfg{};
+            ScStreamCfg pcfg{};
             TCHECK(ocelot_stream_config_init(&pcfg, sizeof(pcfg)) == OCELOT_OK);
             pcfg.profile = OCELOT_STREAM_PROFILE_PAIR3_20B;
             pcfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO;
@@ -3259,7 +3551,7 @@ static void test_r3_613_and_fable_regressions() {
 
     /* 4. [R2-P2-01] Bounded reindex_retained() failure propagation on encoder_reset(..., 1) & decoder_reset(..., 1) */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         cfg.key_bytes = 8u;
@@ -3332,7 +3624,7 @@ static void test_r3_613_and_fable_regressions() {
 
     /* 5. [R2-P2-02] Recovery Phase 3 dynamically enqueued excluded cell 0 MUST charge 1 pop on dequeue! */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         cfg.key_bytes = 8u;
@@ -3385,7 +3677,7 @@ static void test_r3_613_and_fable_regressions() {
     /* 6. [R2-P2-03] True ins_a-triggered A-to-B mid-pair re-salt ({11, 12, 3} in b_target, {5} elsewhere)
      *    asserting insertion order (11, 12, 3, 5), plus single-batch trailing singleton re-salt! */
     {
-        ocelot_stream_config_t pcfg{};
+        ScStreamCfg pcfg{};
         TCHECK(ocelot_stream_config_init(&pcfg, sizeof(pcfg)) == OCELOT_OK);
         pcfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         pcfg.flags = OCELOT_STREAM_FLAG_S3_ESCAPE;
@@ -3455,7 +3747,7 @@ static void test_r3_613_and_fable_regressions() {
 
         /* 6b. Single-batch singleton re-salt where >= 4 pure singletons are ALREADY queued in peel_queue
          *     before step_peel starts, index 2 triggers re-salt, and trailing index 3 in the SAME batch refreshes! */
-        ocelot_stream_config_t scfg{};
+        ScStreamCfg scfg{};
         TCHECK(ocelot_stream_config_init(&scfg, sizeof(scfg)) == OCELOT_OK);
         scfg.profile = OCELOT_STREAM_PROFILE_SINGLETON_16B;
         scfg.key_bytes = 8u;
@@ -3753,7 +4045,7 @@ static void test_r3_613_and_fable_regressions() {
 
         /* key == 0 invisibility at full 33-key Packet-0 boundary (32 nonzero + key 0) in stateful & stateless modes */
         for (uint32_t max_k : {0u, 64u}) {
-            ocelot_stream_config_t zcfg{};
+            ScStreamCfg zcfg{};
             TCHECK(ocelot_stream_config_init(&zcfg, sizeof(zcfg)) == OCELOT_OK);
             zcfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
             zcfg.flags = OCELOT_STREAM_FLAG_PINSKETCH_D32;
@@ -3789,7 +4081,7 @@ static void test_r3_613_and_fable_regressions() {
      *    try_packet0 propagating OCELOT_EXHAUSTED and OCELOT_STALLED! */
     {
         /* 8a. Fable N1: 16,384-key PAIR3 peel + full VTC-mismatch rewind in linear time */
-        ocelot_stream_config_t lcfg{};
+        ScStreamCfg lcfg{};
         TCHECK(ocelot_stream_config_init(&lcfg, sizeof(lcfg)) == OCELOT_OK);
         lcfg.profile = OCELOT_STREAM_PROFILE_PAIR3_24B;
         lcfg.key_bytes = 8u;
@@ -3819,7 +4111,7 @@ static void test_r3_613_and_fable_regressions() {
         TCHECK(rewind_ms < 2000); /* ~25 ms linear vs multi-second quadratic! */
 
         /* 8b. Fable N3: try_packet0 propagating OCELOT_STALLED when rx_cell_count >= stall_cells */
-        ocelot_stream_config_t st_cfg{};
+        ScStreamCfg st_cfg{};
         TCHECK(ocelot_stream_config_init(&st_cfg, sizeof(st_cfg)) == OCELOT_OK);
         st_cfg.profile = OCELOT_STREAM_PROFILE_SINGLETON_16B;
         st_cfg.flags = OCELOT_STREAM_FLAG_PINSKETCH_D32;
@@ -3917,7 +4209,7 @@ static void test_r4_613_closure_regressions() {
             if (ocelot::ocelot_next_local_hash_salt(k0, k1)) _exit(2);
             ocelot_isa_t isa = OCELOT_ISA_SCALAR;
             if (ocelot_active_isa(OCELOT_ISA_AUTO, &isa) != OCELOT_OK) _exit(3);
-            ocelot_stream_config_t cfg{};
+            ScStreamCfg cfg{};
             if (ocelot_stream_config_init(&cfg, sizeof(cfg)) != OCELOT_OK) _exit(4);
             size_t ews = 0u, dws = 0u;
             (void)ocelot_stream_encoder_workspace_bytes(&cfg, &ews);
@@ -4024,7 +4316,7 @@ static void test_r4_613_closure_regressions() {
 
     /* 2. [R3-P1-01 & P2-01] Byte-for-byte preservation on rejected MT scratch overlaps + preserved output pointers! */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         TCHECK(ocelot_stream_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
         cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_21B;
         cfg.key_bytes = 8u;
@@ -4045,7 +4337,7 @@ static void test_r4_613_closure_regressions() {
         std::memset(da.ptr, 0x5A, da.len);
         std::vector<uint8_t> ea_before(static_cast<uint8_t*>(ea.ptr), static_cast<uint8_t*>(ea.ptr) + ea.len);
         std::vector<uint8_t> da_before(static_cast<uint8_t*>(da.ptr), static_cast<uint8_t*>(da.ptr) + da.len);
-        ocelot_stream_config_t cfg_before = cfg;
+        ScStreamCfg cfg_before = cfg;
         TCHECK(ocelot_stream_encoder_init(
                    &cfg, ea.ptr, ews, reinterpret_cast<ocelot_stream_encoder_t**>(ea.ptr)) == OCELOT_INVALID_INPUT);
         TCHECK(std::memcmp(ea.ptr, ea_before.data(), ea.len) == 0);
@@ -4097,7 +4389,7 @@ static void test_r4_613_closure_regressions() {
 
     /* 3. [R3-P1-02 & R3-P1-03] Honest max_diff=4 phantom-pair full drain + bounded pauses + speculative replay capacity! */
     {
-        ocelot_stream_config_t pcfg{};
+        ScStreamCfg pcfg{};
         TCHECK(ocelot_stream_config_init(&pcfg, sizeof(pcfg)) == OCELOT_OK);
         pcfg.profile = OCELOT_STREAM_PROFILE_PAIR3_20B;
         pcfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO;
@@ -4162,7 +4454,7 @@ static void test_r4_613_closure_regressions() {
             TCHECK(ocelot_stream_decoder_ingest_remote_frame(dec, bad_f0.data(), w0) == OCELOT_OK);
             /* With 1 local key and cnt==2, rem_local==1 still permits tentative phantom until max_cells or mismatch;
              * tamper remote_commitment to force immediate definitive mismatch! */
-            ocelot_stream_config_t ccfg = pcfg;
+            ScStreamCfg ccfg = pcfg;
             ccfg.commitment_bytes = 32u;
             std::memset(ccfg.remote_commitment, 0xEE, 32u);
             TCHECK(ocelot_stream_encoder_reset(enc, &ccfg, 0) == OCELOT_OK);
@@ -4199,7 +4491,7 @@ static void test_r4_613_closure_regressions() {
             /* Emit [0, 3) where cell 0 has the 4-key phantom pair; synthesize an extra received cell 2 carrying
              * a second distinct degree-2 pair so Phase 3/6 speculative pair replay overflows max_diff=4 on incomplete [0, 4),
              * verify recovery restores pure singletons without latching capacity_exceeded! */
-            ocelot_stream_config_t rcfg = pcfg;
+            ScStreamCfg rcfg = pcfg;
             rcfg.max_diff = 3u; /* 1 pure singleton + 2 speculative pair keys + 1 more = overflow in replay */
             AlignedBuf rda(dws);
             ocelot_stream_decoder_t* rdec = nullptr;
@@ -4236,7 +4528,7 @@ static void test_r4_613_closure_regressions() {
     /* 4. [P2-05, P2-06, Nit-01] Stateless zero-root stuck-cell try_packet0 fallback, 32-key pause invariants, and tight header spans! */
     {
         /* 4a. P2-05: Stateless max_keys=0, max_cells=1, zero PinSketch syndromes & zero VTC with nonzero stuck cell -> OCELOT_EXHAUSTED! */
-        ocelot_stream_config_t zcfg{};
+        ScStreamCfg zcfg{};
         TCHECK(ocelot_stream_config_init(&zcfg, sizeof(zcfg)) == OCELOT_OK);
         zcfg.profile = OCELOT_STREAM_PROFILE_SINGLETON_16B;
         zcfg.flags = OCELOT_STREAM_FLAG_PINSKETCH_D32;
@@ -4261,7 +4553,7 @@ static void test_r4_613_closure_regressions() {
         TCHECK(ocelot_stream_decoder_try_packet0(zdec) == OCELOT_EXHAUSTED);
 
         /* 4b. P2-06: 100-key ArenaKeySet chunked 32-key pop_back_tail preserves retained lookups & collision chains at every pause! */
-        ocelot_stream_config_t hcfg{};
+        ScStreamCfg hcfg{};
         TCHECK(ocelot_stream_config_init(&hcfg, sizeof(hcfg)) == OCELOT_OK);
         hcfg.key_bytes = 8u;
         hcfg.max_keys = 128u;
@@ -4312,7 +4604,7 @@ static void test_r4_613_closure_regressions() {
         TCHECK(ocelot_stream_wire_header_encode(&tel.hdr, tel.short_dst, sizeof(tel.short_dst), &hw) == OCELOT_BUFFER_TOO_SMALL);
 
         struct TightContLayout {
-            uint8_t cont_wire[16];
+            uint8_t cont_wire[OCELOT_STREAM_WIRE_CONT_HEADER_BYTES];
             ocelot_stream_wire_header_t out;
         } tcl{};
         ocelot_stream_wire_header_t ch{};
@@ -4320,10 +4612,12 @@ static void test_r4_613_closure_regressions() {
         ch.profile = static_cast<uint8_t>(OCELOT_STREAM_PROFILE_PAIR3_21B);
         ch.cell_start = 16u;
         ch.cell_count = 4u;
-        TCHECK(ocelot_stream_wire_header_encode(&ch, tcl.cont_wire, sizeof(tcl.cont_wire), &hw) == OCELOT_OK && hw == 16u);
+        TCHECK(ocelot_stream_wire_header_encode(&ch, tcl.cont_wire, sizeof(tcl.cont_wire), &hw) == OCELOT_OK &&
+               hw == OCELOT_STREAM_WIRE_CONT_HEADER_BYTES);
         size_t dec_hb = 0u;
-        /* Pass src_bytes = 64 (> 16) while tcl.out sits at offset +16: continuation check MUST bound to 16 B! */
-        TCHECK(ocelot_stream_wire_header_decode(tcl.cont_wire, 64u, &tcl.out, &dec_hb) == OCELOT_OK && dec_hb == 16u);
+        /* Pass src_bytes = 64 (> 20) while tcl.out sits at offset +20: continuation check MUST bound to 20 B! */
+        TCHECK(ocelot_stream_wire_header_decode(tcl.cont_wire, 64u, &tcl.out, &dec_hb) == OCELOT_OK &&
+               dec_hb == OCELOT_STREAM_WIRE_CONT_HEADER_BYTES);
         TCHECK(tcl.out.cell_start == 16u && tcl.out.cell_count == 4u);
     }
 
@@ -4451,7 +4745,7 @@ static void test_r5_613_closure_regressions() {
     /* 2. [R4-P1-01] Public try_s3_escape() & try_packet0() during paused honest PAIR3 phantom recovery
      *    MUST NEVER latch saw_unverified_vanish or poison subsequent reconciliation! */
     {
-        ocelot_stream_config_t pcfg{};
+        ScStreamCfg pcfg{};
         TCHECK(ocelot_stream_config_init(&pcfg, sizeof(pcfg)) == OCELOT_OK);
         pcfg.profile = OCELOT_STREAM_PROFILE_PAIR3_20B;
         pcfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_FLAG_S3_ESCAPE | OCELOT_STREAM_FLAG_PINSKETCH_D32;
@@ -4544,7 +4838,7 @@ static void test_r5_613_closure_regressions() {
             /* Extract a genuine degree-2 PAIR3 cell payload that peels a valid 2-key pair hitting cell c_pos > 0!
              * Note: walk_and_check_hit verifies the peeled pair actually visits cell c, so find a 2-key
              * remote set whose walk visits positive cell c_pos > 0 and leaves c_pos as a pure degree-2 cell! */
-            ocelot_stream_config_t pos_cfg{};
+            ScStreamCfg pos_cfg{};
             TCHECK(ocelot_stream_config_init(&pos_cfg, sizeof(pos_cfg)) == OCELOT_OK);
             pos_cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_20B;
             pos_cfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO;
@@ -4640,7 +4934,7 @@ static void test_r5_613_closure_regressions() {
             /* 3b. [R4-P1-02] Full receipt (rx_cell_count == max_cells) after speculative Phase 3/6 overflow
              *     MUST report EXHAUSTED (max_cells=16 < 80) or STALLED (max_cells=88 >= 80), NEVER OCELOT_CAPACITY! */
             for (uint32_t full_cells : {16u, 88u}) {
-                ocelot_stream_config_t fcfg = pos_cfg;
+                ScStreamCfg fcfg = pos_cfg;
                 fcfg.max_cells = full_cells;
                 size_t fews = 0u, fdws = 0u, ffb = 0u, ffw = 0u;
                 TCHECK(ocelot_stream_encoder_workspace_bytes(&fcfg, &fews) == OCELOT_OK);
@@ -4746,7 +5040,7 @@ static void test_r5_613_closure_regressions() {
         };
         for (const auto& tc : cases) {
             for (uint32_t md : {127u, 128u, 4096u}) {
-                ocelot_stream_config_t wcfg{};
+                ScStreamCfg wcfg{};
                 TCHECK(ocelot_stream_config_init(&wcfg, sizeof(wcfg)) == OCELOT_OK);
                 wcfg.profile = tc.prof;
                 wcfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO;
@@ -4790,7 +5084,7 @@ static void test_r5_613_closure_regressions() {
         const uint64_t loc_B[1] = {0x8eeb28a0da0d429aULL};
 
         for (uint32_t max_k : {16u, 0u}) {
-            ocelot_stream_config_t ps_cfg{};
+            ScStreamCfg ps_cfg{};
             TCHECK(ocelot_stream_config_init(&ps_cfg, sizeof(ps_cfg)) == OCELOT_OK);
             ps_cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_20B;
             ps_cfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_FLAG_PINSKETCH_D32;
@@ -4862,7 +5156,7 @@ static void test_r5_613_closure_regressions() {
         /* [R6-P1-01] Legitimate unresolved (d > 32) and stateless orientation-limit (n_c0 > 16) controls
          * MUST remain OCELOT_EXHAUSTED (never misclassified as OCELOT_CORRUPT)! */
         {
-            ocelot_stream_config_t lim_cfg{};
+            ScStreamCfg lim_cfg{};
             TCHECK(ocelot_stream_config_init(&lim_cfg, sizeof(lim_cfg)) == OCELOT_OK);
             lim_cfg.profile = OCELOT_STREAM_PROFILE_PAIR3_20B;
             lim_cfg.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_FLAG_PINSKETCH_D32;
@@ -4871,7 +5165,7 @@ static void test_r5_613_closure_regressions() {
             lim_cfg.max_cells = 1u;
             lim_cfg.max_diff = 40u;
             for (uint32_t i = 0u; i < 16u; ++i) lim_cfg.session_id[i] = static_cast<uint8_t>(0xB0u + i);
-            ocelot_stream_config_t enc_lim_cfg = lim_cfg;
+            ScStreamCfg enc_lim_cfg = lim_cfg;
             enc_lim_cfg.max_keys = 64u;
 
             size_t lews = 0u, ldws = 0u, lfb = 0u, lw0 = 0u;
@@ -4992,58 +5286,68 @@ static void test_ocelot_sync_scalar_core() {
                     sort_raw(exp_rem.data(), rem_only);
                     sort_raw(exp_loc.data(), loc_only);
 
-                    ocelot_sync_config_t cfg{};
-                    TCHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
-                    cfg.isa_override = OCELOT_ISA_SCALAR;
-                    cfg.key_bytes = kb;
-                    cfg.max_diff = (d < 32u) ? 64u : (d + 128u);
-                    cfg.mtu_bytes = 512u;
-                    if (mode == 0u) {
-                        cfg.max_keys = n_loc + 64u;
-                        cfg.flags = g24 ? OCELOT_SYNC_FLAG_G24 : 0u;
-                    } else if (mode == 1u) {
-                        cfg.max_keys = n_loc + 64u;
-                        cfg.flags = OCELOT_SYNC_FLAG_BORROW_SORTED | (g24 ? OCELOT_SYNC_FLAG_G24 : 0u);
-                    } else {
-                        cfg.max_keys = 0u;
-                        cfg.flags = (g24 ? OCELOT_SYNC_FLAG_G24 : 0u);
-                    }
+                    ocelot_sync_config_t ecfg{};
+                    ecfg.isa          = OCELOT_ISA_SCALAR;
+                    ecfg.key_bytes    = static_cast<uint8_t>(kb);
+                    ecfg.orientation  = (mode == 2u) ? OCELOT_ORIENT_MOD4 : OCELOT_ORIENT_MEMBER_INDEX;
+                    ecfg.storage      = OCELOT_STORAGE_NONE;
+                    ecfg.head_moments = g24 ? 24u : 12u;
+                    ecfg.flags        = OCELOT_SYNC_FLAG_PUBLIC_SESSION;
+                    ecfg.max_diff     = (d < 32u) ? 64u : (d + 128u);
+                    ecfg.mtu_bytes    = 512u;
                     for (uint32_t si = 0u; si < 16u; ++si) {
-                        cfg.session_id[si] = static_cast<uint8_t>((si * 13u) ^ kb ^ (mode * 29u) ^ d);
+                        ecfg.session_id[si] = static_cast<uint8_t>(((si * 13u) ^ kb ^ (mode * 29u) ^ d) | ((si == 0u) ? 1u : 0u));
+                    }
+                    ocelot_sync_config_t dcfg = ecfg;
+                    if (mode == 0u) {
+                        dcfg.storage  = OCELOT_STORAGE_OWNED_INDEX;
+                        dcfg.max_keys = n_loc + 64u;
+                    } else if (mode == 1u) {
+                        dcfg.storage  = OCELOT_STORAGE_SORTED_VIEW;
+                        dcfg.max_keys = 0u;
+                    } else {
+                        dcfg.storage  = OCELOT_STORAGE_NONE;
+                        dcfg.max_keys = 0u;
                     }
 
-                    size_t ews = 0u, dws = 0u;
-                    TCHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
-                    TCHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+                    ocelot_sync_plan_t epl{}, dpl{};
+                    TCHECK(ocelot_sync_plan(&ecfg, 1u, &epl) == OCELOT_OK);
+                    TCHECK(ocelot_sync_plan(&dcfg, 1u, &dpl) == OCELOT_OK);
+                    const size_t ews = epl.encoder_workspace_bytes;
+                    const size_t dws = dpl.decoder_workspace_bytes;
                     AlignedBuf enc_ws(ews), dec_ws(dws);
                     std::vector<uint8_t> out_rem(static_cast<size_t>(rem_only + 1u) * kb, 0u);
                     std::vector<uint8_t> out_loc(static_cast<size_t>(loc_only + 1u) * kb, 0u);
                     uint8_t frame[512];
 
-                    /* Hot-path zero-allocation guard across full init + ingest + emit + decode + extract */
+                    /* Hot-path zero-allocation guard across full init + ingest + emit + poll + extract */
                     ++g_forbid_heap_depth;
                     ocelot_sync_encoder_t* enc = nullptr;
                     ocelot_sync_decoder_t* dec = nullptr;
-                    TCHECK(ocelot_sync_encoder_init(&cfg, enc_ws.ptr, ews, &enc) == OCELOT_OK);
-                    TCHECK(ocelot_sync_decoder_init(&cfg, dec_ws.ptr, dws, &dec) == OCELOT_OK);
+                    TCHECK(ocelot_sync_encoder_init(&ecfg, enc_ws.ptr, ews, nullptr, &enc) == OCELOT_OK);
+                    TCHECK(ocelot_sync_decoder_init(&dcfg, dec_ws.ptr, dws, nullptr, &dec) == OCELOT_OK);
                     TCHECK(ocelot_sync_encoder_ingest_batch(enc, rem_keys.data(), n_rem) == OCELOT_OK);
-                    TCHECK(ocelot_sync_decoder_ingest_local_batch(dec, loc_keys.data(), n_loc) == OCELOT_OK);
+                    if (mode == 1u) {
+                        TCHECK(ocelot_sync_decoder_set_sorted_local(dec, (n_loc > 0u) ? loc_keys.data() : nullptr, n_loc) == OCELOT_OK);
+                    } else {
+                        TCHECK(ocelot_sync_decoder_ingest_local_batch(dec, loc_keys.data(), n_loc) == OCELOT_OK);
+                    }
 
-                    ocelot_status_t st = OCELOT_NEED_MORE;
-                    for (uint32_t f = 0u; f < 512u && st == OCELOT_NEED_MORE; ++f) {
+                    ocelot_progress_t prog{};
+                    for (uint32_t f = 0u; f < 512u && prog.kind != OCELOT_PROGRESS_VERIFIED; ++f) {
                         size_t flen = 0u;
                         TCHECK(ocelot_sync_encoder_emit_frame(enc, frame, sizeof(frame), &flen) == OCELOT_OK);
                         TCHECK(ocelot_sync_decoder_ingest_frame(dec, frame, flen) == OCELOT_OK);
-                        st = ocelot_sync_decoder_decode(
-                            dec,
-                            (mode == 1u) ? loc_keys.data() : nullptr,
-                            (mode == 1u) ? n_loc : 0u);
+                        TCHECK(ocelot_sync_decoder_poll(dec, &prog) == OCELOT_OK);
                     }
+                    TCHECK(prog.kind == OCELOT_PROGRESS_VERIFIED);
+                    ocelot_diff_view_t dview{};
+                    TCHECK(ocelot_sync_decoder_diff_view(dec, &dview) == OCELOT_OK);
+                    TCHECK(dview.remote_only.count == rem_only && dview.local_only.count == loc_only);
                     size_t rn = 0u, ln = 0u;
-                    TCHECK(st == OCELOT_OK);
-                    TCHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK);
+                    TCHECK(ocelot_sync_decoder_extract_diff(
+                               dec, out_rem.data(), rem_only, out_loc.data(), loc_only, &rn, &ln) == OCELOT_OK);
                     TCHECK(rn == rem_only && ln == loc_only);
-                    TCHECK(ocelot_sync_decoder_extract_diff(dec, out_rem.data(), rn, out_loc.data(), ln) == OCELOT_OK);
                     --g_forbid_heap_depth;
 
                     if (rem_only > 0u) {
@@ -5079,7 +5383,7 @@ int main() {
     std::printf("ALL OCELOT SCALAR CORE STREAM & WAVE 2 SYNC TESTS PASSED!\n");
     /* O-4a: Stateful PINSKETCH_D32 gated peeling must solve d=32 even when cell 16 arrives alongside/before Packet 0 */
     for (int order = 0; order < 2; ++order) {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         if (ocelot_stream_config_init(&cfg, sizeof(cfg)) != OCELOT_OK) return 1;
         cfg.profile   = OCELOT_STREAM_PROFILE_SINGLETON_16B;
         cfg.flags     = OCELOT_STREAM_FLAG_PINSKETCH_D32;
@@ -5126,7 +5430,7 @@ int main() {
 
     /* O-4b: Zero-budget probes must return OCELOT_MORE_WORK (not OCELOT_EXHAUSTED) when an eligible S3_ESCAPE solution exists */
     {
-        ocelot_stream_config_t cfg{};
+        ScStreamCfg cfg{};
         if (ocelot_stream_config_init(&cfg, sizeof(cfg)) != OCELOT_OK) return 1;
         cfg.profile   = OCELOT_STREAM_PROFILE_SINGLETON_16B;
         cfg.flags     = OCELOT_STREAM_FLAG_S3_ESCAPE;

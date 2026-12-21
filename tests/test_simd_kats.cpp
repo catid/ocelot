@@ -855,42 +855,44 @@ static void test_ingest_q24_parity(
     }
 
     /* Full E2E encoder wire-byte parity vs OCELOT_ISA_SCALAR (tests refill + slow e>=8 lanes) */
-    static constexpr ocelot_stream_profile_t kE2eProfiles[] = {
-        OCELOT_STREAM_PROFILE_PAIR3_21B,
-        OCELOT_STREAM_PROFILE_SINGLETON_13B,
-        OCELOT_STREAM_PROFILE_KEY128_PAIR3,
-        OCELOT_STREAM_PROFILE_KEY256_PAIR3
+    static constexpr uint8_t kE2eCellKinds[] = {
+        OCELOT_CELL_PAIR3,
+        OCELOT_CELL_SINGLETON,
+        OCELOT_CELL_PAIR3,
+        OCELOT_CELL_PAIR3
     };
-    static constexpr uint32_t kE2eKb[] = { 8u, 8u, 16u, 32u };
+    static constexpr uint8_t kE2eKb[] = { 8u, 8u, 16u, 32u };
     for (size_t pi = 0; pi < 4u; ++pi) {
         const size_t nkeys = 2500u;
         Buf<uint8_t> keys(nkeys * kE2eKb[pi]);
         rng.fill_bytes(keys.data(), nkeys * kE2eKb[pi]);
 
         ocelot_stream_config_t c_ref{}, c_got{};
-        ocelot_stream_config_init(&c_ref, sizeof(c_ref));
-        c_ref.profile = kE2eProfiles[pi];
         c_ref.key_bytes = kE2eKb[pi];
-        c_ref.max_keys = 0u;
+        c_ref.cell_kind = kE2eCellKinds[pi];
+        c_ref.prf       = OCELOT_PRF_AES128_MMO;
+        c_ref.isa       = OCELOT_ISA_SCALAR;
+        c_ref.max_keys  = 0u;
         c_ref.max_cells = 2048u;
-        c_ref.flags = OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_FLAG_S3_ESCAPE;
-        c_ref.isa_override = OCELOT_ISA_SCALAR;
+        c_ref.max_diff  = 256u;
         memcpy(c_ref.session_id, sid, 16);
-        c_got = c_ref;
-        c_got.isa_override = kt->isa_id;
+        c_got     = c_ref;
+        c_got.isa = static_cast<uint8_t>(kt->isa_id);
 
+        ocelot_stream_plan_t pl_ref{};
         size_t ws_bytes = 0u, frame_bytes = 0u;
-        if (ocelot_stream_encoder_workspace_bytes(&c_ref, &ws_bytes) != OCELOT_OK ||
-            ocelot_stream_frame_bytes_bound(kE2eProfiles[pi], c_ref.flags, 0u, 2048u, &frame_bytes) != OCELOT_OK) {
+        if (ocelot_stream_plan(&c_ref, 1u, &pl_ref) != OCELOT_OK ||
+            ocelot_stream_frame_bytes(&pl_ref, 0u, 2048u, &frame_bytes) != OCELOT_OK) {
             fail_msg(kt->isa_name, "ingest_q24_stream e2e", "workspace/frame sizing failed");
             return;
         }
+        ws_bytes = pl_ref.encoder_workspace_bytes;
         Buf<uint8_t> ws_r(ws_bytes + 64u), ws_g(ws_bytes + 64u);
         void* p_r = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ws_r.data()) + 63u) & ~uintptr_t(63u));
         void* p_g = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ws_g.data()) + 63u) & ~uintptr_t(63u));
         ocelot_stream_encoder_t *er = nullptr, *eg = nullptr;
-        if (ocelot_stream_encoder_init(&c_ref, p_r, ws_bytes, &er) != OCELOT_OK ||
-            ocelot_stream_encoder_init(&c_got, p_g, ws_bytes, &eg) != OCELOT_OK) {
+        if (ocelot_stream_encoder_init(&c_ref, p_r, ws_bytes, nullptr, &er) != OCELOT_OK ||
+            ocelot_stream_encoder_init(&c_got, p_g, ws_bytes, nullptr, &eg) != OCELOT_OK) {
             fail_msg(kt->isa_name, "ingest_q24_stream e2e", "encoder_init failed");
             return;
         }
@@ -1143,24 +1145,25 @@ static void sort_raw_keys_in_place(uint8_t* arr, uint32_t cnt, uint32_t kb) noex
 static void test_sync_blueprint_golden_kats(
     const ocelot::OcelotKernelTable* kt) noexcept
 {
-    /* Blueprint Section 2.2.5 & 2.4 exact golden KATs on every eligible ISA! */
     for (uint32_t pass = 0u; pass < 2u; ++pass) {
         const uint32_t kb = (pass == 0u) ? 8u : 32u;
         ocelot_sync_config_t cfg{};
-        (void)ocelot_sync_config_init(&cfg, sizeof(cfg));
-        cfg.key_bytes = kb;
-        cfg.max_keys = 1000u; /* stateful -> wire_flags == 0 */
-        cfg.max_diff = 100000u;
-        cfg.exporter_bytes = 0u;
-        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(i);
+        cfg.key_bytes    = static_cast<uint8_t>(kb);
+        cfg.orientation  = static_cast<uint8_t>(OCELOT_ORIENT_MEMBER_INDEX);
+        cfg.storage      = static_cast<uint8_t>(OCELOT_STORAGE_OWNED_INDEX);
+        cfg.head_moments = 12u;
+        cfg.flags        = OCELOT_SYNC_FLAG_PUBLIC_SESSION;
+        cfg.max_keys     = 1000u;
+        cfg.max_diff     = 100000u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(i + 1u);
 
         ocelot::OcelotSyncPrpCtx prp{};
         ocelot::sync_prp_init(prp, cfg);
 
-        static const uint8_t kExpFeistel0_8B[16]  = {0x12,0x3a,0x4e,0xa8,0x6e,0x99,0x45,0x81,0x79,0x78,0xdc,0x88,0x33,0x97,0x23,0x1a};
-        static const uint8_t kExpFeistel0_32B[16] = {0xcd,0xe4,0xc0,0x5e,0xf3,0xe1,0x77,0x26,0xf4,0xcc,0xb8,0x05,0xfd,0x64,0xee,0x41};
+        static const uint8_t kExpFeistel0_8B[16]  = {0xa7,0xff,0x7a,0x74,0x09,0x92,0x03,0x20,0x05,0x07,0xda,0x12,0xaa,0x74,0xbf,0x40};
+        static const uint8_t kExpFeistel0_32B[16] = {0xd2,0xeb,0x37,0x5d,0x24,0x9a,0x0e,0x6e,0x9c,0x65,0x1b,0x23,0x4b,0x62,0x13,0x70};
         const uint8_t* exp_f0 = (kb == 8u) ? kExpFeistel0_8B : kExpFeistel0_32B;
-        const uint32_t exp_tag = (kb == 8u) ? 0xdc697a98u : 0x49053129u;
+        const uint32_t exp_tag = (kb == 8u) ? 0x1b822fd6u : 0x3cc1c2e3u;
         if (memcmp(prp.feistel[0], exp_f0, 16u) != 0 ||
             ocelot::sync_core_load_le32(prp.session_tag) != exp_tag) {
             fail_msg(kt->isa_name, "sync_prp_init_kat", "HKDF-SHA-256 feistel[0] or session_tag mismatch");
@@ -1174,8 +1177,8 @@ static void test_sync_blueprint_golden_kats(
         alignas(64) ocelot::OcelotSyncAccumulators acc{};
         kt->sync_ingest_tile(&prp, raw_key, 1u, &tile, &acc);
 
-        const uint64_t exp_vtc0 = (kb == 8u) ? 0xd2177ea287376359ULL : 0x4555cd381228709bULL;
-        const uint64_t exp_vtc1 = (kb == 8u) ? 0x9a3d62185779b7efULL : 0xd1f93595a2bdf0d1ULL;
+        const uint64_t exp_vtc0 = (kb == 8u) ? 0x7203766951b08bddULL : 0xdfa96956dc1179d5ULL;
+        const uint64_t exp_vtc1 = (kb == 8u) ? 0x376a5cbe9d526f25ULL : 0x76526802d891859fULL;
         if (acc.vtc0 != exp_vtc0 || acc.vtc1 != exp_vtc1) {
             fail_msg(kt->isa_name, "sync_vtc_kat", "DualVtc128 single-key KAT mismatch");
             return;
@@ -1188,20 +1191,19 @@ static void test_sync_blueprint_golden_kats(
         const uint32_t i0 = static_cast<uint32_t>((coords >> 7u) & 1023ULL);
         const uint32_t i1 = static_cast<uint32_t>((coords >> 17u) & 1023ULL);
         const uint32_t i2 = static_cast<uint32_t>((coords >> 27u) & 1023ULL);
-        static const uint8_t kExpDense8B[11]  = {0xa9,0x6a,0xca,0x07,0x02,0x1f,0xcc,0xe0,0xf7,0xd3,0x73};
-        static const uint8_t kExpDense32B[11] = {0x21,0x75,0x62,0x94,0xa2,0x94,0x6f,0x59,0xb4,0x49,0x1e};
+        static const uint8_t kExpDense8B[11]  = {0xd4,0xf8,0xfc,0xe5,0x52,0xbf,0x62,0x08,0x1c,0xf0,0xec};
+        static const uint8_t kExpDense32B[11] = {0x0a,0xf9,0x2a,0x8d,0x96,0x47,0xb2,0xc0,0x18,0xc9,0xd3};
         const uint8_t* exp_d11 = (kb == 8u) ? kExpDense8B : kExpDense32B;
         if (coords != tile.p2h[0] ||
-            g != ((kb == 8u) ? 30u : 61u) ||
-            i0 != ((kb == 8u) ? 142u : 220u) ||
-            i1 != ((kb == 8u) ? 959u : 780u) ||
-            i2 != ((kb == 8u) ? 20u : 280u) ||
+            g != ((kb == 8u) ? 77u : 87u) ||
+            i0 != ((kb == 8u) ? 568u : 376u) ||
+            i1 != ((kb == 8u) ? 338u : 1011u) ||
+            i2 != ((kb == 8u) ? 749u : 524u) ||
             memcmp(coeff11, exp_d11, 11u) != 0) {
             fail_msg(kt->isa_name, "sync_locator_kat", "Plane-2 coordinate or dense11 KAT mismatch");
             return;
         }
 
-        /* Inverse round-trip via sync_recover_tile */
         uint8_t payload[26]{};
         if (kb == 8u) {
             const uint16_t pv16 = static_cast<uint16_t>(tile.w8[0] >> 48u);
@@ -1238,11 +1240,13 @@ static void test_sync_kernels_and_wire_parity(
         for (uint32_t g24 = 0u; g24 < 2u; ++g24) {
             for (uint32_t st_mode = 0u; st_mode < 2u; ++st_mode) {
                 ocelot_sync_config_t cfg{};
-                (void)ocelot_sync_config_init(&cfg, sizeof(cfg));
-                cfg.key_bytes = kb;
-                cfg.max_keys = (st_mode != 0u) ? 0u : 256u;
-                cfg.flags = (g24 != 0u) ? OCELOT_SYNC_FLAG_G24 : 0u;
-                cfg.max_diff = 1024u;
+                cfg.key_bytes    = static_cast<uint8_t>(kb);
+                cfg.orientation  = static_cast<uint8_t>((st_mode != 0u) ? OCELOT_ORIENT_MOD4 : OCELOT_ORIENT_MEMBER_INDEX);
+                cfg.storage      = static_cast<uint8_t>((st_mode != 0u) ? OCELOT_STORAGE_NONE : OCELOT_STORAGE_OWNED_INDEX);
+                cfg.head_moments = (g24 != 0u) ? 24u : 12u;
+                cfg.flags        = OCELOT_SYNC_FLAG_PUBLIC_SESSION;
+                cfg.max_keys     = (st_mode != 0u) ? 0u : 256u;
+                cfg.max_diff     = 1024u;
                 rng.fill_bytes(cfg.session_id, 16u);
                 ocelot::OcelotSyncPrpCtx prp{};
                 ocelot::sync_prp_init(prp, cfg);
@@ -1547,21 +1551,29 @@ static void test_sync_kernels_and_wire_parity(
             sort_raw_keys_in_place(loc_k.data(), n_loc, kb);
 
             ocelot_sync_config_t cfg_sc{}, cfg_hw{};
-            (void)ocelot_sync_config_init(&cfg_sc, sizeof(cfg_sc));
-            cfg_sc.isa_override = OCELOT_ISA_SCALAR;
-            cfg_sc.key_bytes = kb;
-            cfg_sc.max_keys = (mode == 2u) ? 0u : (n_loc + 32u);
-            cfg_sc.max_diff = 128u;
-            cfg_sc.mtu_bytes = 512u;
-            cfg_sc.flags = (g24 ? OCELOT_SYNC_FLAG_G24 : 0u) |
-                           ((mode == 1u) ? OCELOT_SYNC_FLAG_BORROW_SORTED : 0u);
+            cfg_sc.isa          = OCELOT_ISA_SCALAR;
+            cfg_sc.key_bytes    = static_cast<uint8_t>(kb);
+            cfg_sc.orientation  = static_cast<uint8_t>((mode == 2u) ? OCELOT_ORIENT_MOD4 : OCELOT_ORIENT_MEMBER_INDEX);
+            cfg_sc.storage      = static_cast<uint8_t>(OCELOT_STORAGE_NONE);
+            cfg_sc.head_moments = g24 ? 24u : 12u;
+            cfg_sc.flags        = OCELOT_SYNC_FLAG_PUBLIC_SESSION;
+            cfg_sc.max_diff     = 128u;
+            cfg_sc.mtu_bytes    = 512u;
             rng.fill_bytes(cfg_sc.session_id, 16u);
-            cfg_hw = cfg_sc;
-            cfg_hw.isa_override = kt->isa_id;
+            cfg_sc.session_id[0] |= 1u;
+            cfg_hw     = cfg_sc;
+            cfg_hw.isa = static_cast<uint8_t>(kt->isa_id);
 
-            size_t ews = 0u, dws = 0u;
-            (void)ocelot_sync_encoder_workspace_bytes(&cfg_sc, &ews);
-            (void)ocelot_sync_decoder_workspace_bytes(&cfg_sc, &dws);
+            ocelot_sync_config_t dec_hw_cfg = cfg_hw;
+            dec_hw_cfg.storage  = static_cast<uint8_t>(
+                (mode == 2u) ? OCELOT_STORAGE_NONE : ((mode == 1u) ? OCELOT_STORAGE_SORTED_VIEW : OCELOT_STORAGE_OWNED_INDEX));
+            dec_hw_cfg.max_keys = (mode == 0u) ? (n_loc + 32u) : 0u;
+
+            ocelot_sync_plan_t ep_sc{}, dp_hw{};
+            (void)ocelot_sync_plan(&cfg_sc, 1u, &ep_sc);
+            (void)ocelot_sync_plan(&dec_hw_cfg, 1u, &dp_hw);
+            const size_t ews = ep_sc.encoder_workspace_bytes;
+            const size_t dws = dp_hw.decoder_workspace_bytes;
             void* ea_sc_raw = malloc(ews + 64u);
             void* ea_hw_raw = malloc(ews + 64u);
             void* da_hw_raw = malloc(dws + 64u);
@@ -1571,20 +1583,22 @@ static void test_sync_kernels_and_wire_parity(
 
             ocelot_sync_encoder_t *enc_sc = nullptr, *enc_hw = nullptr;
             ocelot_sync_decoder_t *dec_hw = nullptr;
-            (void)ocelot_sync_encoder_init(&cfg_sc, ea_sc, ews, &enc_sc);
-            (void)ocelot_sync_encoder_init(&cfg_hw, ea_hw, ews, &enc_hw);
-            (void)ocelot_sync_decoder_init(&cfg_hw, da_hw, dws, &dec_hw);
-            /* Bind exact kernel table pointer directly so pure-SSSE3 (-mno-pclmul) wire parity
-             * executes `pure_s3` rather than re-resolving shared OCELOT_ISA_SSSE3 to hardware PCLMUL! */
+            (void)ocelot_sync_encoder_init(&cfg_sc, ea_sc, ews, nullptr, &enc_sc);
+            (void)ocelot_sync_encoder_init(&cfg_hw, ea_hw, ews, nullptr, &enc_hw);
+            (void)ocelot_sync_decoder_init(&dec_hw_cfg, da_hw, dws, nullptr, &dec_hw);
             if (enc_hw) enc_hw->impl.sketch.kt = kt;
             if (dec_hw) dec_hw->impl.sketch.kt = kt;
             (void)ocelot_sync_encoder_ingest_batch(enc_sc, rem_k.data(), n_rem);
             (void)ocelot_sync_encoder_ingest_batch(enc_hw, rem_k.data(), n_rem);
-            (void)ocelot_sync_decoder_ingest_local_batch(dec_hw, loc_k.data(), n_loc);
+            if (mode == 1u) {
+                (void)ocelot_sync_decoder_set_sorted_local(dec_hw, (n_loc > 0u) ? loc_k.data() : nullptr, n_loc);
+            } else {
+                (void)ocelot_sync_decoder_ingest_local_batch(dec_hw, (n_loc > 0u) ? loc_k.data() : nullptr, n_loc);
+            }
 
-            ocelot_status_t st = OCELOT_NEED_MORE;
+            ocelot_progress_t prog{};
             uint8_t f_sc[512], f_hw[512];
-            for (uint32_t f = 0u; f < 128u && st == OCELOT_NEED_MORE; ++f) {
+            for (uint32_t f = 0u; f < 128u && prog.kind != OCELOT_PROGRESS_VERIFIED; ++f) {
                 size_t len_sc = 0u, len_hw = 0u;
                 const ocelot_status_t es1 = ocelot_sync_encoder_emit_frame(enc_sc, f_sc, sizeof(f_sc), &len_sc);
                 const ocelot_status_t es2 = ocelot_sync_encoder_emit_frame(enc_hw, f_hw, sizeof(f_hw), &len_hw);
@@ -1595,17 +1609,17 @@ static void test_sync_kernels_and_wire_parity(
                 }
                 if (kat_fnv1a64(f_sc, len_sc) != kat_fnv1a64(f_hw, len_hw)) { fail_msg(kt->isa_name, "kat_fnv1a64", "hash mismatch"); free(ea_sc_raw); free(ea_hw_raw); free(da_hw_raw); return; }
                 (void)ocelot_sync_decoder_ingest_frame(dec_hw, f_sc, len_sc);
-                st = ocelot_sync_decoder_decode(
-                    dec_hw,
-                    (mode == 1u) ? loc_k.data() : nullptr,
-                    (mode == 1u) ? n_loc : 0u);
+                if (ocelot_sync_decoder_poll(dec_hw, &prog) != OCELOT_OK) break;
             }
             size_t rn = 0u, ln = 0u;
             std::vector<uint8_t> got_rem(static_cast<size_t>(d_r) * kb, 0u);
             std::vector<uint8_t> got_loc(static_cast<size_t>(d_l) * kb, 0u);
-            if (st != OCELOT_OK || ocelot_sync_decoder_diff_counts(dec_hw, &rn, &ln) != OCELOT_OK ||
-                rn != d_r || ln != d_l ||
-                ocelot_sync_decoder_extract_diff(dec_hw, got_rem.data(), rn, got_loc.data(), ln) != OCELOT_OK ||
+            if (prog.kind != OCELOT_PROGRESS_VERIFIED || prog.remote_count != d_r || prog.local_count != d_l ||
+                ocelot_sync_decoder_extract_diff(
+                    dec_hw,
+                    d_r ? got_rem.data() : nullptr, d_r,
+                    d_l ? got_loc.data() : nullptr, d_l,
+                    &rn, &ln) != OCELOT_OK ||
                 got_rem != exp_rem || got_loc != exp_loc) {
                 fail_msg(kt->isa_name, "sync_cross_isa_decode", "SCALAR -> HW decode or extracted key bytes mismatched");
                 free(ea_sc_raw); free(ea_hw_raw); free(da_hw_raw);

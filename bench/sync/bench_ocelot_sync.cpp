@@ -153,14 +153,17 @@ static bool parse_u32_strict(const char* s, uint32_t& out) {
 
 static bool sync_isa_supported(ocelot_isa_t cand) {
     ocelot_sync_config_t probe{};
-    if (ocelot_sync_config_init(&probe, sizeof(probe)) != OCELOT_OK) return false;
-    probe.isa_override = static_cast<uint32_t>(cand);
-    probe.key_bytes = 8u;
-    probe.max_keys = 0u;
-    probe.max_diff = 16u;
-    probe.mtu_bytes = OCELOT_SYNC_DEFAULT_MTU;
-    size_t ws = 0u;
-    return ocelot_sync_encoder_workspace_bytes(&probe, &ws) == OCELOT_OK;
+    probe.key_bytes    = 8u;
+    probe.orientation  = static_cast<uint8_t>(OCELOT_ORIENT_MOD4);
+    probe.storage      = static_cast<uint8_t>(OCELOT_STORAGE_NONE);
+    probe.head_moments = 12u;
+    probe.isa          = static_cast<uint8_t>(cand);
+    probe.flags        = OCELOT_SYNC_FLAG_PUBLIC_SESSION;
+    probe.mtu_bytes    = OCELOT_SYNC_DEFAULT_MTU;
+    probe.max_diff     = 16u;
+    probe.session_id[0] = 0x01u;
+    ocelot_sync_plan_t pl{};
+    return ocelot_sync_plan(&probe, 1u, &pl) == OCELOT_OK;
 }
 
 static bool resolve_sync_active_isa(ocelot_isa_t requested, ocelot_isa_t& active_out) {
@@ -402,36 +405,62 @@ int main(int argc, char** argv) {
             ? ((d == 0u) ? 64u : std::min<uint32_t>(OCELOT_SYNC_MAX_DIFF, d + std::max<uint32_t>(128u, d / 4u)))
             : max_diff_cli;
 
-        ocelot_sync_config_t cfg{};
-        (void)ocelot_sync_config_init(&cfg, sizeof(cfg));
-        cfg.isa_override = static_cast<uint32_t>(isa_override);
-        cfg.key_bytes = key_bytes;
-        cfg.max_keys = stateless ? 0u : max_side_keys;
-        cfg.max_diff = max_diff_cfg;
-        cfg.mtu_bytes = mtu_bytes;
-        cfg.flags = (g24 ? OCELOT_SYNC_FLAG_G24 : 0u) |
-                    ((!stateless && !owned) ? OCELOT_SYNC_FLAG_BORROW_SORTED : 0u);
-        for (uint32_t si = 0u; si < 16u; ++si) cfg.session_id[si] = static_cast<uint8_t>(0x20u + si);
+        ocelot_sync_config_t enc_cfg{};
+        enc_cfg.key_bytes    = static_cast<uint8_t>(key_bytes);
+        enc_cfg.orientation  = static_cast<uint8_t>(stateless ? OCELOT_ORIENT_MOD4 : OCELOT_ORIENT_MEMBER_INDEX);
+        enc_cfg.storage      = static_cast<uint8_t>(OCELOT_STORAGE_NONE);
+        enc_cfg.head_moments = g24 ? 24u : 12u;
+        enc_cfg.isa          = static_cast<uint8_t>(isa_override);
+        enc_cfg.flags        = OCELOT_SYNC_FLAG_PUBLIC_SESSION;
+        enc_cfg.mtu_bytes    = static_cast<uint16_t>(mtu_bytes);
+        enc_cfg.max_diff     = max_diff_cfg;
+        for (uint32_t si = 0u; si < 16u; ++si) enc_cfg.session_id[si] = static_cast<uint8_t>(0x20u + si);
 
-        ocelot_sync_config_t borrow_cfg = cfg;
+        ocelot_sync_config_t dec_cfg = enc_cfg;
+        dec_cfg.storage  = static_cast<uint8_t>(
+            stateless ? OCELOT_STORAGE_NONE : (owned ? OCELOT_STORAGE_OWNED_INDEX : OCELOT_STORAGE_SORTED_VIEW));
+        dec_cfg.max_keys = (owned && !stateless) ? max_side_keys : 0u;
+
+        ocelot_sync_config_t borrow_cfg = dec_cfg;
         if (!stateless) {
-            borrow_cfg.flags = (g24 ? OCELOT_SYNC_FLAG_G24 : 0u) | OCELOT_SYNC_FLAG_BORROW_SORTED;
+            borrow_cfg.storage  = static_cast<uint8_t>(OCELOT_STORAGE_SORTED_VIEW);
+            borrow_cfg.max_keys = 0u;
         }
-        size_t ews = 0u, dws = 0u, dws_engine = 0u, emt = 0u, dmt = 0u;
-        if (ocelot_sync_encoder_workspace_bytes(&cfg, &ews) != OCELOT_OK ||
-            ocelot_sync_decoder_workspace_bytes(&cfg, &dws) != OCELOT_OK ||
-            ocelot_sync_decoder_workspace_bytes(&borrow_cfg, &dws_engine) != OCELOT_OK ||
-            ocelot_sync_encoder_mt_scratch_bytes(&cfg, threads, &emt) != OCELOT_OK ||
-            ocelot_sync_decoder_mt_scratch_bytes(&cfg, threads, &dmt) != OCELOT_OK) {
+        ocelot_sync_plan_t eplan{}, dplan{}, bplan{};
+        if (ocelot_sync_plan(&enc_cfg, threads, &eplan) != OCELOT_OK ||
+            ocelot_sync_plan(&dec_cfg, threads, &dplan) != OCELOT_OK ||
+            ocelot_sync_plan(&borrow_cfg, threads, &bplan) != OCELOT_OK) {
             std::fprintf(stderr, "Sizing failed at d=%u\n", d);
             return 1;
         }
-        const size_t idx_bytes = (dws > dws_engine) ? (dws - dws_engine) : 0u;
+        const size_t ews        = eplan.encoder_workspace_bytes;
+        const size_t dws        = dplan.decoder_workspace_bytes;
+        const size_t dws_engine = bplan.decoder_workspace_bytes;
+        const size_t emt        = eplan.encoder_scratch_bytes;
+        const size_t dmt        = dplan.decoder_scratch_bytes;
+        const size_t idx_bytes  = (dws > dws_engine) ? (dws - dws_engine) : 0u;
 
         enc_arena.resize(ews);
         dec_arena.resize(dws);
         enc_mt_arena.resize(emt ? emt : 64u);
         dec_mt_arena.resize(dmt ? dmt : 64u);
+
+        const ocelot_exec_t enc_exec = {
+            threads,
+            (threads > 1u) ? &PersistentBenchPool::dispatch_cb : nullptr,
+            (threads > 1u) ? static_cast<void*>(&pool) : nullptr,
+            (threads > 1u) ? static_cast<void*>(enc_mt_arena.ptr) : nullptr,
+            emt
+        };
+        const ocelot_exec_t dec_exec = {
+            threads,
+            (threads > 1u) ? &PersistentBenchPool::dispatch_cb : nullptr,
+            (threads > 1u) ? static_cast<void*>(&pool) : nullptr,
+            (threads > 1u) ? static_cast<void*>(dec_mt_arena.ptr) : nullptr,
+            dmt
+        };
+        const ocelot_exec_t* const enc_exec_p = (threads > 1u) ? &enc_exec : nullptr;
+        const ocelot_exec_t* const dec_exec_p = (threads > 1u) ? &dec_exec : nullptr;
 
         std::vector<uint64_t> enc_samples, loc_samples, dec_samples;
         size_t datagram_bytes = 0u, payload_bytes = 0u, pad_bits = 0u;
@@ -447,18 +476,14 @@ int main(int argc, char** argv) {
             ocelot_sync_decoder_t* dec = nullptr;
 
             const auto t0 = std::chrono::steady_clock::now();
-            if (ocelot_sync_encoder_init(&cfg, enc_arena.ptr, ews, &enc) != OCELOT_OK) return 1;
-            const ocelot_status_t est_ing = (threads > 1u)
-                ? ocelot_sync_encoder_ingest_batch_mt(enc, wl.remote_keys.data(), n_rem, threads, PersistentBenchPool::dispatch_cb, &pool, enc_mt_arena.ptr, emt)
-                : ocelot_sync_encoder_ingest_batch(enc, wl.remote_keys.data(), n_rem);
-            if (est_ing != OCELOT_OK) return 1;
+            if (ocelot_sync_encoder_init(&enc_cfg, enc_arena.ptr, ews, enc_exec_p, &enc) != OCELOT_OK) return 1;
+            if (ocelot_sync_encoder_ingest_batch(enc, wl.remote_keys.data(), n_rem) != OCELOT_OK) return 1;
             const auto t1 = std::chrono::steady_clock::now();
 
-            if (ocelot_sync_decoder_init(&cfg, dec_arena.ptr, dws, &dec) != OCELOT_OK) return 1;
-            const uint8_t* loc_in = (!stateless && !owned) ? wl.local_keys_sorted.data() : wl.local_keys.data();
-            const ocelot_status_t dst_ing = (threads > 1u)
-                ? ocelot_sync_decoder_ingest_local_batch_mt(dec, loc_in, n_loc, threads, PersistentBenchPool::dispatch_cb, &pool, dec_mt_arena.ptr, dmt)
-                : ocelot_sync_decoder_ingest_local_batch(dec, loc_in, n_loc);
+            if (ocelot_sync_decoder_init(&dec_cfg, dec_arena.ptr, dws, dec_exec_p, &dec) != OCELOT_OK) return 1;
+            const ocelot_status_t dst_ing = (!stateless && !owned)
+                ? ocelot_sync_decoder_set_sorted_local(dec, wl.local_keys_sorted.data(), n_loc)
+                : ocelot_sync_decoder_ingest_local_batch(dec, wl.local_keys.data(), n_loc);
             if (dst_ing != OCELOT_OK) return 1;
             const auto t2 = std::chrono::steady_clock::now();
 
@@ -472,8 +497,9 @@ int main(int argc, char** argv) {
                 ? ((d == 0u) ? 0ULL : (static_cast<uint64_t>(d) * key_bytes + (static_cast<uint64_t>(d) * 7ULL) / 10ULL))
                 : 0ULL;
             bool unattempted_rx = false;
-            ocelot_status_t st = OCELOT_NEED_MORE;
-            while (st == OCELOT_NEED_MORE) {
+            ocelot_progress_t prog{};
+            ocelot_status_t st = OCELOT_OK;
+            while (prog.kind != OCELOT_PROGRESS_VERIFIED) {
                 size_t flen = 0u;
                 const auto te0 = std::chrono::steady_clock::now();
                 const ocelot_status_t fe = ocelot_sync_encoder_emit_frame(enc, frame.data(), frame.size(), &flen);
@@ -482,15 +508,11 @@ int main(int argc, char** argv) {
                     emit_ns_acc += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(te1 - te0).count());
                 } else if (fe == OCELOT_EXHAUSTED && unattempted_rx) {
                     const auto td0 = std::chrono::steady_clock::now();
-                    const void* slk = (!stateless && !owned) ? wl.local_keys_sorted.data() : nullptr;
-                    const size_t sln = (!stateless && !owned) ? n_loc : 0u;
-                    st = (threads > 1u)
-                        ? ocelot_sync_decoder_decode_mt(dec, slk, sln, threads, PersistentBenchPool::dispatch_cb, &pool, dec_mt_arena.ptr, dmt)
-                        : ocelot_sync_decoder_decode(dec, slk, sln);
+                    st = ocelot_sync_decoder_poll(dec, &prog);
                     const auto td1 = std::chrono::steady_clock::now();
                     dec_ns_acc += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(td1 - td0).count());
                     unattempted_rx = false;
-                    if (st == OCELOT_OK) break;
+                    if (st == OCELOT_OK && prog.kind == OCELOT_PROGRESS_VERIFIED) break;
                 }
                 if (fe != OCELOT_OK) {
                     std::fprintf(stderr, "Encoder exhausted before solve at d=%u (status=%d)\n", d, static_cast<int>(st));
@@ -509,13 +531,13 @@ int main(int argc, char** argv) {
                 if (ocelot_sync_decoder_ingest_frame(dec, frame.data(), flen) != OCELOT_OK) return 1;
                 unattempted_rx = true;
                 if (cur_pay >= next_try_pay || (oracle_schedule && cur_frames == 1u && d == 0u)) {
-                    const void* slk = (!stateless && !owned) ? wl.local_keys_sorted.data() : nullptr;
-                    const size_t sln = (!stateless && !owned) ? n_loc : 0u;
-                    st = (threads > 1u)
-                        ? ocelot_sync_decoder_decode_mt(dec, slk, sln, threads, PersistentBenchPool::dispatch_cb, &pool, dec_mt_arena.ptr, dmt)
-                        : ocelot_sync_decoder_decode(dec, slk, sln);
+                    st = ocelot_sync_decoder_poll(dec, &prog);
                     unattempted_rx = false;
-                    if (st == OCELOT_NEED_MORE) {
+                    if (st != OCELOT_OK) {
+                        std::fprintf(stderr, "Poll error %d at d=%u\n", static_cast<int>(st), d);
+                        return 1;
+                    }
+                    if (prog.kind == OCELOT_PROGRESS_NEED_INPUT) {
                         const uint64_t div_step = oracle_schedule ? 32ULL : 16ULL;
                         const uint64_t step = std::max<uint64_t>(mtu_bytes - 16u, cur_pay / div_step);
                         next_try_pay = cur_pay + step;
@@ -526,9 +548,8 @@ int main(int argc, char** argv) {
             }
 
             size_t rn = 0u, ln = 0u;
-            if (ocelot_sync_decoder_diff_counts(dec, &rn, &ln) != OCELOT_OK ||
-                rn != wl.d_remote || ln != wl.d_local ||
-                ocelot_sync_decoder_extract_diff(dec, out_r.data(), rn, out_l.data(), ln) != OCELOT_OK) {
+            if (ocelot_sync_decoder_extract_diff(dec, out_r.data(), wl.d_remote + 1u, out_l.data(), wl.d_local + 1u, &rn, &ln) != OCELOT_OK ||
+                rn != wl.d_remote || ln != wl.d_local) {
                 std::fprintf(stderr, "Verification count mismatch at d=%u\n", d);
                 return 1;
             }

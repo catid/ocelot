@@ -141,52 +141,154 @@ static inline bool is_valid_isa_raw(uint32_t raw_isa) noexcept {
     return raw_isa <= static_cast<uint32_t>(OCELOT_ISA_WASM_SIMD128);
 }
 
-static inline uint32_t get_s3_trailer_bytes(const ProfileSpec& spec, uint32_t flags) noexcept {
-    if ((flags & OCELOT_STREAM_FLAG_S3_ESCAPE) == 0u || spec.is_pair3) return 0u;
+struct InternalStreamConfig {
+    uint32_t profile;
+    uint32_t flags;
+    uint32_t isa_override;
+    uint32_t key_bytes;
+    uint32_t max_keys;
+    uint32_t max_cells;
+    uint32_t max_diff;
+    uint32_t exporter_bytes;
+    uint32_t commitment_bytes;
+    uint32_t peel_gate_x100;
+    uint8_t  session_id[16];
+    uint8_t  channel_exporter[32];
+    uint8_t  remote_commitment[32];
+};
+
+static inline uint32_t get_s3_trailer_bytes(const ProfileSpec& spec, uint32_t wire_flags) noexcept {
+    if ((wire_flags & kStreamWireFlagS3Escape) == 0u || spec.is_pair3) return 0u;
     if (spec.upper_limbs == 1u) return 16u;
     if (spec.upper_limbs == 3u) return 32u;
     return 8u;
 }
 
-static inline ocelot_status_t validate_session_config(
-    const ocelot_stream_config_t* cfg,
+static inline ocelot_status_t resolve_public_stream_config(
+    const ::ocelot_stream_config_t* pub,
+    InternalStreamConfig& out,
     ProfileSpec* spec_out = nullptr,
-    const OcelotKernelTable** kt_out = nullptr) noexcept {
-    if (!cfg) return OCELOT_INVALID_INPUT;
-    if (cfg->struct_bytes != sizeof(ocelot_stream_config_t)) return OCELOT_INVALID_SIZE;
-    if (cfg->api_version != OCELOT_API_VERSION) return OCELOT_UNSUPPORTED_VERSION;
-    if (cfg->reserved != 0u) return OCELOT_RESERVED_NONZERO;
-    if ((cfg->flags & ~OCELOT_STREAM_WIRE_FLAGS_VALID_MASK) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
+    const OcelotKernelTable** kt_out = nullptr) noexcept
+{
+    if (!pub) return OCELOT_INVALID_INPUT;
+    memset(&out, 0, sizeof(out));
 
-    ProfileSpec spec{};
-    if (!get_profile_spec_raw(cfg->profile, spec)) {
-        return OCELOT_UNSUPPORTED_PROFILE;
-    }
-    if (cfg->key_bytes != 4u && cfg->key_bytes != 8u &&
-        cfg->key_bytes != 16u && cfg->key_bytes != 32u) {
-        return OCELOT_INVALID_SIZE;
-    }
-    if (cfg->key_bytes < spec.key_bytes_min || cfg->key_bytes > spec.key_bytes_max) {
-        return OCELOT_UNSUPPORTED_PROFILE;
-    }
-    if ((cfg->flags & OCELOT_STREAM_FLAG_PINSKETCH_D32) != 0u && cfg->key_bytes > 8u) {
+    const uint32_t kb = (pub->key_bytes == 0u) ? 8u : static_cast<uint32_t>(pub->key_bytes);
+    if (kb != 4u && kb != 8u && kb != 16u && kb != 32u) return OCELOT_INVALID_SIZE;
+
+    if (pub->cell_kind > static_cast<uint8_t>(OCELOT_CELL_SINGLETON)) return OCELOT_UNSUPPORTED_PROFILE;
+    if (pub->count_width > static_cast<uint8_t>(OCELOT_COUNT_PACKED8_TAG24)) return OCELOT_UNSUPPORTED_PROFILE;
+    if (pub->schedule > static_cast<uint8_t>(OCELOT_SCHED_HARMONIC)) return OCELOT_UNSUPPORTED_FLAGS;
+    if (pub->prf > static_cast<uint8_t>(OCELOT_PRF_SIPHASH24)) return OCELOT_UNSUPPORTED_FLAGS;
+
+    const uint16_t valid_pub_flags = OCELOT_STREAM_FLAG_NO_S3_ESCAPE | OCELOT_STREAM_FLAG_PINSKETCH_D32;
+    if ((pub->flags & ~valid_pub_flags) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
+    if ((pub->flags & OCELOT_STREAM_FLAG_PINSKETCH_D32) != 0u && kb > 8u) {
         return OCELOT_UNSUPPORTED_FLAGS;
     }
-    if (cfg->exporter_bytes != 0u && cfg->exporter_bytes != 32u) return OCELOT_INVALID_SIZE;
-    if (cfg->commitment_bytes != 0u && cfg->commitment_bytes != 32u) return OCELOT_INVALID_SIZE;
-    if (cfg->max_cells == 0u || cfg->max_cells > kMaxProvisionedCells) return OCELOT_INVALID_SIZE;
-    if (cfg->max_keys > 0x3FFFFFFFu || cfg->max_diff > 0x3FFFFFFFu) return OCELOT_INVALID_SIZE;
 
-    if (!is_valid_isa_raw(cfg->isa_override)) return OCELOT_UNSUPPORTED_ISA;
+    uint32_t wire_prof = 0u;
+    const bool is_pair3 = (pub->cell_kind == static_cast<uint8_t>(OCELOT_CELL_PAIR3));
+    if (kb <= 8u) {
+        if (is_pair3) {
+            if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_PACKED8)) wire_prof = OCELOT_STREAM_PROFILE_PAIR3_21B;
+            else if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_ALIGNED32)) wire_prof = OCELOT_STREAM_PROFILE_PAIR3_24B;
+            else wire_prof = OCELOT_STREAM_PROFILE_PAIR3_20B;
+        } else {
+            if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_PACKED8)) wire_prof = OCELOT_STREAM_PROFILE_SINGLETON_13B;
+            else if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_ALIGNED32)) wire_prof = OCELOT_STREAM_PROFILE_SINGLETON_16B;
+            else return OCELOT_UNSUPPORTED_PROFILE;
+        }
+    } else if (kb == 16u) {
+        if (is_pair3) {
+            if (pub->count_width != static_cast<uint8_t>(OCELOT_COUNT_PACKED8)) return OCELOT_UNSUPPORTED_PROFILE;
+            wire_prof = OCELOT_STREAM_PROFILE_KEY128_PAIR3;
+        } else {
+            if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_PACKED8_TAG24)) return OCELOT_UNSUPPORTED_PROFILE;
+            wire_prof = OCELOT_STREAM_PROFILE_KEY128_24B;
+        }
+    } else {
+        if (is_pair3) {
+            if (pub->count_width != static_cast<uint8_t>(OCELOT_COUNT_PACKED8)) return OCELOT_UNSUPPORTED_PROFILE;
+            wire_prof = OCELOT_STREAM_PROFILE_KEY256_PAIR3;
+        } else {
+            if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_PACKED8_TAG24)) return OCELOT_UNSUPPORTED_PROFILE;
+            wire_prof = OCELOT_STREAM_PROFILE_KEY256_40B;
+        }
+    }
+
+    uint32_t wire_flags = 0u;
+    if (!is_pair3 && (pub->flags & OCELOT_STREAM_FLAG_NO_S3_ESCAPE) == 0u) {
+        wire_flags |= kStreamWireFlagS3Escape;
+    } else if (is_pair3 && (pub->flags & OCELOT_STREAM_FLAG_NO_S3_ESCAPE) != 0u) {
+        return OCELOT_UNSUPPORTED_FLAGS;
+    }
+    if ((pub->flags & OCELOT_STREAM_FLAG_PINSKETCH_D32) != 0u) {
+        wire_flags |= kStreamWireFlagPinsketchD32;
+    }
+    if (pub->prf == static_cast<uint8_t>(OCELOT_PRF_AES128_MMO)) {
+        wire_flags |= kStreamWireFlagPrfAes128Mmo;
+    }
+    wire_flags |= (static_cast<uint32_t>(pub->schedule) << OCELOT_STREAM_WIRE_FLAG_SCHED_SHIFT);
+
+    if (pub->max_cells == 0u || pub->max_cells > kMaxProvisionedCells) return OCELOT_INVALID_SIZE;
+    if (pub->max_keys > 0x3FFFFFFFu || pub->max_diff > 0x3FFFFFFFu) return OCELOT_INVALID_SIZE;
+
+    ProfileSpec spec{};
+    if (!get_profile_spec_raw(wire_prof, spec)) return OCELOT_UNSUPPORTED_PROFILE;
+
+    if (!is_valid_isa_raw(pub->isa)) return OCELOT_UNSUPPORTED_ISA;
     ocelot_status_t isa_st = OCELOT_OK;
-    const OcelotKernelTable* kt = ocelot_resolve_kernels(
-        static_cast<ocelot_isa_t>(cfg->isa_override), &isa_st);
+    const OcelotKernelTable* kt = ocelot_resolve_kernels(static_cast<ocelot_isa_t>(pub->isa), &isa_st);
     if (!kt) return isa_st;
+
+    out.profile        = wire_prof;
+    out.flags          = wire_flags;
+    out.isa_override   = pub->isa;
+    out.key_bytes      = kb;
+    out.max_keys       = pub->max_keys;
+    out.max_cells      = pub->max_cells;
+    out.max_diff       = pub->max_diff;
+    out.peel_gate_x100 = pub->peel_gate_x100;
+    memcpy(out.session_id, pub->session_id, 16u);
+    if (pub->exporter_32) {
+        out.exporter_bytes = 32u;
+        memcpy(out.channel_exporter, pub->exporter_32, 32u);
+    }
+    if (pub->remote_commitment_32) {
+        out.commitment_bytes = 32u;
+        memcpy(out.remote_commitment, pub->remote_commitment_32, 32u);
+    }
 
     if (spec_out) *spec_out = spec;
     if (kt_out) *kt_out = kt;
     return OCELOT_OK;
 }
+
+ocelot_status_t stream_compute_encoder_sizes(
+    const InternalStreamConfig& icfg,
+    const ProfileSpec& spec,
+    uint32_t max_threads,
+    size_t& ws_out,
+    size_t& sc_out) noexcept;
+
+ocelot_status_t stream_decoder_try_s3_escape_internal(ocelot_stream_decoder_t *decoder) noexcept;
+ocelot_status_t stream_decoder_step_peel_internal(
+    ocelot_stream_decoder_t *decoder, uint32_t pop_budget) noexcept;
+
+ocelot_status_t stream_compute_decoder_sizes(
+    const InternalStreamConfig& icfg,
+    const ProfileSpec& spec,
+    uint32_t max_threads,
+    size_t& ws_out,
+    size_t& sc_out) noexcept;
+
+ocelot_status_t stream_frame_bytes_internal(
+    uint32_t raw_profile,
+    uint32_t wire_flags,
+    uint32_t cell_start,
+    uint32_t cell_count,
+    size_t* bytes_out) noexcept;
 
 /* Next power of two >= 2 * max_items (or 0 if max_items == 0), overflow-safe up to 2^31 */
 static inline size_t ht_capacity_for(uint32_t max_items) noexcept {
@@ -731,7 +833,11 @@ void ocelot_accum_keys_into_sketch(
 } // namespace ocelot
 
 struct alignas(64) ocelot_stream_encoder_t {
-    ocelot_stream_config_t                   cfg;
+    ocelot::InternalStreamConfig      cfg;
+    ocelot_stream_config_t            pub_cfg;
+    ocelot_exec_t                     bound_exec;
+    ocelot_allocator_t                owned_alloc;
+    bool                              owns_arena;
     ocelot::OcelotPrfCtx              prf_ctx;
     const ocelot::OcelotKernelTable*  kt;
     ocelot::ProfileSpec               spec;
@@ -749,7 +855,13 @@ struct alignas(64) ocelot_stream_encoder_t {
 };
 
 struct alignas(64) ocelot_stream_decoder_t {
-    ocelot_stream_config_t                   cfg;
+    ocelot::InternalStreamConfig      cfg;
+    ocelot_stream_config_t            pub_cfg;
+    ocelot_exec_t                     bound_exec;
+    ocelot_allocator_t                owned_alloc;
+    uint64_t                          anchor_remote_vtc_lo;
+    uint64_t                          anchor_remote_vtc_hi;
+    bool                              owns_arena;
     ocelot::OcelotPrfCtx              prf_ctx;
     const ocelot::OcelotKernelTable*  kt;
     ocelot::ProfileSpec               spec;
@@ -822,7 +934,7 @@ struct alignas(64) ocelot_stream_decoder_t {
     uint64_t                          gate_adj_energy_hi;
 };
 #if INTPTR_MAX == INT64_MAX
-static_assert(sizeof(ocelot_stream_decoder_t) == 1536u, "ocelot_stream_decoder_t must preserve exact 1536 B (+0 B overhead)");
+static_assert(sizeof(ocelot_stream_decoder_t) <= 1728u, "ocelot_stream_decoder_t must remain <= 1728 B");
 #endif
 
 #endif /* OCELOT_CORE_INTERNAL_HPP */

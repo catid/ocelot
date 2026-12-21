@@ -14,37 +14,41 @@ ocelot_status_t sync_validate_config(
     const OcelotKernelTable** kt_out) noexcept
 {
     if (!cfg) return OCELOT_INVALID_INPUT;
-    if (cfg->struct_bytes != sizeof(::ocelot_sync_config_t)) return OCELOT_INVALID_SIZE;
-    if (cfg->api_version != OCELOT_API_VERSION) return OCELOT_UNSUPPORTED_VERSION;
-    if (cfg->profile != static_cast<uint32_t>(OCELOT_SYNC_PROFILE_GOLD)) return OCELOT_UNSUPPORTED_PROFILE;
 
-    for (size_t i = 0u; i < sizeof(cfg->reserved); ++i) {
-        if (cfg->reserved[i] != 0u) return OCELOT_RESERVED_NONZERO;
+    const uint32_t kb = (cfg->key_bytes == 0u) ? 8u : static_cast<uint32_t>(cfg->key_bytes);
+    if (kb != 8u && kb != 16u && kb != 32u) return OCELOT_INVALID_SIZE;
+
+    if (cfg->orientation > static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) return OCELOT_INVALID_INPUT;
+    if (cfg->storage > static_cast<uint8_t>(OCELOT_STORAGE_SORTED_VIEW)) return OCELOT_INVALID_INPUT;
+
+    const uint32_t hm = (cfg->head_moments == 0u) ? 12u : static_cast<uint32_t>(cfg->head_moments);
+    if (hm != 12u && hm != 24u) return OCELOT_INVALID_INPUT;
+
+    if ((cfg->flags & ~OCELOT_SYNC_FLAG_PUBLIC_SESSION) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
+    if (cfg->exporter_32 == nullptr && (cfg->flags & OCELOT_SYNC_FLAG_PUBLIC_SESSION) == 0u) {
+        return OCELOT_INVALID_INPUT;
     }
 
-    const uint32_t valid_flags = OCELOT_SYNC_FLAG_G24 | OCELOT_SYNC_FLAG_BORROW_SORTED;
-    if ((cfg->flags & ~valid_flags) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
-    if (cfg->max_keys == 0u && (cfg->flags & OCELOT_SYNC_FLAG_BORROW_SORTED) != 0u) {
-        return OCELOT_UNSUPPORTED_FLAGS;
-    }
+    uint8_t sid_or = 0u;
+    for (size_t i = 0u; i < 16u; ++i) sid_or |= cfg->session_id[i];
+    if (sid_or == 0u) return OCELOT_INVALID_INPUT;
 
-    if (cfg->key_bytes != 8u && cfg->key_bytes != 16u && cfg->key_bytes != 32u) {
+    if (cfg->storage == static_cast<uint8_t>(OCELOT_STORAGE_OWNED_INDEX) && cfg->max_keys == 0u) {
         return OCELOT_INVALID_SIZE;
     }
     if (cfg->max_diff == 0u || cfg->max_diff > OCELOT_SYNC_MAX_DIFF) {
         return OCELOT_INVALID_SIZE;
     }
-    if (cfg->exporter_bytes != 0u && cfg->exporter_bytes != 32u) {
-        return OCELOT_INVALID_SIZE;
-    }
-    if (cfg->mtu_bytes < OCELOT_SYNC_MIN_MTU || cfg->mtu_bytes > OCELOT_SYNC_MAX_MTU) {
+
+    const uint32_t mtu = (cfg->mtu_bytes == 0u) ? OCELOT_SYNC_DEFAULT_MTU : static_cast<uint32_t>(cfg->mtu_bytes);
+    if (mtu < OCELOT_SYNC_MIN_MTU || mtu > OCELOT_SYNC_MAX_MTU) {
         return OCELOT_INVALID_SIZE;
     }
 
-    if (!is_valid_isa_raw(cfg->isa_override)) return OCELOT_UNSUPPORTED_ISA;
+    if (!is_valid_isa_raw(cfg->isa)) return OCELOT_UNSUPPORTED_ISA;
     ocelot_status_t isa_st = OCELOT_OK;
     const OcelotKernelTable* kt = ocelot_resolve_sync_kernels(
-        static_cast<ocelot_isa_t>(cfg->isa_override), &isa_st);
+        static_cast<ocelot_isa_t>(cfg->isa), &isa_st);
     if (!kt) return isa_st;
 
     if (kt_out) *kt_out = kt;
@@ -56,9 +60,10 @@ bool sync_compute_arena_plan(
     SyncArenaPlan& p) noexcept
 {
     memset(&p, 0, sizeof(p));
-    p.D  = (cfg.max_diff < 1024u) ? 1024u : cfg.max_diff;
-    p.P  = cfg.key_bytes - 6u;
-    p.s  = (cfg.max_keys == 0u) ? 1u : 0u;
+    const uint32_t kb = (cfg.key_bytes == 0u) ? 8u : static_cast<uint32_t>(cfg.key_bytes);
+    p.D  = sync_quantize_diff_tier(cfg.max_diff, p.d_tier);
+    p.P  = kb - 6u;
+    p.s  = (cfg.orientation == static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) ? 1u : 0u;
     p.ps = p.P + p.s;
     p.B  = p.D + 640u;
     p.R  = p.B + kSyncP2DenseRows;
@@ -104,8 +109,8 @@ bool sync_compute_arena_plan(
     if (!sync_add_checked(p.Q2_bytes, p.Q2_core_mat, p.Q2_bytes)) return false;
     if (!sync_add_checked(p.Q2_bytes, p.Q2_core_aux, p.Q2_bytes)) return false;
 
-    /* Owned stateful membership index (only when max_keys > 0 && !(flags & BORROW_SORTED)) */
-    if (cfg.max_keys > 0u && (cfg.flags & OCELOT_SYNC_FLAG_BORROW_SORTED) == 0u) {
+    /* Owned stateful membership index (allocated on decoder when storage == OCELOT_STORAGE_OWNED_INDEX) */
+    if (cfg.storage == static_cast<uint8_t>(OCELOT_STORAGE_OWNED_INDEX)) {
         size_t need = 0u;
         if (!sync_mul_checked(2u, cfg.max_keys, need) || !sync_add_checked(need, 16u, need)) return false;
         if (need < 64u) need = 64u;
@@ -116,7 +121,7 @@ bool sync_compute_arena_plan(
         }
         p.idx_cap = cap;
         if (!sync_align64_checked(cap, p.idx_occ)) return false;
-        if (!sync_mul_checked(cap, cfg.key_bytes, tmp) || !sync_align64_checked(tmp, p.idx_keys)) return false;
+        if (!sync_mul_checked(cap, kb, tmp) || !sync_align64_checked(tmp, p.idx_keys)) return false;
         if (!sync_add_checked(p.idx_occ, p.idx_keys, p.idx_bytes)) return false;
     }
 
@@ -160,8 +165,9 @@ static void bind_sketch_f_overlay(SyncSketch& sk, uint8_t* split_base, uint8_t* 
     sk.accum.stateless    = p.s;
     memset(sk.p1_leaves[0], 0, 2u * n_p1_lf * sizeof(SyncP1LeafNode));
     memset(sk.p2_dirty, 0, static_cast<size_t>(kSyncP2DirtyWords) * sizeof(uint64_t));
-    sk.ingested_keys = 0u;
-    sk.finalized     = 0u;
+    sk.ingested_keys     = 0u;
+    sk.finalized         = 0u;
+    sk.finalize_bad_pool = 0u;
 }
 
 void sync_bind_encoder_arena(SyncEncoder& enc) noexcept {
@@ -171,8 +177,12 @@ void sync_bind_encoder_arena(SyncEncoder& enc) noexcept {
     uint8_t* const ov_base = l_base + p.L_bytes;
     uint8_t* const w0_base = ov_base + p.F_bytes;
 
-    enc.sketch.is_decoder    = 0u;
-    enc.sketch.wire_flags    = sync_wire_flags_from_config(enc.cfg);
+    enc.sketch.is_decoder     = 0u;
+    enc.sketch.wire_flags     = static_cast<uint8_t>(sync_wire_mode_flags(enc.cfg) | (p.d_tier << OCELOT_SYNC_WIRE_TIER_SHIFT));
+    enc.sketch.exec_threads   = (enc.bound_exec.num_threads > 1u) ? enc.bound_exec.num_threads : 1u;
+    enc.sketch.exec_thread_fn = (enc.bound_exec.num_threads > 1u) ? enc.bound_exec.thread_fn   : nullptr;
+    enc.sketch.exec_pool_ctx  = (enc.bound_exec.num_threads > 1u) ? enc.bound_exec.pool_ctx    : nullptr;
+    enc.sketch.ext_workers    = (enc.bound_exec.num_threads > 1u) ? enc.bound_exec.scratch     : nullptr;
     enc.sketch.session_tag32 = sync_core_load_le32(enc.sketch.prp.session_tag);
     bind_sketch_f_overlay(enc.sketch, l_base, ov_base, w0_base);
 
@@ -204,8 +214,12 @@ bool sync_bind_decoder_arena(SyncDecoder& dec, uint64_t sk0, uint64_t sk1) noexc
     dec.active_thread_fn     = nullptr;
     dec.active_pool_ctx      = nullptr;
 
-    dec.sketch.is_decoder    = 1u;
-    dec.sketch.wire_flags    = sync_wire_flags_from_config(dec.cfg);
+    dec.sketch.is_decoder     = 1u;
+    dec.sketch.wire_flags     = static_cast<uint8_t>(sync_wire_mode_flags(dec.cfg) | (p.d_tier << OCELOT_SYNC_WIRE_TIER_SHIFT));
+    dec.sketch.exec_threads   = (dec.bound_exec.num_threads > 1u) ? dec.bound_exec.num_threads : 1u;
+    dec.sketch.exec_thread_fn = (dec.bound_exec.num_threads > 1u) ? dec.bound_exec.thread_fn   : nullptr;
+    dec.sketch.exec_pool_ctx  = (dec.bound_exec.num_threads > 1u) ? dec.bound_exec.pool_ctx    : nullptr;
+    dec.sketch.ext_workers    = (dec.bound_exec.num_threads > 1u) ? dec.bound_exec.scratch     : nullptr;
     dec.sketch.session_tag32 = sync_core_load_le32(dec.sketch.prp.session_tag);
     bind_sketch_f_overlay(dec.sketch, l_base, ov_base, w0_base);
 
@@ -232,8 +246,18 @@ bool sync_bind_decoder_arena(SyncDecoder& dec, uint64_t sk0, uint64_t sk1) noexc
     dec.p1_initialized       = 0u;
     dec.parse_p2_r           = 0u;
     dec.parse_p1_split       = 0u;
+    dec.wire_p2_r            = 0u;
+    dec.wire_p1_split        = 0u;
+    dec.sender_D             = p.D;
+    dec.sender_R             = p.R;
+    dec.sender_S             = p.S;
+    dec.rx_frame0_flags      = 0u;
     dec.parse_bres_acc       = 0u;
     dec.ingested_p1_split    = 0u;
+    dec.sorted_local_bound   = 0u;
+    dec.min_useful_p2_r      = 0u;
+    dec.last_fail_nullity_cap = 0u;
+    dec.last_fail_commit_corrupt = 0u;
 
     memset(dec.wire_head_S, 0, sizeof(dec.wire_head_S));
     dec.wire_head_rx         = 0u;

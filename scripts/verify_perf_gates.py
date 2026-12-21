@@ -8,7 +8,7 @@ Enforces AGENTS.md Section 3 Mandatory Anti-Regression Rules:
   1. --check-source <dir> [--build-dir <bdir>]:
      - Single flush-left column-0 `### Repo Spec Anchor` heading (0 duplicate, sub-level, or indented headings)
        matching the exact verbatim whitespace-normalized 2,648-character specification (`AGENTS.md:31-35`)
-     - Exact 59-symbol C99 ABI parity (31 OCELOT_1.0 + 28 OCELOT_2.0 in cmake/ocelot.map <-> include/ocelot.h, 0 wildcards)
+     - Exact 50-symbol OCELOT_1.0 C99 ABI parity (50 OCELOT_1.0 in cmake/ocelot.map <-> include/ocelot.h, 0 wildcards)
      - Zero root Rust/Go/Python manifests outside bindings/{rust,go,python}/ (and bench/adapters/)
      - CMakeLists.txt bracket-comment-safe (`#[[...]]`/`#[=[...]=]`) AST & `if/elseif/else/endif` reachability:
        `-fno-exceptions -fno-rtti -fno-lto`, PGO OFF, baseline & ARMv8.0-A `+nocrypto` flags, active per-ISA
@@ -79,61 +79,50 @@ EXPECTED_61_SYMBOLS: Tuple[str, ...] = (
     "ocelot_api_version",
     "ocelot_status_string",
     "ocelot_stream_burst_interleave32_frame",
-    "ocelot_stream_config_init",
     "ocelot_stream_decoder_contiguous_prefix_cells",
-    "ocelot_stream_decoder_diff_counts",
+    "ocelot_stream_decoder_create",
+    "ocelot_stream_decoder_destroy",
+    "ocelot_stream_decoder_diff_view",
     "ocelot_stream_decoder_extract_diff",
     "ocelot_stream_decoder_has_anchor",
+    "ocelot_stream_decoder_ingest_frame",
     "ocelot_stream_decoder_ingest_local_batch",
-    "ocelot_stream_decoder_ingest_local_batch_mt",
-    "ocelot_stream_decoder_ingest_remote_frame",
     "ocelot_stream_decoder_init",
-    "ocelot_stream_decoder_mt_scratch_bytes",
+    "ocelot_stream_decoder_poll",
     "ocelot_stream_decoder_reset",
-    "ocelot_stream_decoder_set_peel_gate",
-    "ocelot_stream_decoder_step_peel",
-    "ocelot_stream_decoder_step_peel_gated",
-    "ocelot_stream_decoder_try_packet0",
-    "ocelot_stream_decoder_try_s3_escape",
-    "ocelot_stream_decoder_workspace_bytes",
     "ocelot_stream_encoder_add_key",
+    "ocelot_stream_encoder_create",
+    "ocelot_stream_encoder_destroy",
     "ocelot_stream_encoder_emit_cells",
-    "ocelot_stream_encoder_emit_packet0",
     "ocelot_stream_encoder_ingest_batch",
-    "ocelot_stream_encoder_ingest_batch_mt",
     "ocelot_stream_encoder_init",
     "ocelot_stream_encoder_merge_partial",
-    "ocelot_stream_encoder_mt_scratch_bytes",
     "ocelot_stream_encoder_remove_key",
     "ocelot_stream_encoder_reset",
-    "ocelot_stream_encoder_workspace_bytes",
-    "ocelot_stream_frame_bytes_bound",
-    "ocelot_stream_pinsketch_workspace_bytes",
-    "ocelot_stream_recommended_max_diff",
+    "ocelot_stream_estimated_wire_crossover",
+    "ocelot_stream_frame_bytes",
+    "ocelot_stream_plan",
     "ocelot_stream_schedule_tx_frame",
     "ocelot_stream_wire_header_decode",
     "ocelot_stream_wire_header_encode",
-    "ocelot_sync_config_init",
-    "ocelot_sync_decoder_decode",
-    "ocelot_sync_decoder_decode_mt",
-    "ocelot_sync_decoder_diff_counts",
+    "ocelot_sync_decoder_create",
+    "ocelot_sync_decoder_destroy",
+    "ocelot_sync_decoder_diff_view",
     "ocelot_sync_decoder_extract_diff",
     "ocelot_sync_decoder_ingest_frame",
     "ocelot_sync_decoder_ingest_local_batch",
-    "ocelot_sync_decoder_ingest_local_batch_mt",
     "ocelot_sync_decoder_init",
-    "ocelot_sync_decoder_mt_scratch_bytes",
+    "ocelot_sync_decoder_poll",
     "ocelot_sync_decoder_reset",
-    "ocelot_sync_decoder_workspace_bytes",
+    "ocelot_sync_decoder_set_sorted_local",
+    "ocelot_sync_encoder_create",
+    "ocelot_sync_encoder_destroy",
     "ocelot_sync_encoder_emit_frame",
     "ocelot_sync_encoder_ingest_batch",
-    "ocelot_sync_encoder_ingest_batch_mt",
     "ocelot_sync_encoder_init",
     "ocelot_sync_encoder_merge_partial",
-    "ocelot_sync_encoder_mt_scratch_bytes",
     "ocelot_sync_encoder_reset",
-    "ocelot_sync_encoder_workspace_bytes",
-    "ocelot_sync_frame_bytes_bound",
+    "ocelot_sync_plan",
     "ocelot_sync_wire_header_decode",
     "ocelot_workspace_alignment",
 )
@@ -241,9 +230,9 @@ FORBIDDEN_ROOT_MANIFESTS: Tuple[str, ...] = (
 
 EXPECTED_SPEC_ANCHOR_LINES: Tuple[str, ...] = (
     '### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)',
-    '- **Core invariants** — BSD-3-Clause C++20 integer-only set reconciliation behind a unified 61-symbol OCELOT_1.0 C99 ABI. Preserve the existing ocelot_stream_* Q24*Q15 Beta and exact HARMONIC samplers, SplitMix64, SipHash-2-4-128, AES-128-MMO, 512-cell radix slabs, GF(2^64) PAIR3, Artin-Schreier, odd checksums, NextIndex purity, modular VTC and Packet-0 PinSketch. Implement ocelot_sync_* as one-way rateless OCSY 1.0 with Gold G12, optional G24, GF(2^48) 0x2D, two depth-15 Haar trees, BCH3 transactional peeling, 128 groups, three 1024-slot tables per group, nine depth-10 global trees, eighteen depth-8 local trees, eleven GF(256) 0x11B completion rows, optional mod-4 orientation and DualVtc128 verification.',
+    '- **Core invariants** — BSD-3-Clause C++20 integer-only set reconciliation behind a unified 50-symbol OCELOT_1.0 C99 ABI. Preserve the existing ocelot_stream_* Q24*Q15 Beta and exact HARMONIC samplers, SplitMix64, SipHash-2-4-128, AES-128-MMO, 512-cell radix slabs, GF(2^64) PAIR3, Artin-Schreier, odd checksums, NextIndex purity, modular VTC and Packet-0 PinSketch. Implement ocelot_sync_* as one-way rateless OCSY 1.0 with Gold G12, optional G24, GF(2^48) 0x2D, two depth-15 Haar trees, BCH3 transactional peeling, 128 groups, three 1024-slot tables per group, nine depth-10 global trees, eighteen depth-8 local trees, eleven GF(256) 0x11B completion rows, optional mod-4 orientation and DualVtc128 verification.',
     '- **Banned regressions** — Zero floating-point wire decisions, binary-heap bulk construction, XOR-only global verification, weak default wire PRFs, hot-path heap or VM allocations, speculative caller-output mutation, hot-loop vector spills, baseline ISA leaks, unconfigured GFNI, gf2p8affineinvqb, exceptions, RTTI, LTO and root binding-package manifests. Preserve all stream source, ABI, wire and performance gates.',
-    '- **Primary floors** — Zero silent false reconciliations across at least 2,000,000 randomized and crafted adversarial synchronization sessions, zero cross-ISA golden-vector mismatches, 9980X stream 1T cold build <= 60 ms at N=1,000,000 and d=1,000 with the existing 100 ms feasibility cap, 25 ms stretch target and >=5x matched RIBLT throughput, stream SINGLETON <=22.5 B/diff and PAIR3 <=16.0 B/diff at d>=1,000, synchronization bounded decode working memory <16 MiB through d=100,000 and eight workers under the documented memory contract, and exactly 61 @@OCELOT_1.0 C99 exports.',
+    '- **Primary floors** — Zero silent false reconciliations across at least 2,000,000 randomized and crafted adversarial synchronization sessions, zero cross-ISA golden-vector mismatches, 9980X stream 1T cold build <= 60 ms at N=1,000,000 and d=1,000 with the existing 100 ms feasibility cap, 25 ms stretch target and >=5x matched RIBLT throughput, stream SINGLETON <=22.5 B/diff and PAIR3 <=16.0 B/diff at d>=1,000, synchronization bounded decode working memory <16 MiB through d=100,000 and eight workers under the documented memory contract, and exactly 50 @@OCELOT_1.0 C99 exports.',
 )
 EXPECTED_SPEC_ANCHOR_BLOCK_NORM: str = " ".join(" ".join(EXPECTED_SPEC_ANCHOR_LINES).split())
 
@@ -287,7 +276,7 @@ _ITANIUM_SIZE_T: str = ("m" if sys.platform == "darwin" else _ITANIUM_U64) if _p
 
 CORE_ALGORITHM_PARAM_REGEX: Dict[str, re.Pattern[str]] = {
     "ocelot_prf_ctx_init": re.compile(r"^PNS_12OcelotPrfCtxEPKhS3_jjj$"),
-    "ocelot_resolve_schedule": re.compile(r"^(?:NS_)?23ocelot_stream_profile_tj$"),
+    "ocelot_resolve_schedule": re.compile(r"^(?:NS_23ocelot_stream_profile_tE|23ocelot_stream_profile_t)j$"),
     "ocelot_next_cell": re.compile(rf"^j{_ITANIUM_U64}j$"),
     "ocelot_item_hits_cell": re.compile(rf"^{_ITANIUM_U64}{{2}}jj$"),
     "gf64_inv": re.compile(rf"^{_ITANIUM_U64}$"),
@@ -3205,9 +3194,10 @@ def verify_lowered_asm_reachability(
         if not any(_symbol_matches_ocelot_core_algorithm(sym, dec_req) for sym in dec_callees):
             errs.append(f"S7-ASM: decoder algorithm 'ocelot::{dec_req}' is unreachable from Decoder ABI roots")
     for mt_sym, mt_req in (
-        ("ocelot_sync_encoder_ingest_batch_mt", "sync_ingest_keys"),
-        ("ocelot_sync_decoder_ingest_local_batch_mt", "sync_ingest_keys"),
-        ("ocelot_sync_decoder_decode_mt", "sync_verify_commit"),
+        ("ocelot_sync_encoder_ingest_batch", "sync_ingest_keys"),
+        ("ocelot_sync_decoder_ingest_local_batch", "sync_ingest_keys"),
+        ("ocelot_sync_decoder_set_sorted_local", "sync_ingest_keys"),
+        ("ocelot_sync_decoder_poll", "sync_verify_commit"),
     ):
         mt_callees = _walk_from_abi_subset(lambda s, target=mt_sym: s == target)
         if not any(_symbol_matches_ocelot_core_algorithm(sym, mt_req) for sym in mt_callees):
@@ -3414,29 +3404,27 @@ FROZEN_C99_ABI_VERIFY_SNIPPET: str = """
 #include <stddef.h>
 #include <stdint.h>
 
-#define OC20_CHK_FIELD(ST, FLD, OFF, SZ) \\
+#define OC20_CHK_FIELD(ST, FLD, OFF, SZ) \
     typedef char chk_off_##ST##_##FLD[(offsetof(ST, FLD) == (OFF) && sizeof(((ST *)0)->FLD) == (SZ)) ? 1 : -1]
 
 typedef char chk_ver_consts[
     (OCELOT_VERSION_MAJOR == 1 && OCELOT_VERSION_MINOR == 0 && OCELOT_VERSION_PATCH == 0 &&
-     OCELOT_API_VERSION == 1) ? 1 : -1];
+     OCELOT_API_VERSION == 1 && OCELOT_SYNC_MAX_THREADS == 64u) ? 1 : -1];
 
-/* 1. ocelot_stream_config_t (128 B) */
-OC20_CHK_FIELD(ocelot_stream_config_t, struct_bytes,     0u,  4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, api_version,      4u,  4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, profile,          8u,  4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, flags,            12u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, isa_override,     16u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, key_bytes,        20u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, max_keys,         24u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, max_cells,        28u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, max_diff,         32u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, exporter_bytes,   36u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, commitment_bytes, 40u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, reserved,         44u, 4u);
-OC20_CHK_FIELD(ocelot_stream_config_t, session_id,       48u, 16u);
-OC20_CHK_FIELD(ocelot_stream_config_t, channel_exporter, 64u, 32u);
-OC20_CHK_FIELD(ocelot_stream_config_t, remote_commitment,96u, 32u);
+/* 1. ocelot_stream_config_t */
+OC20_CHK_FIELD(ocelot_stream_config_t, key_bytes,      0u,  1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, cell_kind,      1u,  1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, count_width,    2u,  1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, schedule,       3u,  1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, prf,            4u,  1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, isa,            5u,  1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, flags,          6u,  2u);
+OC20_CHK_FIELD(ocelot_stream_config_t, max_keys,       8u,  4u);
+OC20_CHK_FIELD(ocelot_stream_config_t, max_cells,      12u, 4u);
+OC20_CHK_FIELD(ocelot_stream_config_t, max_diff,       16u, 4u);
+OC20_CHK_FIELD(ocelot_stream_config_t, peel_gate_x100, 20u, 4u);
+OC20_CHK_FIELD(ocelot_stream_config_t, session_id,     24u, 16u);
+OC20_CHK_FIELD(ocelot_stream_config_t, exporter_32,    40u, sizeof(void *));
 
 /* 2. ocelot_stream_wire_header_t (48 B) */
 OC20_CHK_FIELD(ocelot_stream_wire_header_t, magic,         0u,  4u);
@@ -3449,28 +3437,26 @@ OC20_CHK_FIELD(ocelot_stream_wire_header_t, cell_count,    12u, 4u);
 OC20_CHK_FIELD(ocelot_stream_wire_header_t, session_id,    16u, 16u);
 OC20_CHK_FIELD(ocelot_stream_wire_header_t, vtc_sum128,    32u, 16u);
 
-/* 3. ocelot_stream_wire_cont_header_t (16 B) */
-OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, magic,         0u,  4u);
-OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, profile,       4u,  1u);
-OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, flags,         5u,  1u);
-OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, cell_count,    6u,  2u);
-OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, session_tag32, 8u,  4u);
-OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, cell_start,    12u, 4u);
+/* 3. ocelot_stream_wire_cont_header_t (20 B) */
+OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, magic,       0u,  4u);
+OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, profile,     4u,  1u);
+OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, flags,       5u,  1u);
+OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, cell_count,  6u,  2u);
+OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, cell_start,  8u,  4u);
+OC20_CHK_FIELD(ocelot_stream_wire_cont_header_t, session_tag, 12u, 8u);
 
-/* 4. ocelot_sync_config_t (128 B) */
-OC20_CHK_FIELD(ocelot_sync_config_t, struct_bytes,     0u,  4u);
-OC20_CHK_FIELD(ocelot_sync_config_t, api_version,      4u,  4u);
-OC20_CHK_FIELD(ocelot_sync_config_t, profile,          8u,  4u);
-OC20_CHK_FIELD(ocelot_sync_config_t, flags,            12u, 4u);
-OC20_CHK_FIELD(ocelot_sync_config_t, isa_override,     16u, 4u);
-OC20_CHK_FIELD(ocelot_sync_config_t, key_bytes,        20u, 4u);
-OC20_CHK_FIELD(ocelot_sync_config_t, max_keys,         24u, 4u);
-OC20_CHK_FIELD(ocelot_sync_config_t, max_diff,         28u, 4u);
-OC20_CHK_FIELD(ocelot_sync_config_t, exporter_bytes,   32u, 4u);
-OC20_CHK_FIELD(ocelot_sync_config_t, mtu_bytes,        36u, 4u);
-OC20_CHK_FIELD(ocelot_sync_config_t, session_id,       40u, 16u);
-OC20_CHK_FIELD(ocelot_sync_config_t, channel_exporter, 56u, 32u);
-OC20_CHK_FIELD(ocelot_sync_config_t, reserved,         88u, 40u);
+/* 4. ocelot_sync_config_t */
+OC20_CHK_FIELD(ocelot_sync_config_t, key_bytes,    0u,  1u);
+OC20_CHK_FIELD(ocelot_sync_config_t, orientation,  1u,  1u);
+OC20_CHK_FIELD(ocelot_sync_config_t, storage,      2u,  1u);
+OC20_CHK_FIELD(ocelot_sync_config_t, head_moments, 3u,  1u);
+OC20_CHK_FIELD(ocelot_sync_config_t, isa,          4u,  1u);
+OC20_CHK_FIELD(ocelot_sync_config_t, flags,        5u,  1u);
+OC20_CHK_FIELD(ocelot_sync_config_t, mtu_bytes,    6u,  2u);
+OC20_CHK_FIELD(ocelot_sync_config_t, max_keys,     8u,  4u);
+OC20_CHK_FIELD(ocelot_sync_config_t, max_diff,     12u, 4u);
+OC20_CHK_FIELD(ocelot_sync_config_t, session_id,   16u, 16u);
+OC20_CHK_FIELD(ocelot_sync_config_t, exporter_32,  32u, sizeof(void *));
 
 /* 5. ocelot_sync_wire_header_t (16 B) */
 OC20_CHK_FIELD(ocelot_sync_wire_header_t, magic,         0u,  4u);
@@ -3482,73 +3468,64 @@ OC20_CHK_FIELD(ocelot_sync_wire_header_t, session_tag32, 8u,  4u);
 OC20_CHK_FIELD(ocelot_sync_wire_header_t, frame_seq,     12u, 2u);
 OC20_CHK_FIELD(ocelot_sync_wire_header_t, bit_len,       14u, 2u);
 
-/* 6. Exact C99 prototype compatibility check across all 61 OCELOT_1.0 exports */
+/* 6. Exact C99 prototype compatibility check across all 50 OCELOT_1.0 exports */
 static void ocelot_c99_prototype_freeze_check(void) {
     uint32_t (*p01)(void) = &ocelot_api_version;
     const char *(*p02)(ocelot_status_t) = &ocelot_status_string;
     ocelot_status_t (*p03)(ocelot_isa_t, ocelot_isa_t *) = &ocelot_active_isa;
-    ocelot_status_t (*p04)(ocelot_stream_config_t *, size_t) = &ocelot_stream_config_init;
-    uint32_t (*p05)(uint32_t, uint32_t, ocelot_stream_profile_t) = &ocelot_stream_recommended_max_diff;
-    size_t (*p06)(void) = &ocelot_workspace_alignment;
-    ocelot_status_t (*p07)(const ocelot_stream_config_t *, size_t *) = &ocelot_stream_encoder_workspace_bytes;
-    ocelot_status_t (*p08)(const ocelot_stream_config_t *, uint32_t, size_t *) = &ocelot_stream_encoder_mt_scratch_bytes;
-    ocelot_status_t (*p09)(const ocelot_stream_config_t *, size_t *) = &ocelot_stream_decoder_workspace_bytes;
-    ocelot_status_t (*p10)(const ocelot_stream_config_t *, size_t *, size_t *) = &ocelot_stream_pinsketch_workspace_bytes;
-    ocelot_status_t (*p11)(const ocelot_stream_config_t *, void *, size_t, ocelot_stream_encoder_t **) = &ocelot_stream_encoder_init;
-    ocelot_status_t (*p12)(ocelot_stream_encoder_t *, const ocelot_stream_config_t *, uint32_t) = &ocelot_stream_encoder_reset;
-    ocelot_status_t (*p13)(ocelot_stream_encoder_t *, const void *, size_t) = &ocelot_stream_encoder_ingest_batch;
-    ocelot_status_t (*p14)(ocelot_stream_encoder_t *, const void *, size_t, uint32_t, ocelot_thread_fn_t, void *, void *, size_t) = &ocelot_stream_encoder_ingest_batch_mt;
-    ocelot_status_t (*p15)(ocelot_stream_encoder_t *, const void *) = &ocelot_stream_encoder_add_key;
-    ocelot_status_t (*p16)(ocelot_stream_encoder_t *, const void *) = &ocelot_stream_encoder_remove_key;
-    ocelot_status_t (*p17)(ocelot_stream_encoder_t *, const ocelot_stream_encoder_t *) = &ocelot_stream_encoder_merge_partial;
-    ocelot_status_t (*p18)(ocelot_stream_encoder_t *, uint32_t, uint32_t, void *, size_t, size_t *) = &ocelot_stream_encoder_emit_cells;
-    ocelot_status_t (*p19)(ocelot_stream_encoder_t *, void *, size_t, size_t *) = &ocelot_stream_encoder_emit_packet0;
-    ocelot_status_t (*p20)(const ocelot_stream_config_t *, void *, size_t, ocelot_stream_decoder_t **) = &ocelot_stream_decoder_init;
-    ocelot_status_t (*p21)(ocelot_stream_decoder_t *, const ocelot_stream_config_t *, uint32_t) = &ocelot_stream_decoder_reset;
-    ocelot_status_t (*p22)(ocelot_stream_decoder_t *, const void *, size_t) = &ocelot_stream_decoder_ingest_local_batch;
-    ocelot_status_t (*p23)(ocelot_stream_decoder_t *, const void *, size_t) = &ocelot_stream_decoder_ingest_remote_frame;
-    ocelot_status_t (*p24)(ocelot_stream_decoder_t *) = &ocelot_stream_decoder_try_packet0;
-    ocelot_status_t (*p25)(ocelot_stream_decoder_t *, uint32_t) = &ocelot_stream_decoder_step_peel;
-    ocelot_status_t (*p26)(ocelot_stream_decoder_t *) = &ocelot_stream_decoder_try_s3_escape;
-    ocelot_status_t (*p27)(const ocelot_stream_decoder_t *, size_t *, size_t *) = &ocelot_stream_decoder_diff_counts;
-    ocelot_status_t (*p28)(const ocelot_stream_decoder_t *, void *, size_t, void *, size_t) = &ocelot_stream_decoder_extract_diff;
-    ocelot_status_t (*p29)(const ocelot_stream_wire_header_t *, void *, size_t, size_t *) = &ocelot_stream_wire_header_encode;
-    ocelot_status_t (*p30)(const void *, size_t, ocelot_stream_wire_header_t *, size_t *) = &ocelot_stream_wire_header_decode;
-    ocelot_status_t (*p31)(ocelot_stream_profile_t, uint32_t, uint32_t, uint32_t, size_t *) = &ocelot_stream_frame_bytes_bound;
+    size_t (*p04)(void) = &ocelot_workspace_alignment;
 
-    ocelot_status_t (*v01)(ocelot_sync_config_t *, size_t) = &ocelot_sync_config_init;
-    ocelot_status_t (*v02)(const ocelot_sync_config_t *, size_t *) = &ocelot_sync_encoder_workspace_bytes;
-    ocelot_status_t (*v03)(const ocelot_sync_config_t *, uint32_t, size_t *) = &ocelot_sync_encoder_mt_scratch_bytes;
-    ocelot_status_t (*v04)(const ocelot_sync_config_t *, size_t *) = &ocelot_sync_decoder_workspace_bytes;
-    ocelot_status_t (*v05)(const ocelot_sync_config_t *, uint32_t, size_t *) = &ocelot_sync_decoder_mt_scratch_bytes;
-    ocelot_status_t (*v06)(const ocelot_sync_config_t *, size_t *) = &ocelot_sync_frame_bytes_bound;
-    ocelot_status_t (*v07)(const ocelot_sync_config_t *, void *, size_t, ocelot_sync_encoder_t **) = &ocelot_sync_encoder_init;
-    ocelot_status_t (*v08)(ocelot_sync_encoder_t *, const ocelot_sync_config_t *) = &ocelot_sync_encoder_reset;
-    ocelot_status_t (*v09)(ocelot_sync_encoder_t *, const void *, size_t) = &ocelot_sync_encoder_ingest_batch;
-    ocelot_status_t (*v10)(ocelot_sync_encoder_t *, const void *, size_t, uint32_t, ocelot_thread_fn_t, void *, void *, size_t) = &ocelot_sync_encoder_ingest_batch_mt;
-    ocelot_status_t (*v11)(ocelot_sync_encoder_t *, const ocelot_sync_encoder_t *) = &ocelot_sync_encoder_merge_partial;
-    ocelot_status_t (*v12)(ocelot_sync_encoder_t *, void *, size_t, size_t *) = &ocelot_sync_encoder_emit_frame;
-    ocelot_status_t (*v13)(const ocelot_sync_config_t *, void *, size_t, ocelot_sync_decoder_t **) = &ocelot_sync_decoder_init;
-    ocelot_status_t (*v14)(ocelot_sync_decoder_t *, const ocelot_sync_config_t *) = &ocelot_sync_decoder_reset;
-    ocelot_status_t (*v15)(ocelot_sync_decoder_t *, const void *, size_t) = &ocelot_sync_decoder_ingest_local_batch;
-    ocelot_status_t (*v16)(ocelot_sync_decoder_t *, const void *, size_t, uint32_t, ocelot_thread_fn_t, void *, void *, size_t) = &ocelot_sync_decoder_ingest_local_batch_mt;
-    ocelot_status_t (*v17)(ocelot_sync_decoder_t *, const void *, size_t) = &ocelot_sync_decoder_ingest_frame;
-    ocelot_status_t (*v18)(ocelot_sync_decoder_t *, const void *, size_t) = &ocelot_sync_decoder_decode;
-    ocelot_status_t (*v19)(ocelot_sync_decoder_t *, const void *, size_t, uint32_t, ocelot_thread_fn_t, void *, void *, size_t) = &ocelot_sync_decoder_decode_mt;
-    ocelot_status_t (*v20)(const ocelot_sync_decoder_t *, size_t *, size_t *) = &ocelot_sync_decoder_diff_counts;
-    ocelot_status_t (*v21)(const ocelot_sync_decoder_t *, void *, size_t, void *, size_t) = &ocelot_sync_decoder_extract_diff;
-    ocelot_status_t (*v22)(const void *, size_t, ocelot_sync_wire_header_t *) = &ocelot_sync_wire_header_decode;
+    ocelot_status_t (*p05)(const ocelot_stream_config_t *, uint32_t, ocelot_stream_plan_t *) = &ocelot_stream_plan;
+    ocelot_status_t (*p06)(const ocelot_stream_plan_t *, uint32_t, uint32_t, size_t *) = &ocelot_stream_frame_bytes;
+    uint32_t (*p07)(uint32_t, uint32_t, ocelot_cell_kind_t) = &ocelot_stream_estimated_wire_crossover;
+    uint32_t (*p08)(uint32_t) = &ocelot_stream_burst_interleave32_frame;
+    uint32_t (*p09)(uint32_t, uint32_t, uint32_t) = &ocelot_stream_schedule_tx_frame;
+    ocelot_status_t (*p10)(const ocelot_stream_wire_header_t *, void *, size_t, size_t *) = &ocelot_stream_wire_header_encode;
+    ocelot_status_t (*p11)(const void *, size_t, ocelot_stream_wire_header_t *, size_t *) = &ocelot_stream_wire_header_decode;
 
-    uint32_t (*v23)(uint32_t) = &ocelot_stream_burst_interleave32_frame;
-    uint32_t (*v24)(uint32_t, uint32_t, uint32_t) = &ocelot_stream_schedule_tx_frame;
-    uint32_t (*v25)(const ocelot_stream_decoder_t *) = &ocelot_stream_decoder_has_anchor;
-    uint32_t (*v26)(const ocelot_stream_decoder_t *) = &ocelot_stream_decoder_contiguous_prefix_cells;
-    ocelot_status_t (*v27)(const ocelot_stream_config_t *, uint32_t, size_t *) = &ocelot_stream_decoder_mt_scratch_bytes;
-    ocelot_status_t (*v28)(ocelot_stream_decoder_t *, const void *, size_t, uint32_t, ocelot_thread_fn_t, void *, void *, size_t) = &ocelot_stream_decoder_ingest_local_batch_mt;
-    ocelot_status_t (*v29)(ocelot_stream_decoder_t *, uint32_t) = &ocelot_stream_decoder_set_peel_gate;
-    ocelot_status_t (*v30)(ocelot_stream_decoder_t *, uint32_t, uint32_t) = &ocelot_stream_decoder_step_peel_gated;
+    ocelot_status_t (*p12)(const ocelot_stream_config_t *, void *, size_t, const ocelot_exec_t *, ocelot_stream_encoder_t **) = &ocelot_stream_encoder_init;
+    ocelot_status_t (*p13)(const ocelot_stream_config_t *, const ocelot_allocator_t *, const ocelot_exec_t *, ocelot_stream_encoder_t **) = &ocelot_stream_encoder_create;
+    void (*p14)(ocelot_stream_encoder_t *) = &ocelot_stream_encoder_destroy;
+    ocelot_status_t (*p15)(ocelot_stream_encoder_t *, const ocelot_stream_config_t *, const ocelot_exec_t *, uint32_t) = &ocelot_stream_encoder_reset;
+    ocelot_status_t (*p16)(ocelot_stream_encoder_t *, const void *, size_t) = &ocelot_stream_encoder_ingest_batch;
+    ocelot_status_t (*p17)(ocelot_stream_encoder_t *, const void *) = &ocelot_stream_encoder_add_key;
+    ocelot_status_t (*p18)(ocelot_stream_encoder_t *, const void *) = &ocelot_stream_encoder_remove_key;
+    ocelot_status_t (*p19)(ocelot_stream_encoder_t *, const ocelot_stream_encoder_t *) = &ocelot_stream_encoder_merge_partial;
+    ocelot_status_t (*p20)(ocelot_stream_encoder_t *, uint32_t, uint32_t, void *, size_t, size_t *) = &ocelot_stream_encoder_emit_cells;
 
-    /* Freeze exact callback typedef signatures independently */
+    ocelot_status_t (*p21)(const ocelot_stream_config_t *, void *, size_t, const ocelot_exec_t *, ocelot_stream_decoder_t **) = &ocelot_stream_decoder_init;
+    ocelot_status_t (*p22)(const ocelot_stream_config_t *, const ocelot_allocator_t *, const ocelot_exec_t *, ocelot_stream_decoder_t **) = &ocelot_stream_decoder_create;
+    void (*p23)(ocelot_stream_decoder_t *) = &ocelot_stream_decoder_destroy;
+    ocelot_status_t (*p24)(ocelot_stream_decoder_t *, const ocelot_stream_config_t *, const ocelot_exec_t *, uint32_t) = &ocelot_stream_decoder_reset;
+    ocelot_status_t (*p25)(ocelot_stream_decoder_t *, const void *, size_t) = &ocelot_stream_decoder_ingest_local_batch;
+    ocelot_status_t (*p26)(ocelot_stream_decoder_t *, const void *, size_t) = &ocelot_stream_decoder_ingest_frame;
+    uint32_t (*p27)(const ocelot_stream_decoder_t *) = &ocelot_stream_decoder_has_anchor;
+    uint32_t (*p28)(const ocelot_stream_decoder_t *) = &ocelot_stream_decoder_contiguous_prefix_cells;
+    ocelot_status_t (*p29)(ocelot_stream_decoder_t *, uint32_t, uint32_t, ocelot_progress_t *) = &ocelot_stream_decoder_poll;
+    ocelot_status_t (*p30)(const ocelot_stream_decoder_t *, ocelot_diff_view_t *) = &ocelot_stream_decoder_diff_view;
+    ocelot_status_t (*p31)(const ocelot_stream_decoder_t *, void *, size_t, void *, size_t, size_t *, size_t *) = &ocelot_stream_decoder_extract_diff;
+
+    ocelot_status_t (*v01)(const ocelot_sync_config_t *, uint32_t, ocelot_sync_plan_t *) = &ocelot_sync_plan;
+    ocelot_status_t (*v02)(const void *, size_t, ocelot_sync_wire_header_t *) = &ocelot_sync_wire_header_decode;
+    ocelot_status_t (*v03)(const ocelot_sync_config_t *, void *, size_t, const ocelot_exec_t *, ocelot_sync_encoder_t **) = &ocelot_sync_encoder_init;
+    ocelot_status_t (*v04)(const ocelot_sync_config_t *, const ocelot_allocator_t *, const ocelot_exec_t *, ocelot_sync_encoder_t **) = &ocelot_sync_encoder_create;
+    void (*v05)(ocelot_sync_encoder_t *) = &ocelot_sync_encoder_destroy;
+    ocelot_status_t (*v06)(ocelot_sync_encoder_t *, const ocelot_sync_config_t *, const ocelot_exec_t *) = &ocelot_sync_encoder_reset;
+    ocelot_status_t (*v07)(ocelot_sync_encoder_t *, const void *, size_t) = &ocelot_sync_encoder_ingest_batch;
+    ocelot_status_t (*v08)(ocelot_sync_encoder_t *, const ocelot_sync_encoder_t *) = &ocelot_sync_encoder_merge_partial;
+    ocelot_status_t (*v09)(ocelot_sync_encoder_t *, void *, size_t, size_t *) = &ocelot_sync_encoder_emit_frame;
+
+    ocelot_status_t (*v10)(const ocelot_sync_config_t *, void *, size_t, const ocelot_exec_t *, ocelot_sync_decoder_t **) = &ocelot_sync_decoder_init;
+    ocelot_status_t (*v11)(const ocelot_sync_config_t *, const ocelot_allocator_t *, const ocelot_exec_t *, ocelot_sync_decoder_t **) = &ocelot_sync_decoder_create;
+    void (*v12)(ocelot_sync_decoder_t *) = &ocelot_sync_decoder_destroy;
+    ocelot_status_t (*v13)(ocelot_sync_decoder_t *, const ocelot_sync_config_t *, const ocelot_exec_t *) = &ocelot_sync_decoder_reset;
+    ocelot_status_t (*v14)(ocelot_sync_decoder_t *, const void *, size_t) = &ocelot_sync_decoder_ingest_local_batch;
+    ocelot_status_t (*v15)(ocelot_sync_decoder_t *, const void *, size_t) = &ocelot_sync_decoder_set_sorted_local;
+    ocelot_status_t (*v16)(ocelot_sync_decoder_t *, const void *, size_t) = &ocelot_sync_decoder_ingest_frame;
+    ocelot_status_t (*v17)(ocelot_sync_decoder_t *, ocelot_progress_t *) = &ocelot_sync_decoder_poll;
+    ocelot_status_t (*v18)(const ocelot_sync_decoder_t *, ocelot_diff_view_t *) = &ocelot_sync_decoder_diff_view;
+    ocelot_status_t (*v19)(const ocelot_sync_decoder_t *, void *, size_t, void *, size_t, size_t *, size_t *) = &ocelot_sync_decoder_extract_diff;
+
     void (*cb_task)(void *, uint32_t, uint32_t) = (ocelot_task_fn_t)0;
     ocelot_task_fn_t cb_task_rev = cb_task;
     void (*cb_thread)(void *, uint32_t, ocelot_task_fn_t, void *) = (ocelot_thread_fn_t)0;
@@ -3561,8 +3538,7 @@ static void ocelot_c99_prototype_freeze_check(void) {
     (void)p25; (void)p26; (void)p27; (void)p28; (void)p29; (void)p30; (void)p31;
     (void)v01; (void)v02; (void)v03; (void)v04; (void)v05; (void)v06; (void)v07; (void)v08;
     (void)v09; (void)v10; (void)v11; (void)v12; (void)v13; (void)v14; (void)v15; (void)v16;
-    (void)v17; (void)v18; (void)v19; (void)v20; (void)v21; (void)v22; (void)v23; (void)v24;
-    (void)v25; (void)v26; (void)v27; (void)v28; (void)v29; (void)v30;
+    (void)v17; (void)v18; (void)v19;
 }
 """
 
@@ -3588,7 +3564,7 @@ def verify_c99_abi_header_layout_and_prototypes(hdr_txt: str, *, allow_synthetic
     )
     errs: List[str] = []
     if r.returncode != 0:
-        errs.append(f"S2-C99: include/ocelot.h failed frozen C99 field-offset / 59-prototype verification: {r.stderr.strip()[:320]}")
+        errs.append(f"S2-C99: include/ocelot.h failed frozen C99 field-offset / 50-prototype verification: {r.stderr.strip()[:320]}")
     _C99_ABI_VERIFY_CACHE[digest] = errs
     return list(errs)
 
@@ -3686,16 +3662,16 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
         prp_clean = strip_comments_and_strings(fs.read_text(prp_rel))
         prp_body = _extract_named_cpp_fn_body(prp_clean, "sync_prp_init")
         if prp_body is None or not re.search(
-            r"\(\s*[A-Za-z0-9_.>]*flags\s*&\s*OCELOT_SYNC_FLAG_G24\s*\)\s*!=\s*0u?\s*\)\s*\?\s*24u?\s*:\s*12u?\b",
+            r"\(\s*[A-Za-z0-9_.>]*head_moments\s*==\s*24u?\s*\)\s*\?\s*24u?\s*:\s*12u?\b",
             prp_body,
         ):
-            errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing exact `((flags & OCELOT_SYNC_FLAG_G24) != 0u) ? 24u : 12u` selection polarity")
-        if prp_body is None or not re.search(r"\bmax_keys\s*==\s*0u?\b", prp_body):
-            errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing stateless (max_keys == 0) vs stateful orientation derivation")
+            errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing exact `(cfg.head_moments == 24u) ? 24u : 12u` G24 selection polarity")
+        if prp_body is None or not re.search(r"\bOCELOT_ORIENT_MOD4\b", prp_body):
+            errs.append(f"S7-SYNC: {prp_rel}:sync_prp_init missing stateless (OCELOT_ORIENT_MOD4) vs stateful orientation derivation")
     else:
         errs.append("S7-SYNC: missing ocelot_sync_prp.cpp for head-size & orientation check")
 
-    # Key-width support (8, 16, 32)
+    # Key-width support (8, 16, 32) & bound-exec parallel dispatch
     kw_rel = "src/core/ocelot_sync_api.cpp" if fs.exists("src/core/ocelot_sync_api.cpp") else (
         "src/core/ocelot_engine.cpp" if fs.exists("src/core/ocelot_engine.cpp") else None
     )
@@ -3706,13 +3682,24 @@ def audit_sync_specializations_and_fastpaths(fs: FSView) -> List[str]:
         ):
             errs.append(f"S7-SYNC: {kw_rel} missing full 8 / 16 / 32 byte key_bytes support guard")
         for mt_fn in (
-            "ocelot_sync_encoder_ingest_batch_mt",
-            "ocelot_sync_decoder_ingest_local_batch_mt",
-            "ocelot_sync_decoder_decode_mt",
+            "ocelot_sync_encoder_ingest_batch",
+            "ocelot_sync_decoder_ingest_local_batch",
+            "ocelot_sync_decoder_set_sorted_local",
         ):
             mt_body = _extract_named_cpp_fn_body(kw_clean, mt_fn)
             if mt_body is None or not re.search(r"\bthread_fn\b", mt_body):
                 errs.append(f"S7-SYNC: {kw_rel}:{mt_fn} disconnected from thread_fn parallel worker dispatch")
+        poll_body = _extract_named_cpp_fn_body(kw_clean, "ocelot_sync_decoder_poll")
+        step_body = _extract_named_cpp_fn_body(kw_clean, "sync_decode_step")
+        poll_has_mt = (
+            poll_body is not None and (
+                re.search(r"\bthread_fn\b", poll_body) is not None or
+                (re.search(r"\bsync_decode_step\b", poll_body) is not None and
+                 step_body is not None and re.search(r"\bthread_fn\b", step_body) is not None)
+            )
+        )
+        if not poll_has_mt:
+            errs.append(f"S7-SYNC: {kw_rel}:ocelot_sync_decoder_poll disconnected from thread_fn parallel worker dispatch")
     else:
         errs.append("S7-SYNC: missing ocelot_sync_api.cpp for key-width & MT check")
 
@@ -3832,10 +3819,8 @@ def audit_source_tree(fs: FSView, build_dir: Optional[pathlib.Path] = None) -> L
         hdr_syms = parse_header_api_symbols(hdr_txt)
         hdr_clean = strip_comments_and_strings(hdr_txt)
         for struct_name, req_sz in (
-            ("ocelot_stream_config_t", 128),
             ("ocelot_stream_wire_header_t", 48),
-            ("ocelot_stream_wire_cont_header_t", 16),
-            ("ocelot_sync_config_t", 128),
+            ("ocelot_stream_wire_cont_header_t", 20),
             ("ocelot_sync_wire_header_t", 16),
         ):
             if not re.search(rf"sizeof\s*\(\s*{struct_name}\s*\)\s*==\s*{req_sz}u?\b", hdr_clean):
@@ -4587,18 +4572,16 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "/* OCELOT_SYNTHETIC_MINIMAL_HDR */\n#ifndef OCELOT_H\n#define OCELOT_H\n"
         "#include <stddef.h>\n#include <stdint.h>\n"
         "#define OCELOT_API\n"
-        "#define OCELOT_SYNC_FLAG_G24 2u\n"
         '#ifdef __cplusplus\nextern "C" {\n#endif\n'
-        "typedef enum { OCELOT_PROFILE_ERLAY = 0 } ocelot_stream_profile_t;\n"
+        "typedef enum { OCELOT_ORIENT_MEMBER_INDEX = 0, OCELOT_ORIENT_MOD4 = 1 } ocelot_orientation_t;\n"
         "typedef struct ocelot_stream_decoder_t ocelot_stream_decoder_t;\n"
-        "typedef struct { unsigned char _b[128]; } ocelot_stream_config_t;\n"
-        "typedef struct { uint32_t flags; uint32_t key_bytes; uint32_t max_keys; unsigned char _b[116]; } ocelot_sync_config_t;\n"
+        "typedef struct { unsigned char _b[56]; } ocelot_stream_config_t;\n"
+        "typedef struct { uint8_t key_bytes; uint8_t orientation; uint8_t head_moments; uint32_t max_keys; unsigned char _b[40]; } ocelot_sync_config_t;\n"
         "typedef struct { unsigned char _b[48]; } ocelot_stream_wire_header_t;\n"
-        "typedef struct { unsigned char _b[16]; } ocelot_stream_wire_cont_header_t;\n"
+        "typedef struct { unsigned char _b[20]; } ocelot_stream_wire_cont_header_t;\n"
         "typedef struct { unsigned char _b[16]; } ocelot_sync_wire_header_t;\n"
-        "typedef char chk[(sizeof(ocelot_stream_config_t) == 128 && "
-        "sizeof(ocelot_stream_wire_header_t) == 48 && sizeof(ocelot_stream_wire_cont_header_t) == 16 && "
-        "sizeof(ocelot_sync_config_t) == 128 && sizeof(ocelot_sync_wire_header_t) == 16) ? 1 : -1];\n"
+        "typedef char chk[(sizeof(ocelot_stream_wire_header_t) == 48 && sizeof(ocelot_stream_wire_cont_header_t) == 20 && "
+        "sizeof(ocelot_sync_wire_header_t) == 16) ? 1 : -1];\n"
         + "".join(f"OCELOT_API int {s}(int x);\n" for s in EXPECTED_61_SYMBOLS)
         + "#ifdef __cplusplus\n}\n#endif\n#endif\n"
     )
@@ -4774,10 +4757,11 @@ def _make_clean_virtual_repo() -> VirtualFS:
     special_abis = {
         "ocelot_active_isa",
         "ocelot_sync_encoder_emit_frame",
-        "ocelot_sync_decoder_decode",
-        "ocelot_sync_encoder_ingest_batch_mt",
-        "ocelot_sync_decoder_ingest_local_batch_mt",
-        "ocelot_sync_decoder_decode_mt",
+        "ocelot_sync_decoder_ingest_frame",
+        "ocelot_sync_encoder_ingest_batch",
+        "ocelot_sync_decoder_ingest_local_batch",
+        "ocelot_sync_decoder_set_sorted_local",
+        "ocelot_sync_decoder_poll",
     }
     abi_defs = [
         'extern "C" int ocelot_active_isa(int x) { '
@@ -4786,14 +4770,16 @@ def _make_clean_virtual_repo() -> VirtualFS:
         'extern "C" int ocelot_sync_encoder_emit_frame(int x) { '
         "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); "
         "return ocelot::run_enc_only(kt); }",
-        'extern "C" int ocelot_sync_decoder_decode(int x) { '
+        'extern "C" int ocelot_sync_decoder_ingest_frame(int x) { '
         "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); "
         "return ocelot::run_dec_only(kt); }",
-        'extern "C" int ocelot_sync_encoder_ingest_batch_mt(int x) { '
+        'extern "C" int ocelot_sync_encoder_ingest_batch(int x) { '
         "int thread_fn = x; ocelot::SyncSketch s{}; ocelot::sync_ingest_keys(s, nullptr, (size_t)thread_fn); return thread_fn; }",
-        'extern "C" int ocelot_sync_decoder_ingest_local_batch_mt(int x) { '
+        'extern "C" int ocelot_sync_decoder_ingest_local_batch(int x) { '
         "int thread_fn = x; ocelot::SyncSketch s{}; ocelot::sync_ingest_keys(s, nullptr, (size_t)thread_fn); return thread_fn; }",
-        'extern "C" int ocelot_sync_decoder_decode_mt(int x) { '
+        'extern "C" int ocelot_sync_decoder_set_sorted_local(int x) { '
+        "int thread_fn = x; ocelot::SyncSketch s{}; ocelot::sync_ingest_keys(s, nullptr, (size_t)thread_fn); return thread_fn; }",
+        'extern "C" int ocelot_sync_decoder_poll(int x) { '
         "int thread_fn = x; ocelot::SyncDecoder d{}; return (int)ocelot::sync_verify_commit(d) + thread_fn; }",
         *(
             f'extern "C" int {sym}(int x) {{ return x + 1; }}'
@@ -4804,6 +4790,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
     files["src/core/ocelot_engine.cpp"] = (
         '#include "internal/ocelot_kernels.hpp"\n'
         "namespace ocelot {\n"
+        "enum ocelot_stream_profile_t : int { OCELOT_PROFILE_ERLAY = 0 };\n"
         "static uint32_t ocelot_resolve_schedule(ocelot_stream_profile_t p, uint32_t f) { return (uint32_t)p + f; }\n"
         "static uint32_t ocelot_next_cell(uint32_t c, uint64_t r, uint32_t s) { return c + (uint32_t)r + s; }\n"
         "static bool ocelot_item_hits_cell(uint64_t lo, uint64_t hi, uint32_t s, uint32_t t) { return (lo ^ hi ^ s) == t; }\n"
@@ -4837,8 +4824,8 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "}\n"
         "void sync_prp_init(OcelotSyncPrpCtx& prp, const ::ocelot_sync_config_t& cfg) noexcept {\n"
         "    if (cfg.key_bytes != 8u && cfg.key_bytes != 16u && cfg.key_bytes != 32u) return;\n"
-        "    prp.g_head = ((cfg.flags & OCELOT_SYNC_FLAG_G24) != 0u) ? 24u : 12u;\n"
-        "    prp.stateless = (cfg.max_keys == 0u) ? 1u : 0u;\n"
+        "    prp.g_head = (cfg.head_moments == 24u) ? 24u : 12u;\n"
+        "    prp.stateless = (cfg.orientation == static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) ? 1u : 0u;\n"
         "}\n"
         "void sync_ingest_keys(SyncSketch& sk, const void* k, size_t n) noexcept { (void)k; sk._x += (uint32_t)n; }\n"
         "void sync_finalize_sketch(SyncSketch& sk) noexcept { sk._x ^= 1u; }\n"
@@ -5040,8 +5027,8 @@ def run_self_tests() -> int:
         ("SplitMix64, SipHash-2-4-128, AES-128-MMO", "REMOVED", "missing stream PRFs"),
         ("zero cross-ISA golden-vector mismatches", "REMOVED", "missing 0 cross-ISA floor"),
         ("N=1,000,000", "N=1,000", "mutated N=1,000,000 -> N=1,000"),
-        ("unified 61-symbol OCELOT_1.0 C99 ABI", "REMOVED", "missing 61-symbol OCELOT_1.0 ABI"),
-        ("exactly 61 @@OCELOT_1.0 C99 exports", "REMOVED", "missing 61-symbol @@OCELOT_1.0 floor"),
+        ("unified 50-symbol OCELOT_1.0 C99 ABI", "REMOVED", "missing 50-symbol OCELOT_1.0 ABI"),
+        ("exactly 50 @@OCELOT_1.0 C99 exports", "REMOVED", "missing 50-symbol @@OCELOT_1.0 floor"),
         ("Gold G12, optional G24, GF(2^48) 0x2D", "REMOVED", "missing Gold G12/G24 GF(2^48) 0x2D"),
         ("two depth-15 Haar trees, BCH3 transactional peeling", "REMOVED", "missing Plane 1 Haar/BCH3"),
         ("128 groups, three 1024-slot tables per group", "REMOVED", "missing Plane 2 128-group layout"),
@@ -5084,7 +5071,7 @@ def run_self_tests() -> int:
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "62-symbol ocelot.h not caught")
 
     mfs = clean.clone()
-    mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("sizeof(ocelot_stream_config_t) == 128", "sizeof(ocelot_stream_config_t) == 64")
+    mfs.files["include/ocelot.h"] = mfs.files["include/ocelot.h"].replace("sizeof(ocelot_stream_wire_header_t) == 48", "sizeof(ocelot_stream_wire_header_t) == 64")
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "broken sizeof(ocelot_stream_config_t) not caught")
 
     mfs = clean.clone()
@@ -5092,7 +5079,7 @@ def run_self_tests() -> int:
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "broken sizeof(ocelot_sync_wire_header_t) not caught")
 
     mfs = clean.clone()
-    mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"].replace("ocelot_sync_config_init;\n", "")
+    mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"].replace("ocelot_sync_plan;\n", "")
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "missing OCELOT_1.0 sync symbol in ocelot.map not caught")
 
     mfs = clean.clone()
@@ -5103,7 +5090,7 @@ def run_self_tests() -> int:
     # (1) Disable G24 head-size selection -> MUST reject!
     mfs = clean.clone()
     mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-        "((cfg.flags & OCELOT_SYNC_FLAG_G24) != 0u) ? 24u : 12u", "12u"
+        "(cfg.head_moments == 24u) ? 24u : 12u", "12u"
     )
     expect(any("S7-SYNC:" in e and "G24" in e for e in audit_source_tree(mfs)), "disabled G24 head size not rejected")
 
@@ -5141,14 +5128,14 @@ def run_self_tests() -> int:
     # (6) Disconnect MT decode path -> MUST reject!
     mfs = clean.clone()
     mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-        'extern "C" int ocelot_sync_decoder_decode_mt(int x) { int thread_fn = x; ocelot::SyncDecoder d{}; return (int)ocelot::sync_verify_commit(d) + thread_fn; }',
-        'extern "C" int ocelot_sync_decoder_decode_mt(int x) { return x; }',
+        'extern "C" int ocelot_sync_decoder_poll(int x) { int thread_fn = x; ocelot::SyncDecoder d{}; return (int)ocelot::sync_verify_commit(d) + thread_fn; }',
+        'extern "C" int ocelot_sync_decoder_poll(int x) { return x; }',
     )
     mt_errs = audit_source_tree(mfs)
     expect(
-        any("S7-SYNC:" in e and "ocelot_sync_decoder_decode_mt" in e for e in mt_errs)
-        and any("S7-ASM:" in e and "ocelot_sync_decoder_decode_mt" in e for e in mt_errs),
-        f"disconnected ocelot_sync_decoder_decode_mt not rejected ({mt_errs})",
+        any("S7-SYNC:" in e and "ocelot_sync_decoder_poll" in e for e in mt_errs)
+        and any("S7-ASM:" in e and "ocelot_sync_decoder_poll" in e for e in mt_errs),
+        f"disconnected ocelot_sync_decoder_poll not rejected ({mt_errs})",
     )
 
     # (7) Disabling stream O2 `count == 1u` scalar fallback in `gf64_batch_inv_simd64` -> MUST reject!
@@ -5162,8 +5149,8 @@ def run_self_tests() -> int:
     # (8) Disconnect sync decoder algorithms from Decoder ABI roots -> MUST reject!
     mfs = clean.clone()
     mfs.files["src/core/ocelot_engine.cpp"] = mfs.files["src/core/ocelot_engine.cpp"].replace(
-        'extern "C" int ocelot_sync_decoder_decode(int x) { const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); return ocelot::run_dec_only(kt); }',
-        'extern "C" int ocelot_sync_decoder_decode(int x) { return x; }',
+        'extern "C" int ocelot_sync_decoder_ingest_frame(int x) { const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); return ocelot::run_dec_only(kt); }',
+        'extern "C" int ocelot_sync_decoder_ingest_frame(int x) { return x; }',
     )
     expect(
         any("S7-ASM:" in e and "Decoder ABI roots" in e for e in audit_source_tree(mfs)),
@@ -5231,13 +5218,13 @@ def run_self_tests() -> int:
         real_hdr = real_hdr_path.read_text(encoding="utf-8")
         expect(
             verify_c99_abi_header_layout_and_prototypes(real_hdr, allow_synthetic_stub=False) == [],
-            "real include/ocelot.h failed frozen C99 field-offset / 61-prototype check",
+            "real include/ocelot.h failed frozen C99 field-offset / 50-prototype check",
         )
         reordered_v1 = real_hdr.replace(
-            "    uint32_t profile;                 /* ocelot_stream_profile_t */\n"
-            "    uint32_t flags;                   /* OCELOT_STREAM_FLAG_* bitmask */",
-            "    uint32_t flags;                   /* swapped */\n"
-            "    uint32_t profile;                 /* swapped */",
+            "    uint8_t        cell_kind;             /* ocelot_cell_kind_t */\n"
+            "    uint8_t        count_width;           /* ocelot_count_width_t */",
+            "    uint8_t        count_width;           /* swapped */\n"
+            "    uint8_t        cell_kind;             /* swapped */",
             1,
         )
         expect(
@@ -5264,8 +5251,8 @@ def run_self_tests() -> int:
             "same-size field reordering in ocelot_sync_wire_header_t not caught by S2-C99",
         )
         erased_proto = real_hdr.replace(
-            "    ocelot_thread_fn_t thread_fn,",
-            "    void *thread_fn,",
+            "    const ocelot_exec_t *exec,",
+            "    const void *exec,",
             1,
         )
         expect(

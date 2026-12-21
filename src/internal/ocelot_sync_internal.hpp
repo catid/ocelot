@@ -96,11 +96,16 @@ struct alignas(64) SyncSketch {
     uint64_t*                p2_dirty;    /* [6,144] (49,152 B) */
 
     void*                    worker0_scratch; /* SyncEncWorkerScratch* (128K) or SyncDecWorkerScratch* (256K) */
+    void*                    ext_workers;     /* Bound external worker scratch for parallel finalize */
+    ocelot_thread_fn_t       exec_thread_fn;
+    void*                    exec_pool_ctx;
+    uint32_t                 exec_threads;
     size_t                   ingested_keys;
     uint8_t                  is_decoder;
     uint8_t                  finalized;
     uint8_t                  wire_flags;
-    uint8_t                  pad[5];
+    uint8_t                  finalize_bad_pool;
+    uint8_t                  pad[4];
     uint32_t                 session_tag32;
     uint32_t                 pad32;
     SyncParLaunchCtx         par_ctx;
@@ -109,6 +114,9 @@ struct alignas(64) SyncSketch {
 /* Concrete `ocelot::SyncEncoder` (`sizeof <= 65,536 B` inside `H`) */
 struct alignas(64) SyncEncoder {
     ::ocelot_sync_config_t cfg;
+    ::ocelot_exec_t        bound_exec;
+    ::ocelot_allocator_t   owned_alloc;
+    uint8_t                owns_arena;
     SyncSketch             sketch;
     size_t                 workspace_capacity;
     uint8_t*               workspace_base;
@@ -163,6 +171,10 @@ static inline void sync_fast_xor_bytes(uint8_t* dst, const uint8_t* src, uint32_
 /* Concrete `ocelot::SyncDecoder` (`sizeof <= 65,536 B` inside `H`) */
 struct alignas(64) SyncDecoder {
     ::ocelot_sync_config_t cfg;
+    ::ocelot_exec_t        bound_exec;
+    ::ocelot_allocator_t   owned_alloc;
+    uint8_t                owns_arena;
+    uint8_t                sorted_local_bound;
     SyncSketch             sketch;
     size_t                 workspace_capacity;
     uint8_t*               workspace_base;
@@ -185,8 +197,14 @@ struct alignas(64) SyncDecoder {
     uint8_t                parse_phase_b_sub;  /* 0 = next P2_ROW, 1 = pending P1_SPLIT */
     uint8_t                p1_initialized;
     uint8_t                pad_parse;
-    uint32_t               parse_p2_r;         /* received Plane-2 rows 0..R */
-    uint32_t               parse_p1_split;     /* received Plane-1 splits 0..S */
+    uint32_t               parse_p2_r;         /* stored Plane-2 rows 0..R_dec */
+    uint32_t               parse_p1_split;     /* stored Plane-1 splits 0..S_dec */
+    uint32_t               wire_p2_r;          /* wire Plane-2 rows 0..sender_R */
+    uint32_t               wire_p1_split;      /* wire Plane-1 splits 0..sender_S */
+    uint32_t               sender_D;
+    uint32_t               sender_R;
+    uint32_t               sender_S;
+    uint8_t                rx_frame0_flags;
     uint32_t               parse_bres_acc;
     uint32_t               ingested_p1_split;  /* splits fed into `p1` so far */
 

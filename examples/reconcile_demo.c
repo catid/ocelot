@@ -22,13 +22,14 @@ static void *alloc_aligned64(size_t bytes, void **raw_out) {
 
 int main(void) {
     ocelot_stream_config_t cfg;
-    size_t enc_ws = 0u, dec_ws = 0u, frame_cap = 0u, frame_len = 0u;
-    size_t n_remote = 0u, n_local = 0u, i;
+    ocelot_stream_plan_t plan;
+    ocelot_progress_t prog;
+    size_t frame_len = 0u, n_remote = 0u, n_local = 0u, i;
     void *enc_raw = NULL, *dec_raw = NULL, *enc_arena = NULL, *dec_arena = NULL;
     uint8_t *frame = NULL;
     ocelot_stream_encoder_t *enc = NULL;
     ocelot_stream_decoder_t *dec = NULL;
-    ocelot_status_t st;
+    int rc = 1;
 
     uint64_t peer_a[105];
     uint64_t peer_b[104];
@@ -44,46 +45,45 @@ int main(void) {
     for (i = 0u; i < 5u; ++i) peer_a[100u + i] = UINT64_C(0xAAAA000000000001) + (uint64_t)i;
     for (i = 0u; i < 4u; ++i) peer_b[100u + i] = UINT64_C(0xBBBB000000000001) + (uint64_t)i;
 
-    if (ocelot_stream_config_init(&cfg, sizeof(cfg)) != OCELOT_OK) return 1;
-    cfg.profile   = OCELOT_STREAM_PROFILE_PAIR3_21B;
-    cfg.flags     = OCELOT_STREAM_FLAG_PINSKETCH_D32 | OCELOT_STREAM_FLAG_PRF_AES128_MMO;
-    cfg.key_bytes = 8u;
-    cfg.max_keys  = 256u;
-    cfg.max_cells = 128u;
-    cfg.max_diff  = 64u;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.key_bytes  = 8u;
+    cfg.cell_kind  = (uint8_t)OCELOT_CELL_PAIR3;
+    cfg.flags      = OCELOT_STREAM_FLAG_PINSKETCH_D32;
+    cfg.max_keys   = 256u;
+    cfg.max_cells  = 128u;
+    cfg.max_diff   = 64u;
     cfg.session_id[0] = 0x11u;
 
-    if (ocelot_stream_encoder_workspace_bytes(&cfg, &enc_ws) != OCELOT_OK) return 1;
-    if (ocelot_stream_decoder_workspace_bytes(&cfg, &dec_ws) != OCELOT_OK) return 1;
-    if (ocelot_stream_frame_bytes_bound((ocelot_stream_profile_t)cfg.profile, cfg.flags, 0u,
-                                 OCELOT_STREAM_PACKET0_CELLS, &frame_cap) != OCELOT_OK) return 1;
+    if (ocelot_stream_plan(&cfg, 1u, &plan) != OCELOT_OK) return 1;
 
-    enc_arena = alloc_aligned64(enc_ws, &enc_raw);
-    dec_arena = alloc_aligned64(dec_ws, &dec_raw);
-    frame = (uint8_t *)malloc(frame_cap);
-    if (!enc_arena || !dec_arena || !frame) return 1;
+    enc_arena = alloc_aligned64(plan.encoder_workspace_bytes, &enc_raw);
+    dec_arena = alloc_aligned64(plan.decoder_workspace_bytes, &dec_raw);
+    frame = (uint8_t *)malloc(plan.packet0_frame_bytes);
+    if (!enc_arena || !dec_arena || !frame) goto cleanup;
 
     /* Zero-allocation hot path: build sketch on A, send 1-RTT Packet 0, reconcile on B */
-    if (ocelot_stream_encoder_init(&cfg, enc_arena, enc_ws, &enc) != OCELOT_OK) return 1;
-    if (ocelot_stream_decoder_init(&cfg, dec_arena, dec_ws, &dec) != OCELOT_OK) return 1;
-    if (ocelot_stream_encoder_ingest_batch(enc, peer_a, 105u) != OCELOT_OK) return 1;
-    if (ocelot_stream_decoder_ingest_local_batch(dec, peer_b, 104u) != OCELOT_OK) return 1;
+    if (ocelot_stream_encoder_init(&cfg, enc_arena, plan.encoder_workspace_bytes, NULL, &enc) != OCELOT_OK) goto cleanup;
+    if (ocelot_stream_decoder_init(&cfg, dec_arena, plan.decoder_workspace_bytes, NULL, &dec) != OCELOT_OK) goto cleanup;
+    if (ocelot_stream_encoder_ingest_batch(enc, peer_a, 105u) != OCELOT_OK) goto cleanup;
+    if (ocelot_stream_decoder_ingest_local_batch(dec, peer_b, 104u) != OCELOT_OK) goto cleanup;
 
-    if (ocelot_stream_encoder_emit_packet0(enc, frame, frame_cap, &frame_len) != OCELOT_OK) return 1;
-    if (ocelot_stream_decoder_ingest_remote_frame(dec, frame, frame_len) != OCELOT_OK) return 1;
+    if (ocelot_stream_encoder_emit_cells(enc, 0u, OCELOT_STREAM_PACKET0_CELLS,
+                                         frame, plan.packet0_frame_bytes, &frame_len) != OCELOT_OK) goto cleanup;
+    if (ocelot_stream_decoder_ingest_frame(dec, frame, frame_len) != OCELOT_OK) goto cleanup;
 
-    st = ocelot_stream_decoder_try_packet0(dec);
-    if (st != OCELOT_OK) return 1;
+    if (ocelot_stream_decoder_poll(dec, UINT32_MAX, 0u, &prog) != OCELOT_OK) goto cleanup;
+    if (prog.kind != OCELOT_PROGRESS_VERIFIED) goto cleanup;
 
-    if (ocelot_stream_decoder_diff_counts(dec, &n_remote, &n_local) != OCELOT_OK) return 1;
-    if (n_remote != 5u || n_local != 4u) return 1;
-    if (ocelot_stream_decoder_extract_diff(dec, only_a, 16u, only_b, 16u) != OCELOT_OK) return 1;
+    if (ocelot_stream_decoder_extract_diff(dec, only_a, 16u, only_b, 16u, &n_remote, &n_local) != OCELOT_OK) goto cleanup;
+    if (n_remote != 5u || n_local != 4u) goto cleanup;
 
     printf("reconcile_demo: reconciled |A\\B|=%lu |B\\A|=%lu in %lu wire bytes (1-RTT Packet 0)\n",
            (unsigned long)n_remote, (unsigned long)n_local, (unsigned long)frame_len);
+    rc = 0;
 
+cleanup:
     free(frame);
     free(dec_raw);
     free(enc_raw);
-    return 0;
+    return rc;
 }

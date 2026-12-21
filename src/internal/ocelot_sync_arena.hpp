@@ -59,8 +59,46 @@ static inline uint32_t sync_p2_global_budget(uint32_t b) noexcept {
     return (b < c) ? b : c;
 }
 
+/* 64 canonical symmetric-difference tiers (bits 2..7 of OCSY wire flags; 0 extra wire bytes) */
+static constexpr uint8_t kSyncMaxDiffTiers = 60u;
+
+static constexpr uint32_t kSyncCanonicalD[kSyncMaxDiffTiers] = {
+    1024u,  1216u,  1440u,  1536u,  1664u,  1920u,  2048u,  2240u,
+    2431u,  2624u,  2848u,  3072u,  3584u,  3840u,  4096u,  4416u,
+    4800u,  5184u,  5632u,  6144u,  6656u,  7168u,  7680u,  8192u,
+    8832u,  9408u, 10000u, 10752u, 11520u, 12288u, 13312u, 14336u,
+   15360u, 16384u, 17664u, 18816u, 20000u, 21504u, 23040u, 24576u,
+   26624u, 28672u, 30720u, 32768u, 35328u, 37632u, 40000u, 43008u,
+   46464u, 50000u, 53760u, 57600u, 61440u, 65536u, 70400u, 75264u,
+   80000u, 86400u, 93184u,100000u
+};
+
+static inline uint32_t sync_quantize_diff_tier(uint32_t max_diff, uint8_t& tier_out) noexcept {
+    const uint32_t req = (max_diff < 1024u) ? 1024u : max_diff;
+    for (uint8_t t = 0u; t < kSyncMaxDiffTiers; ++t) {
+        if (kSyncCanonicalD[t] >= req) {
+            tier_out = t;
+            return kSyncCanonicalD[t];
+        }
+    }
+    tier_out = static_cast<uint8_t>(kSyncMaxDiffTiers - 1u);
+    return 100000u;
+}
+
+static inline void sync_tier_wire_bounds(uint8_t tier, uint32_t& D_out, uint32_t& R_out, uint32_t& S_out) noexcept {
+    const uint32_t D = kSyncCanonicalD[(tier < kSyncMaxDiffTiers) ? tier : (kSyncMaxDiffTiers - 1u)];
+    const uint32_t B = D + 640u;
+    const uint32_t R = B + kSyncP2DenseRows;
+    const uint32_t half_s = (D / 4u) + 512u;
+    const uint32_t s_per_tree = (half_s < 32767u) ? half_s : 32767u;
+    D_out = D;
+    R_out = R;
+    S_out = 2u * s_per_tree;
+}
+
 struct SyncArenaPlan {
-    uint32_t D;           /* max(max_diff, 1024) */
+    uint32_t D;           /* canonical quantized max(max_diff, 1024) */
+    uint8_t  d_tier;      /* 0..63 canonical tier */
     uint32_t P;           /* key_bytes - 6 */
     uint32_t s;           /* 1 if stateless else 0 */
     uint32_t ps;          /* P + s */

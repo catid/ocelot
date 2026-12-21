@@ -224,8 +224,8 @@ static void sync_recover_worker(void* raw, uint32_t wid, uint32_t nw) noexcept {
     const uint32_t kb        = dec.cfg.key_bytes;
     const uint32_t pv        = dec.sketch.plan.P;
     const uint32_t ps        = dec.sketch.plan.ps;
-    const bool stateless     = (dec.cfg.max_keys == 0u);
-    const bool borrow_sorted = ((dec.cfg.flags & OCELOT_SYNC_FLAG_BORROW_SORTED) != 0u);
+    const bool stateless     = (dec.cfg.orientation == static_cast<uint8_t>(OCELOT_ORIENT_MOD4));
+    const bool borrow_sorted = (dec.cfg.storage == static_cast<uint8_t>(OCELOT_STORAGE_SORTED_VIEW));
 
     const uint32_t per_w = (d + nw - 1u) / nw;
     const uint32_t beg   = wid * per_w;

@@ -45,25 +45,35 @@ int main() {
         }
     }
 
-    /* 2. Blueprint Section 2.2.5 exact HKDF-SHA-256 + Feistel + VTC + Coord + Dense11 KATs */
+    /* 2. Blueprint Section 2.2.5 exact max_diff-free HKDF-SHA-256 + Feistel + VTC + Coord + Dense11 KATs */
     {
         const OcelotKernelTable* kt = ocelot_get_kernels_scalar();
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
             const uint32_t kb = (pass == 0u) ? 8u : 32u;
             ocelot_sync_config_t cfg{};
-            CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
-            cfg.key_bytes = kb;
-            cfg.max_keys = 1000u;
-            cfg.max_diff = 100000u;
-            for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(i);
+            cfg.key_bytes    = static_cast<uint8_t>(kb);
+            cfg.orientation  = static_cast<uint8_t>(OCELOT_ORIENT_MEMBER_INDEX);
+            cfg.storage      = static_cast<uint8_t>(OCELOT_STORAGE_OWNED_INDEX);
+            cfg.head_moments = 12u;
+            cfg.flags        = OCELOT_SYNC_FLAG_PUBLIC_SESSION;
+            cfg.max_keys     = 1000u;
+            cfg.max_diff     = 100000u;
+            for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(i + 1u);
 
             OcelotSyncPrpCtx prp{};
             sync_prp_init(prp, cfg);
 
-            static const uint8_t kF0_8[16]  = {0x12,0x3a,0x4e,0xa8,0x6e,0x99,0x45,0x81,0x79,0x78,0xdc,0x88,0x33,0x97,0x23,0x1a};
-            static const uint8_t kF0_32[16] = {0xcd,0xe4,0xc0,0x5e,0xf3,0xe1,0x77,0x26,0xf4,0xcc,0xb8,0x05,0xfd,0x64,0xee,0x41};
-            static const uint8_t kTag8[4]   = {0x98,0x7a,0x69,0xdc};
-            static const uint8_t kTag32[4]  = {0x29,0x31,0x05,0x49};
+            /* Verify max_diff invariance of HKDF-SHA-256 session transcript */
+            ocelot_sync_config_t cfg_1k = cfg;
+            cfg_1k.max_diff = 1024u;
+            OcelotSyncPrpCtx prp_1k{};
+            sync_prp_init(prp_1k, cfg_1k);
+            CHECK(std::memcmp(&prp, &prp_1k, sizeof(prp)) == 0);
+
+            static const uint8_t kF0_8[16]  = {0xa7,0xff,0x7a,0x74,0x09,0x92,0x03,0x20,0x05,0x07,0xda,0x12,0xaa,0x74,0xbf,0x40};
+            static const uint8_t kF0_32[16] = {0xd2,0xeb,0x37,0x5d,0x24,0x9a,0x0e,0x6e,0x9c,0x65,0x1b,0x23,0x4b,0x62,0x13,0x70};
+            static const uint8_t kTag8[4]   = {0xd6,0x2f,0x82,0x1b};
+            static const uint8_t kTag32[4]  = {0xe3,0xc2,0xc1,0x3c};
             CHECK(std::memcmp(prp.feistel[0], (kb == 8u) ? kF0_8 : kF0_32, 16u) == 0);
             CHECK(std::memcmp(prp.session_tag, (kb == 8u) ? kTag8 : kTag32, 4u) == 0);
 
@@ -74,16 +84,15 @@ int main() {
             kt->sync_ingest_tile(&prp, raw, 1u, &tile, &acc);
 
             if (kb == 8u) {
-                CHECK(tile.w8[0] == 0x6dba71f89a07bd44ULL);
-                CHECK(tile.u48[0] == 0x71f89a07bd44ULL);
-                CHECK(acc.vtc0 == 0xd2177ea287376359ULL && acc.vtc1 == 0x9a3d62185779b7efULL);
+                CHECK(tile.w8[0] == 0xb3e5871438dc23a5ULL);
+                CHECK(tile.u48[0] == 0x871438dc23a5ULL);
+                CHECK(acc.vtc0 == 0x7203766951b08bddULL && acc.vtc1 == 0x376a5cbe9d526f25ULL);
             } else {
                 static const uint8_t kW32[32] = {
-                    0x29,0x37,0x7b,0x7d,0x79,0x4a,0x8b,0x3c,0x0b,0x3c,0x4d,0x95,0x37,0x16,0x16,0x86,
-                    0xca,0x37,0x2f,0xea,0xd6,0xcc,0x74,0x62,0x2d,0xc4,0xb1,0x47,0x5b,0xaf,0x59,0xd8
+                    0x75,0x10,0xe1,0x4e,0x43,0x2e,0x6e,0x99,0x3a,0x07,0x74,0xa2,0xb7,0x35,0xe6,0x79,0x76,0xcc,0x2d,0x9d,0x2b,0x14,0xe0,0xe8,0xa9,0xf8,0xd4,0x48,0x0e,0x38,0x3e,0xf9
                 };
                 CHECK(std::memcmp(tile.wbuf, kW32, 32u) == 0);
-                CHECK(acc.vtc0 == 0x4555cd381228709bULL && acc.vtc1 == 0xd1f93595a2bdf0d1ULL);
+                CHECK(acc.vtc0 == 0xdfa96956dc1179d5ULL && acc.vtc1 == 0x76526802d891859fULL);
             }
         }
     }

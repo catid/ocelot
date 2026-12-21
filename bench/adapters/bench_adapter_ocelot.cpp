@@ -161,11 +161,14 @@ private:
 };
 
 struct ModeSpec {
-    ocelot_stream_profile_t profile;
-    uint32_t         flags;
-    ocelot_isa_t     isa;
-    bool             fixed_prefix;
-    bool             pair3;
+    ocelot_cell_kind_t   cell_kind;
+    ocelot_count_width_t count_width;
+    ocelot_schedule_t    schedule;
+    ocelot_prf_t         prf;
+    uint16_t             flags;
+    ocelot_isa_t         isa;
+    bool                 fixed_prefix;
+    bool                 pair3;
 };
 
 static ocelot_isa_t parse_isa_suffix(const std::string& s) {
@@ -191,63 +194,53 @@ static ModeSpec resolve_mode(const std::string& raw_mode, uint32_t kb) {
         isa = parse_isa_suffix(raw_mode.substr(at + 1));
     }
 
-    auto pair3_prof = [&](bool want_20b) -> ocelot_stream_profile_t {
-        if (kb <= 8u) return want_20b ? OCELOT_STREAM_PROFILE_PAIR3_20B : OCELOT_STREAM_PROFILE_PAIR3_21B;
-        if (kb == 16u) return OCELOT_STREAM_PROFILE_KEY128_PAIR3;
-        return OCELOT_STREAM_PROFILE_KEY256_PAIR3;
-    };
-    auto sing_prof = [&]() -> ocelot_stream_profile_t {
-        if (kb <= 8u) return OCELOT_STREAM_PROFILE_SINGLETON_13B;
-        if (kb == 16u) return OCELOT_STREAM_PROFILE_KEY128_24B;
-        return OCELOT_STREAM_PROFILE_KEY256_40B;
-    };
-
-    const uint32_t pkt0_bit = (kb <= 8u) ? OCELOT_STREAM_FLAG_PINSKETCH_D32 : 0u;
+    const uint16_t pkt0_bit = (kb <= 8u) ? OCELOT_STREAM_FLAG_PINSKETCH_D32 : 0u;
+    const ocelot_count_width_t tag24_cw = (kb <= 8u) ? OCELOT_COUNT_PACKED8_TAG24 : OCELOT_COUNT_PACKED8;
 
     if (base == "pair3_aes" || base == "default") {
-        return {pair3_prof(false), OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_SCHED_AUTO, isa, false, true};
+        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, false, true};
     }
     if (base == "pair3_sip") {
-        return {pair3_prof(false), OCELOT_STREAM_SCHED_AUTO, isa, false, true};
+        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_SIPHASH24, 0u, isa, false, true};
     }
     if (base == "pair3_20b_aes") {
-        return {pair3_prof(true), OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_SCHED_AUTO, isa, false, true};
+        return {OCELOT_CELL_PAIR3, tag24_cw, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, false, true};
     }
     if (base == "pair3_pkt0_aes") {
-        return {pair3_prof(false), pkt0_bit | OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_SCHED_AUTO, isa, false, true};
+        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, pkt0_bit, isa, false, true};
     }
     if (base == "pair3_pkt0_sip") {
-        return {pair3_prof(false), pkt0_bit | OCELOT_STREAM_SCHED_AUTO, isa, false, true};
+        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_SIPHASH24, pkt0_bit, isa, false, true};
     }
     if (base == "pair3_beta120_aes") {
-        return {pair3_prof(false), OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_SCHED_BETA_120, isa, false, true};
+        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_BETA_120, OCELOT_PRF_AES128_MMO, 0u, isa, false, true};
     }
     if (base == "pair3_beta162_aes") {
-        return {pair3_prof(false), OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_SCHED_BETA_162, isa, false, true};
+        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_BETA_162, OCELOT_PRF_AES128_MMO, 0u, isa, false, true};
     }
     if (base == "pair3_harmonic_aes") {
-        return {pair3_prof(false), OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_SCHED_HARMONIC, isa, false, true};
+        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_HARMONIC, OCELOT_PRF_AES128_MMO, 0u, isa, false, true};
     }
     if (base == "singleton_s3_aes") {
-        return {sing_prof(), OCELOT_STREAM_FLAG_S3_ESCAPE | OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_SCHED_AUTO, isa, false, false};
+        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, false, false};
     }
     if (base == "singleton_s3_sip") {
-        return {sing_prof(), OCELOT_STREAM_FLAG_S3_ESCAPE | OCELOT_STREAM_SCHED_AUTO, isa, false, false};
+        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_SIPHASH24, 0u, isa, false, false};
     }
     if (base == "singleton_nos3_aes") {
-        return {sing_prof(), OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_SCHED_AUTO, isa, false, false};
+        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, OCELOT_STREAM_FLAG_NO_S3_ESCAPE, isa, false, false};
     }
     if (base == "singleton_harmonic_aes") {
-        return {sing_prof(), OCELOT_STREAM_FLAG_S3_ESCAPE | OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_SCHED_HARMONIC, isa, false, false};
+        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_HARMONIC, OCELOT_PRF_AES128_MMO, 0u, isa, false, false};
     }
     if (base == "singleton_harmonic_sip") {
-        return {sing_prof(), OCELOT_STREAM_FLAG_S3_ESCAPE | OCELOT_STREAM_SCHED_HARMONIC, isa, false, false};
+        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_HARMONIC, OCELOT_PRF_SIPHASH24, 0u, isa, false, false};
     }
     if (base == "pair3_prefix_aes") {
-        return {pair3_prof(false), OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_SCHED_AUTO, isa, true, true};
+        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, true, true};
     }
     if (base == "singleton_prefix_aes") {
-        return {sing_prof(), OCELOT_STREAM_FLAG_S3_ESCAPE | OCELOT_STREAM_FLAG_PRF_AES128_MMO | OCELOT_STREAM_SCHED_AUTO, isa, true, false};
+        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, true, false};
     }
     throw std::invalid_argument("unknown ocelot mode: " + raw_mode);
 }
@@ -341,33 +334,39 @@ int main(int argc, char** argv) {
                 }
 
                 ocelot_stream_config_t cfg{};
-                ocelot_stream_config_init(&cfg, sizeof(cfg));
-                cfg.profile = ms.profile;
-                cfg.flags = ms.flags;
-                cfg.isa_override = ms.isa;
-                cfg.key_bytes = kb;
+                cfg.key_bytes   = static_cast<uint8_t>(kb);
+                cfg.cell_kind   = static_cast<uint8_t>(ms.cell_kind);
+                cfg.count_width = static_cast<uint8_t>(ms.count_width);
+                cfg.schedule    = static_cast<uint8_t>(ms.schedule);
+                cfg.prf         = static_cast<uint8_t>(ms.prf);
+                cfg.isa         = static_cast<uint8_t>(ms.isa);
+                cfg.flags       = ms.flags;
                 const bool small_pkt0 = ((ms.flags & OCELOT_STREAM_FLAG_PINSKETCH_D32) != 0u) && (w.b.size() <= 16384u);
-                cfg.max_keys = 0u; /* Stateless O(m)-RAM encoder */
-                cfg.max_cells = m_cells;
-                cfg.max_diff = std::max<uint32_t>(m_cells * 2u, 64u);
+                cfg.max_keys    = 0u;
+                cfg.max_cells   = m_cells;
+                cfg.max_diff    = std::max<uint32_t>(m_cells * 2u, 64u);
                 std::memcpy(cfg.session_id, &w.header.trial_seed, 8u);
-                /* Fixed-prefix retries rotate session_id; rateless streaming preserves session_id and continues from prev_sent */
                 const uint64_t attempt_tag = ms.fixed_prefix ? static_cast<uint64_t>(attempt) : 0ULL;
                 std::memcpy(cfg.session_id + 8u, &attempt_tag, 8u);
 
-                size_t enc_ws = 0u, dec_ws = 0u, frame_bound = 0u;
                 ocelot_stream_config_t dec_sz_cfg = cfg;
                 if (small_pkt0) dec_sz_cfg.max_keys = static_cast<uint32_t>(w.b.size() + 8u);
-                if (ocelot_stream_encoder_workspace_bytes(&cfg, &enc_ws) != OCELOT_OK ||
-                    ocelot_stream_decoder_workspace_bytes(&dec_sz_cfg, &dec_ws) != OCELOT_OK ||
-                    ocelot_stream_frame_bytes_bound(ms.profile, ms.flags, 0u, m_cells, &frame_bound) != OCELOT_OK) {
+
+                ocelot_stream_plan_t eplan{}, dplan{};
+                size_t frame_bound = 0u;
+                if (ocelot_stream_plan(&cfg, rec.threads, &eplan) != OCELOT_OK ||
+                    ocelot_stream_plan(&dec_sz_cfg, 1u, &dplan) != OCELOT_OK ||
+                    ocelot_stream_frame_bytes(&eplan, 0u, m_cells, &frame_bound) != OCELOT_OK) {
                     throw std::runtime_error("ocelot workspace sizing failed");
                 }
+                const size_t enc_ws = eplan.encoder_workspace_bytes;
+                const size_t dec_ws = dplan.decoder_workspace_bytes;
+                const size_t enc_mt = eplan.encoder_scratch_bytes;
 
                 enc_arena.ensure(enc_ws);
                 dec_arena.ensure(dec_ws);
                 if (rec.threads > 1u) {
-                    mt_arena.ensure(enc_ws * rec.threads);
+                    mt_arena.ensure(enc_mt ? enc_mt : 64u);
                 }
                 wire_buf.resize(frame_bound);
                 out_rem_buf.resize(static_cast<size_t>(cfg.max_diff) * kb);
@@ -379,7 +378,12 @@ int main(int argc, char** argv) {
                     if (rx_hist_offs.size() < max_frames_cap) rx_hist_offs.resize(max_frames_cap);
                     if (rx_hist_lens.size() < max_frames_cap) rx_hist_lens.resize(max_frames_cap);
                 }
-                rec.allocator_peak_bytes = enc_ws + dec_ws + ((rec.threads > 1u) ? (enc_ws * rec.threads) : 0u);
+                rec.allocator_peak_bytes = enc_ws + dec_ws + ((rec.threads > 1u) ? enc_mt : 0u);
+
+                const bool use_enc_mt = (rec.threads > 1u && w.a.size() >= 64u);
+                const ocelot_exec_t enc_exec = {
+                    rec.threads, PersistentThreadPool::dispatch_cb, &tpool, mt_arena.ptr, mt_arena.bytes
+                };
 
                 ocelot_stream_encoder_t* enc = nullptr;
                 ocelot_stream_decoder_t* dec = nullptr;
@@ -388,27 +392,19 @@ int main(int argc, char** argv) {
                     BenchHotGuard hg;
 
                     const int64_t t0 = now_ns();
-                    if (ocelot_stream_encoder_init(&cfg, enc_arena.ptr, enc_arena.bytes, &enc) != OCELOT_OK) {
+                    if (ocelot_stream_encoder_init(&cfg, enc_arena.ptr, enc_arena.bytes,
+                                                   use_enc_mt ? &enc_exec : nullptr, &enc) != OCELOT_OK) {
                         throw std::runtime_error("ocelot_stream_encoder_init failed");
                     }
-                    if (rec.threads > 1u && w.a.size() >= 64u) {
-                        if (ocelot_stream_encoder_ingest_batch_mt(
-                                enc, raw_a.empty() ? nullptr : raw_a.data(), w.a.size(),
-                                rec.threads, PersistentThreadPool::dispatch_cb, &tpool,
-                                mt_arena.ptr, mt_arena.bytes) != OCELOT_OK) {
-                            throw std::runtime_error("ocelot_stream_encoder_ingest_batch_mt failed");
-                        }
-                    } else {
-                        if (ocelot_stream_encoder_ingest_batch(
-                                enc, raw_a.empty() ? nullptr : raw_a.data(), w.a.size()) != OCELOT_OK) {
-                            throw std::runtime_error("ocelot_stream_encoder_ingest_batch failed");
-                        }
+                    if (ocelot_stream_encoder_ingest_batch(
+                            enc, raw_a.empty() ? nullptr : raw_a.data(), w.a.size()) != OCELOT_OK) {
+                        throw std::runtime_error("ocelot_stream_encoder_ingest_batch failed");
                     }
                     const int64_t t1 = now_ns();
 
                     ocelot_stream_config_t dec_cfg = cfg;
                     if (small_pkt0) dec_cfg.max_keys = static_cast<uint32_t>(w.b.size() + 8u);
-                    if (ocelot_stream_decoder_init(&dec_cfg, dec_arena.ptr, dec_arena.bytes, &dec) != OCELOT_OK) {
+                    if (ocelot_stream_decoder_init(&dec_cfg, dec_arena.ptr, dec_arena.bytes, nullptr, &dec) != OCELOT_OK) {
                         throw std::runtime_error("ocelot_stream_decoder_init failed");
                     }
                     if (ocelot_stream_decoder_ingest_local_batch(
@@ -421,6 +417,13 @@ int main(int argc, char** argv) {
                     rec.build_b_ns += (t2 - t1);
                     rec.cells_generated += m_cells;
 
+                    auto poll_stream = [&](ocelot_stream_decoder_t* d) -> ocelot_status_t {
+                        ocelot_progress_t prog{};
+                        const ocelot_status_t st = ocelot_stream_decoder_poll(d, UINT32_MAX, 0u, &prog);
+                        if (st != OCELOT_OK) return st;
+                        return (prog.kind == OCELOT_PROGRESS_VERIFIED) ? OCELOT_OK : OCELOT_NEED_MORE;
+                    };
+
                     if (ms.fixed_prefix) {
                         size_t written = 0u;
                         const int64_t ts0 = now_ns();
@@ -429,12 +432,12 @@ int main(int argc, char** argv) {
                         }
                         const int64_t ts1 = now_ns();
 
-                        if (ocelot_stream_decoder_ingest_remote_frame(dec, wire_buf.data(), written) != OCELOT_OK) {
-                            throw std::runtime_error("ocelot_stream_decoder_ingest_remote_frame failed");
+                        if (ocelot_stream_decoder_ingest_frame(dec, wire_buf.data(), written) != OCELOT_OK) {
+                            throw std::runtime_error("ocelot_stream_decoder_ingest_frame failed");
                         }
                         const int64_t td1 = now_ns();
 
-                        const ocelot_status_t pst = ocelot_stream_decoder_step_peel(dec, UINT32_MAX);
+                        const ocelot_status_t pst = poll_stream(dec);
                         const int64_t tp1 = now_ns();
 
                         rec.serialize_ns += (ts1 - ts0);
@@ -447,8 +450,6 @@ int main(int argc, char** argv) {
 
                         if (pst == OCELOT_OK) solved = true;
                     } else {
-                        /* Rateless streaming: Packet 0 (16 cells) -> 16-cell (or 8-cell Erlay) OCLC frames,
-                         * continuing seamlessly from `prev_sent` on the same `session_id` if `m_cells` extends. */
                         const uint32_t cont_batch = (kb == 4u) ? 8u : 16u;
                         const uint32_t p0_cells = std::min<uint32_t>(OCELOT_STREAM_PACKET0_CELLS, m_cells);
                         uint32_t sent = prev_sent;
@@ -461,11 +462,11 @@ int main(int argc, char** argv) {
                                 throw std::runtime_error("emit packet0 failed");
                             }
                             const int64_t ts1 = now_ns();
-                            if (ocelot_stream_decoder_ingest_remote_frame(dec, wire_buf.data(), written) != OCELOT_OK) {
+                            if (ocelot_stream_decoder_ingest_frame(dec, wire_buf.data(), written) != OCELOT_OK) {
                                 throw std::runtime_error("ingest packet0 failed");
                             }
                             const int64_t td1 = now_ns();
-                            pst = ocelot_stream_decoder_try_packet0(dec);
+                            pst = poll_stream(dec);
                             const int64_t tp1 = now_ns();
 
                             std::memcpy(rx_hist_buf.data() + rx_hist_bytes, wire_buf.data(), written);
@@ -477,15 +478,14 @@ int main(int argc, char** argv) {
                             rec.serialize_ns += (ts1 - ts0);
                             rec.deserialize_ns += (td1 - ts1);
                             rec.decode_ns += (tp1 - td1);
-                            sent += p0_cells;
                             rec.cells_transmitted += p0_cells;
                             rec.cells_consumed += p0_cells;
                             rec.bytes_a_to_b += written;
+                            sent = p0_cells;
                         } else {
-                            /* Replay already-received prefix frames [0 .. prev_sent) into widened decoder arena (0 network bytes re-sent) */
                             const int64_t tr0 = now_ns();
                             for (size_t fi = 0u; fi < rx_hist_count; ++fi) {
-                                if (ocelot_stream_decoder_ingest_remote_frame(
+                                if (ocelot_stream_decoder_ingest_frame(
                                         dec, rx_hist_buf.data() + rx_hist_offs[fi], rx_hist_lens[fi]) != OCELOT_OK) {
                                     throw std::runtime_error("replay prefix frame failed");
                                 }
@@ -501,11 +501,11 @@ int main(int argc, char** argv) {
                                 throw std::runtime_error("emit cont failed");
                             }
                             const int64_t cs1 = now_ns();
-                            if (ocelot_stream_decoder_ingest_remote_frame(dec, wire_buf.data(), written) != OCELOT_OK) {
+                            if (ocelot_stream_decoder_ingest_frame(dec, wire_buf.data(), written) != OCELOT_OK) {
                                 throw std::runtime_error("ingest cont failed");
                             }
                             const int64_t cd1 = now_ns();
-                            pst = ocelot_stream_decoder_step_peel(dec, UINT32_MAX);
+                            pst = poll_stream(dec);
                             const int64_t cp1 = now_ns();
 
                             std::memcpy(rx_hist_buf.data() + rx_hist_bytes, wire_buf.data(), written);
@@ -517,28 +517,23 @@ int main(int argc, char** argv) {
                             rec.serialize_ns += (cs1 - cs0);
                             rec.deserialize_ns += (cd1 - cs1);
                             rec.decode_ns += (cp1 - cd1);
-                            sent += batch;
                             rec.cells_transmitted += batch;
                             rec.cells_consumed += batch;
                             rec.bytes_a_to_b += written;
+                            sent += batch;
                         }
-
                         prev_sent = sent;
-                        rec.round_trips += 1;
-                        if (pst == OCELOT_OK) {
-                            if (sent > p0_cells) rec.bytes_b_to_a += 8; /* Stop ACK */
-                            solved = true;
-                        }
+                        if (attempt == 0) rec.round_trips += 1;
+                        if (pst == OCELOT_OK) solved = true;
                     }
 
                     if (solved) {
                         const int64_t tv0 = now_ns();
                         size_t nr = 0u, nl = 0u;
-                        ocelot_stream_decoder_diff_counts(dec, &nr, &nl);
-                        ocelot_stream_decoder_extract_diff(dec, out_rem_buf.data(), nr, out_loc_buf.data(), nl);
+                        ocelot_stream_decoder_extract_diff(
+                            dec, out_rem_buf.data(), cfg.max_diff, out_loc_buf.data(), cfg.max_diff, &nr, &nl);
                         rec.verify_ns += (now_ns() - tv0);
 
-                        /* Churn measurement on live maintained sketch (exact parity with riblt_go & fixed_iblt) */
                         if (!w.churn.empty()) {
                             int64_t ins_ns = 0, del_ns = 0;
                             uint64_t ins_c = 0, del_c = 0;
@@ -557,15 +552,16 @@ int main(int argc, char** argv) {
                             }
                             rec.insert_ns = ins_ns;
                             rec.delete_ns = del_ns;
-                            rec.insert_count = ins_c;
-                            rec.delete_count = del_c;
+                            rec.insert_count = ins_c; rec.delete_count = del_c;
                         }
                     }
                 } /* end BenchHotGuard */
 
                 if (solved) {
-                    size_t nr = 0u, nl = 0u;
-                    ocelot_stream_decoder_diff_counts(dec, &nr, &nl);
+                    ocelot_diff_view_t dv{};
+                    ocelot_stream_decoder_diff_view(dec, &dv);
+                    const size_t nr = dv.remote_only.count;
+                    const size_t nl = dv.local_only.count;
                     got_a_only.resize(nr);
                     got_b_only.resize(nl);
                     for (size_t i = 0; i < nr; ++i) {

@@ -178,27 +178,30 @@ OCELOT_NOINLINE void sync_prp_init(
     const ::ocelot_sync_config_t& cfg) noexcept
 {
     const uint8_t zero_ikm[32] = {0};
-    const uint8_t* const ikm = (cfg.exporter_bytes == 32u) ? cfg.channel_exporter : zero_ikm;
-    const uint8_t wire_flags = sync_wire_flags_from_config(cfg);
+    const bool has_exporter    = (cfg.exporter_32 != nullptr);
+    const uint8_t* const ikm   = has_exporter ? cfg.exporter_32 : zero_ikm;
+    const uint8_t mode_flags   = sync_wire_mode_flags(cfg);
+    const uint32_t kb          = (cfg.key_bytes == 0u) ? 8u : static_cast<uint32_t>(cfg.key_bytes);
+    const uint32_t hm          = (cfg.head_moments == 24u) ? 24u : 12u;
 
     /* HKDF-Extract(salt = session_id[16], IKM = 32 B) */
     uint8_t prk[32];
     hmac_sha256(cfg.session_id, 16u, ikm, 32u, nullptr, 0u, nullptr, 0u, prk);
 
-    /* info = "OCSY" || U8(1) || U8(0) || U8(wire_flags) || U8(key_bytes) || U8(exporter_bytes) || LE32(max_diff) */
-    uint8_t info[13];
+    /* max_diff-free session transcript:
+     * info = "OCSY" || U8(1) || U8(0) || U8(mode_flags) || U8(key_bytes) || U8(exporter_bytes) */
+    uint8_t info[9];
     info[0] = 0x4Fu; /* O */
     info[1] = 0x43u; /* C */
     info[2] = 0x53u; /* S */
     info[3] = 0x59u; /* Y */
     info[4] = static_cast<uint8_t>(OCELOT_SYNC_WIRE_MAJOR);
     info[5] = static_cast<uint8_t>(OCELOT_SYNC_WIRE_MINOR);
-    info[6] = wire_flags;
-    info[7] = static_cast<uint8_t>(cfg.key_bytes);
-    info[8] = static_cast<uint8_t>(cfg.exporter_bytes);
-    sync_core_store_le32(info + 9u, cfg.max_diff);
+    info[6] = mode_flags;
+    info[7] = static_cast<uint8_t>(kb);
+    info[8] = has_exporter ? 32u : 0u;
 
-    /* HKDF-Expand(PRK, info, 320) -> 10 x 32 B blocks */
+    /* HKDF-Expand(PRK, info, 320) -> 10 x 32 B = 320 B OKM (first 19 x 16 B = 304 B used) */
     uint8_t okm[320];
     uint8_t prev[32];
     for (uint8_t ctr = 1u; ctr <= 10u; ++ctr) {
@@ -211,7 +214,6 @@ OCELOT_NOINLINE void sync_prp_init(
         memcpy(prev, dst, 32u);
     }
 
-    /* Blocks 0..18 (19 x 16 B = 304 B) map directly into OcelotSyncPrpCtx bytes 0..303 */
     memset(&prp, 0, sizeof(prp));
     memcpy(prp.feistel,     okm +   0u, 128u);
     memcpy(prp.vtc,         okm + 128u,  64u);
@@ -219,10 +221,10 @@ OCELOT_NOINLINE void sync_prp_init(
     memcpy(prp.dense,       okm + 240u,  48u);
     memcpy(prp.session_tag, okm + 288u,  16u);
 
-    prp.key_bytes = cfg.key_bytes;
-    prp.pv_bytes  = cfg.key_bytes - 6u;
-    prp.g_head    = ((cfg.flags & OCELOT_SYNC_FLAG_G24) != 0u) ? 24u : 12u;
-    prp.stateless = (cfg.max_keys == 0u) ? 1u : 0u;
+    prp.key_bytes = kb;
+    prp.pv_bytes  = kb - 6u;
+    prp.g_head    = hm;
+    prp.stateless = (cfg.orientation == static_cast<uint8_t>(OCELOT_ORIENT_MOD4)) ? 1u : 0u;
 }
 
 } // namespace ocelot

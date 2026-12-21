@@ -140,8 +140,10 @@ static void sync_dec_drain_complete_units(SyncDecoder& dec) noexcept {
     const uint32_t g_head = dec.sketch.prp.g_head;
     const uint32_t pv     = dec.sketch.plan.P;
     const uint32_t s_mode = dec.sketch.plan.s;
-    const uint32_t R_max  = dec.sketch.plan.R;
-    const uint32_t S_max  = dec.sketch.plan.S;
+    const uint32_t R_dec  = dec.sketch.plan.R;
+    const uint32_t S_dec  = dec.sketch.plan.S;
+    const uint32_t R_wire = dec.sender_R;
+    const uint32_t S_wire = dec.sender_S;
 
     for (;;) {
         if (dec.parse_phase_a_k < g_head) {
@@ -167,8 +169,13 @@ static void sync_dec_drain_complete_units(SyncDecoder& dec) noexcept {
             if (dec.parse_phase_a_sub == 1u) {
                 const uint32_t need = sync_p2_row_wire_bits(k, pv, s_mode);
                 if (dec.bit_cur.avail_bits() < need) break;
-                sync_dec_consume_p2_row(dec, k);
-                dec.parse_p2_r        = k;
+                if (k <= R_dec) {
+                    sync_dec_consume_p2_row(dec, k);
+                    dec.parse_p2_r = k;
+                } else {
+                    dec.bit_cur.rd_bit += need;
+                }
+                dec.wire_p2_r         = k;
                 dec.parse_phase_a_k   = k;
                 dec.parse_phase_a_sub = 0u;
                 continue;
@@ -176,37 +183,52 @@ static void sync_dec_drain_complete_units(SyncDecoder& dec) noexcept {
         }
 
         if (dec.parse_phase_b_sub == 1u) {
-            const uint32_t sp   = dec.parse_p1_split + 1u;
+            const uint32_t sp   = dec.wire_p1_split + 1u;
             const uint32_t need = sync_describe_split(sp).total_bits;
             if (dec.bit_cur.avail_bits() < need) break;
-            sync_dec_consume_p1_split(dec, sp);
-            dec.parse_p1_split    = sp;
+            if (sp <= S_dec) {
+                sync_dec_consume_p1_split(dec, sp);
+                dec.parse_p1_split = sp;
+            } else {
+                dec.bit_cur.rd_bit += need;
+            }
+            dec.wire_p1_split     = sp;
             dec.parse_phase_b_sub = 0u;
             continue;
         }
 
-        if (dec.parse_p2_r < R_max) {
-            const uint32_t r    = dec.parse_p2_r + 1u;
+        if (dec.wire_p2_r < R_wire) {
+            const uint32_t r    = dec.wire_p2_r + 1u;
             const uint32_t need = sync_p2_row_wire_bits(r, pv, s_mode);
             if (dec.bit_cur.avail_bits() < need) break;
-            sync_dec_consume_p2_row(dec, r);
-            dec.parse_p2_r = r;
+            if (r <= R_dec) {
+                sync_dec_consume_p2_row(dec, r);
+                dec.parse_p2_r = r;
+            } else {
+                dec.bit_cur.rd_bit += need;
+            }
+            dec.wire_p2_r = r;
             dec.parse_bres_acc += sync_bresenham_ws(r, pv);
             if (dec.parse_bres_acc >= 100u) {
                 dec.parse_bres_acc -= 100u;
-                if (dec.parse_p1_split < S_max) {
+                if (dec.wire_p1_split < S_wire) {
                     dec.parse_phase_b_sub = 1u;
                 }
             }
             continue;
         }
 
-        if (dec.parse_p1_split < S_max) {
-            const uint32_t sp   = dec.parse_p1_split + 1u;
+        if (dec.wire_p1_split < S_wire) {
+            const uint32_t sp   = dec.wire_p1_split + 1u;
             const uint32_t need = sync_describe_split(sp).total_bits;
             if (dec.bit_cur.avail_bits() < need) break;
-            sync_dec_consume_p1_split(dec, sp);
-            dec.parse_p1_split = sp;
+            if (sp <= S_dec) {
+                sync_dec_consume_p1_split(dec, sp);
+                dec.parse_p1_split = sp;
+            } else {
+                dec.bit_cur.rd_bit += need;
+            }
+            dec.wire_p1_split = sp;
             continue;
         }
         break;
@@ -265,6 +287,10 @@ OCELOT_NOINLINE ocelot_status_t sync_emit_frame(
     /* Capacity and sequence checks passed: seal sketch on first emission! */
     if (enc.state == SyncEncState::kBuilding) {
         sync_finalize_sketch(enc.sketch);
+        if (enc.sketch.finalize_bad_pool != 0u) {
+            enc.state = SyncEncState::kFailed;
+            return OCELOT_BAD_STATE;
+        }
         enc.state = SyncEncState::kEmitting;
     }
 
@@ -324,19 +350,45 @@ OCELOT_NOINLINE ocelot_status_t sync_consume_frame(
 
     if (hdr.session_tag32 != dec.sketch.session_tag32 ||
         hdr.key_bytes != static_cast<uint8_t>(dec.cfg.key_bytes) ||
-        hdr.flags != dec.sketch.wire_flags) {
+        (hdr.flags & OCELOT_SYNC_WIRE_MODE_MASK) != (dec.sketch.wire_flags & OCELOT_SYNC_WIRE_MODE_MASK)) {
         return OCELOT_SESSION_MISMATCH;
     }
     if (static_cast<uint32_t>(hdr.frame_seq) != dec.expected_seq) {
         return OCELOT_OUT_OF_ORDER;
     }
-    if (dec.rx_bits_total + static_cast<uint64_t>(hdr.bit_len) > dec.max_stream_bits) {
-        return OCELOT_CORRUPT;
+    if (hdr.frame_seq == 0u) {
+        uint32_t sD = 0u, sR = 0u, sS = 0u;
+        sync_tier_wire_bounds(static_cast<uint8_t>(hdr.flags >> OCELOT_SYNC_WIRE_TIER_SHIFT), sD, sR, sS);
+        const uint64_t s_max_bits = sync_compute_total_stream_bits(
+            dec.sketch.prp.g_head, dec.sketch.plan.P, dec.sketch.plan.s, sR, sS);
+        if (static_cast<uint64_t>(hdr.bit_len) > s_max_bits) {
+            return OCELOT_CORRUPT;
+        }
+        dec.rx_frame0_flags = hdr.flags;
+        dec.sender_D        = sD;
+        dec.sender_R        = sR;
+        dec.sender_S        = sS;
+        dec.max_stream_bits = s_max_bits;
+    } else {
+        if (hdr.flags != dec.rx_frame0_flags) {
+            return OCELOT_SESSION_MISMATCH;
+        }
+        if (dec.rx_bits_total + static_cast<uint64_t>(hdr.bit_len) > dec.max_stream_bits) {
+            return OCELOT_CORRUPT;
+        }
     }
 
     /* Frame is 100% valid: seal local sketch on first accepted frame! */
     if (dec.state == SyncDecState::kLocalBuilding) {
+        if (dec.cfg.storage == static_cast<uint8_t>(OCELOT_STORAGE_SORTED_VIEW) &&
+            dec.sorted_local_bound == 0u) {
+            return OCELOT_BAD_STATE;
+        }
         sync_finalize_sketch(dec.sketch);
+        if (dec.sketch.finalize_bad_pool != 0u) {
+            dec.state = SyncDecState::kFailed;
+            return OCELOT_BAD_STATE;
+        }
         sync_bind_plane1_overlay(dec);
         sync_p1_init_state(dec);
         dec.p1_initialized = 1u;

@@ -33,6 +33,23 @@ struct AlignedBuf {
     ~AlignedBuf() { std::free(raw); }
 };
 
+
+static ocelot_status_t poll_sync_once(ocelot_sync_decoder_t* dec) {
+    ocelot_progress_t prog{};
+    const ocelot_status_t st = ocelot_sync_decoder_poll(dec, &prog);
+    if (st != OCELOT_OK) return st;
+    return (prog.kind == OCELOT_PROGRESS_VERIFIED) ? OCELOT_OK : OCELOT_NEED_MORE;
+}
+
+static ocelot_status_t get_sync_counts(const ocelot_sync_decoder_t* dec, size_t* rn, size_t* ln) {
+    ocelot_diff_view_t dv{};
+    const ocelot_status_t st = ocelot_sync_decoder_diff_view(dec, &dv);
+    if (st != OCELOT_OK) return st;
+    *rn = dv.remote_only.count;
+    *ln = dv.local_only.count;
+    return OCELOT_OK;
+}
+
 } // namespace
 
 int main() {
@@ -45,12 +62,12 @@ int main() {
         const uint32_t kb = kbs[ki];
         for (uint32_t g24 = 0u; g24 < 2u; ++g24) {
             ocelot_sync_config_t cfg{};
-            CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+            cfg.flags = OCELOT_SYNC_FLAG_PUBLIC_SESSION; cfg.head_moments = 12u;
             cfg.key_bytes = kb;
-            cfg.max_keys = 0u; /* stateless mod-4 */
+            cfg.max_keys = 0u; cfg.orientation = OCELOT_ORIENT_MOD4; cfg.storage = OCELOT_STORAGE_NONE; cfg.orientation = OCELOT_ORIENT_MOD4; cfg.storage = OCELOT_STORAGE_NONE;
             cfg.max_diff = 64u;
             cfg.mtu_bytes = 512u;
-            cfg.flags = g24 ? OCELOT_SYNC_FLAG_G24 : 0u;
+            cfg.head_moments = g24 ? 24u : 12u;
             for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x41u + i + kb);
 
             OcelotSyncPrpCtx prp{};
@@ -88,14 +105,16 @@ int main() {
                     std::memcpy(loc_k.data() + i * kb, &z, 8u);
                 }
 
-                size_t ews = 0u, dws = 0u;
-                CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
-                CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+                ocelot_sync_config_t cfg_enc = cfg; cfg_enc.storage = static_cast<uint8_t>(OCELOT_STORAGE_NONE); cfg_enc.max_keys = 0u;
+ocelot_sync_plan_t cfg_ep{}, cfg_dp{};
+CHECK(ocelot_sync_plan(&cfg_enc, 1u, &cfg_ep) == OCELOT_OK);
+CHECK(ocelot_sync_plan(&cfg, 1u, &cfg_dp) == OCELOT_OK);
+size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_bytes;
                 AlignedBuf ea(ews), da(dws);
                 ocelot_sync_encoder_t* enc = nullptr;
                 ocelot_sync_decoder_t* dec = nullptr;
-                CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
-                CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+                CHECK(ocelot_sync_encoder_init(&cfg_enc, ea.ptr, ews, nullptr, &enc) == OCELOT_OK);
+                CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, nullptr, &dec) == OCELOT_OK);
                 CHECK(ocelot_sync_encoder_ingest_batch(enc, rem_k.data(), d_r) == OCELOT_OK);
                 CHECK(ocelot_sync_decoder_ingest_local_batch(dec, loc_k.data(), d_l) == OCELOT_OK);
 
@@ -105,11 +124,11 @@ int main() {
                     size_t flen = 0u;
                     CHECK(ocelot_sync_encoder_emit_frame(enc, frame, sizeof(frame), &flen) == OCELOT_OK);
                     CHECK(ocelot_sync_decoder_ingest_frame(dec, frame, flen) == OCELOT_OK);
-                    st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
+                    st = poll_sync_once(dec);
                 }
                 size_t rn = 0u, ln = 0u;
                 CHECK(st == OCELOT_OK);
-                CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == d_r && ln == d_l);
+                CHECK(get_sync_counts(dec, &rn, &ln) == OCELOT_OK && rn == d_r && ln == d_l);
             }
         }
     }
@@ -131,22 +150,24 @@ int main() {
             for (uint32_t i = 0u; i < d_l; ++i) loc_k[n_sh + i] = sync_core_splitmix64(0x800000ULL + i);
 
             ocelot_sync_config_t cfg{};
-            CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+            cfg.flags = OCELOT_SYNC_FLAG_PUBLIC_SESSION; cfg.head_moments = 12u;
             cfg.key_bytes = 8u;
-            cfg.max_keys = static_cast<uint32_t>(std::max(rem_k.size(), loc_k.size())) + 64u;
+            cfg.max_keys = static_cast<uint32_t>(std::max(rem_k.size(), loc_k.size())) + 64u; cfg.orientation = OCELOT_ORIENT_MEMBER_INDEX; cfg.storage = OCELOT_STORAGE_OWNED_INDEX;
             cfg.max_diff = d + 128u;
             cfg.mtu_bytes = 1408u;
-            cfg.flags = (gi & 1u) ? OCELOT_SYNC_FLAG_G24 : 0u;
+            cfg.head_moments = (gi & 1u) ? 24u : 12u;
             for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(gi * 17u + i);
 
-            size_t ews = 0u, dws = 0u;
-            CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
-            CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+            ocelot_sync_config_t cfg_enc = cfg; cfg_enc.storage = static_cast<uint8_t>(OCELOT_STORAGE_NONE); cfg_enc.max_keys = 0u;
+ocelot_sync_plan_t cfg_ep{}, cfg_dp{};
+CHECK(ocelot_sync_plan(&cfg_enc, 1u, &cfg_ep) == OCELOT_OK);
+CHECK(ocelot_sync_plan(&cfg, 1u, &cfg_dp) == OCELOT_OK);
+size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_bytes;
             AlignedBuf ea(ews), da(dws);
             ocelot_sync_encoder_t* enc = nullptr;
             ocelot_sync_decoder_t* dec = nullptr;
-            CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
-            CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+            CHECK(ocelot_sync_encoder_init(&cfg_enc, ea.ptr, ews, nullptr, &enc) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, nullptr, &dec) == OCELOT_OK);
             CHECK(ocelot_sync_encoder_ingest_batch(enc, rem_k.data(), rem_k.size()) == OCELOT_OK);
             CHECK(ocelot_sync_decoder_ingest_local_batch(dec, loc_k.data(), loc_k.size()) == OCELOT_OK);
 
@@ -156,20 +177,20 @@ int main() {
                 size_t flen = 0u;
                 CHECK(ocelot_sync_encoder_emit_frame(enc, frame, sizeof(frame), &flen) == OCELOT_OK);
                 CHECK(ocelot_sync_decoder_ingest_frame(dec, frame, flen) == OCELOT_OK);
-                st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
+                st = poll_sync_once(dec);
             }
             size_t rn = 0u, ln = 0u;
             CHECK(st == OCELOT_OK);
-            CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == d_r && ln == d_l);
+            CHECK(get_sync_counts(dec, &rn, &ln) == OCELOT_OK && rn == d_r && ln == d_l);
         }
     }
 
     /* 3. SA-P2-02: Verify Plane-1 rollback bookkeeping leaves zero dangling ev_tok references to dead events */
     {
         ocelot_sync_config_t cfg{};
-        CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.flags = OCELOT_SYNC_FLAG_PUBLIC_SESSION; cfg.head_moments = 12u;
         cfg.key_bytes = 8u;
-        cfg.max_keys = 0u;
+        cfg.max_keys = 0u; cfg.orientation = OCELOT_ORIENT_MOD4; cfg.storage = OCELOT_STORAGE_NONE;
         cfg.max_diff = 512u;
         cfg.mtu_bytes = 256u;
         for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0xA5u ^ i);
@@ -177,14 +198,16 @@ int main() {
         std::vector<uint64_t> rem_k(220u);
         for (uint32_t i = 0u; i < 220u; ++i) rem_k[i] = sync_core_splitmix64(0xCC0000ULL + i);
 
-        size_t ews = 0u, dws = 0u;
-        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        ocelot_sync_config_t cfg_enc = cfg; cfg_enc.storage = static_cast<uint8_t>(OCELOT_STORAGE_NONE); cfg_enc.max_keys = 0u;
+ocelot_sync_plan_t cfg_ep{}, cfg_dp{};
+CHECK(ocelot_sync_plan(&cfg_enc, 1u, &cfg_ep) == OCELOT_OK);
+CHECK(ocelot_sync_plan(&cfg, 1u, &cfg_dp) == OCELOT_OK);
+size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_bytes;
         AlignedBuf ea(ews), da(dws);
         ocelot_sync_encoder_t* enc = nullptr;
         ocelot_sync_decoder_t* dec = nullptr;
-        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_init(&cfg_enc, ea.ptr, ews, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, nullptr, &dec) == OCELOT_OK);
         CHECK(ocelot_sync_encoder_ingest_batch(enc, rem_k.data(), rem_k.size()) == OCELOT_OK);
         CHECK(ocelot_sync_decoder_ingest_local_batch(dec, nullptr, 0u) == OCELOT_OK);
 
@@ -193,7 +216,7 @@ int main() {
             size_t flen = 0u;
             if (ocelot_sync_encoder_emit_frame(enc, frame, sizeof(frame), &flen) != OCELOT_OK) break;
             CHECK(ocelot_sync_decoder_ingest_frame(dec, frame, flen) == OCELOT_OK);
-            const ocelot_status_t st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
+            const ocelot_status_t st = poll_sync_once(dec);
             const SyncDecoder& impl = *reinterpret_cast<const SyncDecoder*>(dec);
             if (impl.active_overlay == 1u) {
                 for (uint32_t t = 0u; t < 2u; ++t) {
@@ -219,9 +242,9 @@ int main() {
      *       `cells[0][3].ev_tok == -1` (sibling stale token scrubbed!), matching generations, and exact 5-key `OCELOT_OK` recovery! */
     {
         ocelot_sync_config_t cfg{};
-        CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.flags = OCELOT_SYNC_FLAG_PUBLIC_SESSION; cfg.head_moments = 12u;
         cfg.key_bytes = 8u;
-        cfg.max_keys = 0u;
+        cfg.max_keys = 0u; cfg.orientation = OCELOT_ORIENT_MOD4; cfg.storage = OCELOT_STORAGE_NONE;
         cfg.max_diff = 64u; /* S > 0 splits emitted, and we feed tiny prefixes or G12-disabled/small MTU=96! */
         cfg.mtu_bytes = 96u;
         for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x5Au ^ i);
@@ -347,21 +370,23 @@ int main() {
         all21.insert(all21.end(), right16.begin(), right16.end());
         cfg.max_diff = 64u;
 
-        size_t ews = 0u, dws = 0u;
-        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        ocelot_sync_config_t cfg_enc = cfg; cfg_enc.storage = static_cast<uint8_t>(OCELOT_STORAGE_NONE); cfg_enc.max_keys = 0u;
+ocelot_sync_plan_t cfg_ep{}, cfg_dp{};
+CHECK(ocelot_sync_plan(&cfg_enc, 1u, &cfg_ep) == OCELOT_OK);
+CHECK(ocelot_sync_plan(&cfg, 1u, &cfg_dp) == OCELOT_OK);
+size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_bytes;
         AlignedBuf ea(ews), da(dws);
         ocelot_sync_encoder_t* enc = nullptr;
         ocelot_sync_decoder_t* dec = nullptr;
-        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_init(&cfg_enc, ea.ptr, ews, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, nullptr, &dec) == OCELOT_OK);
         CHECK(ocelot_sync_encoder_ingest_batch(enc, all21.data(), all21.size()) == OCELOT_OK);
         CHECK(ocelot_sync_decoder_ingest_local_batch(dec, nullptr, 0u) == OCELOT_OK);
 
         /* Ingest all emitted frames into dec1 (step-by-step Plane-1 split/drain audit) and dec2 (public decode)! */
         AlignedBuf da2(dws);
         ocelot_sync_decoder_t* dec2 = nullptr;
-        CHECK(ocelot_sync_decoder_init(&cfg, da2.ptr, dws, &dec2) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da2.ptr, dws, nullptr, &dec2) == OCELOT_OK);
         CHECK(ocelot_sync_decoder_ingest_local_batch(dec2, nullptr, 0u) == OCELOT_OK);
 
         uint8_t frame[256];
@@ -431,20 +456,20 @@ int main() {
         CHECK(saw_inherited_pair && max_rb_seen >= 1u && saw_sibling_scrubbed);
         CHECK(sync_solve_head(impl) && impl.p1.out_count == 21u);
 
-        CHECK(ocelot_sync_decoder_decode(dec2, nullptr, 0u) == OCELOT_OK);
+        CHECK(poll_sync_once(dec2) == OCELOT_OK);
         size_t rn = 0u, ln = 0u;
-        CHECK(ocelot_sync_decoder_diff_counts(dec2, &rn, &ln) == OCELOT_OK && rn == 21u && ln == 0u);
+        CHECK(get_sync_counts(dec2, &rn, &ln) == OCELOT_OK && rn == 21u && ln == 0u);
     }
 
     /* O-3 + O-2 + O-12: Full G12 (d=12) & G24 (d=24) stopping-set recovery, d=17 > max_diff=16 arena-D solve, and {1,3..47} VTC alias protection */
     for (uint32_t g24 = 0u; g24 < 2u; ++g24) {
         ocelot_sync_config_t cfg{};
-        CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.flags = OCELOT_SYNC_FLAG_PUBLIC_SESSION; cfg.head_moments = 12u;
         cfg.key_bytes = 8u;
-        cfg.max_keys  = 32u;
+        cfg.max_keys = 32u; cfg.orientation = OCELOT_ORIENT_MEMBER_INDEX; cfg.storage = OCELOT_STORAGE_OWNED_INDEX;
         cfg.max_diff  = 24u;
         cfg.mtu_bytes = 512u;
-        cfg.flags     = g24 ? OCELOT_SYNC_FLAG_G24 : 0u;
+        cfg.head_moments = g24 ? 24u : 12u;
         for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x71u + i + g24);
 
         OcelotSyncPrpCtx prp{};
@@ -468,14 +493,16 @@ int main() {
             kt->sync_recover_tile(&prp, &u_loc, pv, 2u, 1u, stop_keys.data() + k * 8u, &h0, &h1);
         }
 
-        size_t ews = 0u, dws = 0u;
-        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        ocelot_sync_config_t cfg_enc = cfg; cfg_enc.storage = static_cast<uint8_t>(OCELOT_STORAGE_NONE); cfg_enc.max_keys = 0u;
+ocelot_sync_plan_t cfg_ep{}, cfg_dp{};
+CHECK(ocelot_sync_plan(&cfg_enc, 1u, &cfg_ep) == OCELOT_OK);
+CHECK(ocelot_sync_plan(&cfg, 1u, &cfg_dp) == OCELOT_OK);
+size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_bytes;
         AlignedBuf ea(ews), da(dws);
         ocelot_sync_encoder_t* enc = nullptr;
         ocelot_sync_decoder_t* dec = nullptr;
-        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_init(&cfg_enc, ea.ptr, ews, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, nullptr, &dec) == OCELOT_OK);
         CHECK(ocelot_sync_encoder_ingest_batch(enc, stop_keys.data(), d_stop) == OCELOT_OK);
 
         ocelot_status_t st = OCELOT_NEED_MORE;
@@ -484,19 +511,19 @@ int main() {
             size_t flen = 0u;
             CHECK(ocelot_sync_encoder_emit_frame(enc, fr, sizeof(fr), &flen) == OCELOT_OK);
             CHECK(ocelot_sync_decoder_ingest_frame(dec, fr, flen) == OCELOT_OK);
-            st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
+            st = poll_sync_once(dec);
         }
         CHECK(st == OCELOT_OK);
         size_t rn = 0u, ln = 0u;
-        CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == d_stop && ln == 0u);
+        CHECK(get_sync_counts(dec, &rn, &ln) == OCELOT_OK && rn == d_stop && ln == 0u);
     }
 
     /* O-2: max_diff = 16 with true d = 17 succeeds within provisioned plan.D = 1024 arena */
     {
         ocelot_sync_config_t cfg{};
-        CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.flags = OCELOT_SYNC_FLAG_PUBLIC_SESSION; cfg.head_moments = 12u;
         cfg.key_bytes = 8u;
-        cfg.max_keys  = 0u;
+        cfg.max_keys = 0u; cfg.orientation = OCELOT_ORIENT_MOD4; cfg.storage = OCELOT_STORAGE_NONE;
         cfg.max_diff  = 16u;
         cfg.mtu_bytes = 512u;
         for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x93u + i);
@@ -505,14 +532,16 @@ int main() {
             uint64_t v = sync_core_splitmix64(0x515100ULL + i);
             std::memcpy(k17.data() + i * 8u, &v, 8u);
         }
-        size_t ews = 0u, dws = 0u;
-        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        ocelot_sync_config_t cfg_enc = cfg; cfg_enc.storage = static_cast<uint8_t>(OCELOT_STORAGE_NONE); cfg_enc.max_keys = 0u;
+ocelot_sync_plan_t cfg_ep{}, cfg_dp{};
+CHECK(ocelot_sync_plan(&cfg_enc, 1u, &cfg_ep) == OCELOT_OK);
+CHECK(ocelot_sync_plan(&cfg, 1u, &cfg_dp) == OCELOT_OK);
+size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_bytes;
         AlignedBuf ea(ews), da(dws);
         ocelot_sync_encoder_t* enc = nullptr;
         ocelot_sync_decoder_t* dec = nullptr;
-        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_init(&cfg_enc, ea.ptr, ews, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, nullptr, &dec) == OCELOT_OK);
         CHECK(ocelot_sync_encoder_ingest_batch(enc, k17.data(), 17u) == OCELOT_OK);
         ocelot_status_t st = OCELOT_NEED_MORE;
         uint8_t fr[512];
@@ -520,11 +549,11 @@ int main() {
             size_t flen = 0u;
             CHECK(ocelot_sync_encoder_emit_frame(enc, fr, sizeof(fr), &flen) == OCELOT_OK);
             CHECK(ocelot_sync_decoder_ingest_frame(dec, fr, flen) == OCELOT_OK);
-            st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
+            st = poll_sync_once(dec);
         }
         size_t rn = 0u, ln = 0u;
         CHECK(st == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == 17u && ln == 0u);
+        CHECK(get_sync_counts(dec, &rn, &ln) == OCELOT_OK && rn == 17u && ln == 0u);
     }
 
     /* O-12: End-to-end {1, 3, ..., 47} BCH-12 8-root alias rejection by DualVtc128 + G12 peeling / G24 1-frame solve */
@@ -533,9 +562,9 @@ int main() {
          * 8-root BCH-12 alias alpha * {49, 51, ..., 63}, DualVtc128 rejects the false 8-key commit on Frame 0,
          * and subsequent Plane-1 dyadic splits peel all 24 spread locators to OCELOT_OK under G12. */
         ocelot_sync_config_t cfg{};
-        CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.flags = OCELOT_SYNC_FLAG_PUBLIC_SESSION; cfg.head_moments = 12u;
         cfg.key_bytes = 8u;
-        cfg.max_keys  = 64u;
+        cfg.max_keys = 64u; cfg.orientation = OCELOT_ORIENT_MEMBER_INDEX; cfg.storage = OCELOT_STORAGE_OWNED_INDEX;
         cfg.max_diff  = 64u;
         cfg.mtu_bytes = 512u;
         for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0xB7u + i);
@@ -549,14 +578,16 @@ int main() {
             uint64_t h0 = 0ULL, h1 = 0ULL;
             kt->sync_recover_tile(&prp, &u_loc, pv, 2u, 1u, k24.data() + k * 8u, &h0, &h1);
         }
-        size_t ews = 0u, dws = 0u;
-        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        ocelot_sync_config_t cfg_enc = cfg; cfg_enc.storage = static_cast<uint8_t>(OCELOT_STORAGE_NONE); cfg_enc.max_keys = 0u;
+ocelot_sync_plan_t cfg_ep{}, cfg_dp{};
+CHECK(ocelot_sync_plan(&cfg_enc, 1u, &cfg_ep) == OCELOT_OK);
+CHECK(ocelot_sync_plan(&cfg, 1u, &cfg_dp) == OCELOT_OK);
+size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_bytes;
         AlignedBuf ea(ews), da(dws);
         ocelot_sync_encoder_t* enc = nullptr;
         ocelot_sync_decoder_t* dec = nullptr;
-        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_init(&cfg_enc, ea.ptr, ews, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, nullptr, &dec) == OCELOT_OK);
         CHECK(ocelot_sync_encoder_ingest_batch(enc, k24.data(), 24u) == OCELOT_OK);
         ocelot_status_t st = OCELOT_NEED_MORE;
         uint8_t fr[512];
@@ -564,16 +595,16 @@ int main() {
             size_t flen = 0u;
             CHECK(ocelot_sync_encoder_emit_frame(enc, fr, sizeof(fr), &flen) == OCELOT_OK);
             CHECK(ocelot_sync_decoder_ingest_frame(dec, fr, flen) == OCELOT_OK);
-            st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
+            st = poll_sync_once(dec);
         }
         size_t rn = 0u, ln = 0u;
         CHECK(st == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == 24u && ln == 0u);
+        CHECK(get_sync_counts(dec, &rn, &ln) == OCELOT_OK && rn == 24u && ln == 0u);
 
         /* (b) Unscaled {1, 3, ..., 47} (all 24 keys share top-37 bits == 0 -> single leaf 0):
          * G24 (O-3 full radius 24) solves all 24 keys in 1 frame, while G12 rejects the 8-key alias without false commit. */
         ocelot_sync_config_t cfg_g24 = cfg;
-        cfg_g24.flags = OCELOT_SYNC_FLAG_G24;
+        cfg_g24.head_moments = 24u;
         OcelotSyncPrpCtx prp24{};
         sync_prp_init(prp24, cfg_g24);
         std::vector<uint8_t> k24_raw(24u * 8u, 0u);
@@ -583,14 +614,14 @@ int main() {
             uint64_t h0 = 0ULL, h1 = 0ULL;
             kt->sync_recover_tile(&prp24, &u_loc, pv, 2u, 1u, k24_raw.data() + k * 8u, &h0, &h1);
         }
-        CHECK(ocelot_sync_encoder_init(&cfg_g24, ea.ptr, ews, &enc) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_init(&cfg_g24, da.ptr, dws, &dec) == OCELOT_OK);
+        { ocelot_sync_config_t cfg_g24_enc = cfg_g24; cfg_g24_enc.storage = OCELOT_STORAGE_NONE; cfg_g24_enc.max_keys = 0u; CHECK(ocelot_sync_encoder_init(&cfg_g24_enc, ea.ptr, ews, nullptr, &enc) == OCELOT_OK); }
+        CHECK(ocelot_sync_decoder_init(&cfg_g24, da.ptr, dws, nullptr, &dec) == OCELOT_OK);
         CHECK(ocelot_sync_encoder_ingest_batch(enc, k24_raw.data(), 24u) == OCELOT_OK);
         size_t flen24 = 0u;
         CHECK(ocelot_sync_encoder_emit_frame(enc, fr, sizeof(fr), &flen24) == OCELOT_OK);
         CHECK(ocelot_sync_decoder_ingest_frame(dec, fr, flen24) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_decode(dec, nullptr, 0u) == OCELOT_OK);
-        CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == 24u && ln == 0u);
+        CHECK(poll_sync_once(dec) == OCELOT_OK);
+        CHECK(get_sync_counts(dec, &rn, &ln) == OCELOT_OK && rn == 24u && ln == 0u);
     }
 
     std::puts("PASS: test_sync_haar (forced u48==0 + raw key==0, rollback ev_tok invariant, G1/G2/G3 + terminal G12/G24 peeling through d=2400)");

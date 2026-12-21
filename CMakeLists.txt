@@ -235,6 +235,26 @@ if(OCELOT_BUILD_TESTS)
     endif()
     add_test(NAME test_c99_abi COMMAND test_c99_abi)
 
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpp20_api.cpp")
+        add_executable(test_cpp20_api tests/test_cpp20_api.cpp)
+        target_compile_options(test_cpp20_api PRIVATE ${OCELOT_COMMON_CXX_FLAGS})
+        set(_cpp20_libs "")
+        if(TARGET ocelot_shared)
+            list(APPEND _cpp20_libs ocelot::ocelot_shared)
+        else()
+            list(APPEND _cpp20_libs ocelot::ocelot)
+        endif()
+        if(OCELOT_NEEDS_POSIX_THREADS)
+            find_package(Threads REQUIRED)
+            list(APPEND _cpp20_libs Threads::Threads)
+        endif()
+        target_link_libraries(test_cpp20_api PRIVATE ${_cpp20_libs})
+        if(EMSCRIPTEN)
+            target_link_options(test_cpp20_api PRIVATE -sALLOW_MEMORY_GROWTH=1)
+        endif()
+        add_test(NAME test_cpp20_api COMMAND test_cpp20_api)
+    endif()
+
     foreach(_c_demo IN ITEMS reconcile_demo sync_rateless_demo)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/${_c_demo}.c")
             add_executable(${_c_demo} "examples/${_c_demo}.c")
@@ -401,8 +421,13 @@ install(TARGETS ${OCELOT_INSTALL_TARGETS}
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/ocelot.h"
     DESTINATION "${OCELOT_INSTALL_INCLUDEDIR}"
 )
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/ocelot/ocelot.h"
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/ocelot/ocelot.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/ocelot/ocelot.hpp"
     DESTINATION "${OCELOT_INSTALL_INCLUDEDIR}/ocelot"
+)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/ocelot.hpp"
+    DESTINATION "${OCELOT_INSTALL_INCLUDEDIR}"
 )
 
 configure_file(

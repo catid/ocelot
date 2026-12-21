@@ -1,0 +1,825 @@
+/*
+ * Ocelot (OCELOT_1.0) — Header-Only Zero-Exception C++20 Interface
+ * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Compiles cleanly with `-std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror`
+ * and preserves identical ABI/ODR layouts whether exceptions are enabled or disabled.
+ */
+
+#ifndef OCELOT_HPP
+#define OCELOT_HPP
+
+#include "../ocelot.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <ranges>
+#include <span>
+#include <type_traits>
+#include <utility>
+
+#if defined(_WIN32)
+#  include <malloc.h>
+#elif !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+#  include <pthread.h>
+#endif
+
+namespace ocelot {
+inline namespace v1 {
+
+template <typename T>
+struct Result {
+    T               value{};
+    ocelot_status_t status{OCELOT_INVALID_INPUT};
+
+    constexpr explicit operator bool() const noexcept { return status == OCELOT_OK; }
+    constexpr bool ok() const noexcept { return status == OCELOT_OK; }
+};
+
+struct DiffCounts {
+    size_t remote_count{0};
+    size_t local_count{0};
+};
+
+struct KeysView {
+    std::span<const uint8_t> bytes{};
+    size_t                   count{0};
+    uint32_t                 key_bytes{0};
+
+    constexpr std::span<const uint8_t> key(size_t idx) const noexcept {
+        return bytes.subspan(idx * static_cast<size_t>(key_bytes), key_bytes);
+    }
+};
+
+struct DiffView {
+    KeysView remote_only{};
+    KeysView local_only{};
+};
+
+inline Result<ocelot_stream_plan_t> stream_plan(
+    const ocelot_stream_config_t& cfg,
+    uint32_t max_threads = 1u) noexcept
+{
+    ocelot_stream_plan_t pl{};
+    const ocelot_status_t st = ocelot_stream_plan(&cfg, max_threads, &pl);
+    return {pl, st};
+}
+
+inline Result<ocelot_sync_plan_t> sync_plan(
+    const ocelot_sync_config_t& cfg,
+    uint32_t max_threads = 1u) noexcept
+{
+    ocelot_sync_plan_t pl{};
+    const ocelot_status_t st = ocelot_sync_plan(&cfg, max_threads, &pl);
+    return {pl, st};
+}
+
+namespace detail {
+
+inline void* sys_aligned_alloc(void* /*ctx*/, size_t size, size_t align) noexcept {
+    if (align < OCELOT_WORKSPACE_ALIGNMENT) align = OCELOT_WORKSPACE_ALIGNMENT;
+    if ((align & (align - 1u)) != 0u) return nullptr;
+    const size_t alloc_sz = (size == 0u) ? align : size;
+    if (alloc_sz > SIZE_MAX - align) return nullptr;
+#if defined(_WIN32)
+    void* p = _aligned_malloc(alloc_sz, align);
+    if (p) std::memset(p, 0, alloc_sz);
+    return p;
+#else
+    void* p = nullptr;
+    if (::posix_memalign(&p, align, alloc_sz) != 0 || !p) return nullptr;
+    std::memset(p, 0, alloc_sz);
+    return p;
+#endif
+}
+
+inline void sys_aligned_free(void* /*ctx*/, void* ptr) noexcept {
+    if (!ptr) return;
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+} // namespace detail
+
+inline ocelot_allocator_t system_allocator() noexcept {
+    ocelot_allocator_t a{};
+    a.alloc = &detail::sys_aligned_alloc;
+    a.free  = &detail::sys_aligned_free;
+    a.ctx   = nullptr;
+    return a;
+}
+
+/* Pure 16-byte 64 B-aligned RAII buffer (zero-initialized on allocation/growth). */
+class AlignedBuffer {
+public:
+    constexpr AlignedBuffer() noexcept = default;
+
+    ~AlignedBuffer() noexcept { reset(); }
+
+    AlignedBuffer(const AlignedBuffer&) = delete;
+    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
+
+    AlignedBuffer(AlignedBuffer&& other) noexcept
+        : ptr_(std::exchange(other.ptr_, nullptr)),
+          size_(std::exchange(other.size_, 0u)) {}
+
+    AlignedBuffer& operator=(AlignedBuffer&& other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_  = std::exchange(other.ptr_, nullptr);
+            size_ = std::exchange(other.size_, 0u);
+        }
+        return *this;
+    }
+
+    static Result<AlignedBuffer> allocate(size_t bytes) noexcept {
+        if (bytes == 0u) return {AlignedBuffer{}, OCELOT_OK};
+        void* p = detail::sys_aligned_alloc(nullptr, bytes, OCELOT_WORKSPACE_ALIGNMENT);
+        if (!p) return {AlignedBuffer{}, OCELOT_CAPACITY};
+        return {AlignedBuffer(static_cast<uint8_t*>(p), bytes), OCELOT_OK};
+    }
+
+    void reset() noexcept {
+        if (ptr_) {
+            detail::sys_aligned_free(nullptr, ptr_);
+            ptr_  = nullptr;
+            size_ = 0u;
+        }
+    }
+
+    uint8_t*       data() noexcept { return ptr_; }
+    const uint8_t* data() const noexcept { return ptr_; }
+    size_t         size() const noexcept { return size_; }
+    bool           empty() const noexcept { return size_ == 0u; }
+
+    std::span<uint8_t>       span() noexcept { return {ptr_, size_}; }
+    std::span<const uint8_t> span() const noexcept { return {ptr_, size_}; }
+
+private:
+    constexpr AlignedBuffer(uint8_t* p, size_t n) noexcept : ptr_(p), size_(n) {}
+
+    uint8_t* ptr_{nullptr};
+    size_t   size_{0u};
+};
+static_assert(sizeof(AlignedBuffer) == 2u * sizeof(void*), "AlignedBuffer must remain 2 words");
+
+/* Zero-exception synchronous worker pool (`OCELOT_CAPACITY` on partial OS thread spawn failure). */
+class ThreadPool {
+public:
+    constexpr ThreadPool() noexcept = default;
+    ~ThreadPool() noexcept { reset(); }
+
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+
+    ThreadPool(ThreadPool&& other) noexcept
+        : state_(std::exchange(other.state_, nullptr)) {}
+
+    ThreadPool& operator=(ThreadPool&& other) noexcept {
+        if (this != &other) {
+            reset();
+            state_ = std::exchange(other.state_, nullptr);
+        }
+        return *this;
+    }
+
+    static Result<ThreadPool> create(uint32_t num_threads) noexcept {
+        if (num_threads == 0u || num_threads > OCELOT_SYNC_MAX_THREADS) {
+            return {ThreadPool{}, OCELOT_INVALID_INPUT};
+        }
+        if (num_threads == 1u) {
+            return {ThreadPool{}, OCELOT_OK};
+        }
+#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+        State* st = static_cast<State*>(detail::sys_aligned_alloc(nullptr, sizeof(State), 64u));
+        if (!st) return {ThreadPool{}, OCELOT_CAPACITY};
+        new (st) State();
+        st->num_threads = num_threads;
+
+        if (::pthread_mutex_init(&st->mu, nullptr) != 0) {
+            detail::sys_aligned_free(nullptr, st);
+            return {ThreadPool{}, OCELOT_CAPACITY};
+        }
+        if (::pthread_cond_init(&st->cv_done, nullptr) != 0) {
+            ::pthread_mutex_destroy(&st->mu);
+            detail::sys_aligned_free(nullptr, st);
+            return {ThreadPool{}, OCELOT_CAPACITY};
+        }
+        uint32_t cv_inited = 0u;
+        for (; cv_inited < num_threads - 1u; ++cv_inited) {
+            if (::pthread_cond_init(&st->cv_worker[cv_inited], nullptr) != 0) break;
+        }
+        if (cv_inited < num_threads - 1u) {
+            for (uint32_t j = 0u; j < cv_inited; ++j) ::pthread_cond_destroy(&st->cv_worker[j]);
+            ::pthread_cond_destroy(&st->cv_done);
+            ::pthread_mutex_destroy(&st->mu);
+            detail::sys_aligned_free(nullptr, st);
+            return {ThreadPool{}, OCELOT_CAPACITY};
+        }
+
+        uint32_t spawned = 0u;
+        for (; spawned < num_threads - 1u; ++spawned) {
+            st->args[spawned] = {st, spawned + 1u};
+            if (::pthread_create(&st->threads[spawned], nullptr, &State::worker_main, &st->args[spawned]) != 0) {
+                break;
+            }
+        }
+        if (spawned < num_threads - 1u) {
+            ::pthread_mutex_lock(&st->mu);
+            st->stop = true;
+            for (uint32_t j = 0u; j < spawned; ++j) ::pthread_cond_signal(&st->cv_worker[j]);
+            ::pthread_mutex_unlock(&st->mu);
+            for (uint32_t j = 0u; j < spawned; ++j) ::pthread_join(st->threads[j], nullptr);
+            for (uint32_t j = 0u; j < num_threads - 1u; ++j) ::pthread_cond_destroy(&st->cv_worker[j]);
+            ::pthread_cond_destroy(&st->cv_done);
+            ::pthread_mutex_destroy(&st->mu);
+            detail::sys_aligned_free(nullptr, st);
+            return {ThreadPool{}, OCELOT_CAPACITY};
+        }
+        return {ThreadPool(st), OCELOT_OK};
+#else
+        return {ThreadPool{}, OCELOT_CAPACITY};
+#endif
+    }
+
+    void reset() noexcept {
+#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+        if (!state_) return;
+        State* st = state_;
+        state_ = nullptr;
+        ::pthread_mutex_lock(&st->mu);
+        st->stop = true;
+        for (uint32_t j = 0u; j < st->num_threads - 1u; ++j) {
+            ::pthread_cond_signal(&st->cv_worker[j]);
+        }
+        ::pthread_mutex_unlock(&st->mu);
+        for (uint32_t j = 0u; j < st->num_threads - 1u; ++j) {
+            ::pthread_join(st->threads[j], nullptr);
+            ::pthread_cond_destroy(&st->cv_worker[j]);
+        }
+        ::pthread_cond_destroy(&st->cv_done);
+        ::pthread_mutex_destroy(&st->mu);
+        detail::sys_aligned_free(nullptr, st);
+#else
+        state_ = nullptr;
+#endif
+    }
+
+    uint32_t max_threads() const noexcept {
+#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+        return state_ ? state_->num_threads : 1u;
+#else
+        return 1u;
+#endif
+    }
+
+    ocelot_exec_t bind(AlignedBuffer& scratch, uint32_t active_threads = 0u) noexcept {
+        ocelot_exec_t ex{};
+        const uint32_t cap = max_threads();
+        const uint32_t nt  = (active_threads == 0u) ? cap : active_threads;
+        ex.num_threads   = (nt <= 1u) ? 1u : nt;
+        ex.thread_fn     = (ex.num_threads > 1u && state_) ? &ThreadPool::c_trampoline : nullptr;
+        ex.pool_ctx      = state_;
+        ex.scratch       = scratch.data();
+        ex.scratch_bytes = scratch.size();
+        return ex;
+    }
+
+private:
+#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+    struct State {
+        struct WorkerArg {
+            State*   self;
+            uint32_t slot; /* 1 .. num_threads - 1 */
+        };
+        pthread_mutex_t  mu{};
+        pthread_cond_t   cv_done{};
+        pthread_cond_t   cv_worker[OCELOT_SYNC_MAX_THREADS - 1u]{};
+        pthread_t        threads[OCELOT_SYNC_MAX_THREADS - 1u]{};
+        WorkerArg        args[OCELOT_SYNC_MAX_THREADS - 1u]{};
+        uint64_t         gen[OCELOT_SYNC_MAX_THREADS - 1u]{};
+        ocelot_task_fn_t task_fn{nullptr};
+        void*            task_ctx{nullptr};
+        uint32_t         num_threads{1u};
+        uint32_t         active_nt{1u};
+        uint32_t         helper_span{0u};
+        uint32_t         remaining{0u};
+        bool             stop{false};
+
+        static void* worker_main(void* raw) noexcept {
+            WorkerArg* wa = static_cast<WorkerArg*>(raw);
+            State* self = wa->self;
+            const uint32_t slot = wa->slot;
+            const uint32_t idx  = slot - 1u;
+            uint64_t seen = 0ULL;
+
+            ::pthread_mutex_lock(&self->mu);
+            for (;;) {
+                while (!self->stop && self->gen[idx] == seen) {
+                    ::pthread_cond_wait(&self->cv_worker[idx], &self->mu);
+                }
+                if (self->stop) {
+                    ::pthread_mutex_unlock(&self->mu);
+                    return nullptr;
+                }
+                seen = self->gen[idx];
+                const ocelot_task_fn_t fn = self->task_fn;
+                void* const ctx           = self->task_ctx;
+                const uint32_t tot        = self->active_nt;
+                const uint32_t stride     = self->num_threads;
+                ::pthread_mutex_unlock(&self->mu);
+
+                for (uint32_t id = slot; id < tot; id += stride) {
+                    fn(ctx, id, tot);
+                }
+
+                ::pthread_mutex_lock(&self->mu);
+                if (--self->remaining == 0u) {
+                    ::pthread_cond_signal(&self->cv_done);
+                }
+            }
+        }
+    };
+
+    explicit constexpr ThreadPool(State* s) noexcept : state_(s) {}
+
+    static void c_trampoline(void* pool_ctx, uint32_t nt, ocelot_task_fn_t fn, void* tctx) noexcept {
+        if (nt <= 1u || !pool_ctx) {
+            for (uint32_t i = 0u; i < nt; ++i) fn(tctx, i, nt);
+            return;
+        }
+        State* self = static_cast<State*>(pool_ctx);
+        const uint32_t helpers = ((nt - 1u) < (self->num_threads - 1u))
+                                     ? (nt - 1u)
+                                     : (self->num_threads - 1u);
+        ::pthread_mutex_lock(&self->mu);
+        self->task_fn     = fn;
+        self->task_ctx    = tctx;
+        self->active_nt   = nt;
+        self->helper_span = helpers;
+        self->remaining   = helpers;
+        for (uint32_t j = 0u; j < helpers; ++j) {
+            ++self->gen[j];
+            ::pthread_cond_signal(&self->cv_worker[j]);
+        }
+        ::pthread_mutex_unlock(&self->mu);
+
+        for (uint32_t id = 0u; id < nt; id += self->num_threads) {
+            fn(tctx, id, nt);
+        }
+
+        ::pthread_mutex_lock(&self->mu);
+        while (self->remaining != 0u) {
+            ::pthread_cond_wait(&self->cv_done, &self->mu);
+        }
+        ::pthread_mutex_unlock(&self->mu);
+    }
+
+    State* state_{nullptr};
+#else
+    void* state_{nullptr};
+#endif
+};
+
+class StreamEncoder {
+public:
+    constexpr StreamEncoder() noexcept = default;
+    ~StreamEncoder() noexcept { reset_handle(); }
+
+    StreamEncoder(const StreamEncoder&) = delete;
+    StreamEncoder& operator=(const StreamEncoder&) = delete;
+
+    StreamEncoder(StreamEncoder&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)),
+          owned_(std::exchange(other.owned_, false)) {}
+
+    StreamEncoder& operator=(StreamEncoder&& other) noexcept {
+        if (this != &other) {
+            reset_handle();
+            handle_ = std::exchange(other.handle_, nullptr);
+            owned_  = std::exchange(other.owned_, false);
+        }
+        return *this;
+    }
+
+    static Result<StreamEncoder> create(
+        const ocelot_stream_config_t& cfg,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        const ocelot_allocator_t alloc = system_allocator();
+        ocelot_stream_encoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_stream_encoder_create(&cfg, &alloc, exec, &h);
+        return {StreamEncoder(h, st == OCELOT_OK && h != nullptr), st};
+    }
+
+    static Result<StreamEncoder> init_in_arena(
+        const ocelot_stream_config_t& cfg,
+        std::span<uint8_t> arena,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        ocelot_stream_encoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_stream_encoder_init(&cfg, arena.data(), arena.size(), exec, &h);
+        return {StreamEncoder(h, false), st};
+    }
+
+    ocelot_status_t reset(
+        const ocelot_stream_config_t* cfg = nullptr,
+        const ocelot_exec_t* exec = nullptr,
+        bool keep_keys = false) noexcept
+    {
+        return ocelot_stream_encoder_reset(handle_, cfg, exec, keep_keys ? 1u : 0u);
+    }
+
+    ocelot_status_t ingest_batch(const void* keys, size_t count) noexcept {
+        return ocelot_stream_encoder_ingest_batch(handle_, keys, count);
+    }
+
+    ocelot_status_t add_key(const void* key) noexcept {
+        return ocelot_stream_encoder_add_key(handle_, key);
+    }
+
+    ocelot_status_t remove_key(const void* key) noexcept {
+        return ocelot_stream_encoder_remove_key(handle_, key);
+    }
+
+    ocelot_status_t merge_partial(const StreamEncoder& src) noexcept {
+        return ocelot_stream_encoder_merge_partial(handle_, src.handle_);
+    }
+
+    Result<size_t> emit_cells(uint32_t cell_start, uint32_t cell_count, std::span<uint8_t> dst) noexcept {
+        size_t written = 0u;
+        const ocelot_status_t st = ocelot_stream_encoder_emit_cells(
+            handle_, cell_start, cell_count, dst.data(), dst.size(), &written);
+        return {written, st};
+    }
+
+    ocelot_stream_encoder_t*       raw() noexcept { return handle_; }
+    const ocelot_stream_encoder_t* raw() const noexcept { return handle_; }
+
+private:
+    explicit constexpr StreamEncoder(ocelot_stream_encoder_t* h, bool owned) noexcept
+        : handle_(h), owned_(owned) {}
+    void reset_handle() noexcept {
+        if (handle_ && owned_) {
+            ocelot_stream_encoder_destroy(handle_);
+        }
+        handle_ = nullptr;
+        owned_  = false;
+    }
+    ocelot_stream_encoder_t* handle_{nullptr};
+    bool                     owned_{false};
+};
+
+class StreamDecoder {
+public:
+    constexpr StreamDecoder() noexcept = default;
+    ~StreamDecoder() noexcept { reset_handle(); }
+
+    StreamDecoder(const StreamDecoder&) = delete;
+    StreamDecoder& operator=(const StreamDecoder&) = delete;
+
+    StreamDecoder(StreamDecoder&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)),
+          owned_(std::exchange(other.owned_, false)) {}
+
+    StreamDecoder& operator=(StreamDecoder&& other) noexcept {
+        if (this != &other) {
+            reset_handle();
+            handle_ = std::exchange(other.handle_, nullptr);
+            owned_  = std::exchange(other.owned_, false);
+        }
+        return *this;
+    }
+
+    static Result<StreamDecoder> create(
+        const ocelot_stream_config_t& cfg,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        const ocelot_allocator_t alloc = system_allocator();
+        ocelot_stream_decoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_stream_decoder_create(&cfg, &alloc, exec, &h);
+        return {StreamDecoder(h, st == OCELOT_OK && h != nullptr), st};
+    }
+
+    static Result<StreamDecoder> init_in_arena(
+        const ocelot_stream_config_t& cfg,
+        std::span<uint8_t> arena,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        ocelot_stream_decoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_stream_decoder_init(&cfg, arena.data(), arena.size(), exec, &h);
+        return {StreamDecoder(h, false), st};
+    }
+
+    ocelot_status_t reset(
+        const ocelot_stream_config_t* cfg = nullptr,
+        const ocelot_exec_t* exec = nullptr,
+        bool keep_keys = false) noexcept
+    {
+        return ocelot_stream_decoder_reset(handle_, cfg, exec, keep_keys ? 1u : 0u);
+    }
+
+    ocelot_status_t ingest_local_batch(const void* keys, size_t count) noexcept {
+        return ocelot_stream_decoder_ingest_local_batch(handle_, keys, count);
+    }
+
+    ocelot_status_t ingest_frame(std::span<const uint8_t> frame) noexcept {
+        return ocelot_stream_decoder_ingest_frame(handle_, frame.data(), frame.size());
+    }
+
+    uint32_t has_anchor() const noexcept {
+        return ocelot_stream_decoder_has_anchor(handle_);
+    }
+
+    uint32_t contiguous_prefix_cells() const noexcept {
+        return ocelot_stream_decoder_contiguous_prefix_cells(handle_);
+    }
+
+    Result<ocelot_progress_t> poll(uint32_t work_budget = UINT32_MAX, bool force_attempt = false) noexcept {
+        ocelot_progress_t prog{};
+        const ocelot_status_t st = ocelot_stream_decoder_poll(
+            handle_, work_budget, force_attempt ? 1u : 0u, &prog);
+        return {prog, st};
+    }
+
+    Result<DiffView> diff_view() const noexcept {
+        ocelot_diff_view_t raw_v{};
+        const ocelot_status_t st = ocelot_stream_decoder_diff_view(handle_, &raw_v);
+        if (st != OCELOT_OK) return {DiffView{}, st};
+        DiffView out{};
+        out.remote_only = {
+            std::span<const uint8_t>(static_cast<const uint8_t*>(raw_v.remote_only.data),
+                                     raw_v.remote_only.count * raw_v.remote_only.key_bytes),
+            raw_v.remote_only.count,
+            raw_v.remote_only.key_bytes};
+        out.local_only = {
+            std::span<const uint8_t>(static_cast<const uint8_t*>(raw_v.local_only.data),
+                                     raw_v.local_only.count * raw_v.local_only.key_bytes),
+            raw_v.local_only.count,
+            raw_v.local_only.key_bytes};
+        return {out, OCELOT_OK};
+    }
+
+    Result<DiffCounts> extract_diff(
+        void* remote_only, size_t remote_cap,
+        void* local_only, size_t local_cap) const noexcept
+    {
+        DiffCounts cnt{};
+        const ocelot_status_t st = ocelot_stream_decoder_extract_diff(
+            handle_, remote_only, remote_cap, local_only, local_cap, &cnt.remote_count, &cnt.local_count);
+        return {cnt, st};
+    }
+
+    ocelot_stream_decoder_t*       raw() noexcept { return handle_; }
+    const ocelot_stream_decoder_t* raw() const noexcept { return handle_; }
+
+private:
+    explicit constexpr StreamDecoder(ocelot_stream_decoder_t* h, bool owned) noexcept
+        : handle_(h), owned_(owned) {}
+    void reset_handle() noexcept {
+        if (handle_ && owned_) {
+            ocelot_stream_decoder_destroy(handle_);
+        }
+        handle_ = nullptr;
+        owned_  = false;
+    }
+    ocelot_stream_decoder_t* handle_{nullptr};
+    bool                     owned_{false};
+};
+
+class SyncEncoder {
+public:
+    constexpr SyncEncoder() noexcept = default;
+    ~SyncEncoder() noexcept { reset_handle(); }
+
+    SyncEncoder(const SyncEncoder&) = delete;
+    SyncEncoder& operator=(const SyncEncoder&) = delete;
+
+    SyncEncoder(SyncEncoder&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)),
+          owned_(std::exchange(other.owned_, false)) {}
+
+    SyncEncoder& operator=(SyncEncoder&& other) noexcept {
+        if (this != &other) {
+            reset_handle();
+            handle_ = std::exchange(other.handle_, nullptr);
+            owned_  = std::exchange(other.owned_, false);
+        }
+        return *this;
+    }
+
+    static Result<SyncEncoder> create(
+        const ocelot_sync_config_t& cfg,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        const ocelot_allocator_t alloc = system_allocator();
+        ocelot_sync_encoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_sync_encoder_create(&cfg, &alloc, exec, &h);
+        return {SyncEncoder(h, st == OCELOT_OK && h != nullptr), st};
+    }
+
+    static Result<SyncEncoder> init_in_arena(
+        const ocelot_sync_config_t& cfg,
+        std::span<uint8_t> workspace,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        ocelot_sync_encoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_sync_encoder_init(
+            &cfg, workspace.data(), workspace.size(), exec, &h);
+        return {SyncEncoder(h, false), st};
+    }
+
+    ocelot_status_t reset(const ocelot_sync_config_t& cfg, const ocelot_exec_t* exec = nullptr) noexcept {
+        return ocelot_sync_encoder_reset(handle_, &cfg, exec);
+    }
+
+    ocelot_status_t ingest_batch(const void* keys, size_t count) noexcept {
+        return ocelot_sync_encoder_ingest_batch(handle_, keys, count);
+    }
+
+    ocelot_status_t merge_partial(const SyncEncoder& src) noexcept {
+        return ocelot_sync_encoder_merge_partial(handle_, src.handle_);
+    }
+
+    Result<size_t> emit_frame(std::span<uint8_t> dst) noexcept {
+        size_t written = 0u;
+        const ocelot_status_t st = ocelot_sync_encoder_emit_frame(
+            handle_, dst.data(), dst.size(), &written);
+        return {written, st};
+    }
+
+    ocelot_sync_encoder_t*       raw() noexcept { return handle_; }
+    const ocelot_sync_encoder_t* raw() const noexcept { return handle_; }
+
+private:
+    explicit constexpr SyncEncoder(ocelot_sync_encoder_t* h, bool owned) noexcept
+        : handle_(h), owned_(owned) {}
+    void reset_handle() noexcept {
+        if (handle_ && owned_) {
+            ocelot_sync_encoder_destroy(handle_);
+        }
+        handle_ = nullptr;
+        owned_  = false;
+    }
+    ocelot_sync_encoder_t* handle_{nullptr};
+    bool                   owned_{false};
+};
+
+class SyncDecoder {
+public:
+    constexpr SyncDecoder() noexcept = default;
+    ~SyncDecoder() noexcept { reset_handle(); }
+
+    SyncDecoder(const SyncDecoder&) = delete;
+    SyncDecoder& operator=(const SyncDecoder&) = delete;
+
+    SyncDecoder(SyncDecoder&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)),
+          key_bytes_(std::exchange(other.key_bytes_, 8u)),
+          owned_(std::exchange(other.owned_, false)) {}
+
+    SyncDecoder& operator=(SyncDecoder&& other) noexcept {
+        if (this != &other) {
+            reset_handle();
+            handle_    = std::exchange(other.handle_, nullptr);
+            key_bytes_ = std::exchange(other.key_bytes_, 8u);
+            owned_     = std::exchange(other.owned_, false);
+        }
+        return *this;
+    }
+
+    static Result<SyncDecoder> create(
+        const ocelot_sync_config_t& cfg,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        const ocelot_allocator_t alloc = system_allocator();
+        ocelot_sync_decoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_sync_decoder_create(&cfg, &alloc, exec, &h);
+        const uint32_t kb = (cfg.key_bytes == 0u) ? 8u : cfg.key_bytes;
+        return {SyncDecoder(h, kb, st == OCELOT_OK && h != nullptr), st};
+    }
+
+    static Result<SyncDecoder> init_in_arena(
+        const ocelot_sync_config_t& cfg,
+        std::span<uint8_t> workspace,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        ocelot_sync_decoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_sync_decoder_init(
+            &cfg, workspace.data(), workspace.size(), exec, &h);
+        const uint32_t kb = (cfg.key_bytes == 0u) ? 8u : cfg.key_bytes;
+        return {SyncDecoder(h, kb, false), st};
+    }
+
+    ocelot_status_t reset(const ocelot_sync_config_t& cfg, const ocelot_exec_t* exec = nullptr) noexcept {
+        const ocelot_status_t st = ocelot_sync_decoder_reset(handle_, &cfg, exec);
+        if (st == OCELOT_OK) {
+            key_bytes_ = (cfg.key_bytes == 0u) ? 8u : cfg.key_bytes;
+        }
+        return st;
+    }
+
+    ocelot_status_t ingest_local_batch(const void* keys, size_t count) noexcept {
+        return ocelot_sync_decoder_ingest_local_batch(handle_, keys, count);
+    }
+
+    /*
+     * Bind an immutable borrowed range of sorted keys (rejects temporary non-borrowed rvalue containers).
+     * Accepts either fixed-width key elements (`sizeof(V) == key_bytes`) or a flattened byte span
+     * (`sizeof(V) == 1` with `size % key_bytes == 0`).
+     */
+    template <std::ranges::contiguous_range R>
+        requires (std::ranges::borrowed_range<R> &&
+                  std::is_trivially_copyable_v<std::ranges::range_value_t<R>>)
+    ocelot_status_t set_sorted_local(R&& sorted_keys) noexcept {
+        using V = std::remove_cv_t<std::ranges::range_value_t<R>>;
+        if (!handle_ || key_bytes_ == 0u) return OCELOT_INVALID_INPUT;
+        const size_t elem_count = std::ranges::size(sorted_keys);
+        if constexpr (sizeof(V) == 1u) {
+            if ((elem_count % static_cast<size_t>(key_bytes_)) != 0u) return OCELOT_INVALID_SIZE;
+            const size_t key_cnt = elem_count / static_cast<size_t>(key_bytes_);
+            return ocelot_sync_decoder_set_sorted_local(
+                handle_, (key_cnt > 0u) ? std::ranges::data(sorted_keys) : nullptr, key_cnt);
+        } else {
+            if (sizeof(V) != static_cast<size_t>(key_bytes_)) return OCELOT_INVALID_SIZE;
+            return ocelot_sync_decoder_set_sorted_local(
+                handle_, (elem_count > 0u) ? std::ranges::data(sorted_keys) : nullptr, elem_count);
+        }
+    }
+
+    template <std::ranges::contiguous_range R>
+        requires (!std::ranges::borrowed_range<R>)
+    ocelot_status_t set_sorted_local(R&&) = delete;
+
+    ocelot_status_t set_sorted_local_raw(const void* sorted_keys, size_t count) noexcept {
+        return ocelot_sync_decoder_set_sorted_local(handle_, sorted_keys, count);
+    }
+
+    ocelot_status_t ingest_frame(std::span<const uint8_t> frame) noexcept {
+        return ocelot_sync_decoder_ingest_frame(handle_, frame.data(), frame.size());
+    }
+
+    Result<ocelot_progress_t> poll() noexcept {
+        ocelot_progress_t prog{};
+        const ocelot_status_t st = ocelot_sync_decoder_poll(handle_, &prog);
+        return {prog, st};
+    }
+
+    Result<DiffView> diff_view() const noexcept {
+        ocelot_diff_view_t raw_v{};
+        const ocelot_status_t st = ocelot_sync_decoder_diff_view(handle_, &raw_v);
+        if (st != OCELOT_OK) return {DiffView{}, st};
+        DiffView out{};
+        out.remote_only = {
+            std::span<const uint8_t>(static_cast<const uint8_t*>(raw_v.remote_only.data),
+                                     raw_v.remote_only.count * raw_v.remote_only.key_bytes),
+            raw_v.remote_only.count,
+            raw_v.remote_only.key_bytes};
+        out.local_only = {
+            std::span<const uint8_t>(static_cast<const uint8_t*>(raw_v.local_only.data),
+                                     raw_v.local_only.count * raw_v.local_only.key_bytes),
+            raw_v.local_only.count,
+            raw_v.local_only.key_bytes};
+        return {out, OCELOT_OK};
+    }
+
+    Result<DiffCounts> extract_diff(
+        void* remote_only, size_t remote_cap,
+        void* local_only, size_t local_cap) const noexcept
+    {
+        DiffCounts cnt{};
+        const ocelot_status_t st = ocelot_sync_decoder_extract_diff(
+            handle_, remote_only, remote_cap, local_only, local_cap, &cnt.remote_count, &cnt.local_count);
+        return {cnt, st};
+    }
+
+    ocelot_sync_decoder_t*       raw() noexcept { return handle_; }
+    const ocelot_sync_decoder_t* raw() const noexcept { return handle_; }
+
+private:
+    explicit constexpr SyncDecoder(ocelot_sync_decoder_t* h, uint32_t kb, bool owned) noexcept
+        : handle_(h), key_bytes_(kb), owned_(owned) {}
+    void reset_handle() noexcept {
+        if (handle_ && owned_) {
+            ocelot_sync_decoder_destroy(handle_);
+        }
+        handle_    = nullptr;
+        key_bytes_ = 8u;
+        owned_     = false;
+    }
+    ocelot_sync_decoder_t* handle_{nullptr};
+    uint32_t               key_bytes_{8u};
+    bool                   owned_{false};
+};
+
+} // namespace v1
+} // namespace ocelot
+
+#endif /* OCELOT_HPP */

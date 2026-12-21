@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Strict Per-TU 7-ISA Isolation, Pure-Binary GFNI, ARM64 NEON/PMULL, WASM SIMD128,
-.su Stack Ceiling, -fno-lto, Hooks-OFF, Linked-ELF & Frozen 61-Symbol OCELOT_1.0 ABI Auditor."""
+.su Stack Ceiling, -fno-lto, Hooks-OFF, Linked-ELF & Frozen 50-Symbol OCELOT_1.0 ABI Auditor."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 # ============================================================================
-# 1. Unified 61-Symbol OCELOT_1.0 C99 ABI Manifest
+# 1. Unified 50-Symbol OCELOT_1.0 C99 ABI Manifest
 # ============================================================================
 
 EXPECTED_ELF_VERSION_NODE = "OCELOT_1.0"
@@ -30,61 +30,50 @@ FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = frozenset({
     "ocelot_api_version",
     "ocelot_status_string",
     "ocelot_stream_burst_interleave32_frame",
-    "ocelot_stream_config_init",
     "ocelot_stream_decoder_contiguous_prefix_cells",
-    "ocelot_stream_decoder_diff_counts",
+    "ocelot_stream_decoder_create",
+    "ocelot_stream_decoder_destroy",
+    "ocelot_stream_decoder_diff_view",
     "ocelot_stream_decoder_extract_diff",
     "ocelot_stream_decoder_has_anchor",
+    "ocelot_stream_decoder_ingest_frame",
     "ocelot_stream_decoder_ingest_local_batch",
-    "ocelot_stream_decoder_ingest_local_batch_mt",
-    "ocelot_stream_decoder_ingest_remote_frame",
     "ocelot_stream_decoder_init",
-    "ocelot_stream_decoder_mt_scratch_bytes",
+    "ocelot_stream_decoder_poll",
     "ocelot_stream_decoder_reset",
-    "ocelot_stream_decoder_set_peel_gate",
-    "ocelot_stream_decoder_step_peel",
-    "ocelot_stream_decoder_step_peel_gated",
-    "ocelot_stream_decoder_try_packet0",
-    "ocelot_stream_decoder_try_s3_escape",
-    "ocelot_stream_decoder_workspace_bytes",
     "ocelot_stream_encoder_add_key",
+    "ocelot_stream_encoder_create",
+    "ocelot_stream_encoder_destroy",
     "ocelot_stream_encoder_emit_cells",
-    "ocelot_stream_encoder_emit_packet0",
     "ocelot_stream_encoder_ingest_batch",
-    "ocelot_stream_encoder_ingest_batch_mt",
     "ocelot_stream_encoder_init",
     "ocelot_stream_encoder_merge_partial",
-    "ocelot_stream_encoder_mt_scratch_bytes",
     "ocelot_stream_encoder_remove_key",
     "ocelot_stream_encoder_reset",
-    "ocelot_stream_encoder_workspace_bytes",
-    "ocelot_stream_frame_bytes_bound",
-    "ocelot_stream_pinsketch_workspace_bytes",
-    "ocelot_stream_recommended_max_diff",
+    "ocelot_stream_estimated_wire_crossover",
+    "ocelot_stream_frame_bytes",
+    "ocelot_stream_plan",
     "ocelot_stream_schedule_tx_frame",
     "ocelot_stream_wire_header_decode",
     "ocelot_stream_wire_header_encode",
-    "ocelot_sync_config_init",
-    "ocelot_sync_decoder_decode",
-    "ocelot_sync_decoder_decode_mt",
-    "ocelot_sync_decoder_diff_counts",
+    "ocelot_sync_decoder_create",
+    "ocelot_sync_decoder_destroy",
+    "ocelot_sync_decoder_diff_view",
     "ocelot_sync_decoder_extract_diff",
     "ocelot_sync_decoder_ingest_frame",
     "ocelot_sync_decoder_ingest_local_batch",
-    "ocelot_sync_decoder_ingest_local_batch_mt",
     "ocelot_sync_decoder_init",
-    "ocelot_sync_decoder_mt_scratch_bytes",
+    "ocelot_sync_decoder_poll",
     "ocelot_sync_decoder_reset",
-    "ocelot_sync_decoder_workspace_bytes",
+    "ocelot_sync_decoder_set_sorted_local",
+    "ocelot_sync_encoder_create",
+    "ocelot_sync_encoder_destroy",
     "ocelot_sync_encoder_emit_frame",
     "ocelot_sync_encoder_ingest_batch",
-    "ocelot_sync_encoder_ingest_batch_mt",
     "ocelot_sync_encoder_init",
     "ocelot_sync_encoder_merge_partial",
-    "ocelot_sync_encoder_mt_scratch_bytes",
     "ocelot_sync_encoder_reset",
-    "ocelot_sync_encoder_workspace_bytes",
-    "ocelot_sync_frame_bytes_bound",
+    "ocelot_sync_plan",
     "ocelot_sync_wire_header_decode",
     "ocelot_workspace_alignment",
 })
@@ -94,7 +83,7 @@ EXPECTED_SYMBOL_VERSIONS: Dict[str, str] = {
     s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_1_0_EXPORTS
 }
 
-if len(FROZEN_OCELOT_1_0_EXPORTS) != 61 or len(FROZEN_ALL_OCELOT_EXPORTS) != 61:
+if len(FROZEN_OCELOT_1_0_EXPORTS) != 50 or len(FROZEN_ALL_OCELOT_EXPORTS) != 50:
     raise RuntimeError(f"Corrupted FROZEN_OCELOT_1_0_EXPORTS count: {len(FROZEN_OCELOT_1_0_EXPORTS)}")
 
 # ============================================================================
@@ -3199,7 +3188,7 @@ def audit_hooks_off_symbols(artifacts: Iterable[Path]) -> Tuple[int, List[str]]:
 
 
 # ============================================================================
-# 6. Unified 61-Symbol OCELOT_1.0 Shared-Library & Header/Map ABI Verification
+# 6. Unified 50-Symbol OCELOT_1.0 Shared-Library & Header/Map ABI Verification
 # ============================================================================
 
 def _strip_version_map_comments(text: str) -> str:
@@ -3484,7 +3473,7 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     if by_ver.get(EXPECTED_ELF_VERSION_NODE) != FROZEN_OCELOT_1_0_EXPORTS:
         got1 = by_ver.get(EXPECTED_ELF_VERSION_NODE, set())
         errors.append(
-            f"{map_path}: OCELOT_1.0 manifest drift vs frozen 61-symbol ABI! "
+            f"{map_path}: OCELOT_1.0 manifest drift vs frozen 50-symbol ABI! "
             f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - got1)}, "
             f"extra={sorted(got1 - FROZEN_OCELOT_1_0_EXPORTS)}"
         )
@@ -3492,7 +3481,7 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     hdr_syms = parse_header_c_exports(hdr_path)
     if hdr_syms != FROZEN_ALL_OCELOT_EXPORTS:
         errors.append(
-            f"{hdr_path}: header drift vs frozen 61-symbol (61 OCELOT_1.0) ABI! "
+            f"{hdr_path}: header drift vs frozen 50-symbol (50 OCELOT_1.0) ABI! "
             f"missing={sorted(FROZEN_ALL_OCELOT_EXPORTS - hdr_syms)}, "
             f"extra={sorted(hdr_syms - FROZEN_ALL_OCELOT_EXPORTS)}"
         )
@@ -3665,7 +3654,7 @@ def _parse_version_map_manifest(map_path: Path) -> Tuple[Dict[str, str], List[st
 
 
 def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
-    """Enforce exact normalized 61-symbol OCELOT_1.0 import set
+    """Enforce exact normalized 50-symbol OCELOT_1.0 import set
     and linked ELF symbol versions on test_c99_abi."""
     errs: List[str] = []
     map_manifest, map_errs = _parse_version_map_manifest(source_dir / "cmake" / "ocelot.map")
@@ -4652,7 +4641,7 @@ def run_selftest() -> None:
     expect(bool(parse_su_text("dyn_unb.su", "src/a.cpp:10:1:void f()\t128\tdynamic,unbounded\n", 12288)), "dynamic,unbounded .su not caught")
     expect(bool(parse_su_text("empty.su", "   \n\n", 12288)), "empty .su not caught")
 
-    # 6. Unified 61-export @@OCELOT_1.0 ELF readelf + Mach-O + ocelot.map fixtures
+    # 6. Unified 50-export @@OCELOT_1.0 ELF readelf + Mach-O + ocelot.map fixtures
     sorted_59 = sorted(FROZEN_ALL_OCELOT_EXPORTS)
     dynsym_lines = ["   0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND "]
     versym_entries = ["0 (*local*)"]
@@ -4672,7 +4661,7 @@ def run_selftest() -> None:
     ])
     got, non_oc, bad_u, ok_vd, v_errs = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(ver_lines))
     expect(got == FROZEN_ALL_OCELOT_EXPORTS and not non_oc and not bad_u and ok_vd and not v_errs,
-           f"valid 61-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
+           f"valid 50-export ELF fixture failed: non_oc={non_oc}, bad_u={bad_u}, ok_vd={ok_vd}, v_errs={v_errs}")
 
     # Wrong version symbol tag (@@OCELOT_2.0 on OCELOT_1.0 symbol) must fail
     wrong_ver_dynsym = list(dynsym_lines)
@@ -7149,7 +7138,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_selftest()
 
     ap = argparse.ArgumentParser(
-        description="Audit Ocelot 7-ISA per-TU isolation, .su stack ceiling, Hooks-OFF, linked ELFs & 61-symbol OCELOT_1.0 ABI."
+        description="Audit Ocelot 7-ISA per-TU isolation, .su stack ceiling, Hooks-OFF, linked ELFs & 50-symbol OCELOT_1.0 ABI."
     )
     ap.add_argument("build_dir_pos", nargs="?", type=Path, help="Optional positional CMake build directory.")
     ap.add_argument("--build-dir", default=None, type=Path, help="CMake build directory (default: build).")
@@ -7163,7 +7152,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--require-shared", action="store_true", help="Fail if shared library is missing.")
     ap.add_argument("--hooks-off", action="store_true", help="Fail if any test-hook symbol exists in library artifacts.")
     ap.add_argument("--check-linked-elfs", action="store_true", help="Audit linked x86-64/AArch64 ELF or arm64 Mach-O library and tests per symbol tier.")
-    ap.add_argument("--check-consumer-imports", action="store_true", help="Audit exact 61-symbol OCELOT_1.0 consumer object & linked-ELF imports on test_c99_abi.")
+    ap.add_argument("--check-consumer-imports", action="store_true", help="Audit exact 50-symbol OCELOT_1.0 consumer object & linked-ELF imports on test_c99_abi.")
     ap.add_argument("--linked-elf", action="append", default=[], type=Path, help="Extra linked ELF to audit (implies --check-linked-elfs).")
     ap.add_argument("--arm64-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A NEON .o to audit.")
     ap.add_argument("--arm64-baseline-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A core/scalar .o to audit.")
@@ -7185,7 +7174,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             "PASS: audit_isa.py 7-ISA (x86-64/ARMv8.0-A/ARM64-PMULL/WASM-SIMD128), EVEX/VEX/opmask, "
             "ZMM/Q-spill, GFNI isolation, .su stack ceiling, linked-ELF, @rsp/-march=native & "
-            "frozen 61-export (61 OCELOT_1.0) ELF/Mach-O ABI self-tests passed."
+            "frozen 50-export (50 OCELOT_1.0) ELF/Mach-O ABI self-tests passed."
         )
         return 0
 

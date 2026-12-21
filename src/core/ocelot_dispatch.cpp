@@ -914,7 +914,7 @@ static bool fill_os_csprng_16b(uint8_t out[16], uint64_t& out_time_mix) noexcept
      * Freestanding wasm32-unknown-unknown (no WASI / Emscripten OS syscall table) [N4, P2-12]:
      *   - Embedding hosts processing untrusted collision-adversarial local keys on bare wasm32 may compile with
      *     `-DOCELOT_WASM_HOST_ENTROPY_FN=<import_fn>` (`extern "C" int import_fn(uint8_t* out16, size_t len)` -> 0 on success)
-     *     to supply true host CSPRNG entropy without changing the frozen 31-symbol OCELOT_1.0 C99 ABI.
+     *     to supply true host CSPRNG entropy without changing the unified 50-symbol OCELOT_1.0 C99 ABI.
      *   - Without an imported host RNG, local `ArenaKeySet` salting falls back to per-session KDF mixing
      *     (`fallback_prf` in `ocelot_next_local_hash_salt`) + stack address mixing (reduced local-table DoS
      *     unpredictability when `session_id` is public; wire PRFs remain 100% keyed by `session_id` + `channel_exporter`).
