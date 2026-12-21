@@ -372,29 +372,14 @@ __attribute__((always_inline)) static inline uint64_t hash_key_local(
 }
 
 /* Open-addressed dense key set living entirely in caller arena (-1 = empty, -2 = tombstone) */
-__attribute__((noinline)) static inline int32_t find_with_hash_sharded_static(
+int32_t arena_keyset_find_with_hash_sharded(
     const int32_t* slots,
     const uint8_t* key_store,
     uint32_t key_bytes,
     size_t slot_mask,
     size_t max_probe_seen,
     const uint8_t* key,
-    uint64_t h) noexcept {
-    const size_t smask = slot_mask >> 5u;
-    const size_t sbase = static_cast<size_t>(h >> 59u) * (smask + 1u);
-    size_t pos = sbase | (static_cast<size_t>(h) & smask);
-    const size_t limit = (max_probe_seen < smask) ? max_probe_seen : smask;
-    for (size_t probes = 0u; probes <= limit; ++probes) {
-        const int32_t v = slots[pos];
-        if (v == -1) return -1;
-        if (v >= 0) {
-            const uint8_t* cand = key_store + static_cast<size_t>(v) * key_bytes;
-            if (memcmp(cand, key, key_bytes) == 0) return v;
-        }
-        pos = sbase | ((pos + 1u) & smask);
-    }
-    return -1;
-}
+    uint64_t h) noexcept;
 
 template <bool AllowSharding = false>
 struct ArenaKeySetBase {
@@ -575,7 +560,7 @@ struct ArenaKeySetBase {
         if (!slots || num_keys == 0u) return -1;
         if constexpr (AllowSharding) {
             if (slot_mask >= kShardedMaskMin) {
-                return find_with_hash_sharded_static(slots, key_store, key_bytes, slot_mask, max_probe_seen, key, h);
+                return arena_keyset_find_with_hash_sharded(slots, key_store, key_bytes, slot_mask, max_probe_seen, key, h);
             }
         }
         size_t pos = static_cast<size_t>(h) & slot_mask;

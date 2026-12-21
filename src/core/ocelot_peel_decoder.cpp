@@ -3628,6 +3628,38 @@ static ocelot_status_t step_peel_bounded_impl(
         (rx_c >= stall_cells) &&
         (decoder->frames_since_progress >= 2u || rx_c >= 4ULL * eff_max_d + 64ULL);
 
+    /* R7-P1-1: Before destructive PAIR3 rollback at a terminal/stall boundary, attempt verified stateful PinSketch D32
+     * on the quiescent residual so genuine PAIR3 peels that reduced d to <= 32 are solved rather than rewound! */
+    if (decoder->spec.is_pair3 && decoder->anchor_received &&
+        decoder->pair_peels_applied > 0u &&
+        vst != OCELOT_CORRUPT && !hit_speculative_capacity &&
+        (decoder->rx_cell_count >= decoder->cfg.max_cells || at_stall_boundary) &&
+        decoder->cfg.max_keys > 0u && !decoder->stateful_pinsketch_tried &&
+        (decoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u &&
+        pop_budget > 0u) {
+        if (pops >= pop_budget) return OCELOT_MORE_WORK;
+        uint64_t roots[32];
+        uint32_t n_roots = 0u;
+        if (ocelot::ocelot_pinsketch_solve_d32(
+                decoder->kt, decoder->diff_pinsketch_odd, roots, n_roots)) {
+            uint32_t pin_budget = pop_budget - pops;
+            const uint32_t pin_budget_before = pin_budget;
+            bool def_fail = false;
+            const ocelot_status_t sst =
+                ocelot::try_pinsketch_stateful_solve(decoder, roots, n_roots, def_fail, pin_budget);
+            pops += (pin_budget_before - pin_budget);
+            if (sst != OCELOT_MORE_WORK) {
+                decoder->stateful_pinsketch_tried = true;
+            }
+            if (sst == OCELOT_OK || sst == OCELOT_CORRUPT ||
+                sst == OCELOT_CAPACITY || sst == OCELOT_MORE_WORK) {
+                return sst;
+            }
+        } else {
+            decoder->stateful_pinsketch_tried = true;
+        }
+    }
+
     /* Trigger conservative undo ONLY on VTC/PinSketch corruption vanish or stall/termination boundary [P0-01]! */
     if (decoder->spec.is_pair3 && decoder->anchor_received &&
         decoder->pair_peels_applied > 0u &&
@@ -3689,6 +3721,31 @@ static ocelot_status_t step_peel_bounded_impl(
 } // namespace ocelot
 
 namespace ocelot {
+__attribute__((noinline)) int32_t arena_keyset_find_with_hash_sharded(
+    const int32_t* slots,
+    const uint8_t* key_store,
+    uint32_t key_bytes,
+    size_t slot_mask,
+    size_t max_probe_seen,
+    const uint8_t* key,
+    uint64_t h) noexcept
+{
+    const size_t smask = slot_mask >> 5u;
+    const size_t sbase = static_cast<size_t>(h >> 59u) * (smask + 1u);
+    size_t pos = sbase | (static_cast<size_t>(h) & smask);
+    const size_t limit = (max_probe_seen < smask) ? max_probe_seen : smask;
+    for (size_t probes = 0u; probes <= limit; ++probes) {
+        const int32_t v = slots[pos];
+        if (v == -1) return -1;
+        if (v >= 0) {
+            const uint8_t* cand = key_store + static_cast<size_t>(v) * key_bytes;
+            if (memcmp(cand, key, key_bytes) == 0) return v;
+        }
+        pos = sbase | ((pos + 1u) & smask);
+    }
+    return -1;
+}
+
 ocelot_status_t stream_decoder_try_s3_escape_internal(
     ocelot_stream_decoder_t *decoder) noexcept
 {

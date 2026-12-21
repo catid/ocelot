@@ -2023,6 +2023,64 @@ static void test_r2_pinsketch_invalidation_and_s3_cache() {
         CHECK(ocelot_stream_decoder_poll(dec_ex, UINT32_MAX, 0u, &prog) == OCELOT_EXHAUSTED);
         CHECK(dec_ex->stateful_pinsketch_tried == 1u);
         CHECK(ocelot_stream_decoder_poll(dec_ex, 0u, 0u, &prog) == OCELOT_EXHAUSTED);
+
+        /* R7-P1-1 / R7-P2-2: Stateful PAIR3 with d=34 and tight max_cells where genuine PAIR3 peel
+         * reduces residual to <= 32 on the final cell MUST solve via terminal D32 BEFORE destructive rollback! */
+        bool verified_terminal_pair3_d32 = false;
+        for (uint32_t seed_try = 0u; seed_try < 64u && !verified_terminal_pair3_d32; ++seed_try) {
+            ocelot_stream_config_t c34 = cfg;
+            c34.max_keys  = 64u;
+            c34.max_cells = 22u;
+            c34.max_diff  = 64u;
+            c34.session_id[0] = static_cast<uint8_t>(0xA0u + seed_try);
+
+            ocelot_stream_plan_t p34{};
+            CHECK(ocelot_stream_plan(&c34, 1u, &p34) == OCELOT_OK);
+            AlignedBuf ea34(p34.encoder_workspace_bytes), da34(p34.decoder_workspace_bytes);
+            ocelot_stream_encoder_t* e34 = nullptr;
+            ocelot_stream_decoder_t* d34 = nullptr;
+            CHECK(ocelot_stream_encoder_init(&c34, ea34.ptr, ea34.cap, nullptr, &e34) == OCELOT_OK);
+            CHECK(ocelot_stream_decoder_init(&c34, da34.ptr, da34.cap, nullptr, &d34) == OCELOT_OK);
+
+            uint64_t sr = 0x34340000ULL + static_cast<uint64_t>(seed_try) * 0x9E3779B97F4A7C15ULL;
+            std::vector<uint32_t> k34(34u);
+            for (uint32_t i = 0u; i < 34u; ++i) k34[i] = static_cast<uint32_t>(next_u64(sr) | 1ULL);
+            CHECK(ocelot_stream_encoder_ingest_batch(e34, k34.data(), 34u) == OCELOT_OK);
+
+            std::vector<uint8_t> f34(p34.packet0_frame_bytes + 4096u);
+            size_t l34 = 0u;
+            CHECK(ocelot_stream_encoder_emit_cells(e34, 0u, 16u, f34.data(), f34.size(), &l34) == OCELOT_OK);
+            CHECK(ocelot_stream_decoder_ingest_frame(d34, f34.data(), l34) == OCELOT_OK);
+            CHECK(ocelot_stream_decoder_poll(d34, UINT32_MAX, 0u, &prog) == OCELOT_OK);
+            if (prog.kind != OCELOT_PROGRESS_NEED_INPUT || d34->peeled_set.num_keys != 0u) {
+                continue;
+            }
+            /* Feed remaining 6 cells one by one; find a seed where PAIR3 peels >= 2 keys leaving > 0 residual
+             * and hits rx_cell_count == max_cells so pre-rollback terminal D32 solves it without rewinding! */
+            uint32_t s34 = 16u;
+            while (s34 < c34.max_cells - 1u && prog.kind == OCELOT_PROGRESS_NEED_INPUT) {
+                CHECK(ocelot_stream_encoder_emit_cells(e34, s34, 1u, f34.data(), f34.size(), &l34) == OCELOT_OK);
+                CHECK(ocelot_stream_decoder_ingest_frame(d34, f34.data(), l34) == OCELOT_OK);
+                s34 += 1u;
+                CHECK(ocelot_stream_decoder_poll(d34, UINT32_MAX, 0u, &prog) == OCELOT_OK);
+            }
+            if (prog.kind == OCELOT_PROGRESS_NEED_INPUT &&
+                d34->pair_peels_applied > 0u &&
+                d34->peeled_set.num_keys >= 2u &&
+                d34->peeled_set.num_keys < 34u) {
+                const uint32_t pre_peels = d34->pair_peels_applied;
+                CHECK(d34->stateful_pinsketch_tried == 0u);
+                CHECK(ocelot_stream_encoder_emit_cells(e34, s34, 1u, f34.data(), f34.size(), &l34) == OCELOT_OK);
+                CHECK(ocelot_stream_decoder_ingest_frame(d34, f34.data(), l34) == OCELOT_OK);
+                CHECK(d34->rx_cell_count == c34.max_cells);
+                /* At terminal rx_cell_count == max_cells, poll MUST solve all 34 keys BEFORE destructive rollback! */
+                CHECK(ocelot_stream_decoder_poll(d34, UINT32_MAX, 0u, &prog) == OCELOT_OK);
+                CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 34u && prog.local_count == 0u);
+                CHECK(d34->pair_peels_applied >= pre_peels && d34->last_undo_rx_cells == 0u);
+                verified_terminal_pair3_d32 = true;
+            }
+        }
+        CHECK(verified_terminal_pair3_d32);
     }
 }
 
