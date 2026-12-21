@@ -38,8 +38,20 @@ def render_chart(recs: list[dict], out_png: pathlib.Path, cpu_label: str) -> Non
     if not recs:
         raise ValueError("cannot render chart from empty record list")
     for idx, r in enumerate(recs):
+        if not isinstance(r, dict):
+            raise ValueError(f"row {idx}: record must be a dict")
+        for sk in validate_sync_results.STR_KEYS:
+            if sk not in r or not isinstance(r[sk], str):
+                raise ValueError(f"row {idx}: invalid string field {sk!r}")
+        for ik in validate_sync_results.INT_KEYS:
+            if ik not in r or not isinstance(r[ik], int) or isinstance(r[ik], bool) or r[ik] < 0:
+                raise ValueError(f"row {idx}: invalid integer field {ik!r}")
         if ("max_diff" in r) != ("schedule_policy" in r):
             raise ValueError(f"row {idx}: max_diff and schedule_policy must appear together or neither")
+        if "max_diff" in r and (not isinstance(r["max_diff"], int) or isinstance(r["max_diff"], bool)):
+            raise ValueError(f"row {idx}: invalid max_diff type")
+        if "schedule_policy" in r and not isinstance(r["schedule_policy"], str):
+            raise ValueError(f"row {idx}: invalid schedule_policy type")
     has_modern = any("max_diff" in r or "schedule_policy" in r for r in recs)
     if has_modern:
         if not all(r.get("schedule_policy") == "blind_geom16" and r.get("max_diff") == 100000 for r in recs):

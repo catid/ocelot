@@ -235,6 +235,7 @@ X86_INSN_GNU_RE = re.compile(r"^\s*([0-9a-fA-F]+):\t([0-9a-fA-F]{2}(?:\s+[0-9a-f
 X86_INSN_LLVM_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{2}(?:\s+[0-9a-fA-F]{2})*)\s*\t(.*)$")
 X86_BRANCH_TARGET_RE = re.compile(r"^j[a-z0-9]+\s+(?:0x)?([0-9a-fA-F]+)(?:\s+<|$)")
 X86_CALL_TARGET_RE = re.compile(r"^callq?\s+(?:0x)?[0-9a-fA-F]+\s+<(.+)>(?:\s|$)")
+X86_CALL_OR_TAILJMP_TARGET_RE = re.compile(r"^(?:callq?|jmpq?|j[a-z0-9]+)\s+(?:0x)?[0-9a-fA-F]+\s+<(.+)>(?:\s|$)")
 
 # Hooks-OFF forbidden test/fault-injection symbol pattern (including Mach-O leading '_' prefix)
 HOOK_SYMBOL_RE = re.compile(r"(?:^|\b|_)(?:ocelot_test_hook|ocelot_inject_|ocelot_fault_hook|OCELOT_TEST_HOOK)", re.IGNORECASE)
@@ -1654,7 +1655,7 @@ def _collect_x86_loop_called_intra_tu_fns(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
     jtab_targets_by_fn_idx: Optional[Dict[int, Dict[int, Set[int]]]] = None,
 ) -> Set[str]:
-    """Return transitive closure of intra-TU functions called inside any natural loop."""
+    """Return transitive closure of intra-TU functions called or tail-jumped inside any natural loop."""
     fn_map = {fn: insns for fn, insns in func_insns}
     seed_callees: Set[str] = set()
     all_calls_by_fn: Dict[str, Set[str]] = {fn: set() for fn, _ in func_insns}
@@ -1663,11 +1664,10 @@ def _collect_x86_loop_called_intra_tu_fns(
         loops = _find_natural_loops(insns, exact_ind)
         in_loop_idxs: Set[int] = set().union(*loops) if loops else set()
         for idx, ins in enumerate(insns):
-            mc = X86_CALL_TARGET_RE.match(ins[3])
+            mc = X86_CALL_OR_TAILJMP_TARGET_RE.match(ins[3])
             if not mc:
                 continue
             raw_tgt = mc.group(1).strip()
-            # Strip +0x... offset if present
             tgt = re.sub(r"\+0x[0-9a-fA-F]+$", "", raw_tgt)
             if tgt in fn_map and tgt != fn:
                 all_calls_by_fn[fn].add(tgt)
@@ -1686,36 +1686,52 @@ def _collect_x86_loop_called_intra_tu_fns(
 
 def _collect_x86_kt_slot_callees(
     func_insns: Sequence[Tuple[str, Sequence[Tuple[int, str, str, str, str, str]]]],
-) -> Set[str]:
-    """Return transitive closure of intra-TU helpers called from any OcelotKernelTable slot entrypoint."""
+) -> Tuple[Set[str], Set[str]]:
+    """Return `(kt_whole_callees, kt_stream_callees)` reachable via intra-TU call or tail-jmp from
+    OcelotKernelTable slot entrypoints:
+    - `kt_whole_callees`: helpers reachable from per-step/per-tile slots (`_batch`, `_tile`, `_factor`,
+      `_backsub`, `_homomorphic`, `_accum_d32`), scanned across their ENTIRE function body even when
+      they also contain inner loops (R4-S1-P1-01).
+    - `kt_stream_callees`: helpers reachable from outer stream-batch `_stream` entrypoints, scanned
+      whole-function when completely unrolled (`not natural_loops`)."""
     fn_map = {fn: insns for fn, insns in func_insns}
-    seeds: Set[str] = set()
+    whole_seeds: Set[str] = set()
+    stream_seeds: Set[str] = set()
     all_calls_by_fn: Dict[str, Set[str]] = {fn: set() for fn, _ in func_insns}
     for fn, insns in func_insns:
-        is_kt_slot = bool(
+        is_step_kt_slot = bool(
             re.search(
-                r"(?:_batch|_tile|_stream|_factor|_backsub|_homomorphic|_accum_d32)(?:$|[^A-Za-z0-9_])",
+                r"(?:_batch|_tile|_factor|_backsub|_homomorphic|_accum_d32)(?:$|[^A-Za-z0-9_])",
                 fn,
             )
         )
+        is_stream_kt_slot = bool(
+            re.search(r"_stream(?:$|[^A-Za-z0-9_])", fn)
+        )
         for ins in insns:
-            mc = X86_CALL_TARGET_RE.match(ins[3])
+            mc = X86_CALL_OR_TAILJMP_TARGET_RE.match(ins[3])
             if not mc:
                 continue
             tgt = re.sub(r"\+0x[0-9a-fA-F]+$", "", mc.group(1).strip())
             if tgt in fn_map and tgt != fn:
                 all_calls_by_fn[fn].add(tgt)
-                if is_kt_slot:
-                    seeds.add(tgt)
-    visited: Set[str] = set(seeds)
-    stack = list(seeds)
-    while stack:
-        cur = stack.pop()
-        for nxt in all_calls_by_fn.get(cur, ()):
-            if nxt not in visited:
-                visited.add(nxt)
-                stack.append(nxt)
-    return visited
+                if is_step_kt_slot:
+                    whole_seeds.add(tgt)
+                elif is_stream_kt_slot:
+                    stream_seeds.add(tgt)
+
+    def _closure(seeds: Set[str]) -> Set[str]:
+        vis = set(seeds)
+        st = list(seeds)
+        while st:
+            cur = st.pop()
+            for nxt in all_calls_by_fn.get(cur, ()):
+                if nxt not in vis:
+                    vis.add(nxt)
+                    st.append(nxt)
+        return vis
+
+    return _closure(whole_seeds), _closure(stream_seeds)
 
 
 def scan_avx512_hot_loop_zmm_spills(
@@ -1726,7 +1742,7 @@ def scan_avx512_hot_loop_zmm_spills(
     across ALL loop nesting levels AND transitive intra-TU loop-called helpers."""
     spills: List[Tuple[str, str]] = []
     loop_callees = _collect_x86_loop_called_intra_tu_fns(func_insns, jtab_targets_by_fn_idx)
-    kt_callees = _collect_x86_kt_slot_callees(func_insns)
+    kt_whole_callees, kt_stream_callees = _collect_x86_kt_slot_callees(func_insns)
     for fi, (fn_name, insns) in enumerate(func_insns):
         if not insns:
             continue
@@ -1737,9 +1753,12 @@ def scan_avx512_hot_loop_zmm_spills(
         exact_ind = jtab_targets_by_fn_idx.get(fi) if jtab_targets_by_fn_idx is not None else None
         aliases_at = _compute_x86_stack_alias_at_insns(insns, has_rbp_frame, exact_ind)
         natural_loops = _find_natural_loops(insns, exact_ind)
-        is_loop_callee = fn_name in loop_callees
-        is_unrolled_kt_callee = (not natural_loops) and (fn_name in kt_callees)
-        if not natural_loops and not is_loop_callee and not is_unrolled_kt_callee:
+        is_whole_callee = (
+            (fn_name in loop_callees)
+            or (fn_name in kt_whole_callees)
+            or ((not natural_loops) and (fn_name in kt_stream_callees))
+        )
+        if not natural_loops and not is_whole_callee:
             continue
 
         zmm_store_slots: Set[str] = set()
@@ -1760,7 +1779,7 @@ def scan_avx512_hot_loop_zmm_spills(
             }
             for lp in natural_loops:
                 regions.append((lp, lp in innermost))
-        if is_loop_callee:
+        if is_whole_callee:
             regions.append((frozenset(range(len(insns))), False))
 
         seen_addrs: Set[int] = set()
@@ -1840,7 +1859,7 @@ def _scan_x86_hot_loop_vec_spills_common(
     """
     spills: List[Tuple[str, str]] = []
     loop_callees = _collect_x86_loop_called_intra_tu_fns(func_insns, jtab_targets_by_fn_idx)
-    kt_callees = _collect_x86_kt_slot_callees(func_insns)
+    kt_whole_callees, kt_stream_callees = _collect_x86_kt_slot_callees(func_insns)
     for fi, (fn_name, insns) in enumerate(func_insns):
         if not insns:
             continue
@@ -1851,9 +1870,12 @@ def _scan_x86_hot_loop_vec_spills_common(
         exact_ind = jtab_targets_by_fn_idx.get(fi) if jtab_targets_by_fn_idx is not None else None
         aliases_at = _compute_x86_stack_alias_at_insns(insns, has_rbp_frame, exact_ind)
         natural_loops = _find_natural_loops(insns, exact_ind)
-        is_loop_callee = fn_name in loop_callees
-        is_unrolled_kt_callee = (not natural_loops) and (fn_name in kt_callees)
-        if not natural_loops and not is_loop_callee and not is_unrolled_kt_callee:
+        is_whole_callee = (
+            (fn_name in loop_callees)
+            or (fn_name in kt_whole_callees)
+            or ((not natural_loops) and (fn_name in kt_stream_callees))
+        )
+        if not natural_loops and not is_whole_callee:
             continue
 
         n_ins = len(insns)
@@ -1935,7 +1957,7 @@ def _scan_x86_hot_loop_vec_spills_common(
             return True
 
         regions: List[FrozenSet[int]] = list(natural_loops)
-        if is_loop_callee or is_unrolled_kt_callee:
+        if is_whole_callee:
             regions.append(frozenset(range(n_ins)))
 
         seen_addrs: Set[int] = set()
@@ -7048,6 +7070,72 @@ def run_selftest() -> None:
                             _find_forbidden_elf_group_line(g_out) is not None,
                             f"R3-SB-P2-01 ({re_cand}): missed assembled non-COMDAT ELF section group",
                         )
+
+            # R4-S1-P1-01 & R4-S1-P2-01 assembled regression fixtures:
+            # (a) Clang tail-jmp from ssse3_gf64_mul_batch into tu_gf64_inv8_batch containing an inner squaring loop
+            #     plus an outer -0x18(%rsp) XMM spill/reload pair outside the inner loop body!
+            # (b) Directly called loop-free AVX-512 helper with vmovdqu64 store/reload and vpxorq!
+            asm_r5 = Path(td_rsp) / "r5_tailjmp_and_zmm.s"
+            obj_r5 = Path(td_rsp) / "r5_tailjmp_and_zmm.o"
+            asm_r5_lines = [
+                ".text",
+                ".globl ssse3_gf64_mul_batch",
+                ".type ssse3_gf64_mul_batch, @function",
+                "ssse3_gf64_mul_batch:",
+                "    testq %rsi, %rsi",
+                "    jne .Lmul_ret",
+                "    jmp tu_gf64_inv8_batch",
+                ".Lmul_ret:",
+                "    ret",
+                ".size ssse3_gf64_mul_batch, .-ssse3_gf64_mul_batch",
+                "",
+                ".type tu_gf64_inv8_batch, @function",
+                "tu_gf64_inv8_batch:",
+                "    movdqa %xmm1, -0x18(%rsp)",
+                "    movl $14, %eax",
+                ".Lsq14:",
+                "    pxor %xmm2, %xmm0",
+                "    decl %eax",
+                "    jne .Lsq14",
+                "    movdqa -0x18(%rsp), %xmm5",
+                "    pxor %xmm5, %xmm0",
+                "    ret",
+                ".size tu_gf64_inv8_batch, .-tu_gf64_inv8_batch",
+                "",
+                ".globl avx512_gf64_mul_batch",
+                ".type avx512_gf64_mul_batch, @function",
+                "avx512_gf64_mul_batch:",
+                "    subq $128, %rsp",
+                "    call tu_zmm_unrolled_helper",
+                "    addq $128, %rsp",
+                "    ret",
+                ".size avx512_gf64_mul_batch, .-avx512_gf64_mul_batch",
+                "",
+                ".type tu_zmm_unrolled_helper, @function",
+                "tu_zmm_unrolled_helper:",
+                "    vmovdqu64 %zmm0, 0x40(%rsp)",
+                "    vpxorq %zmm1, %zmm0, %zmm2",
+                "    vmovdqu64 0x40(%rsp), %zmm3",
+                "    ret",
+                ".size tu_zmm_unrolled_helper, .-tu_zmm_unrolled_helper",
+                "",
+            ]
+            asm_r5.write_text("\n".join(asm_r5_lines), encoding="utf-8")
+            if subprocess.run([host_cc, "-c", str(asm_r5), "-o", str(obj_r5)], capture_output=True).returncode == 0:
+                dis_tools = [t for t in (shutil.which("objdump"), shutil.which("llvm-objdump-20"), shutil.which("llvm-objdump")) if t]
+                for dt in dict.fromkeys(dis_tools):
+                    dis_r5 = subprocess.run([dt, "-d", str(obj_r5)], check=True, capture_output=True, text=True).stdout
+                    pf_r5 = parse_x86_disassembly_funcs(dis_r5)
+                    xmm_hits = [orig for fn, orig in scan_x86_hot_loop_xmm_spills(pf_r5) if fn == "tu_gf64_inv8_batch"]
+                    zmm_hits = [orig for fn, orig in scan_avx512_hot_loop_zmm_spills(pf_r5) if fn == "tu_zmm_unrolled_helper"]
+                    expect(
+                        len(xmm_hits) == 2,
+                        f"R4-S1-P1-01 ({Path(dt).name}): expected 2 XMM spill/reload hits in tail-jumped looped helper, got {xmm_hits}",
+                    )
+                    expect(
+                        len(zmm_hits) == 2,
+                        f"R4-S1-P2-01 ({Path(dt).name}): expected 2 ZMM spill/reload hits in unrolled ZMM helper, got {zmm_hits}",
+                    )
 
     if failures:
         raise RuntimeError("audit_isa.py selftest failed:\n  - " + "\n  - ".join(failures))

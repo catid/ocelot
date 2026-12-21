@@ -588,8 +588,18 @@ class StreamEncoder:
 
     def reset(self, config: StreamConfig, keep_keys: bool = False) -> None:
         native = self._native
-        if native is None:
+        if native is None or native.is_closed:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        keep_b = bool(keep_keys)
+        frozen = config._freeze()
+        raw = frozen.to_c()
+        ws = ctypes.c_size_t(0)
+        mt_unit = ctypes.c_size_t(0)
+        _check(_ffi.lib.ocelot_stream_encoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
+        _check(_ffi.lib.ocelot_stream_encoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_unit)))
+        new_ws = int(ws.value)
+        new_mt_unit = int(mt_unit.value)
+        raw_mv = memoryview(raw).cast("B")
         with native:
             rst_epoch = 0
             committed = False
@@ -599,30 +609,23 @@ class StreamEncoder:
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 fork_inv = native.is_fork_invalidated
                 poisoned = native.is_poisoned
-                if (fork_inv or poisoned) and keep_keys:
+                if (fork_inv or poisoned) and keep_b:
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 if (not fork_inv and not poisoned and not native.is_open) or self._handle is None or self._handle_addr == 0:
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
-                frozen = config._freeze()
-                raw = frozen.to_c()
-                ws = ctypes.c_size_t(0)
-                mt_unit = ctypes.c_size_t(0)
-                _check(_ffi.lib.ocelot_stream_encoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
-                _check(_ffi.lib.ocelot_stream_encoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_unit)))
-                new_mt_unit = int(mt_unit.value)
                 reinit = bool(fork_inv)
                 if reinit:
                     raw_addr = native.raw_addr
-                    if raw_addr == 0 or int(ws.value) > self._ws_bytes:
-                        raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
+                    if raw_addr == 0 or new_ws > self._ws_bytes:
+                        raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if new_ws > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
                 else:
                     raw_addr = 0
                 st, new_handle_addr, exec_epoch = native.exec_reset(
                     False,
                     reinit,
                     _FN_ENC_INIT if reinit else _FN_ENC_RESET,
-                    memoryview(raw).cast("B"),
-                    1 if keep_keys else 0,
+                    raw_mv,
+                    1 if keep_b else 0,
                     frozen.key_bytes,
                     new_mt_unit,
                 )
@@ -851,8 +854,19 @@ class StreamDecoder:
 
     def reset(self, config: StreamConfig, keep_keys: bool = False) -> None:
         native = self._native
-        if native is None:
+        if native is None or native.is_closed:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        keep_b = bool(keep_keys)
+        frozen = config._freeze()
+        raw = frozen.to_c()
+        ws = ctypes.c_size_t(0)
+        _check(_ffi.lib.ocelot_stream_decoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
+        mt_u = ctypes.c_size_t(0)
+        if frozen.max_keys == 0:
+            _check(_ffi.lib.ocelot_stream_decoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_u)))
+        new_ws = int(ws.value)
+        new_mt_unit = int(mt_u.value)
+        raw_mv = memoryview(raw).cast("B")
         with native:
             rst_epoch = 0
             committed = False
@@ -862,31 +876,23 @@ class StreamDecoder:
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 fork_inv = native.is_fork_invalidated
                 poisoned = native.is_poisoned
-                if (fork_inv or poisoned) and keep_keys:
+                if (fork_inv or poisoned) and keep_b:
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
                 if (not fork_inv and not poisoned and not native.is_open) or self._handle is None or self._handle_addr == 0:
                     raise OcelotError(_ffi.OCELOT_BAD_STATE)
-                frozen = config._freeze()
-                raw = frozen.to_c()
-                ws = ctypes.c_size_t(0)
-                _check(_ffi.lib.ocelot_stream_decoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
-                mt_u = ctypes.c_size_t(0)
-                if frozen.max_keys == 0:
-                    _check(_ffi.lib.ocelot_stream_decoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_u)))
-                new_mt_unit = int(mt_u.value)
                 reinit = bool(fork_inv)
                 if reinit:
                     raw_addr = native.raw_addr
-                    if raw_addr == 0 or int(ws.value) > self._ws_bytes:
-                        raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
+                    if raw_addr == 0 or new_ws > self._ws_bytes:
+                        raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if new_ws > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
                 else:
                     raw_addr = 0
                 st, new_handle_addr, exec_epoch = native.exec_reset(
                     True,
                     reinit,
                     _FN_DEC_INIT if reinit else _FN_DEC_RESET,
-                    memoryview(raw).cast("B"),
-                    1 if keep_keys else 0,
+                    raw_mv,
+                    1 if keep_b else 0,
                     frozen.key_bytes,
                     new_mt_unit,
                 )
@@ -1594,8 +1600,27 @@ class SyncEncoder:
 
     def reset(self, config: Optional[SyncConfig] = None) -> None:
         native = self._native
-        if native is None:
+        if native is None or native.is_closed:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        if config is not None:
+            pre_frozen = config._freeze()
+            pre_raw = pre_frozen.to_c()
+            pre_ws = ctypes.c_size_t(0)
+            pre_fb = ctypes.c_size_t(0)
+            pre_mt_u = ctypes.c_size_t(0)
+            _check(_ffi.lib.ocelot_sync_encoder_workspace_bytes(ctypes.byref(pre_raw), ctypes.byref(pre_ws)))
+            _check(_ffi.lib.ocelot_sync_frame_bytes_bound(ctypes.byref(pre_raw), ctypes.byref(pre_fb)))
+            _check(_ffi.lib.ocelot_sync_encoder_mt_scratch_bytes(ctypes.byref(pre_raw), 2, ctypes.byref(pre_mt_u)))
+            pre_ws_val = int(pre_ws.value)
+            pre_fb_val = int(pre_fb.value)
+            pre_mt_u_val = int(pre_mt_u.value)
+            pre_raw_arg = memoryview(pre_raw).cast("B")
+        else:
+            pre_frozen = None
+            pre_ws_val = 0
+            pre_fb_val = 0
+            pre_mt_u_val = 0
+            pre_raw_arg = None
         with native:
             rst_epoch = 0
             committed = False
@@ -1617,23 +1642,16 @@ class SyncEncoder:
                     new_mt_u = self._mt_unit_bytes
                     raw_addr = 0
                 else:
-                    frozen = config._freeze()
-                    raw = frozen.to_c()
-                    ws = ctypes.c_size_t(0)
-                    fb = ctypes.c_size_t(0)
-                    mt_u = ctypes.c_size_t(0)
-                    _check(_ffi.lib.ocelot_sync_encoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
-                    _check(_ffi.lib.ocelot_sync_frame_bytes_bound(ctypes.byref(raw), ctypes.byref(fb)))
-                    _check(_ffi.lib.ocelot_sync_encoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_u)))
+                    frozen = pre_frozen
                     if reinit:
                         raw_addr = native.raw_addr
-                        if raw_addr == 0 or int(ws.value) > self._ws_bytes:
-                            raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
+                        if raw_addr == 0 or pre_ws_val > self._ws_bytes:
+                            raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if pre_ws_val > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
                     else:
                         raw_addr = 0
-                    new_fb = int(fb.value)
-                    new_mt_u = int(mt_u.value)
-                    raw_arg = memoryview(raw).cast("B")
+                    new_fb = pre_fb_val
+                    new_mt_u = pre_mt_u_val
+                    raw_arg = pre_raw_arg
 
                 st, new_handle_addr, exec_epoch = native.exec_sync_reset(
                     False,
@@ -1910,8 +1928,23 @@ class SyncDecoder:
 
     def reset(self, config: Optional[SyncConfig] = None) -> None:
         native = self._native
-        if native is None:
+        if native is None or native.is_closed:
             raise OcelotError(_ffi.OCELOT_BAD_STATE)
+        if config is not None:
+            pre_frozen = config._freeze()
+            pre_raw = pre_frozen.to_c()
+            pre_ws = ctypes.c_size_t(0)
+            pre_mt_u = ctypes.c_size_t(0)
+            _check(_ffi.lib.ocelot_sync_decoder_workspace_bytes(ctypes.byref(pre_raw), ctypes.byref(pre_ws)))
+            _check(_ffi.lib.ocelot_sync_decoder_mt_scratch_bytes(ctypes.byref(pre_raw), 2, ctypes.byref(pre_mt_u)))
+            pre_ws_val = int(pre_ws.value)
+            pre_mt_u_val = int(pre_mt_u.value)
+            pre_raw_arg = memoryview(pre_raw).cast("B")
+        else:
+            pre_frozen = None
+            pre_ws_val = 0
+            pre_mt_u_val = 0
+            pre_raw_arg = None
         with native:
             rst_epoch = 0
             committed = False
@@ -1932,20 +1965,15 @@ class SyncDecoder:
                     new_mt_u = self._mt_unit_bytes
                     raw_addr = 0
                 else:
-                    frozen = config._freeze()
-                    raw = frozen.to_c()
-                    ws = ctypes.c_size_t(0)
-                    mt_u = ctypes.c_size_t(0)
-                    _check(_ffi.lib.ocelot_sync_decoder_workspace_bytes(ctypes.byref(raw), ctypes.byref(ws)))
-                    _check(_ffi.lib.ocelot_sync_decoder_mt_scratch_bytes(ctypes.byref(raw), 2, ctypes.byref(mt_u)))
+                    frozen = pre_frozen
                     if reinit:
                         raw_addr = native.raw_addr
-                        if raw_addr == 0 or int(ws.value) > self._ws_bytes:
-                            raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if int(ws.value) > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
+                        if raw_addr == 0 or pre_ws_val > self._ws_bytes:
+                            raise OcelotError(_ffi.OCELOT_BUFFER_TOO_SMALL if pre_ws_val > self._ws_bytes else _ffi.OCELOT_BAD_STATE)
                     else:
                         raw_addr = 0
-                    new_mt_u = int(mt_u.value)
-                    raw_arg = memoryview(raw).cast("B")
+                    new_mt_u = pre_mt_u_val
+                    raw_arg = pre_raw_arg
 
                 st, new_handle_addr, exec_epoch = native.exec_sync_reset(
                     True,

@@ -19,6 +19,7 @@ REQUIRED_KEYS = {
     "status", "verification",
 }
 OPTIONAL_KEYS = {"max_diff", "schedule_policy"}
+STR_KEYS = {"schema", "isa", "mode", "head", "status", "verification"}
 INT_KEYS = {
     "threads", "key_bytes", "n_shared", "d", "d_remote", "d_local",
     "mtu_bytes", "frames", "datagram_bytes", "payload_bytes",
@@ -116,17 +117,19 @@ def validate_records(lines: list[str], source_label: str = "<memory>", require_p
             errs += 1
             continue
 
-        if rec["schema"] != "ocelot_sync_v1":
-            print(f"{source_label}:{lineno}: bad schema {rec['schema']!r}", file=sys.stderr)
-            errs += 1
-
-        bad_int = False
-        for k in INT_KEYS:
+        bad_prim = False
+        for k in sorted(STR_KEYS):
+            v = rec[k]
+            if not isinstance(v, str):
+                print(f"{source_label}:{lineno}: invalid str {k}={v!r}", file=sys.stderr)
+                errs += 1
+                bad_prim = True
+        for k in sorted(INT_KEYS):
             v = rec[k]
             if not isinstance(v, int) or isinstance(v, bool) or v < 0:
                 print(f"{source_label}:{lineno}: invalid int {k}={v!r}", file=sys.stderr)
                 errs += 1
-                bad_int = True
+                bad_prim = True
         has_md = "max_diff" in rec
         has_sp = "schedule_policy" in rec
         if has_md != has_sp:
@@ -137,15 +140,31 @@ def validate_records(lines: list[str], source_label: str = "<memory>", require_p
             errs += 1
         if has_md:
             md = rec["max_diff"]
-            if not isinstance(md, int) or isinstance(md, bool) or not (1 <= md <= 100000) or md < rec.get("d", 0):
+            if not isinstance(md, int) or isinstance(md, bool):
+                print(f"{source_label}:{lineno}: invalid max_diff {md!r}", file=sys.stderr)
+                errs += 1
+                bad_prim = True
+        if has_sp:
+            sp = rec["schedule_policy"]
+            if not isinstance(sp, str):
+                print(f"{source_label}:{lineno}: invalid schedule_policy {sp!r}", file=sys.stderr)
+                errs += 1
+                bad_prim = True
+
+        if bad_prim:
+            continue
+
+        if rec["schema"] != "ocelot_sync_v1":
+            print(f"{source_label}:{lineno}: bad schema {rec['schema']!r}", file=sys.stderr)
+            errs += 1
+        if has_md:
+            md = rec["max_diff"]
+            if not (1 <= md <= 100000) or md < rec["d"]:
                 print(f"{source_label}:{lineno}: invalid max_diff {md!r}", file=sys.stderr)
                 errs += 1
         if has_sp and rec["schedule_policy"] not in VALID_SCHEDULES:
             print(f"{source_label}:{lineno}: invalid schedule_policy {rec['schedule_policy']!r}", file=sys.stderr)
             errs += 1
-
-        if bad_int:
-            continue
 
         if rec["isa"] not in VALID_ISAS:
             print(f"{source_label}:{lineno}: invalid isa {rec['isa']!r}", file=sys.stderr)
@@ -275,8 +294,9 @@ def validate_records(lines: list[str], source_label: str = "<memory>", require_p
         recs.append(rec)
 
     if not recs:
-        print(f"{source_label}: empty JSONL", file=sys.stderr)
-        errs += 1
+        if errs == 0:
+            print(f"{source_label}: empty JSONL", file=sys.stderr)
+            errs += 1
         return errs, recs
 
     # Enforce homogeneous scheduling & capacity metadata across all rows in one dataset (never mix blind, oracle, and historical!)
@@ -508,7 +528,45 @@ def run_self_test() -> int:
                 print("SELF-TEST FAIL: plot_sync_benchmarks.py rendered PNG on omitted-schedule_policy mixed-capacity dataset!", file=sys.stderr)
                 return 1
 
-    total_fx = 3 + len(negatives) + len(pub_negatives) + 2
+    # R4-S2B-P2-01: Exhaustive malformed-JSON primitive/container sweep across all 28 required & optional fields
+    # (verifying 0 uncaught TypeError/ValueError exceptions under both require_pub_grid=False and require_pub_grid=True!)
+    modern_good = {**good, "max_diff": 100000, "schedule_policy": "blind_geom16"}
+    bad_vals_for_str = [None, True, False, 0, 42, 1.5, [], ["G12"], {}, {"k": 1}]
+    bad_vals_for_int = [None, True, False, -1, 1.5, "100", [], [100], {}, {"k": 1}]
+    malformed_cnt = 0
+    for fk in sorted(STR_KEYS | {"schedule_policy"}):
+        for bv in bad_vals_for_str:
+            mut_rec = {**modern_good, fk: bv}
+            buf_m = io.StringIO()
+            with contextlib.redirect_stderr(buf_m):
+                ec_m0, _ = validate_records([json.dumps(mut_rec)], f"<selftest-type-{fk}>", require_pub_grid=False)
+                # Also mix with valid blind_194 row to exercise sched_tags & pub-grid set logic!
+                ec_m1, _ = validate_records(
+                    [json.dumps(mut_rec)] + [json.dumps(r) for r in blind_194[1:]],
+                    f"<selftest-pub-type-{fk}>",
+                    require_pub_grid=True,
+                )
+            if ec_m0 == 0 or ec_m1 == 0:
+                print(f"SELF-TEST FAIL: malformed {fk}={bv!r} was accepted!", file=sys.stderr)
+                return 1
+            malformed_cnt += 1
+    for fk in sorted(INT_KEYS | {"max_diff"}):
+        for bv in bad_vals_for_int:
+            mut_rec = {**modern_good, fk: bv}
+            buf_m = io.StringIO()
+            with contextlib.redirect_stderr(buf_m):
+                ec_m0, _ = validate_records([json.dumps(mut_rec)], f"<selftest-type-{fk}>", require_pub_grid=False)
+                ec_m1, _ = validate_records(
+                    [json.dumps(mut_rec)] + [json.dumps(r) for r in blind_194[1:]],
+                    f"<selftest-pub-type-{fk}>",
+                    require_pub_grid=True,
+                )
+            if ec_m0 == 0 or ec_m1 == 0:
+                print(f"SELF-TEST FAIL: malformed {fk}={bv!r} was accepted!", file=sys.stderr)
+                return 1
+            malformed_cnt += 1
+
+    total_fx = 3 + len(negatives) + len(pub_negatives) + 2 + malformed_cnt
     print(f"PASS: validate_sync_results.py --self-test ({total_fx}/{total_fx} fixtures)")
     return 0
 

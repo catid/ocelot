@@ -338,14 +338,26 @@ int main(int argc, char** argv) {
         10000u, 36721u, 50000u, 75000u, 100000u
     };
     static const uint32_t kQuickGrid[] = {0u, 10u, 100u, 1000u, 10000u, 100000u};
+    auto calc_directional_d = [&](uint32_t d_val, uint32_t& out_rem, uint32_t& out_loc) noexcept {
+        uint64_t r = (static_cast<uint64_t>(d_val) * static_cast<uint64_t>(remote_pct) + 50ULL) / 100ULL;
+        if (r > d_val) r = d_val;
+        out_rem = static_cast<uint32_t>(r);
+        out_loc = d_val - out_rem;
+    };
     if (has_only_d && !oracle_schedule && only_d > max_diff_cli) {
         std::fprintf(stderr, "--only-d=%u exceeds --max-diff=%u\n", only_d, max_diff_cli);
         return 2;
     }
-    if (has_only_d && static_cast<uint64_t>(only_d) > 2ULL * static_cast<uint64_t>(n_base)) {
-        std::fprintf(stderr, "--only-d=%u exceeds maximum feasible difference 2*N=%llu for --n=%u\n",
-                     only_d, 2ULL * static_cast<unsigned long long>(n_base), n_base);
-        return 2;
+    if (has_only_d) {
+        uint32_t only_rem = 0u, only_loc = 0u;
+        calc_directional_d(only_d, only_rem, only_loc);
+        if (static_cast<uint64_t>(only_d) > 2ULL * static_cast<uint64_t>(n_base) ||
+            only_rem > n_base || only_loc > n_base) {
+            std::fprintf(stderr,
+                         "--only-d=%u (--remote-pct=%u -> d_remote=%u, d_local=%u) exceeds side cardinality --n=%u\n",
+                         only_d, remote_pct, only_rem, only_loc, n_base);
+            return 2;
+        }
     }
     const uint32_t* grid = has_only_d ? &only_d : (quick ? kQuickGrid : kFullGrid);
     const size_t grid_n  = has_only_d ? 1u : (quick ? (sizeof(kQuickGrid) / sizeof(kQuickGrid[0]))
@@ -375,7 +387,12 @@ int main(int argc, char** argv) {
     for (size_t gi = 0u; gi < grid_n; ++gi) {
         const uint32_t d = grid[gi];
         if (!oracle_schedule && d > max_diff_cli) continue;
-        if (d > 2u * n_base) continue;
+        uint32_t d_rem_chk = 0u, d_loc_chk = 0u;
+        calc_directional_d(d, d_rem_chk, d_loc_chk);
+        if (static_cast<uint64_t>(d) > 2ULL * static_cast<uint64_t>(n_base) ||
+            d_rem_chk > n_base || d_loc_chk > n_base) {
+            continue;
+        }
 
         const auto wl = ocelot_bench_sync::generate_workload(0x6A09E667F3BCC909ULL + d, key_bytes, n_base, d, remote_pct);
         const uint32_t n_rem = wl.n_shared + wl.d_remote;
