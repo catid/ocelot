@@ -493,16 +493,18 @@ OCELOT_API ocelot_status_t ocelot_stream_decoder_extract_diff(
  * Security, Ordering & Transport Contract:
  * - `session_id[16]` MUST be non-zero (e.g., 128-bit CSPRNG session nonce).
  * - `exporter_32` SHOULD hold a 32-byte authenticated channel exporter (RFC 8446 / Noise)
- *   to derive per-session secret keys for the 4-round AES-MMO / SipHash locator PRP and
+ *   to derive per-session secret keys for the 4-round AESENC Feistel locator PRP and
  *   forced-odd `DualVtc128` additive verifier.
- * - Integrity scope: `DualVtc128` is a fast non-cryptographic algebraic checksum providing
- *   `<= 2^-126` false-reconciliation probability against accidental corruption or independent
- *   random discrepancies between honest peers; it is NOT a cryptographic MAC/PRF against an
- *   active adversary (especially under `OCELOT_SYNC_FLAG_PUBLIC_SESSION`, where `IKM = 0^32`
- *   makes the PRP and `DualVtc128` keys public and allows forged multi-key collisions).
- *   When untrusted peers or active network attackers are in scope, wrap `OCSY` frames inside
- *   authenticated transport/AEAD (e.g., TLS 1.3, QUIC, or Noise).
- * - If `exporter_32 == NULL`, callers MUST explicitly set `OCELOT_SYNC_FLAG_PUBLIC_SESSION`.
+ * - Integrity scope: `DualVtc128` is a fast non-cryptographic algebraic checksum whose
+ *   `<= 2^-126` per-candidate collision bound is an idealized model under independent uniform
+ *   hashes, hash-independent discrepancies, and an odd-multiplicity discrepancy between honest
+ *   peers (not an unconditional guarantee, and NOT a cryptographic MAC/PRF against an active
+ *   adversary). When `exporter_32 == NULL` (which requires `OCELOT_SYNC_FLAG_PUBLIC_SESSION`),
+ *   HKDF derives keys from `IKM = 0^32`, making the PRP and `DualVtc128` keys public and
+ *   allowing forged multi-key collisions (if `exporter_32 != NULL`, the exporter is still used
+ *   even if `OCELOT_SYNC_FLAG_PUBLIC_SESSION` is set). Wrap `OCSY` frames inside authenticated
+ *   transport/AEAD (TLS 1.3 / QUIC / Noise) against active network attackers; against malicious
+ *   authenticated peers, independently verify recovered diffs at the application layer.
  * - HKDF-SHA256 transcript: `PRK = HKDF-Extract(salt = session_id[16], IKM = exporter_32 ? exporter_32 : 0^32)`,
  *   `info = "OCSY" || U8(1) || U8(0) || U8(mode_flags) || U8(key_bytes) || U8(has_exporter ? 32 : 0)`.
  *   `max_diff` is excluded from HKDF so heterogeneous peers (`1,024 .. 100,000`) interoperate
@@ -526,7 +528,7 @@ typedef enum ocelot_storage_t OCELOT_ENUM_U32 {
     OCELOT_STORAGE_PADDING     = 0x7fffffff
 } ocelot_storage_t;
 
-/* Explicit opt-in required when `exporter_32 == NULL` (public PRP/DualVtc128 keys; non-adversarial integrity only — wrap in TLS/QUIC/Noise against untrusted peers). */
+/* Explicit opt-in required when `exporter_32 == NULL` (uses `IKM = 0^32` public PRP/DualVtc128 keys; non-adversarial integrity only — wrap in TLS/QUIC/Noise against network attackers and verify diffs at the application layer against malicious peers). */
 #define OCELOT_SYNC_FLAG_PUBLIC_SESSION  0x01u
 
 /* Serialized 1-byte `OCSY` wire header flags (`bits 0..1` = mode, `bits 2..7` = sender canonical D tier `0..59`; `60..63` reserved). */

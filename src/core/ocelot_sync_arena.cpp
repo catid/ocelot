@@ -717,9 +717,9 @@ ocelot_status_t sync_run_parallel(
     lctx.body_fn     = body_fn;
     lctx.body_ctx    = body_ctx;
     lctx.num_workers = num_threads;
-    lctx.claim_mask  = 0ULL;
-    lctx.done_mask   = 0ULL;
-    lctx.bad_call    = 0u;
+    __atomic_store_n(&lctx.claim_mask, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&lctx.done_mask,  0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&lctx.bad_call,   0u,   __ATOMIC_RELAXED);
     for (uint32_t w = 0u; w < num_threads; ++w) {
         lctx.worker_status[w] = 0u;
     }
