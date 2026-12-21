@@ -1579,6 +1579,7 @@ static constexpr OcelotKernelTable kNeonPmullKernels = {
     &tu_sync_binary_backsub,
     &tu_sync_recover_tile
 };
+static_assert(ocelot_kernel_table_complete(kNeonPmullKernels), "kNeonPmullKernels must populate all 15 kernel slots");
 
 } // namespace neon_pmull_impl
 } // namespace

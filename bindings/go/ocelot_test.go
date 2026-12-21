@@ -1011,7 +1011,11 @@ func TestSyncR2KatsRaceThreadNarrowingAndStatefulMT(t *testing.T) {
 	}
 	defer scrT.Close()
 
-	badInts := []int{0, -1, 9, int(uint64(1)<<32 + 1)}
+	badInts := []int{0, -1, 9}
+	if strconv.IntSize == 64 {
+		over32 := uint64(1)<<32 + 1
+		badInts = append(badInts, int(over32))
+	}
 	for _, bt := range badInts {
 		assertStatusCode(t, encT.IngestBatchMT(make([]byte, 8), bt), ocelot.StatusInvalidInput)
 		assertStatusCode(t, encT.IngestBatchMTWithScratch(make([]byte, 8), bt, scrT), ocelot.StatusInvalidInput)
@@ -1027,24 +1031,30 @@ func TestSyncR2KatsRaceThreadNarrowingAndStatefulMT(t *testing.T) {
 	_, serr = ocelot.NewSyncDecoderMtScratch(cfgT, 9)
 	assertStatusCode(t, serr, ocelot.StatusInvalidInput)
 
-	// SC1-P0-01: Forced Pure-SSSE3 sync round-trip on amd64
-	if runtime.GOARCH == "amd64" {
+	// SC1-P0-01 + R2-SC1-P2-02: Forced SSSE3 sync round-trip when runtime CPU supports SSSE3, StatusUnsupportedISA otherwise
+	{
 		sCfg := ocelot.NewSyncConfig(16, 128, 32)
 		sCfg.ISAOverride = ocelot.ISASSSE3
 		sCfg.MTUBytes = 192
 		for i := range sCfg.SessionID {
 			sCfg.SessionID[i] = 0x42
 		}
-		se, err := ocelot.NewSyncEncoder(sCfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer se.Close()
-		sd, err := ocelot.NewSyncDecoder(sCfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer sd.Close()
+		if !ocelot.HostHasSSSE3ForTest() {
+			_, errE := ocelot.NewSyncEncoder(sCfg)
+			assertStatusCode(t, errE, ocelot.StatusUnsupportedISA)
+			_, errD := ocelot.NewSyncDecoder(sCfg)
+			assertStatusCode(t, errD, ocelot.StatusUnsupportedISA)
+		} else {
+			se, err := ocelot.NewSyncEncoder(sCfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer se.Close()
+			sd, err := ocelot.NewSyncDecoder(sCfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sd.Close()
 		remS := make([]byte, 0, 27*16)
 		locS := make([]byte, 0, 25*16)
 		var buf16 [16]byte
@@ -1088,8 +1098,9 @@ func TestSyncR2KatsRaceThreadNarrowingAndStatefulMT(t *testing.T) {
 				break
 			}
 		}
-		if !solvedS {
-			t.Fatal("forced Pure-SSSE3 sync round-trip did not solve")
+			if !solvedS {
+				t.Fatal("forced Pure-SSSE3 sync round-trip did not solve")
+			}
 		}
 	}
 

@@ -11,6 +11,21 @@ package ocelot
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <cpuid.h>
+#endif
+
+static int ocelot_go_cpu_has_ssse3(void) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        return (int)((ecx >> 9) & 1u);
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1907,4 +1922,8 @@ func (d *StreamDecoder) StepPeelGated(popBudget uint32, forceFinalPeel bool) (De
 	default:
 		return ProgressNeedMore, StatusError{Code: int32(rc)}
 	}
+}
+
+func hostHasSSSE3() bool {
+	return C.ocelot_go_cpu_has_ssse3() != 0
 }

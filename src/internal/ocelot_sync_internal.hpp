@@ -156,7 +156,8 @@ struct alignas(64) SyncDecoder {
     uint32_t               prepare_stage2a_err;
     uint32_t               worker_stage2a_err[OCELOT_SYNC_MAX_THREADS];
     uint8_t                last_fail_nullity_cap;
-    uint8_t                pad_s2a[3];
+    uint8_t                last_fail_commit_corrupt;
+    uint8_t                pad_s2a[2];
     ocelot_thread_fn_t     active_thread_fn;
     void*                  active_pool_ctx;
     SyncDecWorkerScratch*  worker0;
@@ -216,7 +217,7 @@ void sync_p1_init_state(SyncDecoder& dec) noexcept;
 void sync_p1_ingest_head_moment(SyncDecoder& dec, uint32_t k_1idx, uint64_t s_odd_wire,
                                 uint8_t root_par_wire, uint8_t root_chk_wire) noexcept;
 
-bool sync_p2_prepare_groups(SyncDecoder& dec) noexcept;
+bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined = false) noexcept;
 bool sync_m4ri_factor_and_backsub_local(SyncDecoder& dec, SyncDecWorkerScratch& ws,
                                         uint32_t g, uint32_t m_g, uint32_t n_g, uint32_t w_g) noexcept;
 bool sync_m4ri_factor_and_backsub_core(SyncDecoder& dec) noexcept;

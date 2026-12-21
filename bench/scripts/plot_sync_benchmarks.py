@@ -10,11 +10,39 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import validate_sync_results  # noqa: E402
 
+EXPECTED_PLOT_D = tuple(d for d in validate_sync_results.FULL_GRID_D if d >= 100)
+
+
+def _select_pub_series(recs: list[dict], key_bytes: int, mode: str) -> list[dict]:
+    matched = [
+        r for r in recs
+        if r["isa"] == "AVX512_GFNI_VAES"
+        and r["head"] == "G12"
+        and r["mtu_bytes"] == validate_sync_results.PUB_MTU_BYTES
+        and r["threads"] == 8
+        and r["key_bytes"] == key_bytes
+        and r["mode"] == mode
+        and r["d"] >= 100
+        and validate_sync_results.is_canonical_pub_workload(r)
+    ]
+    matched.sort(key=lambda x: x["d"])
+    ds = tuple(r["d"] for r in matched)
+    if len(set(ds)) != len(ds):
+        raise ValueError(f"ambiguous duplicate d points in plotted series ({key_bytes} B, {mode}): {ds}")
+    if ds != EXPECTED_PLOT_D:
+        raise ValueError(f"incomplete/unexpected d points in plotted series ({key_bytes} B, {mode}): {ds} != {EXPECTED_PLOT_D}")
+    return matched
+
 
 def render_chart(recs: list[dict], out_png: pathlib.Path, cpu_label: str) -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+
+    b8 = _select_pub_series(recs, 8, "stateful_borrowed")
+    s8 = _select_pub_series(recs, 8, "stateless")
+    b32 = _select_pub_series(recs, 32, "stateful_borrowed")
+    s32 = _select_pub_series(recs, 32, "stateless")
 
     plt.rcParams.update({
         "font.sans-serif": ["DejaVu Sans"],
@@ -25,27 +53,6 @@ def render_chart(recs: list[dict], out_png: pathlib.Path, cpu_label: str) -> Non
         "grid.alpha": 0.55,
     })
 
-    b8 = sorted(
-        [r for r in recs if r["isa"] == "AVX512_GFNI_VAES" and r["threads"] == 8
-         and r["key_bytes"] == 8 and r["mode"] == "stateful_borrowed" and r["d"] >= 100],
-        key=lambda x: x["d"],
-    )
-    s8 = sorted(
-        [r for r in recs if r["isa"] == "AVX512_GFNI_VAES" and r["threads"] == 8
-         and r["key_bytes"] == 8 and r["mode"] == "stateless" and r["d"] >= 100],
-        key=lambda x: x["d"],
-    )
-    b32 = sorted(
-        [r for r in recs if r["isa"] == "AVX512_GFNI_VAES" and r["threads"] == 8
-         and r["key_bytes"] == 32 and r["mode"] == "stateful_borrowed" and r["d"] >= 100],
-        key=lambda x: x["d"],
-    )
-    s32 = sorted(
-        [r for r in recs if r["isa"] == "AVX512_GFNI_VAES" and r["threads"] == 8
-         and r["key_bytes"] == 32 and r["mode"] == "stateless" and r["d"] >= 100],
-        key=lambda x: x["d"],
-    )
-
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 5.2), dpi=160)
     fig.patch.set_facecolor("#FFFFFF")
 
@@ -54,18 +61,14 @@ def render_chart(recs: list[dict], out_png: pathlib.Path, cpu_label: str) -> Non
     # Panel A: Normalized Wire Efficiency (Payload B/diff / Raw Key Bytes)
     ax1.set_facecolor("#F8FAFC")
     ax1.axhline(1.0, color="#0F172A", linestyle=":", linewidth=1.3, label="Raw key-width reference (1.00x = d * key_bytes)")
-    if b8:
-        ax1.plot([r["d"] for r in b8], [(r["payload_bytes"] / r["d"]) / 8.0 for r in b8],
-                 marker="o", markersize=4.2, linewidth=2.0, color="#0284C7", label="8 B keys — Borrowed sorted (payload / 8 B)")
-    if s8:
-        ax1.plot([r["d"] for r in s8], [(r["payload_bytes"] / r["d"]) / 8.0 for r in s8],
-                 marker="s", markersize=3.4, linewidth=1.7, linestyle=dash_pat, color="#0369A1", label="8 B keys — Stateless mod-4 (payload / 8 B)")
-    if b32:
-        ax1.plot([r["d"] for r in b32], [(r["payload_bytes"] / r["d"]) / 32.0 for r in b32],
-                 marker="^", markersize=4.5, linewidth=2.0, color="#059669", label="32 B keys — Borrowed sorted (payload / 32 B)")
-    if s32:
-        ax1.plot([r["d"] for r in s32], [(r["payload_bytes"] / r["d"]) / 32.0 for r in s32],
-                 marker="D", markersize=3.2, linewidth=1.7, linestyle=dash_pat, color="#047857", label="32 B keys — Stateless mod-4 (payload / 32 B)")
+    ax1.plot([r["d"] for r in b8], [(r["payload_bytes"] / r["d"]) / 8.0 for r in b8],
+             marker="o", markersize=4.2, linewidth=2.0, color="#0284C7", label="8 B keys — Borrowed sorted (payload / 8 B)")
+    ax1.plot([r["d"] for r in s8], [(r["payload_bytes"] / r["d"]) / 8.0 for r in s8],
+             marker="s", markersize=3.4, linewidth=1.7, linestyle=dash_pat, color="#0369A1", label="8 B keys — Stateless mod-4 (payload / 8 B)")
+    ax1.plot([r["d"] for r in b32], [(r["payload_bytes"] / r["d"]) / 32.0 for r in b32],
+             marker="^", markersize=4.5, linewidth=2.0, color="#059669", label="32 B keys — Borrowed sorted (payload / 32 B)")
+    ax1.plot([r["d"] for r in s32], [(r["payload_bytes"] / r["d"]) / 32.0 for r in s32],
+             marker="D", markersize=3.2, linewidth=1.7, linestyle=dash_pat, color="#047857", label="32 B keys — Stateless mod-4 (payload / 32 B)")
 
     ax1.set_xscale("log")
     ax1.set_ylim(0.95, 1.85)
@@ -77,18 +80,14 @@ def render_chart(recs: list[dict], out_png: pathlib.Path, cpu_label: str) -> Non
 
     # Panel B: 8-Core Decode Time & Peak Decoder Memory across d = 100..100,000
     ax2.set_facecolor("#F8FAFC")
-    if b8:
-        ax2.plot([r["d"] for r in b8], [r["decode_median_ns"] / 1e6 for r in b8],
-                 marker="o", markersize=4.2, linewidth=2.0, color="#0284C7", label="8 B Borrowed — 8T Decode (ms)")
-    if s8:
-        ax2.plot([r["d"] for r in s8], [r["decode_median_ns"] / 1e6 for r in s8],
-                 marker="s", markersize=3.4, linewidth=1.7, linestyle=dash_pat, color="#7C3AED", label="8 B Stateless — 8T Decode (ms)")
-    if b32:
-        ax2.plot([r["d"] for r in b32], [r["decode_median_ns"] / 1e6 for r in b32],
-                 marker="^", markersize=4.5, linewidth=2.0, color="#059669", label="32 B Borrowed — 8T Decode (ms)")
-    if s32:
-        ax2.plot([r["d"] for r in s32], [r["decode_median_ns"] / 1e6 for r in s32],
-                 marker="D", markersize=3.2, linewidth=1.7, linestyle=dash_pat, color="#D97706", label="32 B Stateless — 8T Decode (ms)")
+    ax2.plot([r["d"] for r in b8], [r["decode_median_ns"] / 1e6 for r in b8],
+             marker="o", markersize=4.2, linewidth=2.0, color="#0284C7", label="8 B Borrowed — 8T Decode (ms)")
+    ax2.plot([r["d"] for r in s8], [r["decode_median_ns"] / 1e6 for r in s8],
+             marker="s", markersize=3.4, linewidth=1.7, linestyle=dash_pat, color="#7C3AED", label="8 B Stateless — 8T Decode (ms)")
+    ax2.plot([r["d"] for r in b32], [r["decode_median_ns"] / 1e6 for r in b32],
+             marker="^", markersize=4.5, linewidth=2.0, color="#059669", label="32 B Borrowed — 8T Decode (ms)")
+    ax2.plot([r["d"] for r in s32], [r["decode_median_ns"] / 1e6 for r in s32],
+             marker="D", markersize=3.2, linewidth=1.7, linestyle=dash_pat, color="#D97706", label="32 B Stateless — 8T Decode (ms)")
 
     ax2.set_xscale("log")
     ax2.set_yscale("log")
@@ -108,13 +107,17 @@ def render_chart(recs: list[dict], out_png: pathlib.Path, cpu_label: str) -> Non
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("input", help="Path to ocelot_sync_v1 JSONL results")
-    ap.add_argument("--out-png", default=None, help="Optional output PNG path")
+    ap.add_argument("--out-png", default=None, help="Optional output PNG path (always enforces full publication-grid validation)")
     ap.add_argument("--cpu-label", default="AMD Ryzen Threadripper 9980X (Zen 5, Single-CCD 8T)")
-    ap.add_argument("--skip-pub-grid-check", action="store_true", help="Allow partial JSONL sweeps when not rendering publication chart")
+    ap.add_argument("--skip-pub-grid-check", action="store_true", help="Allow partial JSONL summary printing when --out-png is NOT set")
     args = ap.parse_args()
 
+    if args.out_png and args.skip_pub_grid_check:
+        print("ERROR: --skip-pub-grid-check cannot be combined with --out-png (publication chart requires full 194-cell grid validation)", file=sys.stderr)
+        return 1
+
     in_path = pathlib.Path(args.input)
-    require_grid = bool(args.out_png) and not args.skip_pub_grid_check
+    require_grid = bool(args.out_png) or (not args.skip_pub_grid_check)
     errs, recs = validate_sync_results.validate_records(
         in_path.read_text().splitlines(), str(in_path), require_pub_grid=require_grid
     )
@@ -131,7 +134,11 @@ def main() -> int:
             f"pay={r['payload_bytes']:8d}B ({bpd:6.3f} B/d) dec_mem={mem_mib:5.2f}MiB"
         )
     if args.out_png:
-        render_chart(recs, pathlib.Path(args.out_png), args.cpu_label)
+        try:
+            render_chart(recs, pathlib.Path(args.out_png), args.cpu_label)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         print(f"Wrote {args.out_png}")
     return 0
 

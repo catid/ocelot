@@ -22,13 +22,13 @@ This chapter catalogs all **`34` machine-checked Lean 4 theorems** (`31` primary
 | 8 | `Gf64Poly0x1B.lean` | `gf64_0x1b_frobenius_linear` | Frobenius ring endomorphism $`(a \oplus b)^2 = a^2 \oplus b^2`$, $`(ab)^2 = a^2 b^2`$ |
 | 9 | `Gf64Poly0x1B.lean` | `gf64_0x1b_trace_eq_bit63_xor_bit61` | $`\mathrm{Tr}_{\mathbb{F}_{2^{64}}/\mathbb{F}_2}(h) = h_{63} \oplus h_{61}`$ (`0xA000000000000000`) |
 | 10 | `Gf64Poly0x1B.lean` | `gf64_0x1b_artin_schreier_right_inverse` | Verbatim `512 B` `kArtinSchreierH[64]` right-inverse & kernel $`\{0, 1\}`$ |
-| 11 | `Gf64Poly0x1B.lean` | `gf64_0x1b_field_mul_inv` | Itoh–Tsujii inverse $`a \cdot a^{-1} = 1`$ for all $`a \ne 0`$ (`11`-mul Lean proof model; `10`-mul `+ 63`-sq in `ocelot_gf64.hpp`) |
+| 11 | `Gf64Poly0x1B.lean` | `gf64_0x1b_field_mul_inv` | `10`-multiply `+` final square Itoh–Tsujii inverse $`a \cdot a^{-1} = 1`$ for all $`a \ne 0`$ (matching `src/core/ocelot_gf64.hpp:123–162`) |
 | 12 | `Peeling.lean` | `sketch_difference_cancel` | Common keys $`A \cap B`$ cancel identically in linear/modular sketches |
 | 13 | `Peeling.lean` | `peel_singleton_preserves_residual` | Degree-1 singleton peel preserves residual difference sketch |
 | 14 | `Peeling.lean` | `peel_pair_preserves_residual` | Degree-2 `PAIR3` peel preserves residual difference sketch |
 | 15 | `Peeling.lean` | `zero_residual_complete` | Zero residual sketch after valid peels implies complete recovery under $`\operatorname{Sep}_H`$ |
 | 16 | `BchPairCell.lean` | `bch_cubic_identity_and_nonzero_sum` | Distinct pair $`a \ne b`$ satisfies $`a \oplus b \ne 0`$ and $`s_3 \oplus s_1^3 = s_1 a b`$ |
-| 17 | `BchPairCell.lean` | `bch_artin_schreier_unique_pair` | Unique unordered pair recovery from $`(s_1, s_3)`$ when $`\mathrm{Tr}(\sigma_2 / \sigma_1^2) = 0`$ (`inv1 <= inv2`) |
+| 17 | `BchPairCell.lean` | `bch_artin_schreier_unique_pair` | Unique unordered pair recovery for distinct roots $`a \ne b`$ from $`(s_1, s_3)`$ when $`\mathrm{Tr}(\sigma_2 / \sigma_1^2) = 0`$ |
 | 18 | `BchPairCell.lean` | `additive_checksum_breaks_swap_symmetry` | Odd-forced modular tag $`t(x) \in 2\mathbb{Z}+1`$ breaks swap symmetry when $`2(t_a - t_b) \not\equiv 0 \pmod{2^{32}}`$ |
 | 19 | `BchPairCell.lean` | `vtc128_breaks_f2_kernel` | Wrapping $`\mathbb{Z}/2^{128}\mathbb{Z}`$ `VTC-128` rejects 4-way $`\mathbb{F}_2`$ witness $`(4, 7, 9, 10)`$ across all $`16`$ sign patterns |
 | 20 | `BchPairCell.lean` | `multi_limb_whitened_linear_recovery` | Closed-form upper-limb recovery $`x_\ell = (M_\ell \oplus \tilde{y}_0 \Delta_\ell) s_1^{-1}`$ |
@@ -36,14 +36,14 @@ This chapter catalogs all **`34` machine-checked Lean 4 theorems** (`31` primary
 | 22 | `PinSketch.lean` | `pinsketch_distinct_roots_unique` | Reciprocal locator roots $`\Lambda_R(z^{-1}) = 0 \iff z \in R`$ |
 | 23 | `PinSketch.lean` | `pinsketch_bch_key_equation` | Newton/BCH key equation annihilation $`\bigoplus_{j=0}^d \Lambda_j S_{s+1+d-j} = 0`$ |
 | 24 | `PinSketch.lean` | `pinsketch_zero_key_and_cell0_crosscheck` | Zero-key signed multiplicity from `cell[0].count` after nonzero root extraction |
-| 25 | `Summary.lean` | `decoder_commit_exact_or_collision` | Under $`\operatorname{Sep}_H`$, accepted `WellFormedDiffLists` transcript equals $`(A \setminus B, B \setminus A)`$ or witnesses a signed `VTC-128` collision |
+| 25 | `Summary.lean` | `decoder_commit_exact_or_collision` | Any VTC-accepted `WellFormedDiffLists` candidate equals $`(A \setminus B, B \setminus A)`$ or witnesses a nonzero signed 128-bit wrapping collision |
 | 26 | `SyncSplitParity.lean` | `sync_haar_split_right_child_conservation` | Unshifted 48-bit `s1`, separate `par`, 3-bit `chk3`: `(48 - h)`-bit wire split recovers $`p_R = (s_{1,P} \gg (48 - h)) \mathbin{\&} 1`$, $`p_L = p_P \oplus p_R`$, prefix-restored $`s_{1,L}`$, $`R = P \oplus L`$, and `0x7`/`0x1` check mask (`h in 1..15`) |
 | 27 | `SyncSplitParity.lean` | `sync_zero_locator_parity_disambiguation` | 1-bit occupancy parity separates $`\varnothing`$ vs $`\{0\}`$, $`\{u\}`$ vs $`\{0, u\}`$, and recovers $`0 \in \Delta`$ |
 | 28 | `SyncGf48Poly0x2D.lean` | `gf48_0x2d_two_pass_clmul_reduction_exact` | Two-pass `0x2D` carryless fold & nibble-spread squaring equal $`C \bmod (x^{48}+x^5+x^3+x^2+1)`$ across all $`2^{96}`$ polynomials |
-| 29 | `SyncGf48Poly0x2D.lean` | `irreducible_x48_x5_x3_x2_1` | Production `9`-multiply `+` final square Itoh–Tsujii inverse (`1,2,3,6,12,5,11,23,24,47`) on $`\mathbb{F}_{2^{48}}^\times`$ and irreducibility of $`x^{48}+x^5+x^3+x^2+1`$ |
+| 29 | `SyncGf48Poly0x2D.lean` | `irreducible_x48_x5_x3_x2_1` | Production `9`-multiply `+` final square Itoh–Tsujii inverse (`1,2,3,6,12,5,11,23,24,47`) on $`\mathbb{F}_{2^{48}}^\times`$ and irreducibility of $`x^{48}+x^5+x^3+x^2+1`$ (`gf48PowBin_eq_pow` helper certifies binary exponentiation) |
 | 30 | `SyncMod4Orient.lean` | `sync_stateless_1bit_mod4_rhs_exact` | 1-bit `rx_a_hi` reconstructs $`(c+r) \bmod 4`$ and projects $`((n_{\mathrm{inc}} - a_4 + b_4) \bmod 4) \gg 1 = \ell \bmod 2`$ for all $`(c, r, \ell) \in \mathbb{N}^3`$ |
-| 31 | `SyncMod4Orient.lean` | `sync_haar_disjoint_leaf_and_m4ri_orientation_sound` | Disjoint-leaf XOR preserves $`\ell_R \bmod 2`$, M4RI row XOR preserves `dotF2 row s = rhs`, zero-row `rhs = 1` rejects, and unit-pivot rows recover `s(j)` |
-| 32 | `Sampler.lean` *(supp.)* | `q24_step_progress_and_monotone` | Positive progress & monotonicity across all `16,384` `(e, m)` `Q24 * Q15` buckets |
+| 31 | `SyncMod4Orient.lean` | `sync_haar_disjoint_leaf_and_m4ri_orientation_sound` | Disjoint-leaf XOR preserves $`\ell_R \bmod 2`$, equal-dimension $`\mathbb{F}_2`$ row XOR preserves `dotF2 row s = rhs`, zero-row `rhs = 1` is algebraically inconsistent (`0 != 1`), and in-range unit-pivot rows project `s[p]` |
+| 32 | `Sampler.lean` *(supp.)* | `q24_step_progress_and_monotone` | Positive progress & transition monotonicity of `next_cell_q24` for ordered supplied inverse deviates `inv1 <= inv2` |
 | 33 | `PinSketch.lean` *(supp.)* | `cnt8_signed_unit_injective` | Modulo-`256` `cnt8` injectivity on signed unit deltas $`\{-1, 0, +1\}`$ |
 | 34 | `Summary.lean` *(supp.)* | `candDiffWeight_eq_iff_exact_sets` | `WellFormedDiffLists` lifts signed weight equality to exact directional set equality |
 

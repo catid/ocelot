@@ -1229,7 +1229,10 @@ static void test_sync_kernels_and_wire_parity(
 
     /* 1. Slots 10, 11, 15: sync_ingest_tile, sync_locator_batch, sync_recover_tile across 8B/16B/32B, decoupled G12/G24 x stateless/stateful, and 0 + all short tails */
     const uint32_t kbs[3] = {8u, 16u, 32u};
-    const uint32_t counts[12] = {0u, 1u, 2u, 3u, 4u, 7u, 8u, 15u, 17u, 31u, 63u, 64u};
+    const uint32_t counts[20] = {
+        0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u,
+        17u, 31u, 63u, 64u
+    };
     for (uint32_t ki = 0u; ki < 3u; ++ki) {
         const uint32_t kb = kbs[ki];
         for (uint32_t g24 = 0u; g24 < 2u; ++g24) {
@@ -1244,7 +1247,7 @@ static void test_sync_kernels_and_wire_parity(
                 ocelot::OcelotSyncPrpCtx prp{};
                 ocelot::sync_prp_init(prp, cfg);
 
-                for (uint32_t ci = 0u; ci < 12u; ++ci) {
+                for (uint32_t ci = 0u; ci < 20u; ++ci) {
                 const uint32_t cnt = counts[ci];
                 alignas(64) uint8_t keys[64 * 32];
                 rng.fill_bytes(keys, static_cast<size_t>(cnt) * kb);
@@ -1662,9 +1665,24 @@ int main() {
             }
         }
         if (kt && kt != kt_sync) {
-            /* Exercise SSSE3+PCLMUL sync slots directly in addition to Pure-SSSE3 kt_sync! (SB-P1-04) */
+            /* Exercise SSSE3+PCLMUL sync slots directly when kt_sync differs! */
             test_sync_kernels_and_wire_parity(scalar, kt);
         }
+#if defined(OCELOT_HAS_KERNEL_SYNC_SSSE3) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
+        if (id == static_cast<int>(OCELOT_ISA_SSSE3) && kt_sync != nullptr) {
+            /* On PCLMUL-capable CPUs, OCELOT_ISA_SSSE3 resolves to hardware-PCLMUL kSsse3Kernels (OC-BUG-01);
+             * also directly exercise pure-SSSE3 (-mno-pclmul) kSyncSsse3PureKernels across all 20 counts + wire KATs! */
+            if (kt != nullptr) {
+                if (kt_sync != kt) {
+                    fail_msg("SSSE3", "ocelot_resolve_sync_kernels", "expected hardware-PCLMUL kSsse3Kernels when PCLMUL is present");
+                }
+            }
+            const ocelot::OcelotKernelTable* pure_s3 = ocelot::ocelot_get_sync_kernels_ssse3_pure();
+            if (pure_s3 && pure_s3 != kt_sync) {
+                test_sync_kernels_and_wire_parity(scalar, pure_s3);
+            }
+        }
+#endif
         if (kt_sync) {
             if (st_sync != OCELOT_OK ||
                 !kt_sync->prf_eval_batch || !kt_sync->splitmix64_step_batch || !kt_sync->gf64_mul_batch ||

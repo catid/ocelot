@@ -2252,6 +2252,7 @@ static constexpr OcelotKernelTable kAvx2GfniKernels = {
     &tu_sync_binary_backsub,
     &tu_sync_recover_tile
 };
+static_assert(ocelot_kernel_table_complete(kAvx2GfniKernels), "kAvx2GfniKernels must populate all 15 kernel slots");
 
 } // namespace avx2_gfni_impl
 } // namespace

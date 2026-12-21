@@ -81,9 +81,17 @@ int main() {
                 }
             }
         }
-        const uint32_t d_trans[6] = {1000u, 1500u, 2048u, 2186u, 2400u, 4096u};
-        for (uint32_t ti = 0u; ti < 6u; ++ti) {
+        const uint32_t d_trans[5] = {1000u, 1500u, 2048u, 2186u, 2400u};
+        for (uint32_t ti = 0u; ti < 5u; ++ti) {
             gcases.push_back({d_trans[ti], kbs[ti % 3u], (ti * 2u + 1u) % 3u, ti & 1u});
+        }
+        /* Complete 18-way Cartesian matrix ({8,16,32}B x {owned,borrowed,stateless} x {G12,G24}) at d = 4,096 (R2-SB-P2-02) */
+        for (uint32_t ki = 0u; ki < 3u; ++ki) {
+            for (uint32_t mode = 0u; mode < 3u; ++mode) {
+                for (uint32_t g24 = 0u; g24 < 2u; ++g24) {
+                    gcases.push_back({4096u, kbs[ki], mode, g24});
+                }
+            }
         }
         for (size_t ci = 0u; ci < gcases.size(); ++ci) {
             const uint32_t d = gcases[ci].d;
@@ -223,8 +231,11 @@ int main() {
             CHECK(ocelot_sync_decoder_ingest_frame(dec, frame, flen) == OCELOT_OK);
             st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
         }
-        /* MUST NOT return OCELOT_OK (silent false reconciliation)! */
-        CHECK(st != OCELOT_OK);
+        /* Final decode at stream exhaustion on inconsistent VTC MUST return OCELOT_CORRUPT (never OCELOT_OK or OCELOT_EXHAUSTED, R2-SA2-P1-02)! */
+        if (st == OCELOT_EXHAUSTED) {
+            st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
+        }
+        CHECK(st == OCELOT_CORRUPT);
         size_t rn = 77u, ln = 88u;
         CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) != OCELOT_OK && rn == 77u && ln == 88u);
     }
@@ -318,6 +329,181 @@ int main() {
         const ocelot_status_t cap1 = ocelot_sync_decoder_decode(dec1, nullptr, 0u);
         const ocelot_status_t cap8 = ocelot_sync_decoder_decode_mt(dec8, nullptr, 0u, 8u, inline_pool8, nullptr, sc8.ptr, dmt);
         CHECK(cap1 == OCELOT_CAPACITY && cap8 == OCELOT_CAPACITY);
+    }
+
+    /* 5. R2-SA2-P0-01 (a): Multi-worker (`d = 526 >= 512`: 266 Tree-0-skewed items in Group 80 [worker 5] + 260 uniform items)
+     *    at small MTU = 256 WITHOUT shortening max_stream_bits: verifies actual parallel worker M4RI status reduction
+     *    when `lb_80 <= 256` passes preparation yet rank-deficient local M4RI sees `nullity > 256` (`OCELOT_NEED_MORE`),
+     *    followed by full byte-exact `OCELOT_OK` recovery once local rows from Trees 1..14 arrive! */
+    {
+        ocelot_sync_config_t cfg{};
+        CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.key_bytes = 8u;
+        cfg.max_keys = 0u;
+        cfg.max_diff = 4096u;
+        cfg.mtu_bytes = 256u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0xD1u + i);
+
+        OcelotSyncPrpCtx prp{};
+        sync_prp_init(prp, cfg);
+        const OcelotKernelTable* kt = ocelot_get_kernels_scalar();
+
+        std::vector<uint64_t> skew_keys;
+        skew_keys.reserve(526u);
+        uint32_t c80 = 0u, c_other = 0u;
+        alignas(64) OcelotSyncIngestTile tile{};
+        alignas(64) OcelotSyncAccumulators acc{};
+        uint64_t coord = 0ULL;
+        uint8_t coeff11[11]{};
+        for (uint64_t cand = 1ULL; (c80 < 266u || c_other < 260u); ++cand) {
+            uint64_t k = sync_core_splitmix64(0x88810000ULL + cand);
+            kt->sync_ingest_tile(&prp, reinterpret_cast<const uint8_t*>(&k), 1u, &tile, &acc);
+            const uint32_t g = static_cast<uint32_t>(tile.p2h[0] & kSyncP2GroupMask);
+            if (g == 80u && c80 < 266u) {
+                /* Avoid Tree-0 top-3 bits == 0..3 (so early Tree-0 split rows in Group 80 are empty -> rank-deficient M4RI nullity > 256,
+                 * while Trees 1..14 remain uniform so subsequent frames raise Group 80 rank >= 10 and solve cleanly!) */
+                const uint64_t loc = tile.u48[0] & kSyncGf48Mask;
+                kt->sync_locator_batch(&prp, &loc, 1u, &coord, coeff11);
+                const uint64_t lw0 = sync_p2_loc_word(g, 0u, static_cast<uint32_t>((coord >> 7u) & kSyncP2SlotMask));
+                const uint32_t lf0 = sync_p2_loc_leaf(lw0, 0u); /* 8-bit leaf 0..255 */
+                if ((lf0 >> 6u) != 3u) continue;
+                skew_keys.push_back(k);
+                ++c80;
+            } else if (g != 80u && c_other < 260u) {
+                skew_keys.push_back(k);
+                ++c_other;
+            }
+        }
+        CHECK(skew_keys.size() == 526u);
+
+        size_t ews = 0u, dws = 0u, dmt = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_mt_scratch_bytes(&cfg, 8u, &dmt) == OCELOT_OK);
+        AlignedBuf ea(ews), da1(dws), da8(dws), sc8(dmt);
+
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t *dec1 = nullptr, *dec8 = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da1.ptr, dws, &dec1) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da8.ptr, dws, &dec8) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_ingest_batch(enc, skew_keys.data(), skew_keys.size()) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec1, nullptr, 0u) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec8, nullptr, 0u) == OCELOT_OK);
+
+        uint32_t mt_dispatches = 0u;
+        auto count_pool8 = [](void* ctx, uint32_t nt, ocelot_task_fn_t fn, void* tctx) {
+            ++(*static_cast<uint32_t*>(ctx));
+            for (uint32_t t = 0u; t < nt; ++t) fn(tctx, t, nt);
+        };
+
+        uint8_t fbuf[256];
+        bool saw_mt_worker_nullity_retry = false;
+        ocelot_status_t st1 = OCELOT_NEED_MORE, st8 = OCELOT_NEED_MORE;
+        for (uint32_t f = 0u; f < 2048u; ++f) {
+            size_t flen = 0u;
+            const ocelot_status_t est = ocelot_sync_encoder_emit_frame(enc, fbuf, sizeof(fbuf), &flen);
+            if (est == OCELOT_EXHAUSTED) break;
+            CHECK(est == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec1, fbuf, flen) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec8, fbuf, flen) == OCELOT_OK);
+            const uint32_t before_d = mt_dispatches;
+            st1 = ocelot_sync_decoder_decode(dec1, nullptr, 0u);
+            st8 = ocelot_sync_decoder_decode_mt(dec8, nullptr, 0u, 8u, count_pool8, &mt_dispatches, sc8.ptr, dmt);
+            CHECK(st1 == st8);
+            if (mt_dispatches > before_d && reinterpret_cast<SyncDecoder*>(dec8)->worker_stage2a_err[5] == kSyncS2aNullityCap) {
+                CHECK(st8 == OCELOT_NEED_MORE);
+                saw_mt_worker_nullity_retry = true;
+            }
+            if (st1 == OCELOT_OK) break;
+        }
+        CHECK(saw_mt_worker_nullity_retry && st1 == OCELOT_OK && st8 == OCELOT_OK && mt_dispatches >= 2u);
+        size_t rn = 0u, ln = 0u;
+        CHECK(ocelot_sync_decoder_diff_counts(dec8, &rn, &ln) == OCELOT_OK && rn == 526u && ln == 0u);
+    }
+
+    /* 6. R2-SA2-P0-01 (b): Exact aggregate-lower-bound counterexample at natural max_stream_bits (`D = 2,431`,
+     *    `B = 3,071` -> 8 local rows per group, 9 groups [0, 16, 32, 48, 64, 80, 96, 112, 120] x 264 items -> lb_g = 256 <= 256,
+     *    aggregate c_lb >= 2,304 > 2,058, and Group 80 [worker 5] avoids Tree-0 left-child bit 63 == 0 so one local split row is empty
+     *    and actual rank <= 7, actual nullity >= 257 > 256!):
+     *    Terminal decode MUST return OCELOT_CAPACITY (NEVER OCELOT_EXHAUSTED) across BOTH 1T and 8T! */
+    {
+        ocelot_sync_config_t cfg{};
+        CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.key_bytes = 8u;
+        cfg.max_keys = 0u;
+        cfg.max_diff = 2431u; /* Exact B = 3,071 natural provisioned stream budget! */
+        cfg.mtu_bytes = 1408u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0xF3u ^ i);
+
+        OcelotSyncPrpCtx prp{};
+        sync_prp_init(prp, cfg);
+        const OcelotKernelTable* kt = ocelot_get_kernels_scalar();
+
+        const uint32_t target_grps[9] = {0u, 16u, 32u, 48u, 64u, 80u, 96u, 112u, 120u};
+        uint32_t gcnt[128] = {0};
+        uint32_t rem_55 = 0u;
+        std::vector<uint64_t> keys_2431;
+        keys_2431.reserve(2431u);
+        alignas(64) OcelotSyncIngestTile tile{};
+        alignas(64) OcelotSyncAccumulators acc{};
+        uint64_t coord = 0ULL;
+        uint8_t coeff11[11]{};
+        for (uint64_t cand = 1ULL; keys_2431.size() < 2431u; ++cand) {
+            uint64_t k = sync_core_splitmix64(0x99920000ULL + cand);
+            kt->sync_ingest_tile(&prp, reinterpret_cast<const uint8_t*>(&k), 1u, &tile, &acc);
+            const uint32_t g = static_cast<uint32_t>(tile.p2h[0] & kSyncP2GroupMask);
+            bool in_t9 = false;
+            for (uint32_t tg : target_grps) if (g == tg) in_t9 = true;
+            if (in_t9) {
+                if (gcnt[g] >= 264u) continue;
+                if (g == 80u) {
+                    const uint64_t loc = tile.u48[0] & kSyncGf48Mask;
+                    kt->sync_locator_batch(&prp, &loc, 1u, &coord, coeff11);
+                    const uint64_t lw0 = sync_p2_loc_word(g, 0u, static_cast<uint32_t>((coord >> 7u) & kSyncP2SlotMask));
+                    const uint32_t lf0 = sync_p2_loc_leaf(lw0, 0u); /* 8-bit leaf 0..255 */
+                    if ((lf0 >> 7u) == 0u) continue;
+                }
+                gcnt[g]++;
+                keys_2431.push_back(k);
+            } else if (g == 1u && rem_55 < 55u) {
+                ++rem_55;
+                keys_2431.push_back(k);
+            }
+        }
+        CHECK(keys_2431.size() == 2431u);
+
+        size_t ews = 0u, dws = 0u, dmt = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_mt_scratch_bytes(&cfg, 8u, &dmt) == OCELOT_OK);
+        AlignedBuf ea(ews), da1(dws), da8(dws), sc8(dmt);
+
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t *dec1 = nullptr, *dec8 = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da1.ptr, dws, &dec1) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da8.ptr, dws, &dec8) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_ingest_batch(enc, keys_2431.data(), keys_2431.size()) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec1, nullptr, 0u) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec8, nullptr, 0u) == OCELOT_OK);
+
+        auto inline_pool8 = [](void* /*ctx*/, uint32_t nt, ocelot_task_fn_t fn, void* tctx) {
+            for (uint32_t t = 0u; t < nt; ++t) fn(tctx, t, nt);
+        };
+
+        uint8_t fbuf[1408];
+        for (;;) {
+            size_t flen = 0u;
+            const ocelot_status_t est = ocelot_sync_encoder_emit_frame(enc, fbuf, sizeof(fbuf), &flen);
+            if (est == OCELOT_EXHAUSTED) break;
+            CHECK(est == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec1, fbuf, flen) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec8, fbuf, flen) == OCELOT_OK);
+        }
+        const ocelot_status_t term1 = ocelot_sync_decoder_decode(dec1, nullptr, 0u);
+        const ocelot_status_t term8 = ocelot_sync_decoder_decode_mt(dec8, nullptr, 0u, 8u, inline_pool8, nullptr, sc8.ptr, dmt);
+        CHECK(term1 == OCELOT_CAPACITY && term8 == OCELOT_CAPACITY);
     }
 
     std::puts("PASS: test_sync_grouped (b=0..100640 bijection, 3x3x2 + d=4096 modes, SA-P0-03 nullity capacity & locator-collision guard)");

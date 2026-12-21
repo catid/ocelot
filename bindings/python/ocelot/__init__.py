@@ -72,6 +72,9 @@ class OcelotError(RuntimeError):
         super().__init__(f"{status_string(self.code)} ({self.code})")
 
 
+_py_mt.set_error_type(OcelotError)
+
+
 def _check(st: int) -> None:
     if st != _ffi.OCELOT_OK:
         raise OcelotError(st)

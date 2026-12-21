@@ -328,7 +328,68 @@ fn subcase_decoder_and_sync_131k_parallel_zero_alloc_and_boundaries() {
     assert_eq!(sync_explicit_bytes, 0);
     assert!(sync_d2 > sync_d1);
 
+    // 2b_stateful (R2-SC1-P2-03): Isolated stateful (Owned & Borrowed) SyncDecoder local MT ingestion
+    // across BOTH cached and explicit scratch paths: 0 heap allocations AND worker dispatch increments!
+    let mut sorted_stateful_arr: Vec<[u8; 8]> = (0u64..2540)
+        .map(|i| ((i + 1).wrapping_mul(0x9E3779B97F4A7C15)).to_le_bytes())
+        .collect();
+    sorted_stateful_arr.sort();
+    let sorted_stateful_flat: Vec<u8> = sorted_stateful_arr.iter().flat_map(|k| *k).collect();
+
+    for borrow_mode in [false, true] {
+        let mut st_flags = 0u32;
+        if borrow_mode {
+            st_flags |= ocelot::OCELOT_SYNC_FLAG_BORROW_SORTED;
+        }
+        let st_cfg = SyncConfig::new(SyncProfile::Gold, 8, 3000, 64)
+            .unwrap()
+            .with_flags(st_flags)
+            .with_mtu_bytes(1408);
+        let mut st_dec_cached = SyncDecoder::new(st_cfg).unwrap();
+        let mut st_dec_explicit = SyncDecoder::new(st_cfg).unwrap();
+        let mut st_scr4 = SyncMtScratch::new_sync_decoder(st_cfg, 4).unwrap();
+
+        // Warm cached & explicit scratch pools
+        st_dec_cached
+            .ingest_local_batch_mt(&sorted_stateful_flat, 4)
+            .unwrap();
+        st_dec_explicit
+            .ingest_local_batch_mt_with_scratch(&sorted_stateful_flat, 4, &mut st_scr4)
+            .unwrap();
+
+        let dc0 = ocelot::total_mt_dispatches();
+        reset_counters();
+        for _ in 0..4 {
+            st_dec_cached.reset(None).unwrap();
+            st_dec_cached
+                .ingest_local_batch_mt(&sorted_stateful_flat, 4)
+                .unwrap();
+        }
+        let st_cached_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+        let st_cached_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+        let dc1 = ocelot::total_mt_dispatches();
+        assert_eq!(st_cached_allocs, 0);
+        assert_eq!(st_cached_bytes, 0);
+        assert!(dc1 >= dc0 + 4);
+
+        let de0 = ocelot::total_mt_dispatches();
+        reset_counters();
+        for _ in 0..4 {
+            st_dec_explicit.reset(None).unwrap();
+            st_dec_explicit
+                .ingest_local_batch_mt_with_scratch(&sorted_stateful_flat, 4, &mut st_scr4)
+                .unwrap();
+        }
+        let st_explicit_allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+        let st_explicit_bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+        let de1 = ocelot::total_mt_dispatches();
+        assert_eq!(st_explicit_allocs, 0);
+        assert_eq!(st_explicit_bytes, 0);
+        assert!(de1 >= de0 + 4);
+    }
+
     // 2c. Sync small-batch shortcut (1 key / 1 thread): 0 allocs AND +0 dispatches
+    let sync_d2_pre = ocelot::total_mt_dispatches();
     reset_counters();
     for _ in 0..4 {
         sync_enc.reset(None).unwrap();
@@ -344,7 +405,7 @@ fn subcase_decoder_and_sync_131k_parallel_zero_alloc_and_boundaries() {
     let sync_d3 = ocelot::total_mt_dispatches();
     assert_eq!(sync_shortcut_allocs, 0);
     assert_eq!(sync_shortcut_bytes, 0);
-    assert_eq!(sync_d3 - sync_d2, 0);
+    assert_eq!(sync_d3 - sync_d2_pre, 0);
 
     // 2d. Exact Sync 1T == MT wire parity + boundary checks (0 and >8 threads rejected)
     let mut sync_1t = SyncEncoder::new(sync_cfg).unwrap();

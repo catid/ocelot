@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"sort"
 	"testing"
 )
 
@@ -442,6 +443,93 @@ func TestZeroAllocsDecoderAndSyncEncoderMT(t *testing.T) {
 		t.Fatalf("Wave 2 Sync E2E zero-alloc check failed: allocs=%v created %d->%d disp %d->%d",
 			allocSyncE2E, syncScrCreated0, syncScrCreated1, syncScrDisp0, syncScrDisp1)
 	}
+	// 3. R2-SC1-P2-03: Isolated stateful SyncDecoder (Owned & Borrowed) local MT ingestion
+	//    dispatch-counter increments AND warmed 0-alloc/op verification across cached & explicit scratch!
+	sortedArr := make([][8]byte, 2540)
+	for i := range sortedArr {
+		binary.LittleEndian.PutUint64(sortedArr[i][:], uint64(i+1)*0x9E3779B97F4A7C15)
+	}
+	sort.Slice(sortedArr, func(i, j int) bool {
+		return bytes.Compare(sortedArr[i][:], sortedArr[j][:]) < 0
+	})
+	sortedStatefulKeys := make([]byte, 0, 2540*8)
+	for _, k := range sortedArr {
+		sortedStatefulKeys = append(sortedStatefulKeys, k[:]...)
+	}
+
+	for _, borrowMode := range []bool{false, true} {
+		stSyncCfg := SyncConfig{
+			Profile:  SyncProfileGold,
+			KeyBytes: 8,
+			MaxKeys:  3000,
+			MaxDiff:  64,
+			MTUBytes: 1408,
+		}
+		if borrowMode {
+			stSyncCfg.Flags |= SyncFlagBorrowSorted
+		}
+		stDecCached, err := NewSyncDecoder(stSyncCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stDecExplicit, err := NewSyncDecoder(stSyncCfg)
+		if err != nil {
+			stDecCached.Close()
+			t.Fatal(err)
+		}
+		stScr4, err := NewSyncDecoderMtScratch(stSyncCfg, 4)
+		if err != nil {
+			stDecExplicit.Close()
+			stDecCached.Close()
+			t.Fatal(err)
+		}
+
+		// Warm cached & explicit scratch pools
+		if err := stDecCached.IngestLocalBatchMT(sortedStatefulKeys, 4); err != nil {
+			t.Fatal(err)
+		}
+		if stDecCached.state.mtScratch == nil {
+			t.Fatalf("stateful SyncDecoder(borrow=%v) failed to allocate cached MT scratch", borrowMode)
+		}
+		if err := stDecExplicit.IngestLocalBatchMTWithScratch(sortedStatefulKeys, 4, stScr4); err != nil {
+			t.Fatal(err)
+		}
+
+		_, cCr0, cDp0 := stDecCached.state.mtScratch.state.poolStats()
+		allocStCached := testing.AllocsPerRun(5, func() {
+			if err := stDecCached.Reset(nil); err != nil {
+				panic(err)
+			}
+			if err := stDecCached.IngestLocalBatchMT(sortedStatefulKeys, 4); err != nil {
+				panic(err)
+			}
+		})
+		_, cCr1, cDp1 := stDecCached.state.mtScratch.state.poolStats()
+		if allocStCached != 0 || cCr1 != cCr0 || cDp1 < cDp0+5 {
+			t.Fatalf("stateful cached IngestLocalBatchMT(borrow=%v) check failed: allocs=%v created %d->%d disp %d->%d",
+				borrowMode, allocStCached, cCr0, cCr1, cDp0, cDp1)
+		}
+
+		_, eCr0, eDp0 := stScr4.state.poolStats()
+		allocStExplicit := testing.AllocsPerRun(5, func() {
+			if err := stDecExplicit.Reset(nil); err != nil {
+				panic(err)
+			}
+			if err := stDecExplicit.IngestLocalBatchMTWithScratch(sortedStatefulKeys, 4, stScr4); err != nil {
+				panic(err)
+			}
+		})
+		_, eCr1, eDp1 := stScr4.state.poolStats()
+		if allocStExplicit != 0 || eCr1 != eCr0 || eDp1 < eDp0+5 {
+			t.Fatalf("stateful explicit IngestLocalBatchMTWithScratch(borrow=%v) check failed: allocs=%v created %d->%d disp %d->%d",
+				borrowMode, allocStExplicit, eCr0, eCr1, eDp0, eDp1)
+		}
+
+		stScr4.Close()
+		stDecExplicit.Close()
+		stDecCached.Close()
+	}
+
 	t.Logf("ZERO_ALLOC_MT_RECEIPT: stream_dec_explicit=%.1f stream_dec_cached=%.1f sync_e2e=%.1f",
 		allocDecWithScratch, allocDecCached, allocSyncE2E)
 }

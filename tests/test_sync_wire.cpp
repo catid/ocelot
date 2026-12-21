@@ -356,9 +356,194 @@ int main() {
         CHECK(ocelot_sync_wire_header_decode(bad, 33u, &wh) != OCELOT_OK);
     }
 
-    #if !defined(__EMSCRIPTEN__)
+    /* 4a. R2-SD-P1-01: Blind scheduling terminal retry when terminal frame fills MTU to the exact byte */
+    {
+        ocelot_sync_config_t cfg_probe{};
+        CHECK(ocelot_sync_config_init(&cfg_probe, sizeof(cfg_probe)) == OCELOT_OK);
+        cfg_probe.key_bytes = 32u;
+        cfg_probe.max_keys  = 0u;
+        cfg_probe.max_diff  = 64u;
+        cfg_probe.mtu_bytes = 1408u;
+        for (uint32_t si = 0u; si < 16u; ++si) cfg_probe.session_id[si] = static_cast<uint8_t>(0x60u + si);
+
+        size_t ews0 = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg_probe, &ews0) == OCELOT_OK);
+        AlignedBuf ea0(ews0);
+        ocelot_sync_encoder_t* ep0 = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg_probe, ea0.ptr, ews0, &ep0) == OCELOT_OK);
+        uint64_t total_pay_bytes = 0ULL;
+        std::vector<uint8_t> ftmp(1408u);
+        for (;;) {
+            size_t fl = 0u;
+            const ocelot_status_t fe = ocelot_sync_encoder_emit_frame(ep0, ftmp.data(), ftmp.size(), &fl);
+            if (fe == OCELOT_EXHAUSTED) break;
+            CHECK(fe == OCELOT_OK);
+            total_pay_bytes += (total_pay_bytes == 0ULL) ? (fl - 32u) : (fl - 16u);
+        }
+        /* Pick mtu_exact in [96..8192] so total_pay_bytes == (mtu_exact - 32) + k * (mtu_exact - 16) -> final frame == mtu_exact! */
+        uint32_t mtu_exact = 0u;
+        for (uint32_t m = 128u; m <= 4096u; ++m) {
+            const uint64_t p0 = m - 32u;
+            const uint64_t pc = m - 16u;
+            if (total_pay_bytes > p0 && ((total_pay_bytes - p0) % pc) == 0ULL) {
+                mtu_exact = m;
+                break;
+            }
+        }
+        CHECK(mtu_exact >= 128u);
+
+        ocelot_sync_config_t cfg_ex = cfg_probe;
+        cfg_ex.mtu_bytes = mtu_exact;
+        size_t ews = 0u, dws = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg_ex, &ews) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg_ex, &dws) == OCELOT_OK);
+        AlignedBuf ea(ews), da(dws);
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t* dec = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg_ex, ea.ptr, ews, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg_ex, da.ptr, dws, &dec) == OCELOT_OK);
+
+        std::vector<uint8_t> rem64(64u * 32u, 0u);
+        for (uint32_t k = 0u; k < 64u; ++k) {
+            const uint64_t v0 = 0xD1000000ULL + k;
+            std::memcpy(rem64.data() + static_cast<size_t>(k) * 32u, &v0, 8u);
+        }
+        CHECK(ocelot_sync_encoder_ingest_batch(enc, rem64.data(), 64u) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec, nullptr, 0u) == OCELOT_OK);
+
+        /* Set next_try_pay beyond total_pay_bytes on the penultimate frame so terminal exact-MTU frame requires EOF terminal retry */
+        std::vector<uint8_t> fbuf(mtu_exact);
+        uint64_t cur_pay = 0ULL;
+        uint64_t next_try_pay = total_pay_bytes + 1024ULL;
+        size_t last_flen = 0u;
+        bool unattempted = false;
+        ocelot_status_t st = OCELOT_NEED_MORE;
+        while (st == OCELOT_NEED_MORE) {
+            size_t fl = 0u;
+            const ocelot_status_t fe = ocelot_sync_encoder_emit_frame(enc, fbuf.data(), fbuf.size(), &fl);
+            if (fe == OCELOT_EXHAUSTED && unattempted) {
+                st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
+                unattempted = false;
+                break;
+            }
+            CHECK(fe == OCELOT_OK);
+            last_flen = fl;
+            cur_pay += (cur_pay == 0ULL) ? (fl - 32u) : (fl - 16u);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec, fbuf.data(), fl) == OCELOT_OK);
+            unattempted = true;
+            if (cur_pay >= next_try_pay) {
+                st = ocelot_sync_decoder_decode(dec, nullptr, 0u);
+                unattempted = false;
+            }
+        }
+        CHECK(last_flen == mtu_exact);
+        CHECK(st == OCELOT_OK);
+        size_t rn = 0u, ln = 0u;
+        CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == 64u && ln == 0u);
+    }
+
+#if !defined(__EMSCRIPTEN__)
+    /* 4b. R2-SD-P1-01: Both 1T and 8T 32B stateless d=100,000 G12 MTU=1408 blind_geom16 terminal retry fixtures */
+    {
+        auto seq_pool_cb = [](void* /*ctx*/, uint32_t nt, void (*fn)(void*, uint32_t, uint32_t), void* tctx) {
+            for (uint32_t tid = 0u; tid < nt; ++tid) fn(tctx, tid, nt);
+        };
+        const uint32_t d_tot = 100000u;
+        const uint32_t d_rem = 50000u;
+        const uint32_t d_loc = 50000u;
+        std::vector<uint8_t> rem_keys(static_cast<size_t>(d_rem) * 32u, 0u);
+        std::vector<uint8_t> loc_keys(static_cast<size_t>(d_loc) * 32u, 0u);
+        auto fill32 = [](uint8_t* dst, uint64_t dom, uint32_t idx) {
+            uint64_t z = ((dom << 60u) | static_cast<uint64_t>(idx + 1u) | (0x03BCC909ULL << 32u)) + 0x9E3779B97F4A7C15ULL;
+            auto sm = [](uint64_t x) {
+                x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+                x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+                return x ^ (x >> 31u);
+            };
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                const uint64_t vw = sm(z + static_cast<uint64_t>(w) * 0x9E3779B97F4A7C15ULL);
+                std::memcpy(dst + w * 8u, &vw, 8u);
+            }
+        };
+        for (uint32_t i = 0u; i < d_rem; ++i) fill32(rem_keys.data() + static_cast<size_t>(i) * 32u, 1ULL, i);
+        for (uint32_t i = 0u; i < d_loc; ++i) fill32(loc_keys.data() + static_cast<size_t>(i) * 32u, 2ULL, i);
+
+        ocelot_sync_config_t cfg100k{};
+        CHECK(ocelot_sync_config_init(&cfg100k, sizeof(cfg100k)) == OCELOT_OK);
+        cfg100k.key_bytes = 32u;
+        cfg100k.max_keys  = 0u;
+        cfg100k.max_diff  = d_tot;
+        cfg100k.mtu_bytes = 1408u;
+        for (uint32_t si = 0u; si < 16u; ++si) cfg100k.session_id[si] = static_cast<uint8_t>(0x20u + si);
+
+        size_t ews = 0u, dws = 0u, emt8 = 0u, dmt8 = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg100k, &ews) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg100k, &dws) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_mt_scratch_bytes(&cfg100k, 8u, &emt8) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_mt_scratch_bytes(&cfg100k, 8u, &dmt8) == OCELOT_OK);
+        AlignedBuf ea(ews), da1(dws), da8(dws), emta(emt8), dmta(dmt8);
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t* dec1 = nullptr;
+        ocelot_sync_decoder_t* dec8 = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg100k, ea.ptr, ews, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg100k, da1.ptr, dws, &dec1) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg100k, da8.ptr, dws, &dec8) == OCELOT_OK);
+
+        CHECK(ocelot_sync_encoder_ingest_batch_mt(enc, rem_keys.data(), d_rem, 8u, seq_pool_cb, nullptr, emta.ptr, emt8) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec1, loc_keys.data(), d_loc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch_mt(dec8, loc_keys.data(), d_loc, 8u, seq_pool_cb, nullptr, dmta.ptr, dmt8) == OCELOT_OK);
+
+        /* Pre-emit all frames once and run blind_geom16 independently on 1T and 8T */
+        std::vector<std::vector<uint8_t>> frames;
+        std::vector<uint8_t> fbuf(1408u);
+        for (;;) {
+            size_t fl = 0u;
+            const ocelot_status_t fe = ocelot_sync_encoder_emit_frame(enc, fbuf.data(), fbuf.size(), &fl);
+            if (fe == OCELOT_EXHAUSTED) break;
+            CHECK(fe == OCELOT_OK);
+            frames.emplace_back(fbuf.data(), fbuf.data() + fl);
+        }
+        CHECK(frames.size() == 2491u);
+        CHECK(frames.back().size() == 873u);
+
+        for (uint32_t thr : {1u, 8u}) {
+            ocelot_sync_decoder_t* dec = (thr == 1u) ? dec1 : dec8;
+            uint64_t cur_pay = 0ULL;
+            uint64_t next_try_pay = 0ULL;
+            bool unattempted = false;
+            bool solved_on_terminal_eof = false;
+            ocelot_status_t st = OCELOT_NEED_MORE;
+            for (size_t fi = 0u; fi < frames.size() && st == OCELOT_NEED_MORE; ++fi) {
+                const size_t fl = frames[fi].size();
+                const size_t hf = (fi == 0u) ? 32u : 16u;
+                cur_pay += (fl - hf);
+                CHECK(ocelot_sync_decoder_ingest_frame(dec, frames[fi].data(), fl) == OCELOT_OK);
+                unattempted = true;
+                if (cur_pay >= next_try_pay) {
+                    st = (thr > 1u)
+                        ? ocelot_sync_decoder_decode_mt(dec, nullptr, 0u, thr, seq_pool_cb, nullptr, dmta.ptr, dmt8)
+                        : ocelot_sync_decoder_decode(dec, nullptr, 0u);
+                    unattempted = false;
+                    if (st == OCELOT_NEED_MORE) {
+                        const uint64_t step = std::max<uint64_t>(1408u - 16u, cur_pay / 16ULL);
+                        next_try_pay = cur_pay + step;
+                    }
+                }
+            }
+            if (st == OCELOT_NEED_MORE && unattempted) {
+                st = (thr > 1u)
+                    ? ocelot_sync_decoder_decode_mt(dec, nullptr, 0u, thr, seq_pool_cb, nullptr, dmta.ptr, dmt8)
+                    : ocelot_sync_decoder_decode(dec, nullptr, 0u);
+                solved_on_terminal_eof = (st == OCELOT_OK);
+            }
+            CHECK(st == OCELOT_OK && solved_on_terminal_eof);
+            size_t rn = 0u, ln = 0u;
+            CHECK(ocelot_sync_decoder_diff_counts(dec, &rn, &ln) == OCELOT_OK && rn == d_rem && ln == d_loc);
+        }
+    }
+
     verify_shared_4lang_kats();
 #endif
-    std::puts("PASS: test_sync_wire (OCSY 16B header, d=0, arbitrary MTU bit-cut invariance & malformed input gates)");
+    std::puts("PASS: test_sync_wire (OCSY 16B header, d=0, arbitrary MTU bit-cut invariance, blind terminal retry & malformed input gates)");
     return 0;
 }

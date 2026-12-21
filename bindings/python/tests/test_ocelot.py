@@ -4170,16 +4170,187 @@ def test_sync_r2_callback_abi_reentrancy_contiguous_ssse3_and_4lang_kats() -> No
             assert isinstance(exp_dec.rel_err, ocelot.OcelotError) and exp_dec.rel_err.code == _ffi.OCELOT_BAD_STATE
             assert re_dec.diff_counts() == (0, 0)
 
-    # SC1-P0-01: Forced Pure-SSSE3 sync round-trip on x86_64
-    if platform.machine().lower() in ("x86_64", "amd64"):
-        cfg_s = ocelot.SyncConfig(
-            key_bytes=16,
-            max_keys=128,
-            max_diff=32,
-            mtu_bytes=192,
-            isa_override=ocelot.Isa.SSSE3,
-            session_id=b"\x42" * 16,
-        )
+        # R2-SC1-P1-02: Reentrant close() in BOTH __buffer__ and __release_buffer__ on SyncEncoder and SyncDecoder
+        def _req(cond: bool, msg: str) -> None:
+            if not cond:
+                raise AssertionError(msg)
+
+        with ocelot.SyncEncoder(cfg_b) as ce_enc, ocelot.SyncDecoder(cfg_b) as ce_dec:
+            k64c = bytearray(raw_contig[:64])
+            ce_enc.ingest_batch(k64c)
+            ce_dec.ingest_local_batch(k64c)
+
+            f_buf_c = bytearray(cfg_b.frame_bytes_bound())
+            exp_enc_cls = _ReentrantExporter(
+                f_buf_c,
+                on_get=lambda: ce_enc.close(),
+                on_rel=lambda: ce_enc.close(),
+            )
+            n_c = ce_enc.emit_frame_into(exp_enc_cls)
+            _req(n_c == cfg_b.frame_bytes_bound(), f"unexpected emitted bytes: {n_c}")
+            _req(
+                isinstance(exp_enc_cls.get_err, ocelot.OcelotError)
+                and exp_enc_cls.get_err.code == _ffi.OCELOT_BAD_STATE,
+                f"encoder __buffer__ close() not rejected: {exp_enc_cls.get_err!r}",
+            )
+            _req(
+                isinstance(exp_enc_cls.rel_err, ocelot.OcelotError)
+                and exp_enc_cls.rel_err.code == _ffi.OCELOT_BAD_STATE,
+                f"encoder __release_buffer__ close() not rejected: {exp_enc_cls.rel_err!r}",
+            )
+            _req(not ce_enc._native.is_closed, "encoder unexpectedly closed during active operation")
+            f2_c = ce_enc.emit_frame()
+            _req(len(f2_c) == cfg_b.frame_bytes_bound(), "encoder unusable after rejected reentrant close()")
+
+            ce_dec.ingest_frame(memoryview(f_buf_c)[:n_c])
+            exp_dec_cls = _ReentrantExporter(
+                k64c,
+                on_get=lambda: ce_dec.close(),
+                on_rel=lambda: ce_dec.close(),
+            )
+            prog_c = ce_dec.decode(exp_dec_cls)
+            _req(prog_c == ocelot.DecodeProgress.SOLVED, f"unexpected decode status: {prog_c!r}")
+            _req(
+                isinstance(exp_dec_cls.get_err, ocelot.OcelotError)
+                and exp_dec_cls.get_err.code == _ffi.OCELOT_BAD_STATE,
+                f"decoder __buffer__ close() not rejected: {exp_dec_cls.get_err!r}",
+            )
+            _req(
+                isinstance(exp_dec_cls.rel_err, ocelot.OcelotError)
+                and exp_dec_cls.rel_err.code == _ffi.OCELOT_BAD_STATE,
+                f"decoder __release_buffer__ close() not rejected: {exp_dec_cls.rel_err!r}",
+            )
+            _req(not ce_dec._native.is_closed, "decoder unexpectedly closed during active operation")
+            _req(ce_dec.diff_counts() == (0, 0), "immediate diff_counts() failed after rejected reentrant close()")
+
+        # R2-SC1-P1-01 (a): Reciprocal merge_partial() across two concurrent __buffer__ callbacks MUST never deadlock
+        with ocelot.SyncEncoder(cfg_b) as m_enc1, ocelot.SyncEncoder(cfg_b) as m_enc2, ocelot.SyncDecoder(cfg_b) as m_dec:
+            bar = threading.Barrier(2, timeout=2.0)
+            k_left = bytearray(raw_contig[:32])
+            k_right = bytearray(raw_contig[32:64])
+            m_errs = [None, None]
+            t_errs = []
+
+            def _mk_recip_on_get(idx: int, me_enc: ocelot.SyncEncoder, peer_enc: ocelot.SyncEncoder):
+                def _cb():
+                    bar.wait()
+                    try:
+                        me_enc.merge_partial(peer_enc)
+                    except BaseException as exc:
+                        m_errs[idx] = exc
+                return _cb
+
+            exp_m1 = _ReentrantExporter(k_left, on_get=_mk_recip_on_get(0, m_enc1, m_enc2))
+            exp_m2 = _ReentrantExporter(k_right, on_get=_mk_recip_on_get(1, m_enc2, m_enc1))
+
+            def _run_ing(enc_obj, exp_obj):
+                try:
+                    enc_obj.ingest_batch(exp_obj)
+                except BaseException as exc:
+                    t_errs.append(exc)
+
+            th1 = threading.Thread(target=_run_ing, args=(m_enc1, exp_m1))
+            th2 = threading.Thread(target=_run_ing, args=(m_enc2, exp_m2))
+            th1.start()
+            th2.start()
+            th1.join(timeout=2.0)
+            th2.join(timeout=2.0)
+            _req(not th1.is_alive() and not th2.is_alive(), "reciprocal merge_partial deadlocked across __buffer__")
+            _req(t_errs == [], f"unexpected outer ingest errors: {t_errs!r}")
+            _req(exp_m1.get_err is None and exp_m2.get_err is None, "unexpected barrier failure in reciprocal __buffer__")
+            for idx_e, me_e in enumerate(m_errs):
+                _req(
+                    isinstance(me_e, ocelot.OcelotError) and me_e.code == _ffi.OCELOT_BAD_STATE,
+                    f"reciprocal merge_partial[{idx_e}] expected BAD_STATE, got {me_e!r}",
+                )
+            # Non-conflicting merge_partial outside callbacks succeeds and produces exact 8-key union
+            m_enc1.merge_partial(m_enc2)
+            m_dec.ingest_local_batch(b"")
+            m_dec.ingest_frame(m_enc1.emit_frame())
+            _req(m_dec.decode(b"") == ocelot.DecodeProgress.SOLVED, "merged encoder did not solve")
+            _req(m_dec.diff_counts() == (8, 0), f"unexpected merged diff counts: {m_dec.diff_counts()!r}")
+
+        # R2-SC1-P1-01 (b): Bounded cross-thread peer operations during BOTH __buffer__ and __release_buffer__
+        with ocelot.SyncEncoder(cfg_b) as p_enc, ocelot.SyncEncoder(cfg_b) as p_aux, ocelot.SyncDecoder(cfg_b) as p_dec:
+            k64p = bytearray(raw_contig[:64])
+
+            def _spawn_peer_checks(phase_out: list, ops):
+                done_ev = threading.Event()
+                captured = []
+
+                def _peer():
+                    try:
+                        for fn in ops:
+                            try:
+                                fn()
+                                captured.append(None)
+                            except BaseException as exc:
+                                captured.append(exc)
+                    finally:
+                        done_ev.set()
+
+                pth = threading.Thread(target=_peer)
+                pth.start()
+                ok_wait = done_ev.wait(timeout=2.0)
+                pth.join(timeout=2.0)
+                _req(ok_wait and not pth.is_alive(), "peer sync operation blocked during active buffer callback")
+                phase_out.extend(captured)
+
+            enc_get_res, enc_rel_res = [], []
+            enc_peer_ops = [
+                lambda: p_enc.ingest_batch(b""),
+                lambda: p_enc.emit_frame(),
+                lambda: p_enc.reset(None),
+                lambda: p_enc.merge_partial(p_aux),
+                lambda: p_aux.merge_partial(p_enc),
+            ]
+            exp_peer_ing = _ReentrantExporter(
+                k64p,
+                on_get=lambda: _spawn_peer_checks(enc_get_res, enc_peer_ops),
+                on_rel=lambda: _spawn_peer_checks(enc_rel_res, enc_peer_ops),
+            )
+            # Cold ingest_batch_mt exercises callback protection across probe + warm execution!
+            p_enc.ingest_batch_mt(exp_peer_ing, num_threads=2)
+            _req(exp_peer_ing.get_err is None and exp_peer_ing.rel_err is None, "peer check failed inside encoder callbacks")
+            _req(len(enc_get_res) >= len(enc_peer_ops) and len(enc_rel_res) >= len(enc_peer_ops), "missing peer checks")
+            for exc_item in enc_get_res + enc_rel_res:
+                _req(
+                    isinstance(exc_item, ocelot.OcelotError) and exc_item.code == _ffi.OCELOT_BAD_STATE,
+                    f"expected peer BAD_STATE during encoder callback, got {exc_item!r}",
+                )
+
+            p_dec.ingest_local_batch(k64p)
+            p_dec.ingest_frame(p_enc.emit_frame())
+            dec_get_res, dec_rel_res = [], []
+            dec_peer_ops = [
+                lambda: p_dec.diff_counts(),
+                lambda: p_dec.extract_diff(),
+                lambda: p_dec.reset(None),
+            ]
+            exp_peer_dec = _ReentrantExporter(
+                k64p,
+                on_get=lambda: _spawn_peer_checks(dec_get_res, dec_peer_ops),
+                on_rel=lambda: _spawn_peer_checks(dec_rel_res, dec_peer_ops),
+            )
+            _req(p_dec.decode(exp_peer_dec) == ocelot.DecodeProgress.SOLVED, "decoder peer-callback decode failed")
+            _req(exp_peer_dec.get_err is None and exp_peer_dec.rel_err is None, "peer check failed inside decoder callbacks")
+            for exc_item in dec_get_res + dec_rel_res:
+                _req(
+                    isinstance(exc_item, ocelot.OcelotError) and exc_item.code == _ffi.OCELOT_BAD_STATE,
+                    f"expected peer BAD_STATE during decoder callback, got {exc_item!r}",
+                )
+            _req(p_dec.diff_counts() == (0, 0), "decoder unusable after peer-callback rejections")
+
+    # SC1-P0-01 + R2-SC1-P2-02: Forced SSSE3 sync round-trip when runtime SSSE3 is present, UNSUPPORTED_ISA otherwise
+    cfg_s = ocelot.SyncConfig(
+        key_bytes=16,
+        max_keys=128,
+        max_diff=32,
+        mtu_bytes=192,
+        isa_override=ocelot.Isa.SSSE3,
+        session_id=b"\x42" * 16,
+    )
+    if _py_mt.cpu_has_ssse3():
         with ocelot.SyncEncoder(cfg_s) as es, ocelot.SyncDecoder(cfg_s) as ds:
             rem_s = b"".join(struct.pack("<QQ", 0x1000 + i, 0xAAAABBBBCCCCDDDD) for i in range(20))
             loc_s = rem_s + b"".join(struct.pack("<QQ", 0x9000 + i, 0x5555666677778888) for i in range(5))
@@ -4193,6 +4364,13 @@ def test_sync_r2_callback_abi_reentrancy_contiguous_ssse3_and_4lang_kats() -> No
                     solved_s = True
                     break
             assert solved_s and ds.diff_counts() == (7, 5)
+    else:
+        with pytest.raises(ocelot.OcelotError) as exc_es:
+            ocelot.SyncEncoder(cfg_s)
+        assert exc_es.value.code == _ffi.OCELOT_UNSUPPORTED_ISA
+        with pytest.raises(ocelot.OcelotError) as exc_ds:
+            ocelot.SyncDecoder(cfg_s)
+        assert exc_ds.value.code == _ffi.OCELOT_UNSUPPORTED_ISA
 
     # SC1-P1-06: Shared 4-language C99 KAT corpus verification
     kat_path = Path(__file__).resolve().parents[3] / "tests" / "vectors" / "ocsy_4lang_kats.txt"

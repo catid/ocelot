@@ -5,7 +5,9 @@ import contextlib
 import io
 import json
 import pathlib
+import subprocess
 import sys
+import tempfile
 
 REQUIRED_KEYS = {
     "schema", "isa", "mode", "head", "threads", "key_bytes", "n_shared",
@@ -34,6 +36,10 @@ VALID_MODES = {"stateful_borrowed", "stateful_owned", "stateless"}
 VALID_HEADS = {"G12", "G24"}
 VALID_SCHEDULES = {"blind_geom16", "oracle_d"}
 
+PUB_N_BASE = 1_000_000
+PUB_REMOTE_PCT = 50
+PUB_MTU_BYTES = 1408
+
 FULL_GRID_D = (
     0, 1, 2, 3, 10, 11, 12, 13, 22, 24, 25,
     100, 350, 700, 1000, 1500, 2048, 2186, 2400, 3000, 4096,
@@ -43,10 +49,50 @@ QUICK_GRID_D = (0, 10, 100, 1000, 10000, 100000)
 X86_ISAS = ("SCALAR", "SSSE3", "AVX2", "AVX2_GFNI", "AVX512", "AVX512_GFNI_VAES")
 
 
+def canonical_pub_workload(d_total: int) -> tuple[int, int, int]:
+    """Return canonical Million-Key (n_shared, d_remote, d_local) matching sync_dataset.hpp."""
+    d_rem = (d_total * PUB_REMOTE_PCT + 50) // 100
+    if d_rem > d_total:
+        d_rem = d_total
+    d_loc = d_total - d_rem
+    max_side = d_rem if d_rem > d_loc else d_loc
+    n_shared = (PUB_N_BASE - max_side) if PUB_N_BASE > max_side else 0
+    return n_shared, d_rem, d_loc
+
+
+def is_canonical_pub_workload(rec: dict) -> bool:
+    exp_sh, exp_rem, exp_loc = canonical_pub_workload(rec["d"])
+    return (
+        rec["n_shared"] == exp_sh
+        and rec["d_remote"] == exp_rem
+        and rec["d_local"] == exp_loc
+    )
+
+
+def expected_pub_grid_keys() -> set[tuple]:
+    expected: set[tuple] = set()
+    for kb in (8, 32):
+        for mode in ("stateful_borrowed", "stateless"):
+            for d_pt in FULL_GRID_D:
+                sh, dr, dl = canonical_pub_workload(d_pt)
+                expected.add(("AVX512_GFNI_VAES", mode, "G12", 8, kb, sh, d_pt, dr, dl, PUB_MTU_BYTES))
+    for isa in X86_ISAS:
+        for kb in (8, 32):
+            for d_pt in QUICK_GRID_D:
+                sh, dr, dl = canonical_pub_workload(d_pt)
+                expected.add((isa, "stateful_borrowed", "G12", 1, kb, sh, d_pt, dr, dl, PUB_MTU_BYTES))
+    for mode, kb in (("stateless", 8), ("stateless", 32), ("stateful_owned", 8)):
+        for d_pt in QUICK_GRID_D:
+            sh, dr, dl = canonical_pub_workload(d_pt)
+            expected.add(("AVX512_GFNI_VAES", mode, "G12", 1, kb, sh, d_pt, dr, dl, PUB_MTU_BYTES))
+    return expected
+
+
 def validate_records(lines: list[str], source_label: str = "<memory>", require_pub_grid: bool = False) -> tuple[int, list[dict]]:
     errs = 0
     recs: list[dict] = []
     seen_configs: dict[tuple, int] = {}
+    seen_pub_cells: dict[tuple, int] = {}
 
     for lineno, raw in enumerate(lines, 1):
         if not raw.strip():
@@ -186,13 +232,37 @@ def validate_records(lines: list[str], source_label: str = "<memory>", require_p
 
         cfg_key = (
             rec["isa"], rec["mode"], rec["head"], rec["threads"],
-            rec["key_bytes"], rec["n_shared"], rec["d"], rec["mtu_bytes"],
+            rec["key_bytes"], rec["n_shared"], rec["d"],
+            rec["d_remote"], rec["d_local"], rec["mtu_bytes"],
         )
         if cfg_key in seen_configs:
             print(f"{source_label}:{lineno}: duplicate configuration (already at line {seen_configs[cfg_key]}): {cfg_key}", file=sys.stderr)
             errs += 1
         else:
             seen_configs[cfg_key] = lineno
+
+        if require_pub_grid:
+            exp_sh, exp_rem, exp_loc = canonical_pub_workload(rec["d"])
+            if (rec["n_shared"], rec["d_remote"], rec["d_local"]) != (exp_sh, exp_rem, exp_loc):
+                print(
+                    f"{source_label}:{lineno}: non-canonical publication workload "
+                    f"(n_shared={rec['n_shared']}, d_remote={rec['d_remote']}, d_local={rec['d_local']}) "
+                    f"!= expected ({exp_sh}, {exp_rem}, {exp_loc}) for d={rec['d']}",
+                    file=sys.stderr,
+                )
+                errs += 1
+            pub_cell = (
+                rec["isa"], rec["mode"], rec["head"], rec["threads"],
+                rec["key_bytes"], rec["d"], rec["mtu_bytes"],
+            )
+            if pub_cell in seen_pub_cells:
+                print(
+                    f"{source_label}:{lineno}: duplicate publication cell (already at line {seen_pub_cells[pub_cell]}): {pub_cell}",
+                    file=sys.stderr,
+                )
+                errs += 1
+            else:
+                seen_pub_cells[pub_cell] = lineno
 
         recs.append(rec)
 
@@ -201,31 +271,42 @@ def validate_records(lines: list[str], source_label: str = "<memory>", require_p
         errs += 1
         return errs, recs
 
+    # Enforce homogeneous scheduling metadata across all rows in one dataset (never mix blind, oracle, and historical!)
+    sched_tags = {
+        (r.get("schedule_policy"), "max_diff" in r)
+        for r in recs
+    }
+    if len(sched_tags) > 1:
+        print(
+            f"{source_label}: heterogeneous scheduling/capacity metadata across dataset: {sorted(str(x) for x in sched_tags)}",
+            file=sys.stderr,
+        )
+        errs += 1
+    if any(r.get("schedule_policy") == "oracle_d" for r in recs) and require_pub_grid:
+        print(f"{source_label}: oracle_d schedule is forbidden in publication grid", file=sys.stderr)
+        errs += 1
+    if any(r.get("schedule_policy") == "blind_geom16" and r.get("max_diff") != 100000 for r in recs) and require_pub_grid:
+        print(f"{source_label}: blind_geom16 publication grid requires fixed max_diff == 100000", file=sys.stderr)
+        errs += 1
+
     if require_pub_grid:
-        present = {
-            (r["isa"], r["mode"], r["head"], r["threads"], r["key_bytes"], r["d"], r["mtu_bytes"])
+        expected_full = expected_pub_grid_keys()
+        present_full = {
+            (
+                r["isa"], r["mode"], r["head"], r["threads"],
+                r["key_bytes"], r["n_shared"], r["d"],
+                r["d_remote"], r["d_local"], r["mtu_bytes"],
+            )
             for r in recs
         }
-        for kb in (8, 32):
-            for mode in ("stateful_borrowed", "stateless"):
-                for d_pt in FULL_GRID_D:
-                    k = ("AVX512_GFNI_VAES", mode, "G12", 8, kb, d_pt, 1408)
-                    if k not in present:
-                        print(f"{source_label}: missing 8T publication-grid cell {k}", file=sys.stderr)
-                        errs += 1
-        for isa in X86_ISAS:
-            for kb in (8, 32):
-                for d_pt in QUICK_GRID_D:
-                    k = (isa, "stateful_borrowed", "G12", 1, kb, d_pt, 1408)
-                    if k not in present:
-                        print(f"{source_label}: missing 1T ISA scaling cell {k}", file=sys.stderr)
-                        errs += 1
-        for mode, kb in (("stateless", 8), ("stateless", 32), ("stateful_owned", 8)):
-            for d_pt in QUICK_GRID_D:
-                k = ("AVX512_GFNI_VAES", mode, "G12", 1, kb, d_pt, 1408)
-                if k not in present:
-                    print(f"{source_label}: missing 1T membership baseline cell {k}", file=sys.stderr)
-                    errs += 1
+        missing_cells = sorted(expected_full - present_full)
+        unexpected_cells = sorted(present_full - expected_full)
+        for mc in missing_cells:
+            print(f"{source_label}: missing publication-grid cell {mc}", file=sys.stderr)
+            errs += 1
+        for uc in unexpected_cells:
+            print(f"{source_label}: unexpected non-publication cell {uc}", file=sys.stderr)
+            errs += 1
 
     return errs, recs
 
@@ -233,6 +314,44 @@ def validate_records(lines: list[str], source_label: str = "<memory>", require_p
 def validate_file(path: pathlib.Path, require_pub_grid: bool = False) -> int:
     errs, _ = validate_records(path.read_text().splitlines(), str(path), require_pub_grid=require_pub_grid)
     return errs
+
+
+def _synth_pub_grid_records(schedule_policy=None) -> list[dict]:
+    out: list[dict] = []
+    for (isa, mode, head, thr, kb, sh, d_pt, dr, dl, mtu) in sorted(expected_pub_grid_keys()):
+        rec = {
+            "schema": "ocelot_sync_v1",
+            "isa": isa,
+            "mode": mode,
+            "head": head,
+            "threads": thr,
+            "key_bytes": kb,
+            "n_shared": sh,
+            "d": d_pt,
+            "d_remote": dr,
+            "d_local": dl,
+            "mtu_bytes": mtu,
+            "frames": 1,
+            "datagram_bytes": 160,
+            "payload_bytes": 128,
+            "consumed_bits": 1020,
+            "final_pad_bits": 4,
+            "encode_median_ns": 1000000,
+            "local_ingest_median_ns": 1000000,
+            "decode_median_ns": 1000000,
+            "enc_workspace_bytes": 3276800,
+            "dec_engine_bytes": 3293184,
+            "dec_index_bytes": 16777216 if mode == "stateful_owned" else 0,
+            "enc_mt_scratch_bytes": (thr - 1) * 131072 if thr > 1 else 0,
+            "dec_mt_scratch_bytes": (thr - 1) * 262144 if thr > 1 else 0,
+            "status": "ok",
+            "verification": "exact_match",
+        }
+        if schedule_policy is not None:
+            rec["max_diff"] = 100000
+            rec["schedule_policy"] = schedule_policy
+        out.append(rec)
+    return out
 
 
 def run_self_test() -> int:
@@ -269,8 +388,19 @@ def run_self_test() -> int:
         print("SELF-TEST FAIL: good record rejected", file=sys.stderr)
         return 1
 
+    # Positive 194-cell historical baseline & 194-cell blind_geom16 publication grids
+    hist_194 = _synth_pub_grid_records(schedule_policy=None)
+    blind_194 = _synth_pub_grid_records(schedule_policy="blind_geom16")
+    if validate_records([json.dumps(r) for r in hist_194], "<selftest-hist194>", require_pub_grid=True)[0] != 0:
+        print("SELF-TEST FAIL: canonical historical 194-cell grid rejected", file=sys.stderr)
+        return 1
+    if validate_records([json.dumps(r) for r in blind_194], "<selftest-blind194>", require_pub_grid=True)[0] != 0:
+        print("SELF-TEST FAIL: canonical blind_geom16 194-cell grid rejected", file=sys.stderr)
+        return 1
+
     negatives = [
         ("duplicate_record", [json.dumps(good), json.dumps(good)]),
+        ("mixed_sched_meta", [json.dumps(good), json.dumps({**good, "d": 100, "d_remote": 50, "d_local": 50, "n_shared": 999950, "max_diff": 100000, "schedule_policy": "blind_geom16"})]),
         ("zero_threads", [json.dumps({**good, "threads": 0})]),
         ("zero_frames", [json.dumps({**good, "frames": 0})]),
         ("zero_mtu", [json.dumps({**good, "mtu_bytes": 0})]),
@@ -291,20 +421,61 @@ def run_self_test() -> int:
         if ec == 0:
             print(f"SELF-TEST FAIL: negative fixture {name} was accepted!", file=sys.stderr)
             return 1
-    buf = io.StringIO()
-    with contextlib.redirect_stderr(buf):
-        ec_grid, _ = validate_records([json.dumps(good)], "<selftest-incomplete-grid>", require_pub_grid=True)
-    if ec_grid == 0:
-        print("SELF-TEST FAIL: incomplete publication grid was accepted!", file=sys.stderr)
-        return 1
-    print(f"PASS: validate_sync_results.py --self-test ({len(negatives) + 2}/{len(negatives) + 2} fixtures)")
+
+    # R2-SD-P1-02 publication-grid negative fixtures
+    idx_1000 = next(i for i, r in enumerate(hist_194) if r["d"] == 1000 and r["threads"] == 8 and r["key_bytes"] == 8 and r["mode"] == "stateful_borrowed")
+    mut_shared = [dict(r) for r in hist_194]
+    mut_shared[idx_1000] = {**mut_shared[idx_1000], "n_shared": 99500}
+
+    mut_dir = [dict(r) for r in hist_194]
+    mut_dir[idx_1000] = {**mut_dir[idx_1000], "d_remote": 1000, "d_local": 0}
+
+    mut_append_card = [dict(r) for r in hist_194] + [{**hist_194[idx_1000], "n_shared": 99500}]
+    mut_append_g24 = [dict(r) for r in hist_194] + [{**hist_194[idx_1000], "head": "G24"}]
+    mut_mix_sched = [dict(r) for r in hist_194]
+    mut_mix_sched[idx_1000] = {**mut_mix_sched[idx_1000], "max_diff": 100000, "schedule_policy": "blind_geom16"}
+
+    pub_negatives = [
+        ("incomplete_grid", [json.dumps(good)]),
+        ("wrong_n_shared_99500", [json.dumps(r) for r in mut_shared]),
+        ("wrong_1000_0_split", [json.dumps(r) for r in mut_dir]),
+        ("appended_diff_cardinality", [json.dumps(r) for r in mut_append_card]),
+        ("appended_g24_point", [json.dumps(r) for r in mut_append_g24]),
+        ("mixed_blind_and_historical", [json.dumps(r) for r in mut_mix_sched]),
+    ]
+    for name, payload in pub_negatives:
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            ec_g, _ = validate_records(payload, f"<selftest-pub-{name}>", require_pub_grid=True)
+        if ec_g == 0:
+            print(f"SELF-TEST FAIL: publication-grid negative fixture {name} was accepted!", file=sys.stderr)
+            return 1
+
+    # Verify plot_sync_benchmarks.py refuses --out-png when --skip-pub-grid-check or partial data is supplied
+    plot_script = pathlib.Path(__file__).resolve().parent / "plot_sync_benchmarks.py"
+    if plot_script.exists():
+        with tempfile.TemporaryDirectory() as td:
+            one_jsonl = pathlib.Path(td) / "one.jsonl"
+            out_png = pathlib.Path(td) / "out.png"
+            one_jsonl.write_text(json.dumps(good) + "\n")
+            proc = subprocess.run(
+                [sys.executable, "-B", str(plot_script), str(one_jsonl), "--out-png", str(out_png), "--skip-pub-grid-check"],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode == 0 or out_png.exists():
+                print("SELF-TEST FAIL: plot_sync_benchmarks.py rendered PNG on partial grid with --skip-pub-grid-check!", file=sys.stderr)
+                return 1
+
+    total_fx = 3 + len(negatives) + len(pub_negatives) + 1
+    print(f"PASS: validate_sync_results.py --self-test ({total_fx}/{total_fx} fixtures)")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("inputs", nargs="*", help="Path(s) to ocelot_sync_v1 JSONL results")
-    ap.add_argument("--require-pub-grid", action="store_true", help="Require complete 194-cell publication grid")
+    ap.add_argument("--require-pub-grid", action="store_true", help="Require complete 194-cell Million-Key publication grid")
     ap.add_argument("--self-test", action="store_true", help="Run built-in positive and negative validator fixtures")
     args = ap.parse_args()
 
@@ -322,8 +493,8 @@ def main() -> int:
         total_errs += validate_file(pathlib.Path(arg), require_pub_grid=args.require_pub_grid)
     if total_errs != 0:
         return 1
-    grid_tag = ", full publication grid verified" if args.require_pub_grid else ""
-    print(f"PASS: validate_sync_results.py (all records valid, unique, exact_match, engine+MT < 16 MiB{grid_tag})")
+    grid_tag = ", full 194-cell Million-Key publication grid verified" if args.require_pub_grid else ""
+    print(f"PASS: validate_sync_results.py (all records valid, unique, homogeneous, exact_match, engine+MT < 16 MiB{grid_tag})")
     return 0
 
 

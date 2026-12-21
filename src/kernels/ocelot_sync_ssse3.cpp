@@ -107,6 +107,7 @@ static constexpr OcelotKernelTable kSyncSsse3PureKernels = {
     &sync_ssse3_pure::tu_sync_binary_backsub,
     &sync_ssse3_pure::tu_sync_recover_tile,
 };
+static_assert(ocelot_kernel_table_complete(kSyncSsse3PureKernels), "kSyncSsse3PureKernels must populate all 15 kernel slots");
 
 const OcelotKernelTable* ocelot_get_sync_kernels_ssse3_pure() noexcept {
     return &kSyncSsse3PureKernels;

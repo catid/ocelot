@@ -48,11 +48,8 @@ static OCELOT_A2_INGEST_INLINE uint32_t next_cell_q24_bmi2(
 
 template <uint32_t NumWords, uint32_t Stride>
 static OCELOT_A2_INGEST_INLINE void accum_cell_avx2(
-    uint8_t* cells, uint32_t idx, const uint64_t* words, uint32_t stag, uint32_t scnt) noexcept {
+    uint8_t* __restrict__ cells, uint32_t idx, const uint64_t* __restrict__ words, uint32_t stag, uint32_t scnt) noexcept {
     uint8_t* c = cells + static_cast<size_t>(idx) * Stride;
-#if defined(__GNUC__) || defined(__clang__)
-    __asm__("" : "+r"(words));
-#endif
     if constexpr (NumWords == 1u) {
         uint64_t v0;
         memcpy(&v0, c, sizeof(v0));
@@ -197,12 +194,12 @@ static OCELOT_A2_INGEST_INLINE void xor_words_scalar_avx2(uint64_t* dst, const u
 
 template <uint32_t NumWords, uint32_t Stride>
 OCELOT_NOINLINE void ingest_chunk_step_avx2(
-    A2IngestState* st,
+    A2IngestState* __restrict__ st,
     size_t ch,
     uint32_t max_cells,
     uint32_t signed_cnt,
-    uint8_t* io_cells,
-    const Q24SchedSpec* sched) noexcept {
+    uint8_t* __restrict__ io_cells,
+    const Q24SchedSpec* __restrict__ sched) noexcept {
     OCELOT_A2_NO_AUTOVEC
     for (size_t i = 0; i < ch; ++i) {
         st->c0_tag += st->sb.tag[i];

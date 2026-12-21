@@ -510,45 +510,60 @@ fn sync_shared_4lang_kats_ssse3_and_stateful_mt_ingest() {
         );
     }
 
-    // SC1-P0-01: Forced Pure-SSSE3 sync round-trip on x86_64
-    #[cfg(target_arch = "x86_64")]
+    // SC1-P0-01 + R2-SC1-P2-02: Forced SSSE3 sync round-trip when runtime CPU supports SSSE3, UNSUPPORTED_ISA otherwise
     {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let has_ssse3 = std::arch::is_x86_feature_detected!("ssse3");
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let has_ssse3 = false;
+
         let ssse3_cfg = SyncConfig::gold(16, 128, 32)
             .unwrap()
             .with_isa(Isa::Ssse3)
             .with_mtu_bytes(192)
             .with_session_id([0x42; 16]);
-        let mut enc_s = SyncEncoder::new(ssse3_cfg).unwrap();
-        let mut dec_s = SyncDecoder::new(ssse3_cfg).unwrap();
-        let mut rem_s = Vec::new();
-        let mut loc_s = Vec::new();
-        for i in 0u64..20 {
-            rem_s.extend_from_slice(&(0x1000 + i).to_le_bytes());
-            rem_s.extend_from_slice(&0xAAAABBBBCCCCDDDDu64.to_le_bytes());
-            loc_s.extend_from_slice(&(0x1000 + i).to_le_bytes());
-            loc_s.extend_from_slice(&0xAAAABBBBCCCCDDDDu64.to_le_bytes());
-        }
-        for i in 0u64..7 {
-            rem_s.extend_from_slice(&(0x5000 + i).to_le_bytes());
-            rem_s.extend_from_slice(&0x1111222233334444u64.to_le_bytes());
-        }
-        for i in 0u64..5 {
-            loc_s.extend_from_slice(&(0x9000 + i).to_le_bytes());
-            loc_s.extend_from_slice(&0x5555666677778888u64.to_le_bytes());
-        }
-        enc_s.ingest_batch(&rem_s).unwrap();
-        dec_s.ingest_local_batch(&loc_s).unwrap();
-        let mut solved_s = false;
-        for _ in 0..16 {
-            let f = enc_s.emit_frame().unwrap();
-            dec_s.ingest_frame(&f).unwrap();
-            if dec_s.decode(None).unwrap() == DecodeProgress::Solved {
-                solved_s = true;
-                break;
+        if has_ssse3 {
+            let mut enc_s = SyncEncoder::new(ssse3_cfg).unwrap();
+            let mut dec_s = SyncDecoder::new(ssse3_cfg).unwrap();
+            let mut rem_s = Vec::new();
+            let mut loc_s = Vec::new();
+            for i in 0u64..20 {
+                rem_s.extend_from_slice(&(0x1000 + i).to_le_bytes());
+                rem_s.extend_from_slice(&0xAAAABBBBCCCCDDDDu64.to_le_bytes());
+                loc_s.extend_from_slice(&(0x1000 + i).to_le_bytes());
+                loc_s.extend_from_slice(&0xAAAABBBBCCCCDDDDu64.to_le_bytes());
             }
+            for i in 0u64..7 {
+                rem_s.extend_from_slice(&(0x5000 + i).to_le_bytes());
+                rem_s.extend_from_slice(&0x1111222233334444u64.to_le_bytes());
+            }
+            for i in 0u64..5 {
+                loc_s.extend_from_slice(&(0x9000 + i).to_le_bytes());
+                loc_s.extend_from_slice(&0x5555666677778888u64.to_le_bytes());
+            }
+            enc_s.ingest_batch(&rem_s).unwrap();
+            dec_s.ingest_local_batch(&loc_s).unwrap();
+            let mut solved_s = false;
+            for _ in 0..16 {
+                let f = enc_s.emit_frame().unwrap();
+                dec_s.ingest_frame(&f).unwrap();
+                if dec_s.decode(None).unwrap() == DecodeProgress::Solved {
+                    solved_s = true;
+                    break;
+                }
+            }
+            assert!(solved_s, "forced SSSE3 sync round-trip failed");
+            assert_eq!(dec_s.diff_counts().unwrap(), (7, 5));
+        } else {
+            assert_eq!(
+                SyncEncoder::new(ssse3_cfg).err().unwrap().code(),
+                ocelot_sys::OCELOT_UNSUPPORTED_ISA
+            );
+            assert_eq!(
+                SyncDecoder::new(ssse3_cfg).err().unwrap().code(),
+                ocelot_sys::OCELOT_UNSUPPORTED_ISA
+            );
         }
-        assert!(solved_s, "forced Pure-SSSE3 sync round-trip failed");
-        assert_eq!(dec_s.diff_counts().unwrap(), (7, 5));
     }
 
     // SC1-P1-05: >= 2,048-key (2,560 keys) parallel MT local ingestion in BOTH owned and borrowed-sorted modes
@@ -571,12 +586,20 @@ fn sync_shared_4lang_kats_ssse3_and_stateful_mt_ingest() {
         let mut enc = SyncEncoder::new(mt_cfg).unwrap();
         let mut dec_1t = SyncDecoder::new(mt_cfg).unwrap();
         let mut dec_4t = SyncDecoder::new(mt_cfg).unwrap();
+        let mut dec_cached = SyncDecoder::new(mt_cfg).unwrap();
         let mut scr4 = SyncMtScratch::new_sync_bidirectional(mt_cfg, 4).unwrap();
         enc.ingest_batch_mt_with_scratch(&rem_flat, 4, &mut scr4).unwrap();
         dec_1t.ingest_local_batch(&loc_flat).unwrap();
+        let disp_e0 = ocelot::total_mt_dispatches();
         dec_4t
             .ingest_local_batch_mt_with_scratch(&loc_flat, 4, &mut scr4)
             .unwrap();
+        let disp_e1 = ocelot::total_mt_dispatches();
+        assert!(disp_e1 > disp_e0, "stateful explicit ingest_local_batch_mt_with_scratch did not dispatch workers");
+        let disp_c0 = ocelot::total_mt_dispatches();
+        dec_cached.ingest_local_batch_mt(&loc_flat, 4).unwrap();
+        let disp_c1 = ocelot::total_mt_dispatches();
+        assert!(disp_c1 > disp_c0, "stateful cached ingest_local_batch_mt did not dispatch workers");
         let sl = if borrow { Some(loc_flat.as_slice()) } else { None };
         let mut s1 = false;
         let mut s4 = false;
@@ -594,8 +617,20 @@ fn sync_shared_4lang_kats_ssse3_and_stateful_mt_ingest() {
                 break;
             }
         }
-        assert!(s1 && s4);
+        let mut s_cached = false;
+        enc.reset(None).unwrap();
+        enc.ingest_batch_mt_with_scratch(&rem_flat, 4, &mut scr4).unwrap();
+        for _ in 0..16 {
+            let f = enc.emit_frame().unwrap();
+            dec_cached.ingest_frame(&f).unwrap();
+            if dec_cached.decode_mt(sl, 4).unwrap() == DecodeProgress::Solved {
+                s_cached = true;
+                break;
+            }
+        }
+        assert!(s1 && s4 && s_cached);
         assert_eq!(dec_1t.extract_diff().unwrap(), dec_4t.extract_diff().unwrap());
+        assert_eq!(dec_1t.extract_diff().unwrap(), dec_cached.extract_diff().unwrap());
         assert_eq!(dec_4t.diff_counts().unwrap(), (20, 15));
     }
 

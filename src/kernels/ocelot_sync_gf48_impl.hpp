@@ -696,8 +696,16 @@ OCELOT_NOINLINE static void sync_stage_b_pair_generic(
         const uint64_t a0  = ((grp & 1u) == 0u) ? u  : u5;
         const uint64_t a1  = ((grp & 1u) == 0u) ? u3 : sync_gf48_mul_one(u3, u4);
         uint64_t lo = 0ULL, hi = 0ULL;
-        sync_gf48_clmul_one(bas, a0, lo, hi); l0 ^= lo; h0 ^= hi;
-        sync_gf48_clmul_one(bas, a1, lo, hi); l1 ^= lo; h1 ^= hi;
+        sync_gf48_clmul_one(bas, a0, lo, hi);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(lo), "+r"(hi), "+r"(l0), "+r"(h0));
+#endif
+        l0 ^= lo; h0 ^= hi;
+        sync_gf48_clmul_one(bas, a1, lo, hi);
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(lo), "+r"(hi), "+r"(l1), "+r"(h1));
+#endif
+        l1 ^= lo; h1 ^= hi;
     }
     accum->head_S[4u + 2u * grp]      ^= sync_gf48_fold(l0, h0);
     accum->head_S[4u + 2u * grp + 1u] ^= sync_gf48_fold(l1, h1);

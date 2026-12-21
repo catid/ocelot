@@ -82,7 +82,7 @@ U^{-1/\beta} = 2^{(e + 1)/\beta} \cdot (1 + f)^{-1/\beta} \;\approx\; \frac{E[e]
 
 where `E[64]` (`uint64_t`, `512 B`) stores rounded $`2^{24} \cdot 2^{e/\beta}`$ capped at `2^63` (`0x8000000000000000`) for extreme $`e`$, and `M[256]` (`uint16_t`, `512 B`) stores rounded $`2^{15} \cdot 2^{1/\beta} (1 + (m + 0.5)/256)^{-1/\beta}`$. Together they occupy **exact `1.0 KiB` of `.rodata`** (`kSchedM64_*` widens `M[256]` to `uint64_t` for AVX-512 `VPGATHERQQ`).
 
-Given $`i \lt \mathtt{OCELOT\_MAX\_CELL}`$ and $`u \ne 0`$, `next_cell_q24` executes a fast 64-bit `(E[e] * M[m]) >> 15` path for $`e \lt 28`$ and a cold 128-bit `mul64x64_128` path for $`e \ge 28`$ (trapping `(inv_hi >> 15) != 0` to `OCELOT_CELL_END`), guaranteeing **zero monotonicity inversions across all `16,384` `(e, m)` buckets** (Lean `q24_step_progress_and_monotone`):
+Given $`i \lt \mathtt{OCELOT\_MAX\_CELL}`$ and $`u \ne 0`$, `next_cell_q24` executes a fast 64-bit `(E[e] * M[m]) >> 15` path for $`e \lt 28`$ and a cold 128-bit `mul64x64_128` path for $`e \ge 28`$ (trapping `(inv_hi >> 15) != 0` to `OCELOT_CELL_END`). Lean theorem `q24_step_progress_and_monotone` proves strictly positive step progress and transition monotonicity for any ordered inverse-deviate pair $`\mathrm{inv}_1 \le \mathrm{inv}_2`$ (while the few rounded adjacent `(E[e], M[m])` table decreases in `BETA_120`/`BETA_150` occur strictly beyond `OCELOT_CELL_END` saturation, producing zero `next_cell_q24` regressions across all `16,384` buckets):
 
 ```math
 \begin{aligned}

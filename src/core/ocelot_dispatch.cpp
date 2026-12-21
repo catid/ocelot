@@ -996,6 +996,21 @@ bool ocelot_next_local_hash_salt(
     return true;
 }
 
+static ocelot_isa_t parse_env_isa_uncached() noexcept {
+    ocelot_isa_t env_req = OCELOT_ISA_AUTO;
+#if OCELOT_HAS_STDLIB_ENV
+    const char* env = getenv("OCELOT_FORCE_ISA");
+    if (env && env[0]) {
+        char* end = nullptr;
+        const long v = strtol(env, &end, 10);
+        if (end && *end == 0 && v >= 1 && v <= 9) {
+            env_req = static_cast<ocelot_isa_t>(v);
+        }
+    }
+#endif
+    return env_req;
+}
+
 const OcelotKernelTable* ocelot_resolve_kernels(
     ocelot_isa_t isa_override,
     ocelot_status_t* status_out) noexcept {
@@ -1009,17 +1024,7 @@ const OcelotKernelTable* ocelot_resolve_kernels(
         uint64_t cur_epoch = 0ULL;
         const bool have_epoch = try_current_fork_epoch(cur_epoch);
         if (!have_epoch) {
-            ocelot_isa_t env_req = OCELOT_ISA_AUTO;
-#if OCELOT_HAS_STDLIB_ENV
-            const char* env = getenv("OCELOT_FORCE_ISA");
-            if (env && env[0]) {
-                char* end = nullptr;
-                const long v = strtol(env, &end, 10);
-                if (end && *end == 0 && v >= 1 && v <= 9) {
-                    env_req = static_cast<ocelot_isa_t>(v);
-                }
-            }
-#endif
+            const ocelot_isa_t env_req = parse_env_isa_uncached();
             const OcelotKernelTable* resolved = nullptr;
             ocelot_status_t resolved_st = OCELOT_OK;
             if (env_req != OCELOT_ISA_AUTO) {
@@ -1107,29 +1112,26 @@ static const OcelotKernelTable* get_pure_ssse3_sync_kernels() noexcept {
 const OcelotKernelTable* ocelot_resolve_sync_kernels(
     ocelot_isa_t isa_override,
     ocelot_status_t* status_out) noexcept {
-#if defined(OCELOT_HAS_KERNEL_SYNC_SSSE3) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
-    if (isa_override == OCELOT_ISA_SSSE3) {
-        const OcelotKernelTable* kt = get_pure_ssse3_sync_kernels();
-        if (!kt) {
-            if (status_out) *status_out = OCELOT_UNSUPPORTED_ISA;
-            return nullptr;
-        }
-        if (status_out) *status_out = OCELOT_OK;
-        return kt;
-    }
-#endif
     ocelot_status_t st = OCELOT_OK;
     const OcelotKernelTable* kt = ocelot_resolve_kernels(isa_override, &st);
 #if defined(OCELOT_HAS_KERNEL_SYNC_SSSE3) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
-    if (isa_override == OCELOT_ISA_AUTO) {
+    if (!kt && isa_override == OCELOT_ISA_SSSE3) {
+        const OcelotKernelTable* skt = get_pure_ssse3_sync_kernels();
+        if (skt) {
+            if (status_out) *status_out = OCELOT_OK;
+            return skt;
+        }
+    } else if (isa_override == OCELOT_ISA_AUTO) {
         uint64_t cur_epoch = 0ULL;
         ocelot_isa_t env_req = OCELOT_ISA_AUTO;
         if (try_current_fork_epoch(cur_epoch)) {
             acquire_epoch_spinlock(&g_dispatch_lock_epoch, cur_epoch);
             env_req = parse_env_isa_locked();
             release_epoch_spinlock(&g_dispatch_lock_epoch);
+        } else {
+            env_req = parse_env_isa_uncached();
         }
-        if (env_req == OCELOT_ISA_SSSE3) {
+        if (!kt && env_req == OCELOT_ISA_SSSE3) {
             const OcelotKernelTable* skt = get_pure_ssse3_sync_kernels();
             if (skt) {
                 if (status_out) *status_out = OCELOT_OK;

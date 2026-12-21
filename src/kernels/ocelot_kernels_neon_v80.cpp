@@ -1456,6 +1456,7 @@ static constexpr OcelotKernelTable kNeonV80Kernels = {
     &tu_sync_binary_backsub,
     &tu_sync_recover_tile
 };
+static_assert(ocelot_kernel_table_complete(kNeonV80Kernels), "kNeonV80Kernels must populate all 15 kernel slots");
 
 } // namespace neon_v80_impl
 } // namespace

@@ -608,6 +608,7 @@ static constexpr OcelotKernelTable kScalarKernels = {
     &tu_sync_binary_backsub,
     &tu_sync_recover_tile
 };
+static_assert(ocelot_kernel_table_complete(kScalarKernels), "kScalarKernels must populate all 15 kernel slots");
 
 } // namespace
 

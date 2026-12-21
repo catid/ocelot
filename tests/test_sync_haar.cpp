@@ -201,13 +201,239 @@ int main() {
                         const int32_t tok = impl.p1.cells[t][c].ev_tok;
                         if (!impl.p1.cells[t][c].is_split && tok >= 0) {
                             const uint32_t idx = static_cast<uint32_t>(tok) & 0x3FFFFFu;
-                            CHECK(idx < impl.p1.num_events_bump && impl.p1.events[idx].alive != 0u);
+                            const uint8_t  gen = static_cast<uint8_t>((static_cast<uint32_t>(tok) >> 22u) & 0x7Fu);
+                            CHECK(idx < impl.p1.num_events_bump && impl.p1.events[idx].alive != 0u && impl.p1.events[idx].gen == gen);
                         }
                     }
                 }
             }
             if (st == OCELOT_OK) break;
         }
+    }
+
+    /* 3b. R2-SA2-P2-01: Deterministically construct a 5-key set in Tree-0 left half (`bit 47 == 0`)
+     *     whose root `(s1, s3, s5, chk3)` factors into 3 false BCH-3 roots `{y1, y2, y3}` ALSO in `bit 47 == 0`!
+     *     - Before Split 1: root cell 1 falsely peels `{y1, y2, y3}`, leaving root cell 1 ZERO (`ev_tok = tok0`).
+     *     - At Split 1 (Tree-0 root -> L=2, R=3): both L and R have ZERO residual, so BOTH inherit `L.ev_tok = R.ev_tok = tok0`!
+     *     - Subsequent splits expose nonzero child residuals and roll back `tok0`, verifying `rollbacks_used > 0`,
+     *       `cells[0][3].ev_tok == -1` (sibling stale token scrubbed!), matching generations, and exact 5-key `OCELOT_OK` recovery! */
+    {
+        ocelot_sync_config_t cfg{};
+        CHECK(ocelot_sync_config_init(&cfg, sizeof(cfg)) == OCELOT_OK);
+        cfg.key_bytes = 8u;
+        cfg.max_keys = 0u;
+        cfg.max_diff = 64u; /* S > 0 splits emitted, and we feed tiny prefixes or G12-disabled/small MTU=96! */
+        cfg.mtu_bytes = 96u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x5Au ^ i);
+
+        OcelotSyncPrpCtx prp{};
+        sync_prp_init(prp, cfg);
+        const OcelotKernelTable* kt = ocelot_get_kernels_scalar();
+
+        /* Collect pool of 8B keys whose Tree-0 locator u48 has top bit 47 == 0 */
+        struct CandKey { uint64_t raw; uint64_t u; uint64_t u3; uint64_t u5; uint8_t chk; };
+        std::vector<CandKey> pool;
+        pool.reserve(512u);
+        alignas(64) OcelotSyncIngestTile tile{};
+        alignas(64) OcelotSyncAccumulators acc{};
+        for (uint64_t c = 1ULL; pool.size() < 512u; ++c) {
+            uint64_t k = sync_core_splitmix64(0xABCD0000ULL + c);
+            kt->sync_ingest_tile(&prp, reinterpret_cast<const uint8_t*>(&k), 1u, &tile, &acc);
+            const uint64_t u = tile.u48[0] & kSyncGf48Mask;
+            if (u != 0ULL && ((u >> 47u) == 0ULL)) {
+                const uint64_t u2 = sync_core_gf48_sqr(u);
+                const uint64_t u3 = sync_core_gf48_mul(u2, u);
+                const uint64_t u5 = sync_core_gf48_mul(sync_core_gf48_sqr(u2), u);
+                pool.push_back({k, u, u3, u5, sync_core_nonlinear_chk3(u)});
+            }
+        }
+
+        uint64_t chosen[5] = {0};
+        bool found_5 = false;
+        AlignedBuf bch_gm(45056u), bch_gr(22528u), bch_ow(65536u), bch_cw(65536u), bch_ra(65536u), bch_nz(16384u);
+        OcelotSyncKernelScratch bch_sc{};
+        bch_sc.gray_mat_bytes = static_cast<uint8_t*>(bch_gm.ptr);
+        bch_sc.gray_rhs_bytes = static_cast<uint8_t*>(bch_gr.ptr);
+        bch_sc.orig_w0        = reinterpret_cast<uint64_t*>(bch_ow.ptr);
+        bch_sc.cur_w0         = reinterpret_cast<uint64_t*>(bch_cw.ptr);
+        bch_sc.row_aux64      = reinterpret_cast<uint64_t*>(bch_ra.ptr);
+        bch_sc.nz_r           = reinterpret_cast<uint16_t*>(bch_nz.ptr);
+        for (uint32_t t = 0u; t < 4096u && !found_5; ++t) {
+            const uint32_t i0 = (t * 7u + 0u) % 100u;
+            const uint32_t i1 = 100u + (t * 11u + 1u) % 100u;
+            const uint32_t i2 = 200u + (t * 13u + 2u) % 100u;
+            const uint32_t i3 = 300u + (t * 17u + 3u) % 100u;
+            const uint32_t i4 = 400u + (t * 19u + 4u) % 112u;
+            const CandKey& k0 = pool[i0]; const CandKey& k1 = pool[i1]; const CandKey& k2 = pool[i2];
+            const CandKey& k3 = pool[i3]; const CandKey& k4 = pool[i4];
+            OcelotSyncBch3Input bi{};
+            bi.s1 = k0.u ^ k1.u ^ k2.u ^ k3.u ^ k4.u;
+            bi.s3 = k0.u3 ^ k1.u3 ^ k2.u3 ^ k3.u3 ^ k4.u3;
+            bi.s5 = k0.u5 ^ k1.u5 ^ k2.u5 ^ k3.u5 ^ k4.u5;
+            bi.parity = 1u;
+            OcelotSyncBch3Result bo{};
+            kt->sync_bch3_batch(&bi, &bo, 1u, &bch_sc);
+            if (bo.valid == 1u && bo.degree == 3u) {
+                const uint8_t want_chk = k0.chk ^ k1.chk ^ k2.chk ^ k3.chk ^ k4.chk;
+                const uint8_t got_chk = sync_core_nonlinear_chk3(bo.roots[0]) ^
+                                        sync_core_nonlinear_chk3(bo.roots[1]) ^
+                                        sync_core_nonlinear_chk3(bo.roots[2]);
+                if (got_chk == want_chk &&
+                    ((bo.roots[0] | bo.roots[1] | bo.roots[2]) >> 47u) == 0ULL) {
+                    chosen[0] = k0.raw; chosen[1] = k1.raw; chosen[2] = k2.raw;
+                    chosen[3] = k3.raw; chosen[4] = k4.raw;
+                    found_5 = true;
+                }
+            }
+        }
+        CHECK(found_5);
+
+        /* Also add 16 keys in Tree-0 right half (`bit 47 == 1`) so total d = 21 > 10 (exceeding G12 head BM cap 10,
+         * forcing full Haar tree peeling through Split 1, Split 2, ...!) while cancelling out via a second setup?
+         * Wait: if we add 16 keys in right half (bit 47 == 1), then at root cell 1, root has 21 keys (not 5),
+         * so instead put the 5 colliding keys in LEFT half (`bit 47 == 0`) and 16 non-colliding keys in RIGHT half (`bit 47 == 1`):
+         * - At Split 1: LEFT child `cell 2` (`bit 47 == 0`) gets ONLY our 5 colliding keys!
+         * - If all 5 colliding keys AND all 3 fake roots ALSO have `bit 46 == 0` (so at Split of `cell 2` -> `L=4, R=5`, BOTH `4` and `5` are ZERO!),
+         *   then `cell 2` falsely peels `{y1, y2, y3}`, splits into `(4, 5)` with `4=zero, 5=zero` inheriting `tok`, and rolls back when `cell 4` splits! */
+        pool.clear();
+        std::vector<uint64_t> right16;
+        for (uint64_t c = 1ULL; (pool.size() < 600u || right16.size() < 16u); ++c) {
+            uint64_t k = sync_core_splitmix64(0xBCDE0000ULL + c);
+            kt->sync_ingest_tile(&prp, reinterpret_cast<const uint8_t*>(&k), 1u, &tile, &acc);
+            const uint64_t u = tile.u48[0] & kSyncGf48Mask;
+            if (u == 0ULL) continue;
+            if ((u >> 46u) == 0ULL && pool.size() < 600u) {
+                const uint64_t u2 = sync_core_gf48_sqr(u);
+                const uint64_t u3 = sync_core_gf48_mul(u2, u);
+                const uint64_t u5 = sync_core_gf48_mul(sync_core_gf48_sqr(u2), u);
+                pool.push_back({k, u, u3, u5, sync_core_nonlinear_chk3(u)});
+            } else if ((u >> 47u) == 1ULL && right16.size() < 16u) {
+                right16.push_back(k);
+            }
+        }
+        found_5 = false;
+        for (uint32_t t = 0u; t < 32768u && !found_5; ++t) {
+            const uint64_t rw = sync_core_splitmix64(0x51500000ULL + t);
+            const uint32_t i0 = static_cast<uint32_t>(rw % 120ULL);
+            const uint32_t i1 = 120u + static_cast<uint32_t>((rw >> 12u) % 120ULL);
+            const uint32_t i2 = 240u + static_cast<uint32_t>((rw >> 24u) % 120ULL);
+            const uint32_t i3 = 360u + static_cast<uint32_t>((rw >> 36u) % 120ULL);
+            const uint32_t i4 = 480u + static_cast<uint32_t>((rw >> 48u) % 120ULL);
+            const CandKey& k0 = pool[i0]; const CandKey& k1 = pool[i1]; const CandKey& k2 = pool[i2];
+            const CandKey& k3 = pool[i3]; const CandKey& k4 = pool[i4];
+            OcelotSyncBch3Input bi{};
+            bi.s1 = k0.u ^ k1.u ^ k2.u ^ k3.u ^ k4.u;
+            bi.s3 = k0.u3 ^ k1.u3 ^ k2.u3 ^ k3.u3 ^ k4.u3;
+            bi.s5 = k0.u5 ^ k1.u5 ^ k2.u5 ^ k3.u5 ^ k4.u5;
+            bi.parity = 1u;
+            OcelotSyncBch3Result bo{};
+            kt->sync_bch3_batch(&bi, &bo, 1u, &bch_sc);
+            if (bo.valid == 1u && bo.degree == 3u) {
+                const uint8_t want_chk = k0.chk ^ k1.chk ^ k2.chk ^ k3.chk ^ k4.chk;
+                const uint8_t got_chk = sync_core_nonlinear_chk3(bo.roots[0]) ^
+                                        sync_core_nonlinear_chk3(bo.roots[1]) ^
+                                        sync_core_nonlinear_chk3(bo.roots[2]);
+                if (got_chk == want_chk &&
+                    ((bo.roots[0] | bo.roots[1] | bo.roots[2]) >> 46u) == 0ULL) {
+                    chosen[0] = k0.raw; chosen[1] = k1.raw; chosen[2] = k2.raw;
+                    chosen[3] = k3.raw; chosen[4] = k4.raw;
+                    found_5 = true;
+                }
+            }
+        }
+        CHECK(found_5);
+
+        std::vector<uint64_t> all21(chosen, chosen + 5u);
+        all21.insert(all21.end(), right16.begin(), right16.end());
+        cfg.max_diff = 64u;
+
+        size_t ews = 0u, dws = 0u;
+        CHECK(ocelot_sync_encoder_workspace_bytes(&cfg, &ews) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_workspace_bytes(&cfg, &dws) == OCELOT_OK);
+        AlignedBuf ea(ews), da(dws);
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t* dec = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg, ea.ptr, ews, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da.ptr, dws, &dec) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_ingest_batch(enc, all21.data(), all21.size()) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec, nullptr, 0u) == OCELOT_OK);
+
+        /* Ingest all emitted frames into dec1 (step-by-step Plane-1 split/drain audit) and dec2 (public decode)! */
+        AlignedBuf da2(dws);
+        ocelot_sync_decoder_t* dec2 = nullptr;
+        CHECK(ocelot_sync_decoder_init(&cfg, da2.ptr, dws, &dec2) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_ingest_local_batch(dec2, nullptr, 0u) == OCELOT_OK);
+
+        uint8_t frame[256];
+        for (;;) {
+            size_t flen = 0u;
+            const ocelot_status_t est = ocelot_sync_encoder_emit_frame(enc, frame, sizeof(frame), &flen);
+            if (est == OCELOT_EXHAUSTED) break;
+            CHECK(est == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec, frame, flen) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec2, frame, flen) == OCELOT_OK);
+        }
+
+        /* Step Plane-1 splits one by one on `dec` to deterministically drive:
+         *  (1) Split 1 (Tree-0 root -> L=2, R=3) + drain -> cell 2 false-peels {y1, y2, y3} (bit 47..46 == 00, Tree-1 untouched if we drain right after Split 1!),
+         *  (2) Split 3 (Tree-0 cell 2 -> L=4, R=5, both zero!) -> BOTH cell 4 and cell 5 inherit `ev_tok` (`ocelot_sync_plane1.cpp:568-569`),
+         *  (3) Subsequent splits expose nonzero child residuals -> `p1_rollback_event_idx` increments `rollbacks_used`
+         *      AND scrubs sibling `cells[0][5].ev_tok` to `-1` (zero stale sibling token, exact gen match everywhere)! */
+        SyncDecoder& impl = *reinterpret_cast<SyncDecoder*>(dec);
+        impl.active_threads = 1u;
+        sync_bind_plane1_overlay(impl);
+        sync_p1_init_state(impl);
+        impl.p1_initialized = 1u;
+        for (uint32_t k = 1u; k <= impl.wire_head_rx; ++k) {
+            sync_p1_ingest_head_moment(
+                impl, k, impl.wire_head_S[k - 1u],
+                (k == 1u) ? impl.wire_root_parity : 0u,
+                (k == 1u) ? impl.wire_root_chk3   : 0u);
+        }
+        impl.ingested_p1_split = 0u;
+
+        bool saw_inherited_pair = false;
+        bool saw_sibling_scrubbed = false;
+        uint32_t max_rb_seen = 0u;
+        for (uint32_t sp = 1u; sp <= impl.parse_p1_split; ++sp) {
+            CHECK(sync_ingest_split(impl, sp));
+            impl.ingested_p1_split = sp;
+            if (sp == 1u) {
+                /* Drain right after Tree-0 Split 1 so cell 2 (containing our 5 colliding keys) false-peels {y1,y2,y3}! */
+                sync_drain_peel(impl);
+                CHECK(!impl.p1.cells[0][2].is_split && impl.p1.cells[0][2].ev_tok >= 0);
+            } else if (sp == 3u) {
+                /* Split 3 splits Tree-0 cell 2 -> (L=4, R=5), both zero -> BOTH inherit cell 2's ev_tok! */
+                CHECK(!impl.p1.cells[0][4].is_split && !impl.p1.cells[0][5].is_split);
+                CHECK(impl.p1.cells[0][4].ev_tok >= 0 && impl.p1.cells[0][4].ev_tok == impl.p1.cells[0][5].ev_tok);
+                saw_inherited_pair = true;
+            } else {
+                sync_drain_peel(impl);
+            }
+            if (impl.p1.rollbacks_used > max_rb_seen) max_rb_seen = impl.p1.rollbacks_used;
+            if (saw_inherited_pair && max_rb_seen >= 1u && impl.p1.cells[0][5].ev_tok == -1) {
+                saw_sibling_scrubbed = true;
+            }
+            for (uint32_t t = 0u; t < 2u; ++t) {
+                const uint32_t max_c = 1u + 2u * impl.p1.splits_rx[t];
+                for (uint32_t c = 1u; c <= max_c; ++c) {
+                    const int32_t tok = impl.p1.cells[t][c].ev_tok;
+                    if (impl.p1.cells[t][c].is_split) {
+                        CHECK(tok < 0);
+                    } else if (tok >= 0) {
+                        const uint32_t idx = static_cast<uint32_t>(tok) & 0x3FFFFFu;
+                        const uint8_t  gen = static_cast<uint8_t>((static_cast<uint32_t>(tok) >> 22u) & 0x7Fu);
+                        CHECK(idx < impl.p1.num_events_bump && impl.p1.events[idx].alive != 0u && impl.p1.events[idx].gen == gen);
+                    }
+                }
+            }
+        }
+        CHECK(saw_inherited_pair && max_rb_seen >= 1u && saw_sibling_scrubbed);
+        CHECK(sync_solve_head(impl) && impl.p1.out_count == 21u);
+
+        CHECK(ocelot_sync_decoder_decode(dec2, nullptr, 0u) == OCELOT_OK);
+        size_t rn = 0u, ln = 0u;
+        CHECK(ocelot_sync_decoder_diff_counts(dec2, &rn, &ln) == OCELOT_OK && rn == 21u && ln == 0u);
     }
 
     std::puts("PASS: test_sync_haar (forced u48==0 + raw key==0, rollback ev_tok invariant, G1/G2/G3 + terminal G12/G24 peeling through d=2400)");

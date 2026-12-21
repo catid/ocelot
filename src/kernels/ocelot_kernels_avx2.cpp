@@ -90,15 +90,28 @@ static inline void aes128_mmo_4x(
     const uint8_t rk[11][16],
     __m128i m0, __m128i m1, __m128i m2, __m128i m3,
     __m128i& o0, __m128i& o1, __m128i& o2, __m128i& o3) noexcept {
-    __m128i k = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk[0]));
+    const uint8_t (*rk_p)[16] = rk;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+r"(rk_p));
+#endif
+    __m128i k = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk_p[0]));
     __m128i s0 = _mm_xor_si128(m0, k), s1 = _mm_xor_si128(m1, k);
     __m128i s2 = _mm_xor_si128(m2, k), s3 = _mm_xor_si128(m3, k);
+#if defined(__clang__)
+    #pragma clang loop unroll(disable)
+#elif defined(__GNUC__)
+    #pragma GCC unroll 1
+#endif
     for (unsigned r = 1; r <= 9; ++r) {
-        k = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk[r]));
+        const uint8_t* rkr = rk_p[r];
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+r"(rkr));
+#endif
+        k = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rkr));
         s0 = _mm_aesenc_si128(s0, k); s1 = _mm_aesenc_si128(s1, k);
         s2 = _mm_aesenc_si128(s2, k); s3 = _mm_aesenc_si128(s3, k);
     }
-    k = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk[10]));
+    k = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk_p[10]));
     o0 = _mm_xor_si128(_mm_aesenclast_si128(s0, k), m0);
     o1 = _mm_xor_si128(_mm_aesenclast_si128(s1, k), m1);
     o2 = _mm_xor_si128(_mm_aesenclast_si128(s2, k), m2);
@@ -744,6 +757,7 @@ static constexpr OcelotKernelTable kAvx2Kernels = {
     &tu_sync_binary_backsub,
     &tu_sync_recover_tile
 };
+static_assert(ocelot_kernel_table_complete(kAvx2Kernels), "kAvx2Kernels must populate all 15 kernel slots");
 
 } // namespace avx2_impl
 } // namespace

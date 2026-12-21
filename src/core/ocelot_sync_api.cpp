@@ -43,8 +43,9 @@ static ocelot_status_t sync_try_plane2_and_commit(
 {
     dec.last_p2_try_r = dec.parse_p2_r;
     dec.last_fail_nullity_cap = 0u;
+    dec.last_fail_commit_corrupt = 0u;
     ocelot::sync_bind_plane2_overlay(dec);
-    if (!ocelot::sync_p2_prepare_groups(dec)) {
+    if (!ocelot::sync_p2_prepare_groups(dec, stream_exhausted)) {
         if (dec.prepare_stage2a_err == ocelot::kSyncS2aHardCap ||
             (dec.prepare_stage2a_err == ocelot::kSyncS2aNullityCap && stream_exhausted)) {
             dec.state = ocelot::SyncDecState::kFailed;
@@ -93,6 +94,9 @@ static ocelot_status_t sync_try_plane2_and_commit(
         if (s2a_err != ocelot::kSyncS2aOk) {
             return OCELOT_NEED_MORE;
         }
+        if (dec.p2.underdetermined_lb != 0u) {
+            return OCELOT_NEED_MORE;
+        }
         if (!ocelot::sync_solve_global(dec)) {
             if (dec.state == ocelot::SyncDecState::kFailed) return OCELOT_BAD_STATE;
             return OCELOT_NEED_MORE;
@@ -102,7 +106,16 @@ static ocelot_status_t sync_try_plane2_and_commit(
         }
     }
 
-    return ocelot::sync_verify_commit(dec);
+    const ocelot_status_t cst = ocelot::sync_verify_commit(dec);
+    if (cst == OCELOT_CORRUPT) {
+        if (stream_exhausted) {
+            dec.state = ocelot::SyncDecState::kFailed;
+            return OCELOT_CORRUPT;
+        }
+        dec.last_fail_commit_corrupt = 1u;
+        return OCELOT_NEED_MORE;
+    }
+    return cst;
 }
 
 static void sync_noop_worker(void*, uint32_t, uint32_t) noexcept {}
@@ -197,7 +210,7 @@ static ocelot_status_t sync_decode_common(
     if (dec.have_cached_locs != 0u) {
         if (dec.parse_p2_r != dec.last_p2_try_r || stream_exhausted) {
             const ocelot_status_t st = sync_try_plane2_and_commit(dec, stream_exhausted);
-            if (st == OCELOT_OK || st == OCELOT_CAPACITY || st == OCELOT_BAD_STATE) return st;
+            if (st == OCELOT_OK || st == OCELOT_CAPACITY || st == OCELOT_CORRUPT || st == OCELOT_BAD_STATE) return st;
             if (st == OCELOT_NEED_MORE && dec.parse_p1_split == dec.last_p1_fail_splits && !stream_exhausted) {
                 return OCELOT_NEED_MORE;
             }
@@ -207,7 +220,9 @@ static ocelot_status_t sync_decode_common(
         } else {
             if (stream_exhausted) {
                 dec.state = ocelot::SyncDecState::kFailed;
-                return (dec.last_fail_nullity_cap != 0u) ? OCELOT_CAPACITY : OCELOT_EXHAUSTED;
+                if (dec.last_fail_nullity_cap != 0u) return OCELOT_CAPACITY;
+                if (dec.last_fail_commit_corrupt != 0u) return OCELOT_CORRUPT;
+                return OCELOT_EXHAUSTED;
             }
             return OCELOT_NEED_MORE;
         }
@@ -250,12 +265,14 @@ static ocelot_status_t sync_decode_common(
     dec.last_p1_fail_hm     = dec.wire_head_rx;
 
     const ocelot_status_t pst = sync_try_plane2_and_commit(dec, stream_exhausted);
-    if (pst == OCELOT_OK || pst == OCELOT_CAPACITY || pst == OCELOT_BAD_STATE) {
+    if (pst == OCELOT_OK || pst == OCELOT_CAPACITY || pst == OCELOT_CORRUPT || pst == OCELOT_BAD_STATE) {
         return pst;
     }
     if (stream_exhausted) {
         dec.state = ocelot::SyncDecState::kFailed;
-        return (dec.last_fail_nullity_cap != 0u) ? OCELOT_CAPACITY : OCELOT_EXHAUSTED;
+        if (dec.last_fail_nullity_cap != 0u) return OCELOT_CAPACITY;
+        if (dec.last_fail_commit_corrupt != 0u) return OCELOT_CORRUPT;
+        return OCELOT_EXHAUSTED;
     }
     return OCELOT_NEED_MORE;
 }

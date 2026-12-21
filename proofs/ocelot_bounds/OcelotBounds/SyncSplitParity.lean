@@ -44,14 +44,15 @@ def syncPrefixRight (h : Nat) (pref : BitVec 48) : BitVec 48 :=
   syncPrefixLeft h pref ^^^ (1#48 <<< (48 - h))
 
 /-- Prefix-confinement invariant for a Plane-1 left child at depth `h`: every routed locator has high
-    `h` bits equal to `syncPrefixLeft h pref`, so the accumulator's high `h` bits equal `syncPrefixLeft h pref`
-    iff its parity `par` is `1`. -/
+    `h` bits equal to `syncPrefixLeft h pref`, so the accumulator's high `h` bits equal
+    `if node.par == 1#1 then syncPrefixLeft h pref else 0#48` (noting `syncPrefixLeft h pref = 0#48`
+    also yields `0#48` when `node.par == 0#1`). -/
 def syncP1LeftPrefixInv (h : Nat) (pref : BitVec 48) (node : SyncP1Node) : Prop :=
   (node.s1 &&& ~~~(syncSplitLowMask h)) = (if node.par == 1#1 then syncPrefixLeft h pref else 0#48)
 
 /-- Prefix-confinement invariant for a Plane-1 right child at depth `h`: every routed locator has high
-    `h` bits equal to `syncPrefixRight h pref`, so the accumulator's high `h` bits equal `syncPrefixRight h pref`
-    iff its parity `par` is `1`. -/
+    `h` bits equal to `syncPrefixRight h pref`, so the accumulator's high `h` bits equal
+    `if node.par == 1#1 then syncPrefixRight h pref else 0#48`. -/
 def syncP1RightPrefixInv (h : Nat) (pref : BitVec 48) (node : SyncP1Node) : Prop :=
   (node.s1 &&& ~~~(syncSplitLowMask h)) = (if node.par == 1#1 then syncPrefixRight h pref else 0#48)
 

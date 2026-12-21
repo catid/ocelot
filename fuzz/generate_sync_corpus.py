@@ -124,7 +124,8 @@ def make_dedicated_sync_seeds(lib: ctypes.CDLL) -> list[bytes]:
         ctl2 = (mtu_step & 0x0F) | ((n_loc & 0x07) << 4)
 
         cfg = OcelotSyncConfig()
-        assert lib.ocelot_sync_config_init(ctypes.byref(cfg), ctypes.sizeof(cfg)) == 0
+        if not (lib.ocelot_sync_config_init(ctypes.byref(cfg), ctypes.sizeof(cfg)) == 0):
+            raise RuntimeError('check failed: lib.ocelot_sync_config_init(ctypes.byref(cfg), ctypes.sizeof(cfg)) == 0')
         cfg.key_bytes = kbs[ctl0 % 3]
         cfg.max_keys = 0 if mode == 2 else 64
         cfg.max_diff = 16 + (ctl1 % 240)
@@ -146,9 +147,12 @@ def make_dedicated_sync_seeds(lib: ctypes.CDLL) -> list[bytes]:
         ews = ctypes.c_size_t()
         dws = ctypes.c_size_t()
         fb = ctypes.c_size_t()
-        assert lib.ocelot_sync_encoder_workspace_bytes(ctypes.byref(cfg), ctypes.byref(ews)) == 0
-        assert lib.ocelot_sync_decoder_workspace_bytes(ctypes.byref(cfg), ctypes.byref(dws)) == 0
-        assert lib.ocelot_sync_frame_bytes_bound(ctypes.byref(cfg), ctypes.byref(fb)) == 0
+        if not (lib.ocelot_sync_encoder_workspace_bytes(ctypes.byref(cfg), ctypes.byref(ews)) == 0):
+            raise RuntimeError('check failed: lib.ocelot_sync_encoder_workspace_bytes(ctypes.byref(cfg), ctypes.byref(ews)) == 0')
+        if not (lib.ocelot_sync_decoder_workspace_bytes(ctypes.byref(cfg), ctypes.byref(dws)) == 0):
+            raise RuntimeError('check failed: lib.ocelot_sync_decoder_workspace_bytes(ctypes.byref(cfg), ctypes.byref(dws)) == 0')
+        if not (lib.ocelot_sync_frame_bytes_bound(ctypes.byref(cfg), ctypes.byref(fb)) == 0):
+            raise RuntimeError('check failed: lib.ocelot_sync_frame_bytes_bound(ctypes.byref(cfg), ctypes.byref(fb)) == 0')
 
         ebuf = (ctypes.c_uint8 * (ews.value + 64))()
         dbuf = (ctypes.c_uint8 * (dws.value + 64))()
@@ -156,25 +160,32 @@ def make_dedicated_sync_seeds(lib: ctypes.CDLL) -> list[bytes]:
         daddr = (ctypes.addressof(dbuf) + 63) & ~63
         enc = ctypes.c_void_p()
         dec = ctypes.c_void_p()
-        assert lib.ocelot_sync_encoder_init(ctypes.byref(cfg), eaddr, ews.value, ctypes.byref(enc)) == 0
-        assert lib.ocelot_sync_decoder_init(ctypes.byref(cfg), daddr, dws.value, ctypes.byref(dec)) == 0
+        if not (lib.ocelot_sync_encoder_init(ctypes.byref(cfg), eaddr, ews.value, ctypes.byref(enc)) == 0):
+            raise RuntimeError('check failed: lib.ocelot_sync_encoder_init(ctypes.byref(cfg), eaddr, ews.value, ctypes.byref(enc)) == 0')
+        if not (lib.ocelot_sync_decoder_init(ctypes.byref(cfg), daddr, dws.value, ctypes.byref(dec)) == 0):
+            raise RuntimeError('check failed: lib.ocelot_sync_decoder_init(ctypes.byref(cfg), daddr, dws.value, ctypes.byref(dec)) == 0')
 
         rem_arr = (ctypes.c_uint8 * len(rem_bytes)).from_buffer_copy(rem_bytes)
         loc_arr = (ctypes.c_uint8 * len(loc_bytes)).from_buffer_copy(loc_bytes)
-        assert lib.ocelot_sync_encoder_ingest_batch(enc, rem_arr if rem_bytes else None, len(rem_list)) == 0
-        assert lib.ocelot_sync_decoder_ingest_local_batch(dec, loc_arr if loc_bytes else None, n_loc) == 0
+        if not (lib.ocelot_sync_encoder_ingest_batch(enc, rem_arr if rem_bytes else None, len(rem_list)) == 0):
+            raise RuntimeError('check failed: lib.ocelot_sync_encoder_ingest_batch(enc, rem_arr if rem_bytes else None, len(rem_list)) == 0')
+        if not (lib.ocelot_sync_decoder_ingest_local_batch(dec, loc_arr if loc_bytes else None, n_loc) == 0):
+            raise RuntimeError('check failed: lib.ocelot_sync_decoder_ingest_local_batch(dec, loc_arr if loc_bytes else None, n_loc) == 0')
 
         fbuf = (ctypes.c_uint8 * fb.value)()
         out = bytearray([ctl0, ctl1, ctl2])
         solved = False
         for _step in range(32):
             flen = ctypes.c_size_t()
-            assert lib.ocelot_sync_encoder_emit_frame(enc, fbuf, fb.value, ctypes.byref(flen)) == 0
-            assert flen.value <= 2047
+            if not (lib.ocelot_sync_encoder_emit_frame(enc, fbuf, fb.value, ctypes.byref(flen)) == 0):
+                raise RuntimeError('check failed: lib.ocelot_sync_encoder_emit_frame(enc, fbuf, fb.value, ctypes.byref(flen)) == 0')
+            if not (flen.value <= 2047):
+                raise RuntimeError('check failed: flen.value <= 2047')
             raw_f = bytes(fbuf[: flen.value])
             out.extend(struct.pack("<H", flen.value))
             out.extend(raw_f)
-            assert lib.ocelot_sync_decoder_ingest_frame(dec, fbuf, flen.value) == 0
+            if not (lib.ocelot_sync_decoder_ingest_frame(dec, fbuf, flen.value) == 0):
+                raise RuntimeError('check failed: lib.ocelot_sync_decoder_ingest_frame(dec, fbuf, flen.value) == 0')
             st = lib.ocelot_sync_decoder_decode(
                 dec,
                 (loc_arr if loc_bytes else ctypes.cast(1, ctypes.c_void_p)) if mode == 1 else None,
@@ -183,7 +194,8 @@ def make_dedicated_sync_seeds(lib: ctypes.CDLL) -> list[bytes]:
             if st == 0:
                 solved = True
                 break
-        assert solved, f"seed {idx} did not solve within 32 frames"
+        if not (solved):
+            raise RuntimeError(f"seed {idx} did not solve within 32 frames")
         seeds.append(bytes(out))
     return seeds
 

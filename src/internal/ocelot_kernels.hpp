@@ -354,6 +354,47 @@ struct OcelotKernelTable {
         uint64_t* hash1) noexcept;
 };
 
+static_assert(sizeof(void*) != 8u || sizeof(OcelotKernelTable) == 136u,
+              "LP64 OcelotKernelTable must be 136 bytes (2 metadata + 15 function slots)");
+static_assert(sizeof(void*) != 8u || (
+    offsetof(OcelotKernelTable, isa_id)                    ==   0u &&
+    offsetof(OcelotKernelTable, isa_name)                  ==   8u &&
+    offsetof(OcelotKernelTable, prf_eval_batch)            ==  16u &&
+    offsetof(OcelotKernelTable, splitmix64_step_batch)     ==  24u &&
+    offsetof(OcelotKernelTable, gf64_mul_batch)            ==  32u &&
+    offsetof(OcelotKernelTable, gf64_cube_batch)           ==  40u &&
+    offsetof(OcelotKernelTable, gf64_artin_schreier_batch) ==  48u &&
+    offsetof(OcelotKernelTable, gf64_pinsketch_accum_d32)  ==  56u &&
+    offsetof(OcelotKernelTable, gf64_mul_scalar_xor_batch) ==  64u &&
+    offsetof(OcelotKernelTable, cells_combine_homomorphic) ==  72u &&
+    offsetof(OcelotKernelTable, ingest_q24_stream)         ==  80u &&
+    offsetof(OcelotKernelTable, sync_ingest_tile)          ==  88u &&
+    offsetof(OcelotKernelTable, sync_locator_batch)        ==  96u &&
+    offsetof(OcelotKernelTable, sync_bch3_batch)           == 104u &&
+    offsetof(OcelotKernelTable, sync_binary_factor)        == 112u &&
+    offsetof(OcelotKernelTable, sync_binary_backsub)       == 120u &&
+    offsetof(OcelotKernelTable, sync_recover_tile)         == 128u),
+    "LP64 OcelotKernelTable slot offset mismatch");
+
+constexpr bool ocelot_kernel_table_complete(const OcelotKernelTable& t) noexcept {
+    return t.isa_name                  != nullptr &&
+           t.prf_eval_batch            != nullptr &&
+           t.splitmix64_step_batch     != nullptr &&
+           t.gf64_mul_batch            != nullptr &&
+           t.gf64_cube_batch           != nullptr &&
+           t.gf64_artin_schreier_batch != nullptr &&
+           t.gf64_pinsketch_accum_d32  != nullptr &&
+           t.gf64_mul_scalar_xor_batch != nullptr &&
+           t.cells_combine_homomorphic != nullptr &&
+           t.ingest_q24_stream         != nullptr &&
+           t.sync_ingest_tile          != nullptr &&
+           t.sync_locator_batch        != nullptr &&
+           t.sync_bch3_batch           != nullptr &&
+           t.sync_binary_factor        != nullptr &&
+           t.sync_binary_backsub       != nullptr &&
+           t.sync_recover_tile         != nullptr;
+}
+
 /* Per-TU immutable `.rodata` kernel-table getters (one per isolated translation unit) */
 const OcelotKernelTable* ocelot_get_kernels_scalar() noexcept;
 const OcelotKernelTable* ocelot_get_kernels_ssse3() noexcept;

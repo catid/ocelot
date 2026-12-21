@@ -7,9 +7,10 @@
        and nibble-spread squaring (`sync_gf48_sqr_ce`) with Euclidean remainder mod
        `(x^48 + x^5 + x^3 + x^2 + 1)` across all `2^96` 96-bit polynomials, plus Frobenius
        endomorphism laws.
-    2. `irreducible_x48_x5_x3_x2_1`:
-       Certified 10-multiply Itoh-Tsujii multiplicative inverse `gf48Inv` (`1 -> 2 -> 3 -> 5 -> 10
-       -> 11 -> 22 -> 23 -> 46 -> 47` + square), zero-divisor freedom, and full irreducibility of
+    2. `irreducible_x48_x5_x3_x2_1` (with helper `gf48PowBin_eq_pow`):
+       Certified 9-multiply production Itoh-Tsujii multiplicative inverse `gf48Inv` (`1 -> 2 -> 3
+       -> 6 -> 12 -> 5 -> 11 -> 23 -> 24 -> 47` + final square), binary square-and-multiply
+       equivalence `gf48PowBin_eq_pow`, zero-divisor freedom, and full irreducibility of
        `x^48 + x^5 + x^3 + x^2 + 1` over `F_2[x]` (`clmul48 a b != kPoly0x2D_96` for all `a, b != 0`).
 -/
 import OcelotBounds.Gf64Poly0x1B

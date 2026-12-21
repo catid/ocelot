@@ -109,27 +109,43 @@ static inline __m128i aes_xtime_128(__m128i v) noexcept {
     return _mm_xor_si128(_mm_add_epi8(v, v), _mm_and_si128(hi, _mm_set1_epi8(0x1B)));
 }
 
-static inline __m128i aes128_mmo_ssse3(const uint8_t rk[11][16], __m128i m) noexcept {
+static inline __attribute__((always_inline)) uint64_t aes_sbox_u64(uint64_t v) noexcept {
+    return static_cast<uint64_t>(kAesSbox[ v        & 0xFFu])
+         | (static_cast<uint64_t>(kAesSbox[(v >>  8) & 0xFFu]) <<  8)
+         | (static_cast<uint64_t>(kAesSbox[(v >> 16) & 0xFFu]) << 16)
+         | (static_cast<uint64_t>(kAesSbox[(v >> 24) & 0xFFu]) << 24)
+         | (static_cast<uint64_t>(kAesSbox[(v >> 32) & 0xFFu]) << 32)
+         | (static_cast<uint64_t>(kAesSbox[(v >> 40) & 0xFFu]) << 40)
+         | (static_cast<uint64_t>(kAesSbox[(v >> 48) & 0xFFu]) << 48)
+         | (static_cast<uint64_t>(kAesSbox[(v >> 56) & 0xFFu]) << 56);
+}
+
+OCELOT_NOINLINE static void aes128_mmo_ssse3_u64(
+    const uint8_t rk[11][16], uint64_t m_lo, uint64_t m_hi,
+    uint64_t& out_lo, uint64_t& out_hi) noexcept {
     const __m128i sh_sr = _mm_setr_epi8(0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11);
     const __m128i sh_r1 = _mm_setr_epi8(1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
     const __m128i sh_r2 = _mm_setr_epi8(2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
     const __m128i sh_r3 = _mm_setr_epi8(3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
-    __m128i s = _mm_xor_si128(m, _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk[0])));
-    alignas(16) uint8_t buf[16];
+    const __m128i m_vec = _mm_set_epi64x(static_cast<long long>(m_hi), static_cast<long long>(m_lo));
+    __m128i s = _mm_xor_si128(m_vec, _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk[0])));
     for (unsigned r = 1; r <= 9; ++r) {
-        _mm_store_si128(reinterpret_cast<__m128i*>(buf), _mm_shuffle_epi8(s, sh_sr));
-        for (unsigned j = 0; j < 16u; ++j) buf[j] = kAesSbox[buf[j]];
-        const __m128i t = _mm_load_si128(reinterpret_cast<const __m128i*>(buf));
+        const __m128i sr = _mm_shuffle_epi8(s, sh_sr);
+        const uint64_t slo = aes_sbox_u64(static_cast<uint64_t>(_mm_cvtsi128_si64(sr)));
+        const uint64_t shi = aes_sbox_u64(static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(sr, 8))));
+        const __m128i t  = _mm_set_epi64x(static_cast<long long>(shi), static_cast<long long>(slo));
         const __m128i r1 = _mm_shuffle_epi8(t, sh_r1);
         const __m128i r2 = _mm_shuffle_epi8(t, sh_r2);
         const __m128i r3 = _mm_shuffle_epi8(t, sh_r3);
         const __m128i mc = _mm_xor_si128(aes_xtime_128(_mm_xor_si128(t, r1)), _mm_xor_si128(r1, _mm_xor_si128(r2, r3)));
         s = _mm_xor_si128(mc, _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk[r])));
     }
-    _mm_store_si128(reinterpret_cast<__m128i*>(buf), _mm_shuffle_epi8(s, sh_sr));
-    for (unsigned j = 0; j < 16u; ++j) buf[j] = kAesSbox[buf[j]];
-    const __m128i last = _mm_load_si128(reinterpret_cast<const __m128i*>(buf));
-    return _mm_xor_si128(_mm_xor_si128(last, _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk[10]))), m);
+    const __m128i sr_last = _mm_shuffle_epi8(s, sh_sr);
+    const uint64_t llo = aes_sbox_u64(static_cast<uint64_t>(_mm_cvtsi128_si64(sr_last)));
+    const uint64_t lhi = aes_sbox_u64(static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(sr_last, 8))));
+    const __m128i rk10 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rk[10]));
+    out_lo = llo ^ static_cast<uint64_t>(_mm_cvtsi128_si64(rk10)) ^ m_lo;
+    out_hi = lhi ^ static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(rk10, 8))) ^ m_hi;
 }
 
 /* ==========================================================================
@@ -154,49 +170,159 @@ static inline void sipround_xmm(__m128i& v0, __m128i& v1, __m128i& v2, __m128i& 
     v2 = _mm_add_epi64(v2, v1); v1 = rotl64_128<17>(v1); v1 = _mm_xor_si128(v1, v2); v2 = rotl64_128<32>(v2);
 }
 
-static inline void siphash24_128_xmm(
-    uint64_t k0, uint64_t k1, const __m128i* words, unsigned nwords, __m128i tail,
-    __m128i& out_lo, __m128i& out_hi) noexcept {
-    __m128i v0 = _mm_set1_epi64x(static_cast<long long>(0x736f6d6570736575ULL ^ k0));
-    __m128i v1 = _mm_set1_epi64x(static_cast<long long>(0x646f72616e646f6dULL ^ k1 ^ 0xEEULL));
-    __m128i v2 = _mm_set1_epi64x(static_cast<long long>(0x6c7967656e657261ULL ^ k0));
-    __m128i v3 = _mm_set1_epi64x(static_cast<long long>(0x7465646279746573ULL ^ k1));
-    for (unsigned w = 0; w < nwords; ++w) {
-        v3 = _mm_xor_si128(v3, words[w]);
+OCELOT_NOINLINE static void ssse3_sip_item_pass(
+    const OcelotPrfCtx* ctx, const uint8_t* ptr, size_t count,
+    uint64_t* out_prng_lo, uint64_t* out_prng_hi, uint32_t* out_tag32_odd) noexcept {
+    const uint32_t kb = ctx->key_bytes;
+    const unsigned nw = (kb == 4u) ? 0u : (kb >> 3);
+    const uint64_t k0 = ctx->sip_item_k0, k1 = ctx->sip_item_k1;
+    for (size_t i = 0; i < count; ) {
+        const size_t n = (count - i >= 2u) ? 2u : 1u;
+        const uint8_t* p0 = ptr + i * kb;
+        const uint8_t* p1 = (n == 2u) ? (p0 + kb) : p0;
+        uint64_t iv0 = 0x736f6d6570736575ULL ^ k0;
+        uint64_t iv1 = 0x646f72616e646f6dULL ^ k1 ^ 0xEEULL;
+        uint64_t iv2 = 0x6c7967656e657261ULL ^ k0;
+        uint64_t iv3 = 0x7465646279746573ULL ^ k1;
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(iv0), "+r"(iv1), "+r"(iv2), "+r"(iv3));
+#endif
+        __m128i v0 = _mm_set1_epi64x(static_cast<long long>(iv0));
+        __m128i v1 = _mm_set1_epi64x(static_cast<long long>(iv1));
+        __m128i v2 = _mm_set1_epi64x(static_cast<long long>(iv2));
+        __m128i v3 = _mm_set1_epi64x(static_cast<long long>(iv3));
+        for (unsigned w = 0; w < nw; ++w) {
+            const __m128i mw = _mm_set_epi64x(
+                static_cast<long long>(load_le64(p1 + w * 8u)),
+                static_cast<long long>(load_le64(p0 + w * 8u)));
+            v3 = _mm_xor_si128(v3, mw);
+            sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+            v0 = _mm_xor_si128(v0, mw);
+        }
+        const __m128i tail = (kb == 4u)
+            ? _mm_set_epi64x(static_cast<long long>((4ULL << 56) | load_le32(p1)),
+                             static_cast<long long>((4ULL << 56) | load_le32(p0)))
+            : _mm_set1_epi64x(static_cast<long long>(static_cast<uint64_t>(kb) << 56));
+        v3 = _mm_xor_si128(v3, tail);
         sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
-        v0 = _mm_xor_si128(v0, words[w]);
+        v0 = _mm_xor_si128(v0, tail);
+        v2 = _mm_xor_si128(v2, _mm_set1_epi64x(0xEELL));
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        const __m128i r_lo = _mm_xor_si128(_mm_xor_si128(v0, v1), _mm_xor_si128(v2, v3));
+        const uint64_t lo0 = static_cast<uint64_t>(_mm_cvtsi128_si64(r_lo));
+        const uint64_t lo1 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(r_lo, 8)));
+        v1 = _mm_xor_si128(v1, _mm_set1_epi64x(0xDDLL));
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        const __m128i r_hi = _mm_xor_si128(_mm_xor_si128(v0, v1), _mm_xor_si128(v2, v3));
+        const uint64_t hi0 = static_cast<uint64_t>(_mm_cvtsi128_si64(r_hi));
+        const uint64_t hi1 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(r_hi, 8)));
+        if (out_prng_lo) { out_prng_lo[i] = lo0; if (n == 2u) out_prng_lo[i + 1u] = lo1; }
+        if (out_prng_hi) { out_prng_hi[i] = hi0 | 1ULL; if (n == 2u) out_prng_hi[i + 1u] = hi1 | 1ULL; }
+        if (out_tag32_odd) {
+            out_tag32_odd[i] = static_cast<uint32_t>(hi0 >> 32) | 1u;
+            if (n == 2u) out_tag32_odd[i + 1u] = static_cast<uint32_t>(hi1 >> 32) | 1u;
+        }
+        i += n;
     }
-    v3 = _mm_xor_si128(v3, tail);
-    sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
-    v0 = _mm_xor_si128(v0, tail);
-    v2 = _mm_xor_si128(v2, _mm_set1_epi64x(0xEELL));
-    sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
-    sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
-    out_lo = _mm_xor_si128(_mm_xor_si128(v0, v1), _mm_xor_si128(v2, v3));
-    v1 = _mm_xor_si128(v1, _mm_set1_epi64x(0xDDLL));
-    sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
-    sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
-    out_hi = _mm_xor_si128(_mm_xor_si128(v0, v1), _mm_xor_si128(v2, v3));
 }
 
-static inline __m128i siphash24_64_xmm(
-    uint64_t k0, uint64_t k1, const __m128i* words, unsigned nwords, __m128i tail) noexcept {
-    __m128i v0 = _mm_set1_epi64x(static_cast<long long>(0x736f6d6570736575ULL ^ k0));
-    __m128i v1 = _mm_set1_epi64x(static_cast<long long>(0x646f72616e646f6dULL ^ k1));
-    __m128i v2 = _mm_set1_epi64x(static_cast<long long>(0x6c7967656e657261ULL ^ k0));
-    __m128i v3 = _mm_set1_epi64x(static_cast<long long>(0x7465646279746573ULL ^ k1));
-    for (unsigned w = 0; w < nwords; ++w) {
-        v3 = _mm_xor_si128(v3, words[w]);
-        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
-        v0 = _mm_xor_si128(v0, words[w]);
+OCELOT_NOINLINE static void ssse3_sip_whiten_pass(
+    const OcelotPrfCtx* ctx, const uint8_t* ptr, size_t count, uint64_t* out_whitened_x0) noexcept {
+    const uint32_t kb = ctx->key_bytes;
+    if (kb == 4u) {
+        for (size_t i = 0; i < count; ++i) out_whitened_x0[i] = static_cast<uint64_t>(load_le32(ptr + i * 4u));
+        return;
     }
-    v3 = _mm_xor_si128(v3, tail);
-    sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
-    v0 = _mm_xor_si128(v0, tail);
-    v2 = _mm_xor_si128(v2, _mm_set1_epi64x(0xFFLL));
-    sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
-    sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
-    return _mm_xor_si128(_mm_xor_si128(v0, v1), _mm_xor_si128(v2, v3));
+    if (kb == 8u) {
+        for (size_t i = 0; i < count; ++i) out_whitened_x0[i] = load_le64(ptr + i * 8u);
+        return;
+    }
+    const unsigned nw_rem = (kb >> 3) - 1u;
+    const uint64_t k0 = ctx->sip_mix_k0, k1 = ctx->sip_mix_k1;
+    for (size_t i = 0; i < count; ) {
+        const size_t n = (count - i >= 2u) ? 2u : 1u;
+        const uint8_t* p0 = ptr + i * kb;
+        const uint8_t* p1 = (n == 2u) ? (p0 + kb) : p0;
+        __m128i v0 = _mm_set1_epi64x(static_cast<long long>(0x736f6d6570736575ULL ^ k0));
+        __m128i v1 = _mm_set1_epi64x(static_cast<long long>(0x646f72616e646f6dULL ^ k1));
+        __m128i v2 = _mm_set1_epi64x(static_cast<long long>(0x6c7967656e657261ULL ^ k0));
+        __m128i v3 = _mm_set1_epi64x(static_cast<long long>(0x7465646279746573ULL ^ k1));
+        for (unsigned w = 0; w < nw_rem; ++w) {
+            const __m128i mw = _mm_set_epi64x(
+                static_cast<long long>(load_le64(p1 + (w + 1u) * 8u)),
+                static_cast<long long>(load_le64(p0 + (w + 1u) * 8u)));
+            v3 = _mm_xor_si128(v3, mw);
+            sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+            v0 = _mm_xor_si128(v0, mw);
+        }
+        const __m128i tail = _mm_set1_epi64x(static_cast<long long>(static_cast<uint64_t>(kb - 8u) << 56));
+        v3 = _mm_xor_si128(v3, tail);
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        v0 = _mm_xor_si128(v0, tail);
+        v2 = _mm_xor_si128(v2, _mm_set1_epi64x(0xFFLL));
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        const __m128i mix = _mm_xor_si128(_mm_xor_si128(v0, v1), _mm_xor_si128(v2, v3));
+        out_whitened_x0[i] = load_le64(p0) ^ static_cast<uint64_t>(_mm_cvtsi128_si64(mix));
+        if (n == 2u) out_whitened_x0[i + 1u] = load_le64(p1) ^ static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(mix, 8)));
+        i += n;
+    }
+}
+
+OCELOT_NOINLINE static void ssse3_sip_vtc_pass(
+    const OcelotPrfCtx* ctx, const uint8_t* ptr, size_t count,
+    uint64_t& vtc_lo, uint64_t& vtc_hi, int32_t vtc_sign) noexcept {
+    const uint32_t kb = ctx->key_bytes;
+    const unsigned nw = (kb == 4u) ? 0u : (kb >> 3);
+    const uint64_t k0 = ctx->sip_vtc_k0, k1 = ctx->sip_vtc_k1;
+    for (size_t i = 0; i < count; ) {
+        const size_t n = (count - i >= 2u) ? 2u : 1u;
+        const uint8_t* p0 = ptr + i * kb;
+        const uint8_t* p1 = (n == 2u) ? (p0 + kb) : p0;
+        uint64_t iv0 = 0x736f6d6570736575ULL ^ k0;
+        uint64_t iv1 = 0x646f72616e646f6dULL ^ k1 ^ 0xEEULL;
+        uint64_t iv2 = 0x6c7967656e657261ULL ^ k0;
+        uint64_t iv3 = 0x7465646279746573ULL ^ k1;
+#if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+r"(iv0), "+r"(iv1), "+r"(iv2), "+r"(iv3));
+#endif
+        __m128i v0 = _mm_set1_epi64x(static_cast<long long>(iv0));
+        __m128i v1 = _mm_set1_epi64x(static_cast<long long>(iv1));
+        __m128i v2 = _mm_set1_epi64x(static_cast<long long>(iv2));
+        __m128i v3 = _mm_set1_epi64x(static_cast<long long>(iv3));
+        for (unsigned w = 0; w < nw; ++w) {
+            const __m128i mw = _mm_set_epi64x(
+                static_cast<long long>(load_le64(p1 + w * 8u)),
+                static_cast<long long>(load_le64(p0 + w * 8u)));
+            v3 = _mm_xor_si128(v3, mw);
+            sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+            v0 = _mm_xor_si128(v0, mw);
+        }
+        const __m128i tail = (kb == 4u)
+            ? _mm_set_epi64x(static_cast<long long>((4ULL << 56) | load_le32(p1)),
+                             static_cast<long long>((4ULL << 56) | load_le32(p0)))
+            : _mm_set1_epi64x(static_cast<long long>(static_cast<uint64_t>(kb) << 56));
+        v3 = _mm_xor_si128(v3, tail);
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        v0 = _mm_xor_si128(v0, tail);
+        v2 = _mm_xor_si128(v2, _mm_set1_epi64x(0xEELL));
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        const __m128i r_lo = _mm_xor_si128(_mm_xor_si128(v0, v1), _mm_xor_si128(v2, v3));
+        const uint64_t vlo0 = static_cast<uint64_t>(_mm_cvtsi128_si64(r_lo));
+        const uint64_t vlo1 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(r_lo, 8)));
+        v1 = _mm_xor_si128(v1, _mm_set1_epi64x(0xDDLL));
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        sipround_xmm(v0, v1, v2, v3); sipround_xmm(v0, v1, v2, v3);
+        const __m128i r_hi = _mm_xor_si128(_mm_xor_si128(v0, v1), _mm_xor_si128(v2, v3));
+        const uint64_t vhi0 = static_cast<uint64_t>(_mm_cvtsi128_si64(r_hi));
+        const uint64_t vhi1 = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(r_hi, 8)));
+        vtc128_add_u64(vtc_lo, vtc_hi, vlo0, vhi0, vtc_sign);
+        if (n == 2u) vtc128_add_u64(vtc_lo, vtc_hi, vlo1, vhi1, vtc_sign);
+        i += n;
+    }
 }
 
 OCELOT_NOINLINE void ssse3_prf_eval_batch(
@@ -212,109 +338,59 @@ OCELOT_NOINLINE void ssse3_prf_eval_batch(
     uint64_t vtc_hi = want_vtc ? *io_vtc_hi : 0ULL;
 
     if (ctx->prf_mode == 0u) {
-        size_t i = 0;
-        while (i < count) {
-            const size_t n = (count - i >= 2u) ? 2u : 1u;
-            uint64_t kw0[2] = {0}, kw1[2] = {0}, kw2[2] = {0}, kw3[2] = {0};
-            for (size_t j = 0; j < n; ++j) {
-                const uint8_t* p = ptr + (i + j) * kb;
-                if (kb == 4u) kw0[j] = static_cast<uint64_t>(load_le32(p));
-                else if (kb == 8u) kw0[j] = load_le64(p);
-                else if (kb == 16u) { kw0[j] = load_le64(p); kw1[j] = load_le64(p + 8); }
-                else {
-                    kw0[j] = load_le64(p); kw1[j] = load_le64(p + 8);
-                    kw2[j] = load_le64(p + 16); kw3[j] = load_le64(p + 24);
-                }
-            }
-            const __m128i w[4] = {
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(kw0)),
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(kw1)),
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(kw2)),
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(kw3))
-            };
-            const unsigned nw = (kb == 4u) ? 0u : (kb >> 3);
-            const __m128i tail = (kb == 4u)
-                ? _mm_or_si128(w[0], _mm_set1_epi64x(static_cast<long long>(4ULL << 56)))
-                : _mm_set1_epi64x(static_cast<long long>(static_cast<uint64_t>(kb) << 56));
-            __m128i h_lo, h_hi, v_lo, v_hi;
-            siphash24_128_xmm(ctx->sip_item_k0, ctx->sip_item_k1, w, nw, tail, h_lo, h_hi);
-            alignas(16) uint64_t lo2[2], hi2[2];
-            _mm_store_si128(reinterpret_cast<__m128i*>(lo2), h_lo);
-            _mm_store_si128(reinterpret_cast<__m128i*>(hi2), h_hi);
-            for (size_t j = 0; j < n; ++j) {
-                if (out_prng_lo) out_prng_lo[i + j] = lo2[j];
-                if (out_prng_hi) out_prng_hi[i + j] = hi2[j] | 1ULL;
-                if (out_tag32_odd) out_tag32_odd[i + j] = static_cast<uint32_t>(hi2[j] >> 32) | 1u;
-            }
-            if (out_whitened_x0) {
-                if (kb <= 8u) {
-                    for (size_t j = 0; j < n; ++j) out_whitened_x0[i + j] = kw0[j];
-                } else {
-                    const __m128i mix = siphash24_64_xmm(
-                        ctx->sip_mix_k0, ctx->sip_mix_k1, w + 1, nw - 1u,
-                        _mm_set1_epi64x(static_cast<long long>(static_cast<uint64_t>(kb - 8u) << 56)));
-                    alignas(16) uint64_t wx2[2];
-                    _mm_store_si128(reinterpret_cast<__m128i*>(wx2), _mm_xor_si128(w[0], mix));
-                    for (size_t j = 0; j < n; ++j) out_whitened_x0[i + j] = wx2[j];
-                }
-            }
-            if (want_vtc) {
-                siphash24_128_xmm(ctx->sip_vtc_k0, ctx->sip_vtc_k1, w, nw, tail, v_lo, v_hi);
-                _mm_store_si128(reinterpret_cast<__m128i*>(lo2), v_lo);
-                _mm_store_si128(reinterpret_cast<__m128i*>(hi2), v_hi);
-                for (size_t j = 0; j < n; ++j) vtc128_add_u64(vtc_lo, vtc_hi, lo2[j], hi2[j], vtc_sign);
-            }
-            i += n;
+        if (out_prng_lo || out_prng_hi || out_tag32_odd) {
+            ssse3_sip_item_pass(ctx, ptr, count, out_prng_lo, out_prng_hi, out_tag32_odd);
         }
+        if (out_whitened_x0) {
+            ssse3_sip_whiten_pass(ctx, ptr, count, out_whitened_x0);
+        }
+        if (want_vtc) {
+            ssse3_sip_vtc_pass(ctx, ptr, count, vtc_lo, vtc_hi, vtc_sign);
+            *io_vtc_lo = vtc_lo;
+            *io_vtc_hi = vtc_hi;
+        }
+        return;
     } else {
-        auto load_m0 = [kb](const uint8_t* p) noexcept -> __m128i {
-            if (kb == 4u) return _mm_cvtsi64_si128(static_cast<long long>(load_le32(p)));
-            if (kb == 8u) return _mm_cvtsi64_si128(static_cast<long long>(load_le64(p)));
-            return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
-        };
         for (size_t i = 0; i < count; ++i) {
             const uint8_t* p = ptr + i * kb;
-            const __m128i hb0 = aes128_mmo_ssse3(ctx->aes_rk1, load_m0(p));
-            uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hb0));
-            uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hb0, 8)));
+            uint64_t m0_lo = 0ULL, m0_hi = 0ULL;
+            if (kb == 4u) { m0_lo = static_cast<uint64_t>(load_le32(p)); }
+            else if (kb == 8u) { m0_lo = load_le64(p); }
+            else { m0_lo = load_le64(p); m0_hi = load_le64(p + 8u); }
+
+            uint64_t h_lo = 0ULL, h_hi = 0ULL;
+            aes128_mmo_ssse3_u64(ctx->aes_rk1, m0_lo, m0_hi, h_lo, h_hi);
             if (kb == 32u) {
-                const __m128i in2 = _mm_set_epi64x(
-                    static_cast<long long>(h_hi ^ load_le64(p + 24)),
-                    static_cast<long long>(h_lo ^ load_le64(p + 16)));
-                const __m128i hb1 = aes128_mmo_ssse3(ctx->aes_rk2, in2);
-                h_lo ^= static_cast<uint64_t>(_mm_cvtsi128_si64(hb1));
-                h_hi ^= static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hb1, 8)));
+                uint64_t h1_lo = 0ULL, h1_hi = 0ULL;
+                aes128_mmo_ssse3_u64(ctx->aes_rk2, h_lo ^ load_le64(p + 16u), h_hi ^ load_le64(p + 24u), h1_lo, h1_hi);
+                h_lo ^= h1_lo;
+                h_hi ^= h1_hi;
             }
             if (out_prng_lo) out_prng_lo[i] = h_lo;
             if (out_prng_hi) out_prng_hi[i] = h_hi | 1ULL;
             if (out_tag32_odd) out_tag32_odd[i] = static_cast<uint32_t>(h_hi >> 32) | 1u;
             if (out_whitened_x0) {
-                if (kb == 4u) out_whitened_x0[i] = static_cast<uint64_t>(load_le32(p));
-                else if (kb == 8u) out_whitened_x0[i] = load_le64(p);
+                if (kb == 4u) out_whitened_x0[i] = m0_lo;
+                else if (kb == 8u) out_whitened_x0[i] = m0_lo;
                 else if (kb == 16u) {
-                    const __m128i bw = _mm_set_epi64x(static_cast<long long>(kFeistelPadConst), static_cast<long long>(load_le64(p + 8)));
-                    out_whitened_x0[i] = load_le64(p) ^ static_cast<uint64_t>(_mm_cvtsi128_si64(aes128_mmo_ssse3(ctx->aes_rk_vtc, bw)));
+                    uint64_t w_lo = 0ULL, w_hi = 0ULL;
+                    aes128_mmo_ssse3_u64(ctx->aes_rk_vtc, load_le64(p + 8u), kFeistelPadConst, w_lo, w_hi);
+                    out_whitened_x0[i] = m0_lo ^ w_lo;
                 } else {
-                    const __m128i w0 = aes128_mmo_ssse3(ctx->aes_rk_vtc, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 8)));
-                    const uint64_t w0_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(w0));
-                    const uint64_t w0_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(w0, 8)));
-                    const __m128i p1 = _mm_set_epi64x(
-                        static_cast<long long>(w0_hi ^ kFeistelPadConst),
-                        static_cast<long long>(w0_lo ^ load_le64(p + 24)));
-                    out_whitened_x0[i] = load_le64(p) ^ static_cast<uint64_t>(_mm_cvtsi128_si64(aes128_mmo_ssse3(ctx->aes_rk_vtc, p1)));
+                    uint64_t w0_lo = 0ULL, w0_hi = 0ULL, w1_lo = 0ULL, w1_hi = 0ULL;
+                    aes128_mmo_ssse3_u64(ctx->aes_rk_vtc, load_le64(p + 8u), load_le64(p + 16u), w0_lo, w0_hi);
+                    aes128_mmo_ssse3_u64(ctx->aes_rk_vtc, w0_lo ^ load_le64(p + 24u), w0_hi ^ kFeistelPadConst, w1_lo, w1_hi);
+                    out_whitened_x0[i] = m0_lo ^ w1_lo;
                 }
             }
             if (want_vtc) {
-                const __m128i vb0 = aes128_mmo_ssse3(ctx->aes_rk_vtc, load_m0(p));
-                uint64_t v_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(vb0));
-                uint64_t v_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(vb0, 8)));
+                uint64_t v_lo = 0ULL, v_hi = 0ULL;
+                aes128_mmo_ssse3_u64(ctx->aes_rk_vtc, m0_lo, m0_hi, v_lo, v_hi);
                 if (kb == 32u) {
-                    const __m128i vin = _mm_set_epi64x(
-                        static_cast<long long>(v_hi ^ load_le64(p + 24) ^ kVtcChainXorHi),
-                        static_cast<long long>(v_lo ^ load_le64(p + 16) ^ kVtcChainXorLo));
-                    const __m128i vb1 = aes128_mmo_ssse3(ctx->aes_rk_vtc, vin);
-                    v_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(vb1));
-                    v_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(vb1, 8)));
+                    aes128_mmo_ssse3_u64(ctx->aes_rk_vtc,
+                        v_lo ^ load_le64(p + 16u) ^ kVtcChainXorLo,
+                        v_hi ^ load_le64(p + 24u) ^ kVtcChainXorHi,
+                        v_lo, v_hi);
                 }
                 vtc128_add_u64(vtc_lo, vtc_hi, v_lo, v_hi, vtc_sign);
             }
@@ -585,6 +661,7 @@ static constexpr OcelotKernelTable kSsse3Kernels = {
     &tu_sync_binary_backsub,
     &tu_sync_recover_tile
 };
+static_assert(ocelot_kernel_table_complete(kSsse3Kernels), "kSsse3Kernels must populate all 15 kernel slots");
 
 } // namespace ssse3_impl
 } // namespace

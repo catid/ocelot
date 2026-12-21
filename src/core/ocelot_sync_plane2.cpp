@@ -61,7 +61,7 @@ static inline uint8_t p2_gf256_mul(uint8_t a, uint8_t b) noexcept {
 
 } // namespace
 
-bool sync_p2_prepare_groups(SyncDecoder& dec) noexcept {
+bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexcept {
     SyncPlane2State& p2 = dec.p2;
     const uint32_t d    = dec.cached_loc_count;
     const uint32_t r_rx = dec.parse_p2_r;
@@ -154,7 +154,8 @@ bool sync_p2_prepare_groups(SyncDecoder& dec) noexcept {
         return false;
     }
 
-    if (c_lb > p2.g_rows_active + h_rx) {
+    p2.underdetermined_lb = (c_lb > p2.g_rows_active + h_rx) ? 1u : 0u;
+    if (p2.underdetermined_lb != 0u && !allow_underdetermined) {
         return false;
     }
 

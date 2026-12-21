@@ -74,7 +74,7 @@ static void poly_make_monic(CorePoly48& p) noexcept {
     p.c[p.deg] = 1ULL;
 }
 
-static CorePoly48 poly_mod(CorePoly48 a, const CorePoly48& b) noexcept {
+OCELOT_NOINLINE static CorePoly48 poly_mod(CorePoly48 a, const CorePoly48& b) noexcept {
     while (a.deg >= b.deg) {
         const uint64_t lead  = a.c[a.deg];
         const int32_t  shift = a.deg - b.deg;
@@ -89,7 +89,7 @@ static CorePoly48 poly_mod(CorePoly48 a, const CorePoly48& b) noexcept {
     return a;
 }
 
-static CorePoly48 poly_div_exact(CorePoly48 a, const CorePoly48& b) noexcept {
+OCELOT_NOINLINE static CorePoly48 poly_div_exact(CorePoly48 a, const CorePoly48& b) noexcept {
     CorePoly48 q{};
     q.deg = a.deg - b.deg;
     for (int32_t i = 0; i <= q.deg; ++i) q.c[i] = 0ULL;
@@ -140,7 +140,7 @@ static CorePoly48 poly_div_exact(CorePoly48 a, const CorePoly48& b) noexcept {
     return res;
 }
 
-static CorePoly48 poly_sqr_mod(const CorePoly48& a, const CorePoly48& m) noexcept {
+OCELOT_NOINLINE static CorePoly48 poly_sqr_mod(const CorePoly48& a, const CorePoly48& m) noexcept {
     if (a.deg < 0) return a;
     uint64_t tmp[52] = {0};
     for (int32_t i = 0; i <= a.deg; ++i) {
@@ -165,7 +165,7 @@ static CorePoly48 poly_sqr_mod(const CorePoly48& a, const CorePoly48& m) noexcep
     return res;
 }
 
-static CorePoly48 poly_gcd(CorePoly48 a, CorePoly48 b) noexcept {
+OCELOT_NOINLINE static CorePoly48 poly_gcd(CorePoly48 a, CorePoly48 b) noexcept {
     poly_make_monic(a);
     poly_make_monic(b);
     while (b.deg >= 0) {

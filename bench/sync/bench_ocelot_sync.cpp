@@ -169,6 +169,17 @@ static bool resolve_sync_active_isa(ocelot_isa_t requested, ocelot_isa_t& active
         active_out = requested;
         return true;
     }
+    const char* env_force = std::getenv("OCELOT_FORCE_ISA");
+    if (env_force && env_force[0] != '\0') {
+        char* end = nullptr;
+        const long v = std::strtol(env_force, &end, 10);
+        if (end && *end == '\0' && v >= 1L && v <= 9L) {
+            const ocelot_isa_t forced = static_cast<ocelot_isa_t>(v);
+            if (!sync_isa_supported(forced)) return false;
+            active_out = forced;
+            return true;
+        }
+    }
     static const ocelot_isa_t kOrder[] = {
         OCELOT_ISA_AVX512_GFNI_VAES,
         OCELOT_ISA_AVX512,
@@ -204,6 +215,8 @@ int main(int argc, char** argv) {
     bool g24 = false;
     bool quick = false;
     bool oracle_schedule = false;
+    bool has_only_d = false;
+    uint32_t only_d = 0u;
     ocelot_isa_t isa_override = OCELOT_ISA_AUTO;
     const char* out_jsonl = nullptr;
 
@@ -251,6 +264,12 @@ int main(int argc, char** argv) {
             g24 = true;
         } else if (std::strcmp(argv[i], "--quick") == 0) {
             quick = true;
+        } else if (std::strcmp(argv[i], "--only-d") == 0) {
+            if (i + 1 >= argc || !parse_u32_strict(argv[++i], only_d)) {
+                std::fprintf(stderr, "Invalid --only-d value\n");
+                return 2;
+            }
+            has_only_d = true;
         } else if (std::strcmp(argv[i], "--oracle-schedule") == 0) {
             oracle_schedule = true;
         } else if (std::strcmp(argv[i], "--isa") == 0) {
@@ -319,9 +338,13 @@ int main(int argc, char** argv) {
         10000u, 36721u, 50000u, 75000u, 100000u
     };
     static const uint32_t kQuickGrid[] = {0u, 10u, 100u, 1000u, 10000u, 100000u};
-    const uint32_t* grid = quick ? kQuickGrid : kFullGrid;
-    const size_t grid_n  = quick ? (sizeof(kQuickGrid) / sizeof(kQuickGrid[0]))
-                                 : (sizeof(kFullGrid) / sizeof(kFullGrid[0]));
+    if (has_only_d && only_d > max_diff_cli) {
+        std::fprintf(stderr, "--only-d=%u exceeds --max-diff=%u\n", only_d, max_diff_cli);
+        return 2;
+    }
+    const uint32_t* grid = has_only_d ? &only_d : (quick ? kQuickGrid : kFullGrid);
+    const size_t grid_n  = has_only_d ? 1u : (quick ? (sizeof(kQuickGrid) / sizeof(kQuickGrid[0]))
+                                                    : (sizeof(kFullGrid) / sizeof(kFullGrid[0])));
 
     FILE* jf = nullptr;
     if (out_jsonl) {
@@ -425,15 +448,29 @@ int main(int argc, char** argv) {
             uint64_t next_try_pay = oracle_schedule
                 ? ((d == 0u) ? 0ULL : (static_cast<uint64_t>(d) * key_bytes + (static_cast<uint64_t>(d) * 7ULL) / 10ULL))
                 : 0ULL;
+            bool unattempted_rx = false;
             ocelot_status_t st = OCELOT_NEED_MORE;
             while (st == OCELOT_NEED_MORE) {
                 size_t flen = 0u;
                 const auto te0 = std::chrono::steady_clock::now();
                 const ocelot_status_t fe = ocelot_sync_encoder_emit_frame(enc, frame.data(), frame.size(), &flen);
                 const auto te1 = std::chrono::steady_clock::now();
-                emit_ns_acc += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(te1 - te0).count());
+                if (fe == OCELOT_OK) {
+                    emit_ns_acc += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(te1 - te0).count());
+                } else if (fe == OCELOT_EXHAUSTED && unattempted_rx) {
+                    const auto td0 = std::chrono::steady_clock::now();
+                    const void* slk = (!stateless && !owned) ? wl.local_keys_sorted.data() : nullptr;
+                    const size_t sln = (!stateless && !owned) ? n_loc : 0u;
+                    st = (threads > 1u)
+                        ? ocelot_sync_decoder_decode_mt(dec, slk, sln, threads, PersistentBenchPool::dispatch_cb, &pool, dec_mt_arena.ptr, dmt)
+                        : ocelot_sync_decoder_decode(dec, slk, sln);
+                    const auto td1 = std::chrono::steady_clock::now();
+                    dec_ns_acc += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(td1 - td0).count());
+                    unattempted_rx = false;
+                    if (st == OCELOT_OK) break;
+                }
                 if (fe != OCELOT_OK) {
-                    std::fprintf(stderr, "Encoder exhausted before solve at d=%u\n", d);
+                    std::fprintf(stderr, "Encoder exhausted before solve at d=%u (status=%d)\n", d, static_cast<int>(st));
                     return 1;
                 }
                 ocelot_sync_wire_header_t wh{};
@@ -447,12 +484,14 @@ int main(int argc, char** argv) {
 
                 const auto td0 = std::chrono::steady_clock::now();
                 if (ocelot_sync_decoder_ingest_frame(dec, frame.data(), flen) != OCELOT_OK) return 1;
+                unattempted_rx = true;
                 if (cur_pay >= next_try_pay || (oracle_schedule && cur_frames == 1u && d == 0u)) {
                     const void* slk = (!stateless && !owned) ? wl.local_keys_sorted.data() : nullptr;
                     const size_t sln = (!stateless && !owned) ? n_loc : 0u;
                     st = (threads > 1u)
                         ? ocelot_sync_decoder_decode_mt(dec, slk, sln, threads, PersistentBenchPool::dispatch_cb, &pool, dec_mt_arena.ptr, dmt)
                         : ocelot_sync_decoder_decode(dec, slk, sln);
+                    unattempted_rx = false;
                     if (st == OCELOT_NEED_MORE) {
                         const uint64_t div_step = oracle_schedule ? 32ULL : 16ULL;
                         const uint64_t step = std::max<uint64_t>(mtu_bytes - 16u, cur_pay / div_step);
