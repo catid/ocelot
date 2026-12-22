@@ -1,6 +1,6 @@
 # Ocelot Benchmark Report
 
-This report documents the set-reconciliation measurements supporting [`README.md`](README.md) and the five benchmark charts under `docs/charts/`. Every open-source streaming shootout number is derived directly from validated `OCELOT01` JSONL records ([`results/ocelot_shootout_9980x.jsonl`](results/ocelot_shootout_9980x.jsonl), checked via `bench/scripts/validate_results.py`: `343` records, `0` validation errors, `100%` `verification == "exact_match"`, and `hot_allocations == 0` across all `215` Ocelot records), and every one-way rateless synchronization number is derived directly from validated `ocelot_sync_v1` JSONL records ([`results/ocelot_sync_9980x.jsonl`](results/ocelot_sync_9980x.jsonl), checked via `bench/scripts/validate_sync_results.py --require-pub-grid`: `194` unique records, `0` validation errors, `100%` `verification == "exact_match"`, fixed `max_diff = 100,000` with `schedule_policy == "blind_geom16"`, and `dec_engine_bytes + dec_mt_scratch_bytes < 16 MiB`).
+This report documents the set-reconciliation measurements supporting [`README.md`](README.md) and the six benchmark charts under `docs/charts/`. Every open-source streaming shootout number is derived directly from validated `OCELOT01` JSONL records ([`results/ocelot_shootout_9980x.jsonl`](results/ocelot_shootout_9980x.jsonl), checked via `bench/scripts/validate_results.py`: `343` records, `0` validation errors, `100%` `verification == "exact_match"`, and `hot_allocations == 0` across all `215` Ocelot records), and every one-way rateless synchronization number is derived directly from validated `ocelot_sync_v1` JSONL records ([`results/ocelot_sync_9980x.jsonl`](results/ocelot_sync_9980x.jsonl), checked via `bench/scripts/validate_sync_results.py --require-pub-grid`: `194` unique records, `0` validation errors, `100%` `verification == "exact_match"`, fixed `max_diff = 100,000` with `schedule_policy == "blind_geom16"`, and `dec_engine_bytes + dec_mt_scratch_bytes < 16 MiB`).
 
 ---
 
@@ -229,6 +229,29 @@ Measured through the `ocelot_sync_*` subset of the unified `50`-symbol `OCELOT_1
 
 ---
 
+### 5.5 Unknown-Difference Protocol Round-Trip & Bandwidth Distribution (`100,000` Sessions, `d` in `[1, 4096]`)
+
+![Ocelot Bandwidth-Weighted Round-Trip PDF and Expected Bandwidth Summary](docs/charts/ocelot_protocol_rtt_bandwidth.png)
+
+Fixed-$`d`$ microbenchmarks evaluate a single difference size, whereas production P2P gossip, database replication, and relay synchronization encounter an **unknown** difference cardinality $`d = \lvert A \triangle B \rvert`$ spanning routine single-item drift up to multi-thousand-key partition recoveries. `bench/scripts/plot_ocelot_benchmarks.py` (`plot_protocol_rtt_bandwidth`) evaluates six real protocol strategies over `100,000` deterministic sessions (`8 B` keys, $`N = 1{,}000{,}000`$, PRNG seed `0x0CE10720`) drawn from a 3-regime log-uniform mixture prior:
+
+- **Routine gossip (`50%` of sessions, `d` in `[1, 64]`):** Steady-state inventory drift (`median d = 64` overall).
+- **Lagging peer (`30%` of sessions, `d` in `[65, 512]`):** Brief disconnect or congested peer catch-up.
+- **Partition burst (`20%` of sessions, `d` in `[513, 4096]`):** Reconnect after link outage (`mean d = 417.6`, `p90 d = 1,462`, `p99 d = 3,683`).
+
+Every protocol's wire and round-trip law is calibrated directly to validated records in [`results/ocelot_sync_9980x.jsonl`](results/ocelot_sync_9980x.jsonl) and [`results/ocelot_shootout_9980x.jsonl`](results/ocelot_shootout_9980x.jsonl) and checked fail-closed for byte-exact equality at `d = 1,000` (`9,856 B` on `Ocelot Sync` `1,408 B`-MTU `OCSY 1.0`, `13,920 B` on `Ocelot Stream PAIR3_21B`, `33,416 B` on `RIBLT-Go streaming`, `8,000 B` on `minisketch` at capacity `1,000`, and `61,008 B` / `7 RTT` on `Fixed-IBLT doubling` from `m_0 = 24` cells). In Panel A, each trial at round-trip count $`r_i`$ contributes weight $`w_i / \sum_j d_j`$, so the **integrated shaded area under every curve equals its exact aggregate wire cost (`B/diff`)**:
+
+| Protocol Strategy (`8 B` Keys, Unknown `d` in `[1, 4096]`) | Mean RTTs | `p99` / Max RTTs | Aggregate Wire (`B/diff`) | Mean Wire / Session | Key Behavior Across Regimes |
+| :--- | :---: | :---: | ---: | ---: | :--- |
+| **`Ocelot Sync` (`ocelot_sync_*`, `1,408 B` MTU)** | **`0.50`** (`1`-way) | **`0.5` / `0.5`** | **`12.51 B`** (`1.56×` raw) | **`5.10 KiB`** | `0` retries; single `1,408 B` datagram for all `d <= 100`, `9.28–9.86 B/d` for `d >= 700` |
+| **`Ocelot Stream` (`PAIR3_21B` + stop ACK)** | **`1.00`** | **`1.0` / `1.0`** | **`14.47 B`** (`1.81×` raw) | **`5.90 KiB`** | `0` retries; `392 B` minimum frame, live mutable `add` / `remove` |
+| `Minisketch` (`cap_0 = 16` doubling, nested ext.) | `3.84` | `9.0` / `9.0` | `11.21 B` (`1.40×` raw) | `4.57 KiB` | `71%` of wire bytes trapped in `7–9 RTT` tail (`22.05 B/d` if non-nested) + $`O(N\cdot d + d^2)`$ CPU |
+| `Minisketch` (`cap_0 = 512` `4×` over-provisioned) | `1.40` | `4.0` / `4.0` | `17.04 B` (`2.13×` raw) | `6.95 KiB` | Wastes `4,096 B` (`78×` average session ratio) on small `d`, still retries when `d > 512` |
+| `RIBLT-Go` / `riblt-rs` (rateless streaming) | `1.00` | `1.0` / `1.0` | `33.63 B` (`4.20×` raw) | `13.71 KiB` | `1` pass, but `2.69×` more bandwidth than `Ocelot Sync` and seconds of `1T` CPU at `d >= 1,000` |
+| `Fixed-IBLT` (`m_0 = 24` table doubling) | `3.74` | `9.0` / `9.0` | `76.12 B` (`9.52×` raw) | `31.04 KiB` | Non-nested table resends trap `82%` of bytes in `7–9 RTT` mountain (`6.08×` `Ocelot Sync` wire) |
+
+---
+
 ## 6. `ocelot_stream_*` Runtime `SIMD` Scaling & Cross-Architecture Parity (`N = 1,000,000, d = 1,000`, `1T`)
 
 ![Ocelot Runtime SIMD Scaling Across x86-64 Tiers](docs/charts/ocelot_isa_scaling.png)
@@ -250,7 +273,7 @@ Measured through the `ocelot_sync_*` subset of the unified `50`-symbol `OCELOT_1
 
 All nine open-source competitors are pinned to exact 40-hex commit SHAs in [`bench/competitors.lock`](bench/competitors.lock): `bitcoin-core/minisketch` (`d44dca4e`), `Bulk-trade/bulksketch` (`e17aa97f`), `djwj233/XYZ-Sketch` (`0a963d6a`), `whitewum/self-sizing` (`8224a813`), `yangl1996/riblt` (`4afa6bc0`), `hoytech/riblet` (`bfdb52a4`), `hoytech/negentropy` (`fe0bb8ad`), `samWighton/rateless_iblt` (`e71c26b4`), and `ngerakines/riblt-rs` (`d0737aee`).
 
-To validate [`results/ocelot_shootout_9980x.jsonl`](results/ocelot_shootout_9980x.jsonl) and regenerate the four shootout charts fail-closed:
+To validate [`results/ocelot_shootout_9980x.jsonl`](results/ocelot_shootout_9980x.jsonl) and regenerate the five shootout and protocol charts fail-closed:
 
 ```bash
 python3 -B bench/scripts/validate_results.py results/ocelot_shootout_9980x.jsonl

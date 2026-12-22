@@ -56,6 +56,10 @@ Existing set-reconciliation protocols force you to pick at most two of three pro
 
 \*Oracle-`d` modes size their fixed sketch from true `d` in the benchmark adapter (`minisketch` recovers `0` keys if `d` exceeds its guess; on `32 B` keys at `N = 1M`, `RIBLT-Go` and `rateless_iblt` only expose fixed-sketch/block modes). `Ocelot Sync` wire totals include `1,408 B`-MTU `OCSY 1.0` headers (`9.73 B` / `34.78 B` unframed payload; single-core `Ocelot Sync` is `45.1 / 62.3 ms` and `Ocelot Stream` is `17.3 / 30.8 ms`).
 
+When true `d` varies unpredictably from routine gossip (`d = 1..64`) to partition bursts (`d = 513..4096`), fixed-capacity codes either waste bandwidth over-provisioning every small sync or stall across `2–9` retry round trips. The bandwidth-weighted round-trip distribution below (shaded curve area = expected wire bytes per difference across `100,000` sessions) shows how Ocelot holds **100% of syncs to a single pass (`0.5 RTT` one-way / `1 RTT` streaming)** with compact wire usage:
+
+![Ocelot Bandwidth-Weighted Round-Trip PDF and Expected Bandwidth Summary](docs/charts/ocelot_protocol_rtt_bandwidth.png)
+
 Across unknown gaps from `d = 0` (a single `1,408 B` frame) up to `d = 100,000` differences, `Ocelot Sync` converges down to **`9.19 B/diff` payload (`8 B` keys)** and **`33.05 B/diff` payload (`1.033×` raw `32 B` key size)** inside a fixed **`< 16 MiB`** decoder + 8-thread arena:
 
 ![Ocelot One-Way Rateless Sync Wire Efficiency and 8-Core Decode Scaling](docs/charts/ocelot_sync_rateless.png)

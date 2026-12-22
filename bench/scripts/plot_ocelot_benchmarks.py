@@ -1526,6 +1526,413 @@ def plot_isa_scaling(
     plt.close(fig)
 
 
+
+def load_and_validate_sync_sweep_8b(path: pathlib.Path) -> List[Tuple[int, int, int]]:
+    """Extract certified 8B stateful_borrowed G12 AVX512_GFNI_VAES (d, datagram_bytes, payload_bytes) knots in [1, 4096]."""
+    errs, recs = validate_sync_results.validate_records(
+        path.read_text(encoding="utf-8").splitlines(), str(path), require_pub_grid=True
+    )
+    if errs:
+        raise SystemExit(f"ERROR: {path} failed validate_sync_results ({errs} error(s))")
+    knots = sorted(
+        (int(r["d"]), int(r["datagram_bytes"]), int(r["payload_bytes"]))
+        for r in recs
+        if r["key_bytes"] == 8
+        and r["threads"] == 8
+        and r["head"] == "G12"
+        and r["isa"] == "AVX512_GFNI_VAES"
+        and r["mode"] == "stateful_borrowed"
+        and r["mtu_bytes"] == validate_sync_results.PUB_MTU_BYTES
+        and r.get("schedule_policy") == "blind_geom16"
+        and r.get("max_diff") == 100000
+        and 1 <= r["d"] <= 4096
+    )
+    if len(knots) < 15:
+        raise SystemExit(f"ERROR: expected >= 15 certified 8B sync knots in [1, 4096], got {len(knots)}")
+    return knots
+
+
+def plot_protocol_rtt_bandwidth(
+    agg: Dict[Tuple[Any, ...], Dict[str, Any]],
+    sync_knots_8b: List[Tuple[int, int, int]],
+    out_path: pathlib.Path,
+    cpu_label: str,
+) -> None:
+    """Chart 5: Overlaid Bandwidth-Weighted Round-Trip PDF + Companion RTT & Bandwidth Bar Charts."""
+    import matplotlib.gridspec as gridspec
+
+    # Cross-check exact certified d=1,000 anchor rows from both validated JSONLs
+    oc8_1000 = agg[("profile_c_mempool", "uniform", 8, 1000000, 1000, "ocelot", "pair3_aes", 1)]
+    oc8_2000 = agg[("profile_c_mempool", "churn", 8, 250000, 2000, "ocelot", "pair3_aes", 1)]
+    rg8_1000 = agg[("profile_c_mempool", "uniform", 8, 1000000, 1000, "riblt_go", "streaming", 1)]
+    ms8_1000 = agg[("profile_c_mempool", "uniform", 8, 1000000, 1000, "minisketch", "oracle", 1)]
+    fi8_dbl_1000 = agg[("profile_c_mempool", "uniform", 8, 1000000, 1000, "fixed_iblt", "doubling", 1)]
+
+    sync_d_arr = np.array([k[0] for k in sync_knots_8b], dtype=float)
+    mtu_b = 1408
+    sync_frames_arr = np.array([k[1] // mtu_b for k in sync_knots_8b], dtype=float)
+    d1000_knot = [k for k in sync_knots_8b if k[0] == 1000]
+    if len(d1000_knot) != 1:
+        raise SystemExit("ERROR: missing d=1000 knot in sync_knots_8b")
+
+    # Exact empirically anchored wire & RTT functions over d in [1, 4096] (8B keys, N = 1,000,000)
+    stream_slope = (oc8_2000["wire_b"] - oc8_1000["wire_b"]) / 1000.0
+    stream_base = oc8_1000["wire_b"] - stream_slope * 1000.0
+    riblt_sym_per_d = (rg8_1000["wire_b"] - 8.0) / (24.0 * 1000.0)
+    ms_bytes_per_cap = int(round(ms8_1000["wire_b"] / 1000.0))
+
+    def eval_sync(d_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        frames = np.ceil(np.interp(d_arr, sync_d_arr, sync_frames_arr)).astype(int)
+        return frames * mtu_b, np.full_like(d_arr, 0.5, dtype=float)
+
+    def eval_stream(d_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        return np.round(stream_base + stream_slope * d_arr).astype(int), np.ones_like(d_arr, dtype=float)
+
+    def eval_riblt(d_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        syms = np.maximum(16, np.ceil(riblt_sym_per_d * d_arr)).astype(int)
+        return syms * 24 + 8, np.ones_like(d_arr, dtype=float)
+
+    def eval_minisketch_doubling(d_arr: np.ndarray, cap0: int) -> Tuple[np.ndarray, np.ndarray]:
+        k_ext = np.ceil(np.log2(np.maximum(1.0, d_arr / float(cap0)))).astype(int)
+        final_cap = cap0 * (1 << k_ext)
+        return final_cap * ms_bytes_per_cap + k_ext * 8, (1 + k_ext).astype(float)
+
+    def eval_fixed_iblt_doubling(d_arr: np.ndarray, m0: int = 24) -> Tuple[np.ndarray, np.ndarray]:
+        need_m = np.maximum(9, np.ceil(1.35 * d_arr)).astype(int)
+        k_ext = np.ceil(np.log2(np.maximum(1.0, need_m / float(m0)))).astype(int)
+        tot_cells = m0 * ((1 << (k_ext + 1)) - 1)
+        return tot_cells * 20 + k_ext * 8, (1 + k_ext).astype(float)
+
+    # Fail-closed byte-for-byte & RTT verification at d = 1,000 against certified JSONL records
+    d_chk = np.array([1000])
+    if eval_sync(d_chk)[0][0] != d1000_knot[0][1]:
+        raise SystemExit("ERROR: sync d=1000 wire mismatch")
+    if eval_stream(d_chk)[0][0] != int(oc8_1000["wire_b"]):
+        raise SystemExit("ERROR: stream d=1000 wire mismatch")
+    if eval_riblt(d_chk)[0][0] != int(rg8_1000["wire_b"]):
+        raise SystemExit("ERROR: riblt d=1000 wire mismatch")
+    fi_w, fi_r = eval_fixed_iblt_doubling(d_chk, 24)
+    if fi_w[0] != int(fi8_dbl_1000["wire_b"]) or int(fi_r[0]) != int(fi8_dbl_1000["rtt"]):
+        raise SystemExit(f"ERROR: fixed_iblt doubling d=1000 mismatch: got ({fi_w[0]}, {fi_r[0]})")
+
+    # Deterministic 100,000-trial unknown-d prior over d in [1, 4096]:
+    # 50% routine gossip (d=1..64), 30% lagging peer (d=65..512), 20% partition burst (d=513..4096)
+    rng = np.random.default_rng(0x0CE10720)
+    d_trials = np.concatenate([
+        np.exp(rng.uniform(np.log(1.0), np.log(64.999), 50_000)).astype(int),
+        np.exp(rng.uniform(np.log(65.0), np.log(512.999), 30_000)).astype(int),
+        np.exp(rng.uniform(np.log(513.0), np.log(4096.999), 20_000)).astype(int),
+    ])
+    rng.shuffle(d_trials)
+    tot_diff = float(d_trials.sum())
+
+    # Protocol definitions: (short_label, eval_pair, color, ls, fill_alpha, is_ocelot, hatch)
+    C_PURPLE = "#7C3AED"
+    proto_specs = [
+        ("Ocelot Sync (0.5 RTT 1-way)", eval_sync(d_trials), C_SYNC, "-", 0.34, True, ""),
+        ("Ocelot Stream PAIR3 (1 RTT)", eval_stream(d_trials), C_OCELOT, "-", 0.28, True, ""),
+        ("RIBLT-Go / riblt-rs (1 RTT)", eval_riblt(d_trials), C_COMP_1, "-", 0.22, False, ""),
+        ("Minisketch (4× over-prov., cap₀=512)", eval_minisketch_doubling(d_trials, 512), C_PURPLE, "--", 0.16, False, "//"),
+        ("Minisketch (doubling, cap₀=16)", eval_minisketch_doubling(d_trials, 16), "#475569", "-.", 0.18, False, "//"),
+        ("Fixed-IBLT (doubling, m₀=24)", eval_fixed_iblt_doubling(d_trials, 24), C_COMP_2, "-", 0.18, False, ""),
+    ]
+
+    fig = plt.figure(figsize=(16.0, 7.15))
+    gs = gridspec.GridSpec(2, 2, width_ratios=[1.22, 1.0], height_ratios=[1.0, 1.06], wspace=0.28, hspace=0.38)
+    ax_pdf = fig.add_subplot(gs[:, 0])
+    ax_rtt = fig.add_subplot(gs[0, 1])
+    ax_bw = fig.add_subplot(gs[1, 1])
+
+    # =========================================================================
+    # PANEL A (Left): Overlaid Bandwidth-Weighted Round-Trip Density (PDF)
+    # =========================================================================
+    ax_pdf.set_facecolor("#FAFCFF")
+    xs = np.linspace(0.0, 9.65, 900)
+    sigma = 0.185  # Smooth narrow Gaussian kernel around each discrete RTT mode; preserves exact integral = Mean B/diff
+
+    stats_by_name: Dict[str, Dict[str, float]] = {}
+    curves_by_name: Dict[str, np.ndarray] = {}
+
+    # Draw larger background mountains first so compact Ocelot peaks stay crisp in front
+    draw_order = [5, 2, 3, 4, 1, 0]
+    for idx in draw_order:
+        lbl, (w_arr, r_arr), col, ls, f_alpha, is_oc, _ = proto_specs[idx]
+        bpd_total = float(w_arr.sum()) / tot_diff
+        rtt_mean = float(r_arr.mean())
+        rtt_p99 = float(np.percentile(r_arr, 99))
+        stats_by_name[lbl] = {"bpd": bpd_total, "rtt_mean": rtt_mean, "rtt_p99": rtt_p99}
+
+        # Exact bandwidth-weighted KDE: sum over distinct RTT modes (9 modes max -> instant & exact!)
+        ys = np.zeros_like(xs)
+        for rv in np.unique(r_arr):
+            bpd_mode = float(w_arr[r_arr == rv].sum()) / tot_diff
+            ys += bpd_mode * np.exp(-0.5 * ((xs - rv) / sigma) ** 2) / (sigma * np.sqrt(2.0 * np.pi))
+        curves_by_name[lbl] = ys
+
+        z = 4.5 if is_oc else 3.0
+        lw = 2.25 if is_oc else 1.75
+        ax_pdf.fill_between(xs, 0.0, ys, color=col, alpha=f_alpha, zorder=z - 0.5)
+        ax_pdf.plot(
+            xs,
+            ys,
+            color=col,
+            linestyle=ls,
+            linewidth=lw,
+            label=f"{lbl}  —  Area = {bpd_total:.1f} B/d  (mean {rtt_mean:.2f} RTT)",
+            zorder=z,
+        )
+
+    ax_pdf.set_xlim(0.0, 9.65)
+    ymax_pdf = float(max(c.max() for c in curves_by_name.values())) * 1.16
+    ax_pdf.set_ylim(0.0, ymax_pdf)
+    ax_pdf.set_xticks([0.5, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    ax_pdf.set_xticklabels(["0.5\n(1-way)", "1", "2", "3", "4", "5", "6", "7", "8", "9"], fontsize=8.6)
+    ax_pdf.grid(True, color="#E2E8F0", linestyle="-", linewidth=0.8, zorder=0)
+    ax_pdf.spines["top"].set_visible(False)
+    ax_pdf.spines["right"].set_visible(False)
+    ax_pdf.spines["left"].set_color("#64748B")
+    ax_pdf.spines["bottom"].set_color("#64748B")
+    ax_pdf.set_title(
+        "A. Overlaid Bandwidth-Weighted Round-Trip PDF  (Shaded Area = Mean Wire B/diff)",
+        pad=10,
+        fontsize=10.6,
+        fontweight="bold",
+        color="#0F172A",
+    )
+    ax_pdf.set_xlabel("Protocol Round Trips to Reconcile Unknown d ∈ [1, 4096]  —  Fewer RTTs ←", fontsize=9.2)
+    ax_pdf.set_ylabel("Bandwidth-Weighted RTT Density  (B/diff per RTT; Area = Expected Wire B/diff)", fontsize=9.1)
+
+    # Legend cleanly tucked in empty upper-middle sky (x = 1.6..6.8 RTT, y = 40..88 is 100% open!)
+    handles_raw, labels_raw = ax_pdf.get_legend_handles_labels()
+    # draw_order was [5, 2, 3, 4, 1, 0]; reorder legend to [0, 1, 2, 3, 4, 5] (Ocelot first!)
+    perm = [5, 4, 1, 2, 3, 0]
+    leg = ax_pdf.legend(
+        [handles_raw[i] for i in perm],
+        [labels_raw[i] for i in perm],
+        loc="upper left",
+        bbox_to_anchor=(0.175, 0.985),
+        frameon=True,
+        facecolor="white",
+        edgecolor="#CBD5E1",
+        fontsize=8.0,
+        framealpha=0.96,
+        title="Protocol  (Integrated Curve Area = Total Wire Bandwidth)",
+        title_fontsize=8.15,
+    )
+    leg.get_title().set_fontweight("bold")
+
+    # Crisp non-overlapping callouts on Panel A
+    pdf_txts: List[plt.Text] = []
+    peak_sync = float(curves_by_name["Ocelot Sync (0.5 RTT 1-way)"].max())
+    peak_riblt = float(curves_by_name["RIBLT-Go / riblt-rs (1 RTT)"].max())
+    peak_iblt9 = float(curves_by_name["Fixed-IBLT (doubling, m₀=24)"][np.argmin(np.abs(xs - 9.0))])
+    peak_ms9 = float(curves_by_name["Minisketch (doubling, cap₀=16)"][np.argmin(np.abs(xs - 9.0))])
+
+    ann1 = ax_pdf.annotate(
+        "RIBLT-Go (1 RTT)\n1 pass, but 2.7× more\nwire area (33.6 B/d)",
+        xy=(1.04, peak_riblt * 0.96),
+        xytext=(2.05, peak_riblt * 0.50),
+        ha="left",
+        va="center",
+        fontsize=7.95,
+        fontweight="bold",
+        color="#92400E",
+        bbox={"boxstyle": "round,pad=0.24", "facecolor": "#FEF3C7", "edgecolor": "#FCD34D", "lw": 0.8},
+        arrowprops={"arrowstyle": "-|>,head_length=0.35,head_width=0.2", "color": "#B45309", "lw": 1.0, "shrinkB": 4},
+        zorder=7,
+    )
+    pdf_txts.append(ann1)
+
+    ann2 = ax_pdf.annotate(
+        "Ocelot Sync (0.5 RTT 1-way)\n& Ocelot Stream (1.0 RTT):\n0 retries, compact wire area",
+        xy=(0.5, peak_sync * 0.88),
+        xytext=(1.85, peak_sync * 0.80),
+        ha="left",
+        va="center",
+        fontsize=7.95,
+        fontweight="bold",
+        color=C_SYNC_TEXT,
+        bbox={"boxstyle": "round,pad=0.24", "facecolor": "#ECFDF5", "edgecolor": "#6EE7B7", "lw": 0.85},
+        arrowprops={"arrowstyle": "-|>,head_length=0.35,head_width=0.2", "color": C_SYNC, "lw": 1.05, "shrinkB": 4},
+        zorder=7,
+    )
+    pdf_txts.append(ann2)
+
+    ann3 = ax_pdf.annotate(
+        "Fixed-IBLT doubling:\n82% of bytes trapped in\n7–9 RTT retry mountain\n(76.1 B/d total area!)",
+        xy=(8.92, peak_iblt9 * 0.92),
+        xytext=(5.25, peak_iblt9 * 0.82),
+        ha="left",
+        va="center",
+        fontsize=7.9,
+        fontweight="bold",
+        color="#9A3412",
+        bbox={"boxstyle": "round,pad=0.24", "facecolor": "#FFF7ED", "edgecolor": "#FDBA74", "lw": 0.8},
+        arrowprops={"arrowstyle": "-|>,head_length=0.35,head_width=0.2", "color": C_COMP_2, "lw": 1.0, "shrinkB": 4},
+        zorder=7,
+    )
+    pdf_txts.append(ann3)
+
+    ann4 = ax_pdf.annotate(
+        "Minisketch doubling:\nspills out to 6–9 RTTs\n(+ seconds of BCH CPU)",
+        xy=(8.0, float(curves_by_name["Minisketch (doubling, cap₀=16)"][np.argmin(np.abs(xs - 8.0))])),
+        xytext=(4.35, 31.0),
+        ha="left",
+        va="center",
+        fontsize=7.85,
+        color="#334155",
+        bbox={"boxstyle": "round,pad=0.23", "facecolor": "#F8FAFC", "edgecolor": "#94A3B8", "lw": 0.8},
+        arrowprops={"arrowstyle": "-|>,head_length=0.35,head_width=0.2", "color": "#475569", "lw": 0.95, "shrinkB": 4},
+        zorder=7,
+    )
+    pdf_txts.append(ann4)
+
+    # =========================================================================
+    # PANEL B1 (Top-Right): Expected (Mean) & Tail (p99) Round Trips
+    # =========================================================================
+    bar_order = [
+        ("Ocelot Sync (1-way)", "Ocelot Sync (0.5 RTT 1-way)", C_SYNC, True, ""),
+        ("Ocelot Stream (PAIR3)", "Ocelot Stream PAIR3 (1 RTT)", C_OCELOT, True, ""),
+        ("RIBLT-Go (streaming)", "RIBLT-Go / riblt-rs (1 RTT)", C_COMP_1, False, ""),
+        ("Minisketch (cap₀=512)", "Minisketch (4× over-prov., cap₀=512)", C_PURPLE, False, "//"),
+        ("Fixed-IBLT (doubling)", "Fixed-IBLT (doubling, m₀=24)", C_COMP_2, False, ""),
+        ("Minisketch (doubling)", "Minisketch (doubling, cap₀=16)", "#64748B", False, "//"),
+    ]
+    y_pos = np.arange(len(bar_order))
+    means_rtt = [stats_by_name[k]["rtt_mean"] for _, k, _, _, _ in bar_order]
+    p99s_rtt = [stats_by_name[k]["rtt_p99"] for _, k, _, _, _ in bar_order]
+    cols_b = [c for _, _, c, _, _ in bar_order]
+
+    ax_rtt.set_facecolor("#FAFCFF")
+    p99_bars = ax_rtt.barh(y_pos, p99s_rtt, height=0.58, color=cols_b, alpha=0.23, edgecolor=cols_b, linewidth=0.9, linestyle="--", label="p99 Tail RTTs")
+    mean_bars = ax_rtt.barh(y_pos, means_rtt, height=0.58, color=cols_b, edgecolor=C_EDGE, linewidth=0.85, label="Expected (Mean) RTTs")
+    for b_m, (_, _, _, is_oc, hatch) in zip(mean_bars, bar_order):
+        if hatch:
+            b_m.set_hatch(hatch)
+        if is_oc:
+            b_m.set_linewidth(1.15)
+
+    ax_rtt.set_yticks(y_pos)
+    ax_rtt.set_yticklabels([s for s, _, _, _, _ in bar_order], fontsize=8.4)
+    for tick, (_, _, _, is_oc, _) in zip(ax_rtt.get_yticklabels(), bar_order):
+        if is_oc:
+            tick.set_fontweight("bold")
+            tick.set_color("#0F172A")
+    ax_rtt.invert_yaxis()
+    ax_rtt.set_xlim(0.0, 12.6)
+    ax_rtt.set_xticks([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    ax_rtt.set_title("B1. Expected & Tail Round Trips  (Lower = Better)", pad=8, fontsize=10.2, fontweight="bold", color="#0F172A")
+    ax_rtt.set_xlabel("Round Trips (Solid = Mean, Translucent = p99 Tail)", fontsize=8.7)
+    style_axes(ax_rtt, "x")
+    leg_rtt = ax_rtt.legend(loc="upper right", fontsize=7.8, frameon=True, facecolor="white", edgecolor="#CBD5E1")
+
+    rtt_txts: List[plt.Text] = []
+    for idx_b, (m_v, p_v, (_, _, _, is_oc, _)) in enumerate(zip(means_rtt, p99s_rtt, bar_order)):
+        lbl_str = f"{m_v:.2f} RTT  (p99: {p_v:g})" if p_v > m_v + 0.05 else f"{m_v:g} RTT  (0 retries)"
+        t = ax_rtt.text(
+            max(m_v, p_v) + 0.22,
+            y_pos[idx_b],
+            lbl_str,
+            va="center",
+            ha="left",
+            fontsize=8.0,
+            fontweight="bold" if is_oc else "normal",
+            color=C_SYNC_TEXT if idx_b == 0 else (C_OCELOT_DARK if idx_b == 1 else C_TEXT),
+        )
+        rtt_txts.append(t)
+
+    # =========================================================================
+    # PANEL B2 (Bottom-Right): Expected Bandwidth per Reconciled Key (B/diff)
+    # =========================================================================
+    bw_order = sorted(bar_order, key=lambda item: stats_by_name[item[1]]["bpd"])
+    y_bw = np.arange(len(bw_order))
+    vals_bw = [stats_by_name[k]["bpd"] for _, k, _, _, _ in bw_order]
+    cols_bw = [c for _, _, c, _, _ in bw_order]
+
+    ax_bw.set_facecolor("#FAFCFF")
+    ax_bw.axvspan(0.0, 8.0, facecolor="#E2E8F0", alpha=0.45, zorder=1)
+    ax_bw.axvline(8.0, color="#334155", linestyle=(0, (2.2, 2.2)), linewidth=1.25, zorder=2)
+
+    bw_bars = ax_bw.barh(y_bw, vals_bw, height=0.58, color=cols_bw, edgecolor=C_EDGE, linewidth=0.85, zorder=3)
+    for b_w, (_, _, _, is_oc, hatch) in zip(bw_bars, bw_order):
+        if hatch:
+            b_w.set_hatch(hatch)
+            b_w.set_alpha(0.84)
+        if is_oc:
+            b_w.set_linewidth(1.15)
+
+    ax_bw.set_yticks(y_bw)
+    ax_bw.set_yticklabels([s for s, _, _, _, _ in bw_order], fontsize=8.4)
+    for tick, (s, _, _, is_oc, _) in zip(ax_bw.get_yticklabels(), bw_order):
+        if is_oc:
+            tick.set_fontweight("bold")
+            tick.set_color(C_SYNC_TEXT if "Sync" in s else C_OCELOT_DARK)
+    ax_bw.invert_yaxis()
+    ax_bw.set_xlim(0.0, 114.0)
+    ax_bw.set_title("B2. Mean Wire Bytes per Reconciled Key  (Lower = Better)", pad=8, fontsize=10.2, fontweight="bold", color="#0F172A")
+    ax_bw.set_xlabel("Aggregate Wire Bytes / Difference Across 100k Trials (8.0 B Dotted = Raw Key Floor)", fontsize=8.6)
+    style_axes(ax_bw, "x")
+
+    bw_txts: List[plt.Text] = []
+    for idx_b, (v_bw, (s_lbl, full_k, _, is_oc, _)) in enumerate(zip(vals_bw, bw_order)):
+        mult = v_bw / 8.0
+        extra = ""
+        if "Minisketch (doubling)" in s_lbl:
+            extra = "  [3.8–9 RTTs!]"
+        elif "Sync" in s_lbl:
+            extra = "  [0.5 RTT, 1-way]"
+        elif "Stream" in s_lbl:
+            extra = "  [1.0 RTT]"
+        elif "cap₀=512" in s_lbl:
+            extra = "  [78× bloat on small d]"
+        t = ax_bw.text(
+            v_bw + 1.6,
+            y_bw[idx_b],
+            f"{v_bw:.2f} B/d ({mult:.2f}×){extra}",
+            va="center",
+            ha="left",
+            fontsize=7.9,
+            fontweight="bold" if is_oc else "normal",
+            color=C_SYNC_TEXT if "Sync" in s_lbl else (C_OCELOT_DARK if "Stream" in s_lbl else C_TEXT),
+        )
+        bw_txts.append(t)
+
+    sync_bpd = stats_by_name["Ocelot Sync (0.5 RTT 1-way)"]["bpd"]
+    riblt_bpd = stats_by_name["RIBLT-Go / riblt-rs (1 RTT)"]["bpd"]
+    iblt_bpd = stats_by_name["Fixed-IBLT (doubling, m₀=24)"]["bpd"]
+
+    fig.suptitle(
+        f"Real-Protocol Set Reconciliation Under Unknown Difference d ∈ [1, 4096]  (100,000 Sessions, 8 B Keys, N = 1,000,000)\n"
+        f"Ocelot Sync finishes in 1 one-way flight (0.5 RTT, 0 retries) at {sync_bpd:.2f} B/diff — "
+        f"{riblt_bpd / sync_bpd:.2f}× less bandwidth than RIBLT-Go and {iblt_bpd / sync_bpd:.1f}× less than Fixed-IBLT doubling",
+        fontsize=11.3,
+        fontweight="bold",
+        y=0.982,
+        color="#0F172A",
+    )
+    fig.text(
+        0.5,
+        0.011,
+        "Mixture prior across 100,000 deterministic sessions (seed 0x0CE10720): 50% routine gossip d ∈ [1, 64], 30% lagging peer d ∈ [65, 512], 20% partition burst d ∈ [513, 4096] (log-uniform per tier).\n"
+        f"Wire laws anchored strictly to certified JSONLs (Ocelot Sync includes full 1,408 B-MTU OCSY 1.0 datagrams; Minisketch uses nested BCH syndrome extension + 8 B reqsketchext).  Host: {cpu_label}.",
+        ha="center",
+        va="bottom",
+        fontsize=7.85,
+        color=C_SUB,
+    )
+    fig.subplots_adjust(left=0.055, right=0.985, top=0.865, bottom=0.125)
+
+    # Fail-closed renderer overlap & border-clip checks across all 3 panels!
+    check_pareto_clearance(fig, ax_pdf, pdf_txts, [], [leg], min_text_pad_px=3.0, marker_rad_px=1.0)
+    check_text_bar_clearance(fig, rtt_txts, list(p99_bars), min_pad_px=2.5)
+    check_pareto_clearance(fig, ax_rtt, rtt_txts, [], [leg_rtt], min_text_pad_px=2.5, marker_rad_px=1.0)
+    check_pareto_clearance(fig, ax_bw, bw_txts, [], [], min_text_pad_px=2.0, marker_rad_px=1.0)
+    check_text_bar_clearance(fig, bw_txts, list(bw_bars), min_pad_px=2.5)
+
+    fig.savefig(out_path, dpi=200)
+    plt.close(fig)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate catid/ocelot benchmark charts from validated JSONL.")
     parser.add_argument(
@@ -1558,6 +1965,7 @@ def main() -> int:
     agg = aggregate_rows(rows)
     preflight_all_charts(agg)
     sync_d1000 = load_and_validate_sync_d1000(args.sync_input)
+    sync_knots_8b = load_and_validate_sync_sweep_8b(args.sync_input)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     label = f"{args.cpu_label} [{host}/{arch}]"
@@ -1567,6 +1975,7 @@ def main() -> int:
         ("ocelot_cpu_speed.png", plot_cpu_speed),
         ("ocelot_profiles.png", plot_profiles),
         ("ocelot_isa_scaling.png", plot_isa_scaling),
+        ("ocelot_protocol_rtt_bandwidth.png", lambda a, t, l: plot_protocol_rtt_bandwidth(a, sync_knots_8b, t, l)),
     ]
     for fname, fn in outputs:
         target = args.out_dir / fname
