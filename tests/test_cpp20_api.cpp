@@ -14,7 +14,7 @@
 #include <span>
 #include <vector>
 
-#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)) && (!defined(__wasi__) || defined(_REENTRANT))
 #include <pthread.h>
 #define TEST_CPP20_HAS_PTHREADS 1
 #else

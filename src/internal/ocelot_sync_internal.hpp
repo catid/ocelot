@@ -263,6 +263,15 @@ static inline SyncDecWorkerScratch* sync_dec_worker(SyncDecoder& dec, uint32_t w
     return (wid == 0u) ? dec.worker0 : &dec.ext_workers[wid - 1u];
 }
 
+#if defined(OCELOT_HAS_KERNEL_WASM_SIMD128) || defined(__wasm_simd128__)
+// Private bulk operations in the isolated SIMD object. The core and
+// explicitly selected scalar tier use no SIMD instructions.
+void wasm_scatter_p1(SyncSketch& sk, const OcelotSyncIngestTile& tile, uint32_t n) noexcept;
+void wasm_rollup_p1(SyncSketch& sk, uint32_t tree, uint32_t sub, uint32_t top) noexcept;
+void wasm_glob_buckets(const SyncSketch& sk, uint32_t tbl, uint32_t count,
+                       uint32_t shift, size_t tree_bytes, uint8_t* leaves) noexcept;
+#endif
+
 /* ==========================================================================
  * All 12 Mandatory `SYNC_CORE_ALGORITHMS` (Exact Itanium Mangled Signatures!)
  * ========================================================================== */

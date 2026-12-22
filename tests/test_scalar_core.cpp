@@ -17,7 +17,7 @@
 #include <vector>
 #include <algorithm>
 #include <chrono>
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__wasi__)
 #  include <cerrno>
 #  include <csignal>
 #  include <cstdarg>
@@ -1046,7 +1046,7 @@ static void test_pinsketch_and_escalation() {
 
 /* 4. Multi-Threaded Bit-Exact Parity (1T == 4T == 8T), Live Churn (add/remove), merge_partial & reset(keep_keys=1) */
 static void std_thread_runner(void*, uint32_t num_threads, ocelot_task_fn_t fn, void* task_ctx) {
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+#if (defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)) || (defined(__wasi__) && !defined(_REENTRANT))
     for (uint32_t t = 0u; t < num_threads; ++t) fn(task_ctx, t, num_threads);
     return;
 #else
@@ -2500,7 +2500,7 @@ static void test_wave_a_101_hardening_regressions() {
                     }
                 }
             };
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+#if (defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)) || (defined(__wasi__) && !defined(_REENTRANT))
             worker_body();
 #else
             std::vector<std::thread> threads;
@@ -3132,7 +3132,7 @@ static void test_r2_613_hardening_regressions() {
         TCHECK(h16 == 0x24ACD98A4F32AB58ULL);
         TCHECK(h32 == 0x1888D2B16CF1103EULL);
 
-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__) && !defined(__wasi__) && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
 #  if defined(__has_feature)
 #    if !__has_feature(thread_sanitizer) && !__has_feature(address_sanitizer)
 #      define OCELOT_RUN_CPP_FORK_TEST 1

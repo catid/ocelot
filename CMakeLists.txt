@@ -29,7 +29,11 @@ set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if((CMAKE_SYSTEM_PROCESSOR MATCHES "wasm" OR EMSCRIPTEN) AND NOT OCELOT_BUILD_SHARED)
+    set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
+else()
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -94,8 +98,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         list(APPEND OCELOT_COMMON_CXX_FLAGS -Werror)
     endif()
 
-    # Baseline TUs MUST NEVER emit VEX/EVEX/SIMD/BMI/Crypto instructions
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    # Baseline TUs MUST NEVER emit VEX/EVEX/SIMD/BMI/Crypto/SIMD128 instructions.
+    # Check EMSCRIPTEN/wasm FIRST because Emscripten leaves CMAKE_SYSTEM_PROCESSOR at host x86_64/arm64.
+    if(EMSCRIPTEN OR CMAKE_SYSTEM_PROCESSOR MATCHES "wasm")
+        list(APPEND OCELOT_BASELINE_ISA_FLAGS -mno-simd128 -mno-relaxed-simd)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
         list(APPEND OCELOT_BASELINE_ISA_FLAGS
             -mno-mmx -mno-sse -mno-sse2 -mno-ssse3 -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2
             -mno-avx512f -mno-pclmul -mno-aes -mno-gfni -mno-vpclmulqdq -mno-vaes
@@ -169,7 +176,25 @@ macro(ocelot_try_add_simd_tu _name _src_rel _def_name)
     endif()
 endmacro()
 
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+if(EMSCRIPTEN OR CMAKE_SYSTEM_PROCESSOR MATCHES "wasm")
+    option(OCELOT_ENABLE_WASM_SIMD128 "Enable WebAssembly SIMD128 kernel TU on wasm targets" ON)
+    option(OCELOT_WASM_RELAXED_SIMD "Use opt-in Relaxed SIMD swizzles in the WASM SIMD128 kernel TU" OFF)
+    option(OCELOT_ENABLE_WASM_RELAXED_SIMD "Alias for OCELOT_WASM_RELAXED_SIMD" OFF)
+    if(CMAKE_CXX_FLAGS MATCHES "(^|[ \t])-mno-simd128([ \t]|$)")
+        set(OCELOT_ENABLE_WASM_SIMD128 OFF)
+    endif()
+    if(OCELOT_ENABLE_WASM_SIMD128)
+        set(_ocelot_wasm_simd_flags -msimd128)
+        if(OCELOT_WASM_RELAXED_SIMD OR OCELOT_ENABLE_WASM_RELAXED_SIMD)
+            list(APPEND _ocelot_wasm_simd_flags -mrelaxed-simd)
+        else()
+            list(APPEND _ocelot_wasm_simd_flags -mno-relaxed-simd)
+        endif()
+        ocelot_try_add_simd_tu(ocelot_k_wasm_simd128
+            src/kernels/ocelot_kernels_wasm_simd128.cpp OCELOT_HAS_KERNEL_WASM_SIMD128
+            ${_ocelot_wasm_simd_flags})
+    endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     ocelot_try_add_simd_tu(ocelot_k_ssse3
         src/kernels/ocelot_kernels_ssse3.cpp OCELOT_HAS_KERNEL_SSSE3
         -mno-sse4.1 -mno-sse4.2 -mno-popcnt -mno-lzcnt -mssse3 -mpclmul -mno-avx -mno-avx2 -mno-avx512f -mno-aes -mno-gfni -mno-bmi -mno-bmi2)
@@ -204,13 +229,6 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|arm64e|ARM64)$")
     ocelot_try_add_simd_tu(ocelot_k_neon_pmull
         src/kernels/ocelot_kernels_neon_pmull.cpp OCELOT_HAS_KERNEL_NEON_PMULL
         -march=armv8-a+simd+crypto)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "wasm" OR EMSCRIPTEN)
-    option(OCELOT_ENABLE_WASM_SIMD128 "Enable WebAssembly SIMD128 kernel TU on wasm targets" ON)
-    if(OCELOT_ENABLE_WASM_SIMD128)
-        ocelot_try_add_simd_tu(ocelot_k_wasm_simd128
-            src/kernels/ocelot_kernels_wasm_simd128.cpp OCELOT_HAS_KERNEL_WASM_SIMD128
-            -msimd128)
-    endif()
 endif()
 
 if(OCELOT_DISPATCH_DEFS)

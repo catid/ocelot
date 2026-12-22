@@ -384,6 +384,8 @@ struct OcelotKernelTable {
         uint64_t* hash1) noexcept;
 };
 
+static_assert(sizeof(void*) != 4u || sizeof(OcelotKernelTable) == 68u,
+              "ILP32 OcelotKernelTable must be 68 bytes (2 metadata + 15 function slots)");
 static_assert(sizeof(void*) != 8u || sizeof(OcelotKernelTable) == 136u,
               "LP64 OcelotKernelTable must be 136 bytes (2 metadata + 15 function slots)");
 static_assert(sizeof(void*) != 8u || (

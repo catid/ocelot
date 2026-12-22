@@ -305,54 +305,125 @@ static inline __attribute__((always_inline)) void sync_aesenc3_blk(
 
 #elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
 
-static inline v128_t sync_wasm_xtime(v128_t x) noexcept {
-    const v128_t hi = wasm_i8x16_shr(x, 7);
-    return wasm_v128_xor(wasm_i8x16_add(x, x), wasm_v128_and(hi, wasm_i8x16_splat(0x1B)));
+#if !defined(OCELOT_WASM_SWIZZLE_DEFINED)
+#define OCELOT_WASM_SWIZZLE_DEFINED 1
+static inline __attribute__((always_inline)) v128_t ocelot_wasm_swizzle(v128_t lut, v128_t idx) noexcept {
+#if defined(__wasm_relaxed_simd__)
+    return wasm_i8x16_relaxed_swizzle(lut, idx);
+#else
+    return wasm_i8x16_swizzle(lut, idx);
+#endif
+}
+#define OCELOT_WASM_SWIZZLE(lut, idx) ocelot_wasm_swizzle((lut), (idx))
+#endif
+
+/* Relaxed-SIMD-safe GF(2^4) log-exp multiply:
+ * `log(0) = 0xF0`. For nonzero factors in [0..14], `s = add_sat(la, lb) in [0..28]`,
+ * and `u8x16.min(s, s - 15)` folds `s mod 15` into `[0..14] < 16`.
+ * If either factor is zero (`0xF0`), `s in [0xF0..0xFF]` and `min(s, s - 15) in [0xE1..0xF0] >= 0x80`,
+ * where BOTH strict `i8x16.swizzle` and `i8x16.relaxed_swizzle` (`pshufb`/`TBL`) return `0x00`! */
+static inline __attribute__((always_inline)) v128_t sync_wasm_gf16_mul_log(v128_t la, v128_t lb, v128_t table) noexcept {
+    const v128_t s = wasm_u8x16_add_sat(la, lb);
+    return OCELOT_WASM_SWIZZLE(table, wasm_u8x16_min(s, wasm_i8x16_sub(s, wasm_i8x16_const_splat(15))));
 }
 
-static inline v128_t sync_wasm_gf16_mul_log(v128_t la, v128_t lb, v128_t tbl_exp) noexcept {
-    v128_t s = wasm_i8x16_add(la, lb);
-    const v128_t wrap = wasm_v128_and(wasm_u8x16_gt(s, wasm_i8x16_splat(14)), wasm_u8x16_lt(s, wasm_i8x16_splat(30)));
-    s = wasm_i8x16_sub(s, wasm_v128_and(wrap, wasm_i8x16_splat(15)));
-    return wasm_i8x16_swizzle(tbl_exp, s);
-}
-
-/* Constant-time 16-lane in-register GF((2^4)^2) i8x16.swizzle AESENC (`0` memory loads, `0` stack buffers!) */
-static inline v128_t sync_aesenc_128_wasm(v128_t vs, v128_t vrk) noexcept {
-    const v128_t m0f   = wasm_i8x16_splat(0x0F);
-    const v128_t sr    = wasm_i8x16_shuffle(vs, vs, 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11);
+/* Constant-time 10-swizzle in-register GF((2^4)^2) SubBytes (0 memory loads, 0 store-forward stalls).
+ * Fuses `t_exp` with the two inverse-isomorphism linear output maps (saving 2 swizzles/round). */
+static inline __attribute__((always_inline)) v128_t wasm_aes_sub_bytes(v128_t sr) noexcept {
+    const v128_t m0f   = wasm_i8x16_const_splat(0x0F);
     const v128_t sr_lo = wasm_v128_and(sr, m0f);
     const v128_t sr_hi = wasm_u8x16_shr(sr, 4);
     const v128_t c     = wasm_v128_xor(
-        wasm_i8x16_swizzle(wasm_u8x16_const(0x00, 0x01, 0x2C, 0x2D, 0x4D, 0x4C, 0x61, 0x60, 0x47, 0x46, 0x6B, 0x6A, 0x0A, 0x0B, 0x26, 0x27), sr_lo),
-        wasm_i8x16_swizzle(wasm_u8x16_const(0x00, 0x36, 0xDD, 0xEB, 0x3E, 0x08, 0xE3, 0xD5, 0xE7, 0xD1, 0x3A, 0x0C, 0xD9, 0xEF, 0x04, 0x32), sr_hi));
+        OCELOT_WASM_SWIZZLE(wasm_u8x16_const(0x00, 0x01, 0x2C, 0x2D, 0x4D, 0x4C, 0x61, 0x60, 0x47, 0x46, 0x6B, 0x6A, 0x0A, 0x0B, 0x26, 0x27), sr_lo),
+        OCELOT_WASM_SWIZZLE(wasm_u8x16_const(0x00, 0x36, 0xDD, 0xEB, 0x3E, 0x08, 0xE3, 0xD5, 0xE7, 0xD1, 0x3A, 0x0C, 0xD9, 0xEF, 0x04, 0x32), sr_hi));
     const v128_t al  = wasm_v128_and(c, m0f);
     const v128_t ah  = wasm_u8x16_shr(c, 4);
     const v128_t apb = wasm_v128_xor(al, ah);
 
-    const v128_t t_log = wasm_u8x16_const(0x40, 0x00, 0x01, 0x04, 0x02, 0x08, 0x05, 0x0A, 0x03, 0x0E, 0x09, 0x07, 0x06, 0x0D, 0x0B, 0x0C);
+    const v128_t t_log = wasm_u8x16_const(0xF0, 0x00, 0x01, 0x04, 0x02, 0x08, 0x05, 0x0A, 0x03, 0x0E, 0x09, 0x07, 0x06, 0x0D, 0x0B, 0x0C);
     const v128_t t_exp = wasm_u8x16_const(0x01, 0x02, 0x04, 0x08, 0x03, 0x06, 0x0C, 0x0B, 0x05, 0x0A, 0x07, 0x0E, 0x0F, 0x0D, 0x09, 0x00);
-    const v128_t lal   = wasm_i8x16_swizzle(t_log, al);
-    const v128_t lah   = wasm_i8x16_swizzle(t_log, ah);
-    const v128_t lap   = wasm_i8x16_swizzle(t_log, apb);
+    const v128_t lal   = OCELOT_WASM_SWIZZLE(t_log, al);
+    const v128_t lah   = OCELOT_WASM_SWIZZLE(t_log, ah);
+    const v128_t lap   = OCELOT_WASM_SWIZZLE(t_log, apb);
 
-    const v128_t sqlam = wasm_i8x16_swizzle(wasm_u8x16_const(0x00, 0x09, 0x02, 0x0B, 0x08, 0x01, 0x0A, 0x03, 0x06, 0x0F, 0x04, 0x0D, 0x0E, 0x07, 0x0C, 0x05), ah);
+    const v128_t sqlam = OCELOT_WASM_SWIZZLE(wasm_u8x16_const(0x00, 0x09, 0x02, 0x0B, 0x08, 0x01, 0x0A, 0x03, 0x06, 0x0F, 0x04, 0x0D, 0x0E, 0x07, 0x0C, 0x05), ah);
     const v128_t d     = wasm_v128_xor(sqlam, sync_wasm_gf16_mul_log(lal, lap, t_exp));
-    const v128_t ldinv = wasm_i8x16_swizzle(wasm_u8x16_const(0x40, 0x00, 0x0E, 0x0B, 0x0D, 0x07, 0x0A, 0x05, 0x0C, 0x01, 0x06, 0x08, 0x09, 0x02, 0x04, 0x03), d);
+    const v128_t ldinv = OCELOT_WASM_SWIZZLE(wasm_u8x16_const(0xF0, 0x00, 0x0E, 0x0B, 0x0D, 0x07, 0x0A, 0x05, 0x0C, 0x01, 0x06, 0x08, 0x09, 0x02, 0x04, 0x03), d);
 
-    const v128_t rl = sync_wasm_gf16_mul_log(lap, ldinv, t_exp);
-    const v128_t rh = sync_wasm_gf16_mul_log(lah, ldinv, t_exp);
-    const v128_t t  = wasm_v128_xor(
-        wasm_i8x16_splat(0x63),
-        wasm_v128_xor(
-            wasm_i8x16_swizzle(wasm_u8x16_const(0x00, 0x1F, 0xB2, 0xAD, 0xAB, 0xB4, 0x19, 0x06, 0x36, 0x29, 0x84, 0x9B, 0x9D, 0x82, 0x2F, 0x30), rl),
-            wasm_i8x16_swizzle(wasm_u8x16_const(0x00, 0x4B, 0xA3, 0xE8, 0xFE, 0xB5, 0x5D, 0x16, 0xD4, 0x9F, 0x77, 0x3C, 0x2A, 0x61, 0x89, 0xC2), rh)));
+    const v128_t rl = sync_wasm_gf16_mul_log(lap, ldinv, wasm_u8x16_const(
+        0x1F, 0xB2, 0xAB, 0x36, 0xAD, 0x19, 0x9D, 0x9B, 0xB4, 0x84, 0x06, 0x2F, 0x30, 0x82, 0x29, 0x00));
+    const v128_t rh = sync_wasm_gf16_mul_log(lah, ldinv, wasm_u8x16_const(
+        0x4B, 0xA3, 0xFE, 0xD4, 0xE8, 0x5D, 0x2A, 0x3C, 0xB5, 0x77, 0x16, 0x89, 0xC2, 0x61, 0x9F, 0x00));
+    return wasm_v128_xor(wasm_i8x16_const_splat(0x63), wasm_v128_xor(rl, rh));
+}
 
-    const v128_t r1 = wasm_i8x16_shuffle(t, t, 1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
-    const v128_t r2 = wasm_i8x16_shuffle(t, t, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
-    const v128_t r3 = wasm_i8x16_shuffle(t, t, 3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14);
-    const v128_t mc = wasm_v128_xor(sync_wasm_xtime(wasm_v128_xor(t, r1)), wasm_v128_xor(r1, wasm_v128_xor(r2, r3)));
-    return wasm_v128_xor(mc, vrk);
+/* Dual-block interleaved SubBytes (amortizes all 8 constant vectors & overlaps 2 dependency chains). */
+static inline __attribute__((always_inline)) void wasm_aes_sub_bytes_x2(
+    v128_t sr0, v128_t sr1, v128_t& out0, v128_t& out1) noexcept {
+    const v128_t m0f    = wasm_i8x16_const_splat(0x0F);
+    const v128_t iso_lo = wasm_u8x16_const(0x00, 0x01, 0x2C, 0x2D, 0x4D, 0x4C, 0x61, 0x60, 0x47, 0x46, 0x6B, 0x6A, 0x0A, 0x0B, 0x26, 0x27);
+    const v128_t iso_hi = wasm_u8x16_const(0x00, 0x36, 0xDD, 0xEB, 0x3E, 0x08, 0xE3, 0xD5, 0xE7, 0xD1, 0x3A, 0x0C, 0xD9, 0xEF, 0x04, 0x32);
+    const v128_t c0 = wasm_v128_xor(OCELOT_WASM_SWIZZLE(iso_lo, wasm_v128_and(sr0, m0f)),
+                                    OCELOT_WASM_SWIZZLE(iso_hi, wasm_u8x16_shr(sr0, 4)));
+    const v128_t c1 = wasm_v128_xor(OCELOT_WASM_SWIZZLE(iso_lo, wasm_v128_and(sr1, m0f)),
+                                    OCELOT_WASM_SWIZZLE(iso_hi, wasm_u8x16_shr(sr1, 4)));
+
+    const v128_t al0 = wasm_v128_and(c0, m0f), ah0 = wasm_u8x16_shr(c0, 4), apb0 = wasm_v128_xor(al0, ah0);
+    const v128_t al1 = wasm_v128_and(c1, m0f), ah1 = wasm_u8x16_shr(c1, 4), apb1 = wasm_v128_xor(al1, ah1);
+
+    const v128_t t_log = wasm_u8x16_const(0xF0, 0x00, 0x01, 0x04, 0x02, 0x08, 0x05, 0x0A, 0x03, 0x0E, 0x09, 0x07, 0x06, 0x0D, 0x0B, 0x0C);
+    const v128_t t_exp = wasm_u8x16_const(0x01, 0x02, 0x04, 0x08, 0x03, 0x06, 0x0C, 0x0B, 0x05, 0x0A, 0x07, 0x0E, 0x0F, 0x0D, 0x09, 0x00);
+    const v128_t lal0 = OCELOT_WASM_SWIZZLE(t_log, al0), lah0 = OCELOT_WASM_SWIZZLE(t_log, ah0), lap0 = OCELOT_WASM_SWIZZLE(t_log, apb0);
+    const v128_t lal1 = OCELOT_WASM_SWIZZLE(t_log, al1), lah1 = OCELOT_WASM_SWIZZLE(t_log, ah1), lap1 = OCELOT_WASM_SWIZZLE(t_log, apb1);
+
+    const v128_t t_sq  = wasm_u8x16_const(0x00, 0x09, 0x02, 0x0B, 0x08, 0x01, 0x0A, 0x03, 0x06, 0x0F, 0x04, 0x0D, 0x0E, 0x07, 0x0C, 0x05);
+    const v128_t t_inv = wasm_u8x16_const(0xF0, 0x00, 0x0E, 0x0B, 0x0D, 0x07, 0x0A, 0x05, 0x0C, 0x01, 0x06, 0x08, 0x09, 0x02, 0x04, 0x03);
+    const v128_t d0 = wasm_v128_xor(OCELOT_WASM_SWIZZLE(t_sq, ah0), sync_wasm_gf16_mul_log(lal0, lap0, t_exp));
+    const v128_t d1 = wasm_v128_xor(OCELOT_WASM_SWIZZLE(t_sq, ah1), sync_wasm_gf16_mul_log(lal1, lap1, t_exp));
+    const v128_t li0 = OCELOT_WASM_SWIZZLE(t_inv, d0);
+    const v128_t li1 = OCELOT_WASM_SWIZZLE(t_inv, d1);
+
+    const v128_t t_rl = wasm_u8x16_const(0x1F, 0xB2, 0xAB, 0x36, 0xAD, 0x19, 0x9D, 0x9B, 0xB4, 0x84, 0x06, 0x2F, 0x30, 0x82, 0x29, 0x00);
+    const v128_t t_rh = wasm_u8x16_const(0x4B, 0xA3, 0xFE, 0xD4, 0xE8, 0x5D, 0x2A, 0x3C, 0xB5, 0x77, 0x16, 0x89, 0xC2, 0x61, 0x9F, 0x00);
+    const v128_t c63  = wasm_i8x16_const_splat(0x63);
+    out0 = wasm_v128_xor(c63, wasm_v128_xor(sync_wasm_gf16_mul_log(lap0, li0, t_rl), sync_wasm_gf16_mul_log(lah0, li0, t_rh)));
+    out1 = wasm_v128_xor(c63, wasm_v128_xor(sync_wasm_gf16_mul_log(lap1, li1, t_rl), sync_wasm_gf16_mul_log(lah1, li1, t_rh)));
+}
+
+static inline __attribute__((always_inline)) v128_t wasm_aes_sub_shift(v128_t vs) noexcept {
+    return wasm_aes_sub_bytes(wasm_i8x16_shuffle(vs, vs, 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11));
+}
+
+static inline __attribute__((always_inline)) void wasm_aes_sub_shift_x2(
+    v128_t s0, v128_t s1, v128_t& out0, v128_t& out1) noexcept {
+    wasm_aes_sub_bytes_x2(
+        wasm_i8x16_shuffle(s0, s0, 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11),
+        wasm_i8x16_shuffle(s1, s1, 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11),
+        out0, out1);
+}
+
+static inline __attribute__((always_inline)) v128_t wasm_aes_xtime(v128_t x) noexcept {
+    const v128_t carry = wasm_i8x16_shr(x, 7);
+    return wasm_v128_xor(wasm_i8x16_add(x, x), wasm_v128_and(carry, wasm_i8x16_const_splat(0x1B)));
+}
+
+static inline __attribute__((always_inline)) v128_t wasm_aes_mix(v128_t t, v128_t vrk) noexcept {
+    const v128_t r1   = wasm_i8x16_shuffle(t, t, 1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
+    const v128_t diff = wasm_v128_xor(t, r1);
+    const v128_t r23  = wasm_i16x8_shuffle(diff, diff, 1, 0, 3, 2, 5, 4, 7, 6);
+    return wasm_v128_xor(wasm_v128_xor(wasm_aes_xtime(diff), r23), wasm_v128_xor(r1, vrk));
+}
+
+static inline __attribute__((always_inline)) v128_t sync_aesenc_128_wasm(v128_t vs, v128_t vrk) noexcept {
+    return wasm_aes_mix(wasm_aes_sub_shift(vs), vrk);
+}
+
+static inline __attribute__((always_inline)) void sync_aesenc_128_x2_wasm(
+    v128_t& s0, v128_t& s1, v128_t vrk) noexcept {
+    v128_t t0, t1;
+    wasm_aes_sub_shift_x2(s0, s1, t0, t1);
+    s0 = wasm_aes_mix(t0, vrk);
+    s1 = wasm_aes_mix(t1, vrk);
 }
 
 static inline __attribute__((always_inline)) void sync_aesenc_blk(const uint8_t in[16], const uint8_t rk[16], uint8_t out[16]) noexcept {
@@ -372,6 +443,681 @@ static inline __attribute__((always_inline)) void sync_aesenc3_blk(
     wasm_v128_store(out, v);
 }
 
+/* 4-way vectorized 32-bit Feistel round for four key8 items simultaneously (1 column per item). */
+static inline __attribute__((always_inline)) v128_t wasm_feistel4(v128_t x, const uint8_t rk[2][16]) noexcept {
+    const v128_t s0       = wasm_i8x16_const_splat(0x63);
+    const v128_t delta    = wasm_v128_xor(wasm_aes_sub_bytes(x), s0);
+    const v128_t dbl      = wasm_aes_xtime(delta);
+    const v128_t diag     = wasm_i8x16_shuffle(dbl, delta, 0, 19, 2, 17, 4, 23, 6, 21, 8, 27, 10, 25, 12, 31, 14, 29);
+    const v128_t k        = wasm_v128_load(rk[0]);
+    const v128_t key_diag = wasm_i8x16_shuffle(k, k, 0, 5, 10, 15, 0, 5, 10, 15, 0, 5, 10, 15, 0, 5, 10, 15);
+    const v128_t t        = wasm_v128_xor(wasm_v128_xor(diag, s0), key_diag);
+    return wasm_aes_mix(wasm_aes_sub_bytes(t), wasm_v128_load32_splat(rk[1]));
+}
+
+OCELOT_NOINLINE static void sync_wasm_whiten_key8_x4(
+    const uint8_t* raw4, const OcelotSyncPrpCtx* prp, uint64_t* out_w4) noexcept {
+    const v128_t a = wasm_v128_load(raw4), b = wasm_v128_load(raw4 + 16u);
+    v128_t l = wasm_i32x4_shuffle(a, b, 0, 2, 4, 6);
+    v128_t r = wasm_i32x4_shuffle(a, b, 1, 3, 5, 7);
+    for (unsigned i = 0u; i < 4u; ++i) {
+        const v128_t next = wasm_v128_xor(l, wasm_feistel4(r, prp->feistel + 2u * i));
+        l = r;
+        r = next;
+    }
+    wasm_v128_store(out_w4 + 0u, wasm_i32x4_shuffle(l, r, 0, 4, 1, 5));
+    wasm_v128_store(out_w4 + 2u, wasm_i32x4_shuffle(l, r, 2, 6, 3, 7));
+}
+
+OCELOT_NOINLINE static void sync_wasm_unwhiten_key8_x4(
+    const uint8_t* wk4, const OcelotSyncPrpCtx* prp, uint8_t* out_raw4) noexcept {
+    const v128_t a = wasm_v128_load(wk4), b = wasm_v128_load(wk4 + 16u);
+    v128_t l = wasm_i32x4_shuffle(a, b, 0, 2, 4, 6);
+    v128_t r = wasm_i32x4_shuffle(a, b, 1, 3, 5, 7);
+    for (int i = 3; i >= 0; --i) {
+        const v128_t prev = wasm_v128_xor(r, wasm_feistel4(l, prp->feistel + 2 * i));
+        r = l;
+        l = prev;
+    }
+    wasm_v128_store(out_raw4 +  0u, wasm_i32x4_shuffle(l, r, 0, 4, 1, 5));
+    wasm_v128_store(out_raw4 + 16u, wasm_i32x4_shuffle(l, r, 2, 6, 3, 7));
+}
+
+/* Packed 2-key Round-1 MixColumns(ShiftRows(SubBytes([k64, 0]))) in ONE 16-lane SubBytes call! */
+static inline __attribute__((always_inline)) void sync_wasm_aes_mc_u64x2(
+    uint64_t k0, uint64_t k1, v128_t& out_mc0, v128_t& out_mc1) noexcept {
+    const v128_t sb01 = wasm_aes_sub_bytes(wasm_u64x2_make(k0, k1));
+    const v128_t s0   = wasm_i8x16_const_splat(0x63);
+    const v128_t sr0  = wasm_i8x16_shuffle(sb01, s0, 0,  5, 16, 16,  4, 16, 16,  3, 16, 16,  2,  7, 16,  1,  6, 16);
+    const v128_t sr1  = wasm_i8x16_shuffle(sb01, s0, 8, 13, 16, 16, 12, 16, 16, 11, 16, 16, 10, 15, 16,  9, 14, 16);
+    const v128_t z    = wasm_i8x16_const_splat(0);
+    out_mc0 = wasm_aes_mix(sr0, z);
+    out_mc1 = wasm_aes_mix(sr1, z);
+}
+
+OCELOT_NOINLINE static void sync_wasm_vtc_key8_x2(
+    uint64_t k0, uint64_t k1, const OcelotSyncPrpCtx* prp, v128_t& out_v0, v128_t& out_v1) noexcept {
+    v128_t mc0, mc1;
+    sync_wasm_aes_mc_u64x2(k0, k1, mc0, mc1);
+    const v128_t vk0 = wasm_v128_load(prp->vtc[0]);
+    v128_t v0 = wasm_v128_xor(mc0, vk0);
+    v128_t v1 = wasm_v128_xor(mc1, vk0);
+    sync_aesenc_128_x2_wasm(v0, v1, wasm_v128_load(prp->vtc[1]));
+    sync_aesenc_128_x2_wasm(v0, v1, wasm_v128_load(prp->vtc[2]));
+    out_v0 = v0;
+    out_v1 = v1;
+}
+
+OCELOT_NOINLINE static void sync_wasm_locator_x2_vec(
+    uint64_t u0, uint64_t u1, const OcelotSyncPrpCtx* prp,
+    uint64_t* out_coords2, v128_t* out_vdc0, v128_t* out_vdc1) noexcept {
+    v128_t b0, b1;
+    sync_wasm_aes_mc_u64x2(u0 & kSyncGf48Mask, u1 & kSyncGf48Mask, b0, b1);
+    if (out_coords2) {
+        const v128_t ck0 = wasm_v128_load(prp->coords[0]);
+        v128_t c0 = wasm_v128_xor(b0, ck0);
+        v128_t c1 = wasm_v128_xor(b1, ck0);
+        sync_aesenc_128_x2_wasm(c0, c1, wasm_v128_load(prp->coords[1]));
+        sync_aesenc_128_x2_wasm(c0, c1, wasm_v128_load(prp->coords[2]));
+        out_coords2[0] = wasm_u64x2_extract_lane(c0, 0);
+        out_coords2[1] = wasm_u64x2_extract_lane(c1, 0);
+    }
+    if (out_vdc0 && out_vdc1) {
+        const v128_t dk0 = wasm_v128_load(prp->dense[0]);
+        v128_t d0 = wasm_v128_xor(b0, dk0);
+        v128_t d1 = wasm_v128_xor(b1, dk0);
+        sync_aesenc_128_x2_wasm(d0, d1, wasm_v128_load(prp->dense[1]));
+        sync_aesenc_128_x2_wasm(d0, d1, wasm_v128_load(prp->dense[2]));
+        const v128_t kMask11 = wasm_u8x16_const(0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0,0,0,0,0);
+        const v128_t kFb     = wasm_u8x16_const(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 0, 0, 0);
+        const v128_t z0      = wasm_i8x16_const_splat(0);
+        d0 = wasm_v128_and(d0, kMask11);
+        d1 = wasm_v128_and(d1, kMask11);
+        *out_vdc0 = wasm_v128_or(d0, wasm_v128_and(wasm_i8x16_eq(d0, z0), kFb));
+        *out_vdc1 = wasm_v128_or(d1, wasm_v128_and(wasm_i8x16_eq(d1, z0), kFb));
+    }
+}
+
+static inline __attribute__((always_inline)) void sync_wasm_store_dc11(v128_t vdc, uint8_t* dst11) noexcept {
+    sync_wr_le64(dst11, wasm_u64x2_extract_lane(vdc, 0));
+    const uint32_t hi24 = wasm_u32x4_extract_lane(vdc, 2);
+    dst11[8]  = static_cast<uint8_t>(hi24);
+    dst11[9]  = static_cast<uint8_t>(hi24 >> 8u);
+    dst11[10] = static_cast<uint8_t>(hi24 >> 16u);
+}
+
+/* Dual-key 64-bit Feistel round for two 16B keys simultaneously (1 packed SubBytes in Round 1). */
+static inline __attribute__((always_inline)) void sync_wasm_feistel64_x2(
+    uint64_t r0, uint64_t r1, const uint8_t fk0[16], const uint8_t fk1[16],
+    uint64_t& out_f0, uint64_t& out_f1) noexcept {
+    v128_t mc0, mc1;
+    sync_wasm_aes_mc_u64x2(r0, r1, mc0, mc1);
+    const v128_t vfk0 = wasm_v128_load(fk0);
+    v128_t s0 = wasm_v128_xor(mc0, vfk0);
+    v128_t s1 = wasm_v128_xor(mc1, vfk0);
+    sync_aesenc_128_x2_wasm(s0, s1, wasm_v128_load(fk1));
+    out_f0 = wasm_u64x2_extract_lane(s0, 0);
+    out_f1 = wasm_u64x2_extract_lane(s1, 0);
+}
+
+OCELOT_NOINLINE static SyncU128Pair sync_wasm_whiten_vtc_key16_x2(
+    const uint8_t* raw2, const OcelotSyncPrpCtx* prp, uint8_t* out_wbuf32x2) noexcept {
+    const v128_t k0 = wasm_v128_load(raw2 + 0u);
+    const v128_t k1 = wasm_v128_load(raw2 + 16u);
+    uint64_t sum_h0 = 0ULL, sum_h1 = 0ULL;
+    {
+        v128_t v0 = k0, v1 = k1;
+        for (unsigned r = 0u; r < 3u; ++r) {
+            sync_aesenc_128_x2_wasm(v0, v1, wasm_v128_load(prp->vtc[r]));
+        }
+        sum_h0 = (wasm_u64x2_extract_lane(v0, 0) | 1ULL) + (wasm_u64x2_extract_lane(v1, 0) | 1ULL);
+        sum_h1 = (wasm_u64x2_extract_lane(v0, 1) | 1ULL) + (wasm_u64x2_extract_lane(v1, 1) | 1ULL);
+    }
+    uint64_t L0 = sync_rd_le64(raw2 +  0u), R0 = sync_rd_le64(raw2 +  8u);
+    uint64_t L1 = sync_rd_le64(raw2 + 16u), R1 = sync_rd_le64(raw2 + 24u);
+    for (unsigned r = 0u; r < 4u; ++r) {
+        uint64_t f0, f1;
+        sync_wasm_feistel64_x2(R0, R1, prp->feistel[2u * r], prp->feistel[2u * r + 1u], f0, f1);
+        const uint64_t nR0 = L0 ^ f0; L0 = R0; R0 = nR0;
+        const uint64_t nR1 = L1 ^ f1; L1 = R1; R1 = nR1;
+    }
+    wasm_v128_store(out_wbuf32x2 +  0u, wasm_u64x2_make(L0, R0));
+    wasm_v128_store(out_wbuf32x2 + 32u, wasm_u64x2_make(L1, R1));
+    return SyncU128Pair{sum_h0, sum_h1};
+}
+
+OCELOT_NOINLINE static void sync_wasm_unwhiten_vtc_key16_x2(
+    const uint8_t* w2_16, const OcelotSyncPrpCtx* prp, uint8_t* out_raw2, uint64_t* out_h0, uint64_t* out_h1) noexcept {
+    uint64_t L0 = sync_rd_le64(w2_16 +  0u), R0 = sync_rd_le64(w2_16 +  8u);
+    uint64_t L1 = sync_rd_le64(w2_16 + 16u), R1 = sync_rd_le64(w2_16 + 24u);
+    for (int r = 3; r >= 0; --r) {
+        uint64_t f0, f1;
+        sync_wasm_feistel64_x2(L0, L1, prp->feistel[2 * r], prp->feistel[2 * r + 1], f0, f1);
+        const uint64_t pL0 = R0 ^ f0; R0 = L0; L0 = pL0;
+        const uint64_t pL1 = R1 ^ f1; R1 = L1; L1 = pL1;
+    }
+    v128_t v0 = wasm_u64x2_make(L0, R0);
+    v128_t v1 = wasm_u64x2_make(L1, R1);
+    wasm_v128_store(out_raw2 +  0u, v0);
+    wasm_v128_store(out_raw2 + 16u, v1);
+    for (unsigned r = 0u; r < 3u; ++r) {
+        sync_aesenc_128_x2_wasm(v0, v1, wasm_v128_load(prp->vtc[r]));
+    }
+    out_h0[0] = wasm_u64x2_extract_lane(v0, 0) | 1ULL; out_h1[0] = wasm_u64x2_extract_lane(v0, 1) | 1ULL;
+    out_h0[1] = wasm_u64x2_extract_lane(v1, 0) | 1ULL; out_h1[1] = wasm_u64x2_extract_lane(v1, 1) | 1ULL;
+}
+
+OCELOT_NOINLINE static SyncU128Pair sync_wasm_whiten_vtc_key32_x2(
+    const uint8_t* raw2, const OcelotSyncPrpCtx* prp, uint8_t* out_w2) noexcept {
+    v128_t L0 = wasm_v128_load(raw2 +  0u), R0 = wasm_v128_load(raw2 + 16u);
+    v128_t L1 = wasm_v128_load(raw2 + 32u), R1 = wasm_v128_load(raw2 + 48u);
+    uint64_t sum_h0 = 0ULL, sum_h1 = 0ULL;
+    {
+        const v128_t vk0 = wasm_v128_load(prp->vtc[0]);
+        const v128_t vk1 = wasm_v128_load(prp->vtc[1]);
+        const v128_t vk2 = wasm_v128_load(prp->vtc[2]);
+        const v128_t vk3 = wasm_v128_load(prp->vtc[3]);
+        v128_t t0, t1;
+        wasm_aes_sub_shift_x2(wasm_v128_xor(L0, vk0), wasm_v128_xor(L1, vk0), t0, t1);
+        v128_t a0 = wasm_aes_mix(t0, R0), a1 = wasm_aes_mix(t1, R1);
+        wasm_aes_sub_shift_x2(wasm_v128_xor(R0, vk2), wasm_v128_xor(R1, vk2), t0, t1);
+        v128_t b0 = wasm_aes_mix(t0, L0), b1 = wasm_aes_mix(t1, L1);
+        sync_aesenc_128_x2_wasm(a0, a1, vk1);
+        sync_aesenc_128_x2_wasm(b0, b1, vk3);
+        wasm_aes_sub_shift_x2(a0, a1, t0, t1);
+        const v128_t v0 = wasm_aes_mix(t0, b0);
+        const v128_t v1 = wasm_aes_mix(t1, b1);
+        sum_h0 = (wasm_u64x2_extract_lane(v0, 0) | 1ULL) + (wasm_u64x2_extract_lane(v1, 0) | 1ULL);
+        sum_h1 = (wasm_u64x2_extract_lane(v0, 1) | 1ULL) + (wasm_u64x2_extract_lane(v1, 1) | 1ULL);
+    }
+    for (unsigned r = 0u; r < 4u; ++r) {
+        v128_t f0 = R0, f1 = R1;
+        sync_aesenc_128_x2_wasm(f0, f1, wasm_v128_load(prp->feistel[2u * r]));
+        sync_aesenc_128_x2_wasm(f0, f1, wasm_v128_load(prp->feistel[2u * r + 1u]));
+        const v128_t nR0 = wasm_v128_xor(L0, f0); L0 = R0; R0 = nR0;
+        const v128_t nR1 = wasm_v128_xor(L1, f1); L1 = R1; R1 = nR1;
+    }
+    wasm_v128_store(out_w2 +  0u, L0); wasm_v128_store(out_w2 + 16u, R0);
+    wasm_v128_store(out_w2 + 32u, L1); wasm_v128_store(out_w2 + 48u, R1);
+    return SyncU128Pair{sum_h0, sum_h1};
+}
+
+OCELOT_NOINLINE static void sync_wasm_unwhiten_vtc_key32_x2(
+    const uint8_t* w2, const OcelotSyncPrpCtx* prp, uint8_t* out_raw2, uint64_t* out_h0, uint64_t* out_h1) noexcept {
+    v128_t L0 = wasm_v128_load(w2 +  0u), R0 = wasm_v128_load(w2 + 16u);
+    v128_t L1 = wasm_v128_load(w2 + 32u), R1 = wasm_v128_load(w2 + 48u);
+    for (int r = 3; r >= 0; --r) {
+        v128_t f0 = L0, f1 = L1;
+        sync_aesenc_128_x2_wasm(f0, f1, wasm_v128_load(prp->feistel[2 * r]));
+        sync_aesenc_128_x2_wasm(f0, f1, wasm_v128_load(prp->feistel[2 * r + 1]));
+        const v128_t pL0 = wasm_v128_xor(R0, f0); R0 = L0; L0 = pL0;
+        const v128_t pL1 = wasm_v128_xor(R1, f1); R1 = L1; L1 = pL1;
+    }
+    wasm_v128_store(out_raw2 +  0u, L0); wasm_v128_store(out_raw2 + 16u, R0);
+    wasm_v128_store(out_raw2 + 32u, L1); wasm_v128_store(out_raw2 + 48u, R1);
+
+    const v128_t vk0 = wasm_v128_load(prp->vtc[0]);
+    const v128_t vk1 = wasm_v128_load(prp->vtc[1]);
+    const v128_t vk2 = wasm_v128_load(prp->vtc[2]);
+    const v128_t vk3 = wasm_v128_load(prp->vtc[3]);
+    v128_t t0, t1;
+    wasm_aes_sub_shift_x2(wasm_v128_xor(L0, vk0), wasm_v128_xor(L1, vk0), t0, t1);
+    v128_t a0 = wasm_aes_mix(t0, R0), a1 = wasm_aes_mix(t1, R1);
+    wasm_aes_sub_shift_x2(wasm_v128_xor(R0, vk2), wasm_v128_xor(R1, vk2), t0, t1);
+    v128_t b0 = wasm_aes_mix(t0, L0), b1 = wasm_aes_mix(t1, L1);
+    sync_aesenc_128_x2_wasm(a0, a1, vk1);
+    sync_aesenc_128_x2_wasm(b0, b1, vk3);
+    wasm_aes_sub_shift_x2(a0, a1, t0, t1);
+    const v128_t v0 = wasm_aes_mix(t0, b0);
+    const v128_t v1 = wasm_aes_mix(t1, b1);
+    out_h0[0] = wasm_u64x2_extract_lane(v0, 0) | 1ULL; out_h1[0] = wasm_u64x2_extract_lane(v0, 1) | 1ULL;
+    out_h0[1] = wasm_u64x2_extract_lane(v1, 0) | 1ULL; out_h1[1] = wasm_u64x2_extract_lane(v1, 1) | 1ULL;
+}
+
+/* ==========================================================================
+ * 8-Block Bitsliced Boyar-Peralta (2012) Constant-Time In-Register AES
+ * - Processes 8 x 128-bit AES blocks (128 bytes) simultaneously in 8 bit-planes P[0..7]
+ *   (P[0] = MSB bit 7 .. P[7] = LSB bit 0).
+ * - 113 bitwise gates/round across 8 blocks = 14.1 ALU ops/block/round, 0 table memory loads,
+ *   0 store-forward stalls, 0 strict-swizzle clamping overhead, 100% constant-time!
+ * ========================================================================== */
+
+static inline __attribute__((always_inline)) void wasm_bp_transpose8(v128_t V[8]) noexcept {
+    const v128_t mF0 = wasm_u8x16_const_splat(0xF0u);
+    const v128_t mCC = wasm_u8x16_const_splat(0xCCu);
+    const v128_t mAA = wasm_u8x16_const_splat(0xAAu);
+
+    #define OCELOT_BP_SWAP(A, B, SH, MHI) do { \
+        const v128_t _a = (A), _b = (B); \
+        (A) = wasm_v128_bitselect(_a, wasm_u16x8_shr(_b, (SH)), (MHI)); \
+        (B) = wasm_v128_bitselect(wasm_i16x8_shl(_a, (SH)), _b, (MHI)); \
+    } while (0)
+
+    OCELOT_BP_SWAP(V[0], V[4], 4, mF0);
+    OCELOT_BP_SWAP(V[1], V[5], 4, mF0);
+    OCELOT_BP_SWAP(V[2], V[6], 4, mF0);
+    OCELOT_BP_SWAP(V[3], V[7], 4, mF0);
+
+    OCELOT_BP_SWAP(V[0], V[2], 2, mCC);
+    OCELOT_BP_SWAP(V[1], V[3], 2, mCC);
+    OCELOT_BP_SWAP(V[4], V[6], 2, mCC);
+    OCELOT_BP_SWAP(V[5], V[7], 2, mCC);
+
+    OCELOT_BP_SWAP(V[0], V[1], 1, mAA);
+    OCELOT_BP_SWAP(V[2], V[3], 1, mAA);
+    OCELOT_BP_SWAP(V[4], V[5], 1, mAA);
+    OCELOT_BP_SWAP(V[6], V[7], 1, mAA);
+    #undef OCELOT_BP_SWAP
+}
+
+OCELOT_NOINLINE static void wasm_bp_sbox8(v128_t P[8]) noexcept {
+    const v128_t u0 = P[0], u1 = P[1], u2 = P[2], u3 = P[3];
+    const v128_t u4 = P[4], u5 = P[5], u6 = P[6], u7 = P[7];
+
+    const v128_t y14 = wasm_v128_xor(u3, u5);
+    const v128_t y13 = wasm_v128_xor(u0, u6);
+    const v128_t y9  = wasm_v128_xor(u0, u3);
+    const v128_t y8  = wasm_v128_xor(u0, u5);
+    const v128_t t0  = wasm_v128_xor(u1, u2);
+    const v128_t y1  = wasm_v128_xor(t0, u7);
+    const v128_t y4  = wasm_v128_xor(y1, u3);
+    const v128_t y12 = wasm_v128_xor(y13, y14);
+    const v128_t y2  = wasm_v128_xor(y1, u0);
+    const v128_t y5  = wasm_v128_xor(y1, u6);
+    const v128_t y3  = wasm_v128_xor(y5, y8);
+    const v128_t t1  = wasm_v128_xor(u4, y12);
+    const v128_t y15 = wasm_v128_xor(t1, u5);
+    const v128_t y20 = wasm_v128_xor(t1, u1);
+    const v128_t y6  = wasm_v128_xor(y15, u7);
+    const v128_t y10 = wasm_v128_xor(y15, t0);
+    const v128_t y11 = wasm_v128_xor(y20, y9);
+    const v128_t y7  = wasm_v128_xor(u7, y11);
+    const v128_t y17 = wasm_v128_xor(y10, y11);
+    const v128_t y19 = wasm_v128_xor(y10, y8);
+    const v128_t y16 = wasm_v128_xor(t0, y11);
+    const v128_t y21 = wasm_v128_xor(y13, y16);
+    const v128_t y18 = wasm_v128_xor(u0, y16);
+
+    const v128_t t2  = wasm_v128_and(y12, y15);
+    const v128_t t3  = wasm_v128_and(y3, y6);
+    const v128_t t4  = wasm_v128_xor(t3, t2);
+    const v128_t t5  = wasm_v128_and(y4, u7);
+    const v128_t t6  = wasm_v128_xor(t5, t2);
+    const v128_t t7  = wasm_v128_and(y13, y16);
+    const v128_t t8  = wasm_v128_and(y5, y1);
+    const v128_t t9  = wasm_v128_xor(t8, t7);
+    const v128_t t10 = wasm_v128_and(y2, y7);
+    const v128_t t11 = wasm_v128_xor(t10, t7);
+    const v128_t t12 = wasm_v128_and(y9, y11);
+    const v128_t t13 = wasm_v128_and(y14, y17);
+    const v128_t t14 = wasm_v128_xor(t13, t12);
+    const v128_t t15 = wasm_v128_and(y8, y10);
+    const v128_t t16 = wasm_v128_xor(t15, t12);
+    const v128_t t17 = wasm_v128_xor(t4, t14);
+    const v128_t t18 = wasm_v128_xor(t6, t16);
+    const v128_t t19 = wasm_v128_xor(t9, t14);
+    const v128_t t20 = wasm_v128_xor(t11, t16);
+    const v128_t t21 = wasm_v128_xor(t17, y20);
+    const v128_t t22 = wasm_v128_xor(t18, y19);
+    const v128_t t23 = wasm_v128_xor(t19, y21);
+    const v128_t t24 = wasm_v128_xor(t20, y18);
+
+    const v128_t t25 = wasm_v128_xor(t21, t22);
+    const v128_t t26 = wasm_v128_and(t21, t23);
+    const v128_t t27 = wasm_v128_xor(t24, t26);
+    const v128_t t28 = wasm_v128_and(t25, t27);
+    const v128_t t29 = wasm_v128_xor(t28, t22);
+    const v128_t t30 = wasm_v128_xor(t23, t24);
+    const v128_t t31 = wasm_v128_xor(t22, t26);
+    const v128_t t32 = wasm_v128_and(t31, t30);
+    const v128_t t33 = wasm_v128_xor(t32, t24);
+    const v128_t t34 = wasm_v128_xor(t23, t33);
+    const v128_t t35 = wasm_v128_xor(t27, t33);
+    const v128_t t36 = wasm_v128_and(t24, t35);
+    const v128_t t37 = wasm_v128_xor(t36, t34);
+    const v128_t t38 = wasm_v128_xor(t27, t36);
+    const v128_t t39 = wasm_v128_and(t29, t38);
+    const v128_t t40 = wasm_v128_xor(t25, t39);
+
+    const v128_t t41 = wasm_v128_xor(t40, t37);
+    const v128_t t42 = wasm_v128_xor(t29, t33);
+    const v128_t t43 = wasm_v128_xor(t29, t40);
+    const v128_t t44 = wasm_v128_xor(t33, t37);
+    const v128_t t45 = wasm_v128_xor(t42, t41);
+
+    const v128_t z0  = wasm_v128_and(t44, y15);
+    const v128_t z1  = wasm_v128_and(t37, y6);
+    const v128_t z2  = wasm_v128_and(t33, u7);
+    const v128_t z3  = wasm_v128_and(t43, y16);
+    const v128_t z4  = wasm_v128_and(t40, y1);
+    const v128_t z5  = wasm_v128_and(t29, y7);
+    const v128_t z6  = wasm_v128_and(t42, y11);
+    const v128_t z7  = wasm_v128_and(t45, y17);
+    const v128_t z8  = wasm_v128_and(t41, y10);
+    const v128_t z9  = wasm_v128_and(t44, y12);
+    const v128_t z10 = wasm_v128_and(t37, y3);
+    const v128_t z11 = wasm_v128_and(t33, y4);
+    const v128_t z12 = wasm_v128_and(t43, y13);
+    const v128_t z13 = wasm_v128_and(t40, y5);
+    const v128_t z14 = wasm_v128_and(t29, y2);
+    const v128_t z15 = wasm_v128_and(t42, y9);
+    const v128_t z16 = wasm_v128_and(t45, y14);
+    const v128_t z17 = wasm_v128_and(t41, y8);
+
+    const v128_t tc1  = wasm_v128_xor(z15, z16);
+    const v128_t tc2  = wasm_v128_xor(z10, tc1);
+    const v128_t tc3  = wasm_v128_xor(z9, tc2);
+    const v128_t tc4  = wasm_v128_xor(z0, z2);
+    const v128_t tc5  = wasm_v128_xor(z1, z0);
+    const v128_t tc6  = wasm_v128_xor(z3, z4);
+    const v128_t tc7  = wasm_v128_xor(z12, tc4);
+    const v128_t tc8  = wasm_v128_xor(z7, tc6);
+    const v128_t tc9  = wasm_v128_xor(z8, tc7);
+    const v128_t tc10 = wasm_v128_xor(tc8, tc9);
+    const v128_t tc11 = wasm_v128_xor(tc6, tc5);
+    const v128_t tc12 = wasm_v128_xor(z3, z5);
+    const v128_t tc13 = wasm_v128_xor(z13, tc1);
+    const v128_t tc14 = wasm_v128_xor(tc4, tc12);
+    const v128_t s3   = wasm_v128_xor(tc3, tc11);
+    const v128_t tc16 = wasm_v128_xor(z6, tc8);
+    const v128_t tc17 = wasm_v128_xor(z14, tc10);
+    const v128_t tc18 = wasm_v128_xor(tc13, tc14);
+    const v128_t tc20 = wasm_v128_xor(z15, tc16);
+    const v128_t tc21 = wasm_v128_xor(tc2, z11);
+    const v128_t tc26 = wasm_v128_xor(z17, tc20);
+
+    P[0] = wasm_v128_xor(tc3, tc16);
+    P[1] = wasm_v128_not(wasm_v128_xor(s3, tc16));
+    P[2] = wasm_v128_not(wasm_v128_xor(tc26, tc17));
+    P[3] = s3;
+    P[4] = wasm_v128_xor(tc14, s3);
+    P[5] = wasm_v128_xor(tc21, tc17);
+    P[6] = wasm_v128_not(wasm_v128_xor(tc10, tc18));
+    P[7] = wasm_v128_not(wasm_v128_xor(z12, tc18));
+}
+
+static inline __attribute__((always_inline)) void wasm_bp_expand_rk(v128_t vrk, v128_t K[8]) noexcept {
+    K[0] = wasm_i8x16_shr(vrk, 7);
+    K[1] = wasm_i8x16_shr(wasm_i16x8_shl(vrk, 1), 7);
+    K[2] = wasm_i8x16_shr(wasm_i16x8_shl(vrk, 2), 7);
+    K[3] = wasm_i8x16_shr(wasm_i16x8_shl(vrk, 3), 7);
+    K[4] = wasm_i8x16_shr(wasm_i16x8_shl(vrk, 4), 7);
+    K[5] = wasm_i8x16_shr(wasm_i16x8_shl(vrk, 5), 7);
+    K[6] = wasm_i8x16_shr(wasm_i16x8_shl(vrk, 6), 7);
+    K[7] = wasm_i8x16_shr(wasm_i16x8_shl(vrk, 7), 7);
+}
+
+static inline __attribute__((always_inline)) void wasm_bp_shift_sub8(v128_t P[8]) noexcept {
+    for (unsigned b = 0u; b < 8u; ++b) {
+        P[b] = wasm_i8x16_shuffle(P[b], P[b], 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11);
+    }
+    wasm_bp_sbox8(P);
+}
+
+static inline __attribute__((always_inline)) void wasm_bp_mix_add8(v128_t P[8], const v128_t K[8]) noexcept {
+    v128_t d[8], bas[8];
+    for (unsigned b = 0u; b < 8u; ++b) {
+        const v128_t r1 = wasm_i8x16_shuffle(P[b], P[b], 1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
+        d[b] = wasm_v128_xor(P[b], r1);
+        const v128_t r23 = wasm_i16x8_shuffle(d[b], d[b], 1, 0, 3, 2, 5, 4, 7, 6);
+        bas[b] = wasm_v128_xor(wasm_v128_xor(r1, r23), K[b]);
+    }
+    P[0] = wasm_v128_xor(bas[0], d[1]);
+    P[1] = wasm_v128_xor(bas[1], d[2]);
+    P[2] = wasm_v128_xor(bas[2], d[3]);
+    P[3] = wasm_v128_xor(bas[3], wasm_v128_xor(d[4], d[0]));
+    P[4] = wasm_v128_xor(bas[4], wasm_v128_xor(d[5], d[0]));
+    P[5] = wasm_v128_xor(bas[5], d[6]);
+    P[6] = wasm_v128_xor(bas[6], wasm_v128_xor(d[7], d[0]));
+    P[7] = wasm_v128_xor(bas[7], d[0]);
+}
+
+static inline __attribute__((always_inline)) void wasm_bp_aesenc8_shared_rk(v128_t P[8], v128_t vrk) noexcept {
+    v128_t K[8];
+    wasm_bp_expand_rk(vrk, K);
+    wasm_bp_shift_sub8(P);
+    wasm_bp_mix_add8(P, K);
+}
+
+/* 32-key bitsliced key8 Feistel round: 8 v128_t vectors x 4 u32 columns = 32 keys in 2 Boyar-Peralta S-box calls! */
+static inline __attribute__((always_inline)) void wasm_bp_feistel4_x8(
+    const v128_t R_in[8], const uint8_t rk[2][16], v128_t F_out[8]) noexcept {
+    v128_t P[8];
+    for (unsigned b = 0u; b < 8u; ++b) P[b] = R_in[b];
+    wasm_bp_sbox8(P);
+    /* XOR S(0) = 0x63 = 0b0110_0011 -> invert planes 1, 2, 6, 7 */
+    P[1] = wasm_v128_not(P[1]); P[2] = wasm_v128_not(P[2]);
+    P[6] = wasm_v128_not(P[6]); P[7] = wasm_v128_not(P[7]);
+
+    /* dbl = xtime(P) in bit-planes */
+    v128_t dbl[8];
+    dbl[0] = P[1];
+    dbl[1] = P[2];
+    dbl[2] = P[3];
+    dbl[3] = wasm_v128_xor(P[4], P[0]);
+    dbl[4] = wasm_v128_xor(P[5], P[0]);
+    dbl[5] = P[6];
+    dbl[6] = wasm_v128_xor(P[7], P[0]);
+    dbl[7] = P[0];
+
+    const v128_t k0 = wasm_v128_load(rk[0]);
+    const v128_t kdiag = wasm_i8x16_shuffle(k0, k0, 0, 5, 10, 15, 0, 5, 10, 15, 0, 5, 10, 15, 0, 5, 10, 15);
+    v128_t K0[8], K1[8];
+    wasm_bp_expand_rk(wasm_v128_xor(kdiag, wasm_i8x16_const_splat(0x63)), K0);
+    wasm_bp_expand_rk(wasm_v128_load32_splat(rk[1]), K1);
+
+    for (unsigned b = 0u; b < 8u; ++b) {
+        const v128_t diag = wasm_i8x16_shuffle(dbl[b], P[b], 0, 19, 2, 17, 4, 23, 6, 21, 8, 27, 10, 25, 12, 31, 14, 29);
+        F_out[b] = wasm_v128_xor(diag, K0[b]);
+    }
+    wasm_bp_sbox8(F_out);
+    wasm_bp_mix_add8(F_out, K1);
+}
+
+OCELOT_NOINLINE static void sync_wasm_whiten_key8_x32(
+    const uint8_t* raw32, const OcelotSyncPrpCtx* prp, uint64_t* out_w32) noexcept {
+    v128_t L[8], R[8];
+    for (unsigned g = 0u; g < 8u; ++g) {
+        const v128_t a = wasm_v128_load(raw32 + g * 32u);
+        const v128_t b = wasm_v128_load(raw32 + g * 32u + 16u);
+        L[g] = wasm_i32x4_shuffle(a, b, 0, 2, 4, 6);
+        R[g] = wasm_i32x4_shuffle(a, b, 1, 3, 5, 7);
+    }
+    wasm_bp_transpose8(L);
+    wasm_bp_transpose8(R);
+    for (unsigned r = 0u; r < 4u; ++r) {
+        v128_t F[8];
+        wasm_bp_feistel4_x8(R, prp->feistel + 2u * r, F);
+        for (unsigned b = 0u; b < 8u; ++b) {
+            const v128_t nxt = wasm_v128_xor(L[b], F[b]);
+            L[b] = R[b];
+            R[b] = nxt;
+        }
+    }
+    wasm_bp_transpose8(L);
+    wasm_bp_transpose8(R);
+    for (unsigned g = 0u; g < 8u; ++g) {
+        wasm_v128_store(out_w32 + g * 4u + 0u, wasm_i32x4_shuffle(L[g], R[g], 0, 4, 1, 5));
+        wasm_v128_store(out_w32 + g * 4u + 2u, wasm_i32x4_shuffle(L[g], R[g], 2, 6, 3, 7));
+    }
+}
+
+OCELOT_NOINLINE static void sync_wasm_unwhiten_key8_x32(
+    const uint8_t* wk32, const OcelotSyncPrpCtx* prp, uint8_t* out_raw32) noexcept {
+    v128_t L[8], R[8];
+    for (unsigned g = 0u; g < 8u; ++g) {
+        const v128_t a = wasm_v128_load(wk32 + g * 32u);
+        const v128_t b = wasm_v128_load(wk32 + g * 32u + 16u);
+        L[g] = wasm_i32x4_shuffle(a, b, 0, 2, 4, 6);
+        R[g] = wasm_i32x4_shuffle(a, b, 1, 3, 5, 7);
+    }
+    wasm_bp_transpose8(L);
+    wasm_bp_transpose8(R);
+    for (int r = 3; r >= 0; --r) {
+        v128_t F[8];
+        wasm_bp_feistel4_x8(L, prp->feistel + 2 * r, F);
+        for (unsigned b = 0u; b < 8u; ++b) {
+            const v128_t prv = wasm_v128_xor(R[b], F[b]);
+            R[b] = L[b];
+            L[b] = prv;
+        }
+    }
+    wasm_bp_transpose8(L);
+    wasm_bp_transpose8(R);
+    for (unsigned g = 0u; g < 8u; ++g) {
+        wasm_v128_store(out_raw32 + g * 32u +  0u, wasm_i32x4_shuffle(L[g], R[g], 0, 4, 1, 5));
+        wasm_v128_store(out_raw32 + g * 32u + 16u, wasm_i32x4_shuffle(L[g], R[g], 2, 6, 3, 7));
+    }
+}
+
+OCELOT_NOINLINE static void sync_wasm_vtc_key8_x8(
+    const uint8_t* raw8, const OcelotSyncPrpCtx* prp, v128_t out_v[8]) noexcept {
+    for (unsigned j = 0u; j < 8u; ++j) out_v[j] = wasm_v128_load64_zero(raw8 + j * 8u);
+    wasm_bp_transpose8(out_v);
+    wasm_bp_aesenc8_shared_rk(out_v, wasm_v128_load(prp->vtc[0]));
+    wasm_bp_aesenc8_shared_rk(out_v, wasm_v128_load(prp->vtc[1]));
+    wasm_bp_aesenc8_shared_rk(out_v, wasm_v128_load(prp->vtc[2]));
+    wasm_bp_transpose8(out_v);
+}
+
+OCELOT_NOINLINE static void sync_wasm_locator_x8_vec(
+    const uint64_t* u8, const OcelotSyncPrpCtx* prp,
+    uint64_t* out_coords8, v128_t* out_vdc8) noexcept {
+    v128_t B[8];
+    for (unsigned j = 0u; j < 8u; ++j) B[j] = wasm_u64x2_make(u8[j] & kSyncGf48Mask, 0ULL);
+    wasm_bp_transpose8(B);
+    v128_t Z[8];
+    const v128_t z0 = wasm_i8x16_const_splat(0);
+    for (unsigned b = 0u; b < 8u; ++b) Z[b] = z0;
+    wasm_bp_shift_sub8(B);
+    wasm_bp_mix_add8(B, Z);
+
+    if (out_coords8) {
+        v128_t C[8], K0[8];
+        wasm_bp_expand_rk(wasm_v128_load(prp->coords[0]), K0);
+        for (unsigned b = 0u; b < 8u; ++b) C[b] = wasm_v128_xor(B[b], K0[b]);
+        wasm_bp_aesenc8_shared_rk(C, wasm_v128_load(prp->coords[1]));
+        wasm_bp_aesenc8_shared_rk(C, wasm_v128_load(prp->coords[2]));
+        wasm_bp_transpose8(C);
+        for (unsigned j = 0u; j < 8u; ++j) out_coords8[j] = wasm_u64x2_extract_lane(C[j], 0);
+    }
+    if (out_vdc8) {
+        v128_t D[8], K0[8];
+        wasm_bp_expand_rk(wasm_v128_load(prp->dense[0]), K0);
+        for (unsigned b = 0u; b < 8u; ++b) D[b] = wasm_v128_xor(B[b], K0[b]);
+        wasm_bp_aesenc8_shared_rk(D, wasm_v128_load(prp->dense[1]));
+        wasm_bp_aesenc8_shared_rk(D, wasm_v128_load(prp->dense[2]));
+        wasm_bp_transpose8(D);
+        const v128_t kMask11 = wasm_u8x16_const(0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0,0,0,0,0);
+        const v128_t kFb     = wasm_u8x16_const(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 0, 0, 0);
+        for (unsigned j = 0u; j < 8u; ++j) {
+            const v128_t dj = wasm_v128_and(D[j], kMask11);
+            out_vdc8[j] = wasm_v128_or(dj, wasm_v128_and(wasm_i8x16_eq(dj, z0), kFb));
+        }
+    }
+}
+
+OCELOT_NOINLINE static SyncU128Pair sync_wasm_whiten_vtc_key32_x8(
+    const uint8_t* raw8, const OcelotSyncPrpCtx* prp, uint8_t* out_w8) noexcept {
+    v128_t L[8], R[8];
+    for (unsigned j = 0u; j < 8u; ++j) {
+        L[j] = wasm_v128_load(raw8 + j * 32u);
+        R[j] = wasm_v128_load(raw8 + j * 32u + 16u);
+    }
+    wasm_bp_transpose8(L);
+    wasm_bp_transpose8(R);
+
+    v128_t A[8], B[8], K[8];
+    wasm_bp_expand_rk(wasm_v128_load(prp->vtc[0]), K);
+    for (unsigned b = 0u; b < 8u; ++b) A[b] = wasm_v128_xor(L[b], K[b]);
+    wasm_bp_shift_sub8(A);
+    wasm_bp_mix_add8(A, R);
+
+    wasm_bp_expand_rk(wasm_v128_load(prp->vtc[2]), K);
+    for (unsigned b = 0u; b < 8u; ++b) B[b] = wasm_v128_xor(R[b], K[b]);
+    wasm_bp_shift_sub8(B);
+    wasm_bp_mix_add8(B, L);
+
+    wasm_bp_aesenc8_shared_rk(A, wasm_v128_load(prp->vtc[1]));
+    wasm_bp_aesenc8_shared_rk(B, wasm_v128_load(prp->vtc[3]));
+    wasm_bp_shift_sub8(A);
+    wasm_bp_mix_add8(A, B);
+    wasm_bp_transpose8(A);
+
+    uint64_t sum_h0 = 0ULL, sum_h1 = 0ULL;
+    for (unsigned j = 0u; j < 8u; ++j) {
+        sum_h0 += wasm_u64x2_extract_lane(A[j], 0) | 1ULL;
+        sum_h1 += wasm_u64x2_extract_lane(A[j], 1) | 1ULL;
+    }
+
+    for (unsigned r = 0u; r < 4u; ++r) {
+        v128_t F[8];
+        for (unsigned b = 0u; b < 8u; ++b) F[b] = R[b];
+        wasm_bp_aesenc8_shared_rk(F, wasm_v128_load(prp->feistel[2u * r]));
+        wasm_bp_aesenc8_shared_rk(F, wasm_v128_load(prp->feistel[2u * r + 1u]));
+        for (unsigned b = 0u; b < 8u; ++b) {
+            const v128_t nR = wasm_v128_xor(L[b], F[b]);
+            L[b] = R[b];
+            R[b] = nR;
+        }
+    }
+    wasm_bp_transpose8(L);
+    wasm_bp_transpose8(R);
+    for (unsigned j = 0u; j < 8u; ++j) {
+        wasm_v128_store(out_w8 + j * 32u,       L[j]);
+        wasm_v128_store(out_w8 + j * 32u + 16u, R[j]);
+    }
+    return SyncU128Pair{sum_h0, sum_h1};
+}
+
+OCELOT_NOINLINE static void sync_wasm_unwhiten_vtc_key32_x8(
+    const uint8_t* w8, const OcelotSyncPrpCtx* prp, uint8_t* out_raw8, uint64_t* out_h0, uint64_t* out_h1) noexcept {
+    v128_t L[8], R[8];
+    for (unsigned j = 0u; j < 8u; ++j) {
+        L[j] = wasm_v128_load(w8 + j * 32u);
+        R[j] = wasm_v128_load(w8 + j * 32u + 16u);
+    }
+    wasm_bp_transpose8(L);
+    wasm_bp_transpose8(R);
+
+    for (int r = 3; r >= 0; --r) {
+        v128_t F[8];
+        for (unsigned b = 0u; b < 8u; ++b) F[b] = L[b];
+        wasm_bp_aesenc8_shared_rk(F, wasm_v128_load(prp->feistel[2 * r]));
+        wasm_bp_aesenc8_shared_rk(F, wasm_v128_load(prp->feistel[2 * r + 1]));
+        for (unsigned b = 0u; b < 8u; ++b) {
+            const v128_t pL = wasm_v128_xor(R[b], F[b]);
+            R[b] = L[b];
+            L[b] = pL;
+        }
+    }
+
+    v128_t A[8], B[8], K[8];
+    wasm_bp_expand_rk(wasm_v128_load(prp->vtc[0]), K);
+    for (unsigned b = 0u; b < 8u; ++b) A[b] = wasm_v128_xor(L[b], K[b]);
+    wasm_bp_shift_sub8(A);
+    wasm_bp_mix_add8(A, R);
+
+    wasm_bp_expand_rk(wasm_v128_load(prp->vtc[2]), K);
+    for (unsigned b = 0u; b < 8u; ++b) B[b] = wasm_v128_xor(R[b], K[b]);
+    wasm_bp_shift_sub8(B);
+    wasm_bp_mix_add8(B, L);
+
+    wasm_bp_aesenc8_shared_rk(A, wasm_v128_load(prp->vtc[1]));
+    wasm_bp_aesenc8_shared_rk(B, wasm_v128_load(prp->vtc[3]));
+    wasm_bp_shift_sub8(A);
+    wasm_bp_mix_add8(A, B);
+    wasm_bp_transpose8(A);
+
+    wasm_bp_transpose8(L);
+    wasm_bp_transpose8(R);
+    for (unsigned j = 0u; j < 8u; ++j) {
+        wasm_v128_store(out_raw8 + j * 32u,       L[j]);
+        wasm_v128_store(out_raw8 + j * 32u + 16u, R[j]);
+        out_h0[j] = wasm_u64x2_extract_lane(A[j], 0) | 1ULL;
+        out_h1[j] = wasm_u64x2_extract_lane(A[j], 1) | 1ULL;
+    }
+}
 
 #else /* OCELOT_SYNC_ISA_SCALAR */
 

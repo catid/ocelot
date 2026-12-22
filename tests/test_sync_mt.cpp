@@ -44,7 +44,7 @@ struct MtPoolTrace {
 static void real_thread_pool(void* ctx, uint32_t num_threads, ocelot_task_fn_t task_fn, void* task_ctx) {
     MtPoolTrace* trace = static_cast<MtPoolTrace*>(ctx);
     if (trace) trace->dispatches.fetch_add(1u, std::memory_order_relaxed);
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+#if (defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)) || (defined(__wasi__) && !defined(_REENTRANT))
     for (uint32_t t = 0u; t < num_threads; ++t) {
         if (trace && t < 32u) trace->worker_mask.fetch_or(1u << t, std::memory_order_relaxed);
         task_fn(task_ctx, t, num_threads);
@@ -290,7 +290,7 @@ int main() {
                 CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 10u && prog.local_count == 6u);
             }
         };
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+#if (defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)) || (defined(__wasi__) && !defined(_REENTRANT))
         for (uint32_t t = 0u; t < 4u; ++t) run_session_worker(t);
 #else
         std::vector<std::thread> ths;

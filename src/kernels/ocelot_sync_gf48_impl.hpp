@@ -166,52 +166,37 @@ OCELOT_NOINLINE static uint64_t sync_gf48_sqr_one(uint64_t a) noexcept {
 
 #elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
 
+/* Split-24 GF(2^48) clmul (Opus 5.6): lanes 0 / 1 of a packed operand hold the even / odd nibbles
+ * of `b` in bytes 0..5, so byte shifts k <= 2 stay inside each 64-bit lane, EVERY swizzle index is < 16
+ * (0x70 index padding hazard 100% eliminated!), and the four accumulators are XOR-linear for 8-key batching. */
+static inline __attribute__((always_inline)) v128_t sync_wasm_clmul_pack(uint64_t b) noexcept {
+    b &= kSyncGf48Mask;
+    return wasm_v128_and(wasm_u64x2_make(b, b >> 4u), wasm_i8x16_const_splat(0x0F));
+}
+
+static inline __attribute__((always_inline)) void sync_wasm_clmul_combine(
+    v128_t el, v128_t ol, v128_t eh, v128_t oh, uint64_t& lo48, uint64_t& hi48) noexcept {
+    const uint64_t e0 = wasm_u64x2_extract_lane(el, 0), o1 = wasm_u64x2_extract_lane(ol, 1);
+    const uint64_t e2 = wasm_u64x2_extract_lane(eh, 0), o3 = wasm_u64x2_extract_lane(oh, 1);
+    const uint64_t ml = wasm_u64x2_extract_lane(el, 1) ^ wasm_u64x2_extract_lane(ol, 0);
+    const uint64_t mh = wasm_u64x2_extract_lane(eh, 1) ^ wasm_u64x2_extract_lane(oh, 0);
+    lo48 = (e0 ^ (ml << 4u) ^ (o1 << 8u) ^ (e2 << 24u) ^ (mh << 28u) ^ (o3 << 32u)) & kSyncGf48Mask;
+    hi48 = (e0 >> 48u) ^ (ml >> 44u) ^ (o1 >> 40u) ^ (e2 >> 24u) ^ (mh >> 20u) ^ (o3 >> 16u);
+}
+
 static inline __attribute__((always_inline)) void sync_gf48_clmul_one(uint64_t a, uint64_t b, uint64_t& lo48, uint64_t& hi48) noexcept {
     const uint8_t (* const T)[16] = g_sync_tbl.clmul4x4;
-    a &= kSyncGf48Mask;
-    b &= kSyncGf48Mask;
-    const v128_t vb  = wasm_u64x2_make(b, 0ULL);
-    const v128_t m0f = wasm_i8x16_splat(0x0F);
-    const v128_t m6b = wasm_i8x16_const(0, 0, 0, 0, 0, 0, 0x70, 0x70, 0x70, 0x70, 0x70, 0x70, 0x70, 0x70, 0x70, 0x70);
-    const v128_t B0  = wasm_v128_or(wasm_v128_and(vb, m0f), m6b);
-    const v128_t B1  = wasm_v128_or(wasm_v128_and(wasm_u16x8_shr(vb, 4), m0f), m6b);
-
-    v128_t A00 = wasm_i8x16_splat(0);
-    v128_t A01 = wasm_i8x16_splat(0);
-    v128_t A10 = wasm_i8x16_splat(0);
-    v128_t A11 = wasm_i8x16_splat(0);
-
-    auto shl_bytes = [](v128_t v, unsigned k) noexcept -> v128_t {
-        const v128_t z = wasm_i8x16_splat(0);
-        switch (k) {
-            case 0u: return v;
-            case 1u: return wasm_i8x16_shuffle(z, v, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
-            case 2u: return wasm_i8x16_shuffle(z, v, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29);
-            case 3u: return wasm_i8x16_shuffle(z, v, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28);
-            case 4u: return wasm_i8x16_shuffle(z, v, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27);
-            case 5u: return wasm_i8x16_shuffle(z, v, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26);
-            default: return wasm_i8x16_shuffle(z, v, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25);
-        }
-    };
-
-    for (unsigned k = 0u; k < 6u; ++k) {
-        const v128_t Le = wasm_v128_load(T[(a >> (8u * k)) & 15ULL]);
-        const v128_t Lo = wasm_v128_load(T[(a >> (8u * k + 4u)) & 15ULL]);
-        A00 = wasm_v128_xor(A00, shl_bytes(wasm_i8x16_swizzle(Le, B0), k));
-        A01 = wasm_v128_xor(A01, shl_bytes(wasm_i8x16_swizzle(Le, B1), k));
-        A10 = wasm_v128_xor(A10, shl_bytes(wasm_i8x16_swizzle(Lo, B0), k));
-        A11 = wasm_v128_xor(A11, shl_bytes(wasm_i8x16_swizzle(Lo, B1), k + 1u));
+    const v128_t bp = sync_wasm_clmul_pack(b);
+    const v128_t z  = wasm_i8x16_const_splat(0);
+    v128_t el = z, ol = z, eh = z, oh = z;
+    for (unsigned k = 0u; k < 3u; ++k) {
+        const v128_t p = wasm_i64x2_shl(bp, 8u * k);
+        el = wasm_v128_xor(el, OCELOT_WASM_SWIZZLE(wasm_v128_load(T[(a >> (8u * k)) & 15ULL]), p));
+        ol = wasm_v128_xor(ol, OCELOT_WASM_SWIZZLE(wasm_v128_load(T[(a >> (8u * k + 4u)) & 15ULL]), p));
+        eh = wasm_v128_xor(eh, OCELOT_WASM_SWIZZLE(wasm_v128_load(T[(a >> (8u * k + 24u)) & 15ULL]), p));
+        oh = wasm_v128_xor(oh, OCELOT_WASM_SWIZZLE(wasm_v128_load(T[(a >> (8u * k + 28u)) & 15ULL]), p));
     }
-
-    const v128_t mid   = wasm_v128_xor(A01, A10);
-    const v128_t mid_c = wasm_i8x16_shuffle(wasm_i8x16_splat(0), wasm_u64x2_shr(mid, 60),
-                                            0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
-    const v128_t mid_s = wasm_v128_or(wasm_i64x2_shl(mid, 4), mid_c);
-    const v128_t raw   = wasm_v128_xor(wasm_v128_xor(A00, A11), mid_s);
-    const uint64_t p0  = wasm_u64x2_extract_lane(raw, 0);
-    const uint64_t p1  = wasm_u64x2_extract_lane(raw, 1);
-    lo48 = p0 & kSyncGf48Mask;
-    hi48 = (p0 >> 48u) | (p1 << 16u);
+    sync_wasm_clmul_combine(el, ol, eh, oh, lo48, hi48);
 }
 
 static inline __attribute__((always_inline)) uint64_t sync_gf48_mul_one(uint64_t a, uint64_t b) noexcept {
@@ -222,14 +207,226 @@ static inline __attribute__((always_inline)) uint64_t sync_gf48_mul_one(uint64_t
 
 static inline __attribute__((always_inline)) uint64_t sync_gf48_sqr_one(uint64_t a) noexcept {
     const v128_t va  = wasm_u64x2_make(a & kSyncGf48Mask, 0ULL);
-    const v128_t m0f = wasm_i8x16_splat(0x0F);
+    const v128_t m0f = wasm_i8x16_const_splat(0x0F);
     const v128_t tbl = wasm_v128_load(kSyncSqSpreadNib);
-    const v128_t lo  = wasm_i8x16_swizzle(tbl, wasm_v128_and(va, m0f));
-    const v128_t hi  = wasm_i8x16_swizzle(tbl, wasm_v128_and(wasm_u16x8_shr(va, 4), m0f));
+    const v128_t lo  = OCELOT_WASM_SWIZZLE(tbl, wasm_v128_and(va, m0f));
+    const v128_t hi  = OCELOT_WASM_SWIZZLE(tbl, wasm_v128_and(wasm_u16x8_shr(va, 4), m0f));
     const v128_t sq  = wasm_i8x16_shuffle(lo, hi, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
     const uint64_t p0 = wasm_u64x2_extract_lane(sq, 0);
     const uint64_t p1 = wasm_u64x2_extract_lane(sq, 1);
     return sync_gf48_fold(p0 & kSyncGf48Mask, (p0 >> 48u) | (p1 << 16u));
+}
+
+/* Unrolled 12-load L1 pi1_nibble batch (12 loads + 11 XORs per key, 0 clmul!) */
+OCELOT_NOINLINE static void sync_wasm_pi1_batch(const uint64_t* u_in, uint64_t* ut_out, uint32_t count) noexcept {
+    const auto& P = g_sync_tbl.pi1_nibble;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint64_t u = u_in[i];
+        ut_out[i] =
+            P[0][u & 15ULL]           ^ P[1][(u >> 4u)  & 15ULL] ^ P[2][(u >> 8u)  & 15ULL] ^ P[3][(u >> 12u) & 15ULL] ^
+            P[4][(u >> 16u) & 15ULL]  ^ P[5][(u >> 20u) & 15ULL] ^ P[6][(u >> 24u) & 15ULL] ^ P[7][(u >> 28u) & 15ULL] ^
+            P[8][(u >> 32u) & 15ULL]  ^ P[9][(u >> 36u) & 15ULL] ^ P[10][(u >> 40u)& 15ULL] ^ P[11][(u >> 44u)& 15ULL];
+    }
+}
+
+/* ==========================================================================
+ * 2-Lane v128_t (u64x2) Hoisted 6-Bit / 4-Bit Window + In-Register Frobenius
+ * Squaring Stage B (`0` XMM spills, `8` loads per 6-bit multiply, delayed fold)
+ * ========================================================================== */
+static inline __attribute__((always_inline)) v128_t sync_wasm_gf48_fold_p01_x2(v128_t p0, v128_t p1) noexcept {
+    const v128_t vmask = wasm_u64x2_splat(kSyncGf48Mask);
+    const v128_t hi48  = wasm_v128_or(wasm_u64x2_shr(p0, 48), wasm_i64x2_shl(p1, 16));
+    const v128_t m     = wasm_v128_xor(wasm_v128_and(p0, vmask),
+                         wasm_v128_xor(wasm_v128_xor(hi48, wasm_i64x2_shl(hi48, 2)),
+                                       wasm_v128_xor(wasm_i64x2_shl(hi48, 3), wasm_i64x2_shl(hi48, 5))));
+    const v128_t t     = wasm_u64x2_shr(m, 48);
+    return wasm_v128_xor(wasm_v128_and(m, vmask),
+           wasm_v128_xor(wasm_v128_xor(t, wasm_i64x2_shl(t, 2)),
+                         wasm_v128_xor(wasm_i64x2_shl(t, 3), wasm_i64x2_shl(t, 5))));
+}
+
+static inline __attribute__((always_inline)) v128_t sync_wasm_gf48_sqr_vec2(v128_t vu) noexcept {
+    const v128_t m0f = wasm_i8x16_const_splat(0x0F);
+    const v128_t tbl = wasm_v128_load(kSyncSqSpreadNib);
+    const v128_t lo  = OCELOT_WASM_SWIZZLE(tbl, wasm_v128_and(vu, m0f));
+    const v128_t hi  = OCELOT_WASM_SWIZZLE(tbl, wasm_v128_and(wasm_u16x8_shr(vu, 4), m0f));
+    const v128_t sq0 = wasm_i8x16_shuffle(lo, hi, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    const v128_t sq1 = wasm_i8x16_shuffle(lo, hi, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    return sync_wasm_gf48_fold_p01_x2(wasm_i64x2_shuffle(sq0, sq1, 0, 2),
+                                      wasm_i64x2_shuffle(sq0, sq1, 1, 3));
+}
+
+static inline __attribute__((always_inline)) void sync_wasm_build_win4_x2(v128_t va, uint64_t M[16][2]) noexcept {
+    const v128_t m0  = wasm_i64x2_const_splat(0);
+    const v128_t m1  = va;
+    const v128_t m2  = wasm_i64x2_shl(va, 1);
+    const v128_t m4  = wasm_i64x2_shl(va, 2);
+    const v128_t m8  = wasm_i64x2_shl(va, 3);
+    const v128_t m3  = wasm_v128_xor(m2, m1);
+    const v128_t m5  = wasm_v128_xor(m4, m1);
+    const v128_t m6  = wasm_v128_xor(m4, m2);
+    const v128_t m7  = wasm_v128_xor(m6, m1);
+    const v128_t m9  = wasm_v128_xor(m8, m1);
+    const v128_t m10 = wasm_v128_xor(m8, m2);
+    const v128_t m11 = wasm_v128_xor(m10, m1);
+    const v128_t m12 = wasm_v128_xor(m8, m4);
+    const v128_t m13 = wasm_v128_xor(m12, m1);
+    const v128_t m14 = wasm_v128_xor(m12, m2);
+    const v128_t m15 = wasm_v128_xor(m14, m1);
+    wasm_v128_store(M[0],  m0);  wasm_v128_store(M[1],  m1);  wasm_v128_store(M[2],  m2);  wasm_v128_store(M[3],  m3);
+    wasm_v128_store(M[4],  m4);  wasm_v128_store(M[5],  m5);  wasm_v128_store(M[6],  m6);  wasm_v128_store(M[7],  m7);
+    wasm_v128_store(M[8],  m8);  wasm_v128_store(M[9],  m9);  wasm_v128_store(M[10], m10); wasm_v128_store(M[11], m11);
+    wasm_v128_store(M[12], m12); wasm_v128_store(M[13], m13); wasm_v128_store(M[14], m14); wasm_v128_store(M[15], m15);
+}
+
+static inline __attribute__((always_inline)) v128_t sync_wasm_mul_win4_x2(
+    const uint64_t M[16][2], uint64_t b0, uint64_t b1) noexcept {
+    #define OCELOT_LD4_X2(SH) wasm_u64x2_make(M[(b0 >> (SH)) & 15ULL][0], M[(b1 >> (SH)) & 15ULL][1])
+    v128_t p0 = wasm_v128_xor(
+        wasm_v128_xor(OCELOT_LD4_X2(0u), wasm_i64x2_shl(OCELOT_LD4_X2(4u), 4)),
+        wasm_v128_xor(wasm_i64x2_shl(OCELOT_LD4_X2(8u), 8), wasm_i64x2_shl(OCELOT_LD4_X2(12u), 12)));
+    v128_t p1;
+    { const v128_t v = OCELOT_LD4_X2(16u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 16)); p1 = wasm_u64x2_shr(v, 48); }
+    { const v128_t v = OCELOT_LD4_X2(20u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 20)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 44)); }
+    { const v128_t v = OCELOT_LD4_X2(24u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 24)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 40)); }
+    { const v128_t v = OCELOT_LD4_X2(28u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 28)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 36)); }
+    { const v128_t v = OCELOT_LD4_X2(32u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 32)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 32)); }
+    { const v128_t v = OCELOT_LD4_X2(36u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 36)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 28)); }
+    { const v128_t v = OCELOT_LD4_X2(40u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 40)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 24)); }
+    { const v128_t v = OCELOT_LD4_X2(44u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 44)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 20)); }
+    #undef OCELOT_LD4_X2
+    return sync_wasm_gf48_fold_p01_x2(p0, p1);
+}
+
+static inline __attribute__((always_inline)) void sync_wasm_build_win6_x2(v128_t va, uint64_t M[64][2]) noexcept {
+    sync_wasm_build_win4_x2(va, M);
+    const v128_t b16 = wasm_i64x2_shl(va, 4);
+    const v128_t b32 = wasm_i64x2_shl(va, 5);
+    const v128_t b48 = wasm_v128_xor(b16, b32);
+    for (unsigned k = 0u; k < 16u; ++k) {
+        const v128_t mk = wasm_v128_load(M[k]);
+        wasm_v128_store(M[16u + k], wasm_v128_xor(mk, b16));
+        wasm_v128_store(M[32u + k], wasm_v128_xor(mk, b32));
+        wasm_v128_store(M[48u + k], wasm_v128_xor(mk, b48));
+    }
+}
+
+static inline __attribute__((always_inline)) void sync_wasm_clmul_win6_acc_x2(
+    const uint64_t M[64][2], uint64_t b0, uint64_t b1, v128_t& acc_p0, v128_t& acc_p1) noexcept {
+    #define OCELOT_LD6_X2(SH) wasm_u64x2_make(M[(b0 >> (SH)) & 63ULL][0], M[(b1 >> (SH)) & 63ULL][1])
+    v128_t p0 = wasm_v128_xor(OCELOT_LD6_X2(0u), wasm_i64x2_shl(OCELOT_LD6_X2(6u), 6));
+    v128_t p1;
+    { const v128_t v = OCELOT_LD6_X2(12u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 12)); p1 = wasm_u64x2_shr(v, 52); }
+    { const v128_t v = OCELOT_LD6_X2(18u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 18)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 46)); }
+    { const v128_t v = OCELOT_LD6_X2(24u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 24)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 40)); }
+    { const v128_t v = OCELOT_LD6_X2(30u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 30)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 34)); }
+    { const v128_t v = OCELOT_LD6_X2(36u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 36)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 28)); }
+    { const v128_t v = OCELOT_LD6_X2(42u); p0 = wasm_v128_xor(p0, wasm_i64x2_shl(v, 42)); p1 = wasm_v128_xor(p1, wasm_u64x2_shr(v, 22)); }
+    acc_p0 = wasm_v128_xor(acc_p0, p0);
+    acc_p1 = wasm_v128_xor(acc_p1, p1);
+    #undef OCELOT_LD6_X2
+}
+
+OCELOT_NOINLINE static void sync_wasm_stage_b(
+    OcelotSyncIngestTile* tile, uint32_t count, uint32_t g_head, OcelotSyncAccumulators* accum) noexcept {
+    const v128_t vmask = wasm_u64x2_splat(kSyncGf48Mask);
+    uint32_t mi = 0u;
+    for (; mi + 2u <= count; mi += 2u) {
+        wasm_v128_store(tile->u48 + mi, wasm_v128_and(wasm_v128_load(tile->u48 + mi), vmask));
+    }
+    for (; mi < count; ++mi) tile->u48[mi] &= kSyncGf48Mask;
+    sync_wasm_pi1_batch(tile->u48, tile->ut, count);
+
+    const v128_t z = wasm_i64x2_const_splat(0);
+    v128_t vs1 = z, vs3 = z, vs5 = z, vs7 = z;
+    v128_t acc_p0[8] = {z, z, z, z, z, z, z, z};
+    v128_t acc_p1[8] = {z, z, z, z, z, z, z, z};
+    alignas(16) uint64_t M4[16][2];
+    alignas(16) uint64_t M6[64][2];
+
+    uint32_t i = 0u;
+    for (; i + 2u <= count; i += 2u) {
+        const uint64_t u_0 = tile->u48[i];
+        const uint64_t u_1 = tile->u48[i + 1u];
+        const v128_t vu    = wasm_u64x2_make(u_0, u_1);
+        const v128_t vu2   = sync_wasm_gf48_sqr_vec2(vu);
+        const v128_t vu4   = sync_wasm_gf48_sqr_vec2(vu2);
+        const v128_t vu8   = sync_wasm_gf48_sqr_vec2(vu4);
+        const v128_t vu16  = sync_wasm_gf48_sqr_vec2(vu8);
+
+        sync_wasm_build_win4_x2(vu2, M4);
+        const v128_t vu3   = sync_wasm_mul_win4_x2(M4, u_0, u_1);
+        const uint64_t u3_0 = wasm_u64x2_extract_lane(vu3, 0);
+        const uint64_t u3_1 = wasm_u64x2_extract_lane(vu3, 1);
+        wasm_v128_store(tile->u3 + i, vu3);
+
+        sync_wasm_build_win4_x2(vu4, M4);
+        const v128_t vu5   = sync_wasm_mul_win4_x2(M4, u_0, u_1);
+        const v128_t vu7   = sync_wasm_mul_win4_x2(M4, u3_0, u3_1);
+        const uint64_t u5_0 = wasm_u64x2_extract_lane(vu5, 0);
+        const uint64_t u5_1 = wasm_u64x2_extract_lane(vu5, 1);
+        const uint64_t u7_0 = wasm_u64x2_extract_lane(vu7, 0);
+        const uint64_t u7_1 = wasm_u64x2_extract_lane(vu7, 1);
+        wasm_v128_store(tile->u5 + i, vu5);
+
+        vs1 = wasm_v128_xor(vs1, vu);
+        vs3 = wasm_v128_xor(vs3, vu3);
+        vs5 = wasm_v128_xor(vs5, vu5);
+        vs7 = wasm_v128_xor(vs7, vu7);
+
+        sync_wasm_build_win6_x2(vu8, M6);
+        sync_wasm_clmul_win6_acc_x2(M6, u_0,  u_1,  acc_p0[0], acc_p1[0]);
+        sync_wasm_clmul_win6_acc_x2(M6, u3_0, u3_1, acc_p0[1], acc_p1[1]);
+        sync_wasm_clmul_win6_acc_x2(M6, u5_0, u5_1, acc_p0[2], acc_p1[2]);
+        sync_wasm_clmul_win6_acc_x2(M6, u7_0, u7_1, acc_p0[3], acc_p1[3]);
+
+        sync_wasm_build_win6_x2(vu16, M6);
+        sync_wasm_clmul_win6_acc_x2(M6, u_0,  u_1,  acc_p0[4], acc_p1[4]);
+        sync_wasm_clmul_win6_acc_x2(M6, u3_0, u3_1, acc_p0[5], acc_p1[5]);
+        sync_wasm_clmul_win6_acc_x2(M6, u5_0, u5_1, acc_p0[6], acc_p1[6]);
+        sync_wasm_clmul_win6_acc_x2(M6, u7_0, u7_1, acc_p0[7], acc_p1[7]);
+
+        if (g_head > 12u) {
+            v128_t tp0 = z, tp1 = z;
+            sync_wasm_build_win6_x2(vu8, M6);
+            sync_wasm_clmul_win6_acc_x2(M6, u_0, u_1, tp0, tp1);
+            const v128_t vu9 = sync_wasm_gf48_fold_p01_x2(tp0, tp1);
+            tp0 = z; tp1 = z;
+            sync_wasm_build_win6_x2(vu16, M6);
+            sync_wasm_clmul_win6_acc_x2(M6, wasm_u64x2_extract_lane(vu9, 0), wasm_u64x2_extract_lane(vu9, 1), tp0, tp1);
+            v128_t vpwr = sync_wasm_gf48_fold_p01_x2(tp0, tp1); /* u^25 */
+            sync_wasm_build_win4_x2(vu2, M4);
+            for (uint32_t m = 12u; m < g_head; ++m) {
+                accum->head_S[m] ^= wasm_u64x2_extract_lane(vpwr, 0) ^ wasm_u64x2_extract_lane(vpwr, 1);
+                if (m + 1u < g_head) {
+                    vpwr = sync_wasm_mul_win4_x2(M4, wasm_u64x2_extract_lane(vpwr, 0), wasm_u64x2_extract_lane(vpwr, 1));
+                }
+            }
+        }
+    }
+
+    accum->head_S[0] ^= wasm_u64x2_extract_lane(vs1, 0) ^ wasm_u64x2_extract_lane(vs1, 1);
+    accum->head_S[1] ^= wasm_u64x2_extract_lane(vs3, 0) ^ wasm_u64x2_extract_lane(vs3, 1);
+    accum->head_S[2] ^= wasm_u64x2_extract_lane(vs5, 0) ^ wasm_u64x2_extract_lane(vs5, 1);
+    accum->head_S[3] ^= wasm_u64x2_extract_lane(vs7, 0) ^ wasm_u64x2_extract_lane(vs7, 1);
+    for (unsigned m = 0u; m < 8u; ++m) {
+        const v128_t vr = sync_wasm_gf48_fold_p01_x2(acc_p0[m], acc_p1[m]);
+        accum->head_S[4u + m] ^= wasm_u64x2_extract_lane(vr, 0) ^ wasm_u64x2_extract_lane(vr, 1);
+    }
+
+    for (; i < count; ++i) {
+        const uint64_t u  = tile->u48[i];
+        const uint64_t u2 = sync_gf48_sqr_one(u);
+        const uint64_t u3 = sync_gf48_mul_one(u, u2);
+        const uint64_t u5 = sync_gf48_mul_one(u3, u2);
+        tile->u3[i] = u3;
+        tile->u5[i] = u5;
+        uint64_t pwr = u;
+        for (uint32_t m = 0u; m < g_head; ++m) {
+            accum->head_S[m] ^= pwr;
+            if (m + 1u < g_head) pwr = sync_gf48_mul_one(pwr, u2);
+        }
+    }
 }
 
 #else /* OCELOT_SYNC_ISA_SCALAR & single-lane fallback for OCELOT_SYNC_ISA_NEON_V80 */
@@ -549,6 +746,7 @@ OCELOT_NOINLINE static void sync_ssse3_pure_clmul8(
  *    Itoh-Tsujii Inversion & Cube-Root Exponent `z^((2^48 + 5)/9 ...)`
  * ========================================================================== */
 
+#if !defined(OCELOT_SYNC_ISA_WASM_SIMD128)
 OCELOT_NOINLINE static uint64_t sync_pi1_one(uint64_t u48) noexcept {
     u48 &= kSyncGf48Mask;
 #if defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES) || defined(OCELOT_SYNC_ISA_AVX2_GFNI)
@@ -568,6 +766,8 @@ OCELOT_NOINLINE static uint64_t sync_pi1_one(uint64_t u48) noexcept {
     return r;
 #endif
 }
+
+#endif
 
 static inline __attribute__((always_inline)) uint64_t sync_frob_one(uint64_t a, unsigned shift_idx) noexcept {
     a &= kSyncGf48Mask;
@@ -842,7 +1042,7 @@ OCELOT_NOINLINE static void sync_stage_b_zmm(
 
 #if !defined(OCELOT_SYNC_ISA_AVX512_GFNI_VAES) && !defined(OCELOT_SYNC_ISA_AVX512)
 
-#if !defined(OCELOT_SYNC_ISA_NEON_V80) && !defined(OCELOT_SYNC_ISA_SSSE3_PURE)
+#if !defined(OCELOT_SYNC_ISA_NEON_V80) && !defined(OCELOT_SYNC_ISA_SSSE3_PURE) && !defined(OCELOT_SYNC_ISA_WASM_SIMD128)
 OCELOT_NOINLINE static void sync_stage_b_pair_cached8(
     const OcelotSyncIngestTile* tile, uint32_t base_i, uint32_t blk, unsigned grp, OcelotSyncAccumulators* accum) noexcept {
     uint64_t l0 = 0ULL, h0 = 0ULL, l1 = 0ULL, h1 = 0ULL;
@@ -875,7 +1075,7 @@ OCELOT_NOINLINE static void sync_stage_b_pair_cached8(
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("no-tree-vectorize")))
 #endif
-#if !defined(OCELOT_SYNC_ISA_NEON_V80) && !defined(OCELOT_SYNC_ISA_SSSE3_PURE)
+#if !defined(OCELOT_SYNC_ISA_NEON_V80) && !defined(OCELOT_SYNC_ISA_SSSE3_PURE) && !defined(OCELOT_SYNC_ISA_WASM_SIMD128)
 OCELOT_NOINLINE static void sync_stage_b_prep_block8(
     OcelotSyncIngestTile* tile,
     uint32_t base,
@@ -1076,6 +1276,8 @@ OCELOT_NOINLINE static void sync_stage_b_generic(
             if (m + 1u < g_head) pwr = sync_gf48_mul_one(pwr, u2);
         }
     }
+#elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
+    sync_wasm_stage_b(tile, count, g_head, accum);
 #else
     OCELOT_SYNC_NO_AUTOVEC
     for (uint32_t i = 0u; i < count; ++i) tile->ut[i] = sync_pi1_one(tile->u48[i] & kSyncGf48Mask);
@@ -1297,10 +1499,10 @@ OCELOT_NOINLINE static void sync_dense11_accum_one(
         const uint8_t c = dc[r];
         const v128_t tlo = wasm_v128_load(tbl.gf256_mul_lo[c]);
         const v128_t thi = wasm_v128_load(tbl.gf256_mul_hi[c]);
-        const v128_t p0  = wasm_v128_xor(wasm_i8x16_swizzle(tlo, y0lo), wasm_i8x16_swizzle(thi, y0hi));
+        const v128_t p0  = wasm_v128_xor(OCELOT_WASM_SWIZZLE(tlo, y0lo), OCELOT_WASM_SWIZZLE(thi, y0hi));
         wasm_v128_store(accum->dense_val[r].b, wasm_v128_xor(wasm_v128_load(accum->dense_val[r].b), p0));
         if (pv_bytes > 16u) {
-            const v128_t p1 = wasm_v128_xor(wasm_i8x16_swizzle(tlo, y1lo), wasm_i8x16_swizzle(thi, y1hi));
+            const v128_t p1 = wasm_v128_xor(OCELOT_WASM_SWIZZLE(tlo, y1lo), OCELOT_WASM_SWIZZLE(thi, y1hi));
             wasm_v128_store(accum->dense_val[r].b + 16, wasm_v128_xor(wasm_v128_load(accum->dense_val[r].b + 16), p1));
         }
     }

@@ -248,6 +248,184 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
             }
         }
     }
+#elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
+    if (kb == 8u) {
+        const OcelotSyncRodataTables& tbl = g_sync_tbl;
+        const v128_t z0  = wasm_i8x16_const_splat(0);
+        const v128_t m0f = wasm_i8x16_const_splat(0x0F);
+        v128_t acc_p0 = z0, acc_p1 = z0;
+        v128_t mod4_vlo = z0, mod4_vhi = z0;
+
+        for (; i + 32u <= count; i += 32u) {
+            const uint8_t* const rptr = keys + static_cast<size_t>(i) * 8u;
+            sync_wasm_whiten_key8_x32(rptr, prp, tile->w8 + i);
+            for (unsigned sub = 0u; sub < 32u; sub += 8u) {
+                v128_t vv[8];
+                sync_wasm_vtc_key8_x8(rptr + sub * 8u, prp, vv);
+                uint64_t sh0 = 0ULL, sh1 = 0ULL;
+                for (unsigned j = 0u; j < 8u; ++j) {
+                    sh0 += wasm_u64x2_extract_lane(vv[j], 0) | 1ULL;
+                    sh1 += wasm_u64x2_extract_lane(vv[j], 1) | 1ULL;
+                    const uint64_t u48 = tile->w8[i + sub + j] & kSyncGf48Mask;
+                    tile->u48[i + sub + j] = u48;
+                    const uint8_t chk = sync_nonlinear_chk3(u48);
+                    tile->chk[i + sub + j] = chk;
+                    accum->root_parity ^= 1u;
+                    accum->root_chk3   ^= chk;
+                }
+                if (sub_vtc) { vtc0 -= sh0; vtc1 -= sh1; }
+                else         { vtc0 += sh0; vtc1 += sh1; }
+
+                v128_t vdc[8];
+                sync_wasm_locator_x8_vec(tile->u48 + i + sub, prp, tile->p2h + i + sub, vdc);
+                for (unsigned j = 0u; j < 8u; ++j) {
+                    if (stateless) {
+                        mod4_vhi = wasm_v128_xor(mod4_vhi, wasm_v128_and(mod4_vlo, vdc[j]));
+                        mod4_vlo = wasm_v128_xor(mod4_vlo, vdc[j]);
+                    }
+                    const uint64_t w  = tile->w8[i + sub + j];
+                    const uint8_t  p0 = static_cast<uint8_t>((w >> 48u) & 0xFFu);
+                    const uint8_t  p1 = static_cast<uint8_t>((w >> 56u) & 0xFFu);
+                    const v128_t dlo  = wasm_v128_and(vdc[j], m0f);
+                    const v128_t dhi  = wasm_u8x16_shr(vdc[j], 4);
+                    acc_p0 = wasm_v128_xor(acc_p0, wasm_v128_xor(
+                        OCELOT_WASM_SWIZZLE(wasm_v128_load(tbl.gf256_mul_lo[p0]), dlo),
+                        OCELOT_WASM_SWIZZLE(wasm_v128_load(tbl.gf256_mul_hi[p0]), dhi)));
+                    acc_p1 = wasm_v128_xor(acc_p1, wasm_v128_xor(
+                        OCELOT_WASM_SWIZZLE(wasm_v128_load(tbl.gf256_mul_lo[p1]), dlo),
+                        OCELOT_WASM_SWIZZLE(wasm_v128_load(tbl.gf256_mul_hi[p1]), dhi)));
+                }
+            }
+        }
+        for (; i + 4u <= count; i += 4u) {
+            const uint8_t* const rptr = keys + static_cast<size_t>(i) * 8u;
+            v128_t vv0, vv1, vv2, vv3;
+            sync_wasm_vtc_key8_x2(sync_rd_le64(rptr +  0u), sync_rd_le64(rptr +  8u), prp, vv0, vv1);
+            sync_wasm_vtc_key8_x2(sync_rd_le64(rptr + 16u), sync_rd_le64(rptr + 24u), prp, vv2, vv3);
+            const uint64_t sh0 = (wasm_u64x2_extract_lane(vv0, 0) | 1ULL) + (wasm_u64x2_extract_lane(vv1, 0) | 1ULL) +
+                                 (wasm_u64x2_extract_lane(vv2, 0) | 1ULL) + (wasm_u64x2_extract_lane(vv3, 0) | 1ULL);
+            const uint64_t sh1 = (wasm_u64x2_extract_lane(vv0, 1) | 1ULL) + (wasm_u64x2_extract_lane(vv1, 1) | 1ULL) +
+                                 (wasm_u64x2_extract_lane(vv2, 1) | 1ULL) + (wasm_u64x2_extract_lane(vv3, 1) | 1ULL);
+            if (sub_vtc) { vtc0 -= sh0; vtc1 -= sh1; }
+            else         { vtc0 += sh0; vtc1 += sh1; }
+
+            sync_wasm_whiten_key8_x4(rptr, prp, tile->w8 + i);
+            for (unsigned j = 0u; j < 4u; ++j) {
+                const uint64_t u48 = tile->w8[i + j] & kSyncGf48Mask;
+                tile->u48[i + j] = u48;
+                const uint8_t chk = sync_nonlinear_chk3(u48);
+                tile->chk[i + j] = chk;
+                accum->root_parity ^= 1u;
+                accum->root_chk3   ^= chk;
+            }
+
+            v128_t vdc[4];
+            sync_wasm_locator_x2_vec(tile->u48[i + 0u], tile->u48[i + 1u], prp, tile->p2h + i + 0u, &vdc[0], &vdc[1]);
+            sync_wasm_locator_x2_vec(tile->u48[i + 2u], tile->u48[i + 3u], prp, tile->p2h + i + 2u, &vdc[2], &vdc[3]);
+
+            /* Commutative 4-swizzle GF(256) (0x11B) 11-row dense accumulator: p * dc[0..10] in-register! */
+            for (unsigned j = 0u; j < 4u; ++j) {
+                if (stateless) {
+                    mod4_vhi = wasm_v128_xor(mod4_vhi, wasm_v128_and(mod4_vlo, vdc[j]));
+                    mod4_vlo = wasm_v128_xor(mod4_vlo, vdc[j]);
+                }
+                const uint64_t w  = tile->w8[i + j];
+                const uint8_t  p0 = static_cast<uint8_t>((w >> 48u) & 0xFFu);
+                const uint8_t  p1 = static_cast<uint8_t>((w >> 56u) & 0xFFu);
+                const v128_t dlo  = wasm_v128_and(vdc[j], m0f);
+                const v128_t dhi  = wasm_u8x16_shr(vdc[j], 4);
+                acc_p0 = wasm_v128_xor(acc_p0, wasm_v128_xor(
+                    OCELOT_WASM_SWIZZLE(wasm_v128_load(tbl.gf256_mul_lo[p0]), dlo),
+                    OCELOT_WASM_SWIZZLE(wasm_v128_load(tbl.gf256_mul_hi[p0]), dhi)));
+                acc_p1 = wasm_v128_xor(acc_p1, wasm_v128_xor(
+                    OCELOT_WASM_SWIZZLE(wasm_v128_load(tbl.gf256_mul_lo[p1]), dlo),
+                    OCELOT_WASM_SWIZZLE(wasm_v128_load(tbl.gf256_mul_hi[p1]), dhi)));
+            }
+        }
+
+        alignas(16) uint8_t b_p0[16], b_p1[16];
+        wasm_v128_store(b_p0, acc_p0);
+        wasm_v128_store(b_p1, acc_p1);
+        for (unsigned r = 0u; r < 11u; ++r) {
+            accum->dense_val[r].b[0] ^= b_p0[r];
+            accum->dense_val[r].b[1] ^= b_p1[r];
+        }
+        if (stateless) {
+            mod4_lo0 = wasm_u64x2_extract_lane(mod4_vlo, 0);
+            mod4_hi0 = wasm_u64x2_extract_lane(mod4_vhi, 0);
+            mod4_lo1 = wasm_u32x4_extract_lane(mod4_vlo, 2) & 0x00FFFFFFu;
+            mod4_hi1 = wasm_u32x4_extract_lane(mod4_vhi, 2) & 0x00FFFFFFu;
+        }
+    } else if (kb == 16u) {
+        uint8_t* const dc2 = reinterpret_cast<uint8_t*>(&tile->sb_tmp);
+        for (; i + 2u <= count; i += 2u) {
+            const SyncU128Pair sh = sync_wasm_whiten_vtc_key16_x2(
+                keys + static_cast<size_t>(i) * 16u, prp, tile->wbuf + static_cast<size_t>(i) * 32u);
+            if (sub_vtc) { vtc0 -= sh.h0; vtc1 -= sh.h1; }
+            else         { vtc0 += sh.h0; vtc1 += sh.h1; }
+            for (unsigned j = 0u; j < 2u; ++j) {
+                const uint64_t u48 = sync_rd_le48(tile->wbuf + static_cast<size_t>(i + j) * 32u);
+                tile->u48[i + j] = u48;
+                const uint8_t chk = sync_nonlinear_chk3(u48);
+                tile->chk[i + j] = chk;
+                accum->root_parity ^= 1u;
+                accum->root_chk3   ^= chk;
+            }
+            v128_t vdc0, vdc1;
+            sync_wasm_locator_x2_vec(tile->u48[i], tile->u48[i + 1u], prp, tile->p2h + i, &vdc0, &vdc1);
+            sync_wasm_store_dc11(vdc0, dc2 + 0u);
+            sync_wasm_store_dc11(vdc1, dc2 + 11u);
+            for (unsigned j = 0u; j < 2u; ++j) {
+                if (stateless) sync_stateless_mod4_step(dc2 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+                sync_dense11_accum_one(dc2 + j * 11u, tile->wbuf + static_cast<size_t>(i + j) * 32u + 6u, pv, 0u, accum);
+            }
+        }
+    } else if (kb == 32u) {
+        uint8_t* const dc2 = reinterpret_cast<uint8_t*>(&tile->sb_tmp);
+        for (; i + 8u <= count; i += 8u) {
+            const SyncU128Pair sh = sync_wasm_whiten_vtc_key32_x8(
+                keys + static_cast<size_t>(i) * 32u, prp, tile->wbuf + static_cast<size_t>(i) * 32u);
+            if (sub_vtc) { vtc0 -= sh.h0; vtc1 -= sh.h1; }
+            else         { vtc0 += sh.h0; vtc1 += sh.h1; }
+            for (unsigned j = 0u; j < 8u; ++j) {
+                const uint64_t u48 = sync_rd_le48(tile->wbuf + static_cast<size_t>(i + j) * 32u);
+                tile->u48[i + j] = u48;
+                const uint8_t chk = sync_nonlinear_chk3(u48);
+                tile->chk[i + j] = chk;
+                accum->root_parity ^= 1u;
+                accum->root_chk3   ^= chk;
+            }
+            v128_t vdc[8];
+            sync_wasm_locator_x8_vec(tile->u48 + i, prp, tile->p2h + i, vdc);
+            for (unsigned j = 0u; j < 8u; ++j) {
+                sync_wasm_store_dc11(vdc[j], dc2 + j * 11u);
+                if (stateless) sync_stateless_mod4_step(dc2 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+                sync_dense11_accum_one(dc2 + j * 11u, tile->wbuf + static_cast<size_t>(i + j) * 32u + 6u, pv, 0u, accum);
+            }
+        }
+        for (; i + 2u <= count; i += 2u) {
+            const SyncU128Pair sh = sync_wasm_whiten_vtc_key32_x2(
+                keys + static_cast<size_t>(i) * 32u, prp, tile->wbuf + static_cast<size_t>(i) * 32u);
+            if (sub_vtc) { vtc0 -= sh.h0; vtc1 -= sh.h1; }
+            else         { vtc0 += sh.h0; vtc1 += sh.h1; }
+            for (unsigned j = 0u; j < 2u; ++j) {
+                const uint64_t u48 = sync_rd_le48(tile->wbuf + static_cast<size_t>(i + j) * 32u);
+                tile->u48[i + j] = u48;
+                const uint8_t chk = sync_nonlinear_chk3(u48);
+                tile->chk[i + j] = chk;
+                accum->root_parity ^= 1u;
+                accum->root_chk3   ^= chk;
+            }
+            v128_t vdc0, vdc1;
+            sync_wasm_locator_x2_vec(tile->u48[i], tile->u48[i + 1u], prp, tile->p2h + i, &vdc0, &vdc1);
+            sync_wasm_store_dc11(vdc0, dc2 + 0u);
+            sync_wasm_store_dc11(vdc1, dc2 + 11u);
+            for (unsigned j = 0u; j < 2u; ++j) {
+                if (stateless) sync_stateless_mod4_step(dc2 + j * 11u, mod4_lo0, mod4_hi0, mod4_lo1, mod4_hi1);
+                sync_dense11_accum_one(dc2 + j * 11u, tile->wbuf + static_cast<size_t>(i + j) * 32u + 6u, pv, 0u, accum);
+            }
+        }
+    }
 #endif
 
     OCELOT_SYNC_NO_AUTOVEC
@@ -329,6 +507,31 @@ OCELOT_NOINLINE static void tu_sync_locator_batch(
             prp,
             coords ? (coords + i) : nullptr,
             coeff11 ? (coeff11 + static_cast<size_t>(i) * 11u) : nullptr);
+    }
+#elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
+    for (; i + 8u <= count; i += 8u) {
+        v128_t vdc[8];
+        sync_wasm_locator_x8_vec(
+            locators + i, prp,
+            coords ? (coords + i) : nullptr,
+            coeff11 ? vdc : nullptr);
+        if (coeff11) {
+            for (unsigned j = 0u; j < 8u; ++j) {
+                sync_wasm_store_dc11(vdc[j], coeff11 + static_cast<size_t>(i + j) * 11u);
+            }
+        }
+    }
+    for (; i + 2u <= count; i += 2u) {
+        v128_t vdc0, vdc1;
+        sync_wasm_locator_x2_vec(
+            locators[i], locators[i + 1u], prp,
+            coords ? (coords + i) : nullptr,
+            coeff11 ? &vdc0 : nullptr,
+            coeff11 ? &vdc1 : nullptr);
+        if (coeff11) {
+            sync_wasm_store_dc11(vdc0, coeff11 + static_cast<size_t>(i) * 11u);
+            sync_wasm_store_dc11(vdc1, coeff11 + static_cast<size_t>(i + 1u) * 11u);
+        }
     }
 #endif
     for (; i < count; ++i) {
@@ -431,6 +634,68 @@ OCELOT_NOINLINE static void tu_sync_recover_tile(
 #else
             sync_v128_unwhiten_vtc_key32_x2(dst, prp, dst, hash0 + i, hash1 + i);
 #endif
+        }
+    }
+#elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
+    if (kb == 8u) {
+        for (; i + 32u <= count; i += 32u) {
+            uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 8u;
+            for (unsigned j = 0u; j < 32u; ++j) {
+                const uint8_t* const p = payload + static_cast<size_t>(i + j) * payload_stride;
+                const uint16_t v16 = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u);
+                sync_wr_le64(dst + j * 8u, (locators[i + j] & kSyncGf48Mask) | (static_cast<uint64_t>(v16) << 48u));
+            }
+            sync_wasm_unwhiten_key8_x32(dst, prp, dst);
+            for (unsigned sub = 0u; sub < 32u; sub += 8u) {
+                v128_t vv[8];
+                sync_wasm_vtc_key8_x8(dst + sub * 8u, prp, vv);
+                for (unsigned j = 0u; j < 8u; ++j) {
+                    hash0[i + sub + j] = wasm_u64x2_extract_lane(vv[j], 0) | 1ULL;
+                    hash1[i + sub + j] = wasm_u64x2_extract_lane(vv[j], 1) | 1ULL;
+                }
+            }
+        }
+        for (; i + 4u <= count; i += 4u) {
+            uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 8u;
+            for (unsigned j = 0u; j < 4u; ++j) {
+                const uint8_t* const p = payload + static_cast<size_t>(i + j) * payload_stride;
+                const uint16_t v16 = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u);
+                sync_wr_le64(dst + j * 8u, (locators[i + j] & kSyncGf48Mask) | (static_cast<uint64_t>(v16) << 48u));
+            }
+            sync_wasm_unwhiten_key8_x4(dst, prp, dst);
+            v128_t vv0, vv1, vv2, vv3;
+            sync_wasm_vtc_key8_x2(sync_rd_le64(dst +  0u), sync_rd_le64(dst +  8u), prp, vv0, vv1);
+            sync_wasm_vtc_key8_x2(sync_rd_le64(dst + 16u), sync_rd_le64(dst + 24u), prp, vv2, vv3);
+            hash0[i + 0u] = wasm_u64x2_extract_lane(vv0, 0) | 1ULL; hash1[i + 0u] = wasm_u64x2_extract_lane(vv0, 1) | 1ULL;
+            hash0[i + 1u] = wasm_u64x2_extract_lane(vv1, 0) | 1ULL; hash1[i + 1u] = wasm_u64x2_extract_lane(vv1, 1) | 1ULL;
+            hash0[i + 2u] = wasm_u64x2_extract_lane(vv2, 0) | 1ULL; hash1[i + 2u] = wasm_u64x2_extract_lane(vv2, 1) | 1ULL;
+            hash0[i + 3u] = wasm_u64x2_extract_lane(vv3, 0) | 1ULL; hash1[i + 3u] = wasm_u64x2_extract_lane(vv3, 1) | 1ULL;
+        }
+    } else if (kb == 16u) {
+        for (; i + 2u <= count; i += 2u) {
+            uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 16u;
+            for (unsigned j = 0u; j < 2u; ++j) {
+                sync_wr_le48(dst + j * 16u, locators[i + j] & kSyncGf48Mask);
+                memcpy(dst + j * 16u + 6u, payload + static_cast<size_t>(i + j) * payload_stride, 10u);
+            }
+            sync_wasm_unwhiten_vtc_key16_x2(dst, prp, dst, hash0 + i, hash1 + i);
+        }
+    } else if (kb == 32u) {
+        for (; i + 8u <= count; i += 8u) {
+            uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 32u;
+            for (unsigned j = 0u; j < 8u; ++j) {
+                sync_wr_le48(dst + j * 32u, locators[i + j] & kSyncGf48Mask);
+                memcpy(dst + j * 32u + 6u, payload + static_cast<size_t>(i + j) * payload_stride, 26u);
+            }
+            sync_wasm_unwhiten_vtc_key32_x8(dst, prp, dst, hash0 + i, hash1 + i);
+        }
+        for (; i + 2u <= count; i += 2u) {
+            uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 32u;
+            for (unsigned j = 0u; j < 2u; ++j) {
+                sync_wr_le48(dst + j * 32u, locators[i + j] & kSyncGf48Mask);
+                memcpy(dst + j * 32u + 6u, payload + static_cast<size_t>(i + j) * payload_stride, 26u);
+            }
+            sync_wasm_unwhiten_vtc_key32_x2(dst, prp, dst, hash0 + i, hash1 + i);
         }
     }
 #endif

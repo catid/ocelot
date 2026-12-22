@@ -1059,6 +1059,22 @@ static void test_dispatch_contract() noexcept {
         fail_msg("DISPATCH", "ocelot_active_isa(AUTO)", "mismatch with internal resolver");
     }
 
+#if defined(__wasm__)
+    // The dispatch object itself is baseline even when a SIMD object is linked.
+#  if defined(OCELOT_HAS_KERNEL_WASM_SIMD128)
+    constexpr auto expected = OCELOT_ISA_WASM_SIMD128;
+#  else
+    constexpr auto expected = OCELOT_ISA_SCALAR;
+    if (ocelot::ocelot_resolve_kernels(OCELOT_ISA_WASM_SIMD128, &st) || st != OCELOT_UNSUPPORTED_ISA) {
+        fail_msg("DISPATCH", "scalar WASM", "SIMD override must be unavailable");
+    }
+#  endif
+    const auto* sync = ocelot::ocelot_resolve_sync_kernels(OCELOT_ISA_AUTO, &st);
+    if (!getenv("OCELOT_FORCE_ISA") && (pub_isa != expected || !sync || sync->isa_id != expected)) {
+        fail_msg("DISPATCH", "WASM AUTO", "stream or sync resolved the wrong tier");
+    }
+#endif
+
     /* Invalid ISA values must return OCELOT_UNSUPPORTED_ISA */
     st = OCELOT_OK;
     if (ocelot::ocelot_resolve_kernels(static_cast<ocelot_isa_t>(99), &st) != nullptr ||

@@ -59,7 +59,7 @@ struct PoolTrace {
 
 static void real_thread_pool_cb(void* ctx, uint32_t num_threads, ocelot_task_fn_t fn, void* task_ctx) {
     if (ctx) static_cast<PoolTrace*>(ctx)->pool_invocations.fetch_add(1u, std::memory_order_relaxed);
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+#if (defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)) || (defined(__wasi__) && !defined(_REENTRANT))
     for (uint32_t t = 0u; t < num_threads; ++t) {
         if (ctx) static_cast<PoolTrace*>(ctx)->worker_invocations.fetch_add(1u, std::memory_order_relaxed);
         fn(task_ctx, t, num_threads);

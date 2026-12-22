@@ -24,6 +24,8 @@ static inline bool sync_rhs256_is_zero(const OcelotSyncRhs256& v) noexcept {
     defined(OCELOT_SYNC_ISA_AVX2_GFNI) || defined(OCELOT_SYNC_ISA_AVX2)
     const __m256i vr = _mm256_load_si256(reinterpret_cast<const __m256i*>(v.b));
     return _mm256_testz_si256(vr, vr) != 0;
+#elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
+    return !wasm_v128_any_true(wasm_v128_or(wasm_v128_load(v.b), wasm_v128_load(v.b + 16)));
 #else
     uint64_t acc = 0ULL;
     OCELOT_SYNC_NO_AUTOVEC
@@ -144,6 +146,16 @@ static inline void sync_rhs256_xor_nib16(
     }
     vst1q_u8(dst.b,      v0);
     vst1q_u8(dst.b + 16, v1);
+#elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
+    v128_t v0 = wasm_v128_load(dst.b);
+    v128_t v1 = wasm_v128_load(dst.b + 16);
+    for (uint32_t s = 0u; s < 16u; ++s) {
+        const uint8_t* p = nib_rhs[s][(rw0 >> (s * 4u)) & 15ULL].b;
+        v0 = wasm_v128_xor(v0, wasm_v128_load(p));
+        v1 = wasm_v128_xor(v1, wasm_v128_load(p + 16));
+    }
+    wasm_v128_store(dst.b, v0);
+    wasm_v128_store(dst.b + 16, v1);
 #else
     for (uint32_t s = 0u; s < 16u; ++s) {
         sync_rhs256_xor(dst, nib_rhs[s][(rw0 >> (s * 4u)) & 15ULL]);
@@ -727,6 +739,14 @@ OCELOT_NOINLINE static void sync_m4ri_elim_cw(
         const uint64x2_t v = vld1q_u64(cw + ru);
         const uint64x2_t mk = vtstq_u64(v, vbit);
         vst1q_u64(cw + ru, veorq_u64(v, vandq_u64(mk, vred)));
+    }
+#elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
+    const v128_t vbit = wasm_u64x2_splat(bit);
+    const v128_t vred = wasm_u64x2_splat(red_x);
+    for (; ru + 2u <= nrows; ru += 2u) {
+        const v128_t v = wasm_v128_load(cw + ru);
+        const v128_t mk = wasm_i64x2_eq(wasm_v128_and(v, vbit), vbit);
+        wasm_v128_store(cw + ru, wasm_v128_xor(v, wasm_v128_and(mk, vred)));
     }
 #endif
     OCELOT_SYNC_NO_AUTOVEC

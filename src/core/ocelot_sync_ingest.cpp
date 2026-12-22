@@ -53,15 +53,24 @@ static inline void sync_scatter_tile_to_sketch(
     const uint32_t stateless = sk.plan.s;
     const uint32_t kRsh      = 48u - sk.plan.p1_depth;
 
+#if defined(OCELOT_HAS_KERNEL_WASM_SIMD128)
+    const bool use_simd = sk.kt->isa_id == OCELOT_ISA_WASM_SIMD128;
+    if (use_simd) wasm_scatter_p1(sk, tile, n);
+#endif
     for (uint32_t i = 0u; i < n; ++i) {
-        const uint64_t u48 = tile.u48[i];
-        const uint64_t ut  = tile.ut[i];
-        const uint64_t u3  = tile.u3[i];
-        const uint64_t u5  = tile.u5[i];
-        const uint8_t  chk = static_cast<uint8_t>(tile.chk[i]);
+#if defined(OCELOT_HAS_KERNEL_WASM_SIMD128)
+        if (!use_simd)
+#endif
+        {
+            const uint64_t u48 = tile.u48[i];
+            const uint64_t ut  = tile.ut[i];
+            const uint64_t u3  = tile.u3[i];
+            const uint64_t u5  = tile.u5[i];
+            const uint8_t  chk = static_cast<uint8_t>(tile.chk[i]);
 
-        sync_p1_xor_leaf(sk.p1_leaves[0][static_cast<size_t>(u48 >> kRsh)], u48, u3, u5, chk);
-        sync_p1_xor_leaf(sk.p1_leaves[1][static_cast<size_t>(ut  >> kRsh)], ut,  u3, u5, chk);
+            sync_p1_xor_leaf(sk.p1_leaves[0][static_cast<size_t>(u48 >> kRsh)], u48, u3, u5, chk);
+            sync_p1_xor_leaf(sk.p1_leaves[1][static_cast<size_t>(ut  >> kRsh)], ut,  u3, u5, chk);
+        }
 
         const uint64_t h  = tile.p2h[i];
         const uint32_t g  = static_cast<uint32_t>(h & kSyncP2GroupMask);
@@ -409,6 +418,12 @@ static void sync_fin_p1_worker(void* raw, uint32_t wid, uint32_t /*nw*/) noexcep
     SyncSketch& sk        = *c->sk;
     const uint32_t t      = wid / sub_p2;
     const uint32_t s      = wid % sub_p2;
+#if defined(OCELOT_HAS_KERNEL_WASM_SIMD128)
+    if (sk.kt->isa_id == OCELOT_ISA_WASM_SIMD128) {
+        wasm_rollup_p1(sk, t, s, c->h_top);
+        return;
+    }
+#endif
     const uint32_t S_max  = sk.plan.S;
     const uint32_t rel_d  = sk.plan.p1_depth - c->h_top;
     const uint32_t n_sub  = 1u << rel_d;
@@ -605,6 +620,11 @@ static void sync_fin_glob_tbl_one(const SyncFinGlobParCtx& c, uint32_t tbl, uint
     memset(w_raw, 0, static_cast<size_t>(n_sub) * leaf_bytes);
     constexpr uint32_t kWordsPerTbl = kSyncP2Slots / 64u;
 
+#if defined(OCELOT_HAS_KERNEL_WASM_SIMD128)
+    if (sk.kt->isa_id == OCELOT_ISA_WASM_SIMD128 && pv >= 10u) {
+        wasm_glob_buckets(sk, tbl, n_sub, glob_lsh, leaf_bytes, w_raw);
+    } else
+#endif
     for (uint32_t g = 0u; g < kSyncP2Groups; ++g) {
         const size_t tbl_slot_base = (static_cast<size_t>(g) * kSyncP2Tables + tbl) * kSyncP2Slots;
         const size_t tbl_word_base = tbl_slot_base >> 6u;
@@ -736,6 +756,12 @@ OCELOT_NOINLINE void sync_finalize_sketch(SyncSketch& sk) noexcept {
         }
     } else {
         for (uint32_t t = 0u; t < 2u; ++t) {
+#if defined(OCELOT_HAS_KERNEL_WASM_SIMD128)
+            if (sk.kt->isa_id == OCELOT_ISA_WASM_SIMD128) {
+                wasm_rollup_p1(sk, t, 0, 0);
+                continue;
+            }
+#endif
             SyncP1LeafNode* const arr = sk.p1_leaves[t];
             for (int32_t h_par = static_cast<int32_t>(p.p1_depth) - 1; h_par >= 0; --h_par) {
                 const uint32_t n_par   = 1u << static_cast<uint32_t>(h_par);
