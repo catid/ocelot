@@ -15,7 +15,7 @@ For Rust, Go, and Python APIs, see **[bindings/README.md](../bindings/README.md)
 
 ### Receiver Orientation & Local Key Storage (`ocelot_sync_*`)
 
-Once Ocelot recovers the unsigned symmetric difference $`A \triangle B`$, the receiver splits keys into `remote_only` ($`A \setminus B`$) and `local_only` ($`B \setminus A`$) using one of three storage configurations:
+Once Ocelot recovers the unsigned symmetric difference `A △ B`, the receiver splits keys into `remote_only` (`A \ B`) and `local_only` (`B \ A`) using one of three storage configurations:
 
 | Orientation + Storage | Extra Key-Index RAM | When to Use |
 | :--- | :--- | :--- |
