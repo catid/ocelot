@@ -25,11 +25,38 @@ Under one `OCELOT_1.0` API, Ocelot offers two rateless engines tailored to wheth
 
 Receivers can reconcile against an owned hash index, a zero-copy sorted key slice (`0 B` extra index RAM), or completely statelessly when streaming keys off disk. See **[docs/USAGE.md](docs/USAGE.md)** for storage modes, multi-threading, and transport authentication.
 
+## Why This Is Hard (Breaking the Set-Reconciliation Trilemma)
+
+Existing set-reconciliation protocols force you to pick at most two of three properties:
+
+1. **Near-raw wire cost** (`~1.0–1.2×` the differing keys themselves)
+2. **Rateless / unknown `d`** (`0–1 RTT` across `d = 0..100,000` with no prior guess and no retry cliff)
+3. **Millisecond CPU, bounded RAM, and `32 B` (`SHA-256`) key support**
+
+- **`minisketch` / `PinSketch` (BIP-330 Erlay):** Hits **#1** *only* when given an oracle capacity `>= d`. Breaks **#2** and **#3**: recovers `0` keys whenever true `d` exceeds capacity, supports `<= 64`-bit keys only, and spends **`4.72 s`** of CPU at `N = 1M, d = 1,000` ($`O(N \cdot d) + O(d^2)`$ — hours at `d = 100K`).
+- **Rateless IBLT (`RIBLT-Go`, `riblt-rs`, `rateless_iblt`, `riblet`):** Solves **#2** (rateless), but pays **`2.7×–5.6×` raw key size** (`33.4–45.0 B/d` on `8 B`; `87.2–104.3 B/d`\* on `32 B`) and **`0.51–4.17 s`** of single-core CPU.
+- **Range splitting (`Negentropy`):** Compact when missing items cluster in one recent timestamp tail, but balloons to **`1,343–1,351 B/d`** and **`3` round trips** on uniform differences.
+- **How Ocelot gets all three at once:** **`ocelot_sync_*`** reconciles `1,000,000`-key sets in **one direction (`0 RTT`)** at **`1.15×–1.23×`** (`9.19–9.86 B/d` on `8 B`) and **`1.03×–1.10×`** (`33.05–35.20 B/d` on `32 B` `SHA-256`) in **`13.7–94.5 ms`** (`8T` end-to-end across `d = 1,000..100,000`; **`< 16 MiB`** decoder + 8T RAM, zero-copy `mmap` or stateless off disk), while **`ocelot_stream_*` (`PAIR3`)** adds live $`O(1)`$ `add` / `remove` in **`2.62 ms`** (`< 0.36 ms` decode) at **`2.4×` less wire** than `RIBLT-Go`.
+
 ## Performance at a Glance
 
-Measured on `1,000,000` keys per peer against open-source set-reconciliation implementations (Rateless IBLT, Minisketch, and range-based Negentropy), Ocelot cuts wire traffic close to the raw key size while keeping encoding and decoding in milliseconds:
+![Ocelot 2D Wire-vs-CPU Pareto Frontier vs. Open-Source Set-Reconciliation Libraries](docs/charts/ocelot_wire_efficiency.png)
 
-![Ocelot Wire Efficiency vs. Open-Source Set-Reconciliation Competitors](docs/charts/ocelot_wire_efficiency.png)
+### How Protocols Compare (`N = 1,000,000` keys/peer, `d = 1,000` uniform differences, Zen 5 `9980X`)
+
+| Protocol | Needs `d` guess? | Wire / diff (`8 B` / `32 B` keys) | Round trips | End-to-End CPU (`8 B` / `32 B`) | Practical Sweet Spot |
+| :--- | :---: | :--- | :---: | :--- | :--- |
+| **`Ocelot Sync` (`ocelot_sync_*`)** | **No** | **`9.86 B`** (`9.73 B` payload) / **`35.20 B`** (`34.78 B` payload) | **`0 RTT` (1-way)** | **`13.7 ms` / `18.7 ms`** (`8T`) · `45.1 / 62.3 ms` (`1T`) | Lowest wire cost, `1`-way UDP/multicast, `d` up to `100K+` (`75.8 ms`) |
+| **`Ocelot Stream` (`PAIR3`)** | **No** | **`13.92 B`** (`13.30 B` `20B`) / **`45.00 B`** | **`1 RTT`** | **`2.62 ms` / `4.42 ms`** (`8T`) · `17.3 / 30.8 ms` (`1T`) | Lowest CPU latency & live mutable `add`/`remove` |
+| `RIBLT-Go` / `riblt-rs` (streaming) | No | `33.42 B` / `87.17 B`\* | `1 RTT` | `4,174 ms` (`4,150 ms` Rust) / `299 ms`\* | Reference `1T` rateless IBLT (`3.39×` more wire, `305×` slower) |
+| `rateless_iblt` (progressive) | No | `33.80 B` / `87.17 B`\* | `1 RTT` | `512 ms` / `833 ms`\* | Progressive prefix IBLT (`3.43×` more wire, `37×` slower) |
+| `Fixed-IBLT` (doubling) | No | `61.01 B` / — | `7 RTT` | `94.8 ms` / — | Table doubling; pays multi-round WAN latency |
+| `Negentropy` (range split) | No | `1,351 B` / `1,343 B` | `3 RTT` | `104 ms` / `135 ms` | Sorted timestamp logs where differences cluster in one tail |
+| `minisketch` (`BCH`, oracle `d`)\* | **Yes (`>= d`)** | `8.00 B`\* / *no `32 B`* | `1 RTT`\* | `4,725 ms` / — | Tiny bounded `<= 64`-bit diffs (`d <= ~64`, e.g. Bitcoin Erlay) |
+
+\*Oracle-`d` modes size their fixed sketch from true `d` in the benchmark adapter (`minisketch` fails completely if true `d` exceeds its capacity guess; on `32 B` keys at `N = 1M`, `RIBLT-Go` and `rateless_iblt` only expose fixed-sketch/block modes). `Ocelot Sync` wire totals include full `1,408 B`-MTU `OCSY 1.0` headers and `DualVtc128` verifier.
+
+Across unknown gaps from `d = 0` (a single `1,408 B` frame) up to `d = 100,000` differences, `Ocelot Sync` converges down to **`9.19 B/diff` payload (`8 B` keys)** and **`33.05 B/diff` payload (`1.033×` raw `32 B` key size)** inside a fixed **`< 16 MiB`** decoder + 8-thread arena:
 
 ![Ocelot One-Way Rateless Sync Wire Efficiency and 8-Core Decode Scaling](docs/charts/ocelot_sync_rateless.png)
 

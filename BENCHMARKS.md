@@ -22,9 +22,9 @@ This report documents the set-reconciliation measurements supporting [`README.md
   - **Fixed Sketch / Prefix / Oracle $`d`$ (`*`):** Benchmark adapter passes true $`d`$ to size the fixed sketch or initial prefix (`ocelot/pair3_prefix_aes`, `riblt_go/sketch`, `riblt_rust_stream/checked_sketch`, `riblt_rust/block`, `riblet/fixed_prefix`, `xyz_sketch/circular_ell6`, `bulksketch/bucket16_oracle`, `minisketch/oracle`, `fixed_iblt/oracle_135`).
   - **Adaptive / Range:** Interactive multi-round sizing (`minisketch/bip330_ext`, `fixed_iblt/doubling`, `self_sizing`, `negentropy`).
 
-![Ocelot Wire Efficiency vs. Open-Source Set-Reconciliation Competitors](docs/charts/ocelot_wire_efficiency.png)
+![Ocelot 2D Wire-vs-CPU Pareto Frontier vs. Open-Source Set-Reconciliation Libraries](docs/charts/ocelot_wire_efficiency.png)
 
-*Chart note:* `XYZ-Sketch` is evaluated in Section 5 at its target Erlay operating points (`N = 210` and `N = 4,096`); the chart's `N = 1M` `GF(2^30)` birthday-collision footnote reflects its `30`-bit field width design parameter rather than a separate `N = 1M` JSONL run.
+*Chart note:* `docs/charts/ocelot_wire_efficiency.png` plots the joint `N = 1,000,000, d = 1,000` 2D Pareto frontier combining `results/ocelot_shootout_9980x.jsonl` (`sub3_ms = build_a_ns + encode_ns + decode_ns`) with `results/ocelot_sync_9980x.jsonl` (`encode_median_ns + decode_median_ns`, full `1,408 B`-MTU `OCSY 1.0` framed datagram bytes); `XYZ-Sketch` (`30`-bit field width) is evaluated in Section 5 at its target Erlay operating points (`N = 210` and `N = 4,096`).
 
 ![Ocelot CPU Speed vs. Open-Source Set-Reconciliation Competitors](docs/charts/ocelot_cpu_speed.png)
 
