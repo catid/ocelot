@@ -1,4 +1,4 @@
-# Ocelot Language Bindings (`bindings/{rust,go,python}/`)
+# Ocelot Language Bindings (`bindings/{rust,go,python,wasm}/`)
 
 Self-contained repository-local bindings for **`catid/ocelot` (`50/50` `OCELOT_1.0` C99 ABI exports across `ocelot_stream_*` and `ocelot_sync_*`, `15` kernel dispatch slots)** with **zero** Rust/Go/Python manifests in the repository root and strict per-TU baseline ISA isolation (`-fno-exceptions -fno-rtti -fno-lto -fstack-usage -Werror`, `-mno-outline-atomics` across all non-Apple ARM64 TUs, `-mno-mmx -mno-sse -mno-sse2 ...` on core/scalar TUs, and automatic per-TU SIMD compilation of `src/kernels/ocelot_kernels_*.cpp` and `src/kernels/ocelot_sync_ssse3.cpp`).
 
@@ -55,4 +55,13 @@ pip install bindings/python
 pytest bindings/python/tests
 python3 -O -m pytest bindings/python/tests
 python3 -P bindings/python/demo.py
+```
+
+### WebAssembly SIMD128 (`bindings/wasm/`)
+
+Freestanding WebAssembly reactor build (`scripts/build_wasm.sh` -> `ocelot_simd128.wasm` + `ocelot_scalar.wasm`, exact `50/50` `OCELOT_1.0` C99 ABI exports + `malloc`/`free`/`memory`, `--stack-first` stack guard, single WebCrypto-compatible `wasi_snapshot_preview1.random_get` import) with a zero-copy ESM/TypeScript SDK (`bindings/wasm/ocelot.mjs`, `bindings/wasm/ocelot.d.ts`) covering both `ocelot_stream_*` and `ocelot_sync_*`:
+
+```bash
+./scripts/build_wasm.sh build_wasm
+node bindings/wasm/test_node.mjs build_wasm
 ```

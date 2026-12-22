@@ -2,7 +2,7 @@
 
 This guide covers engine selection, caller-owned zero-allocation C99 workspaces, receiver storage modes, multi-threading, and transport session authentication for `libocelot` (`OCELOT_1.0`).
 
-For Rust, Go, and Python APIs, see **[bindings/README.md](../bindings/README.md)**. For wire formats and kernel internals, see **[code_math.md](../code_math.md)**.
+For Rust, Go, Python, and WebAssembly SIMD128 APIs, see **[bindings/README.md](../bindings/README.md)**. For wire formats and kernel internals, see **[code_math.md](../code_math.md)**.
 
 ---
 
@@ -179,3 +179,11 @@ See also [`examples/reconcile_demo.c`](../examples/reconcile_demo.c) and [`examp
 - **Authenticated Channel Binding (`exporter_32`):** On untrusted networks, run Ocelot over an authenticated encrypted transport (TLS 1.3, QUIC, Noise, or WireGuard), supply a fresh non-zero `16`-byte `session_id`, and bind a `32`-byte RFC 8446 / RFC 5705 transport exporter secret via `exporter_32`. `ocelot_sync_*` derives session keys via HKDF-SHA-256 (`PRK = HKDF-Extract(session_id, exporter_32)`, with a `max_diff`-independent 9-byte `info` transcript so multicast receivers with different `max_diff` caps share one stream) and rejects `exporter_32 == NULL` unless `OCELOT_SYNC_FLAG_PUBLIC_SESSION` is explicitly set.
 - **Public Sessions (`OCELOT_SYNC_FLAG_PUBLIC_SESSION`):** Intended strictly for trusted local links, benchmarks, or protocols where adversarial key-collision precomputation is out of scope; always validate recovered items at the application layer (for example, checking content hashes or signatures before accepting objects).
 - **Transport Delivery:** `ocelot_sync_*` expects ordered, contiguous-prefix frame delivery (`frame_seq = 0, 1, 2, ...`, such as QUIC streams, TCP, or sequence-checked datagrams). `ocelot_stream_*` tolerates arbitrary packet reordering, benign duplicate datagrams, and packet loss via `cell_start` framing and 32-slot burst interleaving.
+
+---
+
+## 6. Mobile, Edge ARM64 & WebAssembly
+
+- **iOS / macOS (`Package.swift` & XCFramework):** Add the repository directly via Swift Package Manager (`Package.swift`, `include/module.modulemap`, `cmake/ocelot.exports`, zero custom build flags required) or build a multi-arch XCFramework with `./scripts/build_ios_xcframework.sh` (`cmake/ios.toolchain.cmake`).
+- **Android (16 KiB Pages) & Raspberry Pi / Edge ARM64:** Build Android ABIs with `./scripts/build_android.sh` (`-DOCELOT_ANDROID_16K_PAGES=ON`, API `< 28` `arc4random_buf` fallback). On Linux/Apple/Android ARM64, Ocelot automatically dispatches between baseline `ARMv8.0-A` bitsliced NEON (Raspberry Pi 3/4), `FEAT_PMULL` + `FEAT_AES` (Raspberry Pi 5 / Apple Silicon), and `ARMv8.2-A` `FEAT_SHA3` (`eor3`) subtiers with zero cross-tier instruction leaks.
+- **WebAssembly SIMD128 (`bindings/wasm/`):** Build freestanding single-file reactor modules (`ocelot_simd128.wasm` + `ocelot_scalar.wasm`, exporting the `50`-symbol `OCELOT_1.0` ABI with `--stack-first` stack guard and a single WebCrypto-compatible `random_get` import) via `./scripts/build_wasm.sh`, and consume them with the zero-copy ESM/TypeScript SDK in [`bindings/wasm/ocelot.mjs`](../bindings/wasm/ocelot.mjs) and [`bindings/wasm/ocelot.d.ts`](../bindings/wasm/ocelot.d.ts).

@@ -2,7 +2,7 @@
 
 Suppose two servers each hold a million transaction hashes, database keys, or event IDs that are 99.9% identical, and they want to discover the handful of items that differ. Sending the full list wastes megabytes, walking a Merkle tree costs multiple round trips, and fixed-size sketches fail whenever you underestimate how far apart the two sets have drifted.
 
-**Ocelot** reconciles sets of fixed-width IDs (`4`–`32` bytes) **in one direction with zero round trips** and **no prior guess at the difference size**. Peer A streams compact algebraic frames; Peer B cancels its own items locally and recovers the exact missing and extra keys at just a few bytes per difference — implemented in zero-allocation C99/C++20 (`SIMD`-accelerated across x86-64, ARM64, and WebAssembly) with Rust, Go, and Python bindings.
+**Ocelot** reconciles sets of fixed-width IDs (`4`–`32` bytes) **in one direction with zero round trips** and **no prior guess at the difference size**. Peer A streams compact algebraic frames; Peer B cancels its own items locally and recovers the exact missing and extra keys at just a few bytes per difference — implemented in zero-allocation C99/C++20 (`SIMD`-accelerated across x86-64, ARM64/NEON, and WebAssembly SIMD128) with Rust, Go, Python, SwiftPM, and WebAssembly bindings.
 
 ![Ocelot set reconciliation animation: Node A sends one compact algebraic sketch across the wire so matching items cancel and only the differences sync](docs/charts/ocelot_sync_demo.gif)
 
@@ -133,12 +133,12 @@ int main() {
 }
 ```
 
-For caller-owned zero-allocation C99 workspaces (`<ocelot.h>`), `ocelot_stream_*` live-set updates, and **Rust / Go / Python** packages, see **[docs/USAGE.md](docs/USAGE.md)** and **[bindings/README.md](bindings/README.md)**.
+For caller-owned zero-allocation C99 workspaces (`<ocelot.h>`), `ocelot_stream_*` live-set updates, Edge ARM64 builds (iOS/SwiftPM, Android 16 KiB pages, Raspberry Pi `ARMv8.0-A` & `FEAT_SHA3`), freestanding WebAssembly SIMD128 (`bindings/wasm/`), and **Rust / Go / Python** packages, see **[docs/USAGE.md](docs/USAGE.md)** and **[bindings/README.md](bindings/README.md)**.
 
 ## Documentation & Formal Proofs
 
 - **[docs/USAGE.md](docs/USAGE.md)** — C99 zero-allocation quick starts (`ocelot_sync_*` and `ocelot_stream_*`), storage modes, worker-pool integration, and TLS/QUIC session binding.
-- **[bindings/README.md](bindings/README.md)** — Self-contained **[Rust](bindings/rust)**, **[Go](bindings/go)**, and **[Python](bindings/python)** bindings.
+- **[bindings/README.md](bindings/README.md)** — Self-contained **[Rust](bindings/rust)**, **[Go](bindings/go)**, **[Python](bindings/python)**, and freestanding **[WebAssembly SIMD128](bindings/wasm)** bindings.
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Competitor shootouts, rateless wire-efficiency curves, workspace memory breakdowns, and `SIMD` scaling.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[code_math.md](code_math.md)** — 5-minute mathematical overview, full [`docs/math/`](docs/math/01-skip-samplers-and-radix-slab.md) derivations, and wire/kernel layouts.
 - **[proofs/ocelot_bounds/](proofs/ocelot_bounds/README.md)** — `34` machine-checked Lean 4 theorems covering verifier collision probabilities, `BCH(3)` / `PAIR3` uniqueness, and information-theoretic bounds.
