@@ -1455,9 +1455,52 @@ static void test_sampler_fastpath_and_stateless_om_mode() {
     /* 1b. Independent 128-bit oracle cross-check for HARMONIC incl. idx=0xFFFFFFFD, u=UINT64_MAX -> 0xFFFFFFFE ([P1-2]) */
     TCHECK(ocelot::ocelot_next_cell(0xFFFFFFFDu, ~uint64_t(0), ocelot::kSchedHarmonic) == 0xFFFFFFFEu);
     TCHECK(ocelot::ocelot_next_cell(0xFFFFFFFEu, ~uint64_t(0), ocelot::kSchedHarmonic) == OCELOT_CELL_END);
-    auto check_harmonic = [](uint32_t idx, uint64_t u) {
+    auto mul128_ref = [](uint64_t a, uint64_t b, uint64_t& hi_out, uint64_t& lo_out) {
+        const uint64_t a0 = a & 0xFFFFFFFFULL, a1 = a >> 32;
+        const uint64_t b0 = b & 0xFFFFFFFFULL, b1 = b >> 32;
+        const uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+        const uint64_t midp = (p00 >> 32) + (p01 & 0xFFFFFFFFULL) + (p10 & 0xFFFFFFFFULL);
+        lo_out = (p00 & 0xFFFFFFFFULL) | (midp << 32);
+        hi_out = p11 + (p01 >> 32) + (p10 >> 32) + (midp >> 32);
+    };
+    auto check_harmonic = [&](uint32_t idx, uint64_t u) {
         const uint32_t got = ocelot::ocelot_next_cell(idx, u, ocelot::kSchedHarmonic);
-        uint32_t exp = OCELOT_CELL_END;
+        uint32_t exp_port = OCELOT_CELL_END;
+        if (idx < OCELOT_MAX_CELL && u != 0ULL) {
+            const uint64_t fi64 = (static_cast<uint64_t>(idx) + 1ULL) * (static_cast<uint64_t>(idx) + 2ULL);
+            const uint64_t target_hi = fi64 - 1ULL;
+            const uint64_t target_lo = ~uint64_t(0);
+            const uint64_t f_max64 = (static_cast<uint64_t>(OCELOT_MAX_CELL) + 1ULL) << 32;
+            uint64_t prod_hi = 0ULL, prod_lo = 0ULL;
+            mul128_ref(u, f_max64, prod_hi, prod_lo);
+            const bool lt_max = (target_hi < prod_hi) || (target_hi == prod_hi && target_lo < prod_lo);
+            if (u >= fi64 && lt_max) {
+                uint64_t q = 0ULL;
+                uint64_t rem = target_hi;
+                for (int bit = 63; bit >= 0; --bit) {
+                    const uint64_t carry = rem >> 63;
+                    rem = (rem << 1) | ((target_lo >> bit) & 1ULL);
+                    if (carry != 0ULL || rem >= u) {
+                        rem -= u;
+                        q |= (1ULL << bit);
+                    }
+                }
+                uint64_t lo = static_cast<uint64_t>(idx) + 1ULL, hi = OCELOT_MAX_CELL;
+                while (lo < hi) {
+                    const uint64_t mid = lo + ((hi - lo + 1ULL) >> 1);
+                    uint64_t m_hi = 0ULL, m_lo = 0ULL;
+                    mul128_ref(mid, mid + 1ULL, m_hi, m_lo);
+                    if (m_hi == 0ULL && m_lo <= q) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1ULL;
+                    }
+                }
+                exp_port = static_cast<uint32_t>(lo);
+            }
+        }
+#if defined(__SIZEOF_INT128__)
+        uint32_t exp_128 = OCELOT_CELL_END;
         if (idx < OCELOT_MAX_CELL && u != 0ULL) {
             const __uint128_t fi = static_cast<__uint128_t>(idx + 1ULL) * static_cast<__uint128_t>(idx + 2ULL);
             const __uint128_t target = (fi << 64) - 1u;
@@ -1474,10 +1517,12 @@ static void test_sampler_fastpath_and_stateless_om_mode() {
                         hi = mid - 1ULL;
                     }
                 }
-                exp = static_cast<uint32_t>(lo);
+                exp_128 = static_cast<uint32_t>(lo);
             }
         }
-        TCHECK(got == exp);
+        TCHECK(exp_port == exp_128);
+#endif
+        TCHECK(got == exp_port);
     };
     for (uint32_t i = 0; i < 100000u; ++i) {
         const uint32_t idx = (i < 4100u) ? i : ((i % 19u == 0u) ? (0xFFFFFFFAu + (i % 5u)) : rng.next_u32(65536u));

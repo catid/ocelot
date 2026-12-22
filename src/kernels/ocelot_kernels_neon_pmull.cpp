@@ -13,10 +13,15 @@
  */
 
 #include "../internal/ocelot_kernels.hpp"
+#if defined(__aarch64__) || defined(_M_ARM64)
 #include "../internal/ocelot_q24_tables.hpp"
 #include "../internal/ocelot_sync_tables.hpp"
 #include <arm_neon.h>
 #include <string.h>
+
+#if defined(__clang__)
+#  pragma clang attribute push(__attribute__((target("neon,aes"))), apply_to=function)
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #  define OCELOT_PMULL_ALWAYS_INLINE __attribute__((always_inline)) inline
@@ -1576,3 +1581,10 @@ const OcelotKernelTable* ocelot_get_kernels_neon_pmull() noexcept {
 }
 
 } // namespace ocelot
+
+#if defined(__clang__)
+#  pragma clang attribute pop
+#endif
+
+#include "ocelot_kernels_neon_sha3_impl.hpp"
+#endif /* defined(__aarch64__) || defined(_M_ARM64) */

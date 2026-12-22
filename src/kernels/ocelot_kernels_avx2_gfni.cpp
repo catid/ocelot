@@ -9,6 +9,7 @@
  */
 
 #include "../internal/ocelot_kernels.hpp"
+#if defined(__x86_64__) || defined(_M_X64)
 #include "../internal/ocelot_q24_tables.hpp"
 #include "../internal/ocelot_sync_tables.hpp"
 #if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
@@ -18,6 +19,10 @@
 #endif
 #include <immintrin.h>
 #include <string.h>
+
+#if defined(__clang__)
+#  pragma clang attribute push(__attribute__((target("avx2,pclmul,aes,bmi,bmi2,lzcnt,popcnt,gfni,vpclmulqdq,vaes"))), apply_to=function)
+#endif
 
 namespace ocelot {
 namespace {
@@ -2189,3 +2194,8 @@ const OcelotKernelTable* ocelot_get_kernels_avx2_gfni() noexcept {
 #if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ <= 12)
 #pragma GCC diagnostic pop
 #endif
+
+#if defined(__clang__)
+#  pragma clang attribute pop
+#endif
+#endif /* defined(__x86_64__) || defined(_M_X64) */

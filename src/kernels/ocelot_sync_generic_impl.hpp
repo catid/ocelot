@@ -148,7 +148,7 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
             }
         }
     }
-#elif defined(OCELOT_SYNC_HAS_HW_AES_V128)
+#elif defined(OCELOT_SYNC_HAS_BATCH4)
     if (kb == 8u) {
         uint8_t* const dc4 = reinterpret_cast<uint8_t*>(&tile->sb_tmp);
         for (; i + 4u <= count; i += 4u) {
@@ -215,8 +215,17 @@ OCELOT_NOINLINE static void tu_sync_ingest_tile(
     } else if (kb == 32u) {
         uint8_t* const dc4 = reinterpret_cast<uint8_t*>(&tile->sb_tmp);
         for (; i + 4u <= count; i += 4u) {
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+            const uint8_t* raw = keys + static_cast<size_t>(i) * 32u;
+            uint8_t* dst = tile->wbuf + static_cast<size_t>(i) * 32u;
+            const SyncU128Pair sha = sync_v80_vtc32_x2(raw, prp, nullptr, nullptr);
+            const SyncU128Pair shb = sync_v80_vtc32_x2(raw + 64, prp, nullptr, nullptr);
+            memcpy(dst, raw, 128);
+            sync_v80_feistel32_x4(dst, prp, false);
+#else
             const SyncU128Pair sha = sync_v128_whiten_vtc_key32_x2(keys + static_cast<size_t>(i) * 32u,      prp, tile->wbuf + static_cast<size_t>(i) * 32u);
             const SyncU128Pair shb = sync_v128_whiten_vtc_key32_x2(keys + static_cast<size_t>(i + 2u) * 32u, prp, tile->wbuf + static_cast<size_t>(i + 2u) * 32u);
+#endif
             if (sub_vtc) { vtc0 -= (sha.h0 + shb.h0); vtc1 -= (sha.h1 + shb.h1); }
             else         { vtc0 += (sha.h0 + shb.h0); vtc1 += (sha.h1 + shb.h1); }
 #if defined(__GNUC__) || defined(__clang__)
@@ -313,7 +322,7 @@ OCELOT_NOINLINE static void tu_sync_locator_batch(
             coords ? (coords + i) : nullptr,
             coeff11 ? (coeff11 + static_cast<size_t>(i) * 11u) : nullptr);
     }
-#elif defined(OCELOT_SYNC_HAS_HW_AES_V128)
+#elif defined(OCELOT_SYNC_HAS_BATCH4)
     for (; i + 4u <= count; i += 4u) {
         sync_v128_locator_x4(
             locators + i,
@@ -380,7 +389,7 @@ OCELOT_NOINLINE static void tu_sync_recover_tile(
             sync_vaes512_unwhiten_vtc_key32_x4(dst, prp, dst, hash0 + i, hash1 + i);
         }
     }
-#elif defined(OCELOT_SYNC_HAS_HW_AES_V128)
+#elif defined(OCELOT_SYNC_HAS_BATCH4)
     if (kb == 8u) {
         for (; i + 4u <= count; i += 4u) {
             uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 8u;
@@ -403,14 +412,25 @@ OCELOT_NOINLINE static void tu_sync_recover_tile(
             sync_v128_unwhiten_vtc_key16_x4(dst, prp, dst, hash0 + i, hash1 + i);
         }
     } else if (kb == 32u) {
-        for (; i + 2u <= count; i += 2u) {
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+        constexpr unsigned width = 4;
+#else
+        constexpr unsigned width = 2;
+#endif
+        for (; i + width <= count; i += width) {
             uint8_t* const dst = raw_keys + static_cast<size_t>(i) * 32u;
             OCELOT_SYNC_NO_AUTOVEC
-            for (unsigned j = 0u; j < 2u; ++j) {
+            for (unsigned j = 0u; j < width; ++j) {
                 sync_wr_le48(dst + j * 32u, locators[i + j] & kSyncGf48Mask);
                 memcpy(dst + j * 32u + 6u, payload + static_cast<size_t>(i + j) * payload_stride, 26u);
             }
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+            sync_v80_feistel32_x4(dst, prp, true);
+            sync_v80_vtc32_x2(dst, prp, hash0 + i, hash1 + i);
+            sync_v80_vtc32_x2(dst + 64, prp, hash0 + i + 2, hash1 + i + 2);
+#else
             sync_v128_unwhiten_vtc_key32_x2(dst, prp, dst, hash0 + i, hash1 + i);
+#endif
         }
     }
 #endif

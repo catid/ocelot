@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Verifies 100% bit-exact parity across all compiled & CPU-supported ISAs against
- * `ocelot_get_kernels_scalar()` across all 13 `OcelotKernelTable` slots, frozen golden
+ * `ocelot_get_kernels_scalar()` across all 15 `OcelotKernelTable` slots, frozen golden
  * `OC20` / `OR20` wire-transcript & literal Cantor Stage-1 KATs, and official NIST
- * FIPS-197 AES-128 & SipHash-2-4-128 reference KATs (full 59-symbol link audit lives in `test_c99_abi.c`).
+ * FIPS-197 AES-128 & SipHash-2-4-128 reference KATs (full 50-symbol link audit lives in `test_c99_abi.c`).
  */
 
 #include "internal/ocelot_kernels.hpp"
@@ -20,7 +20,7 @@
 #include <string.h>
 #include <vector>
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 #  if defined(__has_feature)
 #    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
 #      define OCELOT_KAT_HAS_SPARSE_MMAP 1
@@ -170,28 +170,28 @@ static void test_crypto_standard_kats(const ocelot::OcelotKernelTable* kt) noexc
         ctx.prf_mode = 1u;
         ctx.key_bytes = 16u;
 
-        /* Test single key (1x tail path) AND 9-key batch (8x/4x/2x vector + tail) */
-        uint8_t batch[9 * 16];
-        for (unsigned i = 0; i < 9u; ++i) memcpy(batch + i * 16u, kPt, 16u);
-        uint64_t lo[9] = {}, hi[9] = {}, vtc_lo = 0, vtc_hi = 0;
-        uint32_t tag[9] = {};
-        kt->prf_eval_batch(&ctx, batch, 9u, lo, hi, tag, nullptr, &vtc_lo, &vtc_hi, +1);
-        for (unsigned i = 0; i < 9u; ++i) {
-            if (lo[i] != exp_lo || hi[i] != (exp_hi | 1ULL) ||
-                tag[i] != (static_cast<uint32_t>(exp_hi >> 32) | 1u)) {
-                fail_msg(kt->isa_name, "FIPS-197 AES-128-MMO KAT", "digest mismatch");
-                return;
-            }
-        }
-        /* VTC sum of 9 identical blocks == 9 * (exp_hi : exp_lo) mod 2^128 */
+        /* Exercise every tail length (1..7), a full eight-block batch, and a second batch (9..15). */
+        uint8_t batch[15 * 16];
+        for (unsigned i = 0; i < 15u; ++i) memcpy(batch + i * 16u, kPt, 16u);
+        uint64_t lo[15] = {}, hi[15] = {}, vtc_lo = 0, vtc_hi = 0;
+        uint32_t tag[15] = {};
         uint64_t ref_vlo = 0, ref_vhi = 0;
-        for (unsigned i = 0; i < 9u; ++i) {
+        for (unsigned n = 1; n <= 15; ++n) {
+            vtc_lo = vtc_hi = 0;
+            kt->prf_eval_batch(&ctx, batch, n, lo, hi, tag, nullptr, &vtc_lo, &vtc_hi, +1);
+            for (unsigned i = 0; i < n; ++i) {
+                if (lo[i] != exp_lo || hi[i] != (exp_hi | 1ULL) ||
+                    tag[i] != (static_cast<uint32_t>(exp_hi >> 32) | 1u)) {
+                    fail_msg(kt->isa_name, "FIPS-197 AES-128-MMO KAT", "digest mismatch");
+                    return;
+                }
+            }
             const uint64_t nlo = ref_vlo + exp_lo;
             ref_vhi += exp_hi + ((nlo < ref_vlo) ? 1ULL : 0ULL);
             ref_vlo = nlo;
-        }
-        if (vtc_lo != ref_vlo || vtc_hi != ref_vhi) {
-            fail_msg(kt->isa_name, "FIPS-197 AES-128-MMO KAT", "VTC 128-bit sum mismatch");
+            if (vtc_lo != ref_vlo || vtc_hi != ref_vhi) {
+                fail_msg(kt->isa_name, "FIPS-197 AES-128-MMO KAT", "VTC 128-bit sum mismatch");
+            }
         }
 
         /* 1a-2. 32 B AES-128-MMO 2-Block Feed-Forward NIST FIPS-197 KAT & t0^m1 Collision Separation [C5]:
@@ -973,7 +973,13 @@ static void test_ingest_q24_parity(
         }
         uint8_t* cells = static_cast<uint8_t*>(mem);
         const long ps_raw = sysconf(_SC_PAGESIZE);
-        const size_t page_sz = (ps_raw > 0) ? static_cast<size_t>(ps_raw) : 4096u;
+        const long page_bytes = ps_raw > 0 ? ps_raw : getpagesize();
+        if (page_bytes <= 0) {
+            munmap(mem, map_bytes);
+            fail_msg(kt->isa_name, "ingest_q24_stream high-index", "cannot determine page size");
+            return;
+        }
+        const size_t page_sz = static_cast<size_t>(page_bytes);
         const size_t n_pages = (map_bytes + page_sz - 1u) / page_sz;
         Buf<unsigned char> vec(n_pages);
 
@@ -1692,6 +1698,87 @@ int main() {
                     fail_msg("SSSE3_PURE", "ocelot_resolve_sync_kernels", "expected pure-SSSE3 fallback table on PCLMUL-disabled CPU");
                 } else {
                     printf("[PASS] SSSE3_PURE (PCLMUL-disabled runtime fallback resolved to pure-SSSE3 sync)\n");
+                }
+            }
+        }
+#endif
+#if defined(OCELOT_HAS_KERNEL_NEON_PMULL) && defined(__aarch64__)
+        if (id == static_cast<int>(OCELOT_ISA_NEON_PMULL) && kt != nullptr) {
+            const ocelot::OcelotKernelTable* kt_pmull = ocelot::ocelot_get_kernels_neon_pmull();
+            const ocelot::OcelotKernelTable* kt_sha3  = ocelot::ocelot_get_kernels_neon_sha3();
+            if (!kt_pmull || !kt_sha3 || kt_pmull == kt_sha3 ||
+                !kt_pmull->isa_name || strcmp(kt_pmull->isa_name, "NEON_PMULL") != 0 ||
+                !kt_sha3->isa_name  || strcmp(kt_sha3->isa_name, "NEON_SHA3") != 0 ||
+                !ocelot::ocelot_kernel_table_complete(*kt_pmull) ||
+                !ocelot::ocelot_kernel_table_complete(*kt_sha3)) {
+                fail_msg("ARM64_SUBTIER", "table_distinctness", "NEON_PMULL / NEON_SHA3 kernel tables invalid or aliased");
+            } else {
+                const char* prev_sub_raw = getenv("OCELOT_FORCE_ARM64_SUBTIER");
+                const char* prev_isa_raw = getenv("OCELOT_FORCE_ISA");
+                char prev_sub_buf[64] = {};
+                char prev_isa_buf[64] = {};
+                const bool had_prev_sub = (prev_sub_raw != nullptr);
+                const bool had_prev_isa = (prev_isa_raw != nullptr);
+                if (had_prev_sub) strncpy(prev_sub_buf, prev_sub_raw, sizeof(prev_sub_buf) - 1u);
+                if (had_prev_isa) strncpy(prev_isa_buf, prev_isa_raw, sizeof(prev_isa_buf) - 1u);
+
+                unsetenv("OCELOT_FORCE_ISA");
+
+                /* 1. Force `pmull` subtier -> must resolve to kNeonPmullKernels ("NEON_PMULL") */
+                setenv("OCELOT_FORCE_ARM64_SUBTIER", "pmull", 1);
+                ocelot_status_t st_p = OCELOT_INVALID_INPUT, st_ps = OCELOT_INVALID_INPUT;
+                const ocelot::OcelotKernelTable* r_pmull = ocelot::ocelot_resolve_kernels(OCELOT_ISA_NEON_PMULL, &st_p);
+                const ocelot::OcelotKernelTable* rs_pmull = ocelot::ocelot_resolve_sync_kernels(OCELOT_ISA_NEON_PMULL, &st_ps);
+                if (r_pmull != kt_pmull || rs_pmull != kt_pmull || st_p != OCELOT_OK || st_ps != OCELOT_OK) {
+                    fail_msg("NEON_PMULL", "OCELOT_FORCE_ARM64_SUBTIER=pmull", "did not resolve to kNeonPmullKernels");
+                }
+
+                /* 2. Force `v80` subtier -> NEON_PMULL disabled so AUTO falls back to NEON_V80 */
+                setenv("OCELOT_FORCE_ARM64_SUBTIER", "v80", 1);
+                ocelot_status_t st_v = OCELOT_OK;
+                const ocelot::OcelotKernelTable* r_v80_dis = ocelot::ocelot_resolve_kernels(OCELOT_ISA_NEON_PMULL, &st_v);
+                if (r_v80_dis != nullptr || st_v != OCELOT_UNSUPPORTED_ISA) {
+                    fail_msg("NEON_V80", "OCELOT_FORCE_ARM64_SUBTIER=v80", "expected OCELOT_ISA_NEON_PMULL disabled under subtier=v80");
+                }
+
+                /* 3. Probe `sha3` subtier -> resolves to kNeonSha3Kernels on FEAT_SHA3 CPUs, nullptr otherwise */
+                setenv("OCELOT_FORCE_ARM64_SUBTIER", "sha3", 1);
+                ocelot_status_t st_s3 = OCELOT_INVALID_INPUT, st_s3s = OCELOT_INVALID_INPUT;
+                const ocelot::OcelotKernelTable* r_sha3 = ocelot::ocelot_resolve_kernels(OCELOT_ISA_NEON_PMULL, &st_s3);
+                const ocelot::OcelotKernelTable* rs_sha3 = ocelot::ocelot_resolve_sync_kernels(OCELOT_ISA_NEON_PMULL, &st_s3s);
+                if (r_sha3 != nullptr) {
+                    if (r_sha3 != kt_sha3 || rs_sha3 != kt_sha3 || st_s3 != OCELOT_OK || st_s3s != OCELOT_OK) {
+                        fail_msg("NEON_SHA3", "OCELOT_FORCE_ARM64_SUBTIER=sha3", "did not resolve to kNeonSha3Kernels");
+                    }
+                } else if (st_s3 != OCELOT_UNSUPPORTED_ISA) {
+                    fail_msg("NEON_SHA3", "OCELOT_FORCE_ARM64_SUBTIER=sha3", "expected OCELOT_UNSUPPORTED_ISA on non-SHA3 CPU");
+                }
+
+                if (had_prev_sub) setenv("OCELOT_FORCE_ARM64_SUBTIER", prev_sub_buf, 1);
+                else              unsetenv("OCELOT_FORCE_ARM64_SUBTIER");
+                if (had_prev_isa) setenv("OCELOT_FORCE_ISA", prev_isa_buf, 1);
+                else              unsetenv("OCELOT_FORCE_ISA");
+
+                /* 4. Ensure BOTH hardware-supported subtiers (`NEON_PMULL` and `NEON_SHA3` when FEAT_SHA3 is live)
+                 *    execute the full 15-slot stream + sync differential KAT suite against SCALAR! */
+                const ocelot::OcelotKernelTable* extra_kt = nullptr;
+                if (kt != kt_pmull) {
+                    extra_kt = kt_pmull;
+                } else if (r_sha3 == kt_sha3) {
+                    extra_kt = kt_sha3;
+                }
+                if (extra_kt != nullptr) {
+                    const int before_ex = g_failures;
+                    test_crypto_standard_kats(extra_kt);
+                    test_prf_parity(scalar, extra_kt);
+                    test_splitmix64_parity(scalar, extra_kt);
+                    test_gf64_parity(scalar, extra_kt);
+                    test_cells_combine_parity(scalar, extra_kt);
+                    test_ingest_q24_parity(scalar, extra_kt);
+                    test_sync_kernels_and_wire_parity(scalar, extra_kt);
+                    printf("  [%s] ARM64 subtier (%s): all 15 kernel slots + OCSY wire parity + OCELOT_FORCE_ARM64_SUBTIER overrides\n",
+                           (g_failures == before_ex) ? "PASS" : "FAIL", extra_kt->isa_name);
+                    ++tested;
                 }
             }
         }

@@ -10,6 +10,7 @@
  */
 
 #include "../internal/ocelot_kernels.hpp"
+#if defined(__x86_64__) || defined(_M_X64)
 #include "../internal/ocelot_q24_tables.hpp"
 #include "../internal/ocelot_sync_tables.hpp"
 /* Stock GCC <= 12 <avx512fintrin.h>/<emmintrin.h> defines _mm512_undefined_epi32()
@@ -25,6 +26,10 @@
 #pragma GCC diagnostic pop
 #endif
 #include <string.h>
+
+#if defined(__clang__)
+#  pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,pclmul,vpclmulqdq,aes,vaes,gfni,bmi,bmi2,lzcnt,popcnt"))), apply_to=function)
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #  define OCELOT_ALWAYS_INLINE __attribute__((always_inline)) inline
@@ -1112,3 +1117,8 @@ const OcelotKernelTable* ocelot_get_kernels_avx512_gfni_vaes() noexcept {
 }
 
 } // namespace ocelot
+
+#if defined(__clang__)
+#  pragma clang attribute pop
+#endif
+#endif /* defined(__x86_64__) || defined(_M_X64) */

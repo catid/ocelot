@@ -8,16 +8,21 @@
  *   - ZERO Crypto 64-bit pmull .1q/.2d (mandatory 8-bit vmull_p8 / pmull .8h + vqtbl1q_u8 ONLY!)
  *   - ZERO Crypto AES (aese/aesmc), ZERO SHA3 (eor3/xar/rax1/bcax), ZERO SVE/SME/FP16/DotProd/LSE
  *   - ZERO 128-bit Q-register stack spills (str/stp/stnp/ldr/ldp/ldnp q* on sp/x29/fp)
- *   - Constant-time in-register vqtbl4q_u8 256-byte SIMD AES-128-MMO + fused 2-stream SipHash-2-4
+ *   - Constant-time in-register eight-block bitsliced AES-128-MMO + fused 2-stream SipHash-2-4
  *   - 57-vmull_p8 byte-sliced Karatsuba GF(2^64) + vqtbl1q_u8 nibble-spread squaring + Artin-Schreier
  *   - Persistent 4-slot branchless ARM64 Q24 streaming sketch ingestion
  */
 
 #include "../internal/ocelot_kernels.hpp"
+#if defined(__aarch64__) || defined(_M_ARM64)
 #include "../internal/ocelot_q24_tables.hpp"
 #include "../internal/ocelot_sync_tables.hpp"
 #include <arm_neon.h>
 #include <string.h>
+
+#if defined(__clang__)
+#  pragma clang attribute push(__attribute__((target("neon"))), apply_to=function)
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #  define OCELOT_NEON_ALWAYS_INLINE __attribute__((always_inline)) inline
@@ -311,7 +316,7 @@ static uint64_t gf64_mul_1x_scalar(uint64_t a, uint64_t b) noexcept {
 }
 
 /* ==========================================================================
- * 2. Fused 2-Stream NEON SipHash-2-4-128 & In-Register vqtbl4q_u8 AES-128-MMO
+ * 2. Fused 2-Stream NEON SipHash-2-4-128 & Bitsliced AES-128-MMO
  *     Strictly ZERO aese/aesmc, ZERO eor3/xar, ZERO Q-spills!
  * ========================================================================== */
 
@@ -776,44 +781,160 @@ OCELOT_NOINLINE void prf_sip_vtc_chunk(
     }
 }
 
-/* Baseline ARMv8.0-A In-Register vqtbl4q_u8 256-Byte SIMD AES-128-MMO (0 aese/aesmc, 0 Q-spills!) */
-alignas(64) static constexpr uint8_t kAesSbox[256] = {
-    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
-    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
-    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
-    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
-    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
-    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
-    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
-    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
-    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
-    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
-    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
-    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
-    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
-    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
-    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
-    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+/* Boyar & Peralta, "A Small Depth-16 Circuit for the AES S-Box", Figs. 5, 7, 8.
+ * Each byte of plane i contains bit i of the same byte from eight blocks.
+ * The paper numbers bits MSB first. Fold the four output complements into
+ * AddRoundKey (MixColumns and ShiftRows preserve a uniform 0x63). */
+struct AesPlanes {
+    uint8x16_t b0, b1, b2, b3, b4, b5, b6, b7;
 };
+
+static OCELOT_NEON_ALWAYS_INLINE AesPlanes aes_sub_bytes(AesPlanes x) noexcept {
+    using V = uint8x16_t;
+    const V u0 = x.b7, u1 = x.b6, u2 = x.b5, u3 = x.b4;
+    const V u4 = x.b3, u5 = x.b2, u6 = x.b1, u7 = x.b0;
+
+    const V t1 = veorq_u8(u0, u3), t2 = veorq_u8(u0, u5), t3 = veorq_u8(u0, u6);
+    const V t4 = veorq_u8(u3, u5), t5 = veorq_u8(u4, u6), t6 = veorq_u8(t1, t5);
+    const V t7 = veorq_u8(u1, u2), t8 = veorq_u8(u7, t6), t9 = veorq_u8(u7, t7);
+    const V t10 = veorq_u8(t6, t7), t11 = veorq_u8(u1, u5), t12 = veorq_u8(u2, u5);
+    const V t13 = veorq_u8(t3, t4), t14 = veorq_u8(t6, t11), t15 = veorq_u8(t5, t11);
+    const V t16 = veorq_u8(t5, t12), t17 = veorq_u8(t9, t16), t18 = veorq_u8(u3, u7);
+    const V t19 = veorq_u8(t7, t18), t20 = veorq_u8(t1, t19), t21 = veorq_u8(u6, u7);
+    const V t22 = veorq_u8(t7, t21), t23 = veorq_u8(t2, t22), t24 = veorq_u8(t2, t10);
+    const V t25 = veorq_u8(t20, t17), t26 = veorq_u8(t3, t16), t27 = veorq_u8(t1, t12);
+
+    // Finish the first two pairs of products before computing the next
+    // group. The barriers constrain scheduling and emit no instructions.
+    V m1 = vandq_u8(t13, t6), m2 = vandq_u8(t23, t8), m3 = veorq_u8(t14, m1);
+    V m4 = vandq_u8(t19, u7), m5 = veorq_u8(m4, m1);
+    V m16 = veorq_u8(m3, m2), m17 = veorq_u8(m5, t24);
+    V c3 = t3, c9 = t9, c16 = t16;
+    __asm__("" : "+w"(c3), "+w"(c9), "+w"(c16) : "w"(m16), "w"(m17));
+
+    const V m6 = vandq_u8(c3, c16);
+    const V m7 = vandq_u8(t22, c9), m8 = veorq_u8(t26, m6), m9 = vandq_u8(t20, t17);
+    const V m10 = veorq_u8(m9, m6), m18 = veorq_u8(m8, m7);
+    V c1 = t1, c2 = t2, c4 = t4;
+    __asm__("" : "+w"(c1), "+w"(c2), "+w"(c4) : "w"(m10), "w"(m18));
+
+    const V m11 = vandq_u8(c1, t15), m12 = vandq_u8(c4, t27);
+    const V m13 = veorq_u8(m12, m11), m14 = vandq_u8(c2, t10), m15 = veorq_u8(m14, m11);
+
+    const V m19 = veorq_u8(m10, m15), m20 = veorq_u8(m16, m13), m21 = veorq_u8(m17, m15);
+    const V m22 = veorq_u8(m18, m13), m23 = veorq_u8(m19, t25);
+
+    const V m24 = veorq_u8(m22, m23), m25 = vandq_u8(m22, m20), m26 = veorq_u8(m21, m25);
+    const V m27 = veorq_u8(m20, m21), m28 = veorq_u8(m23, m25), m29 = vandq_u8(m28, m27);
+    const V m30 = vandq_u8(m26, m24), m31 = vandq_u8(m20, m23), m32 = vandq_u8(m27, m31);
+    const V m33 = veorq_u8(m27, m25), m34 = vandq_u8(m21, m22), m35 = vandq_u8(m24, m34);
+    const V m36 = veorq_u8(m24, m25), m37 = veorq_u8(m21, m29), m38 = veorq_u8(m32, m33);
+    const V m39 = veorq_u8(m23, m30), m40 = veorq_u8(m35, m36), m41 = veorq_u8(m38, m40);
+    V m42 = veorq_u8(m37, m39), m43 = veorq_u8(m37, m38), m44 = veorq_u8(m39, m40);
+    V m45 = veorq_u8(m42, m41);
+
+    // Re-form five cheap sums after the nonlinear middle layer. Keeping
+    // their operands instead of all 18 products' inputs bounds live Qs.
+    V a6 = t6, a3 = c3, a9 = c9, a1 = c1, a2 = c2;
+    __asm__("" : "+w"(a6), "+w"(a3), "+w"(a9), "+w"(a1), "+w"(a2)
+               : "w"(m37), "w"(m38), "w"(m39), "w"(m40));
+    const V b8 = veorq_u8(u7, a6), b13 = veorq_u8(a3, c4), b17 = veorq_u8(a9, c16);
+    const V b20 = veorq_u8(a1, t19), b23 = veorq_u8(a2, t22);
+
+    V m46 = vandq_u8(m44, a6), m47 = vandq_u8(m40, b8), m48 = vandq_u8(m39, u7);
+    V m49 = vandq_u8(m43, c16), m50 = vandq_u8(m38, a9), m51 = vandq_u8(m37, b17);
+    V m52 = vandq_u8(m42, t15), m53 = vandq_u8(m45, t27), m54 = vandq_u8(m41, t10);
+    V m55 = vandq_u8(m44, b13), m56 = vandq_u8(m40, b23), m57 = vandq_u8(m39, t19);
+    V m58 = vandq_u8(m43, a3), m59 = vandq_u8(m38, t22), m60 = vandq_u8(m37, b20);
+    const V m61 = vandq_u8(m42, a1), m62 = vandq_u8(m45, c4), m63 = vandq_u8(m41, a2);
+
+    // Complete the products before the final linear map.
+    __asm__("" : "+w"(m46), "+w"(m47), "+w"(m48), "+w"(m49), "+w"(m50),
+                 "+w"(m51), "+w"(m52), "+w"(m53), "+w"(m54)
+               : "w"(m55), "w"(m56), "w"(m57), "w"(m58), "w"(m59),
+                 "w"(m60), "w"(m61), "w"(m62), "w"(m63));
+    const V l0 = veorq_u8(m61, m62), l1 = veorq_u8(m50, m56), l2 = veorq_u8(m46, m48);
+    const V l3 = veorq_u8(m47, m55), l4 = veorq_u8(m54, m58), l5 = veorq_u8(m49, m61);
+    const V l6 = veorq_u8(m62, l5), l7 = veorq_u8(m46, l3), l8 = veorq_u8(m51, m59);
+    const V l9 = veorq_u8(m52, m53), l10 = veorq_u8(m53, l4), l11 = veorq_u8(m60, l2);
+    const V l12 = veorq_u8(m48, m51), l13 = veorq_u8(m50, l0), l14 = veorq_u8(m52, m61);
+    const V l15 = veorq_u8(m55, l1), l16 = veorq_u8(m56, l0), l17 = veorq_u8(m57, l1);
+    const V l18 = veorq_u8(m58, l8), l19 = veorq_u8(m63, l4), l20 = veorq_u8(l0, l1);
+    const V l21 = veorq_u8(l1, l7), l22 = veorq_u8(l3, l12), l23 = veorq_u8(l18, l2);
+    const V l24 = veorq_u8(l15, l9), l25 = veorq_u8(l6, l10), l26 = veorq_u8(l7, l9);
+    const V l27 = veorq_u8(l8, l10), l28 = veorq_u8(l11, l14), l29 = veorq_u8(l11, l17);
+
+    V s0 = veorq_u8(l6, l24), s1 = veorq_u8(l16, l26), s2 = veorq_u8(l19, l28);
+    V s3 = veorq_u8(l6, l21), s4 = veorq_u8(l20, l22), s5 = veorq_u8(l25, l29);
+    V s6 = veorq_u8(l13, l27), s7 = veorq_u8(l6, l23);
+    __asm__ volatile("" : "+w"(s0), "+w"(s1), "+w"(s2), "+w"(s3),
+                         "+w"(s4), "+w"(s5), "+w"(s6), "+w"(s7) :: "memory");
+    return {s7, s6, s5, s4, s3, s2, s1, s0};
+}
+
+/* Swap bit groups in parallel in each of the 16 independent 8x8 matrices.
+ * The same transpose converts back to the byte layout after the last round. */
+template<int Shift>
+static OCELOT_NEON_ALWAYS_INLINE void aes_swap_bits(uint8x16_t& a, uint8x16_t& b, uint8_t mask) noexcept {
+    const uint8x16_t t = vandq_u8(veorq_u8(vshrq_n_u8(a, Shift), b), vdupq_n_u8(mask));
+    a = veorq_u8(a, vshlq_n_u8(t, Shift));
+    b = veorq_u8(b, t);
+}
+
+static OCELOT_NEON_ALWAYS_INLINE void aes_transpose(AesPlanes& x) noexcept {
+    aes_swap_bits<1>(x.b0, x.b1, 0x55); aes_swap_bits<1>(x.b2, x.b3, 0x55);
+    aes_swap_bits<1>(x.b4, x.b5, 0x55); aes_swap_bits<1>(x.b6, x.b7, 0x55);
+    aes_swap_bits<2>(x.b0, x.b2, 0x33); aes_swap_bits<2>(x.b1, x.b3, 0x33);
+    aes_swap_bits<2>(x.b4, x.b6, 0x33); aes_swap_bits<2>(x.b5, x.b7, 0x33);
+    aes_swap_bits<4>(x.b0, x.b4, 0x0f); aes_swap_bits<4>(x.b1, x.b5, 0x0f);
+    aes_swap_bits<4>(x.b2, x.b6, 0x0f); aes_swap_bits<4>(x.b3, x.b7, 0x0f);
+}
 
 alignas(16) static constexpr uint8_t kShSr[16] = {0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11};
 alignas(16) static constexpr uint8_t kShR1[16] = {1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12};
 
-static OCELOT_NEON_ALWAYS_INLINE uint8x16_t neon_aes_xtime(uint8x16_t v) noexcept {
-    const uint8x16_t hi = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(v), 7));
-    return neon_xor128(vaddq_u8(v, v), vandq_u8(hi, vdupq_n_u8(0x1Bu)));
+static OCELOT_NEON_ALWAYS_INLINE uint8x16_t aes_column(
+    uint8x16_t& plane, uint8x16_t sr, uint8x16_t rot) noexcept {
+    const uint8x16_t y = vqtbl1q_u8(plane, sr);
+    const uint8x16_t r = vqtbl1q_u8(y, rot);
+    plane = veorq_u8(y, r);
+    return veorq_u8(r, vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(plane))));
 }
 
-static OCELOT_NEON_ALWAYS_INLINE uint8x16_t neon_sbox_v80(
-    uint8x16_t x,
-    uint8x16x4_t sb0, uint8x16x4_t sb1,
-    uint8x16x4_t sb2, uint8x16x4_t sb3,
-    uint8x16_t c64) noexcept {
-    const uint8x16_t x1 = vsubq_u8(x,  c64);
-    const uint8x16_t x2 = vsubq_u8(x1, c64);
-    const uint8x16_t x3 = vsubq_u8(x2, c64);
-    return vorrq_u8(vorrq_u8(vqtbl4q_u8(sb0, x),  vqtbl4q_u8(sb1, x1)),
-                    vorrq_u8(vqtbl4q_u8(sb2, x2), vqtbl4q_u8(sb3, x3)));
+template<int Bit>
+static OCELOT_NEON_ALWAYS_INLINE uint8x16_t aes_add_key(uint8x16_t y, uint8x16_t xt, uint8x16_t k) noexcept {
+    // Complement the selected key bits to absorb the S-box affine constant.
+    int8x16_t sign = vreinterpretq_s8_u8(vshlq_n_u8(k, 7 - Bit));
+    // Avoid loop-carried bit masks from Clang's shift/compare folding.
+    __asm__("" : "+w"(sign));
+    const uint8x16_t bit = (0x63 & (1 << Bit)) ? vcgezq_s8(sign) : vcltzq_s8(sign);
+    return veorq_u8(veorq_u8(y, xt), bit);
+}
+
+/* For column rotation R, MixColumns(y) = R(y) ^ R^2(d) ^ xtime(d),
+ * d = y ^ R(y). In bit planes xtime is wiring plus the 0x1b feedback. */
+static OCELOT_NEON_ALWAYS_INLINE AesPlanes aes_mix_key(AesPlanes x, uint8x16_t k) noexcept {
+    // Materialize the two fixed permutations only after SubBytes.
+    const uint8x16_t sr = vld1q_u8(opaque_ptr(kShSr));
+    const uint8x16_t rot = vld1q_u8(opaque_ptr(kShR1));
+    const uint8x16_t y7 = aes_column(x.b7, sr, rot);
+    const uint8x16_t y0 = aes_column(x.b0, sr, rot);
+    const uint8x16_t y1 = aes_column(x.b1, sr, rot);
+    const uint8x16_t y2 = aes_column(x.b2, sr, rot);
+    const uint8x16_t y3 = aes_column(x.b3, sr, rot);
+    __asm__("" : "+w"(x.b4), "+w"(x.b5), "+w"(x.b6)
+               : "w"(y7), "w"(y0), "w"(y1), "w"(y2), "w"(y3));
+    const uint8x16_t y4 = aes_column(x.b4, sr, rot);
+    const uint8x16_t y5 = aes_column(x.b5, sr, rot);
+    const uint8x16_t y6 = aes_column(x.b6, sr, rot);
+    return {aes_add_key<0>(y0, x.b7, k),
+            aes_add_key<1>(y1, veorq_u8(x.b0, x.b7), k),
+            aes_add_key<2>(y2, x.b1, k),
+            aes_add_key<3>(y3, veorq_u8(x.b2, x.b7), k),
+            aes_add_key<4>(y4, veorq_u8(x.b3, x.b7), k),
+            aes_add_key<5>(y5, x.b4, k),
+            aes_add_key<6>(y6, x.b5, k),
+            aes_add_key<7>(y7, x.b6, k)};
 }
 
 static OCELOT_NEON_ALWAYS_INLINE uint8x16_t load_m0_1x(const uint8_t* p, uint32_t kb) noexcept {
@@ -822,34 +943,44 @@ static OCELOT_NEON_ALWAYS_INLINE uint8x16_t load_m0_1x(const uint8_t* p, uint32_
     return vreinterpretq_u8_u64(make_u64x2(lo, 0ULL));
 }
 
-/* Batch constant-time in-register vqtbl4q_u8 AES-128-MMO over `n` 16B blocks:
- * loads 19 constant registers ONCE per batch (<= 23 live vector regs -> 0 Q-spills!). */
+/* Keep the state transposed across all ten rounds. Only public lengths
+ * affect padding, and the MMO feed-forward can read the input in place. */
+OCELOT_NOINLINE static void aes128_mmo_v80_upto8(
+    const uint8_t rk[11][16], const uint8_t* in16, uint8_t* out16, size_t n) noexcept {
+    const uint8x16_t k0 = vld1q_u8(rk[0]);
+    auto load = [&](size_t i) {
+        return veorq_u8(vld1q_u8(in16 + (i < n ? 16u * i : 0u)), k0);
+    };
+    AesPlanes x{load(0), load(1), load(2), load(3), load(4), load(5), load(6), load(7)};
+    aes_transpose(x);
+    for (unsigned r = 1; r <= 10u; ++r) {
+        x = aes_sub_bytes(x);
+        if (r == 10u) break;
+        x = aes_mix_key(x, vld1q_u8(rk[r]));
+    }
+    aes_transpose(x);
+    // Reload the feed-forward input after the circuit to keep the
+    // first block from staying live across all ten rounds.
+    in16 = opaque_ptr(in16);
+    const uint8x16_t k10 = veorq_u8(vld1q_u8(rk[10]), vdupq_n_u8(0x63));
+    auto store = [&](size_t i, uint8x16_t b) {
+        if (i < n) {
+            const uint8x16_t last = veorq_u8(vqtbl1q_u8(b, vld1q_u8(kShSr)), k10);
+            vst1q_u8(out16 + i * 16u, veorq_u8(last, vld1q_u8(in16 + i * 16u)));
+        }
+    };
+    store(0, x.b0); store(1, x.b1); store(2, x.b2); store(3, x.b3);
+    store(4, x.b4); store(5, x.b5); store(6, x.b6); store(7, x.b7);
+}
+
 OCELOT_NOINLINE void aes128_mmo_v80_blocks(
     const uint8_t rk[11][16], const uint8_t* in16, uint8_t* out16, size_t n) noexcept {
-    const uint8x16x4_t sb0 = vld1q_u8_x4(kAesSbox + 0);
-    const uint8x16x4_t sb1 = vld1q_u8_x4(kAesSbox + 64);
-    const uint8x16x4_t sb2 = vld1q_u8_x4(kAesSbox + 128);
-    const uint8x16x4_t sb3 = vld1q_u8_x4(kAesSbox + 192);
-    const uint8x16_t sh_sr = vld1q_u8(kShSr);
-    const uint8x16_t sh_r1 = vld1q_u8(kShR1);
-    const uint8x16_t c64   = vdupq_n_u8(64u);
-
-    for (size_t b = 0; b < n; ++b) {
-        const uint8_t* mp = in16 + b * 16u;
-        uint8x16_t s = neon_xor128(vld1q_u8(mp), vld1q_u8(rk[0]));
-        for (unsigned r = 1; r <= 9u; ++r) {
-            const uint8x16_t t  = neon_sbox_v80(vqtbl1q_u8(s, sh_sr), sb0, sb1, sb2, sb3, c64);
-            const uint8x16_t r1 = vqtbl1q_u8(t, sh_r1);
-            const uint8x16_t r2 = vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(t)));
-            const uint8x16_t r3 = vqtbl1q_u8(r2, sh_r1);
-            const uint8x16_t mc = neon_xor128(neon_aes_xtime(neon_xor128(t, r1)),
-                                              neon_xor128(r1, neon_xor128(r2, r3)));
-            s = neon_xor128(mc, vld1q_u8(rk[r]));
-        }
-        const uint8x16_t last = neon_xor128(
-            neon_sbox_v80(vqtbl1q_u8(s, sh_sr), sb0, sb1, sb2, sb3, c64),
-            vld1q_u8(rk[10]));
-        vst1q_u8(out16 + b * 16u, neon_xor128(last, vld1q_u8(mp)));
+    while (n) {
+        aes128_mmo_v80_upto8(rk, in16, out16, n);
+        if (n <= 8u) break;
+        n -= 8u;
+        in16 += 128u;
+        out16 += 128u;
     }
 }
 
@@ -1453,3 +1584,8 @@ const OcelotKernelTable* ocelot_get_kernels_neon_v80() noexcept {
 }
 
 } // namespace ocelot
+
+#if defined(__clang__)
+#  pragma clang attribute pop
+#endif
+#endif /* defined(__aarch64__) || defined(_M_ARM64) */

@@ -25,6 +25,40 @@
 #  define OCELOT_NOINLINE
 #endif
 
+#if defined(OCELOT_SWIFTPM)
+#  if defined(__aarch64__) || defined(_M_ARM64)
+#    ifndef OCELOT_HAS_KERNEL_NEON_V80
+#      define OCELOT_HAS_KERNEL_NEON_V80 1
+#    endif
+#    ifndef OCELOT_HAS_KERNEL_NEON_PMULL
+#      define OCELOT_HAS_KERNEL_NEON_PMULL 1
+#    endif
+#  elif defined(__x86_64__) || defined(_M_X64)
+#    ifndef OCELOT_HAS_KERNEL_SSSE3
+#      define OCELOT_HAS_KERNEL_SSSE3 1
+#    endif
+#    ifndef OCELOT_HAS_KERNEL_SYNC_SSSE3
+#      define OCELOT_HAS_KERNEL_SYNC_SSSE3 1
+#    endif
+#    ifndef OCELOT_HAS_KERNEL_AVX2
+#      define OCELOT_HAS_KERNEL_AVX2 1
+#    endif
+#    ifndef OCELOT_HAS_KERNEL_AVX2_GFNI
+#      define OCELOT_HAS_KERNEL_AVX2_GFNI 1
+#    endif
+#    ifndef OCELOT_HAS_KERNEL_AVX512
+#      define OCELOT_HAS_KERNEL_AVX512 1
+#    endif
+#    ifndef OCELOT_HAS_KERNEL_AVX512_GFNI_VAES
+#      define OCELOT_HAS_KERNEL_AVX512_GFNI_VAES 1
+#    endif
+#  elif defined(__wasm__) || defined(__wasm32__) || defined(__wasm64__) || defined(__wasm_simd128__)
+#    ifndef OCELOT_HAS_KERNEL_WASM_SIMD128
+#      define OCELOT_HAS_KERNEL_WASM_SIMD128 1
+#    endif
+#  endif
+#endif
+
 namespace ocelot {
 
 /* --------------------------------------------------------------------------
@@ -401,6 +435,12 @@ const OcelotKernelTable* ocelot_get_kernels_avx512_gfni_vaes() noexcept;
 const OcelotKernelTable* ocelot_get_kernels_neon_v80() noexcept;
 const OcelotKernelTable* ocelot_get_kernels_neon_pmull() noexcept;
 const OcelotKernelTable* ocelot_get_kernels_wasm_simd128() noexcept;
+
+/* Runtime-gated ARMv8.2-A FEAT_SHA3 (`eor3`) subtier inside `ocelot_kernels_neon_pmull.cpp` */
+extern const OcelotKernelTable kNeonSha3Kernels;
+static inline const OcelotKernelTable* ocelot_get_kernels_neon_sha3() noexcept {
+    return &kNeonSha3Kernels;
+}
 
 
 /* Pure-SSSE3 (`-mssse3 -mno-pclmul -mno-aes`) synchronization kernel getter (`src/kernels/ocelot_sync_ssse3.cpp`) */

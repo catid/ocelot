@@ -9,10 +9,15 @@
  */
 
 #include "../internal/ocelot_kernels.hpp"
+#if defined(__wasm__) || defined(__wasm32__) || defined(__wasm64__) || defined(__wasm_simd128__)
 #include "../internal/ocelot_q24_tables.hpp"
 #include "../internal/ocelot_sync_tables.hpp"
 #include <wasm_simd128.h>
 #include <string.h>
+
+#if defined(__clang__)
+#  pragma clang attribute push(__attribute__((target("simd128"))), apply_to=function)
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #  define OCELOT_WASM_ALWAYS_INLINE __attribute__((always_inline)) inline
@@ -576,3 +581,8 @@ const OcelotKernelTable* ocelot_get_kernels_wasm_simd128() noexcept {
 }
 
 } // namespace ocelot
+
+#if defined(__clang__)
+#  pragma clang attribute pop
+#endif
+#endif /* defined(__wasm__) || defined(__wasm32__) || defined(__wasm64__) || defined(__wasm_simd128__) */

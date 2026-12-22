@@ -20,16 +20,50 @@
 #  elif defined(__x86_64__) || defined(__i386__)
 #    include <cpuid.h>
 #  endif
-#elif defined(__aarch64__) && defined(__linux__)
-#  include <sys/auxv.h>
-#  ifndef HWCAP_PMULL
-#    define HWCAP_PMULL (1UL << 4)
+#endif
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#  if defined(__APPLE__)
+#    include <errno.h>
+#    include <sys/sysctl.h>
+#  elif defined(__linux__) || defined(__ANDROID__)
+#    include <sys/auxv.h>
+#    if defined(__has_include)
+#      if __has_include(<asm/hwcap.h>)
+#        include <asm/hwcap.h>
+#      endif
+#    endif
+#    ifndef AT_HWCAP
+#      define AT_HWCAP 16
+#    endif
+#    ifndef AT_HWCAP2
+#      define AT_HWCAP2 26
+#    endif
+#    ifndef HWCAP_ASIMD
+#      define HWCAP_ASIMD (1UL << 1)
+#    endif
+#    ifndef HWCAP_AES
+#      define HWCAP_AES (1UL << 3)
+#    endif
+#    ifndef HWCAP_PMULL
+#      define HWCAP_PMULL (1UL << 4)
+#    endif
+#    ifndef HWCAP_CRC32
+#      define HWCAP_CRC32 (1UL << 7)
+#    endif
+#    ifndef HWCAP_SHA3
+#      define HWCAP_SHA3 (1UL << 17)
+#    endif
+#    ifndef HWCAP_ASIMDDP
+#      define HWCAP_ASIMDDP (1UL << 20)
+#    endif
+#    ifndef HWCAP2_SVE2
+#      define HWCAP2_SVE2 (1UL << 1)
+#    endif
+#    ifndef HWCAP2_I8MM
+#      define HWCAP2_I8MM (1UL << 13)
+#    endif
 #  endif
-#  ifndef HWCAP_AES
-#    define HWCAP_AES (1UL << 3)
-#  endif
-#elif defined(__aarch64__) && defined(__APPLE__)
-#  include <sys/sysctl.h>
 #endif
 
 #if !defined(_WIN32) && !defined(__wasm__) && !defined(__wasi__) && !defined(__EMSCRIPTEN__) && \
@@ -44,7 +78,7 @@
 #  define OCELOT_HAS_POSIX_FORK 0
 #endif
 
-#if defined(__linux__)
+#if defined(__linux__) && (!defined(__ANDROID__) || (__ANDROID_API__ >= 28))
 #  include <sys/random.h>
 #elif defined(__wasi__)
 #  include <wasi/api.h>
@@ -328,6 +362,8 @@ namespace {
 static inline void spin_pause() noexcept {
 #if defined(__x86_64__) || defined(__i386__)
     __asm__ volatile("pause" ::: "memory");
+#elif defined(_M_ARM64) && defined(_WIN32)
+    YieldProcessor();
 #elif defined(__aarch64__)
     __asm__ volatile("yield" ::: "memory");
 #endif
@@ -638,45 +674,181 @@ static uint32_t g_x86_caps_cache = 0u;
 }
 #endif
 
-#if defined(__aarch64__)
-static uint32_t g_arm64_caps_cache = 0u; /* bit 0 = init, bit 1 = pmull+aes */
-
-static bool compute_arm64_pmull_aes_raw() noexcept {
-    bool ok = false;
-#if defined(__linux__)
-    const unsigned long hw = getauxval(AT_HWCAP);
-    ok = ((hw & HWCAP_PMULL) != 0UL) && ((hw & HWCAP_AES) != 0UL);
-#elif defined(__APPLE__)
-    int pmull = 0;
-    size_t sz_pmull = sizeof(pmull);
-    if (sysctlbyname("hw.optional.arm.FEAT_PMULL", &pmull, &sz_pmull, nullptr, 0) == 0 && pmull != 0) {
-        int aes = 0;
-        size_t sz_aes = sizeof(aes);
-        if (sysctlbyname("hw.optional.arm.FEAT_AES", &aes, &sz_aes, nullptr, 0) == 0 && aes != 0) {
-            ok = true;
-        }
+static inline bool str_eq_ci_ascii(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        unsigned ca = static_cast<unsigned char>(*a++);
+        unsigned cb = static_cast<unsigned char>(*b++);
+        if (ca - 65u < 26u) ca += 32u;
+        if (cb - 65u < 26u) cb += 32u;
+        if (ca != cb) return false;
     }
-#endif
-    return ok;
+    return *a == *b;
 }
 
-static bool detect_arm64_pmull_aes_once() noexcept {
+static inline ocelot_isa_t parse_isa_token_str(const char* s) noexcept {
+    if (!s || !s[0]) return OCELOT_ISA_AUTO;
+    char* end = nullptr;
+    const long v = strtol(s, &end, 10);
+    if (end && *end == 0 && v >= 1 && v <= 9) {
+        return static_cast<ocelot_isa_t>(v);
+    }
+    if (str_eq_ci_ascii(s, "auto")) return OCELOT_ISA_AUTO;
+    if (str_eq_ci_ascii(s, "scalar")) return OCELOT_ISA_SCALAR;
+    if (str_eq_ci_ascii(s, "ssse3")) return OCELOT_ISA_SSSE3;
+    if (str_eq_ci_ascii(s, "avx2")) return OCELOT_ISA_AVX2;
+    if (str_eq_ci_ascii(s, "avx2_gfni")) return OCELOT_ISA_AVX2_GFNI;
+    if (str_eq_ci_ascii(s, "avx512")) return OCELOT_ISA_AVX512;
+    if (str_eq_ci_ascii(s, "avx512_gfni") || str_eq_ci_ascii(s, "avx512_gfni_vaes")) {
+        return OCELOT_ISA_AVX512_GFNI_VAES;
+    }
+    if (str_eq_ci_ascii(s, "v80") || str_eq_ci_ascii(s, "neon") || str_eq_ci_ascii(s, "neon_v80")) {
+        return OCELOT_ISA_NEON_V80;
+    }
+    if (str_eq_ci_ascii(s, "pmull") || str_eq_ci_ascii(s, "neon_pmull") ||
+        str_eq_ci_ascii(s, "sha3")  || str_eq_ci_ascii(s, "neon_sha3")) {
+        return OCELOT_ISA_NEON_PMULL;
+    }
+    if (str_eq_ci_ascii(s, "wasm") || str_eq_ci_ascii(s, "wasm_simd128")) {
+        return OCELOT_ISA_WASM_SIMD128;
+    }
+    return OCELOT_ISA_AUTO;
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+enum Arm64CapBits : uint32_t {
+    kArmCapInitDone = 1u << 0,
+    kArmCapNeon     = 1u << 1,
+    kArmCapPmullAes = 1u << 2,
+    kArmCapSha3     = 1u << 3,
+    kArmCapDotProd  = 1u << 4,
+    kArmCapI8mm     = 1u << 5,
+    kArmCapSve2     = 1u << 6
+};
+
+enum Arm64SubtierReq : uint32_t {
+    kArmSubtierAuto  = 0u,
+    kArmSubtierV80   = 1u,
+    kArmSubtierPmull = 2u,
+    kArmSubtierSha3  = 3u
+};
+
+static uint32_t g_arm64_caps_cache = 0u;
+
+#if defined(__APPLE__)
+/* Every Apple arm64 CPU has AES + PMULL, while FEAT_* sysctl keys appeared in iOS 15 / macOS 12.
+ * `if_missing` applies only when both `name` and `legacy` return ENOENT; explicit 0 is always honored. */
+static inline bool apple_arm_feature(const char* name, const char* legacy = nullptr, bool if_missing = false) noexcept {
+    int val = 0;
+    size_t sz = sizeof(val);
+    if (sysctlbyname(name, &val, &sz, nullptr, 0) == 0) {
+        return sz == sizeof(val) && val != 0;
+    }
+    if (errno != ENOENT) return false;
+    if (legacy != nullptr) {
+        val = 0;
+        sz = sizeof(val);
+        if (sysctlbyname(legacy, &val, &sz, nullptr, 0) == 0) {
+            return sz == sizeof(val) && val != 0;
+        }
+        if (errno != ENOENT) return false;
+    }
+    return if_missing;
+}
+#endif
+
+static uint32_t compute_arm64_caps_raw() noexcept {
+    uint32_t c = kArmCapInitDone;
+#if defined(__linux__) || defined(__ANDROID__)
+    const unsigned long hw  = getauxval(AT_HWCAP);
+    const unsigned long hw2 = getauxval(AT_HWCAP2);
+    const bool has_neon  = (hw & HWCAP_ASIMD) != 0UL;
+    const bool has_pmull = (hw & HWCAP_PMULL) != 0UL;
+    const bool has_aes   = (hw & HWCAP_AES) != 0UL;
+    if (has_neon) {
+        c |= kArmCapNeon;
+        if (has_pmull && has_aes) {
+            c |= kArmCapPmullAes;
+            if ((hw & HWCAP_SHA3) != 0UL) c |= kArmCapSha3;
+        }
+        if ((hw & HWCAP_ASIMDDP) != 0UL) c |= kArmCapDotProd;
+        if ((hw2 & HWCAP2_I8MM) != 0UL)  c |= kArmCapI8mm;
+        if ((hw2 & HWCAP2_SVE2) != 0UL)  c |= kArmCapSve2;
+    }
+#elif defined(__APPLE__)
+    c |= kArmCapNeon;
+    const bool has_pmull   = apple_arm_feature("hw.optional.arm.FEAT_PMULL", "hw.optional.armv8_pmull", true);
+    const bool has_aes     = apple_arm_feature("hw.optional.arm.FEAT_AES",   "hw.optional.armv8_aes",   true);
+    const bool has_sha3    = apple_arm_feature("hw.optional.arm.FEAT_SHA3",  "hw.optional.armv8_2_sha3", false);
+    const bool has_dotprod = apple_arm_feature("hw.optional.arm.FEAT_DotProd", "hw.optional.armv8_2_dp", false);
+    const bool has_i8mm    = apple_arm_feature("hw.optional.arm.FEAT_I8MM", nullptr, false);
+    if (has_pmull && has_aes) {
+        c |= kArmCapPmullAes;
+        if (has_sha3) c |= kArmCapSha3;
+    }
+    if (has_dotprod) c |= kArmCapDotProd;
+    if (has_i8mm)    c |= kArmCapI8mm;
+#elif defined(_WIN32)
+    c |= kArmCapNeon;
+    if (IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE)) {
+        c |= kArmCapPmullAes;
+#  if defined(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE)
+        if (IsProcessorFeaturePresent(PF_ARM_SHA3_INSTRUCTIONS_AVAILABLE)) c |= kArmCapSha3;
+#  endif
+    }
+#else
+    c |= kArmCapNeon;
+#endif
+    return c;
+}
+
+static uint32_t detect_arm64_caps_once() noexcept {
     uint32_t cached = __atomic_load_n(&g_arm64_caps_cache, __ATOMIC_ACQUIRE);
-    if ((cached & 1u) != 0u) return (cached & 2u) != 0u;
+    if ((cached & kArmCapInitDone) != 0u) return cached;
 
     uint64_t cur_epoch = 0ULL;
     if (!try_current_fork_epoch(cur_epoch)) {
-        return compute_arm64_pmull_aes_raw();
+        return compute_arm64_caps_raw();
     }
     acquire_epoch_spinlock(&g_dispatch_lock_epoch, cur_epoch);
     cached = __atomic_load_n(&g_arm64_caps_cache, __ATOMIC_RELAXED);
-    if ((cached & 1u) == 0u) {
-        const bool ok = compute_arm64_pmull_aes_raw();
-        cached = 1u | (ok ? 2u : 0u);
+    if ((cached & kArmCapInitDone) == 0u) {
+        cached = compute_arm64_caps_raw();
         __atomic_store_n(&g_arm64_caps_cache, cached, __ATOMIC_RELEASE);
     }
     release_epoch_spinlock(&g_dispatch_lock_epoch);
-    return (cached & 2u) != 0u;
+    return cached;
+}
+
+static Arm64SubtierReq parse_arm64_subtier_env() noexcept {
+#if OCELOT_HAS_STDLIB_ENV
+    const char* sub = getenv("OCELOT_FORCE_ARM64_SUBTIER");
+    if (sub && sub[0]) {
+        if (str_eq_ci_ascii(sub, "v80") || str_eq_ci_ascii(sub, "neon") || str_eq_ci_ascii(sub, "neon_v80")) {
+            return kArmSubtierV80;
+        }
+        if (str_eq_ci_ascii(sub, "pmull") || str_eq_ci_ascii(sub, "neon_pmull")) {
+            return kArmSubtierPmull;
+        }
+        if (str_eq_ci_ascii(sub, "sha3") || str_eq_ci_ascii(sub, "neon_sha3")) {
+            return kArmSubtierSha3;
+        }
+        return kArmSubtierAuto;
+    }
+    const char* fisa = getenv("OCELOT_FORCE_ISA");
+    if (fisa && fisa[0]) {
+        if (str_eq_ci_ascii(fisa, "v80") || str_eq_ci_ascii(fisa, "neon") || str_eq_ci_ascii(fisa, "neon_v80")) {
+            return kArmSubtierV80;
+        }
+        if (str_eq_ci_ascii(fisa, "pmull") || str_eq_ci_ascii(fisa, "neon_pmull")) {
+            return kArmSubtierPmull;
+        }
+        if (str_eq_ci_ascii(fisa, "sha3") || str_eq_ci_ascii(fisa, "neon_sha3")) {
+            return kArmSubtierSha3;
+        }
+    }
+#endif
+    return kArmSubtierAuto;
 }
 #endif
 
@@ -692,11 +864,7 @@ static ocelot_isa_t parse_env_isa_locked() noexcept {
 #if OCELOT_HAS_STDLIB_ENV
     const char* env = getenv("OCELOT_FORCE_ISA");
     if (env && env[0]) {
-        char* end = nullptr;
-        const long v = strtol(env, &end, 10);
-        if (end && *end == 0 && v >= 1 && v <= 9) {
-            parsed = static_cast<ocelot_isa_t>(v);
-        }
+        parsed = parse_isa_token_str(env);
     }
 #endif
     __atomic_store_n(&g_env_isa_cache, 0x100u | static_cast<uint32_t>(parsed), __ATOMIC_RELEASE);
@@ -792,26 +960,49 @@ static const OcelotKernelTable* try_get_compiled_isa_unlocked(
 #endif
             return nullptr;
         case OCELOT_ISA_NEON_V80:
-#if defined(OCELOT_HAS_KERNEL_NEON_V80) && defined(__aarch64__)
-            return ocelot_get_kernels_neon_v80();
-#else
-            return nullptr;
-#endif
-        case OCELOT_ISA_NEON_PMULL:
-#if defined(OCELOT_HAS_KERNEL_NEON_PMULL) && defined(__aarch64__)
+#if defined(OCELOT_HAS_KERNEL_NEON_V80) && (defined(__aarch64__) || defined(_M_ARM64))
         {
             uint32_t caps = __atomic_load_n(&g_arm64_caps_cache, __ATOMIC_ACQUIRE);
-            if ((caps & 1u) == 0u) {
+            if ((caps & kArmCapInitDone) == 0u) {
                 if (already_holding_dispatch_lock) {
-                    const bool ok = compute_arm64_pmull_aes_raw();
-                    caps = 1u | (ok ? 2u : 0u);
+                    caps = compute_arm64_caps_raw();
                     __atomic_store_n(&g_arm64_caps_cache, caps, __ATOMIC_RELEASE);
                 } else {
-                    if (detect_arm64_pmull_aes_once()) return ocelot_get_kernels_neon_pmull();
-                    return nullptr;
+                    caps = detect_arm64_caps_once();
                 }
             }
-            if ((caps & 2u) != 0u) return ocelot_get_kernels_neon_pmull();
+            if ((caps & kArmCapNeon) != 0u) return ocelot_get_kernels_neon_v80();
+        }
+#endif
+            return nullptr;
+        case OCELOT_ISA_NEON_PMULL:
+#if defined(OCELOT_HAS_KERNEL_NEON_PMULL) && (defined(__aarch64__) || defined(_M_ARM64))
+        {
+            const Arm64SubtierReq subtier = parse_arm64_subtier_env();
+            if (subtier == kArmSubtierV80) {
+                return nullptr;
+            }
+            uint32_t caps = __atomic_load_n(&g_arm64_caps_cache, __ATOMIC_ACQUIRE);
+            if ((caps & kArmCapInitDone) == 0u) {
+                if (already_holding_dispatch_lock) {
+                    caps = compute_arm64_caps_raw();
+                    __atomic_store_n(&g_arm64_caps_cache, caps, __ATOMIC_RELEASE);
+                } else {
+                    caps = detect_arm64_caps_once();
+                }
+            }
+            if ((caps & kArmCapPmullAes) != 0u) {
+                if (subtier == kArmSubtierSha3) {
+                    return ((caps & kArmCapSha3) != 0u) ? ocelot_get_kernels_neon_sha3() : nullptr;
+                }
+                if (subtier == kArmSubtierPmull) {
+                    return ocelot_get_kernels_neon_pmull();
+                }
+                if ((caps & kArmCapSha3) != 0u) {
+                    return ocelot_get_kernels_neon_sha3();
+                }
+                return ocelot_get_kernels_neon_pmull();
+            }
         }
 #endif
             return nullptr;
@@ -841,7 +1032,7 @@ static inline uint64_t mix64_salt(uint64_t z) noexcept {
     return z ^ (z >> 31);
 }
 
-#if OCELOT_HAS_POSIX_FORK && !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
+#if OCELOT_HAS_POSIX_FORK && !(defined(__ANDROID__) && (__ANDROID_API__ < 28)) && !defined(__APPLE__) && !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__NetBSD__)
 static size_t fill_from_dev_urandom(uint8_t* dst, size_t need) noexcept {
     int fd = -1;
     for (;;) {
@@ -870,7 +1061,16 @@ static size_t fill_from_dev_urandom(uint8_t* dst, size_t need) noexcept {
 
 static bool fill_os_csprng_16b(uint8_t out[16], uint64_t& out_time_mix) noexcept {
     out_time_mix = 0x243F6A8885A308D3ULL;
-#if defined(__linux__)
+#if defined(__ANDROID__) && (__ANDROID_API__ < 28)
+    /* Android Bionic added getrandom() in API 28; arc4random_buf() is available since API 17 */
+    arc4random_buf(out, 16u);
+    struct timespec ts{};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    out_time_mix = (static_cast<uint64_t>(ts.tv_sec) << 32) ^
+                   static_cast<uint64_t>(ts.tv_nsec) ^
+                   static_cast<uint64_t>(getpid());
+    return true;
+#elif defined(__linux__)
     size_t filled = 0u;
     while (filled < 16u) {
         const ssize_t got = getrandom(out + filled, 16u - filled, 0u);
@@ -1001,11 +1201,7 @@ static ocelot_isa_t parse_env_isa_uncached() noexcept {
 #if OCELOT_HAS_STDLIB_ENV
     const char* env = getenv("OCELOT_FORCE_ISA");
     if (env && env[0]) {
-        char* end = nullptr;
-        const long v = strtol(env, &end, 10);
-        if (end && *end == 0 && v >= 1 && v <= 9) {
-            env_req = static_cast<ocelot_isa_t>(v);
-        }
+        env_req = parse_isa_token_str(env);
     }
 #endif
     return env_req;

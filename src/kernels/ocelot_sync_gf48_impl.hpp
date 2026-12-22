@@ -43,6 +43,40 @@ static inline __attribute__((always_inline)) uint64_t sync_gf48_sqr_one(uint64_t
 
 #elif defined(OCELOT_SYNC_ISA_NEON_PMULL)
 
+#if defined(OCELOT_SYNC_ISA_NEON_SHA3)
+/* 2-lane SIMD GF(2^48) (0x2D) reducer via FEAT_SHA3 `veor3q_u8` (exact ARM64 analogue of AVX-512 VPTERNLOGQ 0x96!) */
+static inline __attribute__((always_inline)) uint64x2_t sync_neon_sha3_eor3_u64(
+    uint64x2_t a, uint64x2_t b, uint64x2_t c) noexcept {
+    return vreinterpretq_u64_u8(
+        veor3q_u8(vreinterpretq_u8_u64(a), vreinterpretq_u8_u64(b), vreinterpretq_u8_u64(c)));
+}
+static inline __attribute__((always_inline)) uint64x2_t sync_neon_sha3_gf48_reduce_2x(
+    uint64x2_t p0, uint64x2_t p1) noexcept {
+    const uint64x2_t vmask = vdupq_n_u64(kSyncGf48Mask);
+    const uint8x16_t vz    = vdupq_n_u8(0u);
+    const uint64x2_t lo    = vandq_u64(vuzp1q_u64(p0, p1), vmask);
+    const uint64x2_t h0    = vreinterpretq_u64_u8(vextq_u8(vreinterpretq_u8_u64(p0), vz, 6));
+    const uint64x2_t h1    = vreinterpretq_u64_u8(vextq_u8(vreinterpretq_u8_u64(p1), vz, 6));
+    const uint64x2_t hi    = vuzp1q_u64(h0, h1);
+    const uint64x2_t m0    = sync_neon_sha3_eor3_u64(lo, hi, vshlq_n_u64(hi, 2));
+    const uint64x2_t m     = sync_neon_sha3_eor3_u64(m0, vshlq_n_u64(hi, 3), vshlq_n_u64(hi, 5));
+    const uint64x2_t t     = vshrq_n_u64(m, 48);
+    const uint64x2_t r0    = sync_neon_sha3_eor3_u64(vandq_u64(m, vmask), t, vshlq_n_u64(t, 2));
+    return sync_neon_sha3_eor3_u64(r0, vshlq_n_u64(t, 3), vshlq_n_u64(t, 5));
+}
+
+static inline __attribute__((always_inline)) uint64x2_t sync_neon_sha3_gf48_mul_2x(
+    uint64x2_t a, uint64x2_t b) noexcept {
+    const uint64x2_t vmask = vdupq_n_u64(kSyncGf48Mask);
+    const poly64x2_t pa = vreinterpretq_p64_u64(vandq_u64(a, vmask));
+    const poly64x2_t pb = vreinterpretq_p64_u64(vandq_u64(b, vmask));
+    const uint64x2_t p0 = vreinterpretq_u64_p128(
+        vmull_p64(vget_lane_p64(vget_low_p64(pa), 0), vget_lane_p64(vget_low_p64(pb), 0)));
+    const uint64x2_t p1 = vreinterpretq_u64_p128(vmull_high_p64(pa, pb));
+    return sync_neon_sha3_gf48_reduce_2x(p0, p1);
+}
+#endif
+
 static inline __attribute__((always_inline)) void sync_gf48_clmul_one(uint64_t a, uint64_t b, uint64_t& lo48, uint64_t& hi48) noexcept {
     const poly128_t p = vmull_p64(static_cast<poly64_t>(a & kSyncGf48Mask),
                                   static_cast<poly64_t>(b & kSyncGf48Mask));
@@ -310,31 +344,26 @@ static inline void sync_neon_v80_mul3_kara(
 
 OCELOT_NOINLINE static void sync_neon_v80_clmul8(
     const uint64_t a[8], const uint64_t b[8], uint64_t out_lo[8], uint64_t out_hi[8]) noexcept {
-    alignas(16) uint8_t ap[6][8];
-    alignas(16) uint8_t bp[6][8];
-    OCELOT_SYNC_NO_AUTOVEC
-    for (unsigned j = 0u; j < 8u; ++j) {
-        const uint64_t aj = a[j] & kSyncGf48Mask;
-        const uint64_t bj = b[j] & kSyncGf48Mask;
-        for (unsigned k = 0u; k < 6u; ++k) {
-            ap[k][j] = static_cast<uint8_t>((aj >> (k * 8u)) & 0xFFu);
-            bp[k][j] = static_cast<uint8_t>((bj >> (k * 8u)) & 0xFFu);
-        }
-    }
+    alignas(16) uint8_t ap_raw[64];
+    alignas(16) uint8_t bp_raw[64];
+    uint8_t* const ap = opaque_ptr(ap_raw);
+    uint8_t* const bp = opaque_ptr(bp_raw);
+    transpose_8u64_to_buf64(a, ap); /* planes 0..5 used; ignoring 6..7 is the 48-bit mask */
+    transpose_8u64_to_buf64(b, bp);
 
-    const poly8x8_t a0 = vld1_p8(reinterpret_cast<const poly8_t*>(ap[0]));
-    const poly8x8_t a1 = vld1_p8(reinterpret_cast<const poly8_t*>(ap[1]));
-    const poly8x8_t a2 = vld1_p8(reinterpret_cast<const poly8_t*>(ap[2]));
-    const poly8x8_t a3 = vld1_p8(reinterpret_cast<const poly8_t*>(ap[3]));
-    const poly8x8_t a4 = vld1_p8(reinterpret_cast<const poly8_t*>(ap[4]));
-    const poly8x8_t a5 = vld1_p8(reinterpret_cast<const poly8_t*>(ap[5]));
+    const poly8x8_t a0 = vld1_p8(reinterpret_cast<const poly8_t*>(ap +  0));
+    const poly8x8_t a1 = vld1_p8(reinterpret_cast<const poly8_t*>(ap +  8));
+    const poly8x8_t a2 = vld1_p8(reinterpret_cast<const poly8_t*>(ap + 16));
+    const poly8x8_t a3 = vld1_p8(reinterpret_cast<const poly8_t*>(ap + 24));
+    const poly8x8_t a4 = vld1_p8(reinterpret_cast<const poly8_t*>(ap + 32));
+    const poly8x8_t a5 = vld1_p8(reinterpret_cast<const poly8_t*>(ap + 40));
 
-    const poly8x8_t b0 = vld1_p8(reinterpret_cast<const poly8_t*>(bp[0]));
-    const poly8x8_t b1 = vld1_p8(reinterpret_cast<const poly8_t*>(bp[1]));
-    const poly8x8_t b2 = vld1_p8(reinterpret_cast<const poly8_t*>(bp[2]));
-    const poly8x8_t b3 = vld1_p8(reinterpret_cast<const poly8_t*>(bp[3]));
-    const poly8x8_t b4 = vld1_p8(reinterpret_cast<const poly8_t*>(bp[4]));
-    const poly8x8_t b5 = vld1_p8(reinterpret_cast<const poly8_t*>(bp[5]));
+    const poly8x8_t b0 = vld1_p8(reinterpret_cast<const poly8_t*>(bp +  0));
+    const poly8x8_t b1 = vld1_p8(reinterpret_cast<const poly8_t*>(bp +  8));
+    const poly8x8_t b2 = vld1_p8(reinterpret_cast<const poly8_t*>(bp + 16));
+    const poly8x8_t b3 = vld1_p8(reinterpret_cast<const poly8_t*>(bp + 24));
+    const poly8x8_t b4 = vld1_p8(reinterpret_cast<const poly8_t*>(bp + 32));
+    const poly8x8_t b5 = vld1_p8(reinterpret_cast<const poly8_t*>(bp + 40));
 
     uint8x8_t p0[6], p2[6], p1[6];
     sync_neon_v80_mul3_kara(a0, a1, a2, b0, b1, b2, p0);
@@ -351,30 +380,38 @@ OCELOT_NOINLINE static void sync_neon_v80_clmul8(
         p1[k] = veor_u8(p1[k], veor_u8(p0[k], p2[k]));
     }
 
-    alignas(16) uint8_t rp[12][8];
-    vst1_u8(rp[0],  p0[0]);
-    vst1_u8(rp[1],  p0[1]);
-    vst1_u8(rp[2],  p0[2]);
-    vst1_u8(rp[3],  veor_u8(p0[3], p1[0]));
-    vst1_u8(rp[4],  veor_u8(p0[4], p1[1]));
-    vst1_u8(rp[5],  veor_u8(p0[5], p1[2]));
-    vst1_u8(rp[6],  veor_u8(p1[3], p2[0]));
-    vst1_u8(rp[7],  veor_u8(p1[4], p2[1]));
-    vst1_u8(rp[8],  veor_u8(p1[5], p2[2]));
-    vst1_u8(rp[9],  p2[3]);
-    vst1_u8(rp[10], p2[4]);
-    vst1_u8(rp[11], p2[5]);
+    alignas(16) uint8_t rp_lo[64];
+    alignas(16) uint8_t rp_hi[64];
+    uint8_t* const rlo = opaque_ptr(rp_lo);
+    uint8_t* const rhi = opaque_ptr(rp_hi);
+    vst1_u8(rlo +  0, p0[0]);
+    vst1_u8(rlo +  8, p0[1]);
+    vst1_u8(rlo + 16, p0[2]);
+    vst1_u8(rlo + 24, veor_u8(p0[3], p1[0]));
+    vst1_u8(rlo + 32, veor_u8(p0[4], p1[1]));
+    vst1_u8(rlo + 40, veor_u8(p0[5], p1[2]));
+    vst1_u8(rlo + 48, vdup_n_u8(0u));
+    vst1_u8(rlo + 56, vdup_n_u8(0u));
+    vst1_u8(rhi +  0, veor_u8(p1[3], p2[0]));
+    vst1_u8(rhi +  8, veor_u8(p1[4], p2[1]));
+    vst1_u8(rhi + 16, veor_u8(p1[5], p2[2]));
+    vst1_u8(rhi + 24, p2[3]);
+    vst1_u8(rhi + 32, p2[4]);
+    vst1_u8(rhi + 40, p2[5]);
+    vst1_u8(rhi + 48, vdup_n_u8(0u));
+    vst1_u8(rhi + 56, vdup_n_u8(0u));
 
-    OCELOT_SYNC_NO_AUTOVEC
-    for (unsigned j = 0u; j < 8u; ++j) {
-        uint64_t lo = 0ULL, hi = 0ULL;
-        for (unsigned k = 0u; k < 6u; ++k) {
-            lo |= static_cast<uint64_t>(rp[k][j]) << (k * 8u);
-            hi |= static_cast<uint64_t>(rp[6u + k][j]) << (k * 8u);
-        }
-        out_lo[j] = lo;
-        out_hi[j] = hi;
-    }
+    uint8x16_t o0, o1, o2, o3;
+    transpose_buf64_to_4q(rlo, o0, o1, o2, o3);
+    vst1q_u64(out_lo + 0u, vreinterpretq_u64_u8(o0));
+    vst1q_u64(out_lo + 2u, vreinterpretq_u64_u8(o1));
+    vst1q_u64(out_lo + 4u, vreinterpretq_u64_u8(o2));
+    vst1q_u64(out_lo + 6u, vreinterpretq_u64_u8(o3));
+    transpose_buf64_to_4q(rhi, o0, o1, o2, o3);
+    vst1q_u64(out_hi + 0u, vreinterpretq_u64_u8(o0));
+    vst1q_u64(out_hi + 2u, vreinterpretq_u64_u8(o1));
+    vst1q_u64(out_hi + 4u, vreinterpretq_u64_u8(o2));
+    vst1q_u64(out_hi + 6u, vreinterpretq_u64_u8(o3));
 }
 
 #elif defined(OCELOT_SYNC_ISA_SSSE3_PURE)
@@ -846,8 +883,42 @@ OCELOT_NOINLINE static void sync_stage_b_prep_block8(
     uint64_t* head_s4) noexcept
 {
     uint64_t s0 = head_s4[0], s1 = head_s4[1], s2 = head_s4[2], s3 = head_s4[3];
+    uint32_t j = 0u;
+#if defined(OCELOT_SYNC_ISA_NEON_SHA3)
+    if (blk == 8u) {
+        const uint64x2_t vmask = vdupq_n_u64(kSyncGf48Mask);
+        uint64x2_t vs0 = vdupq_n_u64(0ULL), vs1 = vdupq_n_u64(0ULL);
+        uint64x2_t vs2 = vdupq_n_u64(0ULL), vs3 = vdupq_n_u64(0ULL);
+        OCELOT_SYNC_NO_AUTOVEC
+        for (; j < 8u; j += 2u) {
+            const uint64x2_t vu   = vandq_u64(vld1q_u64(tile->u48 + base + j), vmask);
+            vst1q_u64(tile->u48 + base + j, vu);
+            const uint64x2_t vu2  = sync_neon_sha3_gf48_mul_2x(vu, vu);
+            const uint64x2_t vu4  = sync_neon_sha3_gf48_mul_2x(vu2, vu2);
+            const uint64x2_t vu8  = sync_neon_sha3_gf48_mul_2x(vu4, vu4);
+            const uint64x2_t vu16 = sync_neon_sha3_gf48_mul_2x(vu8, vu8);
+            const uint64x2_t vu3  = sync_neon_sha3_gf48_mul_2x(vu, vu2);
+            const uint64x2_t vu5  = sync_neon_sha3_gf48_mul_2x(vu, vu4);
+            const uint64x2_t vu7  = sync_neon_sha3_gf48_mul_2x(vu3, vu4);
+            vst1q_u64(tile->u3 + base + j, vu3);
+            vst1q_u64(tile->u5 + base + j, vu5);
+            vst1q_u64(tile->sb_tmp[0] + j, vu2);
+            vst1q_u64(tile->sb_tmp[2] + j, vu7);
+            vst1q_u64(tile->sb_tmp[3] + j, vu8);
+            vst1q_u64(tile->sb_tmp[4] + j, vu16);
+            vs0 = veorq_u64(vs0, vu);
+            vs1 = veorq_u64(vs1, vu3);
+            vs2 = veorq_u64(vs2, vu5);
+            vs3 = veorq_u64(vs3, vu7);
+        }
+        s0 ^= vgetq_lane_u64(vs0, 0) ^ vgetq_lane_u64(vs0, 1);
+        s1 ^= vgetq_lane_u64(vs1, 0) ^ vgetq_lane_u64(vs1, 1);
+        s2 ^= vgetq_lane_u64(vs2, 0) ^ vgetq_lane_u64(vs2, 1);
+        s3 ^= vgetq_lane_u64(vs3, 0) ^ vgetq_lane_u64(vs3, 1);
+    }
+#endif
     OCELOT_SYNC_NO_AUTOVEC
-    for (uint32_t j = 0u; j < blk; ++j) {
+    for (; j < blk; ++j) {
 #if defined(__GNUC__) || defined(__clang__)
         __asm__ volatile("" : "+r"(s0), "+r"(s1), "+r"(s2), "+r"(s3));
 #endif
@@ -1184,12 +1255,27 @@ OCELOT_NOINLINE static void sync_dense11_accum_one(
         const uint8_t c = dc[r];
         const uint8x16_t tlo = vld1q_u8(tbl.gf256_mul_lo[c]);
         const uint8x16_t thi = vld1q_u8(tbl.gf256_mul_hi[c]);
-        const uint8x16_t p0  = veorq_u8(vqtbl1q_u8(tlo, y0lo), vqtbl1q_u8(thi, y0hi));
+#if defined(OCELOT_SYNC_ISA_NEON_SHA3)
+        vst1q_u8(accum->dense_val[r].b,
+                 veor3q_u8(vld1q_u8(accum->dense_val[r].b), vqtbl1q_u8(tlo, y0lo), vqtbl1q_u8(thi, y0hi)));
+        if (pv_bytes > 16u) {
+            vst1q_u8(accum->dense_val[r].b + 16,
+                     veor3q_u8(vld1q_u8(accum->dense_val[r].b + 16), vqtbl1q_u8(tlo, y1lo), vqtbl1q_u8(thi, y1hi)));
+        }
+#else
+        uint8x16_t p0 = veorq_u8(vqtbl1q_u8(tlo, y0lo), vqtbl1q_u8(thi, y0hi));
+#  if defined(__GNUC__) || defined(__clang__)
+        __asm__ volatile("" : "+w"(p0));
+#  endif
         vst1q_u8(accum->dense_val[r].b, veorq_u8(vld1q_u8(accum->dense_val[r].b), p0));
         if (pv_bytes > 16u) {
-            const uint8x16_t p1 = veorq_u8(vqtbl1q_u8(tlo, y1lo), vqtbl1q_u8(thi, y1hi));
+            uint8x16_t p1 = veorq_u8(vqtbl1q_u8(tlo, y1lo), vqtbl1q_u8(thi, y1hi));
+#  if defined(__GNUC__) || defined(__clang__)
+            __asm__ volatile("" : "+w"(p1));
+#  endif
             vst1q_u8(accum->dense_val[r].b + 16, veorq_u8(vld1q_u8(accum->dense_val[r].b + 16), p1));
         }
+#endif
     }
 #elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
     const OcelotSyncRodataTables& tbl = g_sync_tbl;
@@ -1384,8 +1470,18 @@ OCELOT_NOINLINE static void tu_sync_bch3_batch(
             const uint64_t t0_inv = sync_gf48_inv_one(t0);
             const uint64_t pt_inv = sync_gf48_mul_one(p, t0_inv);
             rts[0] = t0 ^ pt_inv ^ S1;
+#if defined(OCELOT_SYNC_ISA_NEON_SHA3)
+            const uint64x2_t v_om12 = vcombine_u64(vcreate_u64(tbl.omega), vcreate_u64(tbl.omega2));
+            const uint64x2_t v_om21 = vcombine_u64(vcreate_u64(tbl.omega2), vcreate_u64(tbl.omega));
+            const uint64x2_t m_a    = sync_neon_sha3_gf48_mul_2x(vdupq_n_u64(t0), v_om12);
+            const uint64x2_t m_b    = sync_neon_sha3_gf48_mul_2x(vdupq_n_u64(pt_inv), v_om21);
+            const uint64x2_t vr12   = sync_neon_sha3_eor3_u64(m_a, m_b, vdupq_n_u64(S1));
+            rts[1] = vgetq_lane_u64(vr12, 0);
+            rts[2] = vgetq_lane_u64(vr12, 1);
+#else
             rts[1] = sync_gf48_mul_one(t0, tbl.omega)  ^ sync_gf48_mul_one(pt_inv, tbl.omega2) ^ S1;
             rts[2] = sync_gf48_mul_one(t0, tbl.omega2) ^ sync_gf48_mul_one(pt_inv, tbl.omega)  ^ S1;
+#endif
         }
         sync_sort3_u64(rts);
         if (rts[0] == rts[1] || rts[1] == rts[2]) continue;

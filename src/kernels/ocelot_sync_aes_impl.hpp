@@ -114,6 +114,16 @@ static inline uint8x16_t sync_aesenc2_128(uint8x16_t s, uint8x16_t rk0, uint8x16
     return veorq_u8(s, rk1);
 }
 
+#if defined(OCELOT_SYNC_ISA_NEON_SHA3)
+static inline uint8x16_t sync_aesenc2_xor_128(
+    uint8x16_t s, uint8x16_t rk0, uint8x16_t rk1, uint8x16_t x) noexcept {
+    const uint8x16_t z = vdupq_n_u8(0u);
+    s = vaesmcq_u8(vaeseq_u8(s, z));
+    s = vaesmcq_u8(vaeseq_u8(s, rk0));
+    return veor3q_u8(x, s, rk1);
+}
+#endif
+
 static inline uint8x16_t sync_aesenc3_128(
     uint8x16_t s, uint8x16_t rk0, uint8x16_t rk1, uint8x16_t rk2) noexcept {
     const uint8x16_t z = vdupq_n_u8(0u);
@@ -138,29 +148,55 @@ static inline __attribute__((always_inline)) void sync_aesenc3_blk(
 
 #elif defined(OCELOT_SYNC_ISA_NEON_V80)
 
-/* Baseline ARMv8.0-A NEON (+nocrypto): 4-table `vqtbl4q_u8` 256-entry S-box + SIMD ShiftRows/MixColumns (`0` memory S-box loads, `<= 16` Q regs!) */
+/* Four independent OCSY blocks use the low nibble in each bit plane.
+ * Only the 1- and 2-bit transpose stages are needed in either direction.
+ * A four-vector aggregate is returned in v0..v3 under AAPCS64. */
+static inline void sync_v80_transpose4(uint8x16x4_t& v) noexcept {
+    aes_swap_bits<1>(v.val[0], v.val[1], 0x55);
+    aes_swap_bits<1>(v.val[2], v.val[3], 0x55);
+    aes_swap_bits<2>(v.val[0], v.val[2], 0x33);
+    aes_swap_bits<2>(v.val[1], v.val[3], 0x33);
+}
+
+OCELOT_NOINLINE static uint8x16x4_t sync_v80_rounds4(
+    uint8x16x4_t v, const uint8_t (*rk)[16], unsigned rounds) noexcept {
+    // Keep one compact loop for all round counts. Prevent tile loads from
+    // being hoisted across this call and consuming extra vector registers.
+    __asm__ volatile("" : "+r"(rounds) :: "memory");
+    sync_v80_transpose4(v);
+    AesPlanes x{v.val[0], v.val[1], v.val[2], v.val[3],
+                vshrq_n_u8(v.val[0], 4), vshrq_n_u8(v.val[1], 4),
+                vshrq_n_u8(v.val[2], 4), vshrq_n_u8(v.val[3], 4)};
+    OCELOT_SYNC_NO_AUTOVEC
+    for (unsigned r = 0; r < rounds; ++r) {
+        x = aes_mix_key(aes_sub_bytes(x), vld1q_u8(rk[r]));
+    }
+    v.val[0] = vsliq_n_u8(x.b0, x.b4, 4);
+    v.val[1] = vsliq_n_u8(x.b1, x.b5, 4);
+    v.val[2] = vsliq_n_u8(x.b2, x.b6, 4);
+    v.val[3] = vsliq_n_u8(x.b3, x.b7, 4);
+    sync_v80_transpose4(v);
+    return v;
+}
+
+/* A single sync round only needs bit zero of each S-box plane. No
+ * transpose or padding is needed to extract or reassemble those bits. */
 OCELOT_NOINLINE static uint8x16_t sync_aesenc_128_v80(uint8x16_t s, uint8x16_t rk) noexcept {
-    alignas(16) static constexpr uint8_t kShift[16] = {0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11};
-    alignas(16) static constexpr uint8_t kRot1[16]  = {1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12};
-    alignas(16) static constexpr uint8_t kRot2[16]  = {2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13};
-    alignas(16) static constexpr uint8_t kRot3[16]  = {3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14};
-
-    const uint8x16_t sr = vqtbl1q_u8(s, vld1q_u8(kShift));
-    const uint8x16x4_t sb0 = vld1q_u8_x4(kSyncAesSbox +   0);
-    const uint8x16x4_t sb1 = vld1q_u8_x4(kSyncAesSbox +  64);
-    uint8x16_t y = veorq_u8(vqtbl4q_u8(sb0, sr), vqtbl4q_u8(sb1, vsubq_u8(sr, vdupq_n_u8(64u))));
-    const uint8x16x4_t sb2 = vld1q_u8_x4(kSyncAesSbox + 128);
-    const uint8x16x4_t sb3 = vld1q_u8_x4(kSyncAesSbox + 192);
-    y = veorq_u8(y, veorq_u8(vqtbl4q_u8(sb2, vsubq_u8(sr, vdupq_n_u8(128u))),
-                             vqtbl4q_u8(sb3, vsubq_u8(sr, vdupq_n_u8(192u)))));
-
-    const uint8x16_t r1 = vqtbl1q_u8(y, vld1q_u8(kRot1));
-    const uint8x16_t r2 = vqtbl1q_u8(y, vld1q_u8(kRot2));
-    const uint8x16_t r3 = vqtbl1q_u8(y, vld1q_u8(kRot3));
-    const uint8x16_t d  = veorq_u8(y, r1);
-    const uint8x16_t hi = vandq_u8(vcgtq_s8(vdupq_n_s8(0), vreinterpretq_s8_u8(d)), vdupq_n_u8(0x1Bu));
-    const uint8x16_t xt = veorq_u8(vshlq_n_u8(d, 1), hi);
-    return veorq_u8(veorq_u8(xt, r1), veorq_u8(veorq_u8(r2, r3), rk));
+    const AesPlanes x = aes_sub_bytes({s, vshrq_n_u8(s, 1), vshrq_n_u8(s, 2), vshrq_n_u8(s, 3),
+                                       vshrq_n_u8(s, 4), vshrq_n_u8(s, 5), vshrq_n_u8(s, 6), vshrq_n_u8(s, 7)});
+    uint8x16_t y = vsliq_n_u8(x.b0, x.b1, 1);
+    y = vsliq_n_u8(y, x.b2, 2);
+    y = vsliq_n_u8(y, x.b3, 3);
+    y = vsliq_n_u8(y, x.b4, 4);
+    y = vsliq_n_u8(y, x.b5, 5);
+    y = vsliq_n_u8(y, x.b6, 6);
+    y = vsliq_n_u8(y, x.b7, 7);
+    const uint8x16_t base = aes_column(y, vld1q_u8(kShSr), vld1q_u8(kShR1));
+    const uint8x16_t hi = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(y), 7));
+    const uint8x16_t xt = veorq_u8(vaddq_u8(y, y), vandq_u8(hi, vdupq_n_u8(0x1b)));
+    // Keep the caller from hoisting subsequent keys across the S-box.
+    __asm__ volatile("" ::: "memory");
+    return veorq_u8(veorq_u8(base, xt), veorq_u8(rk, vdupq_n_u8(0x63)));
 }
 
 static inline __attribute__((always_inline)) void sync_aesenc_blk(const uint8_t in[16], const uint8_t rk[16], uint8_t out[16]) noexcept {
@@ -446,10 +482,39 @@ static inline __attribute__((always_inline)) sync_v128_t sync_v128_aes3(
     sync_v128_t s, sync_v128_t rk0, sync_v128_t rk1, sync_v128_t rk2) noexcept {
     return sync_aesenc3_128(s, rk0, rk1, rk2);
 }
+#if defined(OCELOT_SYNC_ISA_NEON_SHA3)
+static inline __attribute__((always_inline)) sync_v128_t sync_v128_aes2_xor(
+    sync_v128_t s, sync_v128_t rk0, sync_v128_t rk1, sync_v128_t x) noexcept {
+    return sync_aesenc2_xor_128(s, rk0, rk1, x);
+}
+#else
+static inline __attribute__((always_inline)) sync_v128_t sync_v128_aes2_xor(
+    sync_v128_t s, sync_v128_t rk0, sync_v128_t rk1, sync_v128_t x) noexcept {
+    return sync_v128_xor(x, sync_aesenc2_128(s, rk0, rk1));
+}
+#endif
 #else
 static inline __attribute__((always_inline)) sync_v128_t sync_v128_aes3(
     sync_v128_t s, sync_v128_t rk0, sync_v128_t rk1, sync_v128_t rk2) noexcept {
     return sync_v128_aes(sync_v128_aes(sync_v128_aes(s, rk0), rk1), rk2);
+}
+static inline __attribute__((always_inline)) sync_v128_t sync_v128_aes2_xor(
+    sync_v128_t s, sync_v128_t rk0, sync_v128_t rk1, sync_v128_t x) noexcept {
+    return sync_v128_xor(x, sync_v128_aes(sync_v128_aes(s, rk0), rk1));
+}
+#endif
+
+#endif
+
+#if defined(OCELOT_SYNC_HAS_HW_AES_V128) || defined(OCELOT_SYNC_ISA_NEON_V80)
+#define OCELOT_SYNC_HAS_BATCH4 1
+
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+template<unsigned Rounds>
+static inline __attribute__((always_inline)) void sync_rounds4(
+    sync_v128_t& a, sync_v128_t& b, sync_v128_t& c, sync_v128_t& d, const uint8_t (*keys)[16]) noexcept {
+    const uint8x16x4_t v = sync_v80_rounds4({{a, b, c, d}}, keys, Rounds);
+    a = v.val[0]; b = v.val[1]; c = v.val[2]; d = v.val[3];
 }
 #endif
 
@@ -480,6 +545,9 @@ OCELOT_NOINLINE static void sync_v128_locator_x4(
         sync_v128_t s1 = sync_v128_u64(m1);
         sync_v128_t s2 = sync_v128_u64(m2);
         sync_v128_t s3 = sync_v128_u64(m3);
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+        sync_rounds4<3>(s0, s1, s2, s3, prp->coords);
+#else
         for (unsigned r = 0u; r < 3u; ++r) {
             const sync_v128_t rk = sync_v128_ld(prp->coords[r]);
             s0 = sync_v128_aes(s0, rk);
@@ -487,6 +555,7 @@ OCELOT_NOINLINE static void sync_v128_locator_x4(
             s2 = sync_v128_aes(s2, rk);
             s3 = sync_v128_aes(s3, rk);
         }
+#endif
         out_coords[0] = sync_v128_lo64(s0);
         out_coords[1] = sync_v128_lo64(s1);
         out_coords[2] = sync_v128_lo64(s2);
@@ -500,6 +569,9 @@ OCELOT_NOINLINE static void sync_v128_locator_x4(
         sync_v128_t d1 = sync_v128_u64(m1);
         sync_v128_t d2 = sync_v128_u64(m2);
         sync_v128_t d3 = sync_v128_u64(m3);
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+        sync_rounds4<3>(d0, d1, d2, d3, prp->dense);
+#else
         for (unsigned r = 0u; r < 3u; ++r) {
             const sync_v128_t rk = sync_v128_ld(prp->dense[r]);
             d0 = sync_v128_aes(d0, rk);
@@ -507,6 +579,7 @@ OCELOT_NOINLINE static void sync_v128_locator_x4(
             d2 = sync_v128_aes(d2, rk);
             d3 = sync_v128_aes(d3, rk);
         }
+#endif
         sync_store_dc11_from_v128(d0, out_dc44 +  0u);
         sync_store_dc11_from_v128(d1, out_dc44 + 11u);
         sync_store_dc11_from_v128(d2, out_dc44 + 22u);
@@ -528,6 +601,9 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key8_x4(
         sync_v128_t v1 = sync_v128_u64(k1);
         sync_v128_t v2 = sync_v128_u64(k2);
         sync_v128_t v3 = sync_v128_u64(k3);
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+        sync_rounds4<3>(v0, v1, v2, v3, prp->vtc);
+#else
         for (unsigned r = 0u; r < 3u; ++r) {
             const sync_v128_t vk = sync_v128_ld(prp->vtc[r]);
             v0 = sync_v128_aes(v0, vk);
@@ -535,6 +611,7 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key8_x4(
             v2 = sync_v128_aes(v2, vk);
             v3 = sync_v128_aes(v3, vk);
         }
+#endif
         sum_h0 = (sync_v128_lo64(v0) | 1ULL) + (sync_v128_lo64(v1) | 1ULL) +
                  (sync_v128_lo64(v2) | 1ULL) + (sync_v128_lo64(v3) | 1ULL);
         sum_h1 = (sync_v128_hi64(v0) | 1ULL) + (sync_v128_hi64(v1) | 1ULL) +
@@ -549,6 +626,16 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key8_x4(
     uint32_t L2 = static_cast<uint32_t>(k2), R2 = static_cast<uint32_t>(k2 >> 32u);
     uint32_t L3 = static_cast<uint32_t>(k3), R3 = static_cast<uint32_t>(k3 >> 32u);
     for (unsigned r = 0u; r < 4u; ++r) {
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+        // Keep both Feistel halves in GPRs across the bitsliced rounds.
+        __asm__("" : "+r"(L0), "+r"(L1), "+r"(L2), "+r"(L3),
+                    "+r"(R0), "+r"(R1), "+r"(R2), "+r"(R3));
+        sync_v128_t s0 = sync_v128_u32(R0);
+        sync_v128_t s1 = sync_v128_u32(R1);
+        sync_v128_t s2 = sync_v128_u32(R2);
+        sync_v128_t s3 = sync_v128_u32(R3);
+        sync_rounds4<2>(s0, s1, s2, s3, prp->feistel + 2 * r);
+#else
         const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2u * r]);
         const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2u * r + 1u]);
         sync_v128_t s0 = sync_v128_aes(sync_v128_u32(R0), fk0);
@@ -559,6 +646,7 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key8_x4(
         s1 = sync_v128_aes(s1, fk1);
         s2 = sync_v128_aes(s2, fk1);
         s3 = sync_v128_aes(s3, fk1);
+#endif
         const uint32_t nR0 = L0 ^ sync_v128_lo32(s0); L0 = R0; R0 = nR0;
         const uint32_t nR1 = L1 ^ sync_v128_lo32(s1); L1 = R1; R1 = nR1;
         const uint32_t nR2 = L2 ^ sync_v128_lo32(s2); L2 = R2; R2 = nR2;
@@ -583,6 +671,16 @@ OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key8_x4(
     uint32_t L2 = static_cast<uint32_t>(w2), R2 = static_cast<uint32_t>(w2 >> 32u);
     uint32_t L3 = static_cast<uint32_t>(w3), R3 = static_cast<uint32_t>(w3 >> 32u);
     for (int r = 3; r >= 0; --r) {
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+        // Keep both Feistel halves in GPRs across the bitsliced rounds.
+        __asm__("" : "+r"(L0), "+r"(L1), "+r"(L2), "+r"(L3),
+                    "+r"(R0), "+r"(R1), "+r"(R2), "+r"(R3));
+        sync_v128_t s0 = sync_v128_u32(L0);
+        sync_v128_t s1 = sync_v128_u32(L1);
+        sync_v128_t s2 = sync_v128_u32(L2);
+        sync_v128_t s3 = sync_v128_u32(L3);
+        sync_rounds4<2>(s0, s1, s2, s3, prp->feistel + 2 * r);
+#else
         const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2 * r]);
         const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2 * r + 1]);
         sync_v128_t s0 = sync_v128_aes(sync_v128_u32(L0), fk0);
@@ -593,6 +691,7 @@ OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key8_x4(
         s1 = sync_v128_aes(s1, fk1);
         s2 = sync_v128_aes(s2, fk1);
         s3 = sync_v128_aes(s3, fk1);
+#endif
         const uint32_t pL0 = R0 ^ sync_v128_lo32(s0); R0 = L0; L0 = pL0;
         const uint32_t pL1 = R1 ^ sync_v128_lo32(s1); R1 = L1; L1 = pL1;
         const uint32_t pL2 = R2 ^ sync_v128_lo32(s2); R2 = L2; L2 = pL2;
@@ -611,6 +710,9 @@ OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key8_x4(
     sync_v128_t v1 = sync_v128_u64(k1);
     sync_v128_t v2 = sync_v128_u64(k2);
     sync_v128_t v3 = sync_v128_u64(k3);
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+    sync_rounds4<3>(v0, v1, v2, v3, prp->vtc);
+#else
     for (unsigned r = 0u; r < 3u; ++r) {
         const sync_v128_t vk = sync_v128_ld(prp->vtc[r]);
         v0 = sync_v128_aes(v0, vk);
@@ -618,6 +720,7 @@ OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key8_x4(
         v2 = sync_v128_aes(v2, vk);
         v3 = sync_v128_aes(v3, vk);
     }
+#endif
     out_h0[0] = sync_v128_lo64(v0) | 1ULL; out_h1[0] = sync_v128_hi64(v0) | 1ULL;
     out_h0[1] = sync_v128_lo64(v1) | 1ULL; out_h1[1] = sync_v128_hi64(v1) | 1ULL;
     out_h0[2] = sync_v128_lo64(v2) | 1ULL; out_h1[2] = sync_v128_hi64(v2) | 1ULL;
@@ -633,6 +736,9 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key16_x4(
         sync_v128_t v1 = sync_v128_ld(raw4 + 16u);
         sync_v128_t v2 = sync_v128_ld(raw4 + 32u);
         sync_v128_t v3 = sync_v128_ld(raw4 + 48u);
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+        sync_rounds4<3>(v0, v1, v2, v3, prp->vtc);
+#else
         for (unsigned r = 0u; r < 3u; ++r) {
             const sync_v128_t vk = sync_v128_ld(prp->vtc[r]);
             v0 = sync_v128_aes(v0, vk);
@@ -640,6 +746,7 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key16_x4(
             v2 = sync_v128_aes(v2, vk);
             v3 = sync_v128_aes(v3, vk);
         }
+#endif
         sum_h0 = (sync_v128_lo64(v0) | 1ULL) + (sync_v128_lo64(v1) | 1ULL) +
                  (sync_v128_lo64(v2) | 1ULL) + (sync_v128_lo64(v3) | 1ULL);
         sum_h1 = (sync_v128_hi64(v0) | 1ULL) + (sync_v128_hi64(v1) | 1ULL) +
@@ -654,6 +761,13 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key16_x4(
     uint64_t L2 = sync_rd_le64(raw4 + 32u), R2 = sync_rd_le64(raw4 + 40u);
     uint64_t L3 = sync_rd_le64(raw4 + 48u), R3 = sync_rd_le64(raw4 + 56u);
     for (unsigned r = 0u; r < 4u; ++r) {
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+        sync_v128_t s0 = sync_v128_u64(R0);
+        sync_v128_t s1 = sync_v128_u64(R1);
+        sync_v128_t s2 = sync_v128_u64(R2);
+        sync_v128_t s3 = sync_v128_u64(R3);
+        sync_rounds4<2>(s0, s1, s2, s3, prp->feistel + 2 * r);
+#else
         const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2u * r]);
         const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2u * r + 1u]);
         sync_v128_t s0 = sync_v128_aes(sync_v128_u64(R0), fk0);
@@ -664,6 +778,7 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key16_x4(
         s1 = sync_v128_aes(s1, fk1);
         s2 = sync_v128_aes(s2, fk1);
         s3 = sync_v128_aes(s3, fk1);
+#endif
         const uint64_t nR0 = L0 ^ sync_v128_lo64(s0); L0 = R0; R0 = nR0;
         const uint64_t nR1 = L1 ^ sync_v128_lo64(s1); L1 = R1; R1 = nR1;
         const uint64_t nR2 = L2 ^ sync_v128_lo64(s2); L2 = R2; R2 = nR2;
@@ -684,6 +799,13 @@ OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key16_x4(
     uint64_t L2 = sync_rd_le64(w4_16 + 32u), R2 = sync_rd_le64(w4_16 + 40u);
     uint64_t L3 = sync_rd_le64(w4_16 + 48u), R3 = sync_rd_le64(w4_16 + 56u);
     for (int r = 3; r >= 0; --r) {
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+        sync_v128_t s0 = sync_v128_u64(L0);
+        sync_v128_t s1 = sync_v128_u64(L1);
+        sync_v128_t s2 = sync_v128_u64(L2);
+        sync_v128_t s3 = sync_v128_u64(L3);
+        sync_rounds4<2>(s0, s1, s2, s3, prp->feistel + 2 * r);
+#else
         const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2 * r]);
         const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2 * r + 1]);
         sync_v128_t s0 = sync_v128_aes(sync_v128_u64(L0), fk0);
@@ -694,6 +816,7 @@ OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key16_x4(
         s1 = sync_v128_aes(s1, fk1);
         s2 = sync_v128_aes(s2, fk1);
         s3 = sync_v128_aes(s3, fk1);
+#endif
         const uint64_t pL0 = R0 ^ sync_v128_lo64(s0); R0 = L0; L0 = pL0;
         const uint64_t pL1 = R1 ^ sync_v128_lo64(s1); R1 = L1; L1 = pL1;
         const uint64_t pL2 = R2 ^ sync_v128_lo64(s2); R2 = L2; L2 = pL2;
@@ -708,6 +831,9 @@ OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key16_x4(
     sync_v128_t v1 = sync_v128_ld(out_raw4 + 16u);
     sync_v128_t v2 = sync_v128_ld(out_raw4 + 32u);
     sync_v128_t v3 = sync_v128_ld(out_raw4 + 48u);
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+    sync_rounds4<3>(v0, v1, v2, v3, prp->vtc);
+#else
     for (unsigned r = 0u; r < 3u; ++r) {
         const sync_v128_t vk = sync_v128_ld(prp->vtc[r]);
         v0 = sync_v128_aes(v0, vk);
@@ -715,12 +841,61 @@ OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key16_x4(
         v2 = sync_v128_aes(v2, vk);
         v3 = sync_v128_aes(v3, vk);
     }
+#endif
     out_h0[0] = sync_v128_lo64(v0) | 1ULL; out_h1[0] = sync_v128_hi64(v0) | 1ULL;
     out_h0[1] = sync_v128_lo64(v1) | 1ULL; out_h1[1] = sync_v128_hi64(v1) | 1ULL;
     out_h0[2] = sync_v128_lo64(v2) | 1ULL; out_h1[2] = sync_v128_hi64(v2) | 1ULL;
     out_h0[3] = sync_v128_lo64(v3) | 1ULL; out_h1[3] = sync_v128_hi64(v3) | 1ULL;
 }
 
+#if defined(OCELOT_SYNC_ISA_NEON_V80)
+/* For 32-byte keys the first AESENC adds the opposite half as a
+ * per-block key. Defer that XOR and batch both halves of two keys. */
+OCELOT_NOINLINE static SyncU128Pair sync_v80_vtc32_x2(
+    const uint8_t* raw, const OcelotSyncPrpCtx* prp, uint64_t* h0, uint64_t* h1) noexcept {
+    alignas(16) static constexpr uint8_t zero[1][16] = {};
+    const uint8x16_t k0 = vld1q_u8(prp->vtc[0]), k2 = vld1q_u8(prp->vtc[2]);
+    uint8x16_t a = veorq_u8(vld1q_u8(raw), k0), b = veorq_u8(vld1q_u8(raw + 16), k2);
+    uint8x16_t c = veorq_u8(vld1q_u8(raw + 32), k0), d = veorq_u8(vld1q_u8(raw + 48), k2);
+    sync_rounds4<1>(a, b, c, d, zero);
+    a = veorq_u8(a, vld1q_u8(raw + 16)); b = veorq_u8(b, vld1q_u8(raw));
+    c = veorq_u8(c, vld1q_u8(raw + 48)); d = veorq_u8(d, vld1q_u8(raw + 32));
+    sync_rounds4<1>(a, b, c, d, zero);
+    const uint8x16_t k1 = vld1q_u8(prp->vtc[1]), k3 = vld1q_u8(prp->vtc[3]);
+    a = veorq_u8(a, k1); b = veorq_u8(b, k3);
+    c = veorq_u8(c, k1); d = veorq_u8(d, k3);
+    // The final two AESENCs use the odd lanes as round keys.
+    uint64_t b0 = sync_v128_lo64(b), b1 = sync_v128_hi64(b);
+    uint64_t b2 = sync_v128_lo64(d), b3 = sync_v128_hi64(d);
+    __asm__("" : "+r"(b0), "+r"(b1), "+r"(b2), "+r"(b3));
+    sync_rounds4<1>(a, b, c, d, zero);
+    const uint64_t x0 = (sync_v128_lo64(a) ^ b0) | 1ULL;
+    const uint64_t y0 = (sync_v128_hi64(a) ^ b1) | 1ULL;
+    const uint64_t x1 = (sync_v128_lo64(c) ^ b2) | 1ULL;
+    const uint64_t y1 = (sync_v128_hi64(c) ^ b3) | 1ULL;
+    if (h0) { h0[0] = x0; h0[1] = x1; h1[0] = y0; h1[1] = y1; }
+    return {x0 + x1, y0 + y1};
+}
+
+/* Alternate the two halves in the caller's tile. An even number of
+ * Feistel rounds puts the halves back in their original positions. */
+OCELOT_NOINLINE static void sync_v80_feistel32_x4(
+    uint8_t* tile, const OcelotSyncPrpCtx* prp, bool inverse) noexcept {
+    OCELOT_SYNC_NO_AUTOVEC
+    for (unsigned step = 0; step < 4; ++step) {
+        const unsigned r = inverse ? 3 - step : step;
+        uint8_t* src = tile + 16 * (1 - (r & 1));
+        uint8_t* dst = tile + 16 * (r & 1);
+        uint8x16_t a = vld1q_u8(src), b = vld1q_u8(src + 32);
+        uint8x16_t c = vld1q_u8(src + 64), d = vld1q_u8(src + 96);
+        sync_rounds4<2>(a, b, c, d, prp->feistel + 2 * r);
+        vst1q_u8(dst, veorq_u8(vld1q_u8(dst), a));
+        vst1q_u8(dst + 32, veorq_u8(vld1q_u8(dst + 32), b));
+        vst1q_u8(dst + 64, veorq_u8(vld1q_u8(dst + 64), c));
+        vst1q_u8(dst + 96, veorq_u8(vld1q_u8(dst + 96), d));
+    }
+}
+#else
 OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key32_x2(
     const uint8_t* raw2, const OcelotSyncPrpCtx* prp, uint8_t* out_w2) noexcept
 {
@@ -751,12 +926,8 @@ OCELOT_NOINLINE static SyncU128Pair sync_v128_whiten_vtc_key32_x2(
     for (unsigned r = 0u; r < 4u; ++r) {
         const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2u * r]);
         const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2u * r + 1u]);
-        sync_v128_t f0 = sync_v128_aes(R0, fk0);
-        sync_v128_t f1 = sync_v128_aes(R1, fk0);
-        f0 = sync_v128_aes(f0, fk1);
-        f1 = sync_v128_aes(f1, fk1);
-        const sync_v128_t nR0 = sync_v128_xor(L0, f0); L0 = R0; R0 = nR0;
-        const sync_v128_t nR1 = sync_v128_xor(L1, f1); L1 = R1; R1 = nR1;
+        const sync_v128_t nR0 = sync_v128_aes2_xor(R0, fk0, fk1, L0); L0 = R0; R0 = nR0;
+        const sync_v128_t nR1 = sync_v128_aes2_xor(R1, fk0, fk1, L1); L1 = R1; R1 = nR1;
     }
     sync_wr_le64(out_w2 +  0u, sync_v128_lo64(L0)); sync_wr_le64(out_w2 +  8u, sync_v128_hi64(L0));
     sync_wr_le64(out_w2 + 16u, sync_v128_lo64(R0)); sync_wr_le64(out_w2 + 24u, sync_v128_hi64(R0));
@@ -773,12 +944,8 @@ OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key32_x2(
     for (int r = 3; r >= 0; --r) {
         const sync_v128_t fk0 = sync_v128_ld(prp->feistel[2 * r]);
         const sync_v128_t fk1 = sync_v128_ld(prp->feistel[2 * r + 1]);
-        sync_v128_t f0 = sync_v128_aes(L0, fk0);
-        sync_v128_t f1 = sync_v128_aes(L1, fk0);
-        f0 = sync_v128_aes(f0, fk1);
-        f1 = sync_v128_aes(f1, fk1);
-        const sync_v128_t pL0 = sync_v128_xor(R0, f0); R0 = L0; L0 = pL0;
-        const sync_v128_t pL1 = sync_v128_xor(R1, f1); R1 = L1; L1 = pL1;
+        const sync_v128_t pL0 = sync_v128_aes2_xor(L0, fk0, fk1, R0); R0 = L0; L0 = pL0;
+        const sync_v128_t pL1 = sync_v128_aes2_xor(L1, fk0, fk1, R1); R1 = L1; L1 = pL1;
     }
     sync_wr_le64(out_raw2 +  0u, sync_v128_lo64(L0)); sync_wr_le64(out_raw2 +  8u, sync_v128_hi64(L0));
     sync_wr_le64(out_raw2 + 16u, sync_v128_lo64(R0)); sync_wr_le64(out_raw2 + 24u, sync_v128_hi64(R0));
@@ -801,7 +968,8 @@ OCELOT_NOINLINE static void sync_v128_unwhiten_vtc_key32_x2(
     out_h0[1] = sync_v128_lo64(v1) | 1ULL; out_h1[1] = sync_v128_hi64(v1) | 1ULL;
 }
 
-#endif /* OCELOT_SYNC_HAS_HW_AES_V128 */
+#endif /* OCELOT_SYNC_ISA_NEON_V80 */
+#endif /* OCELOT_SYNC_HAS_BATCH4 */
 
 static inline __attribute__((always_inline)) sync_v128_t sync_v128_aes3(sync_v128_t s, const uint8_t rk0[16], const uint8_t rk1[16], const uint8_t rk2[16]) noexcept {
     s = sync_v128_aes(s, sync_v128_ld(rk0));

@@ -68,6 +68,12 @@ static inline void sync_rhs256_copy(OcelotSyncRhs256& dst, const OcelotSyncRhs25
 #elif defined(OCELOT_SYNC_ISA_SSSE3_PURE) || defined(OCELOT_SYNC_ISA_SSSE3_PCLMUL)
     _mm_store_si128(reinterpret_cast<__m128i*>(dst.b),      _mm_load_si128(reinterpret_cast<const __m128i*>(src.b)));
     _mm_store_si128(reinterpret_cast<__m128i*>(dst.b + 16), _mm_load_si128(reinterpret_cast<const __m128i*>(src.b + 16)));
+#elif defined(OCELOT_SYNC_ISA_NEON_V80) || defined(OCELOT_SYNC_ISA_NEON_PMULL)
+    vst1q_u8(dst.b,      vld1q_u8(src.b));
+    vst1q_u8(dst.b + 16, vld1q_u8(src.b + 16));
+#elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
+    wasm_v128_store(dst.b,      wasm_v128_load(src.b));
+    wasm_v128_store(dst.b + 16, wasm_v128_load(src.b + 16));
 #else
     memcpy(dst.b, src.b, 32u);
 #endif
@@ -89,10 +95,31 @@ static inline void sync_rhs256_swap(OcelotSyncRhs256& a, OcelotSyncRhs256& b) no
     _mm_store_si128(reinterpret_cast<__m128i*>(a.b + 16), vb1);
     _mm_store_si128(reinterpret_cast<__m128i*>(b.b),      va0);
     _mm_store_si128(reinterpret_cast<__m128i*>(b.b + 16), va1);
+#elif defined(OCELOT_SYNC_ISA_NEON_V80) || defined(OCELOT_SYNC_ISA_NEON_PMULL)
+    const uint8x16_t va0 = vld1q_u8(a.b);
+    const uint8x16_t va1 = vld1q_u8(a.b + 16);
+    const uint8x16_t vb0 = vld1q_u8(b.b);
+    const uint8x16_t vb1 = vld1q_u8(b.b + 16);
+    vst1q_u8(a.b,      vb0);
+    vst1q_u8(a.b + 16, vb1);
+    vst1q_u8(b.b,      va0);
+    vst1q_u8(b.b + 16, va1);
+#elif defined(OCELOT_SYNC_ISA_WASM_SIMD128)
+    const v128_t va0 = wasm_v128_load(a.b);
+    const v128_t va1 = wasm_v128_load(a.b + 16);
+    const v128_t vb0 = wasm_v128_load(b.b);
+    const v128_t vb1 = wasm_v128_load(b.b + 16);
+    wasm_v128_store(a.b,      vb0);
+    wasm_v128_store(a.b + 16, vb1);
+    wasm_v128_store(b.b,      va0);
+    wasm_v128_store(b.b + 16, va1);
 #else
-    uint64_t ta[4], tb[4];
-    memcpy(ta, a.b, 32u); memcpy(tb, b.b, 32u);
-    memcpy(a.b, tb, 32u); memcpy(b.b, ta, 32u);
+    OCELOT_SYNC_NO_AUTOVEC
+    for (unsigned q = 0u; q < 4u; ++q) {
+        const uint64_t t = sync_rd_le64(a.b + q * 8u);
+        sync_wr_le64(a.b + q * 8u, sync_rd_le64(b.b + q * 8u));
+        sync_wr_le64(b.b + q * 8u, t);
+    }
 #endif
 }
 
@@ -105,6 +132,18 @@ static inline void sync_rhs256_xor_nib16(
         v = _mm256_xor_si256(v, _mm256_load_si256(reinterpret_cast<const __m256i*>(nib_rhs[s][(rw0 >> (s * 4u)) & 15ULL].b)));
     }
     _mm256_store_si256(reinterpret_cast<__m256i*>(dst.b), v);
+#elif defined(OCELOT_SYNC_ISA_NEON_SHA3)
+    uint8x16_t v0 = vld1q_u8(dst.b);
+    uint8x16_t v1 = vld1q_u8(dst.b + 16);
+    OCELOT_SYNC_NO_AUTOVEC
+    for (uint32_t s = 0u; s < 16u; s += 2u) {
+        const uint8_t* p0 = nib_rhs[s + 0u][(rw0 >> ((s + 0u) * 4u)) & 15ULL].b;
+        const uint8_t* p1 = nib_rhs[s + 1u][(rw0 >> ((s + 1u) * 4u)) & 15ULL].b;
+        v0 = veor3q_u8(v0, vld1q_u8(p0),      vld1q_u8(p1));
+        v1 = veor3q_u8(v1, vld1q_u8(p0 + 16), vld1q_u8(p1 + 16));
+    }
+    vst1q_u8(dst.b,      v0);
+    vst1q_u8(dst.b + 16, v1);
 #else
     for (uint32_t s = 0u; s < 16u; ++s) {
         sync_rhs256_xor(dst, nib_rhs[s][(rw0 >> (s * 4u)) & 15ULL]);
@@ -480,12 +519,16 @@ OCELOT_NOINLINE static void sync_m4ri_sweep_slab(
             for (unsigned s = 0u; s < 16u; s += 2u) {
                 const uint8x16_t t0 = tab4[s + 0u][(rw0 >> ((s + 0u) * 4u)) & 15ULL];
                 const uint8x16_t t1 = tab4[s + 1u][(rw0 >> ((s + 1u) * 4u)) & 15ULL];
+#if defined(OCELOT_SYNC_ISA_NEON_SHA3)
+                acc = veor3q_u8(acc, t0, t1);
+#else
                 /* Inline barrier prevents Apple/Neoverse Clang from fusing 3-way veorq into FEAT_SHA3 `eor3`! */
                 uint8x16_t pair = veorq_u8(t0, t1);
-#if defined(__clang__) && defined(OCELOT_SYNC_ISA_NEON_V80)
+#  if defined(__GNUC__) || defined(__clang__)
                 __asm__ volatile("" : "+w"(pair));
-#endif
+#  endif
                 acc = veorq_u8(acc, pair);
+#endif
             }
             vst1q_u8(dst, acc);
         }
@@ -1069,10 +1112,21 @@ OCELOT_NOINLINE static void sync_backsub_core_impl(
                 const uint8_t b1 = static_cast<uint8_t>(x >> 8u);
                 const uint8_t b2 = static_cast<uint8_t>(x >> 16u);
                 const uint8_t b3 = static_cast<uint8_t>(x >> 24u);
+#if defined(OCELOT_SYNC_ISA_NEON_SHA3)
+                uint8x16_t r0 = vld1q_u8(row_rhs[r].b);
+                uint8x16_t r1 = vld1q_u8(row_rhs[r].b + 16);
+                r0 = veor3q_u8(r0, vld1q_u8(bv0[0][b0].b),      vld1q_u8(bv0[1][b1].b));
+                r1 = veor3q_u8(r1, vld1q_u8(bv0[0][b0].b + 16), vld1q_u8(bv0[1][b1].b + 16));
+                r0 = veor3q_u8(r0, vld1q_u8(bv0[2][b2].b),      vld1q_u8(bv0[3][b3].b));
+                r1 = veor3q_u8(r1, vld1q_u8(bv0[2][b2].b + 16), vld1q_u8(bv0[3][b3].b + 16));
+                vst1q_u8(row_rhs[r].b,      r0);
+                vst1q_u8(row_rhs[r].b + 16, r1);
+#else
                 sync_rhs256_xor(row_rhs[r], bv0[0][b0]);
                 sync_rhs256_xor(row_rhs[r], bv0[1][b1]);
                 sync_rhs256_xor(row_rhs[r], bv0[2][b2]);
                 sync_rhs256_xor(row_rhs[r], bv0[3][b3]);
+#endif
                 row_zmask[r] ^= static_cast<uint16_t>(bzm[0][b0] ^ bzm[1][b1] ^ bzm[2][b2] ^ bzm[3][b3]);
             }
         }
@@ -1260,6 +1314,21 @@ OCELOT_NOINLINE static void tu_sync_binary_backsub(
                 }
                 memcpy(row_rhs[r].b, &vr, 2u);
             } else {
+#if defined(OCELOT_SYNC_ISA_NEON_SHA3)
+                uint8x16_t vr0 = vld1q_u8(row_rhs[r].b);
+                uint8x16_t vr1 = vld1q_u8(row_rhs[r].b + 16);
+                OCELOT_SYNC_NO_AUTOVEC
+                for (uint32_t s = 0u; s < 16u; s += 2u) {
+                    const uint32_t nb0 = static_cast<uint32_t>((x >> ((s + 0u) * 4u)) & 15ULL);
+                    const uint32_t nb1 = static_cast<uint32_t>((x >> ((s + 1u) * 4u)) & 15ULL);
+                    vr0 = veor3q_u8(vr0, vld1q_u8(nib_v0[s + 0u][nb0].b),      vld1q_u8(nib_v0[s + 1u][nb1].b));
+                    vr1 = veor3q_u8(vr1, vld1q_u8(nib_v0[s + 0u][nb0].b + 16), vld1q_u8(nib_v0[s + 1u][nb1].b + 16));
+                    n0 ^= nib_ng[s + 0u][nb0][0] ^ nib_ng[s + 1u][nb1][0];
+                    n1 ^= nib_ng[s + 0u][nb0][1] ^ nib_ng[s + 1u][nb1][1];
+                }
+                vst1q_u8(row_rhs[r].b,      vr0);
+                vst1q_u8(row_rhs[r].b + 16, vr1);
+#else
                 OcelotSyncRhs256 vr = row_rhs[r];
                 OCELOT_SYNC_NO_AUTOVEC
                 for (uint32_t s = 0u; s < 16u; ++s) {
@@ -1269,6 +1338,7 @@ OCELOT_NOINLINE static void tu_sync_binary_backsub(
                     n1 ^= nib_ng[s][nb][1];
                 }
                 row_rhs[r] = vr;
+#endif
             }
             rn[0] = n0;
             rn[1] = n1;

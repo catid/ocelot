@@ -9,14 +9,19 @@
  * Strictly 0 PCLMULQDQ, 0 AES-NI, 0 SSE4, 0 VEX/EVEX.
  */
 
-#if defined(__PCLMUL__) || defined(__AES__) || defined(__SSE4_1__) || defined(__AVX__) || defined(__GFNI__)
+#if !defined(OCELOT_SWIFTPM) && (defined(__PCLMUL__) || defined(__AES__) || defined(__SSE4_1__) || defined(__AVX__) || defined(__GFNI__))
 #  error "Pure-SSSE3 synchronization TU compiled with forbidden PCLMUL/AES/SSE4/AVX/GFNI flags!"
 #endif
 
 #include "../internal/ocelot_kernels.hpp"
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include "../internal/ocelot_sync_tables.hpp"
 #include <tmmintrin.h>
 #include <string.h>
+
+#if defined(__clang__)
+#  pragma clang attribute push(__attribute__((target("ssse3"))), apply_to=function)
+#endif
 
 namespace ocelot {
 namespace {
@@ -114,3 +119,8 @@ const OcelotKernelTable* ocelot_get_sync_kernels_ssse3_pure() noexcept {
 }
 
 } // namespace ocelot
+
+#if defined(__clang__)
+#  pragma clang attribute pop
+#endif
+#endif /* defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86) */

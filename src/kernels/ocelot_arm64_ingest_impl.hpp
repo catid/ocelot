@@ -42,10 +42,10 @@ static OCELOT_ARM_ING_INLINE T* arm_ing_opaque_ptr(T* p) noexcept {
     return p;
 }
 
-/* +w barrier blocks Clang/GCC from fusing 3-way XOR into post-v8.0 SHA3 eor3! */
+/* +w barrier blocks Clang/GCC from fusing 3-way XOR into post-v8.0 SHA3 eor3 on non-SHA3 tiers! */
 static OCELOT_ARM_ING_INLINE uint64x2_t arm_ing_xor_u64x2(uint64x2_t a, uint64x2_t b) noexcept {
     uint64x2_t r = veorq_u64(a, b);
-#if defined(__GNUC__) || defined(__clang__)
+#if !defined(OCELOT_ARM_INGEST_SHA3) && (defined(__GNUC__) || defined(__clang__))
     __asm__("" : "+w"(r));
 #endif
     return r;

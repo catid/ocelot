@@ -1,0 +1,4 @@
+module Ocelot {
+    header "ocelot.h"
+    export *
+}

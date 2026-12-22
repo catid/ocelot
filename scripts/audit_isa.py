@@ -284,10 +284,18 @@ def pick_tool(*names: str) -> str:
     return names[-1]
 
 
+def is_neon_sha3_symbol(sym: str) -> bool:
+    return ("neon_sha3_impl" in sym) or bool(
+        re.search(r"(?:^|[^A-Za-z0-9_]|[0-9])neon_sha3_[A-Za-z0-9_]+", sym)
+    )
+
+
 def classify_tu_tier(tu_name: str) -> str:
     low = tu_name.lower()
     if "wasm_simd128" in low or "wasm" in low:
         return "WASM_SIMD128"
+    if "neon_sha3" in low:
+        return "NEON_SHA3"
     if "neon_pmull" in low or "pmull_aes" in low:
         return "NEON_PMULL"
     if "neon_v80" in low or "neon" in low:
@@ -2388,6 +2396,7 @@ def check_arm64_single_insn(
     raw_line: str,
     *,
     allow_crypto_pmull_aes: bool = False,
+    allow_sha3_eor3: bool = False,
     check_q_spills: bool = True,
     forbid_all_simd: bool = False,
 ) -> Optional[str]:
@@ -2406,7 +2415,8 @@ def check_arm64_single_insn(
     ):
         return f"invalid/undefined ARM64 instruction '{raw_m}'"
     if FORBIDDEN_ARM_COMMON_MNEMONIC.match(base_m):
-        return f"forbidden post-ARMv8.0-A instruction '{base_m}'"
+        if not (allow_sha3_eor3 and allow_crypto_pmull_aes and base_m in ("eor3", "rax1", "xar", "bcax")):
+            return f"forbidden post-ARMv8.0-A instruction '{base_m}'"
     if not allow_crypto_pmull_aes and ARM_AES_CRYPTO_MNEMONIC.match(base_m):
         return f"forbidden Crypto AES instruction '{base_m}' in baseline ARMv8.0-A TU"
 
@@ -2861,15 +2871,39 @@ def check_arm64_disassembly_rules(
     asm: str,
     *,
     allow_crypto_pmull_aes: bool = False,
+    allow_sha3_eor3: bool = False,
+    allow_sha3_per_symbol: bool = False,
+    fn_mnemonics: Optional[Dict[str, List[str]]] = None,
     check_q_spills: bool = True,
     forbid_all_simd: bool = False,
     raw_dis_text: str = "",
 ) -> List[str]:
-    """Audit ARM64 disassembly for strict baseline ARMv8.0-A (NEON or -mgeneral-regs-only)
-    or runtime-gated FEAT_PMULL + FEAT_AES, plus 0 Q-spills."""
+    """Audit ARM64 disassembly for strict baseline ARMv8.0-A (NEON or -mgeneral-regs-only),
+    runtime-gated FEAT_PMULL + FEAT_AES, or per-symbol FEAT_SHA3 (`eor3`), plus 0 Q-spills."""
     errors: List[str] = []
     if not mnemonics:
         return [f"{label}: disassembly produced 0 instructions"]
+
+    eff_fn_mnems: Optional[Dict[str, List[str]]] = fn_mnemonics
+    if allow_sha3_per_symbol and eff_fn_mnems is None and raw_dis_text:
+        _, _, parsed_fn_m = parse_disassembly_text(raw_dis_text)
+        if parsed_fn_m:
+            eff_fn_mnems = parsed_fn_m
+
+    per_sym_verified = False
+    if allow_sha3_per_symbol and allow_crypto_pmull_aes and eff_fn_mnems:
+        per_sym_verified = True
+        for fn_nm, fn_ms in eff_fn_mnems.items():
+            if not is_neon_sha3_symbol(fn_nm):
+                for fm in fn_ms:
+                    if fm.lower() in ("eor3", "rax1", "xar", "bcax"):
+                        errors.append(
+                            f"{label}:{fn_nm}: forbidden FEAT_SHA3 instruction '{fm.lower()}' in non-NEON_SHA3 symbol"
+                        )
+                        break
+
+    eff_allow_eor3 = bool(allow_crypto_pmull_aes and (allow_sha3_eor3 or per_sym_verified))
+
     for m in mnemonics:
         ml = m.lower()
         if ml in ("(bad)", "<unknown>", "udf") or ml.startswith(
@@ -2878,8 +2912,9 @@ def check_arm64_disassembly_rules(
             errors.append(f"{label}: invalid/undefined ARM64 instruction '{m}'")
             break
         if FORBIDDEN_ARM_COMMON_MNEMONIC.match(ml):
-            errors.append(f"{label}: forbidden post-ARMv8.0-A instruction '{m}'")
-            break
+            if not (eff_allow_eor3 and ml in ("eor3", "rax1", "xar", "bcax")):
+                errors.append(f"{label}: forbidden post-ARMv8.0-A instruction '{m}'")
+                break
         if not allow_crypto_pmull_aes and ARM_AES_CRYPTO_MNEMONIC.match(ml):
             errors.append(f"{label}: forbidden Crypto AES instruction '{m}' in baseline ARMv8.0-A TU")
             break
@@ -2887,32 +2922,76 @@ def check_arm64_disassembly_rules(
     if errors:
         return errors
 
+    def _arm64_fn_uses_x29_as_non_fp_gpr(clean_insns: Sequence[str]) -> bool:
+        sets_fp_from_sp = False
+        defs_x29_non_sp = False
+        fp_from_sp_re = re.compile(r"^(?:mov|add|sub)\s+(?:x29|fp),\s*sp\b")
+        gpr_def_x29_re = re.compile(r"^(?:mov\s+(?:x29|fp),\s*(x(?:[0-9]|[12][0-8]|30))\b|(?:add|sub)\s+(?:x29|fp),\s*(x(?:[0-9]|[12][0-8]|30))\b)")
+        for ci in clean_insns:
+            if fp_from_sp_re.match(ci):
+                sets_fp_from_sp = True
+                break
+            if gpr_def_x29_re.match(ci):
+                defs_x29_non_sp = True
+        return (not sets_fp_from_sp) and defs_x29_non_sp
+
+    arm_sp_only_spill_re = re.compile(
+        r"^(?:(?:str|stp|stnp|stur|ldr|ldp|ldnp|ldur)\s+q[0-9]+\b|"
+        r"(?:st|ld)[1-4](?:\.[0-9]*[bhsdq])?\s+\{\s*v[0-9]+).*\[sp\b"
+    )
+    single_fn_x29_gpr = False
+    if check_q_spills and not raw_dis_text:
+        cleaned_single = [
+            re.split(r"\s*(?://|;|@)\s*", re.sub(r"\s*<.*>\s*$", "", ln.lower()).strip(), maxsplit=1)[0].strip()
+            for ln in asm.splitlines()
+            if ln.strip()
+        ]
+        single_fn_x29_gpr = _arm64_fn_uses_x29_as_non_fp_gpr(cleaned_single)
+
     for raw_line in asm.splitlines():
         reason = check_arm64_single_insn(
             raw_line,
             allow_crypto_pmull_aes=allow_crypto_pmull_aes,
-            check_q_spills=(check_q_spills and not raw_dis_text),
+            allow_sha3_eor3=eff_allow_eor3,
+            check_q_spills=(check_q_spills and not raw_dis_text and not single_fn_x29_gpr),
             forbid_all_simd=forbid_all_simd,
         )
+        if reason is None and check_q_spills and not raw_dis_text and single_fn_x29_gpr:
+            cl_single = re.split(r"\s*(?://|;|@)\s*", re.sub(r"\s*<.*>\s*$", "", raw_line.lower()).strip(), maxsplit=1)[0].strip()
+            if arm_sp_only_spill_re.match(cl_single):
+                reason = f"128-bit NEON q-register stack spill detected: '{raw_line}'"
         if reason is not None:
             errors.append(f"{label}: {reason}")
             break
 
     if check_q_spills and raw_dis_text:
         cur_arm_fn = "<unknown>"
-        arm_hdr_re = re.compile(r"^(?:[0-9a-fA-F]+\s+)?<([^>]+)>:\s*$|^(_[A-Za-z0-9_.$]+):\s*$")
+        arm_hdr_re = re.compile(r"^(?:[0-9a-fA-F]+\s+)?<(.+)>:\s*$|^(_[A-Za-z0-9_.$]+):\s*$")
         arm_ins_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{8}|(?:[0-9a-fA-F]{2}\s+){3}[0-9a-fA-F]{2})\s+(.*)$")
+        fn_blocks: List[Tuple[str, List[Tuple[str, str]]]] = []
+        cur_entries: List[Tuple[str, str]] = []
         for rline in raw_dis_text.splitlines():
             sline = rline.strip()
             m_hdr = arm_hdr_re.match(sline)
             if m_hdr:
+                if cur_entries:
+                    fn_blocks.append((cur_arm_fn, cur_entries))
+                    cur_entries = []
                 cur_arm_fn = m_hdr.group(1) or m_hdr.group(2) or "<unknown>"
                 continue
             m_ins = arm_ins_re.match(rline)
             cand = m_ins.group(1).strip() if m_ins else sline
-            cand_clean = re.split(r"\s*(?://|;|@)\s*", cand, maxsplit=1)[0].strip()
-            if ARM_Q_STACK_SPILL_RE.match(cand_clean.lower()):
-                errors.append(f"{label}:{cur_arm_fn}: 128-bit NEON q-register stack spill detected: '{sline}'")
+            cand_clean = re.split(r"\s*(?://|;|@)\s*", cand, maxsplit=1)[0].strip().lower()
+            if cand_clean:
+                cur_entries.append((sline, cand_clean))
+        if cur_entries:
+            fn_blocks.append((cur_arm_fn, cur_entries))
+        for fn_nm_q, entries_q in fn_blocks:
+            x29_is_gpr = _arm64_fn_uses_x29_as_non_fp_gpr([c for _, c in entries_q])
+            spill_re = arm_sp_only_spill_re if x29_is_gpr else ARM_Q_STACK_SPILL_RE
+            for sline_q, cand_q in entries_q:
+                if spill_re.match(cand_q):
+                    errors.append(f"{label}:{fn_nm_q}: 128-bit NEON q-register stack spill detected: '{sline_q}'")
         alias_spills, _ = scan_arm64_stack_alias_q_spills(raw_dis_text)
         for fn_sp, ln_sp in alias_spills:
             errors.append(f"{label}:{fn_sp}: stack-alias 128-bit NEON q-register spill detected: '{ln_sp}'")
@@ -3074,6 +3153,8 @@ def audit_arm64_obj(
     obj_path: Path,
     *,
     allow_crypto_pmull_aes: bool = False,
+    allow_sha3_eor3: bool = False,
+    allow_sha3_per_symbol: bool = False,
     check_q_spills: bool = True,
     forbid_all_simd: bool = False,
     max_stack_bytes: int = 12288,
@@ -3090,13 +3171,16 @@ def audit_arm64_obj(
     errors.extend(audit_su_for_obj(obj_path, max_stack_bytes=max_stack_bytes, require_su=require_su))
     errors.extend(audit_obj_hygiene(obj_path, use_llvm=True))
     res = subprocess.run([objdump_bin, "-d", "-C", str(obj_path)], check=True, capture_output=True, text=True)
-    mnemonics, asm, _ = parse_disassembly_text(res.stdout)
+    mnemonics, asm, fn_mnemonics = parse_disassembly_text(res.stdout)
     errors.extend(
         check_arm64_disassembly_rules(
             str(obj_path),
             mnemonics,
             asm,
             allow_crypto_pmull_aes=allow_crypto_pmull_aes,
+            allow_sha3_eor3=allow_sha3_eor3,
+            allow_sha3_per_symbol=allow_sha3_per_symbol,
+            fn_mnemonics=fn_mnemonics,
             check_q_spills=check_q_spills,
             forbid_all_simd=forbid_all_simd,
             raw_dis_text=res.stdout,
@@ -3306,7 +3390,7 @@ def audit_compile_commands(build_dir: Path, *, expected_opt_flag: Optional[str] 
 def audit_hooks_off_symbols(artifacts: Iterable[Path]) -> Tuple[int, List[str]]:
     errors: List[str] = []
     checked = 0
-    nm_bin = pick_tool("nm", "llvm-nm-20", "llvm-nm", "aarch64-linux-gnu-nm")
+    nm_bin = pick_tool("llvm-nm-20", "llvm-nm", "nm", "aarch64-linux-gnu-nm")
     for art in artifacts:
         if not art.is_file():
             continue
@@ -3427,6 +3511,8 @@ def parse_macho_nm_exports(nm_stdout: str) -> Tuple[Set[str], List[str]]:
 def parse_shared_readelf(
     dynsym_text: str,
     version_text: str,
+    *,
+    expected_soname: str = "libocelot.so.1",
 ) -> Tuple[Set[str], List[str], List[str], bool, List[str]]:
     """Fail-closed ELF dynamic export & GNU symbol-version parser using readelf --dyn-syms -W and -V -W."""
     ver_section = ""
@@ -3500,8 +3586,8 @@ def parse_shared_readelf(
     if extra_vnodes:
         version_errors.append(f"unexpected extra ELF version definition nodes: {extra_vnodes}")
     base_sonames = [nm for nm, entries in verdefs.items() if any(fl == "BASE" for _, fl in entries)]
-    if base_sonames and "libocelot.so.1" not in base_sonames:
-        version_errors.append(f"BASE '.gnu.version_d' entry must be 'libocelot.so.1' (found {base_sonames})")
+    if base_sonames and expected_soname not in base_sonames:
+        version_errors.append(f"BASE '.gnu.version_d' entry must be '{expected_soname}' (found {base_sonames})")
 
     allowed_abs_markers: Dict[str, str] = {}
     for vnode in EXPECTED_ELF_VERSION_NODES:
@@ -3611,6 +3697,14 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
             f"extra={sorted(got1 - FROZEN_OCELOT_1_0_EXPORTS)}"
         )
 
+    macho_list = source_dir / "cmake" / "ocelot.exports"
+    if not macho_list.is_file():
+        errors.append(f"Missing Mach-O export list {macho_list}")
+    else:
+        exports = macho_list.read_text(encoding="utf-8").splitlines()
+        if sorted(exports) != sorted("_" + name for name in FROZEN_ALL_OCELOT_EXPORTS):
+            errors.append(f"{macho_list}: expected exactly the 50 underscored OCELOT_1.0 symbols")
+
     hdr_syms = parse_header_c_exports(hdr_path)
     if hdr_syms != FROZEN_ALL_OCELOT_EXPORTS:
         errors.append(
@@ -3636,14 +3730,17 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     readelf_bin = (shutil.which("readelf") or shutil.which("llvm-readelf-20") or shutil.which("llvm-readelf") or shutil.which("aarch64-linux-gnu-readelf"))
     if not readelf_bin:
         return 0, [f"{so_path}: 'readelf' tool not found; cannot verify ELF dynamic ABI"]
+    sec_out = subprocess.run([readelf_bin, "-S", "-W", str(so_path)], check=True, capture_output=True, text=True).stdout
+    is_android_elf = ".note.android.ident" in sec_out
+    expected_soname = "libocelot.so" if is_android_elf else "libocelot.so.1"
     dyn_out = subprocess.run([readelf_bin, "-d", "-W", str(so_path)], check=True, capture_output=True, text=True).stdout
     m_soname = re.search(r"\(SONAME\)\s+Library soname:\s*\[([^\]]+)\]", dyn_out)
-    if not m_soname or m_soname.group(1).strip() != "libocelot.so.1":
+    if not m_soname or m_soname.group(1).strip() != expected_soname:
         got_sn = m_soname.group(1).strip() if m_soname else "<missing>"
-        errors.append(f"{so_path}: ELF DT_SONAME mismatch: expected 'libocelot.so.1', got '{got_sn}'")
+        errors.append(f"{so_path}: ELF DT_SONAME mismatch: expected '{expected_soname}', got '{got_sn}'")
     dynsym_out = subprocess.run([readelf_bin, "--dyn-syms", "-W", str(so_path)], check=True, capture_output=True, text=True).stdout
     ver_out = subprocess.run([readelf_bin, "-V", "-W", str(so_path)], check=True, capture_output=True, text=True).stdout
-    got_syms, non_ocelot, bad_undef, has_verdef, ver_errs = parse_shared_readelf(dynsym_out, ver_out)
+    got_syms, non_ocelot, bad_undef, has_verdef, ver_errs = parse_shared_readelf(dynsym_out, ver_out, expected_soname=expected_soname)
     for ve in ver_errs:
         errors.append(f"{so_path}: ELF version metadata error: {ve}")
     if not has_verdef and not ver_errs:
@@ -3981,17 +4078,32 @@ def audit_objects(
 
         obj_hdr = subprocess.run([objdump_hdr_bin, "-h", str(obj)], check=True, capture_output=True, text=True)
         fmt_tok = extract_objdump_file_format(obj_hdr.stdout)
-        if any(k in fmt_tok for k in ("aarch64", "arm64")) or tier in ("NEON_V80", "NEON_PMULL"):
+        if any(k in fmt_tok for k in ("aarch64", "arm64")) or tier in ("NEON_V80", "NEON_PMULL", "NEON_SHA3"):
             errors.extend(
                 audit_arm64_obj(
                     obj,
-                    allow_crypto_pmull_aes=(tier == "NEON_PMULL"),
+                    allow_crypto_pmull_aes=(tier in ("NEON_PMULL", "NEON_SHA3")),
+                    allow_sha3_eor3=(tier == "NEON_SHA3"),
+                    allow_sha3_per_symbol=(tier == "NEON_PMULL"),
                     check_q_spills=(not is_o0_relaxed),
                     forbid_all_simd=(tier in ("BASELINE", "SCALAR")),
                     max_stack_bytes=max_stack_bytes,
                     require_su=False,  # already checked above
                 )
             )
+            continue
+
+        is_arm32_obj = any(k in fmt_tok for k in ("elf32-littlearm", "elf32-arm"))
+        if is_arm32_obj:
+            errors.extend(audit_obj_hygiene(obj, use_llvm=True))
+            objdump_arm32 = pick_tool("llvm-objdump-20", "llvm-objdump", "arm-linux-gnueabihf-objdump", "objdump")
+            dis_raw = subprocess.run([objdump_arm32, "-d", "-C", str(obj)], check=True, capture_output=True, text=True).stdout
+            mnemonics, _, _ = parse_disassembly_text(dis_raw)
+            if not mnemonics:
+                errors.append(f"{obj}: 32-bit ARM disassembly produced 0 instructions")
+            bad_undef = next((m for m in mnemonics if m.lower() in ("(bad)", "<unknown>", "udf")), None)
+            if bad_undef:
+                errors.append(f"{obj}: invalid/undefined 32-bit ARM instruction '{bad_undef}'")
             continue
 
         is_x86_64 = any(k in fmt_tok for k in ("x86-64", "x86_64", "amd64"))
@@ -4055,17 +4167,18 @@ def build_symbol_tier_map(
                     sym = parts[2]
                     if sym.startswith(".L") or ARM_ELF_MAPPING_SYM_RE.match(sym) or (macho and re.fullmatch(r"ltmp[0-9]+", sym)):
                         continue
+                    eff_tier = "NEON_SHA3" if (tier == "NEON_PMULL" and is_neon_sha3_symbol(sym)) else tier
                     prev = sym_to_tier.get(sym)
-                    if prev is not None and prev != tier:
-                        errors.append(f"Symbol '{sym}' defined in conflicting ISA tiers: {prev} vs {tier}")
+                    if prev is not None and prev != eff_tier:
+                        errors.append(f"Symbol '{sym}' defined in conflicting ISA tiers: {prev} vs {eff_tier}")
                         continue
                     nsym = normalize_clone_name(sym)
                     nprev = norm_to_tier.get(nsym)
-                    if nprev is not None and nprev != tier:
-                        errors.append(f"Symbol '{sym}' (canonical '{nsym}') defined in conflicting ISA tiers: {nprev} vs {tier}")
+                    if nprev is not None and nprev != eff_tier:
+                        errors.append(f"Symbol '{sym}' (canonical '{nsym}') defined in conflicting ISA tiers: {nprev} vs {eff_tier}")
                         continue
-                    sym_to_tier[sym] = tier
-                    norm_to_tier[nsym] = tier
+                    sym_to_tier[sym] = eff_tier
+                    norm_to_tier[nsym] = eff_tier
     return sym_to_tier
 
 
@@ -4138,8 +4251,10 @@ def audit_linked_macho(
             matched += 1
         ops, asm, _ = parse_disassembly_text(block)
         errors.extend(check_arm64_disassembly_rules(
-            f"{path.name} <{sym}>", ops, asm, allow_crypto_pmull_aes=tier == "NEON_PMULL",
-            forbid_all_simd=tier in ("BASELINE", "SCALAR"),
+            f"{path.name} <{sym}>", ops, asm,
+            allow_crypto_pmull_aes=(tier in ("NEON_PMULL", "NEON_SHA3")),
+            allow_sha3_eor3=(tier == "NEON_SHA3"),
+            forbid_all_simd=(tier in ("BASELINE", "SCALAR")),
         ))
     if not matched and not library and path.name == "test_c99_abi":
         nm = pick_tool("llvm-nm-20", "llvm-nm", "nm")
@@ -4441,8 +4556,9 @@ def audit_arm64_disassembly_by_symbol_tier(
             f"{label}:{fn}",
             mnems,
             "\n".join(lines),
-            allow_crypto_pmull_aes=(tier == "NEON_PMULL"),
-            check_q_spills=(tier in ("NEON_V80", "NEON_PMULL")),
+            allow_crypto_pmull_aes=(tier in ("NEON_PMULL", "NEON_SHA3")),
+            allow_sha3_eor3=(tier == "NEON_SHA3"),
+            check_q_spills=True,
             forbid_all_simd=(tier in ("BASELINE", "SCALAR")),
         )
         errors.extend(errs)
@@ -5090,6 +5206,173 @@ def run_selftest() -> None:
     )
     sp_arr, scr_cnt = scan_arm64_stack_alias_q_spills(arm_explicit_arr)
     expect(not sp_arr and scr_cnt > 0, f"ARM64 explicit 32B array falsely flagged as spill: {sp_arr}, scr={scr_cnt}")
+
+    # 10d2. NEON_SHA3 per-symbol `eor3` ceiling: allowed in `neon_sha3_impl::` / `neon_sha3_*`,
+    #       strictly forbidden in `neon_pmull_impl::` / `NEON_V80` / `BASELINE`, and `udot`/`cas`/`ptrue`/Q-spills
+    #       remain strictly forbidden even inside `neon_sha3_impl::`!
+    arm_mixed_sha3_ok = (
+        "0000000000000000 <ocelot::(anonymous namespace)::neon_pmull_impl::neon_pmull_fn()>:\n"
+        "       0:\t4e284820\taese\tv0.16b, v1.16b\n"
+        "       4:\t6e221c00\teor\tv0.16b, v0.16b, v2.16b\n"
+        "       8:\td65f03c0\tret\n"
+        "0000000000000010 <ocelot::(anonymous namespace)::neon_sha3_impl::neon_sha3_fn()>:\n"
+        "      10:\t4e284820\taese\tv0.16b, v1.16b\n"
+        "      14:\tce010800\teor3\tv0.16b, v0.16b, v1.16b, v2.16b\n"
+        "      18:\td65f03c0\tret\n"
+    )
+    m_s3ok, a_s3ok, fn_s3ok = parse_disassembly_text(arm_mixed_sha3_ok)
+    expect(
+        not check_arm64_disassembly_rules(
+            "pmull_sha3_ok.o", m_s3ok, a_s3ok,
+            allow_crypto_pmull_aes=True, allow_sha3_per_symbol=True,
+            fn_mnemonics=fn_s3ok, raw_dis_text=arm_mixed_sha3_ok,
+        ),
+        "valid per-symbol neon_sha3_impl eor3 rejected",
+    )
+    expect(
+        bool(check_arm64_disassembly_rules(
+            "v80_reject_eor3.o", m_s3ok, a_s3ok,
+            allow_crypto_pmull_aes=False, allow_sha3_per_symbol=False,
+            fn_mnemonics=fn_s3ok, raw_dis_text=arm_mixed_sha3_ok,
+        )),
+        "eor3/aese accepted in NEON_V80 mode",
+    )
+
+    arm_mixed_pmull_leak = (
+        "0000000000000000 <ocelot::(anonymous namespace)::neon_pmull_impl::neon_pmull_fn()>:\n"
+        "       0:\tce010800\teor3\tv0.16b, v0.16b, v1.16b, v2.16b\n"
+        "       4:\td65f03c0\tret\n"
+    )
+    m_s3bad, a_s3bad, fn_s3bad = parse_disassembly_text(arm_mixed_pmull_leak)
+    expect(
+        bool(check_arm64_disassembly_rules(
+            "pmull_eor3_leak.o", m_s3bad, a_s3bad,
+            allow_crypto_pmull_aes=True, allow_sha3_per_symbol=True,
+            fn_mnemonics=fn_s3bad, raw_dis_text=arm_mixed_pmull_leak,
+        )),
+        "eor3 leak inside non-neon_sha3 symbol was not rejected!",
+    )
+
+    # Verify all 4 FEAT_SHA3 instructions (eor3, bcax, xar, rax1) are permitted inside neon_sha3_impl::*
+    # and strictly rejected inside neon_pmull_impl::*
+    arm_sha3_all4 = (
+        "0000000000000000 <ocelot::(anonymous namespace)::neon_sha3_impl::neon_sha3_all4()>:\n"
+        "       0:\tce010800\teor3\tv0.16b, v0.16b, v1.16b, v2.16b\n"
+        "       4:\tce210800\tbcax\tv0.16b, v0.16b, v1.16b, v2.16b\n"
+        "       8:\tce812000\txar\tv0.2d, v0.2d, v1.2d, #8\n"
+        "       c:\tce618c00\trax1\tv0.2d, v0.2d, v1.2d\n"
+        "      10:\td65f03c0\tret\n"
+    )
+    m_s4, a_s4, fn_s4 = parse_disassembly_text(arm_sha3_all4)
+    expect(
+        not check_arm64_disassembly_rules(
+            "sha3_all4.o", m_s4, a_s4,
+            allow_crypto_pmull_aes=True, allow_sha3_per_symbol=True,
+            fn_mnemonics=fn_s4, raw_dis_text=arm_sha3_all4,
+        ),
+        "FEAT_SHA3 {eor3, bcax, xar, rax1} inside neon_sha3_impl rejected!",
+    )
+    for leak_mnem, leak_asm in (
+        ("bcax", "ce210800\tbcax\tv0.16b, v0.16b, v1.16b, v2.16b"),
+        ("xar",  "ce812000\txar\tv0.2d, v0.2d, v1.2d, #8"),
+        ("rax1", "ce618c00\trax1\tv0.2d, v0.2d, v1.2d"),
+    ):
+        arm_pmull_leak4 = (
+            "0000000000000000 <ocelot::(anonymous namespace)::neon_pmull_impl::neon_pmull_fn()>:\n"
+            f"       0:\t{leak_asm}\n"
+            "       4:\td65f03c0\tret\n"
+        )
+        m_pl4, a_pl4, fn_pl4 = parse_disassembly_text(arm_pmull_leak4)
+        expect(
+            bool(check_arm64_disassembly_rules(
+                "pmull_sha3_leak.o", m_pl4, a_pl4,
+                allow_crypto_pmull_aes=True, allow_sha3_per_symbol=True,
+                fn_mnemonics=fn_pl4, raw_dis_text=arm_pmull_leak4,
+            )),
+            f"FEAT_SHA3 '{leak_mnem}' leak inside non-neon_sha3 symbol was not rejected!",
+        )
+
+    for bad_mnem, bad_asm in (
+        ("udot",    "4e819400\tudot\tv0.4s, v0.16b, v1.16b"),
+        ("sha512h", "ce618000\tsha512h\tq0, q0, v1.2d"),
+        ("cas",     "c8a17c40\tcas\tx1, x0, [x2]"),
+    ):
+        arm_sha3_over = (
+            "0000000000000000 <neon_sha3_impl::neon_sha3_over()>:\n"
+            f"       0:\t{bad_asm}\n"
+            "       4:\td65f03c0\tret\n"
+        )
+        m_ov, a_ov, fn_ov = parse_disassembly_text(arm_sha3_over)
+        expect(
+            bool(check_arm64_disassembly_rules(
+                "sha3_over.o", m_ov, a_ov,
+                allow_crypto_pmull_aes=True, allow_sha3_eor3=True,
+                fn_mnemonics=fn_ov, raw_dis_text=arm_sha3_over,
+            )),
+            f"forbidden '{bad_mnem}' inside NEON_SHA3 was not rejected!",
+        )
+
+    # Verify -fomit-frame-pointer x29 output pointer (`mov x29, x3; str q1, [x29]`) is accepted,
+    # whereas frame-pointer x29 (`add x29, sp, #32; str q1, [x29]`) is rejected as a Q-spill.
+    arm_x29_gpr_ok = (
+        "0000000000000000 <void neon_v80_impl::out_ptr_fn<16u>(unsigned long*)>:\n"
+        "       0:\ta9027bfd\tstp\tx29, x30, [sp, #32]\n"
+        "       4:\taa0303fd\tmov\tx29, x3\n"
+        "       8:\t3d8003a1\tstr\tq1, [x29]\n"
+        "       c:\ta9427bfd\tldp\tx29, x30, [sp, #32]\n"
+        "      10:\td65f03c0\tret\n"
+    )
+    m_xg, a_xg, fn_xg = parse_disassembly_text(arm_x29_gpr_ok)
+    expect(
+        not check_arm64_disassembly_rules(
+            "x29_gpr_ok.o", m_xg, a_xg,
+            allow_crypto_pmull_aes=False, fn_mnemonics=fn_xg, raw_dis_text=arm_x29_gpr_ok,
+        ),
+        "-fomit-frame-pointer x29 output-pointer store falsely flagged as stack spill!",
+    )
+    arm_x29_fp_bad = (
+        "0000000000000000 <void neon_v80_impl::fp_spill_fn<16u>()>:\n"
+        "       0:\ta9027bfd\tstp\tx29, x30, [sp, #32]\n"
+        "       4:\t910083fd\tadd\tx29, sp, #32\n"
+        "       8:\t3d8003a1\tstr\tq1, [x29]\n"
+        "       c:\td65f03c0\tret\n"
+    )
+    m_xf, a_xf, fn_xf = parse_disassembly_text(arm_x29_fp_bad)
+    expect(
+        bool(check_arm64_disassembly_rules(
+            "x29_fp_bad.o", m_xf, a_xf,
+            allow_crypto_pmull_aes=False, fn_mnemonics=fn_xf, raw_dis_text=arm_x29_fp_bad,
+        )),
+        "frame-pointer x29 Q-register stack spill was not rejected!",
+    )
+
+    arm_sha3_qspill = (
+        "0000000000000000 <neon_sha3_impl::neon_sha3_spill()>:\n"
+        "       0:\t3d8007e0\tstr\tq0, [sp, #16]\n"
+        "       4:\tce010800\teor3\tv0.16b, v0.16b, v1.16b, v2.16b\n"
+        "       8:\td65f03c0\tret\n"
+    )
+    m_sq, a_sq, fn_sq = parse_disassembly_text(arm_sha3_qspill)
+    expect(
+        bool(check_arm64_disassembly_rules(
+            "sha3_spill.o", m_sq, a_sq,
+            allow_crypto_pmull_aes=True, allow_sha3_eor3=True,
+            fn_mnemonics=fn_sq, raw_dis_text=arm_sha3_qspill,
+        )),
+        "Q-register stack spill inside NEON_SHA3 was not rejected!",
+    )
+
+    arm_lnk_sha3_errs: List[str] = []
+    audit_arm64_disassembly_by_symbol_tier(
+        "libocelot.so",
+        arm_mixed_sha3_ok,
+        {
+            "ocelot::(anonymous namespace)::neon_pmull_impl::neon_pmull_fn()": "NEON_PMULL",
+            "ocelot::(anonymous namespace)::neon_sha3_impl::neon_sha3_fn()": "NEON_SHA3",
+        },
+        arm_lnk_sha3_errs,
+    )
+    expect(not arm_lnk_sha3_errs, f"linked-ELF per-symbol NEON_PMULL + NEON_SHA3 audit failed: {arm_lnk_sha3_errs}")
 
     # 10e. ARM ELF mapping symbols ($x, $x.1, $d, $d.0) must not pollute symbol tier resolution (R2-P2-03)
     expect(bool(ARM_ELF_MAPPING_SYM_RE.match("$x")) and bool(ARM_ELF_MAPPING_SYM_RE.match("$x.12"))
@@ -7410,7 +7693,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--linked-elf", action="append", default=[], type=Path, help="Extra linked ELF to audit (implies --check-linked-elfs).")
     ap.add_argument("--arm64-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A NEON .o to audit.")
     ap.add_argument("--arm64-baseline-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A core/scalar .o to audit.")
-    ap.add_argument("--arm64-pmull-obj", action="append", default=[], type=Path, help="Runtime-gated ARM64 +crypto PMULL/AES .o to audit.")
+    ap.add_argument("--arm64-pmull-obj", action="append", default=[], type=Path, help="Runtime-gated ARM64 +crypto PMULL/AES (+ per-symbol NEON_SHA3 eor3) .o to audit.")
+    ap.add_argument("--arm64-sha3-obj", action="append", default=[], type=Path, help="Runtime-gated ARM64 +crypto+sha3 (eor3) .o to audit.")
     ap.add_argument("--wasm-obj", action="append", default=[], type=Path, help="Cross-compiled wasm32 SIMD128 .o to audit.")
     ap.add_argument("--wasm-baseline-obj", action="append", default=[], type=Path, help="Cross-compiled baseline non-SIMD wasm32 .o to audit.")
     ap.add_argument("--plain-obj", action="append", default=[], type=Path, help="Standalone native/binding .o to audit by filename ISA tier + .su stack limit.")
@@ -7438,6 +7722,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         and not args.arm64_obj
         and not args.arm64_baseline_obj
         and not args.arm64_pmull_obj
+        and not args.arm64_sha3_obj
         and not args.wasm_obj
         and not args.wasm_baseline_obj
         and not args.plain_obj
@@ -7560,6 +7845,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             audit_arm64_obj(
                 arm_pmull,
                 allow_crypto_pmull_aes=True,
+                allow_sha3_per_symbol=True,
+                check_q_spills=True,
+                forbid_all_simd=False,
+                max_stack_bytes=args.max_stack_bytes,
+                require_su=True,
+            )
+        )
+    for arm_sha3 in args.arm64_sha3_obj:
+        n_objs += 1
+        errs.extend(
+            audit_arm64_obj(
+                arm_sha3,
+                allow_crypto_pmull_aes=True,
+                allow_sha3_eor3=True,
                 check_q_spills=True,
                 forbid_all_simd=False,
                 max_stack_bytes=args.max_stack_bytes,

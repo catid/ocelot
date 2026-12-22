@@ -34,3 +34,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 **/.pytest_cache/
+
+# SwiftPM / iOS / Android local build outputs
+.build/
+.swiftpm/
+*.xcframework/

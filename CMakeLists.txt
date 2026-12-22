@@ -6,12 +6,21 @@ project(ocelot
 )
 
 option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 50-export OCELOT_1.0 version script" ON)
-option(OCELOT_BUILD_TESTS "Build C99 ABI & C++20 unit/differential test suite" ON)
+if(DEFINED PROJECT_IS_TOP_LEVEL AND NOT PROJECT_IS_TOP_LEVEL)
+    set(_ocelot_default_tests OFF)
+else()
+    set(_ocelot_default_tests ON)
+endif()
+option(OCELOT_BUILD_TESTS "Build C99 ABI & C++20 unit/differential test suite" ${_ocelot_default_tests})
 option(OCELOT_BUILD_SYNC_SHOOTOUT "Build algebraic sync benchmark harness" OFF)
 option(OCELOT_BUILD_BENCH "Build native OCELOT01 JSONL benchmark adapter (requires OpenSSL libcrypto)" OFF)
 option(OCELOT_BUILD_FUZZERS "Build Clang libFuzzer wire and API harness" OFF)
 option(OCELOT_ENABLE_PGO "Enable Profile-Guided Optimization (OFF by default per AGENTS.md)" OFF)
 option(OCELOT_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
+option(OCELOT_ANDROID_16K_PAGES "Align ELF LOAD segments to >= 16 KiB for Android 15+" OFF)
+if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android")
+    set(OCELOT_ANDROID_16K_PAGES ON)
+endif()
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -24,8 +33,49 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Normalize cross-compile / Apple / 32-bit container target architectures before per-ISA flag & TU selection
+if(APPLE)
+    if(CMAKE_OSX_ARCHITECTURES)
+        list(LENGTH CMAKE_OSX_ARCHITECTURES _ocelot_osx_arch_len)
+        if(_ocelot_osx_arch_len EQUAL 1)
+            list(GET CMAKE_OSX_ARCHITECTURES 0 _ocelot_osx_arch0)
+            if(_ocelot_osx_arch0 MATCHES "^(arm64|arm64e|aarch64)$")
+                set(CMAKE_SYSTEM_PROCESSOR "arm64")
+            elseif(_ocelot_osx_arch0 MATCHES "^(x86_64|AMD64)$")
+                set(CMAKE_SYSTEM_PROCESSOR "x86_64")
+            endif()
+            unset(_ocelot_osx_arch0)
+        else()
+            message(WARNING "ocelot: multi-architecture Apple build selects scalar kernels only; build per-arch and merge with lipo")
+            set(CMAKE_SYSTEM_PROCESSOR "universal")
+        endif()
+        unset(_ocelot_osx_arch_len)
+    elseif(NOT CMAKE_SYSTEM_PROCESSOR AND CMAKE_SYSTEM_NAME MATCHES "^(iOS|tvOS|watchOS|visionOS)$")
+        set(CMAKE_SYSTEM_PROCESSOR "arm64")
+    endif()
+endif()
+if(DEFINED CMAKE_SIZEOF_VOID_P AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|arm64e|ARM64)$")
+        set(CMAKE_SYSTEM_PROCESSOR "armv7l")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        set(CMAKE_SYSTEM_PROCESSOR "i686")
+    endif()
+endif()
+
 set(OCELOT_COMMON_CXX_FLAGS "")
 set(OCELOT_BASELINE_ISA_FLAGS "")
+set(OCELOT_ELF_PAGE_LINK_FLAGS "")
+if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android")
+    list(APPEND OCELOT_ELF_PAGE_LINK_FLAGS "LINKER:-z,max-page-size=16384")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|arm64e|ARM64)$")
+        # 64 KiB (0x10000) is an exact multiple of 4 KiB (Pi 3/4), 16 KiB (Pi 5 kernel_2712),
+        # AND 64 KiB (Grace/Neoverse-V2/RHEL 64K kernels), even with -DOCELOT_ANDROID_16K_PAGES=ON.
+        list(APPEND OCELOT_ELF_PAGE_LINK_FLAGS "LINKER:-z,max-page-size=65536")
+    else()
+        list(APPEND OCELOT_ELF_PAGE_LINK_FLAGS "LINKER:-z,max-page-size=16384")
+    endif()
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     list(APPEND OCELOT_COMMON_CXX_FLAGS
@@ -51,11 +101,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             -mno-avx512f -mno-pclmul -mno-aes -mno-gfni -mno-vpclmulqdq -mno-vaes
             -mno-bmi -mno-bmi2 -mno-lzcnt -mno-popcnt -mno-fma -mno-f16c -mno-movbe -mno-adx
         )
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|arm64e|ARM64)$")
         # Darwin Clang otherwise inherits apple-m1 ISA features even with -march=armv8-a.
         # Keep Apple scheduling independent of the per-object instruction set.
         if(APPLE)
             list(APPEND OCELOT_COMMON_CXX_FLAGS -mcpu=generic -mtune=apple-m1)
+        elseif(ANDROID OR WIN32)
+            # Keep x29 reserved for stack unwinding and the NEON spill audit.
+            list(APPEND OCELOT_COMMON_CXX_FLAGS -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer)
         endif()
         list(APPEND OCELOT_BASELINE_ISA_FLAGS -march=armv8-a+nosimd+nocrypto -mgeneral-regs-only)
         if(NOT APPLE)
@@ -119,7 +172,7 @@ endmacro()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     ocelot_try_add_simd_tu(ocelot_k_ssse3
         src/kernels/ocelot_kernels_ssse3.cpp OCELOT_HAS_KERNEL_SSSE3
-        -mssse3 -mpclmul -mno-avx -mno-avx2 -mno-avx512f -mno-aes -mno-gfni -mno-bmi -mno-bmi2)
+        -mno-sse4.1 -mno-sse4.2 -mno-popcnt -mno-lzcnt -mssse3 -mpclmul -mno-avx -mno-avx2 -mno-avx512f -mno-aes -mno-gfni -mno-bmi -mno-bmi2)
 
     ocelot_try_add_simd_tu(ocelot_k_sync_ssse3
         src/kernels/ocelot_sync_ssse3.cpp OCELOT_HAS_KERNEL_SYNC_SSSE3
@@ -141,7 +194,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     ocelot_try_add_simd_tu(ocelot_k_avx512_gfni_vaes
         src/kernels/ocelot_kernels_avx512_gfni_vaes.cpp OCELOT_HAS_KERNEL_AVX512_GFNI_VAES
         -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mvaes -mgfni -mbmi -mbmi2 -mlzcnt -mpopcnt)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|arm64e|ARM64)$")
     # Baseline ARMv8.0-A NEON: STRICTLY +simd+nocrypto (0 PMULL64, 0 AESE, 0 SHA3, 0 SVE!)
     ocelot_try_add_simd_tu(ocelot_k_neon_v80
         src/kernels/ocelot_kernels_neon_v80.cpp OCELOT_HAS_KERNEL_NEON_V80
@@ -170,6 +223,21 @@ if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" AND NOT CMAKE_SYSTEM_P
     set(OCELOT_NEEDS_POSIX_THREADS ON)
 endif()
 
+# ARMv6 32-bit Raspberry Pi OS lowers 64-bit __atomic_* to libatomic; probe with built-in try_compile
+set(OCELOT_ATOMIC_LIB "")
+if(DEFINED CMAKE_SIZEOF_VOID_P AND CMAKE_SIZEOF_VOID_P EQUAL 4 AND OCELOT_NEEDS_POSIX_THREADS AND NOT ANDROID)
+    set(_ocelot_atomic_probe "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/ocelot_atomic64_probe.cpp")
+    file(WRITE "${_ocelot_atomic_probe}"
+        "#include <stdint.h>\nstatic uint64_t v;\nint main(int c, char**) {\n"
+        "    uint64_t e = 1u;\n"
+        "    (void)__atomic_compare_exchange_n(&v, &e, (uint64_t)c, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);\n"
+        "    return (int)(__atomic_fetch_add(&v, 1ULL, __ATOMIC_RELAXED) + __atomic_load_n(&v, __ATOMIC_ACQUIRE));\n}\n")
+    try_compile(OCELOT_HAVE_INLINE_ATOMIC64 "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles" "${_ocelot_atomic_probe}")
+    if(NOT OCELOT_HAVE_INLINE_ATOMIC64)
+        set(OCELOT_ATOMIC_LIB atomic)
+    endif()
+endif()
+
 # Static library target (`libocelot_static.a` / `ocelot::ocelot`)
 add_library(ocelot STATIC ${OCELOT_OBJ_TARGETS})
 add_library(ocelot::ocelot ALIAS ocelot)
@@ -183,6 +251,9 @@ if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
     target_link_libraries(ocelot PUBLIC bcrypt)
 elseif(OCELOT_NEEDS_POSIX_THREADS)
     target_link_libraries(ocelot PUBLIC Threads::Threads)
+endif()
+if(OCELOT_ATOMIC_LIB)
+    target_link_libraries(ocelot PUBLIC ${OCELOT_ATOMIC_LIB})
 endif()
 
 # Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with unified 50-export OCELOT_1.0 map)
@@ -203,7 +274,14 @@ if(OCELOT_BUILD_SHARED)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_link_options(ocelot_shared PRIVATE -fno-lto)
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(OCELOT_ELF_PAGE_LINK_FLAGS)
+        target_link_options(ocelot_shared PRIVATE ${OCELOT_ELF_PAGE_LINK_FLAGS})
+    endif()
+    if(APPLE)
+        set(OCELOT_MACHO_EXPORT_LIST "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ocelot.exports")
+        target_link_options(ocelot_shared PRIVATE "LINKER:-exported_symbols_list,${OCELOT_MACHO_EXPORT_LIST}")
+        set_property(TARGET ocelot_shared APPEND PROPERTY LINK_DEPENDS "${OCELOT_MACHO_EXPORT_LIST}")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android")
         set(OCELOT_VERSION_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ocelot.map")
         target_link_options(ocelot_shared PRIVATE
             "LINKER:--version-script=${OCELOT_VERSION_SCRIPT}"
@@ -219,6 +297,9 @@ if(OCELOT_BUILD_SHARED)
     elseif(OCELOT_NEEDS_POSIX_THREADS)
         target_link_libraries(ocelot_shared PRIVATE Threads::Threads)
     endif()
+    if(OCELOT_ATOMIC_LIB)
+        target_link_libraries(ocelot_shared PRIVATE ${OCELOT_ATOMIC_LIB})
+    endif()
 endif()
 
 if(OCELOT_BUILD_TESTS)
@@ -233,7 +314,25 @@ if(OCELOT_BUILD_TESTS)
     else()
         target_link_libraries(test_c99_abi PRIVATE ocelot::ocelot)
     endif()
+    if(OCELOT_ELF_PAGE_LINK_FLAGS)
+        target_link_options(test_c99_abi PRIVATE ${OCELOT_ELF_PAGE_LINK_FLAGS})
+    endif()
     add_test(NAME test_c99_abi COMMAND test_c99_abi)
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET ocelot_k_neon_v80 AND TARGET ocelot_k_neon_pmull)
+        # Test the real resolver with synthetic auxv words in separate processes.
+        add_executable(test_arm64_dispatch tests/test_arm64_dispatch.c)
+        target_link_libraries(test_arm64_dispatch PRIVATE ocelot::ocelot)
+        target_link_options(test_arm64_dispatch PRIVATE "LINKER:--wrap=getauxval")
+        if(OCELOT_ELF_PAGE_LINK_FLAGS)
+            target_link_options(test_arm64_dispatch PRIVATE ${OCELOT_ELF_PAGE_LINK_FLAGS})
+        endif()
+        foreach(_cpu IN ITEMS pi34 pi5 aes_only pmull_only no_simd)
+            add_test(NAME test_arm64_dispatch_${_cpu} COMMAND test_arm64_dispatch ${_cpu})
+            set_tests_properties(test_arm64_dispatch_${_cpu} PROPERTIES
+                ENVIRONMENT "OCELOT_FORCE_ISA=;OCELOT_FORCE_ARM64_SUBTIER=")
+        endforeach()
+    endif()
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpp20_api.cpp")
         add_executable(test_cpp20_api tests/test_cpp20_api.cpp)
@@ -252,6 +351,9 @@ if(OCELOT_BUILD_TESTS)
         if(EMSCRIPTEN)
             target_link_options(test_cpp20_api PRIVATE -sALLOW_MEMORY_GROWTH=1)
         endif()
+        if(OCELOT_ELF_PAGE_LINK_FLAGS)
+            target_link_options(test_cpp20_api PRIVATE ${OCELOT_ELF_PAGE_LINK_FLAGS})
+        endif()
         add_test(NAME test_cpp20_api COMMAND test_cpp20_api)
     endif()
 
@@ -265,6 +367,9 @@ if(OCELOT_BUILD_TESTS)
                 target_link_libraries(${_c_demo} PRIVATE ocelot::ocelot_shared)
             else()
                 target_link_libraries(${_c_demo} PRIVATE ocelot::ocelot)
+            endif()
+            if(OCELOT_ELF_PAGE_LINK_FLAGS)
+                target_link_options(${_c_demo} PRIVATE ${OCELOT_ELF_PAGE_LINK_FLAGS})
             endif()
             add_test(NAME ${_c_demo} COMMAND ${_c_demo})
         endif()
@@ -297,6 +402,9 @@ if(OCELOT_BUILD_TESTS)
             if(EMSCRIPTEN)
                 target_link_options(${_cxx_test} PRIVATE -sALLOW_MEMORY_GROWTH=1)
             endif()
+            if(OCELOT_ELF_PAGE_LINK_FLAGS)
+                target_link_options(${_cxx_test} PRIVATE ${OCELOT_ELF_PAGE_LINK_FLAGS})
+            endif()
             add_test(NAME ${_cxx_test} COMMAND ${_cxx_test})
         endif()
     endforeach()
@@ -313,6 +421,9 @@ if(OCELOT_BUILD_TESTS)
         add_executable(test_adversarial_fuzz tests/test_adversarial_fuzz.cpp)
         target_compile_options(test_adversarial_fuzz PRIVATE ${OCELOT_COMMON_CXX_FLAGS})
         target_link_libraries(test_adversarial_fuzz PRIVATE ocelot::ocelot ${OCELOT_TEST_THREAD_LIBS})
+        if(OCELOT_ELF_PAGE_LINK_FLAGS)
+            target_link_options(test_adversarial_fuzz PRIVATE ${OCELOT_ELF_PAGE_LINK_FLAGS})
+        endif()
         add_test(NAME test_adversarial_fuzz COMMAND test_adversarial_fuzz --threads 4 --scale-div 10)
     endif()
 endif()
@@ -410,6 +521,13 @@ elseif(OCELOT_NEEDS_POSIX_THREADS)
 else()
     set(OCELOT_PC_LIBS_PRIVATE "")
 endif()
+if(OCELOT_ATOMIC_LIB)
+    if(OCELOT_PC_LIBS_PRIVATE)
+        set(OCELOT_PC_LIBS_PRIVATE "${OCELOT_PC_LIBS_PRIVATE} -l${OCELOT_ATOMIC_LIB}")
+    else()
+        set(OCELOT_PC_LIBS_PRIVATE "-l${OCELOT_ATOMIC_LIB}")
+    endif()
+endif()
 
 install(TARGETS ${OCELOT_INSTALL_TARGETS}
     EXPORT ocelotTargets
@@ -418,7 +536,9 @@ install(TARGETS ${OCELOT_INSTALL_TARGETS}
     RUNTIME DESTINATION "bin"
 )
 
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/ocelot.h"
+install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/ocelot.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/module.modulemap"
     DESTINATION "${OCELOT_INSTALL_INCLUDEDIR}"
 )
 install(FILES
