@@ -156,4 +156,4 @@ Ocelot builds gratefully on foundational set-reconciliation research and open-so
 
 ## License
 
-BSD-3-Clause — Copyright (c) 2026 Christopher A. Taylor.
+BSD-3-Clause — Copyright (c) 2026 Christopher A. Taylor. See **[LICENSE](LICENSE)** and **[PATENTS.md](PATENTS.md)** (irrevocable patent grant & non-assertion pledge).
