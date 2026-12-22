@@ -138,7 +138,7 @@ For caller-owned zero-allocation C99 workspaces (`<ocelot.h>`), `ocelot_stream_*
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Competitor shootouts, rateless wire-efficiency curves, workspace memory breakdowns, and `SIMD` scaling.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[code_math.md](code_math.md)** — 5-minute mathematical overview, full [`docs/math/`](docs/math/01-skip-samplers-and-radix-slab.md) derivations, and wire/kernel layouts.
 - **[proofs/ocelot_bounds/](proofs/ocelot_bounds/README.md)** — `34` machine-checked Lean 4 theorems covering verifier collision probabilities, `BCH(3)` / `PAIR3` uniqueness, and information-theoretic bounds.
-- **[Technical Whitepaper](docs/papers/03_algebraic_rateless_set_reconciliation.pdf)** ([Zenodo DOI 10.5281/zenodo.25497765](https://doi.org/10.5281/zenodo.25497765), [Markdown](docs/papers/03_algebraic_rateless_set_reconciliation.md), [LaTeX](docs/papers/03_algebraic_rateless_set_reconciliation.tex)) — Full algebraic rateless set-reconciliation paper.
+- **[Technical Whitepaper](docs/papers/03_algebraic_rateless_set_reconciliation.pdf)** ([Zenodo DOI 10.5281/zenodo.25497765](https://doi.org/10.5281/zenodo.25497765), [LaTeX](docs/papers/03_algebraic_rateless_set_reconciliation.tex)) — Full algebraic rateless set-reconciliation paper.
 
 ## Credits & Prior Art
 
