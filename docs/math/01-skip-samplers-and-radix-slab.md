@@ -65,12 +65,12 @@ Floating-point `pow()` / `sqrt()` / `fma()` calls can diverge by 1 ULP across li
 | :--- | :--- | :--- | :--- |
 | `kSchedBeta150` (`OCELOT_SCHED_AUTO` for `PAIR3`) | All `PAIR3` profiles | $`\beta = 1.50`$, $`c = 1.0`$ ($`2c = 2`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta150Est`, `kSchedM_Beta150Est`) |
 | `kSchedBeta120` (`OCELOT_SCHED_BETA_120`) | Asymptotic `PAIR3` | $`\beta = 1.20`$, $`c = 1.0`$ ($`2c = 2`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta120`, `kSchedM_Beta120`) |
-| `kSchedBeta162` (`OCELOT_SCHED_AUTO` for `SINGLETON` / `OCELOT_SCHED_BETA_162`) | All `SINGLETON` profiles | $`\beta = 1.62`$, $`c = 1.5`$ ($`2c = 3`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta162`, `kSchedM_Beta162`) |
+| `kSchedBeta162` (`OCELOT_SCHED_BETA_162`) | Steeper finite-$`d`$ `PAIR3` option | $`\beta = 1.62`$, $`c = 1.5`$ ($`2c = 3`$) | `1.0 KiB` `Q24*Q15` table (`kSchedE_Beta162`, `kSchedM_Beta162`) |
 | `kSchedHarmonic` (`OCELOT_SCHED_HARMONIC`) | Classical Yang compatibility | $`\beta = 2.00`$ ($`\rho(k) = 2/(k+2)`$) | Exact 128-bit division + `isqrt64` bracket on $`F(k) = (k+1)(k+2)`$ |
 
-### Empirical Schedule Selection (`PAIR3` vs `SINGLETON`)
+### Empirical Schedule Selection (`PAIR3`)
 
-Under an ideal independent power-law schedule with $`F(k) \approx (k + c)^\beta`$, the number of difference items landing in cell $`k`$ is well approximated for large $`d`$ by a Poisson distribution with mean $`\lambda(k) \approx d \cdot \beta / (k + c)`$. At fixed offset $`c`$, lowering $`\beta`$ reduces per-cell mean occupancy $`\lambda(k) \approx d \cdot \beta / (k + c)`$ while making longer skips more likely, keeping fewer early prefix cells overloaded at degree $`\ge 3`$ so degree-2 `PAIR3` peeling finishes within `624` cells (`13.77 B/diff`, or `13.14 B/diff` in `PAIR3_20B`) on `N = 1,000,000, d = 1,000` (`AMD Ryzen Threadripper 9980X`, AES `PAIR3`). Choosing $`\beta = 1.50`$ for `PAIR3` balances low wire overhead against reliable finite-$`d`$ peeling, while `SINGLETON` defaults to $`\beta = 1.62, c = 1.5`$ for 2-core peeling stability.
+Under an ideal independent power-law schedule with $`F(k) \approx (k + c)^\beta`$, the number of difference items landing in cell $`k`$ is well approximated for large $`d`$ by a Poisson distribution with mean $`\lambda(k) \approx d \cdot \beta / (k + c)`$. At fixed offset $`c`$, lowering $`\beta`$ reduces per-cell mean occupancy $`\lambda(k) \approx d \cdot \beta / (k + c)`$ while making longer skips more likely, keeping fewer early prefix cells overloaded at degree $`\ge 3`$ so degree-2 `PAIR3` peeling finishes within `624` cells (`13.77 B/diff`, or `13.14 B/diff` in `PAIR3_20B`) on `N = 1,000,000, d = 1,000` (`AMD Ryzen Threadripper 9980X`, AES `PAIR3`). Choosing $`\beta = 1.50`$ (`OCELOT_SCHED_AUTO`) for `PAIR3` balances low wire overhead against reliable finite-$`d`$ 3-core peeling, while `OCELOT_SCHED_BETA_120` ($`\beta = 1.20`$) and `OCELOT_SCHED_BETA_162` ($`\beta = 1.62, c = 1.5`$) remain explicitly selectable.
 
 ### Piecewise-Constant `Q24*Q15` `clz64` Jump Formula (`next_cell_q24`)
 

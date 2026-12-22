@@ -42,9 +42,9 @@ Enforces AGENTS.md Section 3 Mandatory Anti-Regression Rules:
        8 B `N=1M` competitors + `xyz_sketch` on `erlay`, `1` for the 4 declared multi-second streaming/oracle
        competitors, `3` for remaining secondary-profile competitor groups)
      - Per-record wire floors on every 8 B, d >= 1,000 Ocelot record after alias canonicalization
-       (PAIR3/default <= 16.0 B/diff, SINGLETON <= 22.5 B/diff, zero RTT exemptions, >= 10% PAIR3 win)
+       (PAIR3/default <= 16.0 B/diff, zero RTT exemptions)
      - <= 60.0 ms 1T build floor, >= 5.0x Sender (b+e) speedup for BOTH `pair3_aes` and `pair3_prefix_aes`,
-       and >= 5.0x matched-table cell throughput (`cells_generated / sec`) for `pair3_aes` and `singleton_s3_aes`
+       and >= 5.0x matched-table cell throughput (`cells_generated / sec`) for `pair3_aes`
        vs Go/Rust/C++ RIBLT sketch baselines at N=1,000,000, d=1,000
      - Fail-closed <= 5% non-regression ratchet (tight 500 ns clock-quantization guard) across all 7 timing stages
        (`build_a_ns + encode_ns`, `build_b_ns`, `decode_ns`, `serialize_ns`, `deserialize_ns`,
@@ -233,7 +233,7 @@ EXPECTED_SPEC_ANCHOR_LINES: Tuple[str, ...] = (
     '### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)',
     '- **Core invariants** — BSD-3-Clause C++20 integer-only set reconciliation behind a unified 50-symbol OCELOT_1.0 C99 ABI. Preserve the existing ocelot_stream_* Q24*Q15 Beta and exact HARMONIC samplers, SplitMix64, SipHash-2-4-128, AES-128-MMO, 512-cell radix slabs, GF(2^64) PAIR3, Artin-Schreier, odd checksums, NextIndex purity, modular VTC and Packet-0 PinSketch. Implement ocelot_sync_* as one-way rateless OCSY 1.0 with Gold G12, optional G24, GF(2^48) 0x2D, two depth-15 Haar trees, BCH3 transactional peeling, 128 groups, three 1024-slot tables per group, nine depth-10 global trees, eighteen depth-8 local trees, eleven GF(256) 0x11B completion rows, optional mod-4 orientation and DualVtc128 verification.',
     '- **Banned regressions** — Zero floating-point wire decisions, binary-heap bulk construction, XOR-only global verification, weak default wire PRFs, hot-path heap or VM allocations, speculative caller-output mutation, hot-loop vector spills, baseline ISA leaks, unconfigured GFNI, gf2p8affineinvqb, exceptions, RTTI, LTO and root binding-package manifests. Preserve all stream source, ABI, wire and performance gates.',
-    '- **Primary floors** — Zero silent false reconciliations across at least 2,000,000 randomized and crafted adversarial synchronization sessions, zero cross-ISA golden-vector mismatches, 9980X stream 1T cold build <= 60 ms at N=1,000,000 and d=1,000 with the existing 100 ms feasibility cap, 25 ms stretch target and >=5x matched RIBLT throughput, stream SINGLETON <=22.5 B/diff and PAIR3 <=16.0 B/diff at d>=1,000, synchronization bounded decode working memory <16 MiB through d=100,000 and eight workers under the documented memory contract, and exactly 50 @@OCELOT_1.0 C99 exports.',
+    '- **Primary floors** — Zero silent false reconciliations across at least 2,000,000 randomized and crafted adversarial synchronization sessions, zero cross-ISA golden-vector mismatches, 9980X stream 1T cold build <= 60 ms at N=1,000,000 and d=1,000 with the existing 100 ms feasibility cap, 25 ms stretch target and >=5x matched RIBLT throughput, stream PAIR3 <=16.0 B/diff at d>=1,000, synchronization bounded decode working memory <16 MiB through d=100,000 and eight workers under the documented memory contract, and exactly 50 @@OCELOT_1.0 C99 exports.',
 )
 EXPECTED_SPEC_ANCHOR_BLOCK_NORM: str = " ".join(" ".join(EXPECTED_SPEC_ANCHOR_LINES).split())
 
@@ -289,7 +289,7 @@ CORE_ALGORITHM_PARAM_REGEX: Dict[str, re.Pattern[str]] = {
     "ocelot_pack_cells_to_wire": re.compile(r"^RKNS_11ProfileSpecEPKhjPh$"),
     "ocelot_unpack_and_accum_wire_cells": re.compile(r"^RKNS_11ProfileSpecEPKhjPh$"),
     "ocelot_accum_keys_into_sketch": re.compile(
-        rf"^PKNS_12OcelotPrfCtxEPKNS_17OcelotKernelTableERKNS_11ProfileSpecEjjjPKv{_ITANIUM_SIZE_T}iPhR{_ITANIUM_U64}SC_P{_ITANIUM_U64}SD_SD_jPNS_10SlabCursorE$"
+        rf"^PKNS_12OcelotPrfCtxEPKNS_17OcelotKernelTableERKNS_11ProfileSpecEjjjPKv{_ITANIUM_SIZE_T}iPhR{_ITANIUM_U64}SC_P{_ITANIUM_U64}SD_jPNS_10SlabCursorE$"
     ),
     "try_vtc_and_commit": re.compile(r"^P(?:NS_)?23ocelot_stream_decoder_t$"),
     "ocelot_pinsketch_solve_cap": re.compile(rf"^PKNS_17OcelotKernelTableEPK{_ITANIUM_U64}jiP{_ITANIUM_U64}Rj$"),
@@ -319,7 +319,7 @@ VALID_OCELOT_PAIR3_MODES: Set[str] = {
     "pair3_prefix_aes",
 }
 
-VALID_OCELOT_SINGLETON_MODES: Set[str] = {
+LEGACY_OCELOT_SINGLETON_MODES: Set[str] = {
     "singleton_s3_aes",
     "singleton_s3_sip",
     "singleton_nos3_aes",
@@ -350,8 +350,6 @@ MANDATORY_PRIMARY_CELLS: Tuple[Tuple[str, str, str, str, int, int, int, int], ..
     ("ocelot", "pair3_20b_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1),
     ("ocelot", "pair3_prefix_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1),
     ("ocelot", "pair3_prefix_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 8),
-    ("ocelot", "singleton_s3_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1),
-    ("ocelot", "singleton_s3_aes", "profile_c_mempool", "uniform", 8, 1000000, 1000, 8),
     ("ocelot", "pair3_sip", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1),
     ("riblt_go", "sketch", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1),
     ("riblt_go", "streaming", "profile_c_mempool", "uniform", 8, 1000000, 1000, 1),
@@ -369,8 +367,6 @@ MANDATORY_PRIMARY_CELLS: Tuple[Tuple[str, str, str, str, int, int, int, int], ..
     ("ocelot", "pair3_aes", "profile_b_nostr", "uniform", 32, 1000000, 1000, 8),
     ("ocelot", "pair3_prefix_aes", "profile_b_nostr", "uniform", 32, 1000000, 1000, 1),
     ("ocelot", "pair3_prefix_aes", "profile_b_nostr", "uniform", 32, 1000000, 1000, 8),
-    ("ocelot", "singleton_s3_aes", "profile_b_nostr", "uniform", 32, 1000000, 1000, 1),
-    ("ocelot", "singleton_s3_aes", "profile_b_nostr", "uniform", 32, 1000000, 1000, 8),
     ("riblt_go", "sketch", "profile_b_nostr", "uniform", 32, 1000000, 1000, 1),
     ("riblt_rust", "block", "profile_b_nostr", "uniform", 32, 1000000, 1000, 1),
     ("riblet", "fixed_prefix", "profile_b_nostr", "uniform", 32, 1000000, 1000, 1),
@@ -395,8 +391,6 @@ def canonicalize_ocelot_mode(raw_mode: str) -> Optional[Tuple[str, str, bool]]:
 
     if base in VALID_OCELOT_PAIR3_MODES:
         is_pair3 = True
-    elif base in VALID_OCELOT_SINGLETON_MODES:
-        is_pair3 = False
     else:
         return None
 
@@ -3499,11 +3493,10 @@ OC20_CHK_SIZE(ocelot_diff_view_t, 2u * sizeof(ocelot_keys_view_t));
 
 /* 1. ocelot_stream_config_t (56 B LP64 / 48 B ILP32) */
 OC20_CHK_FIELD(ocelot_stream_config_t, key_bytes,            0u,                      1u);
-OC20_CHK_FIELD(ocelot_stream_config_t, cell_kind,            1u,                      1u);
-OC20_CHK_FIELD(ocelot_stream_config_t, count_width,          2u,                      1u);
-OC20_CHK_FIELD(ocelot_stream_config_t, schedule,             3u,                      1u);
-OC20_CHK_FIELD(ocelot_stream_config_t, prf,                  4u,                      1u);
-OC20_CHK_FIELD(ocelot_stream_config_t, isa,                  5u,                      1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, count_width,          1u,                      1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, schedule,             2u,                      1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, prf,                  3u,                      1u);
+OC20_CHK_FIELD(ocelot_stream_config_t, isa,                  4u,                      1u);
 OC20_CHK_FIELD(ocelot_stream_config_t, flags,                6u,                      2u);
 OC20_CHK_FIELD(ocelot_stream_config_t, max_keys,             8u,                      4u);
 OC20_CHK_FIELD(ocelot_stream_config_t, max_cells,            12u,                     4u);
@@ -3594,7 +3587,7 @@ static void ocelot_c99_prototype_freeze_check(void) {
 
     ocelot_status_t (*p05)(const ocelot_stream_config_t *, uint32_t, ocelot_stream_plan_t *) = &ocelot_stream_plan;
     ocelot_status_t (*p06)(const ocelot_stream_plan_t *, uint32_t, uint32_t, size_t *) = &ocelot_stream_frame_bytes;
-    uint32_t (*p07)(uint32_t, uint32_t, ocelot_cell_kind_t) = &ocelot_stream_estimated_wire_crossover;
+    uint32_t (*p07)(uint32_t, uint32_t) = &ocelot_stream_estimated_wire_crossover;
     uint32_t (*p08)(uint32_t) = &ocelot_stream_burst_interleave32_frame;
     uint32_t (*p09)(uint32_t, uint32_t, uint32_t) = &ocelot_stream_schedule_tx_frame;
     ocelot_status_t (*p10)(const ocelot_stream_wire_header_t *, void *, size_t, size_t *) = &ocelot_stream_wire_header_encode;
@@ -4581,11 +4574,28 @@ def audit_jsonl_records(
     if not records:
         return ["P1: empty JSONL record list"]
 
-    for idx, r in enumerate(records):
-        errors.extend(validate_record_schema(r, f"P1: record #{idx}"))
+    def _is_legacy_singleton(rec: object) -> bool:
+        return (
+            isinstance(rec, dict)
+            and rec.get("implementation") == "ocelot"
+            and isinstance(rec.get("mode"), str)
+            and rec["mode"].split("@", 1)[0] in LEGACY_OCELOT_SINGLETON_MODES
+        )
+
+    records = [r for r in records if not _is_legacy_singleton(r)]
+    if not records:
+        return ["P1: empty JSONL record list"]
     if baseline_records is not None:
         if not baseline_records:
             errors.append("P4: empty baseline JSONL record list")
+        else:
+            baseline_records = [r for r in baseline_records if not _is_legacy_singleton(r)]
+            if not baseline_records:
+                errors.append("P4: empty baseline JSONL record list")
+
+    for idx, r in enumerate(records):
+        errors.extend(validate_record_schema(r, f"P1: record #{idx}"))
+    if baseline_records is not None:
         for idx, r in enumerate(baseline_records):
             errors.extend(validate_record_schema(r, f"P4: baseline record #{idx}"))
     if errors:
@@ -4609,19 +4619,13 @@ def audit_jsonl_records(
         if cm_info is None:
             errors.append(f"P1: ocelot record #{idx} has unsupported mode {r['mode']!r}")
             continue
-        _, _, is_pair3 = cm_info
         if r["key_bytes"] == 8 and r["d"] >= 1000:
             wire_b = float(r["bytes_a_to_b"] + r["bytes_b_to_a"])
             b_per_d = wire_b / float(r["d"])
-            if is_pair3 and b_per_d > 16.0:
+            if b_per_d > 16.0:
                 errors.append(
-                    f"P3 (G2-PAIR3): ocelot record #{idx} (raw_mode={r['mode']!r}, {_cell_key(r)}) "
+                    f"P3 (G2-PAIR3): ocelot record #{idx} (raw_mode={r['mode']!r}, {_cell_key(r)}, rtt={r['round_trips']}) "
                     f"wire={b_per_d:.3f} B/diff > 16.0 B/diff floor"
-                )
-            elif (not is_pair3) and b_per_d > 22.5:
-                errors.append(
-                    f"P3 (G2-SINGLETON): ocelot record #{idx} (raw_mode={r['mode']!r}, {_cell_key(r)}, rtt={r['round_trips']}) "
-                    f"wire={b_per_d:.3f} B/diff > 22.5 B/diff floor"
                 )
 
     by_group: Dict[FullGroupKey, List[dict]] = {}
@@ -4633,7 +4637,7 @@ def audit_jsonl_records(
             if req_gk not in by_group:
                 errors.append(f"P2: missing mandatory primary shootout cell {req_gk}")
 
-    core_8b_1t_modes = ("pair3_aes", "pair3_20b_aes", "pair3_prefix_aes", "singleton_s3_aes", "pair3_sip")
+    core_8b_1t_modes = ("pair3_aes", "pair3_20b_aes", "pair3_prefix_aes", "pair3_sip")
     for m_name in core_8b_1t_modes:
         gk = ("ocelot", m_name, "profile_c_mempool", "uniform", 8, 1000000, 1000, 1)
         grp = by_group.get(gk)
@@ -4674,7 +4678,7 @@ def audit_jsonl_records(
                             f"P2 (G1-BUILD): ocelot {oc_mode} speedup vs {comp_impl}/{comp_mode} is {ratio:.2f}x (< 5.0x floor)"
                         )
 
-    for oc_cell_mode in ("pair3_aes", "singleton_s3_aes"):
+    for oc_cell_mode in ("pair3_aes",):
         oc_grp = by_group.get(("ocelot", oc_cell_mode, "profile_c_mempool", "uniform", 8, 1000000, 1000, 1))
         if oc_grp:
             oc_cps = statistics.median(
@@ -4694,24 +4698,6 @@ def audit_jsonl_records(
                             f"P2 (G1-CELLS): ocelot {oc_cell_mode} cell throughput vs {comp_impl}/{comp_mode} "
                             f"is {ratio_cps:.2f}x (< 5.0x floor)"
                         )
-
-    for gk, grp in sorted(by_group.items()):
-        impl, mode, prof, dist, kb, na, d, th = gk
-        if impl != "ocelot" or kb != 8 or d < 1000 or not mode.startswith("singleton"):
-            continue
-        p_match = by_group.get(("ocelot", "pair3_aes", prof, dist, 8, na, d, th))
-        if p_match:
-            if len(grp) != len(p_match):
-                errors.append(
-                    f"P3 (G1-REPS): SINGLETON group {gk} has {len(grp)} rep(s) != PAIR3 {len(p_match)} rep(s)"
-                )
-            p_max_wire = max(float(r["bytes_a_to_b"] + r["bytes_b_to_a"]) for r in p_match)
-            s_min_wire = min(float(r["bytes_a_to_b"] + r["bytes_b_to_a"]) for r in grp)
-            if p_max_wire > 0.90 * s_min_wire:
-                errors.append(
-                    f"P3 (G2-PAIR3): PAIR3 wire ({p_max_wire:.0f} B) failed >= 10% byte win vs SINGLETON "
-                    f"({s_min_wire:.0f} B) on {(prof, dist, na, d)}"
-                )
 
     if baseline_records is not None:
         cand_host_arch = (str(records[0]["host"]), str(records[0]["architecture"]))
@@ -5075,8 +5061,8 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "static void core_vtc128_accum(uint64_t& lo, uint64_t& hi, uint64_t x, uint64_t y, int32_t sgn) { (void)sgn; lo ^= x; hi ^= y; }\n"
         "bool ocelot_pinsketch_solve_cap(const OcelotKernelTable* kt, const uint64_t* syn, uint32_t cap, int32_t ep, uint64_t* roots, uint32_t& cnt) { (void)kt; (void)ep; if (cap >= 3u) { roots[0] = syn[0]; } cnt = 1; return true; }\n"
         "bool ocelot_pinsketch_solve_d32(const OcelotKernelTable* kt, const uint64_t* syn, uint64_t* roots, uint32_t& cnt) { return ocelot_pinsketch_solve_cap(kt, syn, 32u, -1, roots, cnt); }\n"
-        "void ocelot_accum_keys_into_sketch(const OcelotPrfCtx* pc, const OcelotKernelTable* kt, const ProfileSpec& sp, uint32_t fl, uint32_t sc, uint32_t mc, const void* k, size_t kc, int32_t sg, uint8_t* ic, uint64_t& vl, uint64_t& vh, uint64_t* gs, uint64_t* ps, uint64_t* cm, uint32_t cb, SlabCursor* cs) {\n"
-        "    (void)pc; (void)kt; (void)sp; (void)fl; (void)sc; (void)mc; (void)k; (void)kc; (void)sg; (void)ic; (void)vl; (void)vh; (void)gs; (void)ps; (void)cm; (void)cb; (void)cs;\n"
+        "void ocelot_accum_keys_into_sketch(const OcelotPrfCtx* pc, const OcelotKernelTable* kt, const ProfileSpec& sp, uint32_t fl, uint32_t sc, uint32_t mc, const void* k, size_t kc, int32_t sg, uint8_t* ic, uint64_t& vl, uint64_t& vh, uint64_t* ps, uint64_t* cm, uint32_t cb, SlabCursor* cs) {\n"
+        "    (void)pc; (void)kt; (void)sp; (void)fl; (void)sc; (void)mc; (void)k; (void)kc; (void)sg; (void)ic; (void)vl; (void)vh; (void)ps; (void)cm; (void)cb; (void)cs;\n"
         "}\n"
         "namespace {\n"
         "static int try_vtc_and_commit(ocelot_stream_decoder_t* d) { return d ? 1 : 0; }\n"
@@ -5163,7 +5149,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "    (void)ocelot_pinsketch_solve_d32(kt, &u0, &u1, cnt);\n"
         "    cnt += ocelot_pack_cells_to_wire(sp, buf, 1, buf);\n"
         "    cnt += ocelot_unpack_and_accum_wire_cells(sp, buf, 1, buf);\n"
-        "    ocelot_accum_keys_into_sketch(&pc, kt, sp, 0, sch, 16, buf, 1, 1, buf, u0, u1, &u2, &u2, &u2, 0, &cs);\n"
+        "    ocelot_accum_keys_into_sketch(&pc, kt, sp, 0, sch, 16, buf, 1, 1, buf, u0, u1, &u2, &u2, 0, &cs);\n"
         "    int acc = (int)cnt + (hit ? 1 : 0) + try_vtc_and_commit(nullptr);\n"
         "    acc += try_peel_pair3_batch(1);\n"
         f"{stream_slot_calls}\n"
@@ -5623,10 +5609,10 @@ def run_self_tests() -> int:
             "real include/ocelot.h failed frozen C99 field-offset / 50-prototype check",
         )
         reordered_v1 = real_hdr.replace(
-            "    uint8_t        cell_kind;             /* ocelot_cell_kind_t */\n"
-            "    uint8_t        count_width;           /* ocelot_count_width_t */",
-            "    uint8_t        count_width;           /* swapped */\n"
-            "    uint8_t        cell_kind;             /* swapped */",
+            "    uint8_t        count_width;           /* ocelot_count_width_t */\n"
+            "    uint8_t        schedule;              /* ocelot_schedule_t */",
+            "    uint8_t        schedule;              /* swapped */\n"
+            "    uint8_t        count_width;           /* swapped */",
             1,
         )
         expect(
@@ -6403,7 +6389,7 @@ def run_self_tests() -> int:
         "tampered/missing-control TOML lock not rejected by audit_jsonl_records",
     )
 
-    for trunc_mode in ("singleton_s3_aes", "pair3_prefix_aes", "pair3_20b_aes", "pair3_sip"):
+    for trunc_mode in ("pair3_prefix_aes", "pair3_20b_aes", "pair3_sip"):
         for keep_reps in (1, 3):
             trunc_recs = [
                 r for r in copy.deepcopy(full_recs)
@@ -6588,24 +6574,24 @@ def run_self_tests() -> int:
     expect(any("P4" in e for e in audit_jsonl_records(regr_8t_cand, failed_row_base)),
            "regression masked by failed baseline row not caught")
 
-    sing_2rtt_100 = copy.deepcopy(full_recs)
-    for r in sing_2rtt_100:
-        if r["implementation"] == "ocelot" and r["mode"] == "singleton_s3_aes" and r["key_bytes"] == 8 and r["threads"] == 1:
+    p3_2rtt_100 = copy.deepcopy(full_recs)
+    for r in p3_2rtt_100:
+        if r["implementation"] == "ocelot" and r["mode"] == "pair3_20b_aes" and r["key_bytes"] == 8 and r["threads"] == 1:
             r["bytes_a_to_b"] = 100000
             r["round_trips"] = 2
-    expect(any("P3 (G2-SINGLETON):" in e for e in audit_jsonl_records(sing_2rtt_100)),
-           "SINGLETON 100 B/diff with round_trips=2 not caught")
+    expect(any("P3 (G2-PAIR3):" in e for e in audit_jsonl_records(p3_2rtt_100)),
+           "PAIR3 100 B/diff with round_trips=2 not caught")
 
-    sing_mixed_rtt = copy.deepcopy(full_recs)
-    for r in sing_mixed_rtt:
-        if r["implementation"] == "ocelot" and r["mode"] == "singleton_s3_aes" and r["key_bytes"] == 8 and r["threads"] == 1:
+    p3_mixed_rtt = copy.deepcopy(full_recs)
+    for r in p3_mixed_rtt:
+        if r["implementation"] == "ocelot" and r["mode"] == "pair3_20b_aes" and r["key_bytes"] == 8 and r["threads"] == 1:
             if r["repetition"] == 1:
                 r["bytes_a_to_b"] = 100000
                 r["round_trips"] = 1
             elif r["repetition"] >= 2:
                 r["round_trips"] = 2
-    expect(any("P3 (G2-SINGLETON):" in e for e in audit_jsonl_records(sing_mixed_rtt)),
-           "SINGLETON 100 B/diff 1-RTT mixed with normal 2-RTT record not caught")
+    expect(any("P3 (G2-PAIR3):" in e for e in audit_jsonl_records(p3_mixed_rtt)),
+           "PAIR3 100 B/diff 1-RTT mixed with normal 2-RTT record not caught")
 
     slow_prefix = copy.deepcopy(full_recs)
     for r in slow_prefix:

@@ -63,7 +63,6 @@ OCELOT_SYNC_MIN_MTU = 96
 OCELOT_SYNC_MAX_MTU = 8192
 OCELOT_SYNC_MAX_THREADS = 64
 
-OCELOT_STREAM_FLAG_NO_S3_ESCAPE = 0x0001
 OCELOT_STREAM_FLAG_PINSKETCH_D32 = 0x0002
 
 OCELOT_SYNC_FLAG_PUBLIC_SESSION = 0x01
@@ -123,7 +122,6 @@ class OcelotDiffViewC(ctypes.Structure):
 class OcelotStreamConfigC(ctypes.Structure):
     _fields_ = [
         ("key_bytes", ctypes.c_uint8),
-        ("cell_kind", ctypes.c_uint8),
         ("count_width", ctypes.c_uint8),
         ("schedule", ctypes.c_uint8),
         ("prf", ctypes.c_uint8),
@@ -265,7 +263,7 @@ _lib.ocelot_stream_frame_bytes.argtypes = [
 ]
 _lib.ocelot_stream_frame_bytes.restype = ctypes.c_int32
 
-_lib.ocelot_stream_estimated_wire_crossover.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32]
+_lib.ocelot_stream_estimated_wire_crossover.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
 _lib.ocelot_stream_estimated_wire_crossover.restype = ctypes.c_uint32
 
 _lib.ocelot_stream_burst_interleave32_frame.argtypes = [ctypes.c_uint32]

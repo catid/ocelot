@@ -98,9 +98,7 @@ __attribute__((always_inline)) static inline void accum_cell_fast(
     uint32_t signed_cnt) noexcept {
     uint8_t* __restrict cell = io_cells + static_cast<size_t>(idx) * Stride;
     uint64_t* __restrict wptr = reinterpret_cast<uint64_t*>(cell);
-    if constexpr (NumXorWords == 1u) {
-        wptr[0] ^= xor_words[0];
-    } else if constexpr (NumXorWords == 2u) {
+    if constexpr (NumXorWords == 2u) {
         wptr[0] ^= xor_words[0];
         wptr[1] ^= xor_words[1];
     } else if constexpr (NumXorWords == 4u) {
@@ -428,7 +426,6 @@ void ocelot_accum_keys_into_sketch(
     uint8_t* io_cells,
     uint64_t& io_vtc_lo,
     uint64_t& io_vtc_hi,
-    uint64_t io_global_s3[4],
     uint64_t io_pinsketch_odd[32],
     uint64_t io_commit[4],
     uint32_t commitment_bytes,
@@ -439,9 +436,7 @@ void ocelot_accum_keys_into_sketch(
     const uint32_t kb = prf_ctx->key_bytes;
     const uint32_t stride = spec.ram_cell_stride;
     const uint32_t num_val_words = 1u + spec.upper_limbs;
-    const uint32_t num_xor_words = spec.is_pair3 ? (2u * num_val_words) : num_val_words;
-    const bool need_cube = spec.is_pair3 || ((flags & ocelot::kStreamWireFlagS3Escape) != 0u);
-    const bool want_global_s3 = (!spec.is_pair3) && ((flags & ocelot::kStreamWireFlagS3Escape) != 0u);
+    const uint32_t num_xor_words = 2u * num_val_words;
     const bool want_pinsketch = ((flags & ocelot::kStreamWireFlagPinsketchD32) != 0u);
     const uint32_t signed_cnt = (sign >= 0) ? 1u : UINT32_C(0xFFFFFFFF);
     const uint32_t slab0_end = (max_cells < kL1SlabCells) ? max_cells : kL1SlabCells;
@@ -462,14 +457,11 @@ void ocelot_accum_keys_into_sketch(
             sched_id,
             max_cells,
             stride,
-            spec.is_pair3 ? 1u : 0u,
             spec.upper_limbs,
-            want_global_s3 ? 1u : 0u,
             want_pinsketch ? 1u : 0u,
             io_cells,
             &io_vtc_lo,
             &io_vtc_hi,
-            io_global_s3,
             io_pinsketch_odd);
         return;
     }
@@ -489,24 +481,15 @@ void ocelot_accum_keys_into_sketch(
         kt->prf_eval_batch(
             prf_ctx, cptr, chunk, prng_lo, prng_hi, tag32, wx0, &io_vtc_lo, &io_vtc_hi, sign);
 
-        if (need_cube) {
-            kt->gf64_cube_batch(
-                wx0, spec.is_pair3 ? wx0_cube : nullptr, want_global_s3 ? &io_global_s3[0] : nullptr, chunk);
-        }
+        kt->gf64_cube_batch(wx0, wx0_cube, chunk);
         if (want_pinsketch && io_pinsketch_odd) {
             kt->gf64_pinsketch_accum_d32(wx0, chunk, io_pinsketch_odd);
         }
 
         if (spec.upper_limbs == 0u) {
-            if (spec.is_pair3) {
-                for (size_t i = 0; i < chunk; ++i) {
-                    item_words[i][0] = wx0[i];
-                    item_words[i][1] = wx0_cube[i];
-                }
-            } else {
-                for (size_t i = 0; i < chunk; ++i) {
-                    item_words[i][0] = wx0[i];
-                }
+            for (size_t i = 0; i < chunk; ++i) {
+                item_words[i][0] = wx0[i];
+                item_words[i][1] = wx0_cube[i];
             }
         } else {
             uint64_t upper_val[3][64];
@@ -515,34 +498,22 @@ void ocelot_accum_keys_into_sketch(
                 for (size_t i = 0; i < chunk; ++i) {
                     upper_val[l][i] = core_load_le64(cptr + i * kb + 8u * (1u + l));
                 }
-                if (spec.is_pair3 || want_global_s3) {
-                    kt->gf64_mul_batch(wx0, upper_val[l], upper_mom[l], chunk);
-                    if (want_global_s3) {
-                        uint64_t acc_m = io_global_s3[1u + l];
-                        for (size_t i = 0; i < chunk; ++i) acc_m ^= upper_mom[l][i];
-                        io_global_s3[1u + l] = acc_m;
-                    }
-                }
+                kt->gf64_mul_batch(wx0, upper_val[l], upper_mom[l], chunk);
             }
             for (size_t i = 0; i < chunk; ++i) {
                 item_words[i][0] = wx0[i];
                 for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
                     item_words[i][1u + l] = upper_val[l][i];
                 }
-                if (spec.is_pair3) {
-                    item_words[i][num_val_words] = wx0_cube[i];
-                    for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
-                        item_words[i][num_val_words + 1u + l] = upper_mom[l][i];
-                    }
+                item_words[i][num_val_words] = wx0_cube[i];
+                for (uint32_t l = 0; l < spec.upper_limbs; ++l) {
+                    item_words[i][num_val_words + 1u + l] = upper_mom[l][i];
                 }
             }
         }
 
         if (num_xor_words == 2u && stride == 32u) {
             dispatch_sched_chunk<2u, 32u>(
-                sched_id, kt, chunk, max_cells, slab0_end, sign, signed_cnt, prng_lo, prng_hi, tag32, item_words, io_cells, cursor_scratch64);
-        } else if (num_xor_words == 1u && stride == 16u) {
-            dispatch_sched_chunk<1u, 16u>(
                 sched_id, kt, chunk, max_cells, slab0_end, sign, signed_cnt, prng_lo, prng_hi, tag32, item_words, io_cells, cursor_scratch64);
         } else if (num_xor_words == 4u && stride == 48u) {
             dispatch_sched_chunk<4u, 48u>(
@@ -594,7 +565,6 @@ static bool layout_encoder_arena(
 static void zero_encoder_sketch(ocelot_stream_encoder_t* enc) noexcept {
     enc->vtc_lo = 0ULL;
     enc->vtc_hi = 0ULL;
-    memset(enc->global_s3, 0, sizeof(enc->global_s3));
     memset(enc->pinsketch_odd, 0, sizeof(enc->pinsketch_odd));
     memset(enc->commit_acc, 0, sizeof(enc->commit_acc));
     memset(enc->cells, 0, static_cast<size_t>(enc->cfg.max_cells) * enc->spec.ram_cell_stride);
@@ -645,7 +615,6 @@ static void mt_ingest_worker_cb(void* raw_ctx, uint32_t tid, uint32_t tcount) no
                 enc->cells,
                 enc->vtc_lo,
                 enc->vtc_hi,
-                enc->global_s3,
                 enc->pinsketch_odd,
                 enc->commit_acc,
                 enc->cfg.commitment_bytes,
@@ -661,7 +630,6 @@ static void mt_ingest_worker_cb(void* raw_ctx, uint32_t tid, uint32_t tcount) no
         }
         w.vtc_lo = 0ULL;
         w.vtc_hi = 0ULL;
-        memset(w.global_s3, 0, sizeof(w.global_s3));
         memset(w.pinsketch_odd, 0, sizeof(w.pinsketch_odd));
         memset(w.commit_acc, 0, sizeof(w.commit_acc));
         memset(w.cells, 0, static_cast<size_t>(enc->cfg.max_cells) * enc->spec.ram_cell_stride);
@@ -679,7 +647,6 @@ static void mt_ingest_worker_cb(void* raw_ctx, uint32_t tid, uint32_t tcount) no
                 w.cells,
                 w.vtc_lo,
                 w.vtc_hi,
-                w.global_s3,
                 w.pinsketch_odd,
                 w.commit_acc,
                 enc->cfg.commitment_bytes,
@@ -792,7 +759,6 @@ static ocelot_status_t stream_encoder_ingest_serial(
         encoder->cells,
         encoder->vtc_lo,
         encoder->vtc_hi,
-        encoder->global_s3,
         encoder->pinsketch_odd,
         encoder->commit_acc,
         encoder->cfg.commitment_bytes,
@@ -1038,7 +1004,6 @@ ocelot_status_t ocelot_stream_encoder_reset(
             encoder->cells,
             encoder->vtc_lo,
             encoder->vtc_hi,
-            encoder->global_s3,
             encoder->pinsketch_odd,
             encoder->commit_acc,
             encoder->cfg.commitment_bytes,
@@ -1153,7 +1118,6 @@ ocelot_status_t ocelot_stream_encoder_ingest_batch(
                 encoder->cells,
                 encoder->vtc_lo,
                 encoder->vtc_hi,
-                encoder->global_s3,
                 encoder->pinsketch_odd,
                 encoder->commit_acc,
                 encoder->cfg.commitment_bytes,
@@ -1171,7 +1135,6 @@ ocelot_status_t ocelot_stream_encoder_ingest_batch(
         encoder->kt->cells_combine_homomorphic(
             encoder->cells, ws.cells, encoder->cfg.max_cells, encoder->spec.ram_cell_stride, +1);
         ocelot::core_vtc128_accum(encoder->vtc_lo, encoder->vtc_hi, ws.vtc_lo, ws.vtc_hi, +1);
-        for (uint32_t s = 0; s < 4u; ++s) encoder->global_s3[s] ^= ws.global_s3[s];
         for (uint32_t p = 0; p < 32u; ++p) encoder->pinsketch_odd[p] ^= ws.pinsketch_odd[p];
         if (encoder->cfg.commitment_bytes == 32u) {
             ocelot::core_vtc128_accum(
@@ -1206,7 +1169,6 @@ ocelot_status_t ocelot_stream_encoder_add_key(ocelot_stream_encoder_t *encoder, 
         encoder->cells,
         encoder->vtc_lo,
         encoder->vtc_hi,
-        encoder->global_s3,
         encoder->pinsketch_odd,
         encoder->commit_acc,
         encoder->cfg.commitment_bytes,
@@ -1237,7 +1199,6 @@ ocelot_status_t ocelot_stream_encoder_remove_key(ocelot_stream_encoder_t *encode
         encoder->cells,
         encoder->vtc_lo,
         encoder->vtc_hi,
-        encoder->global_s3,
         encoder->pinsketch_odd,
         encoder->commit_acc,
         encoder->cfg.commitment_bytes,
@@ -1279,7 +1240,6 @@ ocelot_status_t ocelot_stream_encoder_merge_partial(ocelot_stream_encoder_t *dst
     dst->kt->cells_combine_homomorphic(
         dst->cells, src->cells, dst->cfg.max_cells, dst->spec.ram_cell_stride, +1);
     ocelot::core_vtc128_accum(dst->vtc_lo, dst->vtc_hi, src->vtc_lo, src->vtc_hi, +1);
-    for (uint32_t s = 0; s < 4u; ++s) dst->global_s3[s] ^= src->global_s3[s];
     for (uint32_t p = 0; p < 32u; ++p) dst->pinsketch_odd[p] ^= src->pinsketch_odd[p];
     if (dst->cfg.commitment_bytes == 32u) {
         ocelot::core_vtc128_accum(
@@ -1320,17 +1280,12 @@ ocelot_status_t ocelot_stream_encoder_emit_cells(
     if (cell_start > 0u && cell_count > 65535u) {
         return OCELOT_INVALID_SIZE;
     }
-    const uint32_t s3_bytes = (cell_start == 0u)
-                                  ? ocelot::get_s3_trailer_bytes(encoder->spec, encoder->cfg.flags)
-                                  : 0u;
     const size_t hdr_bytes = (cell_start == 0u)
                                  ? OCELOT_STREAM_WIRE_HEADER_BYTES
                                  : OCELOT_STREAM_WIRE_CONT_HEADER_BYTES;
     const uint64_t trailer_bytes =
-        (cell_start == 0u)
-            ? ((((encoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u)
-                    ? static_cast<uint64_t>(OCELOT_STREAM_PINSKETCH_BYTES)
-                    : 0ULL) + static_cast<uint64_t>(s3_bytes))
+        (cell_start == 0u && (encoder->cfg.flags & ocelot::kStreamWireFlagPinsketchD32) != 0u)
+            ? static_cast<uint64_t>(OCELOT_STREAM_PINSKETCH_BYTES)
             : 0ULL;
     const uint64_t total_u64 =
         static_cast<uint64_t>(hdr_bytes) + trailer_bytes +
@@ -1366,11 +1321,6 @@ ocelot_status_t ocelot_stream_encoder_emit_cells(
             }
             pos += OCELOT_STREAM_PINSKETCH_BYTES;
         }
-        const uint32_t s3_words = s3_bytes / 8u;
-        for (uint32_t w = 0; w < s3_words; ++w) {
-            ocelot::core_store_le64(out + pos + w * 8u, encoder->global_s3[w]);
-        }
-        pos += s3_bytes;
     } else {
         ocelot::core_store_le32(out + 0, OCELOT_STREAM_WIRE_MAGIC_CONT);
         out[4] = wire_prof;

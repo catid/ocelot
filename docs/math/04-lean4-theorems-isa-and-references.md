@@ -75,8 +75,8 @@ Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rt
 All multibyte wire integers are **little-endian**:
 
 1. **Streaming Anchor (`OCL1`, `0x314C434F`, `48 B` header) & Continuation (`OCLC`, `0x434C434F`, `20 B` header):**
-   - **Anchor (`ocelot_stream_wire_header_t`, `48 B`):** `0..3` `magic` (`"OCL1"`), `4` `version_major=1`, `5` `version_minor=0`, `6` `profile`, `7` `flags`, `8..11` `cell_start` (`0`), `12..15` `cell_count`, `16..31` `session_id[16]`, `32..47` `vtc_sum128[16]`, followed by optional `256 B` `PinSketch` (`OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32`), optional `global_s3` (`0/8/16/32 B`), and `cell_count * wb` packed cells (`0` trailing bytes).
-   - **Continuation (`ocelot_stream_wire_cont_header_t`, `20 B`, `include/ocelot.h:290–298`):**
+   - **Anchor (`ocelot_stream_wire_header_t`, `48 B`):** `0..3` `magic` (`"OCL1"`), `4` `version_major=1`, `5` `version_minor=0`, `6` `profile`, `7` `flags`, `8..11` `cell_start` (`0`), `12..15` `cell_count`, `16..31` `session_id[16]`, `32..47` `vtc_sum128[16]`, followed by optional `256 B` `PinSketch` (`OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32`) and `cell_count * wb` packed `PAIR3` cells (`0` trailing bytes).
+   - **Continuation (`ocelot_stream_wire_cont_header_t`, `20 B`, `include/ocelot.h:293–300`):**
 
 | Offset | Bytes | Field | Wire Meaning |
 | ---: | ---: | :--- | :--- |

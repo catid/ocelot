@@ -1146,8 +1146,7 @@ OCELOT_NOINLINE void neon_v80_gf64_mul_batch(
 }
 
 OCELOT_NOINLINE void neon_v80_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_global_s3, size_t count) noexcept {
-    uint64_t acc_s3 = io_global_s3 ? *io_global_s3 : 0ULL;
+    const uint64_t* x, uint64_t* out_x3, size_t count) noexcept {
     size_t i = 0;
     alignas(16) uint8_t planes_raw[192];
     uint8_t* xt  = opaque_ptr(planes_raw + 0);
@@ -1170,27 +1169,17 @@ OCELOT_NOINLINE void neon_v80_gf64_cube_batch(
             gf64_sqr_tbl_2x(vx0, sq_tbl, vlut), gf64_sqr_tbl_2x(vx1, sq_tbl, vlut),
             gf64_sqr_tbl_2x(vx2, sq_tbl, vlut), gf64_sqr_tbl_2x(vx3, sq_tbl, vlut), x2t);
         gf64_mul_8_buf_planes(xt, x2t, rt);
-        if (out_x3) {
-            uint8x16_t o0, o1, o2, o3;
-            transpose_buf64_to_4q(rt, o0, o1, o2, o3);
-            vst1q_u64(out_x3 + i + 0u, vreinterpretq_u64_u8(o0));
-            vst1q_u64(out_x3 + i + 2u, vreinterpretq_u64_u8(o1));
-            vst1q_u64(out_x3 + i + 4u, vreinterpretq_u64_u8(o2));
-            vst1q_u64(out_x3 + i + 6u, vreinterpretq_u64_u8(o3));
-            const uint64x2_t xr = vreinterpretq_u64_u8(
-                neon_xor128(neon_xor128(o0, o1), neon_xor128(o2, o3)));
-            acc_s3 ^= vgetq_lane_u64(xr, 0) ^ vgetq_lane_u64(xr, 1);
-        } else {
-            acc_s3 ^= xor_reduce_buf64_planes(rt);
-        }
+        uint8x16_t o0, o1, o2, o3;
+        transpose_buf64_to_4q(rt, o0, o1, o2, o3);
+        vst1q_u64(out_x3 + i + 0u, vreinterpretq_u64_u8(o0));
+        vst1q_u64(out_x3 + i + 2u, vreinterpretq_u64_u8(o1));
+        vst1q_u64(out_x3 + i + 4u, vreinterpretq_u64_u8(o2));
+        vst1q_u64(out_x3 + i + 6u, vreinterpretq_u64_u8(o3));
     }
     for (; i < count; ++i) {
         const uint64_t xi = x[i];
-        const uint64_t x3 = gf64_mul_1x_scalar(gf64_mul_1x_scalar(xi, xi), xi);
-        if (out_x3) out_x3[i] = x3;
-        acc_s3 ^= x3;
+        out_x3[i] = gf64_mul_1x_scalar(gf64_mul_1x_scalar(xi, xi), xi);
     }
-    if (io_global_s3) *io_global_s3 = acc_s3;
 }
 
 struct ArtinByteSliceTable {
@@ -1373,12 +1362,10 @@ OCELOT_NOINLINE void neon_v80_cells_combine_homomorphic(
     const uint8_t* src = static_cast<const uint8_t*>(src_cells);
     if (sign >= 0) {
         if (cell_stride_bytes == 32u) { combine_cells_fast_neon<32u, true>(dst, src, cell_count); return; }
-        if (cell_stride_bytes == 16u) { combine_cells_fast_neon<16u, true>(dst, src, cell_count); return; }
         if (cell_stride_bytes == 48u) { combine_cells_fast_neon<48u, true>(dst, src, cell_count); return; }
         if (cell_stride_bytes == 80u) { combine_cells_fast_neon<80u, true>(dst, src, cell_count); return; }
     } else {
         if (cell_stride_bytes == 32u) { combine_cells_fast_neon<32u, false>(dst, src, cell_count); return; }
-        if (cell_stride_bytes == 16u) { combine_cells_fast_neon<16u, false>(dst, src, cell_count); return; }
         if (cell_stride_bytes == 48u) { combine_cells_fast_neon<48u, false>(dst, src, cell_count); return; }
         if (cell_stride_bytes == 80u) { combine_cells_fast_neon<80u, false>(dst, src, cell_count); return; }
     }
@@ -1416,8 +1403,8 @@ static inline void tu_prf_eval_batch(
     neon_v80_prf_eval_batch(ctx, keys, count, lo, hi, tag, wx, vtc_lo, vtc_hi, vtc_sign);
 }
 static inline void tu_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_s3, size_t n) noexcept {
-    neon_v80_gf64_cube_batch(x, out_x3, io_s3, n);
+    const uint64_t* x, uint64_t* out_x3, size_t n) noexcept {
+    neon_v80_gf64_cube_batch(x, out_x3, n);
 }
 static inline void tu_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept {

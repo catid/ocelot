@@ -115,7 +115,6 @@ int main(void) {
   uint8_t *frame = NULL;
   ocelot_stream_config_t cfg = {
       .key_bytes = 8u,
-      .cell_kind = OCELOT_CELL_PAIR3,
       .flags = OCELOT_STREAM_FLAG_PINSKETCH_D32,
       .max_keys = 256u,
       .max_cells = 128u,

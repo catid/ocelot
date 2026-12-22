@@ -42,9 +42,6 @@ This report documents the set-reconciliation measurements supporting [`README.md
 | **`ocelot_stream` `PAIR3_21B`** (SipHash) | Streaming (unknown $`d`$) | `1T` | `5` | `14,632 B` (`14.63`) | 1 | 20.37 | 20.32 | 0.24 (`243.9 µs`) | 20.61 | 40.93 |
 | **`ocelot_stream` `PAIR3` Prefix** (AES)\* | Fixed prefix (oracle $`d`$) | `1T` | `5` | `15,840 B` (`15.84`) | 1 | 15.58 | 14.77 | 0.20 (`195.3 µs`) | 15.78 | 30.56 |
 | **`ocelot_stream` `PAIR3` Prefix** (AES, `8T`)\* | Fixed prefix (oracle $`d`$) | `8T` | `5` | `15,840 B` (`15.84`) | 1 | 2.04 | 16.19 | 0.21 (`209.1 µs`) | 2.25 | 18.45 |
-| **`ocelot_stream` `SINGLETON_13B+S3`** (AES) | Streaming (unknown $`d`$) | `1T` | `5` | `19,196 B` (`19.20`) | 1 | 18.52 | 18.42 | 0.19 (`188.2 µs`) | 18.71 | 37.15 |
-| **`ocelot_stream` `SINGLETON_13B+S3`** (AES, `8T`) | Streaming (unknown $`d`$) | `8T` | `5` | `19,196 B` (`19.20`) | 1 | 2.52 | 20.00 | 0.20 (`199.6 µs`) | 2.72 | 22.73 |
-| **`ocelot_stream` `SINGLETON_13B+S3`** (SipHash) | Streaming (unknown $`d`$) | `1T` | `5` | `18,968 B` (`18.97`) | 1 | 21.92 | 21.87 | 0.20 (`196.7 µs`) | 22.11 | 43.99 |
 | `minisketch / oracle`\* | Fixed `BCH` (oracle $`d`$) | `1T` | `1` | `8,000 B` (`8.00`) | 1 | 4586.54 | 4585.97 | 138.15 (`138145.1 µs`) | 4724.68 | 9310.77 |
 | `bulksketch / bucket16_oracle`\* | Bucket `BCH` (oracle $`d`$) | `1T` | `5` | `12,218 B` (`12.22`) | 1 | 22.98 | 22.99 | 1.86 (`1855.1 µs`) | 24.85 | 48.01 |
 | `fixed_iblt / oracle_135`\* | Fixed `IBLT` (oracle $`d`$) | `1T` | `5` | `27,000 B` (`27.00`) | 1 | 14.63 | 14.59 | 0.05 (`47.1 µs`) | 14.67 | 29.27 |
@@ -75,8 +72,6 @@ This report documents the set-reconciliation measurements supporting [`README.md
 | **`ocelot_stream` `KEY256_PAIR3`** (SipHash) | Streaming (unknown $`d`$) | `1T` | `5` | `46,120 B` (`46.12`) | 1 | 40.35 | 40.24 | 0.35 (`351.6 µs`) | 40.70 | 80.96 |
 | **`ocelot_stream` `KEY256_PAIR3` Prefix** (AES)\* | Fixed prefix (oracle $`d`$) | `1T` | `5` | `51,936 B` (`51.94`) | 1 | 27.89 | 27.84 | 0.29 (`286.5 µs`) | 28.17 | 56.03 |
 | **`ocelot_stream` `KEY256_PAIR3` Prefix** (AES, `8T`)\* | Fixed prefix (oracle $`d`$) | `8T` | `5` | `51,936 B` (`51.94`) | 1 | 3.75 | 29.94 | 0.30 (`304.4 µs`) | 4.05 | 34.00 |
-| **`ocelot_stream` `KEY256_40B+S3`** (AES) | Streaming (unknown $`d`$) | `1T` | `5` | `58,148 B` (`58.15`) | 1 | 29.53 | 29.72 | 0.27 (`266.3 µs`) | 29.79 | 59.57 |
-| **`ocelot_stream` `KEY256_40B+S3`** (AES, `8T`) | Streaming (unknown $`d`$) | `8T` | `5` | `58,148 B` (`58.15`) | 1 | 4.07 | 32.26 | 0.28 (`283.8 µs`) | 4.36 | 36.64 |
 | `fixed_iblt / oracle_135`\* | Fixed `IBLT` (oracle $`d`$) | `1T` | `3` | `59,400 B` (`59.40`) | 1 | 16.96 | 16.97 | 0.08 (`77.3 µs`) | 17.04 | 34.01 |
 | `riblt_go / sketch`\* | Fixed sketch (oracle $`d`$) | `1T` | `3` | `87,168 B` (`87.17`) | 1 | 298.66 | 299.43 | 0.68 (`678.0 µs`) | 299.34 | 598.80 |
 | `riblt_rust / block`\* | Fixed block (oracle $`d`$) | `1T` | `3` | `87,168 B` (`87.17`) | 1 | 502.06 | 53.33 | 330.12 (`330121.1 µs`) | 832.97 | 886.31 |
@@ -223,7 +218,6 @@ Measured through the `ocelot_sync_*` subset of the unified `50`-symbol `OCELOT_1
 | **Nostr** `uniform` (`32 B, 100K, d=1K`) | `negentropy / btree_mem` | `1T` | `3` | `785,981 B` (`785.98`) | 2 | 24.17 | 6.53 | 30.70 | 50.35 |
 | **Mempool Churn** (`8 B, 250K, d=2K`) | `ocelot / pair3_aes` | `1T` | `5` | `27,448 B` (`13.72`) | 1 | 4.27 | 0.48 | 4.75 | 9.01 |
 | **Mempool Churn** (`8 B, 250K, d=2K`) | `ocelot / pair3_aes` | `8T` | `5` | `27,448 B` (`13.72`) | 1 | 0.59 | 0.52 | 1.11 | 5.72 |
-| **Mempool Churn** (`8 B, 250K, d=2K`) | `ocelot / singleton_s3_aes` | `1T` | `5` | `37,672 B` (`18.84`) | 2 | 10.03 | 0.47 | 10.50 | 20.49 |
 | **Mempool Churn** (`8 B, 250K, d=2K`) | `riblt_go / sketch`\* | `1T` | `3` | `86,784 B` (`43.39`) | 1 | 41.94 | 1.24 | 43.19 | 84.08 |
 | **Mempool Churn** (`8 B, 250K, d=2K`) | `self_sizing / self_sizing` | `1T` | `3` | `133,456 B` (`66.73`) | 2 | 9.46 | 0.13 | 9.59 | 19.29 |
 | **CRDT Bursts** (`32 B, 100K, d=500`) | `ocelot / pair3_aes` | `1T` | `5` | `21,392 B` (`42.78`) | 1 | 2.88 | 0.15 | 3.03 | 5.91 |
@@ -231,7 +225,7 @@ Measured through the `ocelot_sync_*` subset of the unified `50`-symbol `OCELOT_1
 | **CRDT Bursts** (`32 B, 100K, d=500`) | `riblt_rust_stream / streaming` | `1T` | `3` | `32,264 B` (`64.53`) | 1 | 89.88 | 86.95 | 176.98 | 179.84 |
 
 > [!NOTE]
-> **Mempool Churn & Continuation Streaming:** On `N = 250,000, d = 2,000` (`profile_c_mempool`, `churn`), `ocelot_stream` `PAIR3_21B` sustains `113.9 ns/insert` (`187.2 ns/insert` on `riblt_go/sketch`) and reconciles in `1 RTT` at **`13.72 B/diff`** (`27,448 B`, `0.48 ms` decode). When `SINGLETON_13B+S3`'s initial `2,048`-cell prefix is below the 2-core peeling threshold for $`d = 2{,}000`$, Ocelot streams continuation cells over the same `session_id` without discarding Frame 0, finishing in `2 RTT` at **`18.84 B/diff`** (`37,672 B`, `0.47 ms` decode).
+> **Mempool Churn & Continuation Streaming:** On `N = 250,000, d = 2,000` (`profile_c_mempool`, `churn`), `ocelot_stream` `PAIR3_21B` sustains `113.9 ns/insert` (`187.2 ns/insert` on `riblt_go/sketch`) and reconciles in `1 RTT` at **`13.72 B/diff`** (`27,448 B`, `0.48 ms` decode). Whenever an initial coded-cell prefix is below the 3-core peeling threshold for a larger unexpected $`d`$, Ocelot streams `20 B`-header continuation frames (`"OCLC"`) over the same `session_id` without discarding Frame 0.
 
 ---
 

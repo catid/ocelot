@@ -445,15 +445,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const uint8_t raw_flags = br.u8();
 
     if ((mode & 0x0Fu) == 0x0Fu) {
-        cfg.cell_kind   = br.u8();
         cfg.count_width = br.u8();
     } else {
         const uint8_t idx = mode & 7u;
-        cfg.cell_kind   = (idx == 3u || idx == 4u || idx == 5u || idx == 6u) ? OCELOT_CELL_SINGLETON : OCELOT_CELL_PAIR3;
-        cfg.count_width = (idx == 1u) ? OCELOT_COUNT_PACKED8_TAG24 : ((idx == 2u || idx == 4u) ? OCELOT_COUNT_ALIGNED32 : OCELOT_COUNT_PACKED8);
-        if (idx == 5u || idx == 7u) cfg.key_bytes = 16u;
-        else if (idx == 6u || (mode & 0x0Fu) == 0x0Eu) cfg.key_bytes = 32u;
-        else cfg.key_bytes = ((raw_flags & 0x40u) != 0u) ? 4u : 8u;
+        if (idx == 5u || idx == 7u) {
+            cfg.key_bytes = 16u;
+            cfg.count_width = OCELOT_COUNT_PACKED8;
+        } else if (idx == 6u || (mode & 0x0Fu) == 0x0Eu) {
+            cfg.key_bytes = 32u;
+            cfg.count_width = OCELOT_COUNT_PACKED8;
+        } else {
+            cfg.key_bytes = ((raw_flags & 0x40u) != 0u) ? 4u : 8u;
+            cfg.count_width = (idx == 1u) ? OCELOT_COUNT_PACKED8_TAG24 : ((idx == 2u || idx == 4u) ? OCELOT_COUNT_ALIGNED32 : OCELOT_COUNT_PACKED8);
+        }
     }
     if ((mode & 0x20u) != 0u) {
         cfg.key_bytes = static_cast<uint8_t>(br.u8() % 40u);
@@ -463,7 +467,6 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         cfg.schedule = static_cast<uint8_t>((raw_flags >> 3u) & 7u);
     } else {
         uint16_t fl = 0u;
-        if ((raw_flags & 1u) == 0u && cfg.cell_kind == OCELOT_CELL_SINGLETON) fl |= OCELOT_STREAM_FLAG_NO_S3_ESCAPE;
         if ((raw_flags & 2u) != 0u && cfg.key_bytes <= 8u) fl |= OCELOT_STREAM_FLAG_PINSKETCH_D32;
         cfg.flags    = fl;
         cfg.prf      = (raw_flags & 4u) ? OCELOT_PRF_AES128_MMO : OCELOT_PRF_SIPHASH24;
@@ -474,7 +477,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     cfg.max_keys  = (mode & 0x40u) ? 0u : static_cast<uint32_t>(deep_v1 ? 160u : (br.u8() % 64u));
     cfg.max_cells = static_cast<uint32_t>(deep_v1 ? (192u + (br.u8() % 128u)) : ((br.u8() % 96u) + 16u));
     cfg.max_diff  = static_cast<uint32_t>(deep_v1 ? (48u + (br.u8() % 48u)) : ((br.u8() % 24u) + 1u));
-    (void)ocelot_stream_estimated_wire_crossover(cfg.max_keys, cfg.key_bytes, static_cast<ocelot_cell_kind_t>(cfg.cell_kind));
+    (void)ocelot_stream_estimated_wire_crossover(cfg.max_keys, cfg.key_bytes);
 
     const uint8_t ext_sel = br.u8();
     uint8_t exporter[32]{}, commitment[32]{};

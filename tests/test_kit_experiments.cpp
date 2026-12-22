@@ -97,16 +97,13 @@ static void kit_set_profile(ocelot_stream_config_t& c, ocelot::ocelot_stream_pro
     using namespace ocelot;
     switch (p) {
         case OCELOT_STREAM_PROFILE_PAIR3_21B:
-            c.cell_kind = OCELOT_CELL_PAIR3; c.count_width = OCELOT_COUNT_PACKED8; break;
+            c.count_width = OCELOT_COUNT_PACKED8; break;
         case OCELOT_STREAM_PROFILE_PAIR3_20B:
-            c.cell_kind = OCELOT_CELL_PAIR3; c.count_width = OCELOT_COUNT_PACKED8_TAG24; break;
+            c.count_width = OCELOT_COUNT_PACKED8_TAG24; break;
         case OCELOT_STREAM_PROFILE_PAIR3_24B:
-            c.cell_kind = OCELOT_CELL_PAIR3; c.count_width = OCELOT_COUNT_ALIGNED32; break;
-        case OCELOT_STREAM_PROFILE_SINGLETON_16B:
-            c.cell_kind = OCELOT_CELL_SINGLETON; c.count_width = OCELOT_COUNT_ALIGNED32;
-            c.flags |= OCELOT_STREAM_FLAG_NO_S3_ESCAPE; break;
+            c.count_width = OCELOT_COUNT_ALIGNED32; break;
         default:
-            c.cell_kind = OCELOT_CELL_PAIR3; c.count_width = OCELOT_COUNT_PACKED8; break;
+            c.count_width = OCELOT_COUNT_PACKED8; break;
     }
 }
 
@@ -141,11 +138,6 @@ static ocelot_status_t kit_dec_mt_ws(const ocelot_stream_config_t* c, uint32_t n
 static ocelot_status_t kit_frame_bound(ocelot::ocelot_stream_profile_t p, uint32_t flags, uint32_t start, uint32_t cnt, size_t* out) {
     uint32_t wf = ocelot::kStreamWireFlagPrfAes128Mmo;
     if ((flags & OCELOT_STREAM_FLAG_PINSKETCH_D32) != 0u) wf |= ocelot::kStreamWireFlagPinsketchD32;
-    ocelot::ProfileSpec sp{};
-    if (ocelot::get_profile_spec_raw(static_cast<uint32_t>(p), sp) && !sp.is_pair3 &&
-        (flags & OCELOT_STREAM_FLAG_NO_S3_ESCAPE) == 0u) {
-        wf |= ocelot::kStreamWireFlagS3Escape;
-    }
     return ocelot::stream_frame_bytes_internal(static_cast<uint32_t>(p), wf, start, cnt, out);
 }
 
@@ -226,7 +218,7 @@ static uint64_t next_u64(uint64_t& s) {
 
 static void test_decoder_layout_and_interleave_anchor() {
 #if INTPTR_MAX == INT64_MAX
-    CHECK(sizeof(ocelot_stream_decoder_t) == 1728u && (sizeof(ocelot_stream_decoder_t) % 64u) == 0u);
+    CHECK(sizeof(ocelot_stream_decoder_t) == 1664u && (sizeof(ocelot_stream_decoder_t) % 64u) == 0u);
 #endif
     CHECK(ocelot_stream_burst_interleave32_frame(0u) == 0u);
     CHECK(ocelot_stream_burst_interleave32_frame(1u) == 1u);
@@ -503,7 +495,6 @@ static void test_mt_receiver_guard_and_large_parallel_directional() {
         const size_t cell_bytes = static_cast<size_t>(cfg.max_cells) * dec_ref->spec.ram_cell_stride;
         CHECK(dec_mt->diff_vtc_lo == dec_ref->diff_vtc_lo && dec_mt->diff_vtc_hi == dec_ref->diff_vtc_hi);
         CHECK(std::memcmp(dec_mt->local_commit, dec_ref->local_commit, sizeof(dec_ref->local_commit)) == 0);
-        CHECK(std::memcmp(dec_mt->diff_s3, dec_ref->diff_s3, sizeof(dec_ref->diff_s3)) == 0);
         CHECK(std::memcmp(dec_mt->diff_pinsketch_odd, dec_ref->diff_pinsketch_odd, sizeof(dec_ref->diff_pinsketch_odd)) == 0);
         CHECK(std::memcmp(dec_mt->diff_cells, dec_ref->diff_cells, cell_bytes) == 0);
 
@@ -1427,7 +1418,7 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
         {
             ocelot_stream_config_t bcfg{};
             bcfg.prf = OCELOT_PRF_AES128_MMO;
-            kit_set_profile(bcfg, ocelot::OCELOT_STREAM_PROFILE_SINGLETON_16B);
+            kit_set_profile(bcfg, ocelot::OCELOT_STREAM_PROFILE_PAIR3_24B);
             bcfg.flags |= OCELOT_STREAM_FLAG_PINSKETCH_D32;
             bcfg.key_bytes = 8u;
             bcfg.max_keys = 64u;
@@ -1437,8 +1428,8 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
             size_t bews = 0u, bdws = 0u, bfb8 = 0u, bfb24 = 0u;
             CHECK(kit_enc_ws(&bcfg, &bews) == OCELOT_OK);
             CHECK(kit_dec_ws(&bcfg, &bdws) == OCELOT_OK);
-            CHECK(kit_frame_bound(ocelot::OCELOT_STREAM_PROFILE_SINGLETON_16B, bcfg.flags, 0u, 8u, &bfb8) == OCELOT_OK);
-            CHECK(kit_frame_bound(ocelot::OCELOT_STREAM_PROFILE_SINGLETON_16B, bcfg.flags, 0u, 24u, &bfb24) == OCELOT_OK);
+            CHECK(kit_frame_bound(ocelot::OCELOT_STREAM_PROFILE_PAIR3_24B, bcfg.flags, 0u, 8u, &bfb8) == OCELOT_OK);
+            CHECK(kit_frame_bound(ocelot::OCELOT_STREAM_PROFILE_PAIR3_24B, bcfg.flags, 0u, 24u, &bfb24) == OCELOT_OK);
             AlignedBuf bea1(bews), bea2(bews), bda(bdws);
             ocelot_stream_encoder_t* benc1 = nullptr;
             ocelot_stream_encoder_t* benc2 = nullptr;
@@ -1468,17 +1459,17 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
             };
 
             const uint32_t targets4[4] = {17u, 19u, 21u, 23u};
-            std::vector<uint64_t> k_pin(4u), s_extra(4u);
+            std::vector<uint64_t> k_pin(8u), s_extra(4u);
             std::vector<uint32_t> tmp_hits;
             uint64_t cand_cursor = 0xCC00000000ULL;
             for (uint32_t ti = 0u; ti < 4u; ++ti) {
                 uint32_t found_cnt = 0u;
-                while (found_cnt < 2u) {
+                while (found_cnt < 3u) {
                     const uint64_t ck = cand_cursor++;
                     cell_hits_in_1_23(ck, tmp_hits);
                     if (tmp_hits.size() == 1u && tmp_hits[0] == targets4[ti]) {
-                        if (found_cnt == 0u) k_pin[ti] = ck;
-                        else                 s_extra[ti] = ck;
+                        if (found_cnt < 2u) k_pin[ti * 2u + found_cnt] = ck;
+                        else                s_extra[ti] = ck;
                         ++found_cnt;
                     }
                 }
@@ -1487,7 +1478,7 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
             std::vector<uint8_t> f0_pin(bfb8), f1_combined(bfb8);
             size_t l0_pin = 0u, l1_comb = 0u;
             CHECK(ocelot_stream_encoder_reset(benc1, &bcfg, nullptr, 0) == OCELOT_OK);
-            CHECK(ocelot_stream_encoder_ingest_batch(benc1, k_pin.data(), 4u) == OCELOT_OK);
+            CHECK(ocelot_stream_encoder_ingest_batch(benc1, k_pin.data(), 8u) == OCELOT_OK);
             CHECK(ocelot_stream_encoder_emit_cells(benc1, 0u, 8u, f0_pin.data(), f0_pin.size(), &l0_pin) == OCELOT_OK);
 
             std::vector<uint64_t> tail_all = k_pin;
@@ -1510,7 +1501,7 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
                 for (ocelot_stream_decoder_t* dx : {dec_fin, dec_inf}) {
                     CHECK(ocelot_stream_decoder_ingest_frame(dx, f0_pin.data(),      l0_pin)  == OCELOT_OK);
                     CHECK(ocelot_stream_decoder_ingest_frame(dx, f1_combined.data(), l1_comb) == OCELOT_OK);
-                    CHECK(dx->rx_cell_count == 16u && dx->q_head == dx->q_tail);
+                    CHECK(dx->rx_cell_count == 16u && dx->q_head == dx->q_tail && dx->pq_head == dx->pq_tail);
                 }
 
                 const ocelot_status_t st_inf = kit_poll_stream(dec_inf, UINT32_MAX, 0u);
@@ -1518,16 +1509,16 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
                 CHECK(st_inf != OCELOT_MORE_WORK);
                 CHECK(st_inf == OCELOT_OK || st_inf == OCELOT_NEED_MORE);
                 CHECK(dec_inf->q_head == dec_inf->q_tail && dec_inf->pq_head == dec_inf->pq_tail && dec_inf->recovery_phase == 0u);
-                CHECK(dec_inf->peeled_set.num_keys == 8u);
+                CHECK(dec_inf->peeled_set.num_keys == 12u);
 
-                /* Step 1 (`pop_budget == 1`): 4 PinSketch keys inserted (0 queue pops) + AT MOST 1 residual queue pop (`q_head` advances by 1)! */
+                /* Step 1 (`pop_budget == 1`): 8 PinSketch keys inserted (0 queue pops) + AT MOST 1 residual queue pop (`q_head` advances by 1)! */
                 const uint32_t q_mask = dec_fin->q_cap - 1u;
                 const uint32_t pre_qh1 = dec_fin->q_head;
                 const ocelot_status_t st_step1 = kit_poll_stream(dec_fin, 1u, 0u);
                 const uint32_t qh_adv1 = (dec_fin->q_head - pre_qh1) & q_mask;
                 CHECK(st_step1 == OCELOT_MORE_WORK);
                 CHECK(qh_adv1 == 1u);
-                CHECK(dec_fin->peeled_set.num_keys == 5u && dec_fin->q_head != dec_fin->q_tail);
+                CHECK(dec_fin->peeled_set.num_keys == 9u && dec_fin->q_head != dec_fin->q_tail);
 
                 /* Inject a stale (already-zeroed cell 1) entry at the tail of `peel_queue` so budget-1 stepping
                  * also directly verifies `q_head` modular advance `<= 1` across stale entries (0 new keys, 1 pop)! */
@@ -1536,8 +1527,8 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
                 dec_fin->q_tail = (dec_fin->q_tail + 1u) & q_mask;
 
                 /* Subsequent `pop_budget == 1` steps advance modular `q_head` by AT MOST 1 per call (including stale entries),
-                 * hitting intermediate `num_keys == 6` and `7` under `OCELOT_MORE_WORK` and converging to quiescent `st_inf`! */
-                bool saw_nk6 = false, saw_nk7 = false, saw_stale_pop = false;
+                 * hitting intermediate `num_keys == 10` and `11` under `OCELOT_MORE_WORK` and converging to quiescent `st_inf`! */
+                bool saw_nk10 = false, saw_nk11 = false, saw_stale_pop = false;
                 ocelot_status_t st_cur = st_step1;
                 for (uint32_t guard = 0u; guard < 16u && st_cur == OCELOT_MORE_WORK; ++guard) {
                     const uint32_t prev_nk = dec_fin->peeled_set.num_keys;
@@ -1549,15 +1540,15 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
                     if (had_queued) CHECK(qh_adv == 1u);
                     CHECK(dec_fin->peeled_set.num_keys >= prev_nk && dec_fin->peeled_set.num_keys <= prev_nk + 1u);
                     if (qh_adv == 1u && dec_fin->peeled_set.num_keys == prev_nk) saw_stale_pop = true;
-                    if (st_cur == OCELOT_MORE_WORK && dec_fin->peeled_set.num_keys == 6u) saw_nk6 = true;
-                    if (st_cur == OCELOT_MORE_WORK && dec_fin->peeled_set.num_keys == 7u) saw_nk7 = true;
+                    if (st_cur == OCELOT_MORE_WORK && dec_fin->peeled_set.num_keys == 10u) saw_nk10 = true;
+                    if (st_cur == OCELOT_MORE_WORK && dec_fin->peeled_set.num_keys == 11u) saw_nk11 = true;
                 }
-                CHECK(saw_nk6 && saw_nk7 && saw_stale_pop);
+                CHECK(saw_nk10 && saw_nk11 && saw_stale_pop);
                 CHECK(st_cur == st_inf);
                 CHECK(dec_fin->q_head == dec_fin->q_tail && dec_fin->pq_head == dec_fin->pq_tail);
-                CHECK(dec_fin->peeled_set.num_keys == 8u);
+                CHECK(dec_fin->peeled_set.num_keys == 12u);
                 CHECK(dec_fin->diff_vtc_lo == dec_inf->diff_vtc_lo && dec_fin->diff_vtc_hi == dec_inf->diff_vtc_hi);
-                for (uint32_t ki = 0u; ki < 8u; ++ki) {
+                for (uint32_t ki = 0u; ki < 12u; ++ki) {
                     const uint8_t* kp = dec_inf->peeled_set.key_store + static_cast<size_t>(ki) * 8u;
                     CHECK(dec_fin->peeled_set.contains(kp));
                 }
@@ -1796,7 +1787,6 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
 static void test_duplicate_datagrams_and_cont_tag64() {
     ocelot_stream_config_t cfg{};
     cfg.key_bytes  = 8u;
-    cfg.cell_kind  = OCELOT_CELL_PAIR3;
     cfg.prf        = OCELOT_PRF_AES128_MMO;
     cfg.max_keys   = 64u;
     cfg.max_cells  = 64u;
@@ -1858,7 +1848,6 @@ static void test_r2_pinsketch_invalidation_and_s3_cache() {
     {
         ocelot_stream_config_t cfg{};
         cfg.key_bytes = 8u;
-        cfg.cell_kind = static_cast<uint8_t>(OCELOT_CELL_PAIR3);
         cfg.flags     = OCELOT_STREAM_FLAG_PINSKETCH_D32;
         cfg.max_keys       = 64u;
         cfg.max_cells      = 64u;
@@ -1900,7 +1889,6 @@ static void test_r2_pinsketch_invalidation_and_s3_cache() {
     {
         ocelot_stream_config_t cfg{};
         cfg.key_bytes = 8u;
-        cfg.cell_kind = static_cast<uint8_t>(OCELOT_CELL_PAIR3);
         cfg.flags     = 0u;
         cfg.max_keys  = 64u;
         cfg.max_cells = 64u;
@@ -1939,7 +1927,6 @@ static void test_r2_pinsketch_invalidation_and_s3_cache() {
     {
         ocelot_stream_config_t cfg{};
         cfg.key_bytes = 4u;
-        cfg.cell_kind = static_cast<uint8_t>(OCELOT_CELL_PAIR3);
         cfg.prf       = OCELOT_PRF_AES128_MMO;
         cfg.flags     = OCELOT_STREAM_FLAG_PINSKETCH_D32;
         cfg.max_keys  = 128u;
@@ -2125,6 +2112,6 @@ int main() {
     test_peel_gate_128bit_and_newton_pinsketch_parity();
     test_r5_peel_gate_newton_and_mt_boundaries();
     test_r2_pinsketch_invalidation_and_s3_cache();
-    std::printf("PASS: test_kit_experiments (1728B layout, interleave32/anchor, <131072 1T-guard + >=131072 MT directional oracle, 128b peel gate, PS24/{0,1} Newton, P1-8/P2-6 & GF48x18b mul)\n");
+    std::printf("PASS: test_kit_experiments (1664B layout, interleave32/anchor, <131072 1T-guard + >=131072 MT directional oracle, 128b peel gate, PS24/{0,1} Newton, P1-8/P2-6 & GF48x18b mul)\n");
     return 0;
 }

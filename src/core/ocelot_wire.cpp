@@ -1,5 +1,5 @@
 /*
- * Ocelot Wire Cell Serialization & Frame Packing Across All 9 Coded-Cell Profiles
+ * Ocelot Wire Cell Serialization & Frame Packing Across All 5 PAIR3 Coded-Cell Profiles
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
@@ -23,12 +23,9 @@ static inline uint32_t unpack_le24(const uint8_t* p) noexcept {
 }
 
 /*
- * RAM cell layout invariant (`spec.ram_cell_stride` in {16, 32, 48, 80}):
- *   - SINGLETON_13B / 16B (`stride = 16`): [0:wx0] [8:tag32] [12:cnt32]
+ * RAM cell layout invariant (`spec.ram_cell_stride` in {32, 48, 80}):
  *   - PAIR3_21B / 20B / 24B (`stride = 32`): [0:wx0] [8:s3] [16:pad0] [24:tag32] [28:cnt32]
- *   - KEY128_24B (`stride = 32`): [0:wx0] [8:x1] [16:pad0] [24:tag32] [28:cnt32]
  *   - KEY128_PAIR3 (`stride = 48`): [0:wx0] [8:x1] [16:s3] [24:m1] [32:pad0] [40:tag32] [44:cnt32]
- *   - KEY256_40B (`stride = 48`): [0:wx0] [8:x1] [16:x2] [24:x3] [32:pad0] [40:tag32] [44:cnt32]
  *   - KEY256_PAIR3 (`stride = 80`): [0..56: wx0,x1,x2,x3,s3,m1,m2,m3] [64:pad0] [72:tag32] [76:cnt32]
  */
 namespace {
@@ -118,18 +115,14 @@ void ocelot_pack_cells_to_wire(
         case 21u: pack_cells_fast<2u, 32u, 21u, kWireTailTag32Cnt8>(src_ram_cells, cell_count, dst_wire); return;
         case 20u: pack_cells_fast<2u, 32u, 20u, kWireTailTag24Cnt8>(src_ram_cells, cell_count, dst_wire); return;
         case 24u: pack_cells_fast<2u, 32u, 24u, kWireTailTag32Cnt32>(src_ram_cells, cell_count, dst_wire); return;
-        case 13u: pack_cells_fast<1u, 16u, 13u, kWireTailTag32Cnt8>(src_ram_cells, cell_count, dst_wire); return;
-        case 16u: pack_cells_fast<1u, 16u, 16u, kWireTailTag32Cnt32>(src_ram_cells, cell_count, dst_wire); return;
         case 37u: pack_cells_fast<4u, 48u, 37u, kWireTailTag32Cnt8>(src_ram_cells, cell_count, dst_wire); return;
-        case 40u: pack_cells_fast<4u, 48u, 40u, kWireTailTag32Cnt32>(src_ram_cells, cell_count, dst_wire); return;
         case 69u: pack_cells_fast<8u, 80u, 69u, kWireTailTag32Cnt8>(src_ram_cells, cell_count, dst_wire); return;
         default: break;
     }
     const uint32_t stride = spec.ram_cell_stride;
     const uint32_t wb = spec.wire_cell_bytes;
     const uint32_t xor_words = (wb >= 69u) ? 8u :
-                               (wb >= 37u) ? 4u :
-                               (wb >= 20u) ? 2u : 1u;
+                               (wb >= 37u) ? 4u : 2u;
     const uint32_t xor_bytes = xor_words * 8u;
 
     for (uint32_t i = 0; i < cell_count; ++i) {
@@ -169,18 +162,14 @@ void ocelot_unpack_and_accum_wire_cells(
         case 21u: unpack_cells_fast<2u, 32u, 21u, kWireTailTag32Cnt8>(src_wire, cell_count, io_ram_cells); return;
         case 20u: unpack_cells_fast<2u, 32u, 20u, kWireTailTag24Cnt8>(src_wire, cell_count, io_ram_cells); return;
         case 24u: unpack_cells_fast<2u, 32u, 24u, kWireTailTag32Cnt32>(src_wire, cell_count, io_ram_cells); return;
-        case 13u: unpack_cells_fast<1u, 16u, 13u, kWireTailTag32Cnt8>(src_wire, cell_count, io_ram_cells); return;
-        case 16u: unpack_cells_fast<1u, 16u, 16u, kWireTailTag32Cnt32>(src_wire, cell_count, io_ram_cells); return;
         case 37u: unpack_cells_fast<4u, 48u, 37u, kWireTailTag32Cnt8>(src_wire, cell_count, io_ram_cells); return;
-        case 40u: unpack_cells_fast<4u, 48u, 40u, kWireTailTag32Cnt32>(src_wire, cell_count, io_ram_cells); return;
         case 69u: unpack_cells_fast<8u, 80u, 69u, kWireTailTag32Cnt8>(src_wire, cell_count, io_ram_cells); return;
         default: break;
     }
     const uint32_t stride = spec.ram_cell_stride;
     const uint32_t wb = spec.wire_cell_bytes;
     const uint32_t xor_words = (wb >= 69u) ? 8u :
-                               (wb >= 37u) ? 4u :
-                               (wb >= 20u) ? 2u : 1u;
+                               (wb >= 37u) ? 4u : 2u;
     const uint32_t xor_bytes = xor_words * 8u;
 
     for (uint32_t i = 0; i < cell_count; ++i) {

@@ -167,17 +167,13 @@ enum FuzzStreamProfile : uint32_t {
     OCELOT_STREAM_PROFILE_PAIR3_21B = 0,
     OCELOT_STREAM_PROFILE_PAIR3_20B = 1,
     OCELOT_STREAM_PROFILE_PAIR3_24B = 2,
-    OCELOT_STREAM_PROFILE_SINGLETON_13B = 3,
-    OCELOT_STREAM_PROFILE_SINGLETON_16B = 4,
-    OCELOT_STREAM_PROFILE_KEY128_24B = 5,
-    OCELOT_STREAM_PROFILE_KEY128_PAIR3 = 6,
-    OCELOT_STREAM_PROFILE_KEY256_40B = 7,
-    OCELOT_STREAM_PROFILE_KEY256_PAIR3 = 8,
+    OCELOT_STREAM_PROFILE_KEY128_PAIR3 = 3,
+    OCELOT_STREAM_PROFILE_KEY256_PAIR3 = 4,
 };
 using ocelot_stream_profile_t = FuzzStreamProfile;
 
 static constexpr uint32_t kFuzzFlagPrfAes = 1u << 16;
-static constexpr uint32_t kFuzzFlagS3Esc  = 1u << 17;
+static constexpr uint32_t kFuzzFlagS3Esc  = 0u;
 static constexpr uint32_t kFuzzFlagPin32  = 1u << 18;
 static constexpr uint32_t kFuzzSchedMask  = 3u << 20;
 
@@ -190,25 +186,12 @@ static inline void fuzz_setup_stream_cfg(
         case OCELOT_STREAM_PROFILE_PAIR3_21B:
         case OCELOT_STREAM_PROFILE_KEY128_PAIR3:
         case OCELOT_STREAM_PROFILE_KEY256_PAIR3:
-            c.cell_kind = OCELOT_CELL_PAIR3;
             c.count_width = OCELOT_COUNT_PACKED8;
             break;
         case OCELOT_STREAM_PROFILE_PAIR3_20B:
-            c.cell_kind = OCELOT_CELL_PAIR3;
             c.count_width = OCELOT_COUNT_PACKED8_TAG24;
             break;
         case OCELOT_STREAM_PROFILE_PAIR3_24B:
-            c.cell_kind = OCELOT_CELL_PAIR3;
-            c.count_width = OCELOT_COUNT_ALIGNED32;
-            break;
-        case OCELOT_STREAM_PROFILE_SINGLETON_13B:
-            c.cell_kind = OCELOT_CELL_SINGLETON;
-            c.count_width = OCELOT_COUNT_PACKED8;
-            break;
-        case OCELOT_STREAM_PROFILE_SINGLETON_16B:
-        case OCELOT_STREAM_PROFILE_KEY128_24B:
-        case OCELOT_STREAM_PROFILE_KEY256_40B:
-            c.cell_kind = OCELOT_CELL_SINGLETON;
             c.count_width = OCELOT_COUNT_ALIGNED32;
             break;
     }
@@ -217,9 +200,6 @@ static inline void fuzz_setup_stream_cfg(
     uint16_t pub_f = 0u;
     if ((fmask & (kFuzzFlagPin32 | OCELOT_STREAM_FLAG_PINSKETCH_D32)) != 0u) {
         pub_f |= OCELOT_STREAM_FLAG_PINSKETCH_D32;
-    }
-    if (c.cell_kind == OCELOT_CELL_SINGLETON && (fmask & kFuzzFlagS3Esc) == 0u) {
-        pub_f |= OCELOT_STREAM_FLAG_NO_S3_ESCAPE;
     }
     c.flags = pub_f;
 }
@@ -305,22 +285,17 @@ struct ProfileCombo {
     bool             allow_pkt0;
 };
 
-static constexpr ProfileCombo kCombos[14] = {
+static constexpr ProfileCombo kCombos[8] = {
     {OCELOT_STREAM_PROFILE_PAIR3_21B,     4u,  true},
     {OCELOT_STREAM_PROFILE_PAIR3_21B,     8u,  true},
     {OCELOT_STREAM_PROFILE_PAIR3_20B,     4u,  true},
     {OCELOT_STREAM_PROFILE_PAIR3_20B,     8u,  true},
     {OCELOT_STREAM_PROFILE_PAIR3_24B,     4u,  true},
     {OCELOT_STREAM_PROFILE_PAIR3_24B,     8u,  true},
-    {OCELOT_STREAM_PROFILE_SINGLETON_13B, 4u,  true},
-    {OCELOT_STREAM_PROFILE_SINGLETON_13B, 8u,  true},
-    {OCELOT_STREAM_PROFILE_SINGLETON_16B, 4u,  true},
-    {OCELOT_STREAM_PROFILE_SINGLETON_16B, 8u,  true},
-    {OCELOT_STREAM_PROFILE_KEY128_24B,    16u, false},
     {OCELOT_STREAM_PROFILE_KEY128_PAIR3,  16u, false},
-    {OCELOT_STREAM_PROFILE_KEY256_40B,    32u, false},
     {OCELOT_STREAM_PROFILE_KEY256_PAIR3,  32u, false},
 };
+static constexpr uint32_t kNumCombos = 8u;
 
 static constexpr uint32_t kSchedules[4] = {
     static_cast<uint32_t>(OCELOT_SCHED_AUTO) << 20,
@@ -474,7 +449,7 @@ static void run_worker(
      * PART 1: 500,000 Randomized Unknown-d Under-Provisioned & Streaming Trials
      * ====================================================================== */
     for (uint32_t t = 0; t < rand_trials; ++t) {
-        const ProfileCombo& pc = kCombos[t % 14u];
+        const ProfileCombo& pc = kCombos[t % kNumCombos];
         const uint32_t kb = pc.key_bytes;
         const ocelot_isa_t enc_isa = live_isas[t % n_isas];
         const ocelot_isa_t dec_isa = live_isas[(t + 3u) % n_isas]; /* Cross-ISA encode vs decode! */
@@ -577,7 +552,7 @@ static void run_worker(
      * PART 2A: 200,000 Crafted yangl1996/riblt#3 F_2-Kernel & Forged Cell Collisions
      * ====================================================================== */
     for (uint32_t t = 0; t < f2_kernel_trials; ++t) {
-        const ProfileCombo& pc = kCombos[t % 14u];
+        const ProfileCombo& pc = kCombos[t % kNumCombos];
         const uint32_t kb = pc.key_bytes;
         const ocelot_isa_t isa = live_isas[t % n_isas];
         const uint64_t sid = rng.next_u64();
@@ -669,7 +644,7 @@ static void run_worker(
 
         if (sub < 4u) {
             /* 40%: key == 0 (`0x00..00`) in A\B or B\A across all 14 profile/width combos & PinSketch */
-            const ProfileCombo& pc = kCombos[t % 14u];
+            const ProfileCombo& pc = kCombos[t % kNumCombos];
             const uint32_t kb = pc.key_bytes;
             const uint32_t d = 1u + (t % 6u);
             const bool zero_in_rem = ((t & 1u) == 0u);
@@ -783,14 +758,14 @@ static void run_worker(
                 ++st.rejected_safe;
             }
         } else {
-            /* 20%: `PAIR3_20B` / `SINGLETON_13B` `cnt8` mod-256 wrap-around (|A\B| = 256 or 257!) */
+            /* 20%: `PAIR3_20B` / `PAIR3_21B` `cnt8` mod-256 wrap-around (|A\B| = 256 or 257!) */
             const uint32_t n_rem = 256u + (t & 1u); /* cell[0].cnt8 wraps to 0 or 1 mod 256! */
             for (uint32_t i = 0; i < n_rem; ++i) {
                 write_distinct_key(expRem.data() + i * 8u, 8u, b0, b1, b2, b3, i, false, false);
                 std::memcpy(keysA.data() + i * 8u, expRem.data() + i * 8u, 8u);
             }
             ocelot_stream_config_t cfg{};
-            fuzz_setup_stream_cfg(cfg, (t & 2u) ? OCELOT_STREAM_PROFILE_PAIR3_20B : OCELOT_STREAM_PROFILE_SINGLETON_13B, (kFuzzFlagPrfAes));
+            fuzz_setup_stream_cfg(cfg, (t & 2u) ? OCELOT_STREAM_PROFILE_PAIR3_20B : OCELOT_STREAM_PROFILE_PAIR3_21B, (kFuzzFlagPrfAes));
             cfg.isa = live_isas[t % n_isas];
             cfg.key_bytes    = 8u;
             cfg.max_keys     = 280u;
@@ -844,7 +819,7 @@ static void run_worker(
             }
 
             ocelot_stream_config_t cfg{};
-            fuzz_setup_stream_cfg(cfg, (t & 4u) ? OCELOT_STREAM_PROFILE_PAIR3_21B : OCELOT_STREAM_PROFILE_SINGLETON_13B, (OCELOT_STREAM_FLAG_PINSKETCH_D32 | kFuzzFlagS3Esc | kFuzzFlagPrfAes));
+            fuzz_setup_stream_cfg(cfg, (t & 4u) ? OCELOT_STREAM_PROFILE_PAIR3_21B : OCELOT_STREAM_PROFILE_PAIR3_20B, (OCELOT_STREAM_FLAG_PINSKETCH_D32 | kFuzzFlagPrfAes));
             cfg.isa = live_isas[t % n_isas];
             cfg.key_bytes    = kb;
             cfg.max_keys     = 80u;
@@ -868,7 +843,7 @@ static void run_worker(
             }
             ++st.total_trials;
             if (pkt0_st == OCELOT_OK) {
-                /* Packet0 ALSO embeds 16 PAIR3/SINGLETON cells, which CAN legitimately peel d=33 on PAIR3!
+                /* Packet0 ALSO embeds 16 PAIR3 cells, which CAN legitimately peel d=33 on PAIR3!
                  * Verify 100% exact ground-truth match if it returned OCELOT_OK! */
                 if (verify_exact_diff(dec, kb, expRem.data(), n_rem, expLoc.data(), n_loc,
                                       outRem.data(), outLoc.data(), sortRem.data(), sortLoc.data())) {
@@ -881,14 +856,14 @@ static void run_worker(
                 ++st.rejected_safe;
             }
         } else {
-            /* Overloaded global S_3 escape: 3..10 unpeeled items with only 1 cell emitted! */
+            /* Overloaded 1-cell PAIR3 prefix: 3..10 unpeeled items with only 1 cell emitted! */
             const uint32_t d = 3u + (t % 8u);
             for (uint32_t i = 0; i < d; ++i) {
                 write_distinct_key(expRem.data() + i * 8u, 8u, b0, b1, b2, b3, i, false, false);
                 std::memcpy(keysA.data() + i * 8u, expRem.data() + i * 8u, 8u);
             }
             ocelot_stream_config_t cfg{};
-            fuzz_setup_stream_cfg(cfg, OCELOT_STREAM_PROFILE_SINGLETON_13B, (kFuzzFlagS3Esc | kFuzzFlagPrfAes));
+            fuzz_setup_stream_cfg(cfg, OCELOT_STREAM_PROFILE_PAIR3_21B, kFuzzFlagPrfAes);
             cfg.isa = live_isas[t % n_isas];
             cfg.key_bytes    = 8u;
             cfg.max_keys     = 24u;
@@ -924,7 +899,7 @@ static void run_worker(
      * PART 2D: 100,000 Bit-Flip, Truncation, Out-of-Order, Session & Commitment Tamper Trials
      * ====================================================================== */
     for (uint32_t t = 0; t < tamper_trials; ++t) {
-        const ProfileCombo& pc = kCombos[t % 14u];
+        const ProfileCombo& pc = kCombos[t % kNumCombos];
         const uint32_t kb = pc.key_bytes;
         const uint64_t b0 = rng.next_u64(), b1 = rng.next_u64(), b2 = rng.next_u64(), b3 = rng.next_u64();
 

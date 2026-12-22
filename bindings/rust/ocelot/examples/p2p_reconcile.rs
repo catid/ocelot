@@ -2,7 +2,7 @@
 //! streaming rateless `PAIR3` continuation frames, and one-way `OCSY` rateless sync.
 
 use ocelot::{
-    active_isa, api_version, CellKind, Isa, Orientation, Progress, Storage, StreamConfig,
+    active_isa, api_version, Isa, Orientation, Progress, Storage, StreamConfig,
     StreamDecoder, StreamEncoder, SyncConfig, SyncDecoder, SyncEncoder, OCELOT_STREAM_PACKET0_CELLS,
 };
 
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         peer_b.push(0xBBBB_0000_0000_0001u64 + i);
     }
 
-    let cfg = StreamConfig::new(8, CellKind::Pair3, 2048, 512, 512)?
+    let cfg = StreamConfig::new(8, 2048, 512, 512)?
         .with_pinsketch_d32(true)
         .with_session_id([0x42; 16]);
     let plan = cfg.plan(1)?;
@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         peer_a.push(0xCCCC_0000_0000_0001u64 + i);
         peer_b.push(0xDDDD_0000_0000_0001u64 + i);
     }
-    let cfg2 = StreamConfig::new(8, CellKind::Pair3, 2048, 512, 512)?.with_session_id([0x77; 16]);
+    let cfg2 = StreamConfig::new(8, 2048, 512, 512)?.with_session_id([0x77; 16]);
     let plan2 = cfg2.plan(4)?;
     let mut enc_mt = StreamEncoder::with_threads(cfg2, 4)?;
     let mut dec_mt = StreamDecoder::with_threads(cfg2, 4)?;

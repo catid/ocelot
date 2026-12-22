@@ -6,7 +6,7 @@
 
 ## 2.1 Canonical Field $`\mathbb{F}_{2^{64}}`$ (`0x1B`)
 
-All algebraic cells (`PAIR3`, global `S_3` escape, and Packet-0 `PinSketch`) operate in the binary extension field:
+All algebraic streaming structures (`PAIR3` coded cells and Packet-0 `PinSketch`) operate in the binary extension field:
 
 ```math
 \mathbb{F}_{2^{64}} \cong \mathbb{F}_2[T] / \bigl(P(T)\bigr), \qquad P(T) = T^{64} + T^4 + T^3 + T + 1 \quad (\mathtt{kGf64PolyLow} = \mathtt{0x1B}).
@@ -92,7 +92,7 @@ u^2 \oplus u = h, \qquad h = 1 \oplus s_3 s_1^{-3}, \qquad \mathrm{Tr}(h) = 0.
 \{a, b\} = \bigl\{\, s_1 u,\;\; s_1 (u \oplus 1) \,\bigr\} = \bigl\{\, s_1 u,\;\; (s_1 u) \oplus s_1 \,\bigr\}.
 ```
 
-**Heuristic Filtering vs Deterministic Verification on Impure Cells.** Before invoking degree-2 recovery, the decoder pre-filters cells to `cnt` in `{-2, 0, +2}` (mod `256` on `cnt8` profiles) and `s1 != 0`. On an impure cell ($`\ge 3`$ unknown items), $`h = 1 \oplus s_3 s_1^{-3}`$ fails $`\mathrm{Tr}(h) = 0`$ roughly half the time; any candidate pair that passes trace check must then pass deterministic verification: (i) the modular tag sum `tagSum` matches the candidates' odd-forced tags (note: tag bits are derived from the same PRF output as PRNG increment `h_hi`), (ii) for cells $`c \ge 1`$, self-membership purity `ocelot_item_hits_cell` confirms both keys map to cell $`c`$ (cell `0` has universal membership), and (iii) in stateful mode (`max_keys > 0`), local-set membership confirms directional signs. Final acceptance always waits for the 6-step `VTC` barrier ([Chapter 3](03-pinsketch-peeling-and-vtc.md)).
+**Heuristic Filtering vs Deterministic Verification on Impure Cells.** Before invoking degree-2 recovery, the decoder pre-filters cells to `cnt` in `{-2, 0, +2}` (mod `256` on `cnt8` profiles) and `s1 != 0`. On an impure cell ($`\ge 3`$ unknown items), $`h = 1 \oplus s_3 s_1^{-3}`$ fails $`\mathrm{Tr}(h) = 0`$ roughly half the time; any candidate pair that passes trace check must then pass deterministic verification: (i) the modular tag sum `tagSum` matches the candidates' odd-forced tags (note: tag bits are derived from the same PRF output as PRNG increment `h_hi`), (ii) for cells $`c \ge 1`$, self-membership purity `ocelot_item_hits_cell` confirms both keys map to cell $`c`$ (cell `0` has universal membership), and (iii) in stateful mode (`max_keys > 0`), local-set membership confirms directional signs. Final acceptance always waits for the 5-step `VTC` barrier ([Chapter 3](03-pinsketch-peeling-and-vtc.md)).
 
 ### Concrete Bit-Exact Hex Worked Example (`0x1B`, Production `kArtinSchreierH`)
 

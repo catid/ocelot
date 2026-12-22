@@ -427,15 +427,11 @@ OCELOT_NOINLINE void wasm_simd128_gf64_mul_batch(
 }
 
 OCELOT_NOINLINE void wasm_simd128_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_global_s3, size_t count) noexcept {
-    uint64_t acc = io_global_s3 ? *io_global_s3 : 0ULL;
+    const uint64_t* x, uint64_t* out_x3, size_t count) noexcept {
     for (size_t i = 0; i < count; ++i) {
         const uint64_t xi = x[i];
-        const uint64_t x3 = gf64_mul_wasm(gf64_sqr_wasm(xi), xi);
-        if (out_x3) out_x3[i] = x3;
-        acc ^= x3;
+        out_x3[i] = gf64_mul_wasm(gf64_sqr_wasm(xi), xi);
     }
-    if (io_global_s3) *io_global_s3 = acc;
 }
 
 OCELOT_NOINLINE void wasm_simd128_gf64_artin_schreier_batch(
@@ -486,8 +482,7 @@ OCELOT_NOINLINE void wasm_simd128_cells_combine_homomorphic(
     uint32_t cell_stride_bytes, int32_t sign) noexcept {
     uint8_t* dst = static_cast<uint8_t*>(dst_cells);
     const uint8_t* src = static_cast<const uint8_t*>(src_cells);
-    if (cell_stride_bytes == 16u || cell_stride_bytes == 32u ||
-        cell_stride_bytes == 48u || cell_stride_bytes == 80u) {
+    if (cell_stride_bytes == 32u || cell_stride_bytes == 48u || cell_stride_bytes == 80u) {
         const uint32_t lead16 = (cell_stride_bytes - 16u) >> 4;
         for (size_t c = 0; c < cell_count; ++c, dst += cell_stride_bytes, src += cell_stride_bytes) {
             for (uint32_t b = 0; b < lead16; ++b) {
@@ -532,8 +527,8 @@ static inline void tu_prf_eval_batch(
     wasm_simd128_prf_eval_batch(ctx, keys, count, lo, hi, tag, wx, vtc_lo, vtc_hi, vtc_sign);
 }
 static inline void tu_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_s3, size_t n) noexcept {
-    wasm_simd128_gf64_cube_batch(x, out_x3, io_s3, n);
+    const uint64_t* x, uint64_t* out_x3, size_t n) noexcept {
+    wasm_simd128_gf64_cube_batch(x, out_x3, n);
 }
 static inline void tu_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept {

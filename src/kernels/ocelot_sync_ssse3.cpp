@@ -47,8 +47,8 @@ static void sync_ssse3_scalar_gf64_mul_batch(
 }
 
 static void sync_ssse3_scalar_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_global_s3, size_t count) noexcept {
-    ocelot_get_kernels_scalar()->gf64_cube_batch(x, out_x3, io_global_s3, count);
+    const uint64_t* x, uint64_t* out_x3, size_t count) noexcept {
+    ocelot_get_kernels_scalar()->gf64_cube_batch(x, out_x3, count);
 }
 
 static void sync_ssse3_scalar_gf64_artin_schreier_batch(
@@ -75,14 +75,14 @@ static void sync_ssse3_scalar_cells_combine_homomorphic(
 
 static void sync_ssse3_scalar_ingest_q24_stream(
     const OcelotPrfCtx* prf_ctx, const void* keys, size_t key_count, int32_t sign,
-    uint32_t sched_id, uint32_t max_cells, uint32_t cell_stride_bytes, uint32_t is_pair3,
-    uint32_t upper_limbs, uint32_t want_global_s3, uint32_t want_pinsketch,
+    uint32_t sched_id, uint32_t max_cells, uint32_t cell_stride_bytes,
+    uint32_t upper_limbs, uint32_t want_pinsketch,
     uint8_t* io_cells, uint64_t* io_vtc_lo, uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3, uint64_t* io_pinsketch_odd) noexcept {
+    uint64_t* io_pinsketch_odd) noexcept {
     ocelot_get_kernels_scalar()->ingest_q24_stream(
         prf_ctx, keys, key_count, sign, sched_id, max_cells, cell_stride_bytes,
-        is_pair3, upper_limbs, want_global_s3, want_pinsketch,
-        io_cells, io_vtc_lo, io_vtc_hi, io_global_s3, io_pinsketch_odd);
+        upper_limbs, want_pinsketch,
+        io_cells, io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
 }
 
 } // namespace sync_ssse3_pure

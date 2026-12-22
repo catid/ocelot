@@ -13,12 +13,7 @@
  *   - `pair3_beta120_aes`     : PAIR3 with beta=1.20 Q24 skip schedule, AES-128-MMO
  *   - `pair3_beta162_aes`     : PAIR3 with beta=1.62 Q24 skip schedule, AES-128-MMO
  *   - `pair3_harmonic_aes`    : PAIR3 with beta=2.00 exact Yang isqrt schedule, AES-128-MMO
- *   - `singleton_s3_aes`      : 2-core SINGLETON (13B/24B/40B) + global S_3 2-key escape, AES-128-MMO, beta=1.62
- *   - `singleton_s3_sip`      : 2-core SINGLETON + global S_3 2-key escape, SipHash-2-4-128, beta=1.62
- *   - `singleton_nos3_aes`    : 2-core SINGLETON without S_3 escape, AES-128-MMO, beta=1.62
- *   - `singleton_harmonic_sip`: 2-core SINGLETON with beta=2.00 Yang harmonic schedule, SipHash-2-4-128
  *   - `pair3_prefix_aes`      : Matched fixed-prefix PAIR3 1-frame sketch (apples-to-apples vs riblt_go/sketch)
- *   - `singleton_prefix_aes`  : Matched fixed-prefix SINGLETON+S3 1-frame sketch
  *   Append `@scalar`, `@ssse3`, `@avx2`, `@avx2_gfni`, `@avx512`, or `@avx512_gfni_vaes` to force ISA!
  */
 
@@ -191,14 +186,12 @@ private:
 };
 
 struct ModeSpec {
-    ocelot_cell_kind_t   cell_kind;
     ocelot_count_width_t count_width;
     ocelot_schedule_t    schedule;
     ocelot_prf_t         prf;
     uint16_t             flags;
     ocelot_isa_t         isa;
     bool                 fixed_prefix;
-    bool                 pair3;
 };
 
 static ocelot_isa_t parse_isa_suffix(const std::string& s) {
@@ -228,49 +221,31 @@ static ModeSpec resolve_mode(const std::string& raw_mode, uint32_t kb) {
     const ocelot_count_width_t tag24_cw = (kb <= 8u) ? OCELOT_COUNT_PACKED8_TAG24 : OCELOT_COUNT_PACKED8;
 
     if (base == "pair3_aes" || base == "default") {
-        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, false, true};
+        return {OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, false};
     }
     if (base == "pair3_sip") {
-        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_SIPHASH24, 0u, isa, false, true};
+        return {OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_SIPHASH24, 0u, isa, false};
     }
     if (base == "pair3_20b_aes") {
-        return {OCELOT_CELL_PAIR3, tag24_cw, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, false, true};
+        return {tag24_cw, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, false};
     }
     if (base == "pair3_pkt0_aes") {
-        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, pkt0_bit, isa, false, true};
+        return {OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, pkt0_bit, isa, false};
     }
     if (base == "pair3_pkt0_sip") {
-        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_SIPHASH24, pkt0_bit, isa, false, true};
+        return {OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_SIPHASH24, pkt0_bit, isa, false};
     }
     if (base == "pair3_beta120_aes") {
-        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_BETA_120, OCELOT_PRF_AES128_MMO, 0u, isa, false, true};
+        return {OCELOT_COUNT_PACKED8, OCELOT_SCHED_BETA_120, OCELOT_PRF_AES128_MMO, 0u, isa, false};
     }
     if (base == "pair3_beta162_aes") {
-        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_BETA_162, OCELOT_PRF_AES128_MMO, 0u, isa, false, true};
+        return {OCELOT_COUNT_PACKED8, OCELOT_SCHED_BETA_162, OCELOT_PRF_AES128_MMO, 0u, isa, false};
     }
     if (base == "pair3_harmonic_aes") {
-        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_HARMONIC, OCELOT_PRF_AES128_MMO, 0u, isa, false, true};
-    }
-    if (base == "singleton_s3_aes") {
-        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, false, false};
-    }
-    if (base == "singleton_s3_sip") {
-        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_SIPHASH24, 0u, isa, false, false};
-    }
-    if (base == "singleton_nos3_aes") {
-        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, OCELOT_STREAM_FLAG_NO_S3_ESCAPE, isa, false, false};
-    }
-    if (base == "singleton_harmonic_aes") {
-        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_HARMONIC, OCELOT_PRF_AES128_MMO, 0u, isa, false, false};
-    }
-    if (base == "singleton_harmonic_sip") {
-        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_HARMONIC, OCELOT_PRF_SIPHASH24, 0u, isa, false, false};
+        return {OCELOT_COUNT_PACKED8, OCELOT_SCHED_HARMONIC, OCELOT_PRF_AES128_MMO, 0u, isa, false};
     }
     if (base == "pair3_prefix_aes") {
-        return {OCELOT_CELL_PAIR3, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, true, true};
-    }
-    if (base == "singleton_prefix_aes") {
-        return {OCELOT_CELL_SINGLETON, OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, true, false};
+        return {OCELOT_COUNT_PACKED8, OCELOT_SCHED_AUTO, OCELOT_PRF_AES128_MMO, 0u, isa, true};
     }
     throw std::invalid_argument("unknown ocelot mode: " + raw_mode);
 }
@@ -335,12 +310,12 @@ int main(int argc, char** argv) {
 
             /*
              * Unknown-d rateless mode starts with a fixed 2,048-cell L2-resident prefix (ZERO oracle d!)
-             * and only extends (`m *= 4`) if unknown d exceeds ~3,000 (PAIR3) / ~1,500 (SINGLETON).
+             * and only extends (`m *= 4`) if unknown d exceeds ~3,000 (PAIR3).
              * Fixed-prefix mode matches riblt_go/sketch & riblet/fixed_prefix sizing.
              */
             uint32_t m_cells = 2048u;
             if (ms.fixed_prefix) {
-                const double mult = ms.pair3 ? 0.74 : 1.42;
+                const double mult = 0.74;
                 const uint64_t d_ref = std::max<uint64_t>(1u, rec.d);
                 m_cells = static_cast<uint32_t>(std::max<uint64_t>(
                     16u, static_cast<uint64_t>(std::ceil(mult * static_cast<double>(d_ref))) + 12u));
@@ -365,7 +340,6 @@ int main(int argc, char** argv) {
 
                 ocelot_stream_config_t cfg{};
                 cfg.key_bytes   = static_cast<uint8_t>(kb);
-                cfg.cell_kind   = static_cast<uint8_t>(ms.cell_kind);
                 cfg.count_width = static_cast<uint8_t>(ms.count_width);
                 cfg.schedule    = static_cast<uint8_t>(ms.schedule);
                 cfg.prf         = static_cast<uint8_t>(ms.prf);

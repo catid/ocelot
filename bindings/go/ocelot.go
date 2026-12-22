@@ -886,13 +886,6 @@ func (s *MtScratch) retainExec(out *C.ocelot_exec_t, numThreads uint32, required
 // Algebraic Coded-Cell Streaming Engine (ocelot_stream_*)
 // ---------------------------------------------------------------------------
 
-type CellKind uint8
-
-const (
-	CellPair3     CellKind = C.OCELOT_CELL_PAIR3
-	CellSingleton CellKind = C.OCELOT_CELL_SINGLETON
-)
-
 type CountWidth uint8
 
 const (
@@ -920,12 +913,10 @@ const (
 // StreamConfig configures an ocelot_stream_* encoder or decoder session (O-30).
 type StreamConfig struct {
 	KeyBytes         uint8
-	CellKind         CellKind
 	CountWidth       CountWidth
 	Schedule         Schedule
 	Prf              Prf
 	ISA              ISA
-	NoS3Escape       bool
 	PinSketchD32     bool
 	MaxKeys          uint32
 	MaxCells         uint32
@@ -936,11 +927,10 @@ type StreamConfig struct {
 	RemoteCommitment *[32]byte
 }
 
-// NewStreamConfig returns a default PAIR3/SINGLETON StreamConfig.
-func NewStreamConfig(keyBytes uint8, cellKind CellKind, maxKeys, maxCells, maxDiff uint32) StreamConfig {
+// NewStreamConfig returns a default PAIR3 StreamConfig.
+func NewStreamConfig(keyBytes uint8, maxKeys, maxCells, maxDiff uint32) StreamConfig {
 	return StreamConfig{
 		KeyBytes: keyBytes,
-		CellKind: cellKind,
 		MaxKeys:  maxKeys,
 		MaxCells: maxCells,
 		MaxDiff:  maxDiff,
@@ -961,15 +951,11 @@ func (c StreamConfig) populateC(cs *C.ocelot_go_stream_cscratch_t) error {
 	raw := &cs.cfg
 	*raw = C.ocelot_stream_config_t{}
 	raw.key_bytes = C.uint8_t(c.KeyBytes)
-	raw.cell_kind = C.uint8_t(c.CellKind)
 	raw.count_width = C.uint8_t(c.CountWidth)
 	raw.schedule = C.uint8_t(c.Schedule)
 	raw.prf = C.uint8_t(c.Prf)
 	raw.isa = C.uint8_t(c.ISA)
 	var flags C.uint16_t
-	if c.NoS3Escape {
-		flags |= C.OCELOT_STREAM_FLAG_NO_S3_ESCAPE
-	}
 	if c.PinSketchD32 {
 		flags |= C.OCELOT_STREAM_FLAG_PINSKETCH_D32
 	}
@@ -1094,9 +1080,9 @@ func (p StreamPlan) FrameBytes(cellStart, cellCount uint32) (int, error) {
 	return checkedSizeToInt(out)
 }
 
-func StreamEstimatedWireCrossover(setCardinality, keyBytes uint32, cellKind CellKind) uint32 {
+func StreamEstimatedWireCrossover(setCardinality, keyBytes uint32) uint32 {
 	return uint32(C.ocelot_stream_estimated_wire_crossover(
-		C.uint32_t(setCardinality), C.uint32_t(keyBytes), C.ocelot_cell_kind_t(cellKind)))
+		C.uint32_t(setCardinality), C.uint32_t(keyBytes)))
 }
 
 func StreamBurstInterleave32Frame(slotIdx uint32) uint32 {

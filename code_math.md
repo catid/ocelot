@@ -10,8 +10,8 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 | :--- | :--- | :--- |
 | Public C99 ABI inventory | `cmake/ocelot.map` | Exact `50` `OCELOT_1.0` exports (`4` common `ocelot_*` + `27` `ocelot_stream_*` + `19` `ocelot_sync_*`) |
 | Workspace alignment | `OCELOT_WORKSPACE_ALIGNMENT` | `64` bytes (`ArenaSlicer` & `sync_align64_checked`) |
-| Runtime ISA selector enum | `ocelot_isa_t` (`include/ocelot.h:115–126`) | `OCELOT_ISA_{AUTO,SCALAR,SSSE3,AVX2,AVX2_GFNI,AVX512,AVX512_GFNI_VAES,NEON_V80,NEON_PMULL,WASM_SIMD128}` (`0..9`) |
-| Stream session config & plan | `ocelot_stream_config_t`, `ocelot_stream_plan_t` | `56 B` LP64 / `48 B` ILP32 config (`key_bytes`, `cell_kind`, `count_width`, `schedule`, `prf`, `isa`, `flags`, `session_id[16]`, nullable `exporter_32`, `remote_commitment_32`); `64 B` LP64 / `36 B` ILP32 plan |
+| Runtime ISA selector enum | `ocelot_isa_t` (`include/ocelot.h:115–127`) | `OCELOT_ISA_{AUTO,SCALAR,SSSE3,AVX2,AVX2_GFNI,AVX512,AVX512_GFNI_VAES,NEON_V80,NEON_PMULL,WASM_SIMD128}` (`0..9`) |
+| Stream session config & plan | `ocelot_stream_config_t`, `ocelot_stream_plan_t` | `56 B` LP64 / `48 B` ILP32 config (`key_bytes`, `count_width`, `schedule`, `prf`, `isa`, `flags`, `session_id[16]`, nullable `exporter_32`, `remote_commitment_32`); `64 B` LP64 / `36 B` ILP32 plan |
 | Stream anchor header | `ocelot_stream_wire_header_t`, `OCELOT_STREAM_WIRE_MAGIC_ANCHOR` | `48 B` (`0x314C434F` `"OCL1"` LE: `magic[4]`, `ver_maj=1`, `ver_min=0`, `profile`, `flags`, `cell_start[4]=0`, `cell_count[4]`, `session_id[16]`, `vtc_sum128[16]`) |
 | Stream continuation header | `ocelot_stream_wire_cont_header_t`, `OCELOT_STREAM_WIRE_MAGIC_CONT` | `20 B` (`0x434C434F` `"OCLC"` LE: `magic[4]` at `0`, `profile` at `4`, `flags` at `5`, `cell_count[2]` at `6`, `cell_start[4]` at `8`, `session_tag[8]` low 64 bits of `session_id` at `12`) |
 | Sync session config & plan | `ocelot_sync_config_t`, `ocelot_sync_plan_t` | `40 B` LP64 / `36 B` ILP32 config (`key_bytes`, `orientation`, `storage`, `head_moments`, `isa`, `flags`, `mtu_bytes`, `max_keys`, `max_diff`, non-zero `session_id[16]`, `exporter_32` or `OCELOT_SYNC_FLAG_PUBLIC_SESSION`); `56 B` LP64 / `32 B` ILP32 plan |
@@ -20,7 +20,7 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 
 ---
 
-## 2. `15`-Slot Per-TU Dispatch Table (`src/internal/ocelot_kernels.hpp:241–355`)
+## 2. `15`-Slot Per-TU Dispatch Table (`src/internal/ocelot_kernels.hpp:241–351`)
 
 `sizeof(OcelotKernelTable) == 136` on LP64: byte offset `0` holds `ocelot_isa_t isa_id` (`4 B` + `4 B` alignment padding), byte offset `8` holds `const char* isa_name` (`8 B`), and byte offsets `16..128` hold the **`15` non-null kernel function pointers**. Each of the `9` canonical per-TU getters (`ocelot_get_kernels_*`) populates all `15` slots for its target ISA; the isolated pure-`SSSE3` sync TU (`ocelot_get_sync_kernels_ssse3_pure` in `src/kernels/ocelot_sync_ssse3.cpp`, compiled with `-mssse3 -mno-pclmul -mno-aes`) delegates stream slots `1..9` (`16..80`) to scalar fallbacks while populating sync slots `10..15` (`88..128`) with pure-`SSSE3` 8-lane Karatsuba `clmul8` / `PSHUFB` kernels (while `OCELOT_ISA_SSSE3` resolves to `+PCLMUL` `kSsse3Kernels` whenever `PCLMULQDQ` is present).
 
@@ -31,7 +31,7 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 | `1` | `16` | `prf_eval_batch` | Stream key PRF (`SipHash-2-4-128` or `AES-128-MMO`), whitened $`\tilde{x}_0`$, odd `tag32`, `VTC-128` |
 | `2` | `24` | `splitmix64_step_batch` | Role-B `SplitMix64` cursor stepping for `512`-cell L1D radix slabs |
 | `3` | `32` | `gf64_mul_batch` | Batched $`a_i \cdot b_i \in \mathbb{F}_{2^{64}}`$ (`0x1B`), plus `8`-lane SIMD Itoh–Tsujii inverse when `b == nullptr && count == 8` |
-| `4` | `40` | `gf64_cube_batch` | Batched $`\tilde{x}_0^3 \in \mathbb{F}_{2^{64}}`$ (`0x1B`) + optional `global_s3` accumulation |
+| `4` | `40` | `gf64_cube_batch` | Batched $`\tilde{x}_0^3 \in \mathbb{F}_{2^{64}}`$ (`0x1B`) for `PAIR3` cubic moments |
 | `5` | `48` | `gf64_artin_schreier_batch` | $`u^2 \oplus u = h`$ over $`\mathbb{F}_{2^{64}}`$ via `0xA000000000000000` trace + $`H_{\mathrm{AS}}`$ (`GFNI` or nibble LUT) |
 | `6` | `56` | `gf64_pinsketch_accum_d32` | Batched odd power sums $`S_1, S_3, \dots, S_{63} \in \mathbb{F}_{2^{64}}`$ (`256 B` Frame-0 `PinSketch`) |
 | `7` | `64` | `gf64_mul_scalar_xor_batch` | $`\mathrm{dst}[i] \oplus= c \cdot \mathrm{src}[i]`$ in $`\mathbb{F}_{2^{64}}`$ (`0x1B`) for BM64 & polynomial reduction |
@@ -54,7 +54,7 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 | `HARMONIC` exact integer bracket | `src/core/ocelot_sampler.hpp`, `src/core/ocelot_dispatch.cpp` | `div128_by_64` + `isqrt64` (`kIsqrtSeedTable`, `F(k) = (k+1)(k+2)`) |
 | $`\mathbb{F}_{2^{64}}`$ (`0x1B`) tables & `H_AS` | `src/core/ocelot_gf64.hpp`, `src/core/ocelot_dispatch.cpp` | `kGf64RedTopNib[16]` (`32 B`), non-COMDAT `constinit` `kGf64SqByte[256]`, `kArtinSchreierH[64]`, `kArtinSchreierGfni[8][8]`, `kArtinSchreierNib`, `kGf64Frob{7,14,28}Gfni` |
 | `512`-cell L1D radix slab & fused Path A | `src/core/ocelot_slab_builder.cpp` | `kL1SlabCells = 512`, `SlabCursor` (`8 KiB`), MT worker completion & callback-count atomics |
-| Joint singleton + `PAIR3` peeler & `VTC-128` | `src/core/ocelot_peel_decoder.cpp` | `try_peel_pair3_batch` (`24`-way Montgomery-batched `8`-mul SIMD / `10`-mul scalar Itoh–Tsujii inversion), 6-step `VTC-128` commit |
+| Joint degree-1 + `PAIR3` peeler & `VTC-128` | `src/core/ocelot_peel_decoder.cpp` | `try_peel_pair3_batch` (`24`-way Montgomery-batched `8`-mul SIMD / `10`-mul scalar Itoh–Tsujii inversion), 5-step `VTC-128` commit |
 | Frame-0 `PinSketch` (`d <= 32` nonzero) | `src/core/ocelot_pinsketch.cpp` | `ocelot_pinsketch_solve_cap`: pre-BM64 `d in {1,2}` Newton shortcut + 64-step inversion-free BM + deterministic Frobenius trace splitting (`0` RNG) |
 
 ---

@@ -148,12 +148,11 @@ static int test_ocelot_stream_c99_abi(void) {
     CHECK(ocelot_stream_burst_interleave32_frame(0u) == 0u);
     CHECK(ocelot_stream_burst_interleave32_frame(2u) == 9u);
     CHECK(ocelot_stream_schedule_tx_frame(4u, 4u, 1u) == 0u);
-    CHECK(ocelot_stream_estimated_wire_crossover(1000u, 8u, OCELOT_CELL_PAIR3) > 0u);
-    CHECK(ocelot_stream_estimated_wire_crossover(1000u, 8u, (ocelot_cell_kind_t)99) == 0u);
+    CHECK(ocelot_stream_estimated_wire_crossover(1000u, 8u) > 0u);
+    CHECK(ocelot_stream_estimated_wire_crossover(1000u, 7u) == 0u);
 
     memset(&cfg, 0, sizeof(cfg));
     cfg.key_bytes      = 8u;
-    cfg.cell_kind      = (uint8_t)OCELOT_CELL_PAIR3;
     cfg.count_width    = (uint8_t)OCELOT_COUNT_PACKED8;
     cfg.schedule       = (uint8_t)OCELOT_SCHED_AUTO;
     cfg.prf            = (uint8_t)OCELOT_PRF_AES128_MMO;
@@ -179,14 +178,43 @@ static int test_ocelot_stream_c99_abi(void) {
         CHECK(bad_fb == 999u);
     }
 
-    /* Negative validation checks */
+    /* Negative validation checks (including removed SINGLETON profiles 0x04/0x05/0x11/0x21 & S3 flag bit 0x01) */
     bad = cfg; bad.isa = 77u;
     CHECK(ocelot_stream_plan(&bad, 1u, &plan) == OCELOT_UNSUPPORTED_ISA);
-    bad = cfg; bad.cell_kind = 99u;
+    bad = cfg; bad.count_width = 99u;
     CHECK(ocelot_stream_plan(&bad, 1u, &plan) == OCELOT_UNSUPPORTED_PROFILE);
+    bad = cfg; bad.flags = 0x0001u;
+    CHECK(ocelot_stream_plan(&bad, 1u, &plan) == OCELOT_UNSUPPORTED_FLAGS);
     bad = cfg; bad.flags = 0x4000u;
     CHECK(ocelot_stream_plan(&bad, 1u, &plan) == OCELOT_UNSUPPORTED_FLAGS);
     CHECK(ocelot_stream_plan(&cfg, 2u, &plan) == OCELOT_OK);
+    {
+        static const uint8_t removed_profiles[4] = {0x04u, 0x05u, 0x11u, 0x21u};
+        uint8_t wh_buf[48];
+        ocelot_stream_wire_header_t wh_in, wh_out;
+        size_t wh_len = 0u, bad_fb = 0u;
+        uint32_t pi;
+        memset(&wh_in, 0, sizeof(wh_in));
+        wh_in.magic         = OCELOT_STREAM_WIRE_MAGIC_ANCHOR;
+        wh_in.version_major = 1u;
+        wh_in.version_minor = 0u;
+        wh_in.profile       = plan.wire_profile;
+        wh_in.flags         = plan.wire_flags;
+        wh_in.cell_start    = 0u;
+        wh_in.cell_count    = 1u;
+        CHECK(ocelot_stream_wire_header_encode(&wh_in, wh_buf, sizeof(wh_buf), &wh_len) == OCELOT_OK && wh_len == 48u);
+        for (pi = 0u; pi < 4u; ++pi) {
+            ocelot_stream_plan_t rp = plan;
+            rp.wire_profile = removed_profiles[pi];
+            CHECK(ocelot_stream_frame_bytes(&rp, 0u, 1u, &bad_fb) == OCELOT_UNSUPPORTED_PROFILE);
+            wh_buf[6u] = removed_profiles[pi];
+            wh_buf[7u] = plan.wire_flags;
+            CHECK(ocelot_stream_wire_header_decode(wh_buf, 48u, &wh_out, &wh_len) == OCELOT_UNSUPPORTED_PROFILE);
+        }
+        wh_buf[6u] = plan.wire_profile;
+        wh_buf[7u] = (uint8_t)(plan.wire_flags | 0x01u);
+        CHECK(ocelot_stream_wire_header_decode(wh_buf, 48u, &wh_out, &wh_len) == OCELOT_UNSUPPORTED_FLAGS);
+    }
 
     eraw  = malloc(plan.encoder_workspace_bytes + 128u);
     draw  = malloc(plan.decoder_workspace_bytes + 128u);

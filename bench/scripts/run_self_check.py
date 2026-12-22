@@ -103,7 +103,6 @@ RUNS = [
     ("ocelot-bench-ocelot",            "pair3_aes",          "mempool_d200",    "profile_c_mempool"),
     ("ocelot-bench-ocelot",            "pair3_aes",          "mempool_d1000",   "profile_c_mempool"),
     ("ocelot-bench-ocelot",            "pair3_sip",          "mempool_d1000",   "profile_c_mempool"),
-    ("ocelot-bench-ocelot",            "singleton_s3_aes",   "mempool_d1000",   "profile_c_mempool"),
     ("ocelot-bench-ocelot",            "pair3_aes",          "crdt_bursts",     "profile_d_crdt"),
     ("ocelot-bench-ocelot",            "pair3_aes",          "crdt_bimodal",    "profile_d_crdt"),
 ]

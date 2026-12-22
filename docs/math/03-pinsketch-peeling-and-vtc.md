@@ -1,4 +1,4 @@
-# Chapter 3 — Packet-0 `PinSketch`, Peeling, `S_3` Escape & $`\mathbb{Z}/2^{128}\mathbb{Z}`$ VTC
+# Chapter 3 — Packet-0 `PinSketch`, Joint `PAIR3` Peeling & $`\mathbb{Z}/2^{128}\mathbb{Z}`$ VTC
 
 *[Back to `math_details.md`](../../math_details.md) | [Prev: Chapter 2](02-gf64-pair3-and-artin-schreier.md) | [Next: Chapter 4](04-lean4-theorems-isa-and-references.md)*
 
@@ -6,7 +6,7 @@
 
 ## 3.1 Packet-0 Capacity-32 `PinSketch` (`OCELOT_STREAM_FLAG_PINSKETCH_D32`)
 
-On `4 B` and `8 B` keys, enabling `OCELOT_STREAM_FLAG_PINSKETCH_D32` embeds a **`256 B` BCH odd-syndrome block** ([Dodis–Reyzin–Smith 2004](04-lean4-theorems-isa-and-references.md#ref-drs04); [Dodis–Ostrovsky–Reyzin–Smith 2008](04-lean4-theorems-isa-and-references.md#ref-dors08); [Naumenko–Maxwell–Wuille et al. 2019](04-lean4-theorems-isa-and-references.md#ref-erlay19)) at byte offset `48` of Frame 0, followed by the optional `global_s3` extension and up to `min(16, max_cells)` rateless coded cells (`640 B` total for `PAIR3_21B` with `16` cells).
+On `4 B` and `8 B` keys, enabling `OCELOT_STREAM_FLAG_PINSKETCH_D32` embeds a **`256 B` BCH odd-syndrome block** ([Dodis–Reyzin–Smith 2004](04-lean4-theorems-isa-and-references.md#ref-drs04); [Dodis–Ostrovsky–Reyzin–Smith 2008](04-lean4-theorems-isa-and-references.md#ref-dors08); [Naumenko–Maxwell–Wuille et al. 2019](04-lean4-theorems-isa-and-references.md#ref-erlay19)) at byte offset `48` of Frame 0, followed directly by up to `min(16, max_cells)` rateless `PAIR3` coded cells (`640 B` total for `PAIR3_21B` with `16` cells).
 
 When the symmetric difference contains at most `32` nonzero keys (up to **`33`** total differences if `key == 0` is present) and fits within configured `cfg.max_diff`, `ocelot_stream_decoder_poll()` (called after `ocelot_stream_decoder_ingest_frame()`) resolves Packet-0 reconciliation in one frame unconditionally for **stateful decoders (`cfg.max_keys > 0`)**, and for **stateless decoders (`cfg.max_keys == 0`)** whenever positive-cell parity RREF leaves at most `n_free <= 8` unfixed multi-cell degrees of freedom and at most `k_0 <= 16` unfixed cell-0-only keys (`<= 8` bits per Meet-in-the-Middle half). If `poll()` reports `OCELOT_PROGRESS_NEED_INPUT` (internal `OCELOT_NEED_MORE`), the caller resumes streaming continuation frames starting at `cell_start = min(16, max_cells)` without restarting; if `rx_cell_count >= max_cells`, `poll()` propagates terminal `OCELOT_STALLED` or `OCELOT_EXHAUSTED`, and if recovered count exceeds `max_diff`, it returns `OCELOT_CAPACITY`.
 
@@ -48,13 +48,13 @@ In production (`ocelot_peel_decoder.cpp`), **stateful decoders (`max_keys > 0`)*
 
 ---
 
-## 3.2 Priority Peeling, Odd-Forced Modular Tags & Global `S_3` Escape
+## 3.2 Priority Peeling & Odd-Forced Modular Tags
 
-Subtracting local cells $`B`$ from received remote cells $`A`$ cancels $`A \cap B`$ across every cell field, `globalS3`, `PinSketch`, and `globalVtc` (Lean `sketch_difference_cancel`, modeled on the abstract projected sketch).
+Subtracting local cells $`B`$ from received remote cells $`A`$ cancels $`A \cap B`$ across every cell field, `PinSketch`, and `globalVtc` (Lean `sketch_difference_cancel`, modeled on the abstract projected sketch).
 
 ### Modular Counts & Odd-Forced Tag Orientation
 
-Compact wire profiles (`PAIR3_21B`, `PAIR3_20B`, `SINGLETON_13B`, `KEY128_PAIR3`, `KEY256_PAIR3`) serialize signed cell counts as `int8_t` (**modulo `256`**, so a net count of `256` wraps to `0` on wire; use `PAIR3_24B` / `SINGLETON_16B` for full `32`-bit counts).
+Compact wire profiles (`PAIR3_21B`, `PAIR3_20B`, `KEY128_PAIR3`, `KEY256_PAIR3`) serialize signed cell counts as `int8_t` (**modulo `256`**, so a net count of `256` wraps to `0` on wire; use `PAIR3_24B` for full `32`-bit counts).
 
 When a `PAIR3` cell holds two opposite-sign keys $`+a \in A \setminus B`$ and $`-b \in B \setminus A`$, their count cancels to `0` and XOR is symmetric ($`a \oplus b = b \oplus a`$). Ocelot forces bit `0` of each item tag to `1`: $`t(x) = \mathrm{hi32}(H_{\mathrm{item}}(x)) \mathbin{\mid} 1 \in \mathbb{Z}/2^{32}\mathbb{Z}`$ (masked to `24` bits in `PAIR3_20B`).
 
@@ -73,12 +73,11 @@ Under an independent uniform odd-tag model, $`t_a - t_b`$ is even and falls outs
 
 The stream peeler driven by `ocelot_stream_decoder_poll()` maintains two lock-free arena ring queues:
 1. **Priority 0 (`peel_queue`):** Candidate singleton cells with `cnt` $`\equiv \pm 1`$ (modulo `256` on `cnt8` profiles). Verifies candidate key $`x`$ against `tagSum` and self-membership (`ocelot_item_hits_cell`), then subtracts $`(x, \epsilon)`$ from all cells on $`x`$'s cursor path (Lean `peel_singleton_preserves_residual`, assuming a valid signed residual item).
-2. **Priority 1 (`pair_queue`, `PAIR3` profiles):** Batches up to `24` cells (`48` candidate keys) with `cnt` $`\equiv \{-2, 0, +2\}`$ and `s1 != 0` through `try_peel_pair3_batch` (one Montgomery batch inversion + vectorized `gf64_artin_schreier_batch`), verifies tags + self-membership + direction, and peels both items together (Lean `peel_pair_preserves_residual`).
-3. **Global `S_3` Escape (`OCELOT_STREAM_WIRE_FLAG_S3_ESCAPE`, enabled by default on `OCELOT_CELL_SINGLETON` unless `OCELOT_STREAM_FLAG_NO_S3_ESCAPE` is set):** If singleton peeling stalls on a 2-key 2-core cycle, `cell[0]` holds $`s_1 = \tilde{a}_0 \oplus \tilde{b}_0`$ (and $`\Delta_\ell`$) while the Frame-0 global `S_3` extension block (preceding `cells[]`) holds $`S_3 = \tilde{a}_0^3 \oplus \tilde{b}_0^3`$ (`8 B` for `4 B`/`8 B` keys, `16 B` with `M_1` for `KEY128_24B`, `32 B` with `M_1..M_3` for `KEY256_40B`), solving the residual pair directly via Theorems 2.2–2.3.
+2. **Priority 1 (`pair_queue`):** Batches up to `24` `PAIR3` cells (`48` candidate keys) with `cnt` $`\equiv \{-2, 0, +2\}`$ and `s1 != 0` through `try_peel_pair3_batch` (one Montgomery batch inversion + vectorized `gf64_artin_schreier_batch`), verifies tags + self-membership + direction, and peels both items together (Lean `peel_pair_preserves_residual`).
 
 ---
 
-## 3.3 Integrity Verification: $`\mathbb{Z}/2^{128}\mathbb{Z}`$ `G_vtc`, Lean Scope & 6-Step Barrier
+## 3.3 Integrity Verification: $`\mathbb{Z}/2^{128}\mathbb{Z}`$ `G_vtc`, Lean Scope & 5-Step Barrier
 
 In pure-XOR RIBLT checksums (`yangl1996/riblt#3`), four distinct digests can satisfy $`v_1 \oplus v_2 \oplus v_3 \oplus v_4 = 0`$ over $`\mathbb{F}_2`$ and cancel an XOR checksum simultaneously. Ocelot replaces XOR aggregation with a **128-bit wrapping modular sum over $`\mathbb{Z}/2^{128}\mathbb{Z}`$** in the `48 B` Frame-0 anchor (`vtc_sum128[16]`), carrying Peer A's aggregate $`G_{\mathrm{vtc}}(A)`$ while Peer B subtracts $`G_{\mathrm{vtc}}(B)`$ locally:
 
@@ -94,16 +93,15 @@ G_{\mathrm{vtc}}(A) = \sum_{x \in A} H_{\mathrm{vtc}}(x) \pmod{2^{128}}, \qquad 
 - Public `session_id` and unkeyed `remote_commitment_32` (`remote_commitment_32 != NULL`) inputs provide **accidental integrity and whole-set consistency checks**, not cryptographic authentication against an active adversary who knows the public session parameters and candidate set keys. For authenticated sessions against adaptive adversaries, supply a secret 32-byte `exporter_32` (never placed on wire) derived from an authenticated channel (e.g., TLS/QUIC/Noise).
 - The Lean formalization proves the abstract mathematical residual-sketch theorems; concrete C++ memory behavior, wire parsing, optional commitment checks, and status-code transitions (`OCELOT_INCOMPLETE`, `OCELOT_CORRUPT`, `OCELOT_NEED_MORE`, `OCELOT_CAPACITY`, etc.) are verified by `test_adversarial_fuzz` (`300,000` sessions in default `ctest` via `test_adversarial_fuzz --scale-div 10`: `100,000` `ocelot_stream_*` + `200,000` `ocelot_sync_*`; `0` observed silent false reconciliations and `0` hot-path allocations across `3,000,000` sessions at full `--scale-div 1`: `1,000,000` `ocelot_stream_*` + `2,000,000` `ocelot_sync_*`).
 
-### The 6-Step Zero-Mutation VTC Barrier (`try_vtc_and_commit`)
+### The 5-Step Zero-Mutation VTC Barrier (`try_vtc_and_commit`)
 
-Caller output buffers are **never mutated** until all six checks pass atomically (`src/core/ocelot_peel_decoder.cpp:467-501`):
+Caller output buffers are **never mutated** until all five checks pass atomically (`src/core/ocelot_peel_decoder.cpp:372-454`):
 
 1. **Anchor Present:** Frame 0 (`"OCL1"`, `cell_start == 0`) has arrived (else `OCELOT_NEED_MORE`).
 2. **All Received Cells Zero:** Every cell `c` in `rx_bitmap` has all XOR words `== 0`, `tagSum == 0`, and `count == 0` (else `OCELOT_NEED_MORE`).
-3. **Frame-0 Global `S_3` Extension Block Zero:** When `OCELOT_STREAM_WIRE_FLAG_S3_ESCAPE` is active on a singleton profile (default unless `OCELOT_STREAM_FLAG_NO_S3_ESCAPE` is set), residual `diff_s3` words equal `0` (else `OCELOT_NEED_MORE`).
-4. **Packet-0 `PinSketch` Syndromes Zero:** When `OCELOT_STREAM_FLAG_PINSKETCH_D32` is active, all `32` residual odd syndromes equal `0` (else `OCELOT_CORRUPT`).
-5. **128-Bit Modular VTC Check:** `diff_vtc_lo == 0 && diff_vtc_hi == 0` over $`\mathbb{Z}/2^{128}\mathbb{Z}`$ (vanishing cells with non-zero `diff_vtc` return **`OCELOT_CORRUPT`**).
-6. **Optional 256-Bit Set Commitment:** If `config->remote_commitment_32 != NULL`, reconstructed `Commit(A)` (two independent 128-bit wrapping SipHash-2-4-128 sums) matches `config->remote_commitment_32[0..31]` byte-for-byte (else `OCELOT_CORRUPT`).
+3. **Packet-0 `PinSketch` Syndromes Zero:** When `OCELOT_STREAM_FLAG_PINSKETCH_D32` is active, all `32` residual odd syndromes equal `0` (else `OCELOT_CORRUPT`).
+4. **128-Bit Modular VTC Check:** `diff_vtc_lo == 0 && diff_vtc_hi == 0` over $`\mathbb{Z}/2^{128}\mathbb{Z}`$ (vanishing cells with non-zero `diff_vtc` return **`OCELOT_CORRUPT`**).
+5. **Optional 256-Bit Set Commitment:** If `config->remote_commitment_32 != NULL`, reconstructed `Commit(A)` (two independent 128-bit wrapping SipHash-2-4-128 sums) matches `config->remote_commitment_32[0..31]` byte-for-byte (else `OCELOT_CORRUPT`).
 
 ---
 

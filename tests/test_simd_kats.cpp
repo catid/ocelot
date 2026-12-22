@@ -590,22 +590,17 @@ static void test_gf64_parity(
         }
     }
 
-    /* 4b. gf64_cube_batch (all 4 nullability combinations + pre-seeded s3) */
+    /* 4b. gf64_cube_batch */
     for (size_t n : kCounts) {
         Buf<uint64_t> x(n), r_x3(n), t_x3(n);
         for (size_t i = 0; i < n; ++i) x[i] = (i < 9u) ? kEdges[i] : rng.next();
-        for (unsigned mask = 0; mask < 4u; ++mask) {
-            uint64_t r_s3 = 0x55AA33CC11223344ULL, t_s3 = 0x55AA33CC11223344ULL;
-            memset(r_x3.data(), 0, (n ? n : 1u) * sizeof(uint64_t));
-            memset(t_x3.data(), 0, (n ? n : 1u) * sizeof(uint64_t));
-            ref->gf64_cube_batch(x.data(), (mask & 1u) ? r_x3.data() : nullptr,
-                                 (mask & 2u) ? &r_s3 : nullptr, n);
-            kt->gf64_cube_batch(x.data(), (mask & 1u) ? t_x3.data() : nullptr,
-                                (mask & 2u) ? &t_s3 : nullptr, n);
-            if ((n > 0u && memcmp(r_x3.data(), t_x3.data(), n * sizeof(uint64_t)) != 0) || r_s3 != t_s3) {
-                fail_msg(kt->isa_name, "gf64_cube_batch", "mismatch vs scalar");
-                return;
-            }
+        memset(r_x3.data(), 0, (n ? n : 1u) * sizeof(uint64_t));
+        memset(t_x3.data(), 0, (n ? n : 1u) * sizeof(uint64_t));
+        ref->gf64_cube_batch(x.data(), r_x3.data(), n);
+        kt->gf64_cube_batch(x.data(), t_x3.data(), n);
+        if (n > 0u && memcmp(r_x3.data(), t_x3.data(), n * sizeof(uint64_t)) != 0) {
+            fail_msg(kt->isa_name, "gf64_cube_batch", "mismatch vs scalar");
+            return;
         }
     }
 
@@ -702,7 +697,7 @@ static void test_gf64_parity(
 static void test_cells_combine_parity(
     const ocelot::OcelotKernelTable* ref,
     const ocelot::OcelotKernelTable* kt) noexcept {
-    static constexpr uint32_t kStrides[] = {16u, 24u, 32u, 48u, 80u};
+    static constexpr uint32_t kStrides[] = {24u, 32u, 48u, 80u};
     static constexpr size_t kCounts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 17, 65};
     static constexpr int32_t kSigns[] = {+1, -1, 0};
     Rng rng(0xCE11C011B11E0001ULL);
@@ -757,18 +752,13 @@ static void test_ingest_q24_parity(
     struct LayoutCase {
         uint32_t kb;
         uint32_t upper_limbs;
-        uint32_t is_pair3;
         uint32_t stride;
     };
     static constexpr LayoutCase kLayouts[] = {
-        {4u,  0u, 0u, 16u},
-        {4u,  0u, 1u, 32u},
-        {8u,  0u, 0u, 16u},
-        {8u,  0u, 1u, 32u},
-        {16u, 1u, 0u, 32u},
-        {16u, 1u, 1u, 48u},
-        {32u, 3u, 0u, 48u},
-        {32u, 3u, 1u, 80u},
+        {4u,  0u, 32u},
+        {8u,  0u, 32u},
+        {16u, 1u, 48u},
+        {32u, 3u, 80u},
     };
     static constexpr size_t kCounts[] = {
         0u, 1u, 7u, 8u, 15u, 16u, 17u, 31u, 32u, 63u, 64u, 65u, 127u, 128u, 129u, 257u, 1024u
@@ -803,7 +793,6 @@ static void test_ingest_q24_parity(
                         Buf<uint8_t> init_c(cell_bytes);
                         rng.fill_bytes(init_c.data(), cell_bytes);
 
-                        const uint32_t want_s3 = ((lc.is_pair3 == 0u) && ((c_idx & 1u) != 0u)) ? 1u : 0u;
                         const uint32_t want_ps = ((c_idx & 2u) != 0u) ? 1u : 0u;
                         const int32_t sign = ((c_idx & 1u) == 0u) ? +1 : -1;
 
@@ -813,28 +802,26 @@ static void test_ingest_q24_parity(
 
                         uint64_t r_vlo = rng.next(), r_vhi = rng.next();
                         uint64_t t_vlo = r_vlo, t_vhi = r_vhi;
-                        uint64_t r_s3[4], t_s3[4], r_ps[32], t_ps[32];
-                        for (int j = 0; j < 4; ++j) r_s3[j] = t_s3[j] = rng.next();
+                        uint64_t r_ps[32], t_ps[32];
                         for (int j = 0; j < 32; ++j) r_ps[j] = t_ps[j] = rng.next();
 
                         scalar->ingest_q24_stream(
                             &prf, keys.data(), n, sign, sched_id, mc, lc.stride,
-                            lc.is_pair3, lc.upper_limbs, want_s3, want_ps,
-                            c_ref.data(), &r_vlo, &r_vhi, r_s3, r_ps);
+                            lc.upper_limbs, want_ps,
+                            c_ref.data(), &r_vlo, &r_vhi, r_ps);
                         kt->ingest_q24_stream(
                             &prf, keys.data(), n, sign, sched_id, mc, lc.stride,
-                            lc.is_pair3, lc.upper_limbs, want_s3, want_ps,
-                            c_got.data(), &t_vlo, &t_vhi, t_s3, t_ps);
+                            lc.upper_limbs, want_ps,
+                            c_got.data(), &t_vlo, &t_vhi, t_ps);
 
                         if (memcmp(c_ref.data(), c_got.data(), cell_bytes) != 0 ||
                             r_vlo != t_vlo || r_vhi != t_vhi ||
-                            memcmp(r_s3, t_s3, sizeof(r_s3)) != 0 ||
                             memcmp(r_ps, t_ps, sizeof(r_ps)) != 0) {
                             char msg[192];
                             snprintf(msg, sizeof(msg),
-                                     "kb=%u limbs=%u p3=%u stride=%u prf=%u sched=%u mc=%u n=%zu sign=%d s3=%u ps=%u",
-                                     lc.kb, lc.upper_limbs, lc.is_pair3, lc.stride, prf_mode,
-                                     sched_id, mc, n, sign, want_s3, want_ps);
+                                     "kb=%u limbs=%u stride=%u prf=%u sched=%u mc=%u n=%zu sign=%d ps=%u",
+                                     lc.kb, lc.upper_limbs, lc.stride, prf_mode,
+                                     sched_id, mc, n, sign, want_ps);
                             fail_msg(kt->isa_name, "ingest_q24_stream", msg);
                             return;
                         }
@@ -842,8 +829,8 @@ static void test_ingest_q24_parity(
                         /* +1/-1 inverse cancellation check */
                         kt->ingest_q24_stream(
                             &prf, keys.data(), n, -sign, sched_id, mc, lc.stride,
-                            lc.is_pair3, lc.upper_limbs, want_s3, want_ps,
-                            c_got.data(), &t_vlo, &t_vhi, t_s3, t_ps);
+                            lc.upper_limbs, want_ps,
+                            c_got.data(), &t_vlo, &t_vhi, t_ps);
                         if (memcmp(init_c.data(), c_got.data(), cell_bytes) != 0) {
                             fail_msg(kt->isa_name, "ingest_q24_stream", "+1/-1 cell cancellation failed");
                             return;
@@ -855,13 +842,7 @@ static void test_ingest_q24_parity(
     }
 
     /* Full E2E encoder wire-byte parity vs OCELOT_ISA_SCALAR (tests refill + slow e>=8 lanes) */
-    static constexpr uint8_t kE2eCellKinds[] = {
-        OCELOT_CELL_PAIR3,
-        OCELOT_CELL_SINGLETON,
-        OCELOT_CELL_PAIR3,
-        OCELOT_CELL_PAIR3
-    };
-    static constexpr uint8_t kE2eKb[] = { 8u, 8u, 16u, 32u };
+    static constexpr uint8_t kE2eKb[] = { 4u, 8u, 16u, 32u };
     for (size_t pi = 0; pi < 4u; ++pi) {
         const size_t nkeys = 2500u;
         Buf<uint8_t> keys(nkeys * kE2eKb[pi]);
@@ -869,7 +850,6 @@ static void test_ingest_q24_parity(
 
         ocelot_stream_config_t c_ref{}, c_got{};
         c_ref.key_bytes = kE2eKb[pi];
-        c_ref.cell_kind = kE2eCellKinds[pi];
         c_ref.prf       = OCELOT_PRF_AES128_MMO;
         c_ref.isa       = OCELOT_ISA_SCALAR;
         c_ref.max_keys  = 0u;
@@ -913,11 +893,10 @@ static void test_ingest_q24_parity(
 
     /* [Astra P1-12] Unaligned (+1 byte) key & cell buffers under UBSan across all 4 key_bytes & both PRFs */
     {
-        static constexpr uint32_t kStrides[] = { 16u, 32u, 16u, 32u, 48u, 80u };
-        static constexpr uint32_t kKb[]      = {  4u,  4u,  8u,  8u, 16u, 32u };
-        static constexpr uint32_t kLimbs[]   = {  0u,  0u,  0u,  0u,  1u,  3u };
-        static constexpr uint32_t kP3[]      = {  0u,  1u,  0u,  1u,  1u,  1u };
-        for (size_t idx = 0; idx < 6u; ++idx) {
+        static constexpr uint32_t kStrides[] = { 32u, 32u, 48u, 80u };
+        static constexpr uint32_t kKb[]      = {  4u,  8u, 16u, 32u };
+        static constexpr uint32_t kLimbs[]   = {  0u,  0u,  1u,  3u };
+        for (size_t idx = 0; idx < 4u; ++idx) {
             const uint32_t mc = 37u;
             const size_t cb = static_cast<size_t>(mc) * kStrides[idx];
             Buf<uint8_t> raw_ref(cb + 16u), raw_got(cb + 16u), raw_src(cb + 16u);
@@ -965,14 +944,13 @@ static void test_ingest_q24_parity(
                 }
 
                 uint64_t rvlo = 7, rvhi = 9, tvlo = 7, tvhi = 9;
-                uint64_t rs3[4] = {1, 2, 3, 4}, ts3[4] = {1, 2, 3, 4};
                 uint64_t rps[32] = {}, tps[32] = {};
-                scalar->ingest_q24_stream(&prf, kp, nkeys, +1, 0u, mc, kStrides[idx], kP3[idx], kLimbs[idx], 1u, 1u,
-                                          cr, &rvlo, &rvhi, rs3, rps);
-                kt->ingest_q24_stream(&prf, kp, nkeys, +1, 0u, mc, kStrides[idx], kP3[idx], kLimbs[idx], 1u, 1u,
-                                      cg, &tvlo, &tvhi, ts3, tps);
+                scalar->ingest_q24_stream(&prf, kp, nkeys, +1, 0u, mc, kStrides[idx], kLimbs[idx], 1u,
+                                          cr, &rvlo, &rvhi, rps);
+                kt->ingest_q24_stream(&prf, kp, nkeys, +1, 0u, mc, kStrides[idx], kLimbs[idx], 1u,
+                                      cg, &tvlo, &tvhi, tps);
                 if (memcmp(cr, cg, cb) != 0 || rvlo != tvlo || rvhi != tvhi ||
-                    memcmp(rs3, ts3, sizeof(rs3)) != 0 || memcmp(rps, tps, sizeof(rps)) != 0) {
+                    memcmp(rps, tps, sizeof(rps)) != 0) {
                     fail_msg(kt->isa_name, "ingest_q24_stream unaligned+1", "mismatch vs SCALAR");
                     return;
                 }
@@ -984,13 +962,13 @@ static void test_ingest_q24_parity(
     /* [Astra P0-2] High-index idx >= 0x7FFFFFFF (max_cells = 0xFFFFFFFEu) exact 64-bit mul regression */
     {
         const uint32_t hi_mc = OCELOT_MAX_CELL; /* 0xFFFFFFFEu */
-        const size_t stride = 16u;
+        const size_t stride = 32u;
         const size_t map_bytes = static_cast<size_t>(hi_mc) * stride;
         void* mem = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (mem == MAP_FAILED) {
             fail_msg(kt->isa_name, "ingest_q24_stream high-index",
-                     "mmap(64 GiB MAP_NORESERVE) failed; refusing to skip high-index KAT");
+                     "mmap(128 GiB MAP_NORESERVE) failed; refusing to skip high-index KAT");
             return;
         }
         uint8_t* cells = static_cast<uint8_t*>(mem);
@@ -1011,10 +989,10 @@ static void test_ingest_q24_parity(
                 /* +1 via SCALAR oracle, then -1 via candidate ISA on exact same sparse buffer */
                 scalar->ingest_q24_stream(
                     &prf, seq_keys, 64u, +1, sched_id, hi_mc, static_cast<uint32_t>(stride),
-                    0u, 0u, 0u, 0u, cells, &vlo, &vhi, nullptr, nullptr);
+                    0u, 0u, cells, &vlo, &vhi, nullptr);
                 kt->ingest_q24_stream(
                     &prf, seq_keys, 64u, -1, sched_id, hi_mc, static_cast<uint32_t>(stride),
-                    0u, 0u, 0u, 0u, cells, &vlo, &vhi, nullptr, nullptr);
+                    0u, 0u, cells, &vlo, &vhi, nullptr);
                 if (vlo != 0ULL || vhi != 0ULL) {
                     munmap(mem, map_bytes);
                     fail_msg(kt->isa_name, "ingest_q24_stream high-index", "VTC mismatch at max_cells=0xFFFFFFFE");

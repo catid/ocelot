@@ -1250,11 +1250,9 @@ OCELOT_NOINLINE void neon_pmull_gf64_mul_batch(
 }
 
 OCELOT_NOINLINE void neon_pmull_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_global_s3, size_t count) noexcept {
+    const uint64_t* x, uint64_t* out_x3, size_t count) noexcept {
     const uint8x16_t vlut = vld1q_u8(kVlutBytes);
     const uint8x16_t sq_tbl = vld1q_u8(kSqSpreadBytes);
-    uint64x2_t acc0 = vdupq_n_u64(0ULL);
-    uint64x2_t acc1 = vdupq_n_u64(0ULL);
     size_t i = 0;
     for (; i + 4u <= count; i += 4u) {
         const uint64x2_t vx0 = vld1q_u64(x + i);
@@ -1263,22 +1261,13 @@ OCELOT_NOINLINE void neon_pmull_gf64_cube_batch(
         const uint64x2_t x2_1 = gf64_sqr_tbl_2x(vx1, sq_tbl, vlut);
         const uint64x2_t x3_0 = gf64_mul_pmull_2x(x2_0, vx0, vlut);
         const uint64x2_t x3_1 = gf64_mul_pmull_2x(x2_1, vx1, vlut);
-        if (out_x3) {
-            vst1q_u64(out_x3 + i,     x3_0);
-            vst1q_u64(out_x3 + i + 2, x3_1);
-        }
-        acc0 = neon_xor_u64x2(acc0, x3_0);
-        acc1 = neon_xor_u64x2(acc1, x3_1);
+        vst1q_u64(out_x3 + i,     x3_0);
+        vst1q_u64(out_x3 + i + 2, x3_1);
     }
-    const uint64x2_t acc = neon_xor_u64x2(acc0, acc1);
-    uint64_t s3 = vgetq_lane_u64(acc, 0) ^ vgetq_lane_u64(acc, 1);
     for (; i < count; ++i) {
         const uint64_t xi = x[i];
-        const uint64_t x3 = gf64_mul_pmull_1x(gf64_mul_pmull_1x(xi, xi), xi);
-        if (out_x3) out_x3[i] = x3;
-        s3 ^= x3;
+        out_x3[i] = gf64_mul_pmull_1x(gf64_mul_pmull_1x(xi, xi), xi);
     }
-    if (io_global_s3) *io_global_s3 ^= s3;
 }
 
 /* ==========================================================================
@@ -1497,12 +1486,10 @@ OCELOT_NOINLINE void neon_pmull_cells_combine_homomorphic(
     const uint8_t* src = static_cast<const uint8_t*>(src_cells);
     if (sign >= 0) {
         if (cell_stride_bytes == 32u) { combine_cells_fast_neon<32u, true>(dst, src, cell_count); return; }
-        if (cell_stride_bytes == 16u) { combine_cells_fast_neon<16u, true>(dst, src, cell_count); return; }
         if (cell_stride_bytes == 48u) { combine_cells_fast_neon<48u, true>(dst, src, cell_count); return; }
         if (cell_stride_bytes == 80u) { combine_cells_fast_neon<80u, true>(dst, src, cell_count); return; }
     } else {
         if (cell_stride_bytes == 32u) { combine_cells_fast_neon<32u, false>(dst, src, cell_count); return; }
-        if (cell_stride_bytes == 16u) { combine_cells_fast_neon<16u, false>(dst, src, cell_count); return; }
         if (cell_stride_bytes == 48u) { combine_cells_fast_neon<48u, false>(dst, src, cell_count); return; }
         if (cell_stride_bytes == 80u) { combine_cells_fast_neon<80u, false>(dst, src, cell_count); return; }
     }
@@ -1540,8 +1527,8 @@ static inline void tu_prf_eval_batch(
     neon_pmull_prf_eval_batch(ctx, keys, count, lo, hi, tag, wx, vtc_lo, vtc_hi, vtc_sign);
 }
 static inline void tu_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_s3, size_t n) noexcept {
-    neon_pmull_gf64_cube_batch(x, out_x3, io_s3, n);
+    const uint64_t* x, uint64_t* out_x3, size_t n) noexcept {
+    neon_pmull_gf64_cube_batch(x, out_x3, n);
 }
 static inline void tu_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept {

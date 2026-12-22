@@ -76,11 +76,6 @@ class ProgressKind(IntEnum):
     VERIFIED = 2
 
 
-class CellKind(IntEnum):
-    PAIR3 = 0
-    SINGLETON = 1
-
-
 class CountWidth(IntEnum):
     PACKED8 = 0
     ALIGNED32 = 1
@@ -211,8 +206,8 @@ def workspace_alignment() -> int:
     return int(_ffi.lib.ocelot_workspace_alignment())
 
 
-def stream_estimated_wire_crossover(set_cardinality: int, key_bytes: int, cell_kind: CellKind = CellKind.PAIR3) -> int:
-    return int(_ffi.lib.ocelot_stream_estimated_wire_crossover(int(set_cardinality), int(key_bytes), int(cell_kind)))
+def stream_estimated_wire_crossover(set_cardinality: int, key_bytes: int) -> int:
+    return int(_ffi.lib.ocelot_stream_estimated_wire_crossover(int(set_cardinality), int(key_bytes)))
 
 
 def stream_burst_interleave32_frame(slot_idx: int) -> int:
@@ -348,12 +343,10 @@ class StreamPlan:
 @dataclass(frozen=True)
 class StreamConfig:
     key_bytes: int = 8
-    cell_kind: CellKind = CellKind.PAIR3
     count_width: CountWidth = CountWidth.PACKED8
     schedule: Schedule = Schedule.AUTO
     prf: Prf = Prf.AES128_MMO
     isa: ISA = ISA.AUTO
-    no_s3_escape: bool = False
     pinsketch_d32: bool = False
     max_keys: int = 0
     max_cells: int = 256
@@ -370,12 +363,10 @@ class StreamConfig:
     def _to_c(self) -> Tuple[_ffi.OcelotStreamConfigC, Optional[ctypes.Array], Optional[ctypes.Array]]:
         sid = _check_exact_bytes(self.session_id, 16, "session_id", Status.INVALID_SIZE)
         kb = _check_uint(self.key_bytes, 8, "key_bytes")
-        ck = _check_uint(self.cell_kind, 8, "cell_kind", allow_enum=True)
         cw = _check_uint(self.count_width, 8, "count_width", allow_enum=True)
         sch = _check_uint(self.schedule, 8, "schedule", allow_enum=True)
         prf = _check_uint(self.prf, 8, "prf", allow_enum=True)
         isa = _check_uint(self.isa, 8, "isa", allow_enum=True)
-        no_s3 = _check_bool(self.no_s3_escape, "no_s3_escape")
         ps32 = _check_bool(self.pinsketch_d32, "pinsketch_d32")
         mk = _check_uint(self.max_keys, 32, "max_keys")
         mc = _check_uint(self.max_cells, 32, "max_cells")
@@ -383,14 +374,11 @@ class StreamConfig:
         pg = _check_uint(self.peel_gate_x100, 32, "peel_gate_x100")
         raw = _ffi.OcelotStreamConfigC()
         raw.key_bytes = kb
-        raw.cell_kind = ck
         raw.count_width = cw
         raw.schedule = sch
         raw.prf = prf
         raw.isa = isa
         flags = 0
-        if no_s3:
-            flags |= _ffi.OCELOT_STREAM_FLAG_NO_S3_ESCAPE
         if ps32:
             flags |= _ffi.OCELOT_STREAM_FLAG_PINSKETCH_D32
         raw.flags = flags
@@ -1338,7 +1326,6 @@ __all__ = [
     "ProgressKind",
     "Progress",
     "DiffView",
-    "CellKind",
     "CountWidth",
     "Schedule",
     "Prf",

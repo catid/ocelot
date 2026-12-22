@@ -6,7 +6,7 @@
  * Implements 4 wire-deterministic scale-free pure-integer schedules:
  *   - kSchedBeta150  (PAIR3 default): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.50, c=1.0)
  *   - kSchedBeta120  (OCELOT_STREAM_SCHED_BETA_120): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.20, c=1.0)
- *   - kSchedBeta162  (SINGLETON default / OCELOT_STREAM_SCHED_BETA_162): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.62, c=1.5)
+ *   - kSchedBeta162  (OCELOT_SCHED_BETA_162): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.62, c=1.5)
  *   - kSchedHarmonic (OCELOT_STREAM_SCHED_HARMONIC): exact Yang 128-bit isqrt bracket F(k) = (k + 1)(k + 2)
  */
 
@@ -22,18 +22,13 @@ namespace ocelot {
 
 /* Internal serialized wire profile IDs (preserved for exact wire compatibility & Itanium mangling) */
 enum ocelot_stream_profile_t : int {
-    OCELOT_STREAM_PROFILE_PAIR3_21B     = 0x01,
-    OCELOT_STREAM_PROFILE_PAIR3_20B     = 0x02,
-    OCELOT_STREAM_PROFILE_PAIR3_24B     = 0x03,
-    OCELOT_STREAM_PROFILE_SINGLETON_13B = 0x04,
-    OCELOT_STREAM_PROFILE_SINGLETON_16B = 0x05,
-    OCELOT_STREAM_PROFILE_KEY128_24B    = 0x11,
-    OCELOT_STREAM_PROFILE_KEY128_PAIR3  = 0x12,
-    OCELOT_STREAM_PROFILE_KEY256_40B    = 0x21,
-    OCELOT_STREAM_PROFILE_KEY256_PAIR3  = 0x22,
+    OCELOT_STREAM_PROFILE_PAIR3_21B    = 0x01,
+    OCELOT_STREAM_PROFILE_PAIR3_20B    = 0x02,
+    OCELOT_STREAM_PROFILE_PAIR3_24B    = 0x03,
+    OCELOT_STREAM_PROFILE_KEY128_PAIR3 = 0x12,
+    OCELOT_STREAM_PROFILE_KEY256_PAIR3 = 0x22,
 };
 
-static constexpr uint32_t kStreamWireFlagS3Escape     = OCELOT_STREAM_WIRE_FLAG_S3_ESCAPE;
 static constexpr uint32_t kStreamWireFlagPinsketchD32 = OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32;
 static constexpr uint32_t kStreamWireFlagPrfAes128Mmo = OCELOT_STREAM_WIRE_FLAG_PRF_AES128_MMO;
 static constexpr uint32_t kStreamWireSchedMask        = OCELOT_STREAM_WIRE_FLAG_SCHED_MASK;
@@ -42,20 +37,13 @@ static constexpr uint32_t kStreamWireSchedBeta120     = 0x10u;
 static constexpr uint32_t kStreamWireSchedBeta162     = 0x20u;
 static constexpr uint32_t kStreamWireSchedHarmonic    = 0x30u;
 
-static inline bool core_profile_is_pair3_raw(uint32_t p) noexcept {
-    return p == static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_21B) ||
-           p == static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_20B) ||
-           p == static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_24B) ||
-           p == static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY128_PAIR3) ||
-           p == static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY256_PAIR3);
-}
-
 static inline uint32_t ocelot_resolve_schedule(ocelot_stream_profile_t profile, uint32_t flags) noexcept {
+    (void)profile;
     const uint32_t sel = flags & kStreamWireSchedMask;
     if (sel == kStreamWireSchedBeta120) return kSchedBeta120;
     if (sel == kStreamWireSchedBeta162) return kSchedBeta162;
     if (sel == kStreamWireSchedHarmonic) return kSchedHarmonic;
-    return core_profile_is_pair3_raw(static_cast<uint32_t>(profile)) ? kSchedBeta150 : kSchedBeta162;
+    return kSchedBeta150;
 }
 
 /* Exact 128-by-64 unsigned division given strict precondition hi < d (quotient fits in uint64_t) */

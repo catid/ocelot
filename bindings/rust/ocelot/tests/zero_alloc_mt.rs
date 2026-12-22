@@ -1,5 +1,5 @@
 use ocelot::{
-    total_mt_dispatches, CellKind, MtScratch, Orientation, Progress, Storage, StreamConfig,
+    total_mt_dispatches, MtScratch, Orientation, Progress, Storage, StreamConfig,
     StreamDecoder, StreamEncoder, SyncConfig, SyncDecoder, SyncEncoder,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -45,7 +45,7 @@ fn reset_counters() {
 #[test]
 fn zero_alloc_mt_stream_and_sync_hot_loops() {
     // 1. StreamEncoder + StreamDecoder 4T with reusable MtScratch (including stateful 32-shard receiver!)
-    let stream_cfg = StreamConfig::new(8, CellKind::Pair3, 16384, 256, 128)
+    let stream_cfg = StreamConfig::new(8, 16384, 256, 128)
         .unwrap()
         .with_session_id([0x42; 16]);
     let stream_plan = stream_cfg.plan(4).unwrap();

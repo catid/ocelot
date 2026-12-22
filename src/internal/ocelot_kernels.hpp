@@ -225,16 +225,16 @@ void ocelot_prf_ctx_init(
  *   3. `gf64_mul_batch`: `out[i] = a[i] * b[i] mod (T^64 + T^4 + T^3 + T + 1)`;
  *      when `b == nullptr && count == 8`, computes fused 8-lane Itoh-Tsujii inversion
  *      `out[i] = a[i]^(2^64 - 2)` (`0 -> 0`, alias-safe for `out == a`).
- *   4. `gf64_cube_batch`: `x3 = x[i]^3`; writes `out_x3[i]` (if non-null) & XORs into `*io_global_s3` (if non-null).
+ *   4. `gf64_cube_batch`: `out_x3[i] = x[i]^3` in GF(2^64) (0x1B).
  *   5. `gf64_artin_schreier_batch`: checks `((h[i]>>63)^(h[i]>>61))&1 == 0` -> `out_valid[i]`, `out_u[i] = H_AS * h[i]`.
  *   6. `gf64_pinsketch_accum_d32`: XOR-accumulates `x[i]^(2*j + 1)` (`j = 0..31`) into `syndromes_odd[0..31]`.
  *   7. `gf64_mul_scalar_xor_batch`: `io_dst[i] ^= scalar_c * src[i]` in GF(2^64) (0x1B).
- *   8. `cells_combine_homomorphic`: For `cell_count` cells of `cell_stride_bytes` in {16, 32, 48, 80},
+ *   8. `cells_combine_homomorphic`: For `cell_count` cells of `cell_stride_bytes` in {32, 48, 80},
  *      XORs the leading `cell_stride_bytes - 8` bytes and adds (`sign >= 0`) or subtracts (`sign < 0`)
  *      the trailing `uint32_t tag_sum` (at `stride - 8`) and `int32_t count` (at `stride - 4`) mod 2^32.
  *   9. `ingest_q24_stream`: Fused per-ISA Q24*Q15 skip-sampling + PRF + GF(2^64) + homomorphic cell
  *      scatter with linear Cell-0 hoisting (`sched_id` in {0, 1, 2}, `max_cells <= OCELOT_MAX_CELL`).
- *      Produces 100% bit-exact identical cells, VTC, `global_s3`, and `pinsketch_odd` as scalar oracle.
+ *      Produces 100% bit-exact identical cells, VTC, and `pinsketch_odd` as scalar oracle.
  * -------------------------------------------------------------------------- */
 
 
@@ -269,7 +269,6 @@ struct OcelotKernelTable {
     void (*gf64_cube_batch)(
         const uint64_t* x,
         uint64_t* out_x3,
-        uint64_t* io_global_s3,
         size_t count) noexcept;
 
     void (*gf64_artin_schreier_batch)(
@@ -304,14 +303,11 @@ struct OcelotKernelTable {
         uint32_t sched_id,
         uint32_t max_cells,
         uint32_t cell_stride_bytes,
-        uint32_t is_pair3,
         uint32_t upper_limbs,
-        uint32_t want_global_s3,
         uint32_t want_pinsketch,
         uint8_t* io_cells,
         uint64_t* io_vtc_lo,
         uint64_t* io_vtc_hi,
-        uint64_t* io_global_s3,
         uint64_t* io_pinsketch_odd) noexcept;
 
     void (*sync_ingest_tile)(

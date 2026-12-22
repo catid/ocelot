@@ -1,6 +1,6 @@
 use ocelot::{
     active_isa, api_version, stream_burst_interleave32_frame, stream_estimated_wire_crossover,
-    stream_schedule_tx_frame, workspace_alignment, AlignedBuf, CellKind,
+    stream_schedule_tx_frame, workspace_alignment, AlignedBuf,
     CountWidth, DiffCounts, Isa, MtScratch, Orientation, Prf, Progress, Schedule, Storage,
     StreamConfig, StreamDecoder, StreamEncoder, StreamWireHeader, SyncConfig, SyncDecoder,
     SyncEncoder, SyncWireHeader, ThreadPool, OCELOT_API_VERSION,
@@ -43,7 +43,7 @@ fn abi_diagnostics_and_send_bounds() {
     assert_eq!(api_version(), OCELOT_API_VERSION);
     assert_eq!(workspace_alignment(), 64);
     assert_eq!(active_isa(Isa::Scalar).unwrap(), Isa::Scalar);
-    assert!(stream_estimated_wire_crossover(10_000, 8, CellKind::Pair3) > 0);
+    assert!(stream_estimated_wire_crossover(10_000, 8) > 0);
     assert_eq!(stream_burst_interleave32_frame(0), 0);
     assert_eq!(stream_schedule_tx_frame(0, 4, true), 0);
 }
@@ -103,7 +103,7 @@ fn stream_wire_header_20b_cont_and_benign_duplicate_datagrams() {
     assert_eq!(&decc.session_id[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
 
     // Benign duplicate stream datagram retransmission + 8-byte continuation tag mismatch rejection
-    let cfg = StreamConfig::new(8, CellKind::Pair3, 64, 64, 16)
+    let cfg = StreamConfig::new(8, 64, 64, 16)
         .unwrap()
         .with_session_id([
             0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0,
@@ -162,14 +162,14 @@ fn stream_wire_header_20b_cont_and_benign_duplicate_datagrams() {
 
 #[test]
 fn stream_orthogonal_profiles_schedules_and_stateful_mt_receiver() {
-    for &(kb, kind, cw, sched, prf) in &[
-        (4u8, CellKind::Pair3, CountWidth::Packed8, Schedule::Auto, Prf::Aes128Mmo),
-        (8u8, CellKind::Pair3, CountWidth::Packed8Tag24, Schedule::Beta120, Prf::SipHash24),
-        (8u8, CellKind::Singleton, CountWidth::Aligned32, Schedule::Harmonic, Prf::Aes128Mmo),
-        (16u8, CellKind::Pair3, CountWidth::Packed8, Schedule::Beta162, Prf::Aes128Mmo),
-        (32u8, CellKind::Singleton, CountWidth::Packed8, Schedule::Auto, Prf::Aes128Mmo),
+    for &(kb, cw, sched, prf) in &[
+        (4u8, CountWidth::Packed8, Schedule::Auto, Prf::Aes128Mmo),
+        (8u8, CountWidth::Packed8Tag24, Schedule::Beta120, Prf::SipHash24),
+        (8u8, CountWidth::Aligned32, Schedule::Harmonic, Prf::Aes128Mmo),
+        (16u8, CountWidth::Packed8, Schedule::Beta162, Prf::Aes128Mmo),
+        (32u8, CountWidth::Packed8, Schedule::Auto, Prf::Aes128Mmo),
     ] {
-        let cfg = StreamConfig::new(kb, kind, 4096, 256, 64)
+        let cfg = StreamConfig::new(kb, 4096, 256, 64)
             .unwrap()
             .with_count_width(cw)
             .with_schedule(sched)
@@ -578,7 +578,7 @@ fn empty_frame_status_consistency() {
         SyncWireHeader::decode(&[]).unwrap_err().code(),
         sys::OCELOT_INCOMPLETE
     );
-    let scfg = StreamConfig::new(8, CellKind::Pair3, 0, 256, 32)
+    let scfg = StreamConfig::new(8, 0, 256, 32)
         .unwrap()
         .with_session_id([0x42; 16]);
     let mut sdec = StreamDecoder::new(scfg).unwrap();
@@ -637,7 +637,7 @@ fn concurrent_shared_threadpool_dispatch_safety() {
             let mut y_enc = SyncEncoder::with_scratch(y_enc_cfg, 4, &mut y_escr).unwrap();
             let mut y_dec = SyncDecoder::with_scratch(y_dec_cfg, 4, &mut y_dscr).unwrap();
 
-            let s_cfg = StreamConfig::new(8, CellKind::Pair3, 0, 256, 64)
+            let s_cfg = StreamConfig::new(8, 0, 256, 64)
                 .unwrap()
                 .with_session_id(sid)
                 .with_exporter(exporter);

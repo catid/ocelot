@@ -659,24 +659,20 @@ OCELOT_NOINLINE void avx512_gf64_mul_batch(
 }
 
 OCELOT_NOINLINE void avx512_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_global_s3, size_t count) noexcept {
+    const uint64_t* x, uint64_t* out_x3, size_t count) noexcept {
     const __m512i vlut = gf64_vlut_512();
-    __m512i vacc = _mm512_setzero_si512();
     size_t i = 0;
     for (; i + 8u <= count; i += 8u) {
         const __m512i vx = _mm512_loadu_si512(x + i);
         const __m512i x3 = gf64_mul_512(gf64_sqr_512(vx, vlut), vx, vlut);
-        if (out_x3) _mm512_storeu_si512(out_x3 + i, x3);
-        vacc = _mm512_xor_si512(vacc, x3);
+        _mm512_storeu_si512(out_x3 + i, x3);
     }
     if (i < count) {
         const __mmask8 m = static_cast<__mmask8>((1u << (count - i)) - 1u);
         const __m512i vx = _mm512_maskz_loadu_epi64(m, x + i);
         const __m512i x3 = gf64_mul_512(gf64_sqr_512(vx, vlut), vx, vlut);
-        if (out_x3) _mm512_mask_storeu_epi64(out_x3 + i, m, x3);
-        vacc = _mm512_xor_si512(vacc, _mm512_maskz_mov_epi64(m, x3));
+        _mm512_mask_storeu_epi64(out_x3 + i, m, x3);
     }
-    if (io_global_s3) *io_global_s3 ^= hxor_zmm_u64(vacc);
 }
 
 OCELOT_NOINLINE void avx512_gf64_artin_schreier_batch(
@@ -764,15 +760,7 @@ OCELOT_NOINLINE void avx512_cells_combine_homomorphic(
     const uint8_t* src = static_cast<const uint8_t*>(src_cells);
     size_t c = 0;
 
-    if (cell_stride_bytes == 16u) {
-        const __mmask16 kXor = 0x3333u, kAdd = 0xCCCCu;
-        for (; c + 4u <= cell_count; c += 4u, dst += 64u, src += 64u) {
-            const __m512i vd = _mm512_loadu_si512(dst), vs = _mm512_loadu_si512(src);
-            __m512i r = _mm512_mask_xor_epi32(vd, kXor, vd, vs);
-            r = (sign >= 0) ? _mm512_mask_add_epi32(r, kAdd, vd, vs) : _mm512_mask_sub_epi32(r, kAdd, vd, vs);
-            _mm512_storeu_si512(dst, r);
-        }
-    } else if (cell_stride_bytes == 32u) {
+    if (cell_stride_bytes == 32u) {
         const __mmask16 kXor = 0x3F3Fu, kAdd = 0xC0C0u;
         for (; c + 2u <= cell_count; c += 2u, dst += 64u, src += 64u) {
             const __m512i vd = _mm512_loadu_si512(dst), vs = _mm512_loadu_si512(src);
@@ -830,8 +818,8 @@ static inline void tu_prf_eval_batch(
     avx512_prf_eval_batch(ctx, keys, count, lo, hi, tag, wx, vtc_lo, vtc_hi, vtc_sign);
 }
 static inline void tu_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_s3, size_t n) noexcept {
-    avx512_gf64_cube_batch(x, out_x3, io_s3, n);
+    const uint64_t* x, uint64_t* out_x3, size_t n) noexcept {
+    avx512_gf64_cube_batch(x, out_x3, n);
 }
 static inline void tu_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept {

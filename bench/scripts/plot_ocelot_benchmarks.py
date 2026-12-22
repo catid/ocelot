@@ -506,8 +506,6 @@ def preflight_all_charts(agg: Dict[Tuple[Any, ...], Dict[str, Any]]) -> None:
         ("profile_c_mempool", "uniform", 8, 1000000, 1000, "ocelot", "pair3_aes", 8),
         ("profile_c_mempool", "uniform", 8, 1000000, 1000, "ocelot", "pair3_prefix_aes", 1),
         ("profile_c_mempool", "uniform", 8, 1000000, 1000, "ocelot", "pair3_prefix_aes", 8),
-        ("profile_c_mempool", "uniform", 8, 1000000, 1000, "ocelot", "singleton_s3_aes", 1),
-        ("profile_c_mempool", "uniform", 8, 1000000, 1000, "ocelot", "singleton_s3_aes", 8),
         ("profile_c_mempool", "uniform", 8, 1000000, 1000, "fixed_iblt", "oracle_135", 1),
         ("profile_c_mempool", "uniform", 8, 1000000, 1000, "fixed_iblt", "doubling", 1),
         ("profile_c_mempool", "uniform", 8, 1000000, 1000, "riblt_go", "streaming", 1),
@@ -524,8 +522,6 @@ def preflight_all_charts(agg: Dict[Tuple[Any, ...], Dict[str, Any]]) -> None:
         ("profile_b_nostr", "uniform", 32, 1000000, 1000, "ocelot", "pair3_aes", 8),
         ("profile_b_nostr", "uniform", 32, 1000000, 1000, "ocelot", "pair3_prefix_aes", 1),
         ("profile_b_nostr", "uniform", 32, 1000000, 1000, "ocelot", "pair3_prefix_aes", 8),
-        ("profile_b_nostr", "uniform", 32, 1000000, 1000, "ocelot", "singleton_s3_aes", 1),
-        ("profile_b_nostr", "uniform", 32, 1000000, 1000, "ocelot", "singleton_s3_aes", 8),
         ("profile_b_nostr", "uniform", 32, 1000000, 1000, "fixed_iblt", "oracle_135", 1),
         ("profile_b_nostr", "uniform", 32, 1000000, 1000, "riblt_go", "sketch", 1),
         ("profile_b_nostr", "uniform", 32, 1000000, 1000, "riblt_rust", "block", 1),
@@ -546,7 +542,6 @@ def preflight_all_charts(agg: Dict[Tuple[Any, ...], Dict[str, Any]]) -> None:
         ("profile_b_nostr", "uniform", 32, 100000, 1000, "negentropy", "btree_mem", 1),
         ("profile_c_mempool", "churn", 8, 250000, 2000, "ocelot", "pair3_aes", 8),
         ("profile_c_mempool", "churn", 8, 250000, 2000, "ocelot", "pair3_aes", 1),
-        ("profile_c_mempool", "churn", 8, 250000, 2000, "ocelot", "singleton_s3_aes", 1),
         ("profile_c_mempool", "churn", 8, 250000, 2000, "riblt_go", "sketch", 1),
         ("profile_c_mempool", "churn", 8, 250000, 2000, "self_sizing", "self_sizing", 1),
         ("profile_d_crdt", "10_writer_bursts", 32, 100000, 500, "ocelot", "pair3_aes", 8),
@@ -1130,7 +1125,6 @@ def plot_cpu_speed(
     ng_32b = agg[("profile_b_nostr", "uniform", 32, 1000000, 1000, "negentropy", "btree_mem", 1)]
 
     spec_8b = [
-        ("Ocelot SINGLETON+S3 (8T sender)", ("profile_c_mempool", "uniform", 8, 1000000, 1000, "ocelot", "singleton_s3_aes", 8), C_OCELOT_DARK, True, ""),
         ("Ocelot PAIR3 prefix (8T sender)*", ("profile_c_mempool", "uniform", 8, 1000000, 1000, "ocelot", "pair3_prefix_aes", 8), C_OCELOT_DARK, True, "//"),
         ("Ocelot PAIR3_21B (8T sender)", ("profile_c_mempool", "uniform", 8, 1000000, 1000, "ocelot", "pair3_aes", 8), C_OCELOT_DARK, True, ""),
         ("Fixed-IBLT (oracle d, 1T)*", ("profile_c_mempool", "uniform", 8, 1000000, 1000, "fixed_iblt", "oracle_135", 1), C_ORACLE, False, "//"),
@@ -1149,11 +1143,9 @@ def plot_cpu_speed(
     ]
 
     spec_32b = [
-        ("Ocelot KEY256_40B+S3 (8T sender)", ("profile_b_nostr", "uniform", 32, 1000000, 1000, "ocelot", "singleton_s3_aes", 8), C_OCELOT_DARK, True, ""),
         ("Ocelot KEY256_PAIR3 prefix (8T)*", ("profile_b_nostr", "uniform", 32, 1000000, 1000, "ocelot", "pair3_prefix_aes", 8), C_OCELOT_DARK, True, "//"),
         ("Ocelot KEY256_PAIR3 (8T sender)", ("profile_b_nostr", "uniform", 32, 1000000, 1000, "ocelot", "pair3_aes", 8), C_OCELOT_DARK, True, ""),
         ("Fixed-IBLT (oracle d, 1T)*", ("profile_b_nostr", "uniform", 32, 1000000, 1000, "fixed_iblt", "oracle_135", 1), C_ORACLE, False, "//"),
-        ("Ocelot KEY256_40B+S3 (1T)", ("profile_b_nostr", "uniform", 32, 1000000, 1000, "ocelot", "singleton_s3_aes", 1), C_OCELOT, True, ""),
         ("Ocelot KEY256_PAIR3 (1T)", ("profile_b_nostr", "uniform", 32, 1000000, 1000, "ocelot", "pair3_aes", 1), C_OCELOT, True, ""),
         (f"negentropy unsorted (1T, {ng_32u['rtt']} RTT)", ("profile_b_nostr", "uniform", 32, 1000000, 1000, "negentropy", "vector_unsorted", 1), C_COMP_3, False, ""),
         ("RIBLT-Go fixed sketch (1T)*", ("profile_b_nostr", "uniform", 32, 1000000, 1000, "riblt_go", "sketch", 1), C_COMP_1, False, "//"),
@@ -1346,12 +1338,10 @@ def plot_profiles(
         panel_b_texts.append(t)
 
     # --- Panel C: P2P Mempool Churn (8B keys, N=250K, d=2,000) ---
-    s3_c = agg[("profile_c_mempool", "churn", 8, 250000, 2000, "ocelot", "singleton_s3_aes", 1)]
     ss_c = agg[("profile_c_mempool", "churn", 8, 250000, 2000, "self_sizing", "self_sizing", 1)]
     memp_items = [
         ("Ocelot PAIR3_21B (8T sender)", ("profile_c_mempool", "churn", 8, 250000, 2000, "ocelot", "pair3_aes", 8), C_OCELOT_DARK, True, ""),
         ("Ocelot PAIR3_21B (1T)", ("profile_c_mempool", "churn", 8, 250000, 2000, "ocelot", "pair3_aes", 1), C_OCELOT, True, ""),
-        (f"Ocelot SINGLETON+S3 (1T, {s3_c['rtt']} RTT)", ("profile_c_mempool", "churn", 8, 250000, 2000, "ocelot", "singleton_s3_aes", 1), C_OCELOT_ALT, True, ""),
         ("RIBLT-Go fixed sketch (1T)*", ("profile_c_mempool", "churn", 8, 250000, 2000, "riblt_go", "sketch", 1), C_COMP_1, False, "//"),
         (f"Self-Sizing IBLT (1T, {ss_c['rtt']} RTT)", ("profile_c_mempool", "churn", 8, 250000, 2000, "self_sizing", "self_sizing", 1), C_COMP_3, False, ""),
     ]

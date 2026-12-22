@@ -543,29 +543,21 @@ OCELOT_NOINLINE void avx2_gf64_mul_batch(
 }
 
 OCELOT_NOINLINE void avx2_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_global_s3, size_t count) noexcept {
+    const uint64_t* x, uint64_t* out_x3, size_t count) noexcept {
     const __m128i vlut = gf64_vlut_128();
-    __m128i acc = _mm_setzero_si128();
     size_t i = 0;
     for (; i + 4u <= count; i += 4u) {
         const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i));
         const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i + 2));
         const __m128i r0 = gf64_mul_128(gf64_mul_128(v0, v0, vlut), v0, vlut);
         const __m128i r1 = gf64_mul_128(gf64_mul_128(v1, v1, vlut), v1, vlut);
-        if (out_x3) {
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out_x3 + i), r0);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out_x3 + i + 2), r1);
-        }
-        acc = _mm_xor_si128(acc, _mm_xor_si128(r0, r1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_x3 + i), r0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_x3 + i + 2), r1);
     }
-    uint64_t s3 = hxor_xmm_u64(acc);
     for (; i < count; ++i) {
         const uint64_t xi = x[i];
-        const uint64_t x3 = gf64_mul_1x(gf64_mul_1x(xi, xi, vlut), xi, vlut);
-        if (out_x3) out_x3[i] = x3;
-        s3 ^= x3;
+        out_x3[i] = gf64_mul_1x(gf64_mul_1x(xi, xi, vlut), xi, vlut);
     }
-    if (io_global_s3) *io_global_s3 ^= s3;
 }
 
 OCELOT_NOINLINE void avx2_gf64_artin_schreier_batch(
@@ -640,15 +632,7 @@ OCELOT_NOINLINE void avx2_cells_combine_homomorphic(
     uint8_t* dst = static_cast<uint8_t*>(dst_cells);
     const uint8_t* src = static_cast<const uint8_t*>(src_cells);
     size_t c = 0;
-    if (cell_stride_bytes == 16u) {
-        for (; c + 2u <= cell_count; c += 2u, dst += 32u, src += 32u) {
-            const __m256i vd = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst));
-            const __m256i vs = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
-            const __m256i vx = _mm256_xor_si256(vd, vs);
-            const __m256i va = (sign >= 0) ? _mm256_add_epi32(vd, vs) : _mm256_sub_epi32(vd, vs);
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm256_blend_epi32(vx, va, 0xCC));
-        }
-    } else if (cell_stride_bytes == 32u) {
+    if (cell_stride_bytes == 32u) {
         for (; c < cell_count; ++c, dst += 32u, src += 32u) {
             const __m256i vd = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst));
             const __m256i vs = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
@@ -717,8 +701,8 @@ static inline void tu_prf_eval_batch(
     avx2_prf_eval_batch(ctx, keys, count, lo, hi, tag, wx, vtc_lo, vtc_hi, vtc_sign);
 }
 static inline void tu_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_s3, size_t n) noexcept {
-    avx2_gf64_cube_batch(x, out_x3, io_s3, n);
+    const uint64_t* x, uint64_t* out_x3, size_t n) noexcept {
+    avx2_gf64_cube_batch(x, out_x3, n);
 }
 static inline void tu_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept {

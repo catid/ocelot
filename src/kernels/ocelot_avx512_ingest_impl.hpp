@@ -15,7 +15,7 @@
  *   - 100% pure integer AVX-512F/BW/VL/DQ + BMI1/BMI2/POPCNT (0 AVX-512CD, 0 FP, 0 GFNI)
  *   - 0 `%zmm` register stack spills (call-free leaf loops, state passed by pointer)
  *   - `.su <= 10 KiB` (strictly <= 12,288 B ceiling)
- *   - 100% bit-exact wire parity with `ocelot_get_kernels_scalar()` across all 9 profiles & 3 Q24 schedules
+ *   - 100% bit-exact wire parity with `ocelot_get_kernels_scalar()` across all 5 profiles & 3 Q24 schedules
  */
 
 static OCELOT_A512_INGEST_INLINE void ingest_xor_u64_u(uint8_t* p, uint64_t rhs) noexcept {
@@ -141,7 +141,7 @@ static OCELOT_A512_INGEST_INLINE void step16_q24_interleaved(
 }
 
 /* ==========================================================================
- * Path A: Narrow Keys (upper_limbs == 0: SINGLETON_13B [16B] & PAIR3 [32B])
+ * Path A: Narrow Keys (upper_limbs == 0: PAIR3 [32B])
  * ========================================================================== */
 
 static constexpr size_t kA512NarrowStage = 128u;
@@ -339,12 +339,10 @@ OCELOT_NOINLINE void ingest_narrow_avx512(
     size_t key_count,
     int32_t sign,
     uint32_t max_cells,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint8_t* io_cells,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd,
     const Q24SchedSpec* sched) noexcept {
     constexpr uint32_t stride = IsPair3 ? 32u : 16u;
@@ -379,10 +377,7 @@ OCELOT_NOINLINE void ingest_narrow_avx512(
                               st.q_st + base, st.q_inc + base, st.q_tag + base, st.q_x0 + base,
                               io_vtc_lo, io_vtc_hi, sign);
             if constexpr (IsPair3) {
-                tu_gf64_cube_batch(st.q_x0 + base, st.q_x3 + base,
-                                   (want_global_s3 && io_global_s3) ? &io_global_s3[0] : nullptr, ch);
-            } else if (want_global_s3 && io_global_s3) {
-                tu_gf64_cube_batch(st.q_x0 + base, nullptr, &io_global_s3[0], ch);
+                tu_gf64_cube_batch(st.q_x0 + base, st.q_x3 + base, ch);
             }
             if (want_pinsketch && io_pinsketch_odd) {
                 tu_gf64_pinsketch_accum_d32(st.q_x0 + base, ch, io_pinsketch_odd);
@@ -479,13 +474,10 @@ OCELOT_NOINLINE void stage_prf_wide_avx512(
     const uint8_t* cptr,
     size_t ch,
     int32_t sign,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd) noexcept {
     const uint32_t kb = prf_ctx->key_bytes;
     const uint32_t num_val = 1u + upper_limbs;
@@ -497,10 +489,7 @@ OCELOT_NOINLINE void stage_prf_wide_avx512(
     tu_prf_eval_batch(prf_ctx, cptr, ch,
                       s->q_st + base, s->q_inc + base, s->q_tag + base, wx,
                       io_vtc_lo, io_vtc_hi, sign);
-    if (is_pair3 || (want_global_s3 && io_global_s3)) {
-        tu_gf64_cube_batch(wx, is_pair3 ? wx_cube : nullptr,
-                           (want_global_s3 && io_global_s3) ? &io_global_s3[0] : nullptr, ch);
-    }
+    tu_gf64_cube_batch(wx, wx_cube, ch);
     if (want_pinsketch && io_pinsketch_odd) {
         tu_gf64_pinsketch_accum_d32(wx, ch, io_pinsketch_odd);
     }
@@ -514,17 +503,7 @@ OCELOT_NOINLINE void stage_prf_wide_avx512(
         for (size_t i = 0; i < ch; ++i) {
             uv[l][i] = load_le64(cptr + i * kb + 8u * (1u + l));
         }
-        if (is_pair3 || (want_global_s3 && io_global_s3)) {
-            tu_gf64_mul_batch(wx, uv[l], um[l], ch);
-            if (want_global_s3 && io_global_s3) {
-                uint64_t acc = io_global_s3[1u + l];
-#if defined(__clang__)
-                #pragma clang loop vectorize(disable) interleave(disable)
-#endif
-                for (size_t i = 0; i < ch; ++i) acc ^= um[l][i];
-                io_global_s3[1u + l] = acc;
-            }
-        }
+        tu_gf64_mul_batch(wx, uv[l], um[l], ch);
     }
 #if defined(__clang__)
     #pragma clang loop vectorize(disable) interleave(disable)
@@ -533,10 +512,8 @@ OCELOT_NOINLINE void stage_prf_wide_avx512(
         uint64_t* dst = s->q_words[base + i];
         dst[0] = wx[i];
         for (uint32_t l = 0; l < upper_limbs; ++l) dst[1u + l] = uv[l][i];
-        if (is_pair3) {
-            dst[num_val] = wx_cube[i];
-            for (uint32_t l = 0; l < upper_limbs; ++l) dst[num_val + 1u + l] = um[l][i];
-        }
+        dst[num_val] = wx_cube[i];
+        for (uint32_t l = 0; l < upper_limbs; ++l) dst[num_val + 1u + l] = um[l][i];
     }
 }
 
@@ -737,14 +714,11 @@ OCELOT_NOINLINE void ingest_wide_avx512(
     size_t key_count,
     int32_t sign,
     uint32_t max_cells,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint8_t* io_cells,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd,
     const Q24SchedSpec* sched) noexcept {
     const uint32_t kb = prf_ctx->key_bytes;
@@ -774,8 +748,8 @@ OCELOT_NOINLINE void ingest_wide_avx512(
             const size_t ch = ((key_count - key_pos) > lim) ? lim : (key_count - key_pos);
             const size_t base = st.q_tail;
             stage_prf_wide_avx512(&st, base, prf_ctx, keys + key_pos * kb, ch, sign,
-                                  is_pair3, upper_limbs, want_global_s3, want_pinsketch,
-                                  io_vtc_lo, io_vtc_hi, io_global_s3, io_pinsketch_odd);
+                                  upper_limbs, want_pinsketch,
+                                  io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
             key_pos += ch;
             if (max_cells < 0x7FFFFFF0u) v16_stage_hop0_wide<NumWords, true>(&st, base, ch, max_cells, sign, c0_words, c0_tag, sched);
             else v16_stage_hop0_wide<NumWords, false>(&st, base, ch, max_cells, sign, c0_words, c0_tag, sched);
@@ -829,41 +803,29 @@ OCELOT_NOINLINE void tu_ingest_q24_stream(
     uint32_t sched_id,
     uint32_t max_cells,
     uint32_t cell_stride_bytes,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint8_t* io_cells,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd) noexcept {
     if (key_count == 0u || max_cells == 0u) return;
     const Q24SchedSpec sched = q24_sched_spec(sched_id);
     const uint8_t* ptr = static_cast<const uint8_t*>(keys);
+
     if (upper_limbs == 0u) {
-        if (is_pair3 && cell_stride_bytes == 32u) {
-            ingest_narrow_avx512<true>(prf_ctx, ptr, key_count, sign, max_cells,
-                                       want_global_s3, want_pinsketch, io_cells,
-                                       io_vtc_lo, io_vtc_hi, io_global_s3, io_pinsketch_odd, &sched);
-        } else {
-            ingest_narrow_avx512<false>(prf_ctx, ptr, key_count, sign, max_cells,
-                                        want_global_s3, want_pinsketch, io_cells,
-                                        io_vtc_lo, io_vtc_hi, io_global_s3, io_pinsketch_odd, &sched);
-        }
+        ingest_narrow_avx512<true>(prf_ctx, ptr, key_count, sign, max_cells,
+                                   want_pinsketch, io_cells,
+                                   io_vtc_lo, io_vtc_hi, io_pinsketch_odd, &sched);
         return;
     }
     if (cell_stride_bytes == 80u) {
         ingest_wide_avx512<8u, 80u>(prf_ctx, ptr, key_count, sign, max_cells,
-                                    is_pair3, upper_limbs, want_global_s3, want_pinsketch,
-                                    io_cells, io_vtc_lo, io_vtc_hi, io_global_s3, io_pinsketch_odd, &sched);
-    } else if (cell_stride_bytes == 48u) {
-        ingest_wide_avx512<4u, 48u>(prf_ctx, ptr, key_count, sign, max_cells,
-                                    is_pair3, upper_limbs, want_global_s3, want_pinsketch,
-                                    io_cells, io_vtc_lo, io_vtc_hi, io_global_s3, io_pinsketch_odd, &sched);
+                                    upper_limbs, want_pinsketch,
+                                    io_cells, io_vtc_lo, io_vtc_hi, io_pinsketch_odd, &sched);
     } else {
-        ingest_wide_avx512<2u, 32u>(prf_ctx, ptr, key_count, sign, max_cells,
-                                    is_pair3, upper_limbs, want_global_s3, want_pinsketch,
-                                    io_cells, io_vtc_lo, io_vtc_hi, io_global_s3, io_pinsketch_odd, &sched);
+        ingest_wide_avx512<4u, 48u>(prf_ctx, ptr, key_count, sign, max_cells,
+                                    upper_limbs, want_pinsketch,
+                                    io_cells, io_vtc_lo, io_vtc_hi, io_pinsketch_odd, &sched);
     }
 }

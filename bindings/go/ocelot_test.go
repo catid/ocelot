@@ -47,7 +47,7 @@ func TestDiagnosticsAnd20BContWireHeader(t *testing.T) {
 	if err != nil || isa != ocelot.ISAScalar {
 		t.Fatalf("ActiveISA(Scalar): isa=%v err=%v", isa, err)
 	}
-	if ocelot.StreamEstimatedWireCrossover(10000, 8, ocelot.CellPair3) == 0 {
+	if ocelot.StreamEstimatedWireCrossover(10000, 8) == 0 {
 		t.Fatalf("expected non-zero crossover")
 	}
 	if ocelot.StreamBurstInterleave32Frame(0) != 0 {
@@ -61,7 +61,7 @@ func TestDiagnosticsAnd20BContWireHeader(t *testing.T) {
 	for i := range sid {
 		sid[i] = byte(0x10 + i)
 	}
-	planCfg := ocelot.NewStreamConfig(8, ocelot.CellPair3, 0, 128, 32)
+	planCfg := ocelot.NewStreamConfig(8, 0, 128, 32)
 	plan, err := planCfg.Plan(1)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
@@ -102,21 +102,20 @@ func TestDiagnosticsAnd20BContWireHeader(t *testing.T) {
 func TestStreamOrthogonalProfilesDuplicatesLiveOpsAndMerge(t *testing.T) {
 	type spec struct {
 		kb    uint8
-		kind  ocelot.CellKind
 		cw    ocelot.CountWidth
 		sched ocelot.Schedule
 		prf   ocelot.Prf
 	}
 	cases := []spec{
-		{4, ocelot.CellPair3, ocelot.CountPacked8, ocelot.SchedAuto, ocelot.PrfAes128Mmo},
-		{8, ocelot.CellPair3, ocelot.CountPacked8Tag24, ocelot.SchedBeta120, ocelot.PrfSipHash24},
-		{8, ocelot.CellSingleton, ocelot.CountAligned32, ocelot.SchedHarmonic, ocelot.PrfAes128Mmo},
-		{16, ocelot.CellPair3, ocelot.CountPacked8, ocelot.SchedBeta162, ocelot.PrfAes128Mmo},
-		{32, ocelot.CellSingleton, ocelot.CountPacked8, ocelot.SchedAuto, ocelot.PrfAes128Mmo},
+		{4, ocelot.CountPacked8, ocelot.SchedAuto, ocelot.PrfAes128Mmo},
+		{8, ocelot.CountPacked8Tag24, ocelot.SchedBeta120, ocelot.PrfSipHash24},
+		{8, ocelot.CountAligned32, ocelot.SchedHarmonic, ocelot.PrfAes128Mmo},
+		{16, ocelot.CountPacked8, ocelot.SchedBeta162, ocelot.PrfAes128Mmo},
+		{32, ocelot.CountPacked8, ocelot.SchedAuto, ocelot.PrfAes128Mmo},
 	}
 
 	for _, tc := range cases {
-		cfg := ocelot.NewStreamConfig(tc.kb, tc.kind, 4096, 256, 64)
+		cfg := ocelot.NewStreamConfig(tc.kb, 4096, 256, 64)
 		cfg.CountWidth = tc.cw
 		cfg.Schedule = tc.sched
 		cfg.Prf = tc.prf
@@ -201,7 +200,7 @@ func TestStreamOrthogonalProfilesDuplicatesLiveOpsAndMerge(t *testing.T) {
 	}
 
 	// AddKey, RemoveKey, MergePartial & self-merge rejection
-	cfg := ocelot.NewStreamConfig(8, ocelot.CellPair3, 128, 128, 32)
+	cfg := ocelot.NewStreamConfig(8, 128, 128, 32)
 	cfg.SessionID[0] = 0x99
 	e1, err := ocelot.NewStreamEncoder(cfg)
 	if err != nil {
@@ -727,7 +726,7 @@ func TestOcsy4LangKatParity(t *testing.T) {
 func TestGoISABoundsEmptyFramesAndScopedDiffView(t *testing.T) {
 	var sid [16]byte
 	sid[0] = 0x81
-	scfg := ocelot.NewStreamConfig(8, ocelot.CellPair3, 0, 256, 32)
+	scfg := ocelot.NewStreamConfig(8, 0, 256, 32)
 	scfg.SessionID = sid
 	scfg.ISA = ocelot.ISA(257)
 	if _, err := scfg.Plan(1); err == nil {

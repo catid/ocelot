@@ -10,7 +10,7 @@ Start with [`math.md`](math.md) for a 5-minute conceptual overview, or [`code_ma
 | :---: | :--- | :--- |
 | **1** | [`01-skip-samplers-and-radix-slab.md`](docs/math/01-skip-samplers-and-radix-slab.md) | Streaming PRFs (`SipHash-2-4-128` vs `AES-128-MMO`), zero-FP `Q24 * Q15` & `HARMONIC` skip samplers, L2-resident fused AVX-512 `VPEXPANDQ` ingestion, and `512`-cell L1D radix slabs (`Sampler.lean`, `6` theorems). |
 | **2** | [`02-gf64-pair3-and-artin-schreier.md`](docs/math/02-gf64-pair3-and-artin-schreier.md) | $`\mathbb{F}_{2^{64}}`$ (`0x1B`) carryless reduction, `10`-multiply (`+ 63` squarings) portable scalar & `8`-multiply (`24`-way Montgomery-batched) SIMD Itoh–Tsujii inversion (matching `10`-multiply Lean `gf64Inv`), degree-2 `PAIR3` Newton/BCH equations, `0xA000000000000000` trace mask & `512 B` Artin–Schreier solver $`H_{\mathrm{AS}}`$, and multi-limb `16 B`/`32 B` linear recovery (`Gf64Poly0x1B.lean` & `BchPairCell.lean`, `11` theorems). |
-| **3** | [`03-pinsketch-peeling-and-vtc.md`](docs/math/03-pinsketch-peeling-and-vtc.md) | Packet-0 `PinSketch` (`d <= 32` nonzero in `640 B`), joint singleton + `PAIR3` peeling, `global_s3` degree-2 escape, burst-loss 32-frame interleaver, and wrapping $`\mathbb{Z}/2^{128}\mathbb{Z}`$ `VTC-128` conditional commit soundness (`Peeling.lean`, `PinSketch.lean`, `Summary.lean`, `11` theorems). |
+| **3** | [`03-pinsketch-peeling-and-vtc.md`](docs/math/03-pinsketch-peeling-and-vtc.md) | Packet-0 `PinSketch` (`d <= 32` nonzero in `640 B`), joint degree-1 + `PAIR3` peeling, burst-loss 32-frame interleaver, and wrapping $`\mathbb{Z}/2^{128}\mathbb{Z}`$ `VTC-128` conditional commit soundness (`Peeling.lean`, `PinSketch.lean`, `Summary.lean`, `11` theorems). |
 | **4** | [`04-lean4-theorems-isa-and-references.md`](docs/math/04-lean4-theorems-isa-and-references.md) | Complete **`34`-theorem Lean 4 inventory** (`31` primary + `3` supplemental across `9` modules), **`15`-slot per-TU SIMD dispatch table** (`9` hardware/software tiers + pure-`SSSE3` sync split), `OCL1`/`OCLC` & `OCSY` `1.0` wire headers, and primary bibliography. |
 | **5** | [`05-rateless-sync-haar-bch3.md`](docs/math/05-rateless-sync-haar-bch3.md) | One-way rateless sync (`ocelot_sync_*`, `OCSY` `1.0`) Plane 1: `4`-round (`2`-`AESENC`/round) Feistel key whitening across `8/16/32 B`, `DualVtc128`, $`\mathbb{F}_{2^{48}}`$ (`0x2D`) two-pass carryless reduction & `9`-multiply `+` square inversion, zero-bit child parity & right-child Haar tree splits (`3`-bit `SplitMix64` `chk3`), transactional `BCH(3)` peeling, `JTC` full-radius (`12`/`24`) global-moment endgame with closed-form `L = 4` quartic & deterministic 48-basis Frobenius table splitting, zero-locator parity, and $`2^{-48}`$ collision analysis (`SyncSplitParity.lean` & `SyncGf48Poly0x2D.lean`, `4` theorems). |
 | **6** | [`06-grouped-payload-and-orientation.md`](docs/math/06-grouped-payload-and-orientation.md) | One-way rateless sync Plane 2: `128`-group parallel local elimination, piecewise pure-integer global Haar coupling (`min(b, 6133, max(2048, ceil(32*sqrt(b))))`), disjoint-leaf push-down, `512`-column slab-major `4`-bit (`6`-bit on `AVX-512` & `AVX2` + parallel trailing slabs) / `8`-bit Four-Russians `M4RI`, `rank_deficit` early gating, `11`-row `GF(256)` (`0x11B`) dense completion with packed stateless orientation column, decoupled owned (SipHash-1-3, 32-sharded at `>= 16,384` slots / parallel MT at `>= 2,048` keys) / sorted-view / stateless 1-bit multiplicity-$`w_i`$ $`\mathbb{Z}/4\mathbb{Z} \to \mathbb{F}_2`$ orientation, MSB radix commit sort, and `Q1`/`Q2` arena overlays (`SyncMod4Orient.lean`, `2` theorems). |
@@ -34,19 +34,15 @@ Start with [`math.md`](math.md) for a 5-minute conceptual overview, or [`code_ma
 
 ---
 
-## Summary of `ocelot_stream_*` Wire Cell Layouts (`9` Orthogonal `(key_bytes, cell_kind, count_width)` Tuples)
+## Summary of `ocelot_stream_*` `PAIR3` Wire Cell Layouts (`5` `(key_bytes, count_width)` Profiles)
 
-| Config `(key_bytes, cell_kind, count_width)` | Wire Profile ID | Wire / Cell | RAM Stride | Algebraic Payload | Tag / Count on Wire |
+| Config `(key_bytes, count_width)` | Wire Profile ID | Wire / Cell | RAM Stride | Algebraic Payload | Tag / Count on Wire |
 | :--- | :---: | ---: | ---: | :--- | :--- |
-| `(4/8 B, PAIR3, PACKED8)` *(default)* | `0x01` | `21 B` | `32 B` | `wx0`, `s3` (`16 B`) | `tag32` + `cnt8` |
-| `(4/8 B, PAIR3, PACKED8_TAG24)` | `0x02` | `20 B` | `32 B` | `wx0`, `s3` (`16 B`) | `tag24` + `cnt8` |
-| `(4/8 B, PAIR3, ALIGNED32)` | `0x03` | `24 B` | `32 B` | `wx0`, `s3` (`16 B`) | `tag32` + `cnt32` |
-| `(4/8 B, SINGLETON, PACKED8)` | `0x04` | `13 B` | `16 B` | `wx0` (`8 B`) | `tag32` + `cnt8` |
-| `(4/8 B, SINGLETON, ALIGNED32)` | `0x05` | `16 B` | `16 B` | `wx0` (`8 B`) | `tag32` + `cnt32` |
-| `(16 B, SINGLETON, PACKED8/ALIGNED32)` | `0x11` | `24 B` | `32 B` | `wx0`, `x1` (`16 B`) | `tag32` + `cnt32` |
-| `(16 B, PAIR3, PACKED8)` | `0x12` | `37 B` | `48 B` | `wx0`, `x1`, `s3`, `m1` (`32 B`) | `tag32` + `cnt8` |
-| `(32 B, SINGLETON, PACKED8/ALIGNED32)` | `0x21` | `40 B` | `48 B` | `wx0`, `x1`, `x2`, `x3` (`32 B`) | `tag32` + `cnt32` |
-| `(32 B, PAIR3, PACKED8)` | `0x22` | `69 B` | `80 B` | `wx0..x3`, `s3`, `m1..m3` (`64 B`) | `tag32` + `cnt8` |
+| `(4/8 B, PACKED8)` *(default)* | `0x01` | `21 B` | `32 B` | `wx0`, `s3` (`16 B`) | `tag32` + `cnt8` |
+| `(4/8 B, PACKED8_TAG24)` | `0x02` | `20 B` | `32 B` | `wx0`, `s3` (`16 B`) | `tag24` + `cnt8` |
+| `(4/8 B, ALIGNED32)` | `0x03` | `24 B` | `32 B` | `wx0`, `s3` (`16 B`) | `tag32` + `cnt32` |
+| `(16 B, PACKED8)` | `0x12` | `37 B` | `48 B` | `wx0`, `x1`, `s3`, `m1` (`32 B`) | `tag32` + `cnt8` |
+| `(32 B, PACKED8)` | `0x22` | `69 B` | `80 B` | `wx0..x3`, `s3`, `m1..m3` (`64 B`) | `tag32` + `cnt8` |
 
 ---
 

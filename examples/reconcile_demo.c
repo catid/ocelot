@@ -47,7 +47,6 @@ int main(void) {
 
     memset(&cfg, 0, sizeof(cfg));
     cfg.key_bytes  = 8u;
-    cfg.cell_kind  = (uint8_t)OCELOT_CELL_PAIR3;
     cfg.flags      = OCELOT_STREAM_FLAG_PINSKETCH_D32;
     cfg.max_keys   = 256u;
     cfg.max_cells  = 128u;

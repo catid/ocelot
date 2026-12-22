@@ -16,7 +16,6 @@ def main() -> None:
     # 1. 1-RTT Packet-0 PinSketch + 4T encoder
     scfg = ocelot.StreamConfig(
         key_bytes=8,
-        cell_kind=ocelot.CellKind.PAIR3,
         max_keys=2048,
         max_cells=512,
         max_diff=512,

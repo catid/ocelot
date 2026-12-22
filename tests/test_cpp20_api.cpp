@@ -185,7 +185,6 @@ static void test_cpp20_wrapper_api() {
         for (uint32_t i = 0u; i < 32u; ++i) exporter[i] = static_cast<uint8_t>(0x11u + i);
         ocelot_stream_config_t scfg{};
         scfg.key_bytes   = 8u;
-        scfg.cell_kind   = OCELOT_CELL_PAIR3;
         scfg.max_keys    = 64u;
         scfg.max_cells   = 64u;
         scfg.max_diff    = 16u;

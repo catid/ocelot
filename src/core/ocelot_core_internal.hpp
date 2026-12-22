@@ -95,38 +95,25 @@ struct ProfileSpec {
     uint32_t key_bytes_max;
     uint32_t upper_limbs;      /* 0 for 4B/8B, 1 for 16B, 3 for 32B */
     uint32_t tag_mask;         /* 0x00FFFFFFu for PAIR3_20B, else 0xFFFFFFFFu */
-    bool     is_pair3;
     bool     is_cnt8;
 };
 
 static inline bool get_profile_spec_raw(uint32_t raw_profile, ProfileSpec& out) noexcept {
     switch (raw_profile) {
         case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_21B):
-            out = {21u, 32u, 4u, 8u, 0u, 0xFFFFFFFFu, true, true};
+            out = {21u, 32u, 4u, 8u, 0u, 0xFFFFFFFFu, true};
             return true;
         case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_20B):
-            out = {20u, 32u, 4u, 8u, 0u, 0x00FFFFFFu, true, true};
+            out = {20u, 32u, 4u, 8u, 0u, 0x00FFFFFFu, true};
             return true;
         case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_PAIR3_24B):
-            out = {24u, 32u, 4u, 8u, 0u, 0xFFFFFFFFu, true, false};
-            return true;
-        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_SINGLETON_13B):
-            out = {13u, 16u, 4u, 8u, 0u, 0xFFFFFFFFu, false, true};
-            return true;
-        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_SINGLETON_16B):
-            out = {16u, 16u, 4u, 8u, 0u, 0xFFFFFFFFu, false, false};
-            return true;
-        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY128_24B):
-            out = {24u, 32u, 16u, 16u, 1u, 0xFFFFFFFFu, false, false};
+            out = {24u, 32u, 4u, 8u, 0u, 0xFFFFFFFFu, false};
             return true;
         case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY128_PAIR3):
-            out = {37u, 48u, 16u, 16u, 1u, 0xFFFFFFFFu, true, true};
-            return true;
-        case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY256_40B):
-            out = {40u, 48u, 32u, 32u, 3u, 0xFFFFFFFFu, false, false};
+            out = {37u, 48u, 16u, 16u, 1u, 0xFFFFFFFFu, true};
             return true;
         case static_cast<uint32_t>(OCELOT_STREAM_PROFILE_KEY256_PAIR3):
-            out = {69u, 80u, 32u, 32u, 3u, 0xFFFFFFFFu, true, true};
+            out = {69u, 80u, 32u, 32u, 3u, 0xFFFFFFFFu, true};
             return true;
         default:
             return false;
@@ -157,13 +144,6 @@ struct InternalStreamConfig {
     uint8_t  remote_commitment[32];
 };
 
-static inline uint32_t get_s3_trailer_bytes(const ProfileSpec& spec, uint32_t wire_flags) noexcept {
-    if ((wire_flags & kStreamWireFlagS3Escape) == 0u || spec.is_pair3) return 0u;
-    if (spec.upper_limbs == 1u) return 16u;
-    if (spec.upper_limbs == 3u) return 32u;
-    return 8u;
-}
-
 static inline ocelot_status_t resolve_public_stream_config(
     const ::ocelot_stream_config_t* pub,
     InternalStreamConfig& out,
@@ -176,53 +156,30 @@ static inline ocelot_status_t resolve_public_stream_config(
     const uint32_t kb = (pub->key_bytes == 0u) ? 8u : static_cast<uint32_t>(pub->key_bytes);
     if (kb != 4u && kb != 8u && kb != 16u && kb != 32u) return OCELOT_INVALID_SIZE;
 
-    if (pub->cell_kind > static_cast<uint8_t>(OCELOT_CELL_SINGLETON)) return OCELOT_UNSUPPORTED_PROFILE;
     if (pub->count_width > static_cast<uint8_t>(OCELOT_COUNT_PACKED8_TAG24)) return OCELOT_UNSUPPORTED_PROFILE;
     if (pub->schedule > static_cast<uint8_t>(OCELOT_SCHED_HARMONIC)) return OCELOT_UNSUPPORTED_FLAGS;
     if (pub->prf > static_cast<uint8_t>(OCELOT_PRF_SIPHASH24)) return OCELOT_UNSUPPORTED_FLAGS;
 
-    const uint16_t valid_pub_flags = OCELOT_STREAM_FLAG_NO_S3_ESCAPE | OCELOT_STREAM_FLAG_PINSKETCH_D32;
+    const uint16_t valid_pub_flags = OCELOT_STREAM_FLAG_PINSKETCH_D32;
     if ((pub->flags & ~valid_pub_flags) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
     if ((pub->flags & OCELOT_STREAM_FLAG_PINSKETCH_D32) != 0u && kb > 8u) {
         return OCELOT_UNSUPPORTED_FLAGS;
     }
 
     uint32_t wire_prof = 0u;
-    const bool is_pair3 = (pub->cell_kind == static_cast<uint8_t>(OCELOT_CELL_PAIR3));
     if (kb <= 8u) {
-        if (is_pair3) {
-            if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_PACKED8)) wire_prof = OCELOT_STREAM_PROFILE_PAIR3_21B;
-            else if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_ALIGNED32)) wire_prof = OCELOT_STREAM_PROFILE_PAIR3_24B;
-            else wire_prof = OCELOT_STREAM_PROFILE_PAIR3_20B;
-        } else {
-            if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_PACKED8)) wire_prof = OCELOT_STREAM_PROFILE_SINGLETON_13B;
-            else if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_ALIGNED32)) wire_prof = OCELOT_STREAM_PROFILE_SINGLETON_16B;
-            else return OCELOT_UNSUPPORTED_PROFILE;
-        }
+        if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_PACKED8)) wire_prof = OCELOT_STREAM_PROFILE_PAIR3_21B;
+        else if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_ALIGNED32)) wire_prof = OCELOT_STREAM_PROFILE_PAIR3_24B;
+        else wire_prof = OCELOT_STREAM_PROFILE_PAIR3_20B;
     } else if (kb == 16u) {
-        if (is_pair3) {
-            if (pub->count_width != static_cast<uint8_t>(OCELOT_COUNT_PACKED8)) return OCELOT_UNSUPPORTED_PROFILE;
-            wire_prof = OCELOT_STREAM_PROFILE_KEY128_PAIR3;
-        } else {
-            if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_PACKED8_TAG24)) return OCELOT_UNSUPPORTED_PROFILE;
-            wire_prof = OCELOT_STREAM_PROFILE_KEY128_24B;
-        }
+        if (pub->count_width != static_cast<uint8_t>(OCELOT_COUNT_PACKED8)) return OCELOT_UNSUPPORTED_PROFILE;
+        wire_prof = OCELOT_STREAM_PROFILE_KEY128_PAIR3;
     } else {
-        if (is_pair3) {
-            if (pub->count_width != static_cast<uint8_t>(OCELOT_COUNT_PACKED8)) return OCELOT_UNSUPPORTED_PROFILE;
-            wire_prof = OCELOT_STREAM_PROFILE_KEY256_PAIR3;
-        } else {
-            if (pub->count_width == static_cast<uint8_t>(OCELOT_COUNT_PACKED8_TAG24)) return OCELOT_UNSUPPORTED_PROFILE;
-            wire_prof = OCELOT_STREAM_PROFILE_KEY256_40B;
-        }
+        if (pub->count_width != static_cast<uint8_t>(OCELOT_COUNT_PACKED8)) return OCELOT_UNSUPPORTED_PROFILE;
+        wire_prof = OCELOT_STREAM_PROFILE_KEY256_PAIR3;
     }
 
     uint32_t wire_flags = 0u;
-    if (!is_pair3 && (pub->flags & OCELOT_STREAM_FLAG_NO_S3_ESCAPE) == 0u) {
-        wire_flags |= kStreamWireFlagS3Escape;
-    } else if (is_pair3 && (pub->flags & OCELOT_STREAM_FLAG_NO_S3_ESCAPE) != 0u) {
-        return OCELOT_UNSUPPORTED_FLAGS;
-    }
     if ((pub->flags & OCELOT_STREAM_FLAG_PINSKETCH_D32) != 0u) {
         wire_flags |= kStreamWireFlagPinsketchD32;
     }
@@ -272,7 +229,6 @@ ocelot_status_t stream_compute_encoder_sizes(
     size_t& ws_out,
     size_t& sc_out) noexcept;
 
-ocelot_status_t stream_decoder_try_s3_escape_internal(ocelot_stream_decoder_t *decoder) noexcept;
 ocelot_status_t stream_decoder_step_peel_internal(
     ocelot_stream_decoder_t *decoder, uint32_t pop_budget) noexcept;
 
@@ -811,7 +767,6 @@ bool ocelot_pinsketch_solve_d32(
 struct alignas(64) MtWorkerSlice {
     uint64_t    vtc_lo;
     uint64_t    vtc_hi;
-    uint64_t    global_s3[4];
     uint64_t    pinsketch_odd[32];
     uint64_t    commit_acc[4];
     uint8_t*    cells;
@@ -847,7 +802,6 @@ void ocelot_accum_keys_into_sketch(
     uint8_t* io_cells,
     uint64_t& io_vtc_lo,
     uint64_t& io_vtc_hi,
-    uint64_t io_global_s3[4],
     uint64_t io_pinsketch_odd[32],
     uint64_t io_commit[4],
     uint32_t commitment_bytes,
@@ -865,7 +819,6 @@ struct alignas(64) ocelot_stream_encoder_t {
     size_t                            init_cell_arena_bytes;
     uint64_t                          vtc_lo;
     uint64_t                          vtc_hi;
-    uint64_t                          global_s3[4];
     uint64_t                          pinsketch_odd[32];
     uint64_t                          commit_acc[4];
     uint8_t*                          cells;
@@ -887,7 +840,6 @@ struct alignas(64) ocelot_stream_decoder_t {
 
     uint64_t                          diff_vtc_lo;
     uint64_t                          diff_vtc_hi;
-    uint64_t                          diff_s3[4];
     uint64_t                          diff_pinsketch_odd[32];
     uint64_t                          local_commit[4];
 
@@ -945,7 +897,6 @@ struct alignas(64) ocelot_stream_decoder_t {
     bool                              capacity_exceeded;
     bool                              gate_awake;
     bool                              stateful_pinsketch_tried;
-    bool                              s3_escape_failed;
     uint32_t                          gate_adj_cursor;
     uint32_t                          gate_threshold_x100;
     uint64_t                          local_keys_ingested;

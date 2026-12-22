@@ -19,11 +19,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 pub use sys::{
-    OCELOT_API_VERSION, OCELOT_STREAM_FLAG_NO_S3_ESCAPE, OCELOT_STREAM_FLAG_PINSKETCH_D32,
+    OCELOT_API_VERSION, OCELOT_STREAM_FLAG_PINSKETCH_D32,
     OCELOT_STREAM_PACKET0_CELLS, OCELOT_STREAM_PINSKETCH_BYTES,
     OCELOT_STREAM_PINSKETCH_D32_CAPACITY, OCELOT_STREAM_WIRE_CONT_HEADER_BYTES,
     OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32, OCELOT_STREAM_WIRE_FLAG_PRF_AES128_MMO,
-    OCELOT_STREAM_WIRE_FLAG_S3_ESCAPE, OCELOT_STREAM_WIRE_HEADER_BYTES,
+    OCELOT_STREAM_WIRE_HEADER_BYTES,
     OCELOT_STREAM_WIRE_MAGIC_ANCHOR, OCELOT_STREAM_WIRE_MAGIC_CONT, OCELOT_SYNC_DEFAULT_MTU,
     OCELOT_SYNC_FLAG_PUBLIC_SESSION, OCELOT_SYNC_MAX_DIFF, OCELOT_SYNC_MAX_MTU,
     OCELOT_SYNC_MAX_THREADS, OCELOT_SYNC_MIN_MTU, OCELOT_SYNC_VTC_BYTES, OCELOT_SYNC_WIRE_G24,
@@ -76,25 +76,14 @@ impl Isa {
     }
 }
 
-/// Streaming coded-cell algebraic degree kind.
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CellKind {
-    /// Degree-2 `GF(2^64)` `PAIR3` algebraic cell (default).
-    #[default]
-    Pair3 = sys::OCELOT_CELL_PAIR3,
-    /// Degree-1 singleton peeling cell (`S3` escape enabled by default).
-    Singleton = sys::OCELOT_CELL_SINGLETON,
-}
-
 /// Streaming wire cell count/tag packing width.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CountWidth {
-    /// Compact 8-bit signed count (`21B`/`13B`/`37B`/`69B`; `24B`/`40B` on 16B/32B singleton).
+    /// Compact 8-bit signed count (`21B` on 4B/8B, `37B` on 16B, `69B` on 32B `PAIR3` cells).
     #[default]
     Packed8 = sys::OCELOT_COUNT_PACKED8,
-    /// 32-bit aligned signed count (`24B` `PAIR3` / `16B` `Singleton` on 4B/8B keys).
+    /// 32-bit aligned signed count (`24B` `PAIR3` wire cell on 4B/8B keys).
     Aligned32 = sys::OCELOT_COUNT_ALIGNED32,
     /// Compact 20 B `PAIR3` wire cell with 24-bit tag and 8-bit count (`4B`/`8B` keys).
     Packed8Tag24 = sys::OCELOT_COUNT_PACKED8_TAG24,
@@ -384,17 +373,15 @@ pub fn active_isa(override_isa: Isa) -> Result<Isa> {
     Ok(Isa::from_raw(out))
 }
 
-/// Analytic wire-vs-raw-transfer crossover difference threshold for `(set_cardinality, key_bytes, cell_kind)`.
+/// Analytic wire-vs-raw-transfer crossover difference threshold for `(set_cardinality, key_bytes)`.
 pub fn stream_estimated_wire_crossover(
     set_cardinality: u32,
     key_bytes: u32,
-    cell_kind: CellKind,
 ) -> u32 {
     unsafe {
         sys::ocelot_stream_estimated_wire_crossover(
             set_cardinality,
             key_bytes,
-            cell_kind as sys::ocelot_cell_kind_t,
         )
     }
 }
@@ -883,8 +870,6 @@ impl MtScratch {
 pub struct StreamConfig {
     /// Key width in bytes (`4`, `8`, `16`, or `32`).
     pub key_bytes: u8,
-    /// Coded cell degree kind (`Pair3` or `Singleton`).
-    pub cell_kind: CellKind,
     /// Wire cell count/tag packing width.
     pub count_width: CountWidth,
     /// Skip-sampler degree schedule.
@@ -893,8 +878,6 @@ pub struct StreamConfig {
     pub prf: Prf,
     /// Runtime ISA override (`Isa::Auto` by default).
     pub isa: Isa,
-    /// Disable global `S3` 2-key escape trailer on `CellKind::Singleton`.
-    pub no_s3_escape: bool,
     /// Include 256 B Packet-0 `PinSketch` (`d <= 32`, `4B`/`8B` keys).
     pub pinsketch_d32: bool,
     /// Provisioned local key-index capacity (`0` = stateless O(m) emission/subtraction).
@@ -917,19 +900,16 @@ impl StreamConfig {
     /// Constructs a validated streaming session configuration with default `Packed8`, `Schedule::Auto`, and `Prf::Aes128Mmo`.
     pub fn new(
         key_bytes: u8,
-        cell_kind: CellKind,
         max_keys: u32,
         max_cells: u32,
         max_diff: u32,
     ) -> Result<Self> {
         let cfg = Self {
             key_bytes: if key_bytes == 0 { 8 } else { key_bytes },
-            cell_kind,
             count_width: CountWidth::Packed8,
             schedule: Schedule::Auto,
             prf: Prf::Aes128Mmo,
             isa: Isa::Auto,
-            no_s3_escape: false,
             pinsketch_d32: false,
             max_keys,
             max_cells,
@@ -964,12 +944,6 @@ impl StreamConfig {
     /// Builder: sets runtime ISA override.
     pub const fn with_isa(mut self, isa: Isa) -> Self {
         self.isa = isa;
-        self
-    }
-
-    /// Builder: disables global `S3` escape trailer on `CellKind::Singleton`.
-    pub const fn with_no_s3_escape(mut self, no_s3_escape: bool) -> Self {
-        self.no_s3_escape = no_s3_escape;
         self
     }
 
@@ -1014,15 +988,11 @@ impl StreamConfig {
 
     fn with_raw<T>(&self, f: impl FnOnce(&sys::ocelot_stream_config_t) -> T) -> T {
         let mut flags = 0u16;
-        if self.no_s3_escape {
-            flags |= sys::OCELOT_STREAM_FLAG_NO_S3_ESCAPE;
-        }
         if self.pinsketch_d32 {
             flags |= sys::OCELOT_STREAM_FLAG_PINSKETCH_D32;
         }
         let raw = sys::ocelot_stream_config_t {
             key_bytes: self.key_bytes,
-            cell_kind: self.cell_kind as u8,
             count_width: self.count_width as u8,
             schedule: self.schedule as u8,
             prf: self.prf as u8,

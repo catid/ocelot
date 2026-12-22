@@ -136,10 +136,6 @@ pub struct ocelot_diff_view_t {
 }
 
 // Stream typed choices
-pub type ocelot_cell_kind_t = i32;
-pub const OCELOT_CELL_PAIR3: ocelot_cell_kind_t = 0;
-pub const OCELOT_CELL_SINGLETON: ocelot_cell_kind_t = 1;
-
 pub type ocelot_count_width_t = i32;
 pub const OCELOT_COUNT_PACKED8: ocelot_count_width_t = 0;
 pub const OCELOT_COUNT_ALIGNED32: ocelot_count_width_t = 1;
@@ -155,14 +151,12 @@ pub type ocelot_prf_t = i32;
 pub const OCELOT_PRF_AES128_MMO: ocelot_prf_t = 0;
 pub const OCELOT_PRF_SIPHASH24: ocelot_prf_t = 1;
 
-pub const OCELOT_STREAM_FLAG_NO_S3_ESCAPE: u16 = 0x0001;
 pub const OCELOT_STREAM_FLAG_PINSKETCH_D32: u16 = 0x0002;
 
-pub const OCELOT_STREAM_WIRE_FLAG_S3_ESCAPE: u8 = 0x01;
 pub const OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32: u8 = 0x02;
 pub const OCELOT_STREAM_WIRE_FLAG_PRF_AES128_MMO: u8 = 0x04;
 pub const OCELOT_STREAM_WIRE_FLAG_SCHED_SHIFT: u8 = 4;
-pub const OCELOT_STREAM_WIRE_FLAGS_VALID_MASK: u8 = 0x37;
+pub const OCELOT_STREAM_WIRE_FLAGS_VALID_MASK: u8 = 0x36;
 
 #[repr(C)]
 pub struct ocelot_stream_encoder_t {
@@ -178,7 +172,6 @@ pub struct ocelot_stream_decoder_t {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ocelot_stream_config_t {
     pub key_bytes: u8,
-    pub cell_kind: u8,
     pub count_width: u8,
     pub schedule: u8,
     pub prf: u8,
@@ -348,7 +341,6 @@ extern "C" {
     pub fn ocelot_stream_estimated_wire_crossover(
         set_cardinality: u32,
         key_bytes: u32,
-        cell_kind: ocelot_cell_kind_t,
     ) -> u32;
     pub fn ocelot_stream_wire_header_encode(
         header: *const ocelot_stream_wire_header_t,

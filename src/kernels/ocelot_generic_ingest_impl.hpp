@@ -49,13 +49,10 @@ OCELOT_NOINLINE void gen_stage_prepare(
     const uint8_t* cptr,
     size_t ch,
     int32_t sign,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd) noexcept {
     const uint32_t kb = prf_ctx->key_bytes;
     const uint32_t num_val = 1u + upper_limbs;
@@ -63,10 +60,7 @@ OCELOT_NOINLINE void gen_stage_prepare(
     uint64_t wx_cube[kGenStage];
 
     tu_prf_eval_batch(prf_ctx, cptr, ch, sb->st, sb->inc, sb->tag, wx, io_vtc_lo, io_vtc_hi, sign);
-    if (is_pair3 || (want_global_s3 && io_global_s3)) {
-        tu_gf64_cube_batch(wx, is_pair3 ? wx_cube : nullptr,
-                           (want_global_s3 && io_global_s3) ? &io_global_s3[0] : nullptr, ch);
-    }
+    tu_gf64_cube_batch(wx, wx_cube, ch);
     if (want_pinsketch && io_pinsketch_odd) {
         tu_gf64_pinsketch_accum_d32(wx, ch, io_pinsketch_odd);
     }
@@ -74,7 +68,7 @@ OCELOT_NOINLINE void gen_stage_prepare(
         OCELOT_GEN_NO_AUTOVEC
         for (size_t i = 0; i < ch; ++i) {
             sb->words[i][0] = wx[i];
-            if (is_pair3) sb->words[i][1] = wx_cube[i];
+            sb->words[i][1] = wx_cube[i];
         }
     } else {
         uint64_t uv[3][kGenStage];
@@ -82,25 +76,15 @@ OCELOT_NOINLINE void gen_stage_prepare(
         for (uint32_t l = 0; l < upper_limbs; ++l) {
             OCELOT_GEN_NO_AUTOVEC
             for (size_t i = 0; i < ch; ++i) uv[l][i] = tu_load_le64(cptr + i * kb + 8u * (1u + l));
-            if (is_pair3 || (want_global_s3 && io_global_s3)) {
-                tu_gf64_mul_batch(wx, uv[l], um[l], ch);
-                if (want_global_s3 && io_global_s3) {
-                    uint64_t acc = io_global_s3[1u + l];
-                    OCELOT_GEN_NO_AUTOVEC
-                    for (size_t i = 0; i < ch; ++i) acc ^= um[l][i];
-                    io_global_s3[1u + l] = acc;
-                }
-            }
+            tu_gf64_mul_batch(wx, uv[l], um[l], ch);
         }
         for (size_t i = 0; i < ch; ++i) {
             sb->words[i][0] = wx[i];
             OCELOT_GEN_NO_AUTOVEC
             for (uint32_t l = 0; l < upper_limbs; ++l) sb->words[i][1u + l] = uv[l][i];
-            if (is_pair3) {
-                sb->words[i][num_val] = wx_cube[i];
-                OCELOT_GEN_NO_AUTOVEC
-                for (uint32_t l = 0; l < upper_limbs; ++l) sb->words[i][num_val + 1u + l] = um[l][i];
-            }
+            sb->words[i][num_val] = wx_cube[i];
+            OCELOT_GEN_NO_AUTOVEC
+            for (uint32_t l = 0; l < upper_limbs; ++l) sb->words[i][num_val + 1u + l] = um[l][i];
         }
     }
     if (sign < 0) {
@@ -190,14 +174,11 @@ OCELOT_NOINLINE void gen_ingest_loop(
     size_t key_count,
     int32_t sign,
     uint32_t max_cells,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint8_t* io_cells,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd,
     const Q24SchedSpec* sched) noexcept {
     const uint32_t kb = prf_ctx->key_bytes;
@@ -206,9 +187,8 @@ OCELOT_NOINLINE void gen_ingest_loop(
 
     for (size_t base = 0; base < key_count; base += kGenStage) {
         const size_t ch = ((key_count - base) > kGenStage) ? kGenStage : (key_count - base);
-        gen_stage_prepare(&sb, prf_ctx, ptr + base * kb, ch, sign, is_pair3, upper_limbs,
-                          want_global_s3, want_pinsketch, io_vtc_lo, io_vtc_hi,
-                          io_global_s3, io_pinsketch_odd);
+        gen_stage_prepare(&sb, prf_ctx, ptr + base * kb, ch, sign, upper_limbs,
+                          want_pinsketch, io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
         gen_scatter_chunk<NumWords, Stride>(&sb, ch, io_cells, max_cells, signed_cnt, sched,
                                             (base == 0u) ? 1u : 0u,
                                             (base + ch >= key_count) ? 1u : 0u,
@@ -224,34 +204,27 @@ OCELOT_NOINLINE void tu_ingest_q24_stream(
     uint32_t sched_id,
     uint32_t max_cells,
     uint32_t cell_stride_bytes,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint8_t* io_cells,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd) noexcept {
     if (key_count == 0u || max_cells == 0u) return;
     const Q24SchedSpec sched = q24_sched_spec(sched_id);
     const uint8_t* ptr = static_cast<const uint8_t*>(keys);
     if (cell_stride_bytes == 32u) {
-        gen_ingest_loop<2u, 32u>(prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-                                 want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-                                 io_global_s3, io_pinsketch_odd, &sched);
-    } else if (cell_stride_bytes == 16u) {
-        gen_ingest_loop<1u, 16u>(prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-                                 want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-                                 io_global_s3, io_pinsketch_odd, &sched);
+        gen_ingest_loop<2u, 32u>(prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+                                 want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
+                                 io_pinsketch_odd, &sched);
     } else if (cell_stride_bytes == 48u) {
-        gen_ingest_loop<4u, 48u>(prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-                                 want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-                                 io_global_s3, io_pinsketch_odd, &sched);
+        gen_ingest_loop<4u, 48u>(prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+                                 want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
+                                 io_pinsketch_odd, &sched);
     } else {
-        gen_ingest_loop<8u, 80u>(prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-                                 want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-                                 io_global_s3, io_pinsketch_odd, &sched);
+        gen_ingest_loop<8u, 80u>(prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+                                 want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
+                                 io_pinsketch_odd, &sched);
     }
 }
 

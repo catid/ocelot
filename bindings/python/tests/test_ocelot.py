@@ -57,11 +57,11 @@ def test_diagnostics_20b_cont_header_and_orthogonal_stream_profiles():
     check(ocelot.api_version() == ocelot.OCELOT_API_VERSION)
     check(ocelot.workspace_alignment() == 64)
     check(ocelot.active_isa(ocelot.ISA.SCALAR) == ocelot.ISA.SCALAR)
-    check(ocelot.stream_estimated_wire_crossover(10000, 8, ocelot.CellKind.PAIR3) > 0)
+    check(ocelot.stream_estimated_wire_crossover(10000, 8) > 0)
     check(ocelot.stream_burst_interleave32_frame(0) == 0)
     check(ocelot.stream_schedule_tx_frame(0, 4, True) == 0)
 
-    plan_cfg = ocelot.StreamConfig(key_bytes=8, cell_kind=ocelot.CellKind.PAIR3, max_cells=128, max_diff=32)
+    plan_cfg = ocelot.StreamConfig(key_bytes=8, max_cells=128, max_diff=32)
     plan = plan_cfg.plan(1)
     sid = bytes(range(0x10, 0x20))
     anchor = ocelot.StreamWireHeader(
@@ -95,16 +95,15 @@ def test_diagnostics_20b_cont_header_and_orthogonal_stream_profiles():
     check(n_c == 20 and dec_c.session_id[:8] == sid[:8])
 
     cases = [
-        (4, ocelot.CellKind.PAIR3, ocelot.CountWidth.PACKED8, ocelot.Schedule.AUTO, ocelot.Prf.AES128_MMO),
-        (8, ocelot.CellKind.PAIR3, ocelot.CountWidth.PACKED8_TAG24, ocelot.Schedule.BETA_120, ocelot.Prf.SIPHASH24),
-        (8, ocelot.CellKind.SINGLETON, ocelot.CountWidth.ALIGNED32, ocelot.Schedule.HARMONIC, ocelot.Prf.AES128_MMO),
-        (16, ocelot.CellKind.PAIR3, ocelot.CountWidth.PACKED8, ocelot.Schedule.BETA_162, ocelot.Prf.AES128_MMO),
-        (32, ocelot.CellKind.SINGLETON, ocelot.CountWidth.PACKED8, ocelot.Schedule.AUTO, ocelot.Prf.AES128_MMO),
+        (4, ocelot.CountWidth.PACKED8, ocelot.Schedule.AUTO, ocelot.Prf.AES128_MMO),
+        (8, ocelot.CountWidth.PACKED8_TAG24, ocelot.Schedule.BETA_120, ocelot.Prf.SIPHASH24),
+        (8, ocelot.CountWidth.ALIGNED32, ocelot.Schedule.HARMONIC, ocelot.Prf.AES128_MMO),
+        (16, ocelot.CountWidth.PACKED8, ocelot.Schedule.BETA_162, ocelot.Prf.AES128_MMO),
+        (32, ocelot.CountWidth.PACKED8, ocelot.Schedule.AUTO, ocelot.Prf.AES128_MMO),
     ]
-    for kb, kind, cw, sched, prf in cases:
+    for kb, cw, sched, prf in cases:
         cfg = ocelot.StreamConfig(
             key_bytes=kb,
-            cell_kind=kind,
             count_width=cw,
             schedule=sched,
             prf=prf,
@@ -587,7 +586,7 @@ def test_python_r2_bounds_types_strided_copy_empty_and_exact_wakeups():
         ocelot.SyncConfig(key_bytes=8, exporter=32, session_id=b"\x11" * 16).plan()  # type: ignore[arg-type]
 
     with pytest.raises(TypeError):
-        ocelot.StreamConfig(key_bytes=8, no_s3_escape=1).plan()  # type: ignore[arg-type]
+        ocelot.StreamConfig(key_bytes=8, pinsketch_d32=1).plan()  # type: ignore[arg-type]
 
     strided = memoryview(bytearray(64))[::2]
     scfg = ocelot.StreamConfig(key_bytes=8, max_cells=256, max_diff=32, session_id=b"\x22" * 16)

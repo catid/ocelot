@@ -462,17 +462,12 @@ OCELOT_NOINLINE void scalar_gf64_mul_batch(
 OCELOT_NOINLINE void scalar_gf64_cube_batch(
     const uint64_t* x,
     uint64_t* out_x3,
-    uint64_t* io_global_s3,
     size_t count) noexcept {
-    uint64_t acc_s3 = io_global_s3 ? *io_global_s3 : 0ULL;
     for (size_t i = 0; i < count; ++i) {
         const uint64_t xi = x[i];
         const uint64_t x2 = gf64_sq_scalar(xi);
-        const uint64_t x3 = gf64_mul_scalar(x2, xi);
-        if (out_x3) out_x3[i] = x3;
-        acc_s3 ^= x3;
+        out_x3[i] = gf64_mul_scalar(x2, xi);
     }
-    if (io_global_s3) *io_global_s3 = acc_s3;
 }
 
 OCELOT_NOINLINE void scalar_gf64_artin_schreier_batch(
@@ -562,8 +557,8 @@ static inline void tu_prf_eval_batch(
     scalar_prf_eval_batch(ctx, keys, count, lo, hi, tag, wx, vtc_lo, vtc_hi, vtc_sign);
 }
 static inline void tu_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_s3, size_t n) noexcept {
-    scalar_gf64_cube_batch(x, out_x3, io_s3, n);
+    const uint64_t* x, uint64_t* out_x3, size_t n) noexcept {
+    scalar_gf64_cube_batch(x, out_x3, n);
 }
 static inline void tu_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept {

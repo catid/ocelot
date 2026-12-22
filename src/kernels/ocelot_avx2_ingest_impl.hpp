@@ -50,12 +50,7 @@ template <uint32_t NumWords, uint32_t Stride>
 static OCELOT_A2_INGEST_INLINE void accum_cell_avx2(
     uint8_t* __restrict__ cells, uint32_t idx, const uint64_t* __restrict__ words, uint32_t stag, uint32_t scnt) noexcept {
     uint8_t* c = cells + static_cast<size_t>(idx) * Stride;
-    if constexpr (NumWords == 1u) {
-        uint64_t v0;
-        memcpy(&v0, c, sizeof(v0));
-        v0 ^= words[0];
-        memcpy(c, &v0, sizeof(v0));
-    } else if constexpr (NumWords == 2u) {
+    if constexpr (NumWords == 2u) {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(c),
             _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c)),
                           _mm_loadu_si128(reinterpret_cast<const __m128i*>(words))));
@@ -113,13 +108,10 @@ OCELOT_NOINLINE void stage_prepare_avx2(
     const uint8_t* cptr,
     size_t ch,
     int32_t sign,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd) noexcept {
     const uint32_t kb = prf_ctx->key_bytes;
     const uint32_t num_val = 1u + upper_limbs;
@@ -127,10 +119,7 @@ OCELOT_NOINLINE void stage_prepare_avx2(
     uint64_t wx_cube[kA2Stage];
 
     tu_prf_eval_batch(prf_ctx, cptr, ch, sb->st, sb->inc, sb->tag, wx, io_vtc_lo, io_vtc_hi, sign);
-    if (is_pair3 || (want_global_s3 && io_global_s3)) {
-        tu_gf64_cube_batch(wx, is_pair3 ? wx_cube : nullptr,
-                           (want_global_s3 && io_global_s3) ? &io_global_s3[0] : nullptr, ch);
-    }
+    tu_gf64_cube_batch(wx, wx_cube, ch);
     if (want_pinsketch && io_pinsketch_odd) {
         tu_gf64_pinsketch_accum_d32(wx, ch, io_pinsketch_odd);
     }
@@ -138,7 +127,7 @@ OCELOT_NOINLINE void stage_prepare_avx2(
         OCELOT_A2_NO_AUTOVEC
         for (size_t i = 0; i < ch; ++i) {
             sb->words[i][0] = wx[i];
-            if (is_pair3) sb->words[i][1] = wx_cube[i];
+            sb->words[i][1] = wx_cube[i];
         }
     } else {
         uint64_t uv[3][kA2Stage];
@@ -146,24 +135,14 @@ OCELOT_NOINLINE void stage_prepare_avx2(
         for (uint32_t l = 0; l < upper_limbs; ++l) {
             OCELOT_A2_NO_AUTOVEC
             for (size_t i = 0; i < ch; ++i) uv[l][i] = load_le64(cptr + i * kb + 8u * (1u + l));
-            if (is_pair3 || (want_global_s3 && io_global_s3)) {
-                tu_gf64_mul_batch(wx, uv[l], um[l], ch);
-                if (want_global_s3 && io_global_s3) {
-                    uint64_t acc = io_global_s3[1u + l];
-                    OCELOT_A2_NO_AUTOVEC
-                    for (size_t i = 0; i < ch; ++i) acc ^= um[l][i];
-                    io_global_s3[1u + l] = acc;
-                }
-            }
+            tu_gf64_mul_batch(wx, uv[l], um[l], ch);
         }
         OCELOT_A2_NO_AUTOVEC
         for (size_t i = 0; i < ch; ++i) {
             sb->words[i][0] = wx[i];
             for (uint32_t l = 0; l < upper_limbs; ++l) sb->words[i][1u + l] = uv[l][i];
-            if (is_pair3) {
-                sb->words[i][num_val] = wx_cube[i];
-                for (uint32_t l = 0; l < upper_limbs; ++l) sb->words[i][num_val + 1u + l] = um[l][i];
-            }
+            sb->words[i][num_val] = wx_cube[i];
+            for (uint32_t l = 0; l < upper_limbs; ++l) sb->words[i][num_val + 1u + l] = um[l][i];
         }
     }
     if (sign < 0) {
@@ -304,14 +283,11 @@ OCELOT_NOINLINE void ingest_loop_avx2(
     size_t key_count,
     int32_t sign,
     uint32_t max_cells,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint8_t* io_cells,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd,
     const Q24SchedSpec* sched) noexcept {
     const uint32_t kb = prf_ctx->key_bytes;
@@ -325,9 +301,8 @@ OCELOT_NOINLINE void ingest_loop_avx2(
 
     for (size_t base = 0; base < key_count; base += kA2Stage) {
         const size_t ch = ((key_count - base) > kA2Stage) ? kA2Stage : (key_count - base);
-        stage_prepare_avx2(&st->sb, prf_ctx, ptr + base * kb, ch, sign, is_pair3, upper_limbs,
-                           want_global_s3, want_pinsketch, io_vtc_lo, io_vtc_hi,
-                           io_global_s3, io_pinsketch_odd);
+        stage_prepare_avx2(&st->sb, prf_ctx, ptr + base * kb, ch, sign, upper_limbs,
+                           want_pinsketch, io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
         ingest_chunk_step_avx2<NumWords, Stride>(st, ch, max_cells, signed_cnt, io_cells, sched);
     }
     ingest_finish_avx2<NumWords, Stride>(st, key_count, max_cells, signed_cnt, io_cells, sched);
@@ -341,34 +316,27 @@ OCELOT_NOINLINE void tu_ingest_q24_stream(
     uint32_t sched_id,
     uint32_t max_cells,
     uint32_t cell_stride_bytes,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint8_t* io_cells,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd) noexcept {
     if (key_count == 0u || max_cells == 0u) return;
     const Q24SchedSpec sched = q24_sched_spec(sched_id);
     const uint8_t* ptr = static_cast<const uint8_t*>(keys);
     if (cell_stride_bytes == 32u) {
-        ingest_loop_avx2<2u, 32u>(prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-                                  want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-                                  io_global_s3, io_pinsketch_odd, &sched);
-    } else if (cell_stride_bytes == 16u) {
-        ingest_loop_avx2<1u, 16u>(prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-                                  want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-                                  io_global_s3, io_pinsketch_odd, &sched);
+        ingest_loop_avx2<2u, 32u>(prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+                                  want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
+                                  io_pinsketch_odd, &sched);
     } else if (cell_stride_bytes == 48u) {
-        ingest_loop_avx2<4u, 48u>(prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-                                  want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-                                  io_global_s3, io_pinsketch_odd, &sched);
+        ingest_loop_avx2<4u, 48u>(prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+                                  want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
+                                  io_pinsketch_odd, &sched);
     } else {
-        ingest_loop_avx2<8u, 80u>(prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-                                  want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-                                  io_global_s3, io_pinsketch_odd, &sched);
+        ingest_loop_avx2<8u, 80u>(prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+                                  want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
+                                  io_pinsketch_odd, &sched);
     }
 }
 

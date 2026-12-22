@@ -207,21 +207,15 @@ OCELOT_API size_t ocelot_workspace_alignment(void);
  * 2. Algebraic Coded-Cell Streaming Engine (`ocelot_stream_*`, `OCL1`/`OCLC`)
  * ========================================================================== */
 
-typedef enum ocelot_cell_kind_t OCELOT_ENUM_U32 {
-    OCELOT_CELL_PAIR3     = 0, /* Degree-2 GF(2^64) PAIR3 algebraic cell (default) */
-    OCELOT_CELL_SINGLETON = 1, /* Degree-1 singleton peeling cell (S3 escape default-ON) */
-    OCELOT_CELL_PADDING   = 0x7fffffff
-} ocelot_cell_kind_t;
-
 typedef enum ocelot_count_width_t OCELOT_ENUM_U32 {
-    OCELOT_COUNT_PACKED8       = 0, /* Default compact wire cell (21B/13B/37B/69B; 24B/40B on 16B/32B singleton) */
-    OCELOT_COUNT_ALIGNED32     = 1, /* 32-bit aligned wire count (24B PAIR3 / 16B SINGLETON on 4B/8B keys) */
+    OCELOT_COUNT_PACKED8       = 0, /* Default compact PAIR3 wire cell (21B on 4B/8B, 37B on 16B, 69B on 32B keys) */
+    OCELOT_COUNT_ALIGNED32     = 1, /* 32-bit aligned PAIR3 wire count (24B on 4B/8B keys) */
     OCELOT_COUNT_PACKED8_TAG24 = 2, /* 20B compact 24-bit tag PAIR3 wire cell (4B/8B keys) */
     OCELOT_COUNT_PADDING       = 0x7fffffff
 } ocelot_count_width_t;
 
 typedef enum ocelot_schedule_t OCELOT_ENUM_U32 {
-    OCELOT_SCHED_AUTO     = 0, /* Default: Beta=1.50 (PAIR3), Beta=1.62 (SINGLETON) */
+    OCELOT_SCHED_AUTO     = 0, /* Default: Beta=1.50 PAIR3 Q24 schedule */
     OCELOT_SCHED_BETA_120 = 1, /* Asymptotic PAIR3 Beta=1.20 Q24 schedule */
     OCELOT_SCHED_BETA_162 = 2, /* Finite-stabilized Beta=1.62 Q24 schedule */
     OCELOT_SCHED_HARMONIC = 3, /* Exact 128-bit integer isqrt Yang rho(k)=2/(k+2) schedule */
@@ -234,17 +228,15 @@ typedef enum ocelot_prf_t OCELOT_ENUM_U32 {
     OCELOT_PRF_PADDING    = 0x7fffffff
 } ocelot_prf_t;
 
-/* Stream feature flags (S3 escape is enabled by default on OCELOT_CELL_SINGLETON). */
-#define OCELOT_STREAM_FLAG_NO_S3_ESCAPE   0x0001u /* Disable global S3 trailer on OCELOT_CELL_SINGLETON */
+/* Stream feature flags. */
 #define OCELOT_STREAM_FLAG_PINSKETCH_D32  0x0002u /* Include 256 B Packet-0 PinSketch (d <= 32, 4B/8B keys) */
 
 /* Low-level serialized 1-byte wire header flags (used in ocelot_stream_wire_header_t). */
-#define OCELOT_STREAM_WIRE_FLAG_S3_ESCAPE      0x01u
 #define OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32  0x02u
 #define OCELOT_STREAM_WIRE_FLAG_PRF_AES128_MMO 0x04u
 #define OCELOT_STREAM_WIRE_FLAG_SCHED_SHIFT    4u
 #define OCELOT_STREAM_WIRE_FLAG_SCHED_MASK     0x30u
-#define OCELOT_STREAM_WIRE_FLAGS_VALID_MASK    0x37u
+#define OCELOT_STREAM_WIRE_FLAGS_VALID_MASK    0x36u
 
 typedef struct ocelot_stream_encoder_t ocelot_stream_encoder_t;
 typedef struct ocelot_stream_decoder_t ocelot_stream_decoder_t;
@@ -256,7 +248,6 @@ typedef struct ocelot_stream_decoder_t ocelot_stream_decoder_t;
  */
 typedef struct ocelot_stream_config_t {
     uint8_t        key_bytes;             /* 4, 8 (or 0 -> 8), 16, or 32 */
-    uint8_t        cell_kind;             /* ocelot_cell_kind_t */
     uint8_t        count_width;           /* ocelot_count_width_t */
     uint8_t        schedule;              /* ocelot_schedule_t */
     uint8_t        prf;                   /* ocelot_prf_t */
@@ -335,8 +326,7 @@ OCELOT_API ocelot_status_t ocelot_stream_frame_bytes(
 
 OCELOT_API uint32_t ocelot_stream_estimated_wire_crossover(
     uint32_t set_cardinality,
-    uint32_t key_bytes,
-    ocelot_cell_kind_t cell_kind);
+    uint32_t key_bytes);
 
 OCELOT_API uint32_t ocelot_stream_burst_interleave32_frame(
     uint32_t slot_idx);
@@ -449,7 +439,7 @@ OCELOT_API uint32_t ocelot_stream_decoder_contiguous_prefix_cells(
     const ocelot_stream_decoder_t *decoder);
 
 /*
- * Advance streaming reconciliation (Packet-0 PinSketch, coded-cell peeling, and S3 escape)
+ * Advance streaming reconciliation (Packet-0 PinSketch and PAIR3 coded-cell peeling)
  * by up to `work_budget` cell pops (`UINT32_MAX` drains until quiescent).
  * Returns `OCELOT_OK` with `progress_out->kind` in `{NEED_INPUT, MORE_WORK, VERIFIED}`,
  * or an error status (`OCELOT_CORRUPT`, `OCELOT_CAPACITY`, `OCELOT_EXHAUSTED`, `OCELOT_STALLED`).

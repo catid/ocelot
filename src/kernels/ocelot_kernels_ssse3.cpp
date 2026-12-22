@@ -484,24 +484,18 @@ OCELOT_NOINLINE void ssse3_gf64_mul_batch(
 }
 
 OCELOT_NOINLINE void ssse3_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_global_s3, size_t count) noexcept {
+    const uint64_t* x, uint64_t* out_x3, size_t count) noexcept {
     const __m128i vlut = gf64_vlut_128();
-    __m128i acc = _mm_setzero_si128();
     size_t i = 0;
     for (; i + 2u <= count; i += 2u) {
         const __m128i vx = _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + i));
         const __m128i x3 = gf64_mul_128(gf64_mul_128(vx, vx, vlut), vx, vlut);
-        if (out_x3) _mm_storeu_si128(reinterpret_cast<__m128i*>(out_x3 + i), x3);
-        acc = _mm_xor_si128(acc, x3);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_x3 + i), x3);
     }
-    uint64_t s3 = hxor_xmm_u64(acc);
     for (; i < count; ++i) {
         const uint64_t xi = x[i];
-        const uint64_t x3 = gf64_mul_1x(gf64_mul_1x(xi, xi, vlut), xi, vlut);
-        if (out_x3) out_x3[i] = x3;
-        s3 ^= x3;
+        out_x3[i] = gf64_mul_1x(gf64_mul_1x(xi, xi, vlut), xi, vlut);
     }
-    if (io_global_s3) *io_global_s3 ^= s3;
 }
 
 OCELOT_NOINLINE void ssse3_gf64_artin_schreier_batch(
@@ -579,8 +573,7 @@ OCELOT_NOINLINE void ssse3_cells_combine_homomorphic(
     uint32_t cell_stride_bytes, int32_t sign) noexcept {
     uint8_t* dst = static_cast<uint8_t*>(dst_cells);
     const uint8_t* src = static_cast<const uint8_t*>(src_cells);
-    if (cell_stride_bytes == 16u || cell_stride_bytes == 32u ||
-        cell_stride_bytes == 48u || cell_stride_bytes == 80u) {
+    if (cell_stride_bytes == 32u || cell_stride_bytes == 48u || cell_stride_bytes == 80u) {
         const uint32_t lead_16 = (cell_stride_bytes - 16u) >> 4;
         for (size_t c = 0; c < cell_count; ++c, dst += cell_stride_bytes, src += cell_stride_bytes) {
             for (uint32_t b = 0; b < lead_16; ++b) {
@@ -622,8 +615,8 @@ static inline void tu_prf_eval_batch(
     ssse3_prf_eval_batch(ctx, keys, count, lo, hi, tag, wx, vtc_lo, vtc_hi, vtc_sign);
 }
 static inline void tu_gf64_cube_batch(
-    const uint64_t* x, uint64_t* out_x3, uint64_t* io_s3, size_t n) noexcept {
-    ssse3_gf64_cube_batch(x, out_x3, io_s3, n);
+    const uint64_t* x, uint64_t* out_x3, size_t n) noexcept {
+    ssse3_gf64_cube_batch(x, out_x3, n);
 }
 static inline void tu_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept {

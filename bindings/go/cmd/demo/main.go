@@ -37,7 +37,7 @@ func main() {
 	}
 
 	// 1. Algebraic Streaming (Packet-0 PinSketch + 4T encoder)
-	cfg := ocelot.NewStreamConfig(8, ocelot.CellPair3, 2048, 512, 512)
+	cfg := ocelot.NewStreamConfig(8, 2048, 512, 512)
 	cfg.PinSketchD32 = true
 	cfg.SessionID[0] = 0x42
 

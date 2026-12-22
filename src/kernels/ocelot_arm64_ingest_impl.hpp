@@ -69,12 +69,7 @@ static OCELOT_ARM_ING_INLINE void accum_cell_ptr_arm64(
     uint8_t* __restrict dst,
     const uint64_t* __restrict w,
     uint32x2_t vtc) noexcept {
-    if constexpr (NumWords == 1u) {
-        uint64_t cur = 0ULL;
-        __builtin_memcpy(&cur, dst, 8u);
-        cur ^= w[0];
-        __builtin_memcpy(dst, &cur, 8u);
-    } else if constexpr (NumWords == 2u) {
+    if constexpr (NumWords == 2u) {
         arm_ing_st128_u64(dst, arm_ing_xor_u64x2(arm_ing_ld128_u64(dst), vld1q_u64(w)));
     } else if constexpr (NumWords == 4u) {
         arm_ing_st128_u64(dst +  0u, arm_ing_xor_u64x2(arm_ing_ld128_u64(dst +  0u), vld1q_u64(w + 0)));
@@ -127,13 +122,10 @@ OCELOT_NOINLINE void stage_prepare_arm64(
     const uint8_t* cptr,
     size_t ch,
     int32_t sign,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd) noexcept {
     const uint32_t kb = prf_ctx->key_bytes;
     const uint32_t num_val = 1u + upper_limbs;
@@ -141,35 +133,25 @@ OCELOT_NOINLINE void stage_prepare_arm64(
     alignas(16) uint64_t wx_cube[kArmStage];
 
     tu_prf_eval_batch(prf_ctx, cptr, ch, sb->st, sb->inc, sb->tag, wx, io_vtc_lo, io_vtc_hi, sign);
-    if (is_pair3 || (want_global_s3 && io_global_s3)) {
-        tu_gf64_cube_batch(wx, is_pair3 ? wx_cube : nullptr,
-                           (want_global_s3 && io_global_s3) ? &io_global_s3[0] : nullptr, ch);
-    }
+    tu_gf64_cube_batch(wx, wx_cube, ch);
     if (want_pinsketch && io_pinsketch_odd) {
         tu_gf64_pinsketch_accum_d32(wx, ch, io_pinsketch_odd);
     }
-    if (upper_limbs == 0u) {
-        if constexpr (NumWords == 1u) {
-            OCELOT_ARM_NO_AUTOVEC
-            for (size_t i = 0; i < ch; ++i) {
-                sb->words[i][0] = wx[i];
-            }
-        } else {
-            size_t i = 0u;
-            for (; i + 2u <= ch; i += 2u) {
-                const uint64x2_t v0 = vld1q_u64(wx + i);
-                const uint64x2_t v1 = vld1q_u64(wx_cube + i);
-                vst1q_u64(sb->words[i + 0u], vzip1q_u64(v0, v1));
-                vst1q_u64(sb->words[i + 1u], vzip2q_u64(v0, v1));
-            }
-            for (; i < ch; ++i) {
-                sb->words[i][0] = wx[i];
-                sb->words[i][1] = wx_cube[i];
-            }
+    if constexpr (NumWords == 2u) {
+        (void)num_val;
+        size_t i = 0u;
+        for (; i + 2u <= ch; i += 2u) {
+            const uint64x2_t v0 = vld1q_u64(wx + i);
+            const uint64x2_t v1 = vld1q_u64(wx_cube + i);
+            vst1q_u64(sb->words[i + 0u], vzip1q_u64(v0, v1));
+            vst1q_u64(sb->words[i + 1u], vzip2q_u64(v0, v1));
         }
-    } else if constexpr (NumWords >= 2u) {
-        constexpr uint32_t kMaxUpper = (NumWords >= 4u) ? 3u : 1u;
-        const uint32_t ul = (upper_limbs <= kMaxUpper) ? upper_limbs : kMaxUpper;
+        for (; i < ch; ++i) {
+            sb->words[i][0] = wx[i];
+            sb->words[i][1] = wx_cube[i];
+        }
+    } else {
+        const uint32_t ul = (upper_limbs <= 3u) ? upper_limbs : 3u;
         alignas(16) uint64_t uv[3][kArmStage];
         alignas(16) uint64_t um[3][kArmStage];
         for (uint32_t l = 0; l < ul; ++l) {
@@ -177,29 +159,15 @@ OCELOT_NOINLINE void stage_prepare_arm64(
             for (size_t i = 0; i < ch; ++i) {
                 uv[l][i] = tu_load_le64(cptr + i * kb + 8u * (1u + l));
             }
-            if (is_pair3 || (want_global_s3 && io_global_s3)) {
-                tu_gf64_mul_batch(wx, uv[l], um[l], ch);
-                if (want_global_s3 && io_global_s3) {
-                    uint64_t acc = io_global_s3[1u + l];
-                    OCELOT_ARM_NO_AUTOVEC
-                    for (size_t i = 0; i < ch; ++i) acc ^= um[l][i];
-                    io_global_s3[1u + l] = acc;
-                }
-            }
+            tu_gf64_mul_batch(wx, uv[l], um[l], ch);
         }
         OCELOT_ARM_NO_AUTOVEC
         for (size_t i = 0; i < ch; ++i) {
             sb->words[i][0] = wx[i];
             for (uint32_t l = 0; l < ul; ++l) sb->words[i][1u + l] = uv[l][i];
-            if constexpr (NumWords >= 4u) {
-                if (is_pair3) {
-                    sb->words[i][num_val] = wx_cube[i];
-                    for (uint32_t l = 0; l < ul; ++l) sb->words[i][num_val + 1u + l] = um[l][i];
-                }
-            }
+            sb->words[i][num_val] = wx_cube[i];
+            for (uint32_t l = 0; l < ul; ++l) sb->words[i][num_val + 1u + l] = um[l][i];
         }
-    } else {
-        (void)num_val;
     }
     if (sign < 0) {
         OCELOT_ARM_NO_AUTOVEC
@@ -219,15 +187,7 @@ OCELOT_NOINLINE void flush_cell0_chunk_arm64(
     for (size_t i = 0; i < ch; ++i) {
         c0_tag += sb->tag[i];
     }
-    if constexpr (NumWords == 1u) {
-        uint64_t x0 = 0ULL;
-        OCELOT_ARM_NO_AUTOVEC
-        for (size_t i = 0; i < ch; ++i) x0 ^= sb->words[i][0];
-        uint64_t cur = 0ULL;
-        __builtin_memcpy(&cur, io_cells, 8u);
-        cur ^= x0;
-        __builtin_memcpy(io_cells, &cur, 8u);
-    } else if constexpr (NumWords == 2u) {
+    if constexpr (NumWords == 2u) {
         uint64x2_t v0 = vdupq_n_u64(0ULL);
         for (size_t i = 0; i < ch; ++i) {
             v0 = arm_ing_xor_u64x2(v0, vld1q_u64(sb->words[i]));
@@ -267,14 +227,11 @@ OCELOT_NOINLINE void ingest_loop_arm64(
     size_t key_count,
     int32_t sign,
     uint32_t max_cells,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint8_t* __restrict io_cells,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd) noexcept {
     const uint32_t kb = prf_ctx->key_bytes;
     const uint32_t signed_cnt = (sign >= 0) ? 1u : UINT32_C(0xFFFFFFFF);
@@ -294,9 +251,8 @@ OCELOT_NOINLINE void ingest_loop_arm64(
     for (size_t base = 0; base < key_count; base += kArmStage) {
         const size_t ch = ((key_count - base) > kArmStage) ? kArmStage : (key_count - base);
         stage_prepare_arm64<NumWords>(
-            &sb, prf_ctx, ptr + base * kb, ch, sign, is_pair3, upper_limbs,
-            want_global_s3, want_pinsketch, io_vtc_lo, io_vtc_hi,
-            io_global_s3, io_pinsketch_odd);
+            &sb, prf_ctx, ptr + base * kb, ch, sign, upper_limbs,
+            want_pinsketch, io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
 
         flush_cell0_chunk_arm64<NumWords, Stride>(&sb, ch, signed_cnt, io_cells);
         if (max_cells <= 1u) continue;
@@ -320,7 +276,7 @@ OCELOT_NOINLINE void ingest_loop_arm64(
             uint64_t tc0 = sv_tc[0], tc1 = sv_tc[1], tc2 = sv_tc[2], tc3 = sv_tc[3];
 
             if constexpr (NumWords == 2u) {
-                /* Register-resident 128-bit payload path (PAIR3 4B/8B & KEY128_24B) */
+                /* Register-resident 128-bit payload path (PAIR3 4B/8B) */
                 uint64x2_t vw0 = vld1q_u64(sv_w[0]);
                 uint64x2_t vw1 = vld1q_u64(sv_w[1]);
                 uint64x2_t vw2 = vld1q_u64(sv_w[2]);
@@ -364,47 +320,6 @@ OCELOT_NOINLINE void ingest_loop_arm64(
                 sv_tc[0] = tc0; sv_tc[1] = tc1; sv_tc[2] = tc2; sv_tc[3] = tc3;
                 vst1q_u64(sv_w[0], vw0); vst1q_u64(sv_w[1], vw1);
                 vst1q_u64(sv_w[2], vw2); vst1q_u64(sv_w[3], vw3);
-            } else if constexpr (NumWords == 1u) {
-                /* Register-resident 64-bit payload path (SINGLETON 4B/8B) */
-                uint64_t w0 = sv_w[0][0], w1 = sv_w[1][0], w2 = sv_w[2][0], w3 = sv_w[3][0];
-
-                while (pos + 4u <= ch) {
-                    const uint64_t u0 = splitmix64_step_one(st0, inc0);
-                    const uint64_t u1 = splitmix64_step_one(st1, inc1);
-                    const uint64_t u2 = splitmix64_step_one(st2, inc2);
-                    const uint64_t u3 = splitmix64_step_one(st3, inc3);
-
-                    const uint64_t nx0 = next_cell_q24_raw_arm64<SchedId>(idx0, u0);
-                    const uint64_t nx1 = next_cell_q24_raw_arm64<SchedId>(idx1, u1);
-                    const uint64_t nx2 = next_cell_q24_raw_arm64<SchedId>(idx2, u2);
-                    const uint64_t nx3 = next_cell_q24_raw_arm64<SchedId>(idx3, u3);
-
-#define OCELOT_STEP_REG1(ST, INC, IDX, W, TC, NX) \
-                    if (__builtin_expect((NX) < max_cells64, 1)) { \
-                        IDX = static_cast<uint32_t>(NX); \
-                        uint8_t* d_ = io_cells + static_cast<size_t>(NX) * Stride; \
-                        uint64_t cur_ = 0ULL; __builtin_memcpy(&cur_, d_, 8u); cur_ ^= (W); __builtin_memcpy(d_, &cur_, 8u); \
-                        accum_tc_arm64(d_ + (Stride - 8u), vreinterpret_u32_u64(vcreate_u64(TC))); \
-                    } else { \
-                        ST  = sb.st[pos]; \
-                        INC = sb.inc[pos]; \
-                        TC  = static_cast<uint64_t>(sb.tag[pos]) | cnt_hi64; \
-                        IDX = 0u; \
-                        W   = sb.words[pos][0]; \
-                        ++pos; \
-                    }
-                    OCELOT_STEP_REG1(st0, inc0, idx0, w0, tc0, nx0)
-                    OCELOT_STEP_REG1(st1, inc1, idx1, w1, tc1, nx1)
-                    OCELOT_STEP_REG1(st2, inc2, idx2, w2, tc2, nx2)
-                    OCELOT_STEP_REG1(st3, inc3, idx3, w3, tc3, nx3)
-#undef OCELOT_STEP_REG1
-                }
-
-                sv_st[0] = st0; sv_st[1] = st1; sv_st[2] = st2; sv_st[3] = st3;
-                sv_inc[0] = inc0; sv_inc[1] = inc1; sv_inc[2] = inc2; sv_inc[3] = inc3;
-                sv_idx[0] = idx0; sv_idx[1] = idx1; sv_idx[2] = idx2; sv_idx[3] = idx3;
-                sv_tc[0] = tc0; sv_tc[1] = tc1; sv_tc[2] = tc2; sv_tc[3] = tc3;
-                sv_w[0][0] = w0; sv_w[1][0] = w1; sv_w[2][0] = w2; sv_w[3][0] = w3;
             } else {
                 /* Zero-copy pointer-resident path for wide 48B & 80B cells! */
                 const uint64_t* wp0 = sv_w[0];
@@ -534,30 +449,24 @@ static OCELOT_ARM_ING_INLINE void dispatch_ingest_sched_arm64(
     size_t key_count,
     int32_t sign,
     uint32_t max_cells,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint8_t* io_cells,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd) noexcept {
     if (sched_id == kSchedBeta120) {
         ingest_loop_arm64<kSchedBeta120, NumWords, Stride>(
-            prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-            want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-            io_global_s3, io_pinsketch_odd);
+            prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+            want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
     } else if (sched_id == kSchedBeta162) {
         ingest_loop_arm64<kSchedBeta162, NumWords, Stride>(
-            prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-            want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-            io_global_s3, io_pinsketch_odd);
+            prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+            want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
     } else {
         ingest_loop_arm64<kSchedBeta150, NumWords, Stride>(
-            prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-            want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-            io_global_s3, io_pinsketch_odd);
+            prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+            want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
     }
 }
 
@@ -569,37 +478,26 @@ OCELOT_NOINLINE void tu_ingest_q24_stream(
     uint32_t sched_id,
     uint32_t max_cells,
     uint32_t cell_stride_bytes,
-    uint32_t is_pair3,
     uint32_t upper_limbs,
-    uint32_t want_global_s3,
     uint32_t want_pinsketch,
     uint8_t* io_cells,
     uint64_t* io_vtc_lo,
     uint64_t* io_vtc_hi,
-    uint64_t* io_global_s3,
     uint64_t* io_pinsketch_odd) noexcept {
     if (key_count == 0u || max_cells == 0u) return;
     const uint8_t* ptr = static_cast<const uint8_t*>(keys);
     if (cell_stride_bytes == 32u) {
         dispatch_ingest_sched_arm64<2u, 32u>(
-            sched_id, prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-            want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-            io_global_s3, io_pinsketch_odd);
-    } else if (cell_stride_bytes == 16u) {
-        dispatch_ingest_sched_arm64<1u, 16u>(
-            sched_id, prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-            want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-            io_global_s3, io_pinsketch_odd);
+            sched_id, prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+            want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
     } else if (cell_stride_bytes == 48u) {
         dispatch_ingest_sched_arm64<4u, 48u>(
-            sched_id, prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-            want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-            io_global_s3, io_pinsketch_odd);
+            sched_id, prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+            want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
     } else {
         dispatch_ingest_sched_arm64<8u, 80u>(
-            sched_id, prf_ctx, ptr, key_count, sign, max_cells, is_pair3, upper_limbs,
-            want_global_s3, want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi,
-            io_global_s3, io_pinsketch_odd);
+            sched_id, prf_ctx, ptr, key_count, sign, max_cells, upper_limbs,
+            want_pinsketch, io_cells, io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
     }
 }
 

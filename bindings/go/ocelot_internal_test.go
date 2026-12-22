@@ -111,7 +111,7 @@ func TestZeroAllocsSteadyStateStreamAndSyncMT(t *testing.T) {
 	remBytes := makeU64Keys(remVals)
 	locBytes := makeU64Keys(locVals)
 
-	streamCfg := NewStreamConfig(8, CellPair3, 16384, 256, 128)
+	streamCfg := NewStreamConfig(8, 16384, 256, 128)
 	streamCfg.SessionID[0] = 0x42
 	encScr, err := NewStreamEncoderMtScratch(streamCfg, 4)
 	if err != nil {

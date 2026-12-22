@@ -57,9 +57,8 @@ ocelot_status_t stream_frame_bytes_internal(
     if (vst != OCELOT_OK) return vst;
 
     uint64_t total = (cell_start == 0u) ? OCELOT_STREAM_WIRE_HEADER_BYTES : OCELOT_STREAM_WIRE_CONT_HEADER_BYTES;
-    if (cell_start == 0u) {
-        if ((wire_flags & kStreamWireFlagPinsketchD32) != 0u) total += OCELOT_STREAM_PINSKETCH_BYTES;
-        total += get_s3_trailer_bytes(spec, wire_flags);
+    if (cell_start == 0u && (wire_flags & kStreamWireFlagPinsketchD32) != 0u) {
+        total += OCELOT_STREAM_PINSKETCH_BYTES;
     }
     total += static_cast<uint64_t>(cell_count) * static_cast<uint64_t>(spec.wire_cell_bytes);
     if (total > static_cast<uint64_t>(SIZE_MAX)) return OCELOT_INVALID_SIZE;
@@ -193,22 +192,18 @@ ocelot_status_t ocelot_stream_frame_bytes(
 
 uint32_t ocelot_stream_estimated_wire_crossover(
     uint32_t set_cardinality,
-    uint32_t key_bytes,
-    ocelot_cell_kind_t cell_kind)
+    uint32_t key_bytes)
 {
     if (set_cardinality == 0u) return 0u;
     const uint32_t kb = (key_bytes == 0u) ? 8u : key_bytes;
     if (kb != 4u && kb != 8u && kb != 16u && kb != 32u) return 0u;
-    if (static_cast<uint32_t>(cell_kind) > static_cast<uint32_t>(OCELOT_CELL_SINGLETON)) return 0u;
 
-    const bool is_pair3 = (cell_kind == OCELOT_CELL_PAIR3);
     uint32_t wire_cell_bytes = 21u;
-    if (kb <= 8u) wire_cell_bytes = is_pair3 ? 21u : 13u;
-    else if (kb == 16u) wire_cell_bytes = is_pair3 ? 37u : 24u;
-    else wire_cell_bytes = is_pair3 ? 69u : 40u;
+    if (kb <= 8u) wire_cell_bytes = 21u;
+    else if (kb == 16u) wire_cell_bytes = 37u;
+    else wire_cell_bytes = 69u;
 
-    const uint64_t mult_pct = is_pair3 ? 65ULL : 136ULL;
-    const uint64_t b_per_diff_x100 = mult_pct * static_cast<uint64_t>(wire_cell_bytes);
+    const uint64_t b_per_diff_x100 = 65ULL * static_cast<uint64_t>(wire_cell_bytes);
     uint64_t hi = 0ULL, lo = 0ULL;
     ocelot::mul64x64_128(
         static_cast<uint64_t>(set_cardinality) * 100ULL,
