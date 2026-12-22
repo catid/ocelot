@@ -154,6 +154,8 @@ Ocelot builds gratefully on foundational set-reconciliation research and open-so
 - **Finite-Field Inversion & `M4RI` Linear Algebra:** Toshiya Itoh and Shigeo Tsujii (*"A Fast Algorithm for Computing Multiplicative Inverses in GF(2^m) Using Normal Bases"*, Inform. and Comput. 1988) and Gregory V. Bard / Martin Albrecht (*Algebraic Cryptanalysis*, Springer 2009).
 - **Range-Based Set Reconciliation & PRFs:** Aljoscha Meyer (*"Range-Based Set Reconciliation"*, `arXiv:2212.13567`), Doug Hoyte ([`hoytech/negentropy`](https://github.com/hoytech/negentropy)), Jean-Philippe Aumasson and Daniel J. Bernstein (*"SipHash: a fast short-input PRF"*, INDOCRYPT 2012), NIST FIPS 197 (AES-128), and Matyas–Meyer–Oseas (1985).
 
+*Note: AI research tools (including Google Gemini and OpenAI models) assisted with algorithm exploration, proof search, and benchmarking; all formal theorems are machine-checked in Lean 4 and all implementations are independently tested and verified.*
+
 ## License
 
 BSD-3-Clause — Copyright (c) 2026 Christopher A. Taylor. See **[LICENSE](LICENSE)** and **[PATENTS.md](PATENTS.md)** (irrevocable patent grant & non-assertion pledge).
