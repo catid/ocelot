@@ -150,7 +150,7 @@ For caller-owned zero-allocation C99 workspaces (`<ocelot.h>`), `ocelot_stream_*
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Competitor shootouts, rateless wire-efficiency curves, `ocelot_kv_*` map/multiset & `ocelot_page_*` SQLite/B-tree (`44 MiB`–`4 GiB`) tables, workspace memory breakdowns, and `SIMD` scaling.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[code_math.md](code_math.md)** — 5-minute mathematical overview, full [`docs/math/`](docs/math/01-skip-samplers-and-radix-slab.md) derivations, and wire/kernel layouts.
 - **[proofs/ocelot_bounds/](proofs/ocelot_bounds/README.md)** — `42` machine-checked Lean 4 theorems covering deterministic VTC verifier-collision reductions, `BCH(3)` / `PAIR3` uniqueness, `GF(2⁶⁴)` & `F_(2⁶¹-1)` Cauchy–Schwarz KV/multiset purity, `GF(256)` (`0x11D`) sub-page Cauchy recovery, and exact field/orientation invariants.
-- **[Technical Whitepaper](docs/papers/03_algebraic_rateless_set_reconciliation.pdf)** ([Zenodo DOI 10.5281/zenodo.25497765](https://doi.org/10.5281/zenodo.25497765), [LaTeX](docs/papers/03_algebraic_rateless_set_reconciliation.tex)) — Full algebraic rateless set-reconciliation paper.
+- **[Whitepaper / Defensive Prior Art](docs/papers/03_algebraic_rateless_set_reconciliation.pdf)** ([TDCommons #14270](https://www.tdcommons.org/dpubs_series/14270), [Zenodo DOI 10.5281/zenodo.25497765](https://doi.org/10.5281/zenodo.25497765), [LaTeX](docs/papers/03_algebraic_rateless_set_reconciliation.tex)) — Full algebraic rateless set-reconciliation technical whitepaper and defensive publication.
 
 ## Credits & Prior Art
 
