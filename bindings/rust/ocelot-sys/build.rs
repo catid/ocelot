@@ -115,14 +115,22 @@ fn resolve_source_root(manifest_dir: &Path) -> PathBuf {
             return p.canonicalize().unwrap_or(p);
         }
     }
-    let vendored = manifest_dir.join("native");
-    if vendored.join("include/ocelot.h").is_file() {
-        return vendored.canonicalize().unwrap_or(vendored);
+    for sub in ["_csrc", "native"] {
+        let vendored = manifest_dir.join(sub);
+        if vendored.join("include/ocelot.h").is_file() {
+            return vendored.canonicalize().unwrap_or(vendored);
+        }
+    }
+    if manifest_dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("package")) {
+        panic!(
+            "Bundled _csrc not found under {} during cargo package/publish verification. Run bindings/rust/stage_csrc.sh first.",
+            manifest_dir.display()
+        );
     }
     manifest_dir
         .join("../../..")
         .canonicalize()
-        .expect("locate ocelot source root (set OCELOT_SRC_DIR or vendor under ocelot-sys/native)")
+        .expect("locate ocelot source root (set OCELOT_SRC_DIR or run bindings/rust/stage_csrc.sh)")
 }
 
 fn tool_exists(prog: &str) -> bool {
@@ -406,7 +414,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=ocelot");
     if target_os == "windows" {
         println!("cargo:rustc-link-lib=bcrypt");
-    } else if !target_arch.starts_with("wasm") {
+    } else if !target_arch.starts_with("wasm") && target_os != "android" {
         println!("cargo:rustc-link-lib=pthread");
     }
 }

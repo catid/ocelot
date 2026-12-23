@@ -1,4 +1,4 @@
-use ocelot::{
+use purrfec_ocelot::{
     total_mt_dispatches, MtScratch, Orientation, Progress, Storage, StreamConfig,
     StreamDecoder, StreamEncoder, SyncConfig, SyncDecoder, SyncEncoder,
 };

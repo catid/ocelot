@@ -11,7 +11,7 @@ use core::ffi::{c_void, CStr};
 use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
-use ocelot_sys as sys;
+use purrfec_ocelot_sys as sys;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};

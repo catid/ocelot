@@ -1,4 +1,4 @@
-use ocelot::{
+use purrfec_ocelot::{
     active_isa, api_version, stream_burst_interleave32_frame, stream_estimated_wire_crossover,
     stream_schedule_tx_frame, workspace_alignment, AlignedBuf,
     CountWidth, DiffCounts, Isa, MtScratch, Orientation, Prf, Progress, Schedule, Storage,
@@ -7,7 +7,7 @@ use ocelot::{
     OCELOT_STREAM_WIRE_CONT_HEADER_BYTES, OCELOT_STREAM_WIRE_HEADER_BYTES,
     OCELOT_STREAM_WIRE_MAGIC_ANCHOR, OCELOT_STREAM_WIRE_MAGIC_CONT, OCELOT_SYNC_DEFAULT_MTU,
 };
-use ocelot_sys as sys;
+use purrfec_ocelot_sys as sys;
 use std::fs;
 use std::path::PathBuf;
 
@@ -689,7 +689,7 @@ fn concurrent_shared_threadpool_dispatch_safety() {
 
 #[test]
 fn test_kv_map_varlen_and_multiset_v2() {
-    use ocelot::{KvBatch, KvConfig, KvDecoder, KvDiffOp, KvEncoder, KvMode, KvValueKind, Progress};
+    use purrfec_ocelot::{KvBatch, KvConfig, KvDecoder, KvDiffOp, KvEncoder, KvMode, KvValueKind, Progress};
 
     let sid = [0x42u8; 16];
     let exp = [0x99u8; 32];
@@ -798,7 +798,7 @@ fn test_kv_map_varlen_and_multiset_v2() {
 
 #[test]
 fn test_page_sync_patch_1rtt_and_oneway_0rtt_v2() {
-    use ocelot::{PageActionOp, PageConfig, PageMode, PageSync};
+    use purrfec_ocelot::{PageActionOp, PageConfig, PageMode, PageSync};
 
     let sid = [0x77u8; 16];
     let exp = [0x33u8; 32];
@@ -881,13 +881,13 @@ fn test_c_header_rust_enum_status_and_78_exports_parity() {
     assert_eq!(c_apis, rs_apis, "ocelot-sys extern fn set must match include/ocelot.h 78 exports");
 
     // Verify status & v2 enum numeric values against ocelot_sys
-    assert_eq!(ocelot::api_version(), 2);
-    assert_eq!(ocelot_sys::OCELOT_OK, 0);
-    assert_eq!(ocelot_sys::OCELOT_STALLED, 21);
-    assert_eq!(ocelot::KvMode::Map as i32, ocelot_sys::OCELOT_KV_MODE_MAP);
-    assert_eq!(ocelot::KvMode::Multiset as i32, ocelot_sys::OCELOT_KV_MODE_MULTISET);
-    assert_eq!(ocelot::KvDiffOp::MultisetDelta as i32, 5);
-    assert_eq!(ocelot::PageMode::Patch1Rtt as i32, 0);
-    assert_eq!(ocelot::PageMode::Oneway0Rtt as i32, 1);
-    assert_eq!(ocelot::PageActionOp::NeedsFullFetch as i32, 2);
+    assert_eq!(purrfec_ocelot::api_version(), 2);
+    assert_eq!(purrfec_ocelot_sys::OCELOT_OK, 0);
+    assert_eq!(purrfec_ocelot_sys::OCELOT_STALLED, 21);
+    assert_eq!(purrfec_ocelot::KvMode::Map as i32, purrfec_ocelot_sys::OCELOT_KV_MODE_MAP);
+    assert_eq!(purrfec_ocelot::KvMode::Multiset as i32, purrfec_ocelot_sys::OCELOT_KV_MODE_MULTISET);
+    assert_eq!(purrfec_ocelot::KvDiffOp::MultisetDelta as i32, 5);
+    assert_eq!(purrfec_ocelot::PageMode::Patch1Rtt as i32, 0);
+    assert_eq!(purrfec_ocelot::PageMode::Oneway0Rtt as i32, 1);
+    assert_eq!(purrfec_ocelot::PageActionOp::NeedsFullFetch as i32, 2);
 }

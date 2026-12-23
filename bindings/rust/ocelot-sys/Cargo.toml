@@ -1,10 +1,24 @@
 [package]
-name = "ocelot-sys"
+name = "purrfec-ocelot-sys"
 version = "2.0.0"
 edition = "2021"
 license = "BSD-3-Clause"
-description = "Low-level C99 FFI bindings to libocelot (OCELOT_2.0, 78 exports)"
+repository = "https://github.com/catid/ocelot"
+homepage = "https://purrfec.com"
+documentation = "https://docs.rs/purrfec-ocelot-sys"
+readme = "README.md"
+description = "Low-level C99 FFI bindings to libocelot (OCELOT_2.0, 78 exports), compiled from bundled C++20 sources without CMake"
+keywords = ["set-reconciliation", "iblt", "sync", "sqlite", "simd"]
+categories = ["external-ffi-bindings", "algorithms", "network-programming"]
 links = "ocelot"
 build = "build.rs"
+include = [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "build.rs",
+    "src/**",
+    "_csrc/**",
+]
 
 [dependencies]

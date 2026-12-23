@@ -39,3 +39,7 @@ __pycache__/
 .build/
 .swiftpm/
 *.xcframework/
+
+bindings/rust/ocelot-sys/_csrc/
+bindings/rust/ocelot-sys/LICENSE
+bindings/rust/ocelot/LICENSE

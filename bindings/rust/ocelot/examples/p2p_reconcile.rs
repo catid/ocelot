@@ -1,7 +1,7 @@
 //! Runnable P2P set-reconciliation demo showing 1-RTT Packet-0 PinSketch,
 //! streaming rateless `PAIR3` continuation frames, and one-way `OCSY` rateless sync.
 
-use ocelot::{
+use purrfec_ocelot::{
     active_isa, api_version, Isa, Orientation, Progress, Storage, StreamConfig,
     StreamDecoder, StreamEncoder, SyncConfig, SyncDecoder, SyncEncoder, OCELOT_STREAM_PACKET0_CELLS,
 };
