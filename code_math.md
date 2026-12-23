@@ -54,7 +54,7 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 | `HARMONIC` exact integer bracket | `src/core/ocelot_sampler.hpp`, `src/core/ocelot_dispatch.cpp` | `div128_by_64` + `isqrt64` (`kIsqrtSeedTable`, `F(k) = (k+1)(k+2)`) |
 | $`\mathbb{F}_{2^{64}}`$ (`0x1B`) tables & `H_AS` | `src/core/ocelot_gf64.hpp`, `src/core/ocelot_dispatch.cpp` | `kGf64RedTopNib[16]` (`32 B`), non-COMDAT `constinit` `kGf64SqByte[256]`, `kArtinSchreierH[64]`, `kArtinSchreierGfni[8][8]`, `kArtinSchreierNib`, `kGf64Frob{7,14,28}Gfni` |
 | `512`-cell L1D radix slab & fused Path A | `src/core/ocelot_slab_builder.cpp` | `kL1SlabCells = 512`, `SlabCursor` (`8 KiB`), MT worker completion & callback-count atomics |
-| Joint degree-1 + `PAIR3` peeler & `VTC-128` | `src/core/ocelot_peel_decoder.cpp` | `try_peel_pair3_batch` (`24`-way Montgomery-batched `8`-mul SIMD / `10`-mul scalar Itoh–Tsujii inversion), 5-step `VTC-128` commit |
+| Joint degree-1 + `PAIR3` peeler & `VTC-128` | `src/core/ocelot_peel_decoder.cpp` | `try_peel_pair3_batch` (`24`-way Montgomery-batched `8`-mul SIMD / `10`-mul scalar Itoh–Tsujii inversion), 6-step `VTC-128` commit |
 | Frame-0 `PinSketch` (`d <= 32` nonzero) | `src/core/ocelot_pinsketch.cpp` | `ocelot_pinsketch_solve_cap`: pre-BM64 `d in {1,2}` Newton shortcut + 64-step inversion-free BM + deterministic Frobenius trace splitting (`0` RNG) |
 
 ---

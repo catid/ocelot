@@ -17,8 +17,8 @@ For Rust, Go, Python, and WebAssembly SIMD128 APIs, see **[bindings/README.md](.
 
 | Workload Regime | Recommended Engine & Configuration | Why It Wins |
 | :--- | :--- | :--- |
-| **`d <= 36`** (`4 B` / `8 B` keys, `0.5 RTT`) | `ocelot_stream_*` + `OCELOT_STREAM_FLAG_PINSKETCH_D32` + `OCELOT_SCHED_AUTO` | Resolves `d <= 32` in one `640 B` anchor packet (`19.5 B/diff` at `d = 32` vs. `44.0 B/diff` for a single `1,408 B` `OCSY` frame) and closes `d = 20..36` via stateful post-peel `PinSketch-32` once initial coded-cell peeling drops the residual difference to `<= 32` items (`>= 600 B` continuation frames). |
-| **`36 < d <= 100,000`** (`8, 16, 32 B` keys, one-way batch `0.5 RTT`) | `ocelot_sync_*` (`OCSY 1.0`) | `~8.8–9.9 B/diff` (`8 B` keys) and `~33–35 B/diff` (`32 B` keys) at `~20 ns/key` batch ingestion (`4.2×–5.8×` less single-core CPU than streaming coded cells on `100K+`-key snapshots) inside `< 16 MiB` RAM. |
+| **`d <= 36`** (`4 B` / `8 B` keys, `0.5 RTT`) | `ocelot_stream_*` + `OCELOT_STREAM_FLAG_PINSKETCH_D32` + `OCELOT_SCHED_AUTO` | In tracked receiver mode (`max_keys > 0`), resolves `d <= 32` in one `640 B` anchor packet (`20.0 B/diff` at `d = 32`, or `19.5 B/diff` with `624 B` `OCELOT_COUNT_PACKED8_TAG24`, vs. `44.0 B/diff` for a single `1,408 B` `OCSY` frame) and closes `d = 20..36` via stateful post-peel `PinSketch-32` (`>= 600 B` continuation frames; stateless `max_keys == 0` bounds single-packet orientation to `n_c0 <= 16`, `n_free <= 8` and requests continuation cells on overflow). |
+| **`36 < d <= 100,000`** (`8, 16, 32 B` keys, one-way batch `0.5 RTT`) | `ocelot_sync_*` (`OCSY 1.0`) | `~8.8–9.9 B/diff` (`8 B` keys) and `~33–35 B/diff` (`32 B` keys) across `d >= 1,000` (`14.1 B/diff` for one `1,408 B` frame at `d = 100`, with `mtu_bytes` tunable down to `96 B`) at `~20 ns/key` batch ingestion inside `< 16 MiB` decoder engine + `8T` scratch RAM (in borrowed/stateless modes, excluding optional owned local-index storage). |
 | **Live mutable sets** (`add_key` / `remove_key` / `merge_partial`), `4 B` keys, or unordered/lossy UDP (`unknown` or `d < 3,000`) | `ocelot_stream_*` + `OCELOT_SCHED_AUTO` (`Beta = 1.50`, default) | Universal default across unknown and small `d`: avoids early degree-2 peeling stalls with sub-millisecond incremental decode. |
 | **Large streaming gaps** (`known / estimated d >= 3,000`, or `d > 100,000`) | `ocelot_stream_*` + `OCELOT_SCHED_BETA_120` (`Beta = 1.20`) | Lowers asymptotic coded-cell wire overhead (`~12.9 B/diff` vs. `~14.4 B/diff` on `8 B` keys at `d >= 3,000`). Keep `OCELOT_SCHED_AUTO` whenever `d <= 1,000` or `d` is unknown so finite-sample variance never stalls early peeling. |
 
@@ -107,7 +107,7 @@ done:
 
 ## 3. C99 Quick Start — Coded-Cell Streaming & 1-Packet `PinSketch` (`ocelot_stream_*`)
 
-When sets differ by at most `32` items and `OCELOT_STREAM_FLAG_PINSKETCH_D32` is enabled, Packet 0 (`OCELOT_STREAM_PACKET0_CELLS`) resolves the entire difference in a single `640 B` anchor frame; larger differences continue seamlessly by streaming additional coded cells:
+When sets differ by at most `32` items in tracked receiver mode (`max_keys > 0`) and `OCELOT_STREAM_FLAG_PINSKETCH_D32` is enabled, Packet 0 (`OCELOT_STREAM_PACKET0_CELLS`) resolves the entire difference in a single `640 B` anchor frame (stateless `max_keys == 0` receivers resolve bounded single-packet gaps directly and request continuation cells on larger orientation subspaces); larger differences continue seamlessly by streaming additional coded cells:
 
 ```c
 #include <ocelot.h>
@@ -177,7 +177,7 @@ See also [`examples/reconcile_demo.c`](../examples/reconcile_demo.c) and [`examp
 ## 4. Workspaces, Multi-Threading & Output Atomicity
 
 - **Caller-Owned `64`-Byte-Aligned Arenas:** Pass `max_threads` (`1..64`) to `ocelot_stream_plan` or `ocelot_sync_plan` to compute `encoder_workspace_bytes`, `decoder_workspace_bytes`, `encoder_scratch_bytes`, and `decoder_scratch_bytes`. If you prefer custom heap callbacks over in-place arenas, pass an `ocelot_allocator_t` to `*_create` / `*_destroy`.
-- **Bring-Your-Own Worker Pool (`ocelot_exec_t`):** Pass an optional `ocelot_exec_t` (`parallel_for`, `num_threads`, and `64`-byte-aligned `scratch`) to `*_init` / `*_reset` to parallelize batch key ingestion, SipHash index construction, sketch finalization, and `M4RI` linear solves with zero steady-state allocations. In C++20, Rust, Go, and Python, pre-built `ThreadPool` / `MtScratch` wrappers handle worker synchronization automatically.
+- **Bring-Your-Own Worker Pool (`ocelot_exec_t`):** Pass an optional `ocelot_exec_t` (`num_threads`, `thread_fn`, `pool_ctx`, `scratch`, and `scratch_bytes`) to `*_init` / `*_reset` to parallelize batch key ingestion, retained-key `reset` re-accumulation, SipHash index construction, sketch finalization, and `M4RI` linear solves with zero steady-state allocations. In C++20, Rust, Go, and Python, pre-built `ThreadPool` / `MtScratch` wrappers handle worker synchronization automatically.
 - **Output Preservation Guarantees:** On any error return — or before reconciliation reaches `OCELOT_PROGRESS_VERIFIED` — `*_diff_view()` and `*_extract_diff()` leave caller output views, destination buffers, and count variables untouched. `*_poll()` zeroes `ocelot_progress_t` counts when returning `OCELOT_OK` in `NEED_INPUT` / `MORE_WORK` states and leaves `ocelot_progress_t` untouched on error returns.
 
 ---

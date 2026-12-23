@@ -70,7 +70,7 @@ uint64_t sync_compute_total_stream_bits(
     uint32_t S_splits) noexcept;
 
 /*
- * Cross-frame bit accumulator / emitter buffer (`<= 512` bits = 64 bytes, 0 ring-buffer overflow!).
+ * Cross-frame bit accumulator / emitter buffer (`<= 1,024` bits = 128 bytes, 0 ring-buffer overflow!).
  * Allows arbitrary 1-bit..65,408-bit frame boundaries and unlimited consecutive `ingest_frame` calls.
  */
 struct SyncBitCursor {

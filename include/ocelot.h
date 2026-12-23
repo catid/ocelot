@@ -148,8 +148,10 @@ typedef void (*ocelot_thread_fn_t)(
  * are required. The descriptor fields are copied by value on `init`/`create`/`reset`.
  *
  * Scratch & thread-pool concurrency contract: callers sharing `scratch` across handles MUST
- * serialize calls that access `scratch`/`thread_fn`:
- *   - Stream: `ocelot_stream_encoder_ingest_batch`, `ocelot_stream_decoder_ingest_local_batch`.
+ * serialize calls that access `scratch`/`thread_fn` (note: local OS entropy failure during
+ * `*_init` or `*_reset` returns `OCELOT_BAD_STATE`):
+ *   - Stream: `ocelot_stream_encoder_ingest_batch`, `ocelot_stream_decoder_ingest_local_batch`,
+ *             `ocelot_stream_encoder_reset(..., keep_keys=1)`, `ocelot_stream_decoder_reset(..., keep_keys=1)`.
  *   - Sync:   `ocelot_sync_encoder_ingest_batch`, `ocelot_sync_encoder_emit_frame` (first
  *             frame finalizes sketch), `ocelot_sync_decoder_ingest_local_batch`,
  *             `ocelot_sync_decoder_set_sorted_local`, `ocelot_sync_decoder_ingest_frame`

@@ -966,6 +966,95 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
         CHECK(got_rem == rem_only && got_loc == loc_only);
     }
 
-    std::puts("PASS: test_sync_grouped (b=0..100640 bijection, 3x3x2 + d=4096 modes, b_rx=2174->2175 96B-MTU s=0/s=1 transition, SA-P0-03 guard)");
+    /*
+     * 6. Tri-Model Audit TB-O07 Regression:
+     *    Skew 300 keys into group 0 (`n_0 = 300 > 256`, `n_{1..127} = 0`) so:
+     *      (a) At `m_0 == 0, tot_def_lb == 0`, `sync_build_local` records `p2.grp_nullity[0] == 300`, and
+     *      (b) Once `m_0 >= 44` (`lb_0 = 300 - m_0 <= 256` -> `null_def_lb == 0`) while Haar leaf collisions
+     *          keep `c_0 = 300 - rank_0 > 256`, `ocelot_sync_m4ri.cpp` records `p2.grp_nullity[0] == c_0 > 256`
+     *          and advances `min_useful_p2_r` by `c_0 - 256` before solving all 300 skewed keys 100% bit-exact!
+     */
+    {
+        const uint32_t kSkewDiff = 300u;
+        uint8_t sid_h[16], exp_h[32];
+        for (uint32_t i = 0; i < 16; ++i) sid_h[i] = static_cast<uint8_t>(0x31u + i);
+        for (uint32_t i = 0; i < 32; ++i) exp_h[i] = static_cast<uint8_t>(0x71u + i);
+
+        ocelot_sync_config_t ecfg{};
+        ecfg.key_bytes    = 8u;
+        ecfg.orientation  = OCELOT_ORIENT_MOD4;
+        ecfg.storage      = OCELOT_STORAGE_NONE;
+        ecfg.head_moments = 12u;
+        ecfg.mtu_bytes    = 256u;
+        ecfg.max_diff     = 8192u;
+        memcpy(ecfg.session_id, sid_h, 16u);
+        ecfg.exporter_32  = exp_h;
+
+        ocelot_sync_plan_t plan{};
+        CHECK(ocelot_sync_plan(&ecfg, 1u, &plan) == OCELOT_OK);
+        AlignedBuf ews(plan.encoder_workspace_bytes), dws(plan.decoder_workspace_bytes);
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t* dec = nullptr;
+        CHECK(ocelot_sync_encoder_init(&ecfg, ews.ptr, plan.encoder_workspace_bytes, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&ecfg, dws.ptr, plan.decoder_workspace_bytes, nullptr, &dec) == OCELOT_OK);
+
+        /* Mine 300 distinct 8B keys that hash to Plane-2 group 0 under this session's PRP */
+        std::vector<uint8_t> rem_h;
+        rem_h.reserve(kSkewDiff * 8u);
+        OcelotSyncIngestTile tile{};
+        OcelotSyncAccumulators acc{};
+        uint8_t cand[64u * 8u];
+        uint64_t seed_ctr = 1ULL;
+        while (rem_h.size() < kSkewDiff * 8u) {
+            for (uint32_t j = 0u; j < 64u; ++j, ++seed_ctr) {
+                const uint64_t v = 0x5100000000000000ULL + seed_ctr * 0x9E3779B185EBCA87ULL;
+                memcpy(cand + static_cast<size_t>(j) * 8u, &v, 8u);
+            }
+            memset(&acc, 0, sizeof(acc));
+            acc.stateless = 1u;
+            dec->impl.sketch.kt->sync_ingest_tile(&dec->impl.sketch.prp, cand, 64u, &tile, &acc);
+            for (uint32_t j = 0u; j < 64u && rem_h.size() < kSkewDiff * 8u; ++j) {
+                if ((tile.p2h[j] & kSyncP2GroupMask) == 0u) {
+                    rem_h.insert(rem_h.end(), cand + static_cast<size_t>(j) * 8u, cand + static_cast<size_t>(j + 1u) * 8u);
+                }
+            }
+        }
+
+        CHECK(ocelot_sync_encoder_ingest_batch(enc, rem_h.data(), kSkewDiff) == OCELOT_OK);
+
+        std::vector<uint8_t> frame(plan.max_frame_bytes);
+        bool saw_m0_nullity_300 = false;
+        bool saw_m4ri_nullity_gt256 = false;
+        ocelot_status_t st = OCELOT_NEED_MORE;
+        for (uint32_t seq = 0u; seq < 3000u && st == OCELOT_NEED_MORE; ++seq) {
+            size_t fb = 0u;
+            CHECK(ocelot_sync_encoder_emit_frame(enc, frame.data(), frame.size(), &fb) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec, frame.data(), fb) == OCELOT_OK);
+            const uint32_t pre_r = dec->impl.parse_p2_r;
+            const uint32_t prev_try = dec->impl.last_p2_try_r;
+            st = poll_sync_once(dec);
+            if (st == OCELOT_NEED_MORE && dec->impl.have_cached_locs != 0u && dec->impl.last_p2_try_r != prev_try) {
+                const uint32_t m0 = dec->impl.p2.grp_loc_roff[1u] - dec->impl.p2.grp_loc_roff[0u];
+                const uint32_t c0 = dec->impl.p2.grp_nullity[0u];
+                if (m0 == 0u && c0 == kSkewDiff) {
+                    CHECK(dec->impl.min_useful_p2_r == pre_r + (kSkewDiff - 256u));
+                    saw_m0_nullity_300 = true;
+                }
+                if (m0 > 0u && c0 > 256u) {
+                    CHECK(dec->impl.min_useful_p2_r >= pre_r + (c0 - 256u));
+                    saw_m4ri_nullity_gt256 = true;
+                }
+            }
+        }
+        CHECK(st == OCELOT_OK);
+        CHECK(saw_m0_nullity_300);
+        CHECK(saw_m4ri_nullity_gt256);
+
+        size_t rn = 0u, ln = 0u;
+        CHECK(get_sync_counts(dec, &rn, &ln) == OCELOT_OK);
+        CHECK(rn == kSkewDiff && ln == 0u);
+    }
+
+    std::puts("PASS: test_sync_grouped (b=0..100640 bijection, 3x3x2 + d=4096 modes, b_rx=2174->2175, TB-O07 skewed nullity deficit, SA-P0-03 guard)");
     return 0;
 }

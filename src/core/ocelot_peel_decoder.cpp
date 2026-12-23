@@ -2467,6 +2467,11 @@ static ocelot_status_t stream_decoder_ingest_local_batch_mt_impl(
     void *pool_ctx,
     void *mt_scratch,
     size_t mt_scratch_bytes) noexcept;
+static ocelot_status_t stream_decoder_reaccum_retained_mt(
+    ocelot_stream_decoder_t *decoder,
+    size_t n_ret,
+    uint32_t eff_threads,
+    bool &ran_mt) noexcept;
 
 namespace ocelot {
 
@@ -2772,30 +2777,40 @@ ocelot_status_t ocelot_stream_decoder_reset(
     }
     decoder->local_keys_ingested = decoder->local_set.num_keys;
     if (decoder->local_set.num_keys > 0u) {
-        ocelot::ocelot_accum_keys_into_sketch(
-            &decoder->prf_ctx,
-            decoder->kt,
-            decoder->spec,
-            decoder->cfg.flags,
-            decoder->sched_id,
-            decoder->cfg.max_cells,
-            decoder->local_set.key_store,
-            decoder->local_set.num_keys,
-            -1,
-            decoder->diff_cells,
-            decoder->diff_vtc_lo,
-            decoder->diff_vtc_hi,
-            decoder->diff_pinsketch_odd,
-            nullptr,
-            0u,
-            decoder->cursor_scratch);
-        if (decoder->cfg.commitment_bytes == 32u) {
-            ocelot::ocelot_commitment_accum_batch(
+        const size_t n_ret = decoder->local_set.num_keys;
+        uint32_t eff_threads = decoder->bound_exec.num_threads;
+        if (static_cast<size_t>(eff_threads) > n_ret) eff_threads = static_cast<uint32_t>(n_ret);
+        bool ran_mt = false;
+        if (eff_threads > 1u && decoder->bound_exec.thread_fn && decoder->bound_exec.scratch) {
+            const ocelot_status_t mst = stream_decoder_reaccum_retained_mt(decoder, n_ret, eff_threads, ran_mt);
+            if (mst != OCELOT_OK) return mst;
+        }
+        if (!ran_mt) {
+            ocelot::ocelot_accum_keys_into_sketch(
+                &decoder->prf_ctx,
+                decoder->kt,
+                decoder->spec,
+                decoder->cfg.flags,
+                decoder->sched_id,
+                decoder->cfg.max_cells,
                 decoder->local_set.key_store,
                 decoder->local_set.num_keys,
-                decoder->cfg.key_bytes,
-                +1,
-                decoder->local_commit);
+                -1,
+                decoder->diff_cells,
+                decoder->diff_vtc_lo,
+                decoder->diff_vtc_hi,
+                decoder->diff_pinsketch_odd,
+                nullptr,
+                0u,
+                decoder->cursor_scratch);
+            if (decoder->cfg.commitment_bytes == 32u) {
+                ocelot::ocelot_commitment_accum_batch(
+                    decoder->local_set.key_store,
+                    decoder->local_set.num_keys,
+                    decoder->cfg.key_bytes,
+                    +1,
+                    decoder->local_commit);
+            }
         }
     }
     return OCELOT_OK;
@@ -3755,6 +3770,56 @@ static void mt_dec_ingest_worker_cb(void* raw_ctx, uint32_t tid, uint32_t tcount
 }
 
 } // namespace ocelot
+
+static ocelot_status_t stream_decoder_reaccum_retained_mt(
+    ocelot_stream_decoder_t *decoder,
+    size_t n_ret,
+    uint32_t eff_threads,
+    bool &ran_mt) noexcept {
+    const uint32_t aux_w = eff_threads - 1u;
+    ocelot::ArenaSlicer slicer{};
+    slicer.init_arena(decoder->bound_exec.scratch, decoder->bound_exec.scratch_bytes);
+    ocelot::MtWorkerSlice* workers = static_cast<ocelot::MtWorkerSlice*>(
+        slicer.alloc(aux_w, sizeof(ocelot::MtWorkerSlice)));
+    for (uint32_t w = 0; w < aux_w && workers && !slicer.overflow; ++w) {
+        workers[w].cells = static_cast<uint8_t*>(
+            slicer.alloc(decoder->cfg.max_cells, decoder->spec.ram_cell_stride));
+        workers[w].cursors = static_cast<ocelot::SlabCursor*>(
+            slicer.alloc(64u, sizeof(ocelot::SlabCursor)));
+        workers[w].completed = 0u;
+    }
+    if (!workers || slicer.overflow) return OCELOT_OK;
+    ocelot::MtDecIngestTaskCtx task{
+        decoder, decoder->local_set.key_store, n_ret, workers, eff_threads, 0u, 0u, 0u, 0u};
+    decoder->bound_exec.thread_fn(
+        decoder->bound_exec.pool_ctx, eff_threads, ocelot::mt_dec_ingest_worker_cb, &task);
+    bool all_ok = (__atomic_load_n(&task.bad_callback, __ATOMIC_ACQUIRE) == 0u) &&
+                  (__atomic_load_n(&task.worker0_completed, __ATOMIC_ACQUIRE) == 2u);
+    for (uint32_t w = 0; w < aux_w && all_ok; ++w) {
+        if (__atomic_load_n(&workers[w].completed, __ATOMIC_ACQUIRE) != 2u) all_ok = false;
+    }
+    if (!all_ok) {
+        ocelot::zero_decoder_session_state(decoder);
+        return OCELOT_BAD_STATE;
+    }
+    for (uint32_t w = 0; w < aux_w; ++w) {
+        const ocelot::MtWorkerSlice& ws = workers[w];
+        decoder->kt->cells_combine_homomorphic(
+            decoder->diff_cells, ws.cells, decoder->cfg.max_cells, decoder->spec.ram_cell_stride, -1);
+        ocelot::core_vtc128_accum(decoder->diff_vtc_lo, decoder->diff_vtc_hi, ws.vtc_lo, ws.vtc_hi, -1);
+        for (uint32_t p_idx = 0; p_idx < 32u; ++p_idx) {
+            decoder->diff_pinsketch_odd[p_idx] ^= ws.pinsketch_odd[p_idx];
+        }
+        if (decoder->cfg.commitment_bytes == 32u) {
+            ocelot::core_vtc128_accum(
+                decoder->local_commit[0], decoder->local_commit[1], ws.commit_acc[0], ws.commit_acc[1], +1);
+            ocelot::core_vtc128_accum(
+                decoder->local_commit[2], decoder->local_commit[3], ws.commit_acc[2], ws.commit_acc[3], +1);
+        }
+    }
+    ran_mt = true;
+    return OCELOT_OK;
+}
 
 extern "C" {
 

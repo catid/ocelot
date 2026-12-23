@@ -28,6 +28,7 @@ let package = Package(
                 "BENCHMARKS.md",
                 "CMakeLists.txt",
                 "LICENSE",
+                "PATENTS.md",
                 "README.md",
                 "bench",
                 "bindings",

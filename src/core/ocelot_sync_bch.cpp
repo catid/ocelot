@@ -3,7 +3,7 @@
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * Baseline C++20 ONLY: zero SIMD intrinsics, zero floats, `.su <= 4,096 B`.
+ * Baseline C++20 ONLY: zero SIMD intrinsics, zero floats, `.su <= 9,200 B` (< 12 KiB worker cap).
  */
 
 #include "../internal/ocelot_sync_plane1.hpp"

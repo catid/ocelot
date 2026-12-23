@@ -318,6 +318,7 @@ bool sync_m4ri_factor_and_backsub_local(
     const uint32_t factor_ok = invoke_sync_binary_factor(dec.sketch.kt, &sys, &ks);
     const uint32_t rank_g    = sys.rank;
     const uint32_t c_g       = n_g - rank_g;
+    p2.grp_nullity[g] = c_g;
     if (c_g > 256u) {
         record_err((m_g >= 768u) ? kSyncS2aHardCap : kSyncS2aNullityCap);
         return false;
@@ -326,7 +327,6 @@ bool sync_m4ri_factor_and_backsub_local(
         record_err(kSyncS2aNeedMore);
         return false;
     }
-    p2.grp_nullity[g] = c_g;
 
     uint64_t* hi_g = nullptr;
     if (c_g > 128u) {

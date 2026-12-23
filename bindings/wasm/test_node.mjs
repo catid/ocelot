@@ -681,8 +681,119 @@ async function main() {
     passedSuites++;
   }
 
-  assert.equal(passedSuites, 12);
-  console.log(`All ${passedSuites}/12 differential bit-exact parity suites PASSED!`);
+  // 13. Hostile WASM Contract & Tri-Model Audit Regressions (TB-O01..O05 + #4606 Mandate)
+  {
+    const fs = await import('node:fs/promises');
+    const hdrText = await fs.readFile(path.resolve(buildDir, '..', 'include', 'ocelot.h'), 'utf8')
+      .catch(() => fs.readFile(path.resolve('include/ocelot.h'), 'utf8'));
+    const dtsText = await fs.readFile(path.resolve('bindings/wasm/ocelot.d.ts'), 'utf8');
+
+    // (d) Status-code & ISA enum parity against include/ocelot.h & ocelot.d.ts
+    for (const [k, v] of Object.entries(OcelotStatus)) {
+      const m = hdrText.match(new RegExp(`OCELOT_${k}\\s*=\\s*(\\d+)`));
+      assert.ok(m, `Missing OCELOT_${k} in ocelot.h`);
+      assert.equal(Number(m[1]), v, `Status mismatch for ${k}`);
+      assert.ok(dtsText.includes(k), `Missing ${k} in ocelot.d.ts`);
+    }
+    for (const [k, v] of Object.entries(OcelotIsa)) {
+      const m = hdrText.match(new RegExp(`OCELOT_ISA_${k}\\s*=\\s*(\\d+)`));
+      assert.ok(m, `Missing OCELOT_ISA_${k} in ocelot.h`);
+      assert.equal(Number(m[1]), v, `ISA mismatch for ${k}`);
+    }
+
+    // (b) allocBuffer negative / > 0x7FFFFF00 / non-power-of-two / 0x80000000 overflow rejection (TB-O02)
+    for (const badLen of [-1, -64, 0x7FFFFF01, 0x80000000, 0xFFFFFFF0, 0x100000000, 1.5, NaN]) {
+      assert.throws(() => simd.allocBuffer(badLen, 64), RangeError, `allocBuffer(${badLen}) must throw`);
+    }
+    for (const badAlign of [0, 3, 7, 24, 8192, 0x80000000, -64, 1.5]) {
+      assert.throws(() => simd.allocBuffer(64, badAlign), RangeError, `allocBuffer(64, ${badAlign}) must throw`);
+    }
+    const b0 = simd.allocBuffer(64, 64);
+    b0.free();
+    assert.throws(() => b0.view, /already freed/, 'post-free view getter must throw');
+    assert.equal(b0.ptr, 0);
+    assert.equal(b0.byteLength, 0);
+
+    // (a) Undersized & oversized key/batch length validation before C write (TB-O03)
+    const stCfg = { keyBytes: 8, prf: OcelotPrf.AES128_MMO, maxKeys: 64, maxCells: 128, maxDiff: 32, sessionId, exporter32 };
+    const stEnc = simd.createStreamEncoder(stCfg);
+    const stDec = simd.createStreamDecoder(stCfg);
+    assert.throws(() => stEnc.addKey(new Uint8Array(7)), /INVALID_SIZE/);
+    assert.throws(() => stEnc.addKey(new Uint8Array(9)), /INVALID_SIZE/);
+    assert.throws(() => stEnc.removeKey(new Uint8Array(4)), /INVALID_SIZE/);
+    assert.throws(() => stEnc.removeKey(new Uint8Array(16)), /INVALID_SIZE/);
+    assert.throws(() => stEnc.ingestBatch(new Uint8Array(15)), /INVALID_SIZE/);
+    assert.throws(() => stEnc.ingestBatch(new Uint8Array(16), 3), /INVALID_SIZE/);
+    assert.throws(() => stDec.ingestLocalBatch(new Uint8Array(17)), /INVALID_SIZE/);
+    assert.throws(() => stDec.ingestLocalBatch(new Uint8Array(16), 5), /INVALID_SIZE/);
+
+    // (e1) Double setSortedLocal preserves live borrowed buffer on OCELOT_BAD_STATE rejection (TB-O01)
+    const ds13 = generateReconcileDataset(8, 500, 20, 15, 1313);
+    const syEncCfg = {
+      keyBytes: 8, orientation: OcelotOrientation.MEMBER_INDEX, storage: OcelotStorage.NONE,
+      headMoments: 12, mtuBytes: 256, maxKeys: 0, maxDiff: 128, sessionId, exporter32,
+    };
+    const syDecCfg = { ...syEncCfg, storage: OcelotStorage.SORTED_VIEW };
+    const syEnc = simd.createSyncEncoder(syEncCfg);
+    const syDec = simd.createSyncDecoder(syDecCfg);
+    syEnc.ingestBatch(ds13.remoteSetFlat, ds13.remoteCount);
+    syDec.setSortedLocal(ds13.localSortedFlat, ds13.localCount);
+    // Second setSortedLocal without reset MUST throw BAD_STATE and MUST NOT corrupt first sortedHold!
+    const poison = new Uint8Array(ds13.localSortedFlat.byteLength + 128).fill(0xff);
+    assert.throws(() => syDec.setSortedLocal(poison), /BAD_STATE/);
+    assert.throws(() => syDec.ingestLocalBatch(new Uint8Array(9)), /INVALID_SIZE/);
+    let verified13 = false;
+    for (let seq = 0; seq < 64; seq++) {
+      syDec.ingestFrame(syEnc.emitFrame());
+      if (syDec.poll().kind === OcelotProgressKind.VERIFIED) { verified13 = true; break; }
+    }
+    assert.ok(verified13, 'TB-O01 decode after rejected second setSortedLocal failed');
+    assertU8Equal(syDec.diffView().remoteOnly.bytes, ds13.expectedRemoteOnly, 'TB-O01 remoteOnly');
+    assertU8Equal(syDec.diffView().localOnly.bytes, ds13.expectedLocalOnly, 'TB-O01 localOnly');
+
+    // (e2) reset(nextConfig) MTU growth & reset(null) retaining updated config (TB-O05)
+    const biggerCfg = { ...syEncCfg, mtuBytes: 4096 };
+    syEnc.reset(biggerCfg);
+    assert.equal(syEnc.plan.maxFrameBytes, 4096);
+    syEnc.reset(); // null nextConfig must retain 4096 MTU, not revert to 256!
+    assert.equal(syEnc.plan.maxFrameBytes, 4096);
+    syEnc.ingestBatch(ds13.remoteSetFlat, ds13.remoteCount);
+    const bigFrame = syEnc.emitFrame();
+    assert.ok(bigFrame.byteLength > 256 && bigFrame.byteLength <= 4096, `Expected >256B frame after MTU growth, got ${bigFrame.byteLength}`);
+
+    // (c) Post-destroy() calls on EVERY method must throw without touching WASM memory (TB-O05 & #4606)
+    stEnc.destroy(); stDec.destroy(); syEnc.destroy(); syDec.destroy();
+    const dummy8 = new Uint8Array(8);
+    assert.throws(() => stEnc.addKey(dummy8), /INVALID_INPUT/);
+    assert.throws(() => stEnc.removeKey(dummy8), /INVALID_INPUT/);
+    assert.throws(() => stEnc.ingestBatch(dummy8, 1), /INVALID_INPUT/);
+    assert.throws(() => stEnc.ingestFromWasm(64, 1), /INVALID_INPUT/);
+    assert.throws(() => stEnc.frameBytes(0, 16), /INVALID_INPUT/);
+    assert.throws(() => stEnc.emitCells(0, 16), /INVALID_INPUT/);
+    assert.throws(() => stEnc.reset(), /INVALID_INPUT/);
+    assert.throws(() => stDec.ingestLocalBatch(dummy8, 1), /INVALID_INPUT/);
+    assert.throws(() => stDec.ingestFrame(dummy8), /INVALID_INPUT/);
+    assert.throws(() => stDec.hasAnchor(), /INVALID_INPUT/);
+    assert.throws(() => stDec.contiguousPrefixCells(), /INVALID_INPUT/);
+    assert.throws(() => stDec.poll(), /INVALID_INPUT/);
+    assert.throws(() => stDec.diffView(), /INVALID_INPUT/);
+    assert.throws(() => stDec.reset(), /INVALID_INPUT/);
+    assert.throws(() => syEnc.ingestBatch(dummy8, 1), /INVALID_INPUT/);
+    assert.throws(() => syEnc.emitFrame(), /INVALID_INPUT/);
+    assert.throws(() => syEnc.reset(), /INVALID_INPUT/);
+    assert.throws(() => syDec.ingestLocalBatch(dummy8, 1), /INVALID_INPUT/);
+    assert.throws(() => syDec.setSortedLocal(dummy8, 1), /INVALID_INPUT/);
+    assert.throws(() => syDec.ingestFrame(dummy8), /INVALID_INPUT/);
+    assert.throws(() => syDec.poll(), /INVALID_INPUT/);
+    assert.throws(() => syDec.diffView(), /INVALID_INPUT/);
+    assert.throws(() => syDec.reset(), /INVALID_INPUT/);
+
+    console.log('  [PASS 13] Hostile WASM Contract & Tri-Model Audit Regressions (TB-O01..O05)');
+    passedSuites++;
+  }
+
+  assert.equal(passedSuites, 13);
+  console.log(`All ${passedSuites}/13 differential & hostile contract suites PASSED!`);
 
   // =========================================================================
   // Node V8 SIMD128 vs. Scalar Throughput & Latency Benchmark Table

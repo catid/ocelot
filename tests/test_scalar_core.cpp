@@ -5674,5 +5674,144 @@ int main() {
         TCHECK(out_r1 == out_r2 && out_l1 == out_l2);
     }
 
+    /*
+     * W7-P0 (TB-O09 + TB-O10):
+     *   (a) Sync decoder init/reset under injected OS entropy failure MUST return OCELOT_BAD_STATE
+     *       (never OCELOT_CORRUPT).
+     *   (b) Stream encoder/decoder reset(..., keep_keys=1) with 4-thread ocelot_exec_t MUST invoke
+     *       all 4 workers and produce bit-exact wire frames & diffs vs 1T reset!
+     */
+    {
+        uint8_t sid_s[16], exp_s[32];
+        for (uint32_t i = 0u; i < 16u; ++i) sid_s[i] = static_cast<uint8_t>(0x41u + i);
+        for (uint32_t i = 0u; i < 32u; ++i) exp_s[i] = static_cast<uint8_t>(0x81u + i);
+
+        ::ocelot_sync_config_t scfg{};
+        scfg.key_bytes    = 8u;
+        scfg.orientation  = OCELOT_ORIENT_MEMBER_INDEX;
+        scfg.storage      = OCELOT_STORAGE_OWNED_INDEX;
+        scfg.head_moments = 12u;
+        scfg.mtu_bytes    = 1408u;
+        scfg.max_keys     = 128u;
+        scfg.max_diff     = 64u;
+        memcpy(scfg.session_id, sid_s, 16u);
+        scfg.exporter_32  = exp_s;
+
+        ::ocelot_sync_plan_t splan{};
+        TCHECK(::ocelot_sync_plan(&scfg, 1u, &splan) == OCELOT_OK);
+        std::vector<uint8_t> dws_raw(splan.decoder_workspace_bytes + 128u, 0u);
+        void* dws_p = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(dws_raw.data()) + 63u) & ~uintptr_t{63u});
+
+#if defined(OCELOT_HAS_ENTROPY_PID_INTERPOSE)
+        {
+            /* Test init() entropy failure in a fresh fork epoch (before process salt cache is populated) */
+            const pid_t c_init = fork();
+            TCHECK(c_init >= 0);
+            if (c_init == 0) {
+                alarm(3);
+                g_test_fail_entropy.store(1, std::memory_order_relaxed);
+                ::ocelot_sync_decoder_t* sdec = nullptr;
+                const ::ocelot_status_t st = ::ocelot_sync_decoder_init(&scfg, dws_p, splan.decoder_workspace_bytes, nullptr, &sdec);
+                _exit((st == OCELOT_BAD_STATE && sdec == nullptr) ? 0 : 2);
+            }
+            int w_init = 0;
+            TCHECK(waitpid(c_init, &w_init, 0) == c_init && WIFEXITED(w_init) && WEXITSTATUS(w_init) == 0);
+
+            /* Initialize sdec in parent, then fork child so reset() encounters a fresh fork epoch with failing OS entropy */
+            ::ocelot_sync_decoder_t* sdec_live = nullptr;
+            TCHECK(::ocelot_sync_decoder_init(&scfg, dws_p, splan.decoder_workspace_bytes, nullptr, &sdec_live) == OCELOT_OK);
+            const pid_t c_rst = fork();
+            TCHECK(c_rst >= 0);
+            if (c_rst == 0) {
+                alarm(3);
+                g_test_fail_entropy.store(1, std::memory_order_relaxed);
+                const ::ocelot_status_t st = ::ocelot_sync_decoder_reset(sdec_live, &scfg, nullptr);
+                _exit((st == OCELOT_BAD_STATE) ? 0 : 3);
+            }
+            int w_rst = 0;
+            TCHECK(waitpid(c_rst, &w_rst, 0) == c_rst && WIFEXITED(w_rst) && WEXITSTATUS(w_rst) == 0);
+        }
+#endif
+
+        /* (b) TB-O10: 4T reset(..., keep_keys=1) worker invocation & 1T == 4T wire parity */
+        std::atomic<uint32_t> mt_cb_calls{0u};
+        auto sync_4t_pool = +[](void* ctx, uint32_t nt, ::ocelot_task_fn_t fn, void* tctx) {
+            auto* cnt = static_cast<std::atomic<uint32_t>*>(ctx);
+            std::vector<std::thread> ths;
+            for (uint32_t t = 1u; t < nt; ++t) {
+                ths.emplace_back([=]() {
+                    cnt->fetch_add(1u, std::memory_order_relaxed);
+                    fn(tctx, t, nt);
+                });
+            }
+            cnt->fetch_add(1u, std::memory_order_relaxed);
+            fn(tctx, 0u, nt);
+            for (auto& th : ths) th.join();
+        };
+
+        ::ocelot_stream_config_t rcfg{};
+        rcfg.key_bytes = 8u;
+        rcfg.flags     = OCELOT_STREAM_FLAG_PINSKETCH_D32;
+        rcfg.max_keys  = 4096u;
+        rcfg.max_cells = 256u;
+        rcfg.max_diff  = 64u;
+        memcpy(rcfg.session_id, sid_s, 16u);
+        rcfg.exporter_32 = exp_s;
+
+        ::ocelot_stream_plan_t rplan{};
+        TCHECK(::ocelot_stream_plan(&rcfg, 4u, &rplan) == OCELOT_OK);
+        const size_t max_sc = (rplan.encoder_scratch_bytes > rplan.decoder_scratch_bytes)
+                                  ? rplan.encoder_scratch_bytes : rplan.decoder_scratch_bytes;
+        std::vector<uint8_t> e1_raw(rplan.encoder_workspace_bytes + 128u), e4_raw(rplan.encoder_workspace_bytes + 128u);
+        std::vector<uint8_t> d1_raw(rplan.decoder_workspace_bytes + 128u), d4_raw(rplan.decoder_workspace_bytes + 128u);
+        std::vector<uint8_t> sc_raw(max_sc + 128u);
+        auto al64 = [](std::vector<uint8_t>& v) -> void* {
+            return reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(v.data()) + 63u) & ~uintptr_t{63u});
+        };
+
+        ::ocelot_exec_t ex4{};
+        ex4.num_threads   = 4u;
+        ex4.thread_fn     = sync_4t_pool;
+        ex4.pool_ctx      = &mt_cb_calls;
+        ex4.scratch       = al64(sc_raw);
+        ex4.scratch_bytes = max_sc;
+
+        ::ocelot_stream_encoder_t *re1 = nullptr, *re4 = nullptr;
+        ::ocelot_stream_decoder_t *rd1 = nullptr, *rd4 = nullptr;
+        TCHECK(::ocelot_stream_encoder_init(&rcfg, al64(e1_raw), rplan.encoder_workspace_bytes, nullptr, &re1) == OCELOT_OK);
+        TCHECK(::ocelot_stream_encoder_init(&rcfg, al64(e4_raw), rplan.encoder_workspace_bytes, &ex4, &re4) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_init(&rcfg, al64(d1_raw), rplan.decoder_workspace_bytes, nullptr, &rd1) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_init(&rcfg, al64(d4_raw), rplan.decoder_workspace_bytes, &ex4, &rd4) == OCELOT_OK);
+
+        std::vector<uint64_t> rka(1024u), rkb(1024u);
+        for (uint32_t i = 0u; i < 1024u; ++i) {
+            rka[i] = 0x9100000000000000ULL + i * 13ULL;
+            rkb[i] = (i < 1012u) ? rka[i] : (0xA200000000000000ULL + i * 17ULL);
+        }
+        TCHECK(::ocelot_stream_encoder_ingest_batch(re1, rka.data(), rka.size()) == OCELOT_OK);
+        TCHECK(::ocelot_stream_encoder_ingest_batch(re4, rka.data(), rka.size()) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_ingest_local_batch(rd1, rkb.data(), rkb.size()) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_ingest_local_batch(rd4, rkb.data(), rkb.size()) == OCELOT_OK);
+
+        rcfg.session_id[0] ^= 0x5Au;
+        mt_cb_calls.store(0u, std::memory_order_relaxed);
+        TCHECK(::ocelot_stream_encoder_reset(re1, &rcfg, nullptr, 1u) == OCELOT_OK);
+        TCHECK(::ocelot_stream_encoder_reset(re4, &rcfg, &ex4, 1u) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_reset(rd1, &rcfg, nullptr, 1u) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_reset(rd4, &rcfg, &ex4, 1u) == OCELOT_OK);
+        TCHECK(mt_cb_calls.load(std::memory_order_relaxed) == 8u); /* 4 encoder + 4 decoder reset workers! */
+
+        std::vector<uint8_t> wf1(2048u), wf4(2048u);
+        size_t wl1 = 0u, wl4 = 0u;
+        TCHECK(::ocelot_stream_encoder_emit_cells(re1, 0u, 16u, wf1.data(), wf1.size(), &wl1) == OCELOT_OK);
+        TCHECK(::ocelot_stream_encoder_emit_cells(re4, 0u, 16u, wf4.data(), wf4.size(), &wl4) == OCELOT_OK);
+        TCHECK(wl1 == wl4 && memcmp(wf1.data(), wf4.data(), wl1) == 0);
+
+        TCHECK(::ocelot_stream_decoder_ingest_frame(rd4, wf4.data(), wl4) == OCELOT_OK);
+        ::ocelot_progress_t rprog{};
+        TCHECK(::ocelot_stream_decoder_poll(rd4, UINT32_MAX, 0u, &rprog) == OCELOT_OK);
+        TCHECK(rprog.kind == OCELOT_PROGRESS_VERIFIED && rprog.remote_count == 12u && rprog.local_count == 12u);
+    }
+
     return 0;
 }

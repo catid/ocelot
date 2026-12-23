@@ -311,7 +311,6 @@ void sync_p1_ingest_head_moment(SyncDecoder& dec, uint32_t k_1idx, uint64_t s_od
 bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined = false) noexcept;
 bool sync_m4ri_factor_and_backsub_local(SyncDecoder& dec, SyncDecWorkerScratch& ws,
                                         uint32_t g, uint32_t m_g, uint32_t n_g, uint32_t w_g) noexcept;
-bool sync_m4ri_factor_and_backsub_core(SyncDecoder& dec) noexcept;
 
 } // namespace ocelot
 

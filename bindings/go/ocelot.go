@@ -4,8 +4,8 @@ package ocelot
 
 /*
 #cgo CFLAGS: -std=c99 -I${SRCDIR}/../../include -DOCELOT_STATIC=1
-#cgo !windows LDFLAGS: ${SRCDIR}/native/libocelot.a -lstdc++ -lpthread
-#cgo windows LDFLAGS: ${SRCDIR}/native/libocelot.a -lstdc++ -lpthread -lbcrypt
+#cgo !windows LDFLAGS: ${SRCDIR}/native/libocelot.a -lpthread
+#cgo windows LDFLAGS: ${SRCDIR}/native/libocelot.a -lpthread -lbcrypt
 
 #define _POSIX_C_SOURCE 200112L
 #include <ocelot.h>

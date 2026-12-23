@@ -854,7 +854,7 @@ ocelot_status_t ocelot_sync_decoder_init(
     uint64_t sk0 = 0ULL, sk1 = 0ULL;
     if (plan.idx_cap > 0u && !ocelot::ocelot_next_local_hash_salt(sk0, sk1, nullptr)) {
         *decoder_out = nullptr;
-        return OCELOT_CORRUPT;
+        return OCELOT_BAD_STATE;
     }
 
     ocelot::OcelotSyncPrpCtx tmp_prp{};
@@ -968,7 +968,7 @@ ocelot_status_t ocelot_sync_decoder_reset(
 
     uint64_t sk0 = 0ULL, sk1 = 0ULL;
     if (plan.idx_cap > 0u && !ocelot::ocelot_next_local_hash_salt(sk0, sk1, nullptr)) {
-        return OCELOT_CORRUPT;
+        return OCELOT_BAD_STATE;
     }
 
     ocelot::OcelotSyncPrpCtx tmp_prp{};

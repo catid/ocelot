@@ -90,6 +90,16 @@ static void sync_ssse3_scalar_ingest_q24_stream(
         io_cells, io_vtc_lo, io_vtc_hi, io_pinsketch_odd);
 }
 
+static void sync_ssse3_ingest_tile_dispatch(
+    const OcelotSyncPrpCtx* prp, const uint8_t* keys, uint32_t count,
+    OcelotSyncIngestTile* tile, OcelotSyncAccumulators* accum) noexcept {
+    if (prp && prp->key_bytes == 8u) {
+        ocelot_get_kernels_scalar()->sync_ingest_tile(prp, keys, count, tile, accum);
+        return;
+    }
+    tu_sync_ingest_tile(prp, keys, count, tile, accum);
+}
+
 } // namespace sync_ssse3_pure
 } // namespace
 
@@ -105,7 +115,7 @@ static constexpr OcelotKernelTable kSyncSsse3PureKernels = {
     &sync_ssse3_pure::sync_ssse3_scalar_gf64_mul_scalar_xor_batch,
     &sync_ssse3_pure::sync_ssse3_scalar_cells_combine_homomorphic,
     &sync_ssse3_pure::sync_ssse3_scalar_ingest_q24_stream,
-    &sync_ssse3_pure::tu_sync_ingest_tile,
+    &sync_ssse3_pure::sync_ssse3_ingest_tile_dispatch,
     &sync_ssse3_pure::tu_sync_locator_batch,
     &sync_ssse3_pure::tu_sync_bch3_batch,
     &sync_ssse3_pure::tu_sync_binary_factor,

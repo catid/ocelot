@@ -5,9 +5,9 @@
  *
  * Implements 4 wire-deterministic scale-free pure-integer schedules:
  *   - kSchedBeta150  (PAIR3 default): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.50, c=1.0)
- *   - kSchedBeta120  (OCELOT_STREAM_SCHED_BETA_120): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.20, c=1.0)
+ *   - kSchedBeta120  (OCELOT_SCHED_BETA_120): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.20, c=1.0)
  *   - kSchedBeta162  (OCELOT_SCHED_BETA_162): 1.0 KiB monotonic Q24*Q15 clz64 table (beta=1.62, c=1.5)
- *   - kSchedHarmonic (OCELOT_STREAM_SCHED_HARMONIC): exact Yang 128-bit isqrt bracket F(k) = (k + 1)(k + 2)
+ *   - kSchedHarmonic (OCELOT_SCHED_HARMONIC): exact Yang 128-bit isqrt bracket F(k) = (k + 1)(k + 2)
  */
 
 #ifndef OCELOT_CORE_SAMPLER_HPP

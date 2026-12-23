@@ -991,23 +991,72 @@ ocelot_status_t ocelot_stream_encoder_reset(
         return OCELOT_OK;
     }
     if (encoder->key_set.num_keys > 0u) {
-        ocelot::ocelot_accum_keys_into_sketch(
-            &encoder->prf_ctx,
-            encoder->kt,
-            encoder->spec,
-            encoder->cfg.flags,
-            encoder->sched_id,
-            encoder->cfg.max_cells,
-            encoder->key_set.key_store,
-            encoder->key_set.num_keys,
-            +1,
-            encoder->cells,
-            encoder->vtc_lo,
-            encoder->vtc_hi,
-            encoder->pinsketch_odd,
-            encoder->commit_acc,
-            encoder->cfg.commitment_bytes,
-            encoder->cursor_scratch);
+        const size_t n_ret = encoder->key_set.num_keys;
+        uint32_t eff_threads = encoder->bound_exec.num_threads;
+        if (static_cast<size_t>(eff_threads) > n_ret) eff_threads = static_cast<uint32_t>(n_ret);
+        bool ran_mt = false;
+        if (eff_threads > 1u && encoder->bound_exec.thread_fn && encoder->bound_exec.scratch) {
+            const uint32_t aux_w = eff_threads - 1u;
+            ocelot::ArenaSlicer slicer{};
+            slicer.init_arena(encoder->bound_exec.scratch, encoder->bound_exec.scratch_bytes);
+            ocelot::MtWorkerSlice* workers = static_cast<ocelot::MtWorkerSlice*>(
+                slicer.alloc(aux_w, sizeof(ocelot::MtWorkerSlice)));
+            for (uint32_t w = 0; w < aux_w && workers && !slicer.overflow; ++w) {
+                workers[w].cells = static_cast<uint8_t*>(
+                    slicer.alloc(encoder->cfg.max_cells, encoder->spec.ram_cell_stride));
+                workers[w].cursors = static_cast<ocelot::SlabCursor*>(
+                    slicer.alloc(64u, sizeof(ocelot::SlabCursor)));
+                workers[w].completed = 0u;
+            }
+            if (workers && !slicer.overflow) {
+                ocelot::MtIngestTaskCtx task{
+                    encoder, encoder->key_set.key_store, n_ret, workers, eff_threads, 0u, 0u, 0u, 0u};
+                encoder->bound_exec.thread_fn(
+                    encoder->bound_exec.pool_ctx, eff_threads, ocelot::mt_ingest_worker_cb, &task);
+                bool all_ok = (__atomic_load_n(&task.bad_callback, __ATOMIC_ACQUIRE) == 0u) &&
+                              (__atomic_load_n(&task.worker0_completed, __ATOMIC_ACQUIRE) == 2u);
+                for (uint32_t w = 0; w < aux_w && all_ok; ++w) {
+                    if (__atomic_load_n(&workers[w].completed, __ATOMIC_ACQUIRE) != 2u) all_ok = false;
+                }
+                if (!all_ok) {
+                    ocelot::zero_encoder_sketch(encoder);
+                    return OCELOT_BAD_STATE;
+                }
+                for (uint32_t w = 0; w < aux_w; ++w) {
+                    const ocelot::MtWorkerSlice& ws = workers[w];
+                    encoder->kt->cells_combine_homomorphic(
+                        encoder->cells, ws.cells, encoder->cfg.max_cells, encoder->spec.ram_cell_stride, +1);
+                    ocelot::core_vtc128_accum(encoder->vtc_lo, encoder->vtc_hi, ws.vtc_lo, ws.vtc_hi, +1);
+                    for (uint32_t p = 0; p < 32u; ++p) encoder->pinsketch_odd[p] ^= ws.pinsketch_odd[p];
+                    if (encoder->cfg.commitment_bytes == 32u) {
+                        ocelot::core_vtc128_accum(
+                            encoder->commit_acc[0], encoder->commit_acc[1], ws.commit_acc[0], ws.commit_acc[1], +1);
+                        ocelot::core_vtc128_accum(
+                            encoder->commit_acc[2], encoder->commit_acc[3], ws.commit_acc[2], ws.commit_acc[3], +1);
+                    }
+                }
+                ran_mt = true;
+            }
+        }
+        if (!ran_mt) {
+            ocelot::ocelot_accum_keys_into_sketch(
+                &encoder->prf_ctx,
+                encoder->kt,
+                encoder->spec,
+                encoder->cfg.flags,
+                encoder->sched_id,
+                encoder->cfg.max_cells,
+                encoder->key_set.key_store,
+                encoder->key_set.num_keys,
+                +1,
+                encoder->cells,
+                encoder->vtc_lo,
+                encoder->vtc_hi,
+                encoder->pinsketch_odd,
+                encoder->commit_acc,
+                encoder->cfg.commitment_bytes,
+                encoder->cursor_scratch);
+        }
     }
     return OCELOT_OK;
 }

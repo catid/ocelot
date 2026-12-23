@@ -38,6 +38,9 @@ case "$ARCH" in
     fi
     BASELINE_FLAGS=(-march=armv8-a+nosimd+nocrypto -mgeneral-regs-only)
     ;;
+  wasm32|wasm64|wasm*)
+    BASELINE_FLAGS=(-mno-simd128 -mno-relaxed-simd)
+    ;;
 esac
 
 OBJS=()

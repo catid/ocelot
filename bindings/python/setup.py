@@ -423,7 +423,7 @@ class BuildOcelotShared(build_ext):
             baseline_flags = ["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"]
         elif is_wasm:
             simd_table = WASM_SIMD_TUS
-            baseline_flags = []
+            baseline_flags = ["-mno-simd128", "-mno-relaxed-simd"]
         else:
             simd_table = []
             baseline_flags = []

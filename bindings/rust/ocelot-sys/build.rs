@@ -124,10 +124,9 @@ fn compile_tu(
     }
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
         match env::var("CARGO_CFG_TARGET_OS").as_deref() {
-            Ok("macos") => {
+            Ok("macos" | "ios" | "tvos" | "watchos" | "visionos") => {
                 cmd.args(["-mcpu=generic", "-mtune=apple-m1"]);
             }
-            Ok("ios") => {}
             _ => {
                 cmd.arg("-mno-outline-atomics");
             }
@@ -172,12 +171,10 @@ fn main() {
             println!("cargo:rerun-if-changed={}", archive.display());
         }
         println!("cargo:rustc-link-lib=static={name}");
-        if target_os == "macos" {
-            println!("cargo:rustc-link-lib=c++");
-        } else if target_os == "windows" {
+        if target_os == "windows" {
             println!("cargo:rustc-link-lib=bcrypt");
-        } else {
-            println!("cargo:rustc-link-lib=stdc++");
+        } else if !target_arch.starts_with("wasm") {
+            println!("cargo:rustc-link-lib=pthread");
         }
         return;
     }
@@ -206,6 +203,8 @@ fn main() {
         "src/kernels/ocelot_sync_gf48_impl.hpp",
         "src/kernels/ocelot_sync_m4ri_impl.hpp",
         "src/kernels/ocelot_sync_generic_impl.hpp",
+        "src/kernels/ocelot_kernels_neon_sha3_impl.hpp",
+        "src/kernels/ocelot_sync_haar_wasm_impl.hpp",
     ];
     for hdr in tracked_headers {
         println!("cargo:rerun-if-changed={}", repo_root.join(hdr).display());
@@ -241,11 +240,8 @@ fn main() {
     // Core & scalar TUs compiled strictly with baseline ISA isolation flags!
     let baseline_flags: &[&str] = match target_arch.as_str() {
         "x86_64" => X86_BASELINE_FLAGS,
-        "aarch64" if target_os != "macos" && target_os != "ios" => &[
-            "-march=armv8-a+nosimd+nocrypto",
-            "-mgeneral-regs-only",
-        ],
         "aarch64" => &["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"],
+        "wasm32" | "wasm64" => &["-mno-simd128", "-mno-relaxed-simd"],
         _ => &[],
     };
 
@@ -294,11 +290,9 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=ocelot");
-    if target_os == "macos" {
-        println!("cargo:rustc-link-lib=c++");
-    } else if target_os == "windows" {
+    if target_os == "windows" {
         println!("cargo:rustc-link-lib=bcrypt");
-    } else {
-        println!("cargo:rustc-link-lib=stdc++");
+    } else if !target_arch.starts_with("wasm") {
+        println!("cargo:rustc-link-lib=pthread");
     }
 }

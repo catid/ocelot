@@ -120,8 +120,8 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
     /*
      * Plane-2 Row Schedule & Group-127 Root Synthesis Transition (b_rx = 2174 -> 2175):
      *
-     *   parse_p2_r: [0 .. 10]                [11 .. 2058]             [2059 .. 2185]        [2186 (b_rx = 2175)]
-     *               11 dense GF(256) rows    b_rx = 1..2048           b_rx = 2049..2174     b_rx = 2175 (127th local root)
+     *   parse_p2_r: [0 .. 11]                [12 .. 2059]             [2060 .. 2185]        [2186 (b_rx = 2175)]
+     *               0..11 dense GF(256) rows b_rx = 1..2048           b_rx = 2049..2174     b_rx = 2175 (127th local root)
      *               (0x11B completion h_rx)  Global Haar rows (gb)    Local roots g=0..125  Local root g=126 arrives!
      *                                                                                               |
      *               +-------------------------------------------------------------------------------+
@@ -309,11 +309,11 @@ OCELOT_NOINLINE bool sync_build_local(
         }
 
         if (m_g == 0u) {
+            p2.grp_nullity[g] = n_g;
             if (n_g > 256u) {
                 record_err(kSyncS2aNullityCap);
                 continue;
             }
-            p2.grp_nullity[g] = n_g;
             uint64_t* hi_g = nullptr;
             if (n_g > 128u) {
                 const uint32_t hbase = __atomic_fetch_add(&p2.ng_hi_used_atomic, n_g * 2u, __ATOMIC_RELAXED);

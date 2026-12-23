@@ -59,7 +59,7 @@ static inline uint32_t sync_p2_global_budget(uint32_t b) noexcept {
     return (b < c) ? b : c;
 }
 
-/* 64 canonical symmetric-difference tiers (bits 2..7 of OCSY wire flags; 0 extra wire bytes) */
+/* 60 canonical symmetric-difference tiers 0..59 (bits 2..7 of OCSY wire flags; 60..63 reserved) */
 static constexpr uint8_t kSyncMaxDiffTiers = 60u;
 
 static constexpr uint32_t kSyncCanonicalD[kSyncMaxDiffTiers] = {
@@ -98,7 +98,7 @@ static inline void sync_tier_wire_bounds(uint8_t tier, uint32_t& D_out, uint32_t
 
 struct SyncArenaPlan {
     uint32_t D;           /* canonical quantized max(max_diff, 1024) */
-    uint8_t  d_tier;      /* 0..63 canonical tier */
+    uint8_t  d_tier;      /* 0..59 canonical tier (60..63 reserved) */
     uint32_t P;           /* key_bytes - 6 */
     uint32_t s;           /* 1 if stateless else 0 */
     uint32_t ps;          /* P + s */

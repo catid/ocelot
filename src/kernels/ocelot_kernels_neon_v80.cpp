@@ -1142,7 +1142,7 @@ OCELOT_NOINLINE void neon_v80_prf_eval_batch(
 }
 
 /* ==========================================================================
- * 3. 4-Wide NEON SplitMix64 Stepper (vmull_u32 64-bit Multiply)
+ * 3. 4-Wide Scalar-Unrolled SplitMix64 Stepper (64-bit GPR Multiply)
  * ========================================================================== */
 
 OCELOT_NOINLINE void neon_v80_splitmix64_step_batch(
