@@ -21,7 +21,7 @@
 #include <string.h>
 
 #if defined(__clang__)
-#  pragma clang attribute push(__attribute__((target("avx2,pclmul,aes,bmi,bmi2,lzcnt,popcnt"))), apply_to=function)
+#  pragma clang attribute push(__attribute__((target("avx2,pclmul,aes,bmi,bmi2,lzcnt,popcnt,no-avx512f,no-gfni,no-vpclmulqdq,no-vaes"))), apply_to=function)
 #endif
 
 namespace ocelot {

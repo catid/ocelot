@@ -1,6 +1,6 @@
 # Ocelot Integration & Usage Guide
 
-This guide covers engine selection, caller-owned zero-allocation C99 workspaces, receiver storage modes, multi-threading, and transport session authentication for `libocelot` (`OCELOT_1.0`).
+This guide covers engine selection, caller-owned zero-allocation C99 workspaces, receiver storage modes, multi-threading, and transport session authentication for `libocelot` (`OCELOT_2.0`).
 
 For Rust, Go, Python, and WebAssembly SIMD128 APIs, see **[bindings/README.md](../bindings/README.md)**. For wire formats and kernel internals, see **[code_math.md](../code_math.md)**.
 
@@ -195,4 +195,16 @@ See also [`examples/reconcile_demo.c`](../examples/reconcile_demo.c) and [`examp
 
 - **iOS / macOS (`Package.swift` & XCFramework):** Add the repository directly via Swift Package Manager (`Package.swift`, `include/module.modulemap`, `cmake/ocelot.exports`, zero custom build flags required) or build a multi-arch XCFramework with `./scripts/build_ios_xcframework.sh` (`cmake/ios.toolchain.cmake`).
 - **Android (16 KiB Pages) & Raspberry Pi / Edge ARM64:** Build Android ABIs with `./scripts/build_android.sh` (`-DOCELOT_ANDROID_16K_PAGES=ON`, API `< 28` `arc4random_buf` fallback). On Linux/Apple/Android ARM64, Ocelot automatically dispatches between baseline `ARMv8.0-A` bitsliced NEON (Raspberry Pi 3/4), `FEAT_PMULL` + `FEAT_AES` (Raspberry Pi 5 / Apple Silicon), and `ARMv8.2-A` `FEAT_SHA3` (`eor3`) subtiers with zero cross-tier instruction leaks.
-- **WebAssembly SIMD128 (`bindings/wasm/`):** Build freestanding single-file reactor modules (`ocelot_simd128.wasm` + `ocelot_scalar.wasm`, exporting the `50`-symbol `OCELOT_1.0` ABI with `--stack-first` stack guard and a single WebCrypto-compatible `random_get` import) via `./scripts/build_wasm.sh`, and consume them with the zero-copy ESM/TypeScript SDK in [`bindings/wasm/ocelot.mjs`](../bindings/wasm/ocelot.mjs) and [`bindings/wasm/ocelot.d.ts`](../bindings/wasm/ocelot.d.ts).
+- **WebAssembly SIMD128 (`bindings/wasm/`):** Build freestanding single-file reactor modules (`ocelot_simd128.wasm` + `ocelot_scalar.wasm`, exporting the `78`-symbol `OCELOT_2.0` ABI with `--stack-first` stack guard and a single WebCrypto-compatible `random_get` import) via `./scripts/build_wasm.sh`, and consume them with the zero-copy ESM/TypeScript SDK in [`bindings/wasm/ocelot.mjs`](../bindings/wasm/ocelot.mjs) and [`bindings/wasm/ocelot.d.ts`](../bindings/wasm/ocelot.d.ts).
+
+---
+
+## 7. Key-Value Maps, Multisets (`ocelot_kv_*`) & Database Page Sync (`ocelot_page_*`)
+
+- **Key-Value Map & Multiset Reconciliation (`ocelot_kv_*`, `19` C99 exports):**
+  - **`OCELOT_KV_MODE_MAP`:** Reconciles primary-key stores (`4`, `8`, `16`, or `32 B` keys) with `OCELOT_KV_VALUE_FIXED` or `OCELOT_KV_VALUE_VARLEN` payloads (`value_slot_bytes` in `0..512`, defaulting to `64 B` in `VARLEN`). Identical `(k, v)` records cancel to zero wire cost; inline `INSERT` and `MUTATE` values (`<= value_slot_bytes`) recover directly in `0.5 RTT`, while values larger than `value_slot_bytes` peel cleanly via verified `128`-bit digests (`OCELOT_KV_OP_INSERT_OVERSIZE` / `OCELOT_KV_OP_MUTATE_OVERSIZE`) without stalling smaller inline mutations.
+  - **`OCELOT_KV_MODE_MULTISET`:** Reconciles bags with arbitrary signed `int32` multiplicities (`multiplicities[]` in `ocelot_kv_batch_t` or `ocelot_kv_encoder_upsert`) over Mersenne `F_(2⁶¹-1)`, recovering exact `delta_multiplicity = mu_A(k) - mu_B(k)` (`OCELOT_KV_OP_MULTISET_DELTA`), including even multiplicity deltas such as `±2`.
+- **SQLite & B-Tree Page Delta-Sync (`ocelot_page_*`, `9` C99 exports):**
+  - Partitions `4,096 B`, `8,192 B`, or `16,384 B` pages into `64` equal sub-blocks (`64 B`, `128 B`, or `256 B`) while keeping `libocelot` 100% zero-dependency freestanding C99/C++20.
+  - **`OCELOT_PAGE_MODE_PATCH_1RTT` (default `1.0 RTT`):** Replica emits an `OCPG` `12`-bit sub-block tag sketch (`ocelot_page_sync_emit_sketch`); Primary peels changed page numbers (`ocelot_page_sync_build_patch`) and emits an authenticated `OCPD` delta patch carrying only mismatched sub-blocks plus `2 * subpage_correct_t` primitive `GF(256)` (`0x11D`) Cauchy rescue rows to heal rare `12`-bit tag collisions; Replica applies and verifies 128-bit target page digests via `ocelot_page_sync_apply`.
+  - **`OCELOT_PAGE_MODE_ONEWAY_0RTT` (`0.5 RTT`):** Primary pushes inline `2 * subpage_correct_t` (`subpage_correct_t` in `{1, 2, 4, 8}`, default `4`) `GF(256)` (`0x11D`) sub-page Cauchy syndromes in `OCPG` cells. Sparse edits (`<= t` dirty sub-blocks) heal immediately in `0.5 RTT`, while heavy full-page rewrites (`> t` dirty sub-blocks) still peel cleanly out of the coded sketch with zero cascade stall and report in `result.needs_full_fetch`.

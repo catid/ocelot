@@ -8,6 +8,10 @@
 
 #include "ocelot_core_internal.hpp"
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
+
 namespace ocelot {
 
 static inline void pack_le24(uint8_t* p, uint32_t v) noexcept {
@@ -209,3 +213,5 @@ void ocelot_unpack_and_accum_wire_cells(
 }
 
 } // namespace ocelot
+
+OCELOT_SWIFTPM_BASELINE_END

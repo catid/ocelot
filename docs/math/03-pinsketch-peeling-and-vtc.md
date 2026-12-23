@@ -101,7 +101,7 @@ Caller output buffers are **never mutated** until all five checks pass atomicall
 2. **All Received Cells Zero:** Every cell `c` in `rx_bitmap` has all XOR words `== 0`, `tagSum == 0`, and `count == 0` (else `OCELOT_NEED_MORE`).
 3. **Packet-0 `PinSketch` Syndromes Zero:** When `OCELOT_STREAM_FLAG_PINSKETCH_D32` is active, all `32` residual odd syndromes equal `0` (else `OCELOT_CORRUPT`).
 4. **128-Bit Modular VTC Check:** `diff_vtc_lo == 0 && diff_vtc_hi == 0` over $`\mathbb{Z}/2^{128}\mathbb{Z}`$ (vanishing cells with non-zero `diff_vtc` return **`OCELOT_CORRUPT`**).
-5. **Optional 256-Bit Set Commitment:** If `config->remote_commitment_32 != NULL`, reconstructed `Commit(A)` (two independent 128-bit wrapping SipHash-2-4-128 sums) matches `config->remote_commitment_32[0..31]` byte-for-byte (else `OCELOT_CORRUPT`).
+5. **Reserved Optional 256-Bit Unauthenticated Whole-Set Consistency Commitment:** If `config->remote_commitment_32 != NULL`, reconstructed `Commit(A)` (two independent 128-bit wrapping SipHash-2-4-128 sums, formally modeled alongside mod-256 `PACKED8` counts in `Summary.lean:packed8_production_commit_exact_or_collision`) matches `config->remote_commitment_32[0..31]` byte-for-byte (else `OCELOT_CORRUPT`).
 
 ---
 

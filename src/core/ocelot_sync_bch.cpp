@@ -8,6 +8,10 @@
 
 #include "../internal/ocelot_sync_plane1.hpp"
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
+
 namespace ocelot {
 
 namespace {
@@ -738,3 +742,5 @@ bool sync_core_solve_bch_head(
 }
 
 } // namespace ocelot
+
+OCELOT_SWIFTPM_BASELINE_END

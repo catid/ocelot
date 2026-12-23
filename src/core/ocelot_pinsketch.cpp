@@ -15,6 +15,9 @@
 
 #include "ocelot_core_internal.hpp"
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
 namespace ocelot {
 namespace {
 
@@ -561,3 +564,5 @@ bool ocelot_pinsketch_solve_d32(
 }
 
 } // namespace ocelot
+
+OCELOT_SWIFTPM_BASELINE_END

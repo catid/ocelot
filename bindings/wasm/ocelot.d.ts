@@ -1,5 +1,5 @@
 /**
- * Zero-copy WebAssembly ESM bindings for Ocelot (OCELOT_1.0).
+ * Zero-copy WebAssembly ESM bindings for Ocelot (OCELOT_2.0).
  * Supports both freestanding `ocelot_simd128.wasm` and `ocelot_scalar.wasm`.
  */
 
@@ -84,6 +84,48 @@ export declare const OcelotSyncFlag: {
   readonly PUBLIC_SESSION: 1;
 };
 
+export declare const OcelotKvMode: {
+  readonly MAP: 0;
+  readonly MULTISET: 1;
+};
+
+export declare const OcelotKvValueKind: {
+  readonly FIXED: 0;
+  readonly VARLEN: 1;
+};
+
+export declare const OcelotKvDiffOp: {
+  readonly INSERT: 0;
+  readonly DELETE: 1;
+  readonly MUTATE: 2;
+  readonly INSERT_OVERSIZE: 3;
+  readonly MUTATE_OVERSIZE: 4;
+  readonly MULTISET_DELTA: 5;
+};
+
+export declare const OcelotKvFlag: {
+  readonly NONE: 0;
+  readonly PINSKETCH_D32: 2;
+  readonly PUBLIC_SESSION: 4;
+};
+
+export declare const OcelotPageMode: {
+  readonly PATCH_1RTT: 0;
+  readonly ONEWAY_0RTT: 1;
+};
+
+export declare const OcelotPageActionOp: {
+  readonly HEALED: 0;
+  readonly DELETE: 1;
+  readonly NEEDS_FULL_FETCH: 2;
+};
+
+export declare const OcelotPageFlag: {
+  readonly NONE: 0;
+  readonly PUBLIC_SESSION: 4;
+  readonly DIGEST_ONLY: 8;
+};
+
 export interface OcelotWasmBuffer {
   readonly ptr: number;
   readonly byteLength: number;
@@ -164,6 +206,117 @@ export interface OcelotSyncPlan {
   resolvedIsa: number;
 }
 
+export interface OcelotKvConfig {
+  keyBytes?: number;
+  mode?: number;
+  valueKind?: number;
+  schedule?: number;
+  prf?: number;
+  isa?: number;
+  valueSlotBytes?: number;
+  flags?: number;
+  maxRecords?: number;
+  maxCells?: number;
+  maxDiff: number;
+  sessionId: Uint8Array;
+  exporter32?: Uint8Array | null;
+  remoteCommitment32?: Uint8Array | null;
+}
+
+export interface OcelotKvPlan {
+  alignment: number;
+  encoderArenaBytes: number;
+  decoderArenaBytes: number;
+  mtWorkerScratchBytes: number;
+  anchorFrameBytes: number;
+  wireCellBytes: number;
+  resolvedMaxCells: number;
+  resolvedKeyBytes: number;
+  resolvedValueSlotBytes: number;
+  activeIsa: number;
+}
+
+export interface OcelotKvBatchInput {
+  keys: Uint8Array;
+  values?: Uint8Array | null;
+  valueOffsets?: Uint32Array | null;
+  valueLengths?: Uint32Array | null;
+  multiplicities?: Int32Array | null;
+  count?: number;
+  valueStride?: number;
+}
+
+export interface OcelotKvDiffEntry {
+  op: number;
+  key: Uint8Array;
+  value: Uint8Array;
+  valueBytes: number;
+  deltaMultiplicity: number;
+  localIndex: number;
+  remoteDigest128: Uint8Array;
+}
+
+export interface OcelotKvDiffView {
+  count: number;
+  keyStride: number;
+  entries: OcelotKvDiffEntry[];
+}
+
+export interface OcelotPageConfig {
+  pageBytes?: number;
+  mode?: number;
+  subpageCorrectT?: number;
+  schedule?: number;
+  prf?: number;
+  isa?: number;
+  flags?: number;
+  maxPages?: number;
+  maxDirtyPages: number;
+  maxCells?: number;
+  sessionId: Uint8Array;
+  exporter32?: Uint8Array | null;
+}
+
+export interface OcelotPagePlan {
+  alignment: number;
+  workspaceBytes: number;
+  mtWorkerScratchBytes: number;
+  sketchCellBytes: number;
+  anchorSketchBytes: number;
+  maxPatchBytes: number;
+  resolvedPageBytes: number;
+  resolvedSubblockBytes: number;
+  resolvedCorrectT: number;
+  resolvedMaxCells: number;
+  activeIsa: number;
+}
+
+export interface OcelotPageSetInput {
+  pageNos: Uint32Array;
+  pages: Uint8Array;
+  pageStride?: number;
+  count?: number;
+}
+
+export interface OcelotPageAction {
+  pageNo: number;
+  op: number;
+  dirtySubblocks: number;
+  collisionHealed: number;
+  healedOffset: number;
+  healedPage: Uint8Array | null;
+  targetDigest128: Uint8Array;
+}
+
+export interface OcelotPageResult {
+  actionCount: number;
+  healedCount: number;
+  deletedCount: number;
+  needsFullFetchCount: number;
+  actions: OcelotPageAction[];
+  needsFullFetch: OcelotPageAction[];
+}
+
 export interface OcelotStreamEncoder {
   readonly plan: OcelotStreamPlan;
   ingestFromWasm(keysPtr: number, keyCount: number): void;
@@ -221,6 +374,40 @@ export interface OcelotSyncDecoder {
   destroy(): void;
 }
 
+export interface OcelotKvEncoder {
+  readonly plan: OcelotKvPlan;
+  ingestBatch(batch: OcelotKvBatchInput): void;
+  upsert(key: Uint8Array, value?: Uint8Array | null, multiplicity?: number): void;
+  frameBytes(cellStart: number, cellCount: number): number;
+  emitCellsView(cellStart: number, cellCount: number): Uint8Array;
+  emitCells(cellStart: number, cellCount: number): Uint8Array;
+  reset(config?: OcelotKvConfig | null, keepRecords?: boolean): void;
+  destroy(): void;
+}
+
+export interface OcelotKvDecoder {
+  readonly plan: OcelotKvPlan;
+  ingestLocalBatch(batch: OcelotKvBatchInput): void;
+  ingestFrameFromWasm(framePtr: number, frameBytes: number): void;
+  ingestFrame(frame: Uint8Array): void;
+  poll(workBudget?: number): OcelotProgress;
+  diffView(): OcelotKvDiffView;
+  reset(config?: OcelotKvConfig | null, keepRecords?: boolean): void;
+  destroy(): void;
+}
+
+export interface OcelotPageSync {
+  readonly plan: OcelotPagePlan;
+  ingestPages(pages: OcelotPageSetInput): void;
+  emitSketchView(cellStart: number, cellCount: number): Uint8Array;
+  emitSketch(cellStart: number, cellCount: number): Uint8Array;
+  buildPatchView(sketchFrames: Uint8Array | Uint8Array[], primaryPages: OcelotPageSetInput): Uint8Array;
+  buildPatch(sketchFrames: Uint8Array | Uint8Array[], primaryPages: OcelotPageSetInput): Uint8Array;
+  apply(wireData: Uint8Array, replicaPages?: OcelotPageSetInput | null): OcelotPageResult;
+  reset(config?: OcelotPageConfig | null, keepPages?: boolean): void;
+  destroy(): void;
+}
+
 export interface OcelotWasmModule {
   readonly exports: WebAssembly.Exports;
   readonly memory: WebAssembly.Memory;
@@ -236,6 +423,11 @@ export interface OcelotWasmModule {
   planSync(config: OcelotSyncConfig, maxThreads?: number): OcelotSyncPlan;
   createSyncEncoder(config: OcelotSyncConfig): OcelotSyncEncoder;
   createSyncDecoder(config: OcelotSyncConfig): OcelotSyncDecoder;
+  planKv(config: OcelotKvConfig, maxThreads?: number): OcelotKvPlan;
+  createKvEncoder(config: OcelotKvConfig): OcelotKvEncoder;
+  createKvDecoder(config: OcelotKvConfig): OcelotKvDecoder;
+  planPage(config: OcelotPageConfig, maxThreads?: number): OcelotPagePlan;
+  createPageSync(config: OcelotPageConfig): OcelotPageSync;
   destroy(): void;
 }
 

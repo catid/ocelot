@@ -1,4 +1,4 @@
-"""Comprehensive tests for catid/ocelot Python bindings (OCELOT_1.0, exact 50 exports).
+"""Comprehensive tests for catid/ocelot Python bindings (OCELOT_2.0, exact 78 exports).
 
 All assertions route through `check(...)` so EVERY check executes under both `pytest` and `python -O -m pytest`!
 """
@@ -42,10 +42,10 @@ def test_exact_50_ocelot_exports_and_baseline_py_mt_isolation():
         exports = sorted(
             m.group(1)
             for line in out.splitlines()
-            for m in [re.search(r"\bT\s+(ocelot_[a-z0-9_]+)@@OCELOT_1\.0$", line)]
+            for m in [re.search(r"\bT\s+(ocelot_[a-z0-9_]+)@@OCELOT_2\.0$", line)]
             if m
         )
-        check(len(exports) == 50, f"expected exact 50 @@OCELOT_1.0 exports, got {len(exports)}: {exports}")
+        check(len(exports) == 78, f"expected exact 78 @@OCELOT_2.0 exports, got {len(exports)}: {exports}")
         # Verify _py_mt has 0 AVX/AVX2/AVX512/FMA leaks (strict baseline compile)
         py_mt_path = pathlib.Path(_py_mt.__file__)
         dis = subprocess.check_output(["objdump", "-d", str(py_mt_path)], text=True)
@@ -762,3 +762,202 @@ def test_python_r2_stream_merge_partial_and_reset_cleanup():
         )
         check(int(st_omit_ep) == int(ocelot.Status.BAD_STATE))
         d_rst.reset(scfg_mt)
+
+
+
+def test_kv_map_varlen_and_multiset_v2():
+    sid = b"\x31" * 16
+    exp = b"\x72" * 32
+    cfg = ocelot.KvConfig(
+        key_bytes=16,
+        mode=ocelot.KvMode.MAP,
+        value_kind=ocelot.KvValueKind.VARLEN,
+        value_slot_bytes=64,
+        max_records=128,
+        max_diff=32,
+        session_id=sid,
+        exporter=exp,
+    )
+    k_shared = b"\x01" * 16
+    v_shared = b"shared-val"
+    k_ins = b"\x02" * 16
+    v_ins = b"inserted-val"
+    k_del = b"\x03" * 16
+    v_del = b"deleted-val"
+    k_mut = b"\x04" * 16
+    v_mut_a = b"remote-mutated-A"
+    v_mut_b = b"local-mutated-B"
+    k_big = b"\x05" * 16
+    v_big = b"\xCD" * 140
+
+    def pack(items):
+        keys = b"".join(k for k, _ in items)
+        offs, lens, vals = [], [], bytearray()
+        for _, v in items:
+            offs.append(len(vals))
+            lens.append(len(v))
+            vals.extend(v)
+        return keys, bytes(vals), offs, lens, len(items)
+
+    with ocelot.KvEncoder(cfg) as enc, ocelot.KvDecoder(cfg) as dec:
+        rk, rv, ro, rl, rc = pack([(k_shared, v_shared), (k_ins, v_ins), (k_mut, v_mut_a), (k_big, v_big)])
+        lk, lv, lo, ll, lc = pack([(k_shared, v_shared), (k_del, v_del), (k_mut, v_mut_b)])
+        enc.ingest_batch(rk, count=rc, values=rv, value_offsets=ro, value_lengths=rl)
+        dec.ingest_local_batch(lk, count=lc, values=lv, value_offsets=lo, value_lengths=ll)
+        frame = enc.emit_cells(0, enc.plan.resolved_max_cells)
+        dec.ingest_frame(frame)
+        prog = dec.poll()
+        check(prog.is_verified, f"KV MAP poll failed: {prog}")
+        by_key = {e.key: e for e in dec.entries()}
+        check(len(by_key) == 4)
+        check(by_key[k_ins].op == ocelot.KvDiffOp.INSERT and by_key[k_ins].value == v_ins)
+        check(by_key[k_del].op == ocelot.KvDiffOp.DELETE)
+        check(by_key[k_mut].op == ocelot.KvDiffOp.MUTATE and by_key[k_mut].value == v_mut_a)
+        check(by_key[k_big].op == ocelot.KvDiffOp.INSERT_OVERSIZE and by_key[k_big].value_bytes == 140)
+
+    ms_cfg = ocelot.KvConfig(
+        key_bytes=8,
+        mode=ocelot.KvMode.MULTISET,
+        value_kind=ocelot.KvValueKind.FIXED,
+        value_slot_bytes=0,
+        max_records=64,
+        max_diff=16,
+        session_id=sid,
+        exporter=exp,
+    )
+    with ocelot.KvEncoder(ms_cfg) as enc, ocelot.KvDecoder(ms_cfg) as dec:
+        k1 = struct.pack("<Q", 9001)
+        enc.upsert(k1, None, 425)
+        dec.ingest_local_batch(k1, count=1, multiplicities=[25])
+        dec.ingest_frame(enc.emit_cells(0, enc.plan.resolved_max_cells))
+        check(dec.poll().is_verified)
+        ents = dec.entries()
+        check(len(ents) == 1 and ents[0].delta_multiplicity == 400)
+
+
+def test_page_sync_patch_1rtt_and_oneway_0rtt_v2():
+    sid = b"\x52" * 16
+    exp = b"\x94" * 32
+    rep_map = {
+        0: bytes(((i * 17 + 3) & 0xFF) for i in range(4096)),
+        1: bytes(((i * 31 + 9) & 0xFF) for i in range(4096)),
+        2: bytes(((i * 43 + 5) & 0xFF) for i in range(4096)),
+    }
+    p1_mut = bytearray(rep_map[1])
+    p1_mut[128:256] = b"\xFE" * 128
+    prim_map = {0: rep_map[0], 1: bytes(p1_mut), 2: rep_map[2]}
+
+    pnos = [0, 1, 2]
+    rep_flat = b"".join(rep_map[p] for p in pnos)
+    prim_flat = b"".join(prim_map[p] for p in pnos)
+
+    cfg1 = ocelot.PageConfig(page_bytes=4096, mode=ocelot.PageMode.PATCH_1RTT, subpage_correct_t=1, max_pages=16, max_dirty_pages=8, session_id=sid, exporter=exp)
+    with ocelot.PageSync(cfg1) as prim, ocelot.PageSync(cfg1) as rep:
+        prim.ingest_pages(pnos, prim_flat)
+        rep.ingest_pages(pnos, rep_flat)
+        sk = rep.emit_sketch(0, rep.plan.resolved_max_cells)
+        patch = prim.build_patch([sk], prim_map)
+        res = rep.apply(patch, rep_map)
+        check(res.healed_count == 1 and res.actions[0].healed_page == prim_map[1])
+
+    cfg0 = ocelot.PageConfig(page_bytes=4096, mode=ocelot.PageMode.ONEWAY_0RTT, subpage_correct_t=4, max_pages=16, max_dirty_pages=8, session_id=sid, exporter=exp)
+    with ocelot.PageSync(cfg0) as prim, ocelot.PageSync(cfg0) as rep:
+        prim.ingest_pages(pnos, prim_flat)
+        rep.ingest_pages(pnos, rep_flat)
+        sk0 = prim.emit_sketch(0, prim.plan.resolved_max_cells)
+        res0 = rep.apply(sk0, rep_map)
+        check(res0.healed_count == 1 and res0.actions[0].healed_page == prim_map[1])
+
+
+def test_o2_08_uint32_overflow_rejection_and_scratch_close_drain():
+    import threading
+    import time
+
+    bad_u32_vals = (-1, 1 << 32, (1 << 32) + 4)
+    scfg = ocelot.StreamConfig(key_bytes=8, max_cells=64, max_diff=16)
+    splan = scfg.plan(1)
+    sycfg = ocelot.SyncConfig(key_bytes=8, max_diff=64, session_id=b"\x11" * 16, exporter=b"\x22" * 32)
+    kvcfg = ocelot.KvConfig(key_bytes=8, max_diff=16, session_id=b"\x11" * 16, exporter=b"\x22" * 32)
+    pgcfg = ocelot.PageConfig(page_bytes=4096, max_dirty_pages=8, session_id=b"\x11" * 16, exporter=b"\x22" * 32)
+
+    for bad in bad_u32_vals:
+        for fn in (
+            lambda b=bad: scfg.plan(b),
+            lambda b=bad: sycfg.plan(b),
+            lambda b=bad: kvcfg.plan(b),
+            lambda b=bad: pgcfg.plan(b),
+            lambda b=bad: splan.frame_bytes(b, 16),
+            lambda b=bad: splan.frame_bytes(0, b),
+            lambda b=bad: ocelot.stream_estimated_wire_crossover(b, 8),
+            lambda b=bad: ocelot.stream_estimated_wire_crossover(100, b),
+            lambda b=bad: ocelot.stream_burst_interleave32_frame(b),
+            lambda b=bad: ocelot.stream_schedule_tx_frame(b, 4, True),
+            lambda b=bad: ocelot.stream_schedule_tx_frame(0, b, True),
+        ):
+            raised = False
+            try:
+                fn()
+            except ocelot.OcelotError as e:
+                raised = (e.code == ocelot.Status.INVALID_INPUT)
+            check(raised, f"Expected INVALID_INPUT on uint32 overflow {bad}")
+
+    # Concurrent NativeScratch.close() while another thread holds `with scratch._native:` and runs an MT ingest!
+    mt_cfg = ocelot.StreamConfig(key_bytes=8, max_keys=0, max_cells=4096, max_diff=256)
+    keys_blob = u64s_to_bytes(range(1, 65537))
+    for _ in range(4):
+        scratch = ocelot.MtScratch.for_stream_encoder(mt_cfg, max_threads=4)
+        enc = ocelot.StreamEncoder(mt_cfg, num_threads=4, scratch=scratch)
+        entered = threading.Event()
+        worker_err = []
+
+        def holder(sc=scratch, e=enc, ev=entered, errs=worker_err):
+            try:
+                with sc._native:
+                    ev.set()
+                    time.sleep(0.015)  # start MT op inside the 50ms timedwait window!
+                    e.ingest_batch(keys_blob)
+            except ocelot.OcelotError as oe:
+                if oe.code != ocelot.Status.BAD_STATE:
+                    errs.append(oe)
+            except Exception as exc:
+                errs.append(exc)
+
+        t = threading.Thread(target=holder)
+        t.start()
+        entered.wait(timeout=2.0)
+        time.sleep(0.003)
+        scratch.close()
+        t.join(timeout=5.0)
+        enc.close()
+        check(not worker_err, f"Unexpected worker error during NativeScratch.close drain: {worker_err}")
+
+
+def test_c_header_python_enum_status_and_78_exports_parity():
+    check(ocelot.api_version() == 2 and ocelot.OCELOT_API_VERSION == 2)
+    repo_root = pathlib.Path(__file__).resolve().parents[3]
+    hdr = (repo_root / "include" / "ocelot.h").read_text(encoding="utf-8")
+    c_apis = sorted(set(re.findall(r"(?m)^OCELOT_API\s+[^;(]+?\b(ocelot_[a-z0-9_]+)\s*\(", hdr)))
+    check(len(c_apis) == 78, f"Expected 78 OCELOT_API exports in include/ocelot.h, got {len(c_apis)}")
+    for sym in c_apis:
+        check(hasattr(_ffi.lib, sym), f"Missing ctypes declaration for {sym} in _ffi.py")
+
+    def c_val(name: str) -> int:
+        m = re.search(rf"\b{name}\b\s*(?:=\s*)?(0x[0-9a-fA-F]+u?|\d+u?)", hdr)
+        check(m is not None, f"Missing {name} in include/ocelot.h")
+        tok = m.group(1).rstrip("uU")
+        return int(tok, 0)
+
+    for e in ocelot.Status:
+        check(int(e) == c_val(f"OCELOT_{e.name}"), f"Status.{e.name} mismatch")
+    for e in ocelot.ISA:
+        check(int(e) == c_val(f"OCELOT_ISA_{e.name}"), f"ISA.{e.name} mismatch")
+    for e in ocelot.KvMode:
+        check(int(e) == c_val(f"OCELOT_KV_MODE_{e.name}"), f"KvMode.{e.name} mismatch")
+    for e in ocelot.KvValueKind:
+        check(int(e) == c_val(f"OCELOT_KV_VALUE_{e.name}"), f"KvValueKind.{e.name} mismatch")
+    for e in ocelot.KvDiffOp:
+        check(int(e) == c_val(f"OCELOT_KV_OP_{e.name}"), f"KvDiffOp.{e.name} mismatch")
+    for e in ocelot.PageMode:
+        check(int(e) == c_val(f"OCELOT_PAGE_MODE_{e.name}"), f"PageMode.{e.name} mismatch")
+    for e in ocelot.PageActionOp:
+        check(int(e) == c_val(f"OCELOT_PAGE_OP_{e.name}"), f"PageActionOp.{e.name} mismatch")

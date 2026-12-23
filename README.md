@@ -2,7 +2,7 @@
 
 Suppose two servers each hold a million transaction hashes, database keys, or event IDs that are 99.9% identical, and they want to discover the handful of items that differ. Sending the full list wastes megabytes, walking a Merkle tree costs multiple round trips, and fixed-size sketches fail whenever you underestimate how far apart the two sets have drifted.
 
-**Ocelot** reconciles sets of fixed-width IDs (`4`–`32` bytes) **in one direction with zero round trips** and **no prior guess at the difference size**. Peer A streams compact algebraic frames; Peer B cancels its own items locally and recovers the exact missing and extra keys at just a few bytes per difference — implemented in zero-allocation C99/C++20 (`SIMD`-accelerated across x86-64, ARM64/NEON, and WebAssembly SIMD128) with Rust, Go, Python, SwiftPM, and WebAssembly bindings.
+**Ocelot** reconciles sets of fixed-width IDs (`4`–`32` bytes), mutable key-value maps, signed-multiplicity multisets, and `4`/`8`/`16 KiB` database pages **with no prior guess at the difference size**. Peer A streams compact algebraic frames; Peer B cancels its own items locally and recovers the exact missing and extra keys at just a few bytes per difference — implemented in zero-allocation C99/C++20 (`SIMD`-accelerated across x86-64, ARM64/NEON, and WebAssembly SIMD128) with Rust, Go, Python, SwiftPM, and WebAssembly bindings.
 
 ![Ocelot set reconciliation animation: Node A sends one compact algebraic sketch across the wire so matching items cancel and only the differences sync](docs/charts/ocelot_sync_demo.gif)
 
@@ -10,18 +10,22 @@ Suppose two servers each hold a million transaction hashes, database keys, or ev
 
 Both peers pass their local IDs through the same session-seeded linear maps. Because XOR and finite-field addition are linear, subtracting Peer B's local summary from Peer A's incoming frames cancels every shared ID identically to zero — leaving a sketch of *only* the symmetric difference `A △ B`, whether the underlying sets hold a thousand keys or ten million.
 
-Under one `OCELOT_1.0` API, Ocelot provides two rateless engines tailored to whether you prioritize CPU latency or wire bandwidth:
+Under one `OCELOT_2.0` API (`78` C99 exports, zero runtime dependencies), Ocelot provides four algebraic engines sharing a unified SIMD kernel layer:
 
-- **`ocelot_stream_*` (Coded-Cell Peeling):** Maps keys into rateless coded buckets using degree-2 `PAIR3` cells over `GF(2⁶⁴)` with an optional opening `PinSketch` packet. Whenever a bucket narrows down to one or two remaining differences, the decoder solves them in microseconds and peels them out of every other bucket they touch.
-- **`ocelot_sync_*` (Two-Plane Haar `BCH(3)` + `M4RI`):** Permutes each key with an invertible `AESENC` Feistel cipher into a 48-bit locator plus residual payload bytes. Plane 1 peels two binary Haar trees using `BCH(3)` syndromes to find *which* locators differ, while Plane 2 solves small parallel `M4RI` and `GF(256)` linear systems to reconstruct the remaining key bytes near the information-theoretic limit.
-- **Verify-Then-Commit (`VTC-128`):** Before publishing a single key, Ocelot checks the recovered difference set against an independent 128-bit wrapping modular checksum, pushing accidental false reconciliations below **`2⁻¹²⁶`**.
+- **`ocelot_stream_*` (Coded-Cell Set Peeling):** Maps keys into rateless coded buckets using degree-2 `PAIR3` cells over `GF(2⁶⁴)` (`0x1B`) with an optional opening `PinSketch` packet. Whenever a bucket narrows down to one or two remaining differences, the decoder solves them in microseconds and peels them out of every other bucket they touch.
+- **`ocelot_sync_*` (Two-Plane Haar `BCH(3)` + `M4RI` Set Sync):** Permutes each key with an invertible `AESENC` Feistel cipher into a 48-bit locator plus residual payload bytes. Plane 1 peels two binary Haar trees using `BCH(3)` syndromes to find *which* locators differ, while Plane 2 solves small parallel `M4RI` and `GF(256)` linear systems near the information-theoretic wire limit.
+- **`ocelot_kv_*` (Key-Value Map & Signed-Multiplicity Multiset Sync):** Reconciles primary-key maps (`INSERT`, `DELETE`, `MUTATE`) in one direction via `GF(2⁶⁴)` rank-1 Cauchy–Schwarz value-moment cells (`S₁² = S₀·S₂`) with inline `v_A ⊕ v_B` payload recovery (`64 B` default / `512 B` max) and automatic zero-stall `128-bit` digest peeling for oversized values, plus arbitrary signed `int32` multisets over Mersenne `F_(2⁶¹-1)`.
+- **`ocelot_page_*` (`4` / `8` / `16 KiB` SQLite & B-Tree Page Delta-Sync):** Partitioned into `64` sub-blocks per page, supporting both `1.0 RTT` sparse sub-block delta patches (`OCELOT_PAGE_MODE_PATCH_1RTT`, `12`-bit sub-block tags + primitive `GF(256)` `0x11D` Cauchy collision rescue) and `0.5 RTT` one-way inline sub-page healing (`OCELOT_PAGE_MODE_ONEWAY_0RTT`) with zero cascade stall on full-page B-tree splits.
+- **Verify-Then-Commit (`VTC-128` / `DualVtc128`):** Before publishing a single key, value, or healed page, Ocelot checks the recovered discrepancy against an independent 128-bit modular checksum (and per-page 128-bit target digests), pushing accidental false commits below **`2⁻¹²⁶`**.
 
 ## Which Mode Should I Pick?
 
-| Engine | Optimize For | Key Sizes | Typical Wire Cost (`8 B` / `32 B` keys) | `1M`-Key Speed (`8` cores) | Live `add` / `remove`? |
+| Engine | Optimize For | Key / Page Sizes | Typical Wire Cost | `1M`-Key / `DB` Speed (`8` cores) | Live Updates? |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`ocelot_stream_*`** | Lowest CPU latency & mutable sets | `4, 8, 16, 32 B` | `~14 B` / `~45 B` per diff | `~2.4 ms` encode, `< 0.4 ms` decode | Yes |
-| **`ocelot_sync_*`** | Lowest wire bandwidth & one-way links | `8, 16, 32 B` | `~9.2–9.9 B` / `~33–35 B` per diff | `~9–13 ms` encode, `~4–63 ms` decode | Snapshot batch |
+| **`ocelot_stream_*`** | Lowest CPU latency & mutable ID sets | `4, 8, 16, 32 B` keys | `~14 B` / `~45 B` per diff (`8 B` / `32 B`) | `~2.4 ms` encode, `< 0.4 ms` decode | `add_key` / `remove_key` |
+| **`ocelot_sync_*`** | Minimum wire bandwidth & `0.5 RTT` links | `8, 16, 32 B` keys | `~9.2–9.9 B` / `~33–35 B` per diff | `~9–13 ms` encode, `~4–63 ms` decode | Snapshot batch |
+| **`ocelot_kv_*`** | `0.5 RTT` KV maps (`MUTATE`) & multisets | `4, 8, 16, 32 B` keys + `0..512 B` inline | Unchanged `(k, v)` pairs cancel to `0 B` | Batched SIMD Cauchy–Schwarz peeling | `upsert` (`±multiplicity`) |
+| **`ocelot_page_*`** | SQLite / B-Tree `4`–`16 KiB` page replicas | `4096, 8192, 16384 B` pages (`64` sub-blocks) | Sends only dirty `64`–`256 B` sub-blocks | `1.0 RTT` patch or `0.5 RTT` inline syndromes | `reset(..., keep_pages)` |
 
 - **Tiny gaps (`d <= 36`, `4 B` / `8 B` keys):** Use `ocelot_stream_*` with `OCELOT_STREAM_FLAG_PINSKETCH_D32`. In tracked receiver mode (`max_keys > 0`), a single `640 B` anchor packet resolves up to `32` differences at `20.0 B/diff` (`19.5 B/diff` with `624 B` `OCELOT_COUNT_PACKED8_TAG24`, versus `44.0 B/diff` for one `1,408 B` `ocelot_sync_*` frame), and stateful post-peel `PinSketch-32` closes `d = 20..36` once initial peeling trims the remaining gap to `32` or fewer items (`>= 600 B` continuation frames; stateless `max_keys == 0` uses bounded single-packet orientation and streams continuation cells on overflow).
 - **One-shot snapshot sync (`36 < d <= 100,000`, `8`–`32 B` keys):** Use `ocelot_sync_*` (`OCSY 1.0`) for minimum wire traffic (`~8.8–9.9 B/diff` on `8 B` keys and `~33–35 B/diff` on `32 B` keys at `d >= 1,000`, or one `1,408 B` frame / `14.1 B/diff` at `d = 100` with `mtu_bytes` tunable down to `96 B`) and `~20 ns/key` batch ingestion (`4.2×–5.8×` less single-core CPU than streaming coded cells on `100K+`-key snapshots).
@@ -145,7 +149,7 @@ For caller-owned zero-allocation C99 workspaces (`<ocelot.h>`), `ocelot_stream_*
 - **[bindings/README.md](bindings/README.md)** — Self-contained **[Rust](bindings/rust)**, **[Go](bindings/go)**, **[Python](bindings/python)**, and freestanding **[WebAssembly SIMD128](bindings/wasm)** bindings.
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Competitor shootouts, rateless wire-efficiency curves, workspace memory breakdowns, and `SIMD` scaling.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[code_math.md](code_math.md)** — 5-minute mathematical overview, full [`docs/math/`](docs/math/01-skip-samplers-and-radix-slab.md) derivations, and wire/kernel layouts.
-- **[proofs/ocelot_bounds/](proofs/ocelot_bounds/README.md)** — `34` machine-checked Lean 4 theorems covering deterministic VTC verifier-collision reductions, `BCH(3)` / `PAIR3` uniqueness, and exact field/orientation invariants.
+- **[proofs/ocelot_bounds/](proofs/ocelot_bounds/README.md)** — `42` machine-checked Lean 4 theorems covering deterministic VTC verifier-collision reductions, `BCH(3)` / `PAIR3` uniqueness, `GF(2⁶⁴)` & `F_(2⁶¹-1)` Cauchy–Schwarz KV/multiset purity, `GF(256)` (`0x11D`) sub-page Cauchy recovery, and exact field/orientation invariants.
 - **[Technical Whitepaper](docs/papers/03_algebraic_rateless_set_reconciliation.pdf)** ([Zenodo DOI 10.5281/zenodo.25497765](https://doi.org/10.5281/zenodo.25497765), [LaTeX](docs/papers/03_algebraic_rateless_set_reconciliation.tex)) — Full algebraic rateless set-reconciliation paper.
 
 ## Credits & Prior Art

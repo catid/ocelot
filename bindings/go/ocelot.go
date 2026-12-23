@@ -1,5 +1,5 @@
 // Package ocelot provides safe, zero-allocation Go bindings for catid/ocelot
-// (OCELOT_1.0, exact 50 C99 ABI exports across ocelot_stream_* and ocelot_sync_*).
+// (OCELOT_2.0, exact 78 C99 ABI exports across stream, sync, kv, and page).
 package ocelot
 
 /*

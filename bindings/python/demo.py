@@ -1,4 +1,4 @@
-"""Minimal Python demo exercising ocelot_stream_* and ocelot_sync_* (OCELOT_1.0)."""
+"""Minimal Python demo exercising ocelot_stream_* and ocelot_sync_* (OCELOT_2.0)."""
 import struct
 import ocelot
 

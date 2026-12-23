@@ -1,4 +1,4 @@
-//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_1.0`, exact 50 exports).
+//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_2.0`, exact 78 exports).
 //!
 //! All workspaces are 64-byte aligned, owned by RAII [`StreamEncoder`], [`StreamDecoder`],
 //! [`SyncEncoder`], [`SyncDecoder`], and [`MtScratch`] handles, and freed deterministically
@@ -356,7 +356,7 @@ impl VerifiedDiff {
     }
 }
 
-/// Returns the compiled `OCELOT_API_VERSION` (`1`).
+/// Returns the compiled `OCELOT_API_VERSION` (`2`).
 pub fn api_version() -> u32 {
     unsafe { sys::ocelot_api_version() }
 }
@@ -892,7 +892,7 @@ pub struct StreamConfig {
     pub session_id: [u8; 16],
     /// Optional 256-bit authenticated channel exporter secret.
     pub exporter: Option<[u8; 32]>,
-    /// Optional 256-bit authenticated remote set commitment.
+    /// Reserved optional 32-byte unauthenticated whole-set consistency commitment.
     pub remote_commitment: Option<[u8; 32]>,
 }
 
@@ -971,7 +971,7 @@ impl StreamConfig {
         self
     }
 
-    /// Builder: sets 32-byte authenticated remote set commitment.
+    /// Builder: sets reserved optional 32-byte unauthenticated whole-set consistency commitment.
     pub const fn with_remote_commitment(mut self, commitment: [u8; 32]) -> Self {
         self.remote_commitment = Some(commitment);
         self
@@ -1109,7 +1109,7 @@ impl StreamPlan {
 pub struct StreamWireHeader {
     /// `OCELOT_STREAM_WIRE_MAGIC_ANCHOR` (`0x314C434F`) or `OCELOT_STREAM_WIRE_MAGIC_CONT` (`0x434C434F`).
     pub magic: u32,
-    /// Wire major version (`1`).
+    /// Wire major version (`2`).
     pub version_major: u8,
     /// Wire minor version (`0`).
     pub version_minor: u8,
@@ -1947,7 +1947,7 @@ impl SyncPlan {
 pub struct SyncWireHeader {
     /// `OCELOT_SYNC_WIRE_MAGIC` (`0x5953434F`, `"OCSY"` LE).
     pub magic: u32,
-    /// Wire major version (`1`).
+    /// Wire major version (`2`).
     pub version_major: u8,
     /// Wire minor version (`0`).
     pub version_minor: u8,
@@ -2488,6 +2488,1053 @@ impl<'a> SyncDecoder<'a> {
             only_remote: view.remote_only.as_bytes().to_vec(),
             only_local: view.local_only.as_bytes().to_vec(),
             key_bytes: self.config.key_bytes_usize(),
+        })
+    }
+}
+
+
+// =========================================================================
+// 4. Safe Key-Value Map & Arbitrary-Multiplicity Multiset Wrappers
+// =========================================================================
+
+/// Key-value / multiset reconciliation mode.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KvMode {
+    /// Unique primary-key map (`GF(2^64)` `0x1B` Cauchy-Schwarz + inline `v_A ^ v_B`).
+    #[default]
+    Map = sys::OCELOT_KV_MODE_MAP,
+    /// Arbitrary signed `i32` multiplicity multiset (`F_{2^61-1}` moments).
+    Multiset = sys::OCELOT_KV_MODE_MULTISET,
+}
+
+/// Value width mode for [`KvConfig`].
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KvValueKind {
+    /// Every value is exact `value_slot_bytes` (`0..=512`; `0` = key-only/multiset).
+    #[default]
+    Fixed = sys::OCELOT_KV_VALUE_FIXED,
+    /// Variable `0..=value_slot_bytes` inline; `> value_slot_bytes` peels via 128-bit digest.
+    Varlen = sys::OCELOT_KV_VALUE_VARLEN,
+}
+
+/// Classified key-value or multiset diff operation.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KvDiffOp {
+    /// Present on remote A, absent on local B (inline value recovered).
+    Insert = sys::OCELOT_KV_OP_INSERT,
+    /// Absent on remote A, present on local B.
+    Delete = sys::OCELOT_KV_OP_DELETE,
+    /// Present on both with `v_A != v_B` (inline `v_A` recovered in 0.5 RTT).
+    Mutate = sys::OCELOT_KV_OP_MUTATE,
+    /// Insert with `len(v_A) > value_slot_bytes` (`remote_digest128` valid).
+    InsertOversize = sys::OCELOT_KV_OP_INSERT_OVERSIZE,
+    /// Mutate with `len(v_A) > value_slot_bytes` (`remote_digest128` & `value_bytes` valid).
+    MutateOversize = sys::OCELOT_KV_OP_MUTATE_OVERSIZE,
+    /// Multiset mode non-zero `delta_multiplicity = mu_A(k) - mu_B(k)`.
+    MultisetDelta = sys::OCELOT_KV_OP_MULTISET_DELTA,
+}
+
+impl KvDiffOp {
+    fn from_u8(v: u8) -> Self {
+        match v as i32 {
+            sys::OCELOT_KV_OP_DELETE => Self::Delete,
+            sys::OCELOT_KV_OP_MUTATE => Self::Mutate,
+            sys::OCELOT_KV_OP_INSERT_OVERSIZE => Self::InsertOversize,
+            sys::OCELOT_KV_OP_MUTATE_OVERSIZE => Self::MutateOversize,
+            sys::OCELOT_KV_OP_MULTISET_DELTA => Self::MultisetDelta,
+            _ => Self::Insert,
+        }
+    }
+}
+
+/// Validated configuration for [`KvEncoder`] and [`KvDecoder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvConfig {
+    /// Key width in bytes (`4`, `8`, `16`, or `32`; `0` resolves to `8`).
+    pub key_bytes: u8,
+    /// Map or Multiset reconciliation mode.
+    pub mode: KvMode,
+    /// Fixed or variable-length value encoding.
+    pub value_kind: KvValueKind,
+    /// Coded-cell skip schedule.
+    pub schedule: Schedule,
+    /// Keyed PRF family.
+    pub prf: Prf,
+    /// Runtime ISA selector.
+    pub isa: Isa,
+    /// Inline value slot capacity in `[0, 512]` (`0` in `Varlen` defaults to `64`).
+    pub value_slot_bytes: u16,
+    /// Raw `OCELOT_KV_FLAG_*` bitmask.
+    pub flags: u16,
+    /// Local / maintained hash index capacity (`> 0` required for `Mutate` / `upsert`).
+    pub max_records: u32,
+    /// Coded-cell bound (`0` = auto-sized from `max_diff`).
+    pub max_cells: u32,
+    /// Provisioned changed-key bound.
+    pub max_diff: u32,
+    /// Mandatory non-zero 128-bit session identifier.
+    pub session_id: [u8; 16],
+    /// Optional 32-byte authenticated channel exporter secret.
+    pub exporter: Option<[u8; 32]>,
+    /// Reserved optional 32-byte unauthenticated whole-store consistency commitment.
+    pub remote_commitment: Option<[u8; 32]>,
+}
+
+impl KvConfig {
+    /// Creates a new authenticated [`KvConfig`] with defaults.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        key_bytes: u8,
+        mode: KvMode,
+        value_kind: KvValueKind,
+        value_slot_bytes: u16,
+        max_records: u32,
+        max_diff: u32,
+        session_id: [u8; 16],
+        exporter: [u8; 32],
+    ) -> Self {
+        Self {
+            key_bytes,
+            mode,
+            value_kind,
+            schedule: Schedule::Auto,
+            prf: Prf::Aes128Mmo,
+            isa: Isa::Auto,
+            value_slot_bytes,
+            flags: sys::OCELOT_KV_FLAG_NONE,
+            max_records,
+            max_cells: 0,
+            max_diff,
+            session_id,
+            exporter: Some(exporter),
+            remote_commitment: None,
+        }
+    }
+
+    fn with_raw<T>(&self, f: impl FnOnce(&sys::ocelot_kv_config_t) -> T) -> T {
+        let exp_ptr = self
+            .exporter
+            .as_ref()
+            .map_or(core::ptr::null(), |b| b.as_ptr());
+        let cmt_ptr = self
+            .remote_commitment
+            .as_ref()
+            .map_or(core::ptr::null(), |b| b.as_ptr());
+        let raw = sys::ocelot_kv_config_t {
+            key_bytes: self.key_bytes,
+            mode: self.mode as u8,
+            value_kind: self.value_kind as u8,
+            schedule: self.schedule as u8,
+            prf: self.prf as u8,
+            isa: self.isa as u8,
+            value_slot_bytes: self.value_slot_bytes,
+            flags: self.flags,
+            reserved_u16: 0,
+            max_records: self.max_records,
+            max_cells: self.max_cells,
+            max_diff: self.max_diff,
+            session_id: self.session_id,
+            exporter_32: exp_ptr,
+            remote_commitment_32: cmt_ptr,
+        };
+        f(&raw)
+    }
+
+    /// Computes workspace sizes and resolved geometry for `max_threads`.
+    pub fn plan(&self, max_threads: u32) -> Result<KvPlan> {
+        let mut raw = sys::ocelot_kv_plan_t {
+            alignment: 0,
+            encoder_arena_bytes: 0,
+            decoder_arena_bytes: 0,
+            mt_worker_scratch_bytes: 0,
+            anchor_frame_bytes: 0,
+            wire_cell_bytes: 0,
+            resolved_max_cells: 0,
+            resolved_key_bytes: 0,
+            resolved_value_slot_bytes: 0,
+            active_isa: 0,
+        };
+        self.with_raw(|cfg| check(unsafe { sys::ocelot_kv_plan(cfg, max_threads, &mut raw) }))?;
+        Ok(KvPlan { raw })
+    }
+}
+
+/// Precomputed arena sizes and wire geometry for [`KvConfig`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvPlan {
+    raw: sys::ocelot_kv_plan_t,
+}
+
+impl KvPlan {
+    /// Required arena byte size for [`KvEncoder`].
+    pub const fn encoder_arena_bytes(&self) -> usize {
+        self.raw.encoder_arena_bytes
+    }
+
+    /// Required arena byte size for [`KvDecoder`].
+    pub const fn decoder_arena_bytes(&self) -> usize {
+        self.raw.decoder_arena_bytes
+    }
+
+    /// Resolved key width in bytes.
+    pub const fn resolved_key_bytes(&self) -> usize {
+        self.raw.resolved_key_bytes as usize
+    }
+
+    /// Resolved inline value slot capacity in bytes.
+    pub const fn resolved_value_slot_bytes(&self) -> usize {
+        self.raw.resolved_value_slot_bytes as usize
+    }
+
+    /// Resolved maximum coded cells.
+    pub const fn resolved_max_cells(&self) -> u32 {
+        self.raw.resolved_max_cells
+    }
+
+    /// Computes exact wire frame byte length for `(cell_start, cell_count)`.
+    pub fn frame_bytes(&self, use_pinsketch_d32: bool, cell_start: u32, cell_count: u32) -> Result<usize> {
+        let mut out = 0usize;
+        check(unsafe {
+            sys::ocelot_kv_frame_bytes(
+                &self.raw,
+                u32::from(use_pinsketch_d32),
+                cell_start,
+                cell_count,
+                &mut out,
+            )
+        })?;
+        Ok(out)
+    }
+}
+
+/// Borrowed batch descriptor for [`KvEncoder::ingest_batch`] and [`KvDecoder::ingest_local_batch`].
+#[derive(Clone, Copy, Debug)]
+pub struct KvBatch<'a> {
+    /// Contiguous `count * key_bytes` key slice.
+    pub keys: &'a [u8],
+    /// Optional contiguous or packed value slice.
+    pub values: Option<&'a [u8]>,
+    /// Optional byte offsets into `values` for [`KvValueKind::Varlen`].
+    pub value_offsets: Option<&'a [u32]>,
+    /// Optional byte lengths for [`KvValueKind::Varlen`].
+    pub value_lengths: Option<&'a [u32]>,
+    /// Optional signed multiplicities (`None` = `+1` per record).
+    pub multiplicities: Option<&'a [i32]>,
+    /// Number of records in the batch.
+    pub count: usize,
+    /// Fixed byte stride in `values` when `value_offsets` is `None` (`0` = `value_slot_bytes`).
+    pub value_stride: usize,
+}
+
+impl<'a> KvBatch<'a> {
+    fn validate_and_to_raw(&self, kb: usize, vsb: usize, vkind: KvValueKind) -> Result<sys::ocelot_kv_batch_t> {
+        let need_k = self
+            .count
+            .checked_mul(kb)
+            .ok_or(Error::from_raw(sys::OCELOT_INVALID_SIZE))?;
+        if self.keys.len() < need_k {
+            return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
+        }
+        if let Some(offs) = self.value_offsets {
+            if offs.len() < self.count {
+                return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
+            }
+        }
+        if let Some(lens) = self.value_lengths {
+            if lens.len() < self.count {
+                return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
+            }
+        }
+        if let Some(mults) = self.multiplicities {
+            if mults.len() < self.count {
+                return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
+            }
+        }
+        if let Some(vals) = self.values {
+            let stride = if self.value_stride == 0 { vsb } else { self.value_stride };
+            if self.count > 0 {
+                if let Some(offs) = self.value_offsets {
+                    for i in 0..self.count {
+                        let o = offs[i] as usize;
+                        let l = self.value_lengths.map_or(vsb, |ls| ls[i] as usize);
+                        let end = o.checked_add(l).ok_or(Error::from_raw(sys::OCELOT_INVALID_SIZE))?;
+                        if end > vals.len() {
+                            return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
+                        }
+                    }
+                } else if vkind == KvValueKind::Varlen {
+                    let lens = self.value_lengths.ok_or(Error::from_raw(sys::OCELOT_INVALID_INPUT))?;
+                    for (i, &len_u32) in lens.iter().take(self.count).enumerate() {
+                        let o = i.checked_mul(stride).ok_or(Error::from_raw(sys::OCELOT_INVALID_SIZE))?;
+                        let end = o
+                            .checked_add(len_u32 as usize)
+                            .ok_or(Error::from_raw(sys::OCELOT_INVALID_SIZE))?;
+                        if end > vals.len() {
+                            return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
+                        }
+                    }
+                } else if vsb > 0 {
+                    let last = (self.count - 1)
+                        .checked_mul(stride)
+                        .and_then(|x| x.checked_add(vsb))
+                        .ok_or(Error::from_raw(sys::OCELOT_INVALID_SIZE))?;
+                    if last > vals.len() {
+                        return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
+                    }
+                }
+            }
+        }
+        Ok(sys::ocelot_kv_batch_t {
+            keys: if self.count == 0 {
+                core::ptr::null()
+            } else {
+                self.keys.as_ptr().cast::<c_void>()
+            },
+            values: self.values.map_or(core::ptr::null(), |v| v.as_ptr().cast::<c_void>()),
+            value_offsets: self.value_offsets.map_or(core::ptr::null(), |o| o.as_ptr()),
+            value_lengths: self.value_lengths.map_or(core::ptr::null(), |l| l.as_ptr()),
+            multiplicities: self.multiplicities.map_or(core::ptr::null(), |m| m.as_ptr()),
+            count: self.count,
+            value_stride: self.value_stride,
+        })
+    }
+}
+
+/// Owned verified key-value / multiset diff entry recovered by [`KvDecoder`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvDiffEntry {
+    /// Classified operation (`Insert`, `Delete`, `Mutate`, `InsertOversize`, `MutateOversize`, `MultisetDelta`).
+    pub op: KvDiffOp,
+    /// Fixed-width primary key bytes.
+    pub key: Vec<u8>,
+    /// Recovered inline remote value bytes (empty for `Delete`, `*_Oversize`, and `MultisetDelta`).
+    pub value: Vec<u8>,
+    /// Exact remote value byte length (valid even for `InsertOversize` and `MutateOversize`).
+    pub value_bytes: u32,
+    /// Signed multiplicity delta (`mu_A(k) - mu_B(k)`).
+    pub delta_multiplicity: i32,
+    /// Local ingested record index (`u32::MAX` if absent locally).
+    pub local_index: u32,
+    /// Verified 128-bit digest of remote value `v_A` (`[0; 16]` on `Delete` / `MultisetDelta`).
+    pub remote_digest128: [u8; 16],
+}
+
+/// RAII arena-backed Key-Value & Multiset encoder (`ocelot_kv_encoder_t`).
+pub struct KvEncoder {
+    handle: NonNull<sys::ocelot_kv_encoder_t>,
+    _arena: AlignedBuf,
+    cfg: KvConfig,
+    plan: KvPlan,
+}
+
+unsafe impl Send for KvEncoder {}
+
+impl KvEncoder {
+    /// Allocates a 64-byte-aligned workspace and initializes a [`KvEncoder`].
+    pub fn new(cfg: &KvConfig) -> Result<Self> {
+        let plan = cfg.plan(1)?;
+        let mut arena = AlignedBuf::new_zeroed(plan.encoder_arena_bytes())?;
+        let mut raw_ptr: *mut sys::ocelot_kv_encoder_t = core::ptr::null_mut();
+        cfg.with_raw(|raw_cfg| {
+            check(unsafe {
+                sys::ocelot_kv_encoder_init(
+                    raw_cfg,
+                    arena.as_mut_void(),
+                    arena.capacity(),
+                    core::ptr::null(),
+                    &mut raw_ptr,
+                )
+            })
+        })?;
+        let handle = NonNull::new(raw_ptr).ok_or(Error::from_raw(sys::OCELOT_INVALID_INPUT))?;
+        Ok(Self {
+            handle,
+            _arena: arena,
+            cfg: *cfg,
+            plan,
+        })
+    }
+
+    /// Precomputed [`KvPlan`] for this encoder.
+    pub const fn plan(&self) -> &KvPlan {
+        &self.plan
+    }
+
+    /// Ingests a batch of key-value or multiset records.
+    pub fn ingest_batch(&mut self, batch: &KvBatch<'_>) -> Result<()> {
+        let raw = batch.validate_and_to_raw(
+            self.plan.resolved_key_bytes(),
+            self.plan.resolved_value_slot_bytes(),
+            self.cfg.value_kind,
+        )?;
+        check(unsafe { sys::ocelot_kv_encoder_ingest_batch(self.handle.as_ptr(), &raw) })
+    }
+
+    /// Inserts, mutates, or deletes (`multiplicity == 0` in `Map`) a single record.
+    pub fn upsert(&mut self, key: &[u8], value: Option<&[u8]>, multiplicity: i32) -> Result<()> {
+        if key.len() != self.plan.resolved_key_bytes() {
+            return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
+        }
+        let (v_ptr, v_len) = match value {
+            Some(v) => {
+                let len_u32 = u32::try_from(v.len()).map_err(|_| Error::from_raw(sys::OCELOT_INVALID_SIZE))?;
+                let ptr = if v.is_empty() {
+                    EMPTY_FRAME_SENTINEL.as_ptr().cast::<c_void>()
+                } else {
+                    v.as_ptr().cast::<c_void>()
+                };
+                (ptr, len_u32)
+            }
+            None => (core::ptr::null(), 0u32),
+        };
+        check(unsafe {
+            sys::ocelot_kv_encoder_upsert(
+                self.handle.as_ptr(),
+                key.as_ptr().cast::<c_void>(),
+                v_ptr,
+                v_len,
+                multiplicity,
+            )
+        })
+    }
+
+    /// Emits `cell_count` coded cells starting at `cell_start` into a freshly allocated `Vec<u8>`.
+    pub fn emit_cells(&mut self, cell_start: u32, cell_count: u32) -> Result<Vec<u8>> {
+        let use_pin = (self.cfg.flags & sys::OCELOT_KV_FLAG_PINSKETCH_D32) != 0;
+        let cap = self.plan.frame_bytes(use_pin, cell_start, cell_count)?;
+        let mut out = vec![0u8; cap];
+        let mut written = 0usize;
+        check(unsafe {
+            sys::ocelot_kv_encoder_emit_cells(
+                self.handle.as_ptr(),
+                cell_start,
+                cell_count,
+                out.as_mut_ptr().cast::<c_void>(),
+                out.len(),
+                &mut written,
+            )
+        })?;
+        out.truncate(written);
+        Ok(out)
+    }
+
+    /// Resets the encoder (optionally retaining ingested records under a new `session_id`).
+    pub fn reset(&mut self, next_cfg: Option<&KvConfig>, keep_records: bool) -> Result<()> {
+        match next_cfg {
+            Some(nc) => {
+                let next_plan = nc.plan(1)?;
+                nc.with_raw(|raw_cfg| {
+                    check(unsafe {
+                        sys::ocelot_kv_encoder_reset(
+                            self.handle.as_ptr(),
+                            raw_cfg,
+                            core::ptr::null(),
+                            u32::from(keep_records),
+                        )
+                    })
+                })?;
+                self.cfg = *nc;
+                self.plan = next_plan;
+            }
+            None => {
+                check(unsafe {
+                    sys::ocelot_kv_encoder_reset(
+                        self.handle.as_ptr(),
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        u32::from(keep_records),
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// RAII arena-backed Key-Value & Multiset decoder (`ocelot_kv_decoder_t`).
+pub struct KvDecoder {
+    handle: NonNull<sys::ocelot_kv_decoder_t>,
+    _arena: AlignedBuf,
+    cfg: KvConfig,
+    plan: KvPlan,
+}
+
+unsafe impl Send for KvDecoder {}
+
+impl KvDecoder {
+    /// Allocates a 64-byte-aligned workspace and initializes a [`KvDecoder`].
+    pub fn new(cfg: &KvConfig) -> Result<Self> {
+        let plan = cfg.plan(1)?;
+        let mut arena = AlignedBuf::new_zeroed(plan.decoder_arena_bytes())?;
+        let mut raw_ptr: *mut sys::ocelot_kv_decoder_t = core::ptr::null_mut();
+        cfg.with_raw(|raw_cfg| {
+            check(unsafe {
+                sys::ocelot_kv_decoder_init(
+                    raw_cfg,
+                    arena.as_mut_void(),
+                    arena.capacity(),
+                    core::ptr::null(),
+                    &mut raw_ptr,
+                )
+            })
+        })?;
+        let handle = NonNull::new(raw_ptr).ok_or(Error::from_raw(sys::OCELOT_INVALID_INPUT))?;
+        Ok(Self {
+            handle,
+            _arena: arena,
+            cfg: *cfg,
+            plan,
+        })
+    }
+
+    /// Precomputed [`KvPlan`] for this decoder.
+    pub const fn plan(&self) -> &KvPlan {
+        &self.plan
+    }
+
+    /// Ingests local key-value or multiset records.
+    pub fn ingest_local_batch(&mut self, batch: &KvBatch<'_>) -> Result<()> {
+        let raw = batch.validate_and_to_raw(
+            self.plan.resolved_key_bytes(),
+            self.plan.resolved_value_slot_bytes(),
+            self.cfg.value_kind,
+        )?;
+        check(unsafe { sys::ocelot_kv_decoder_ingest_local_batch(self.handle.as_ptr(), &raw) })
+    }
+
+    /// Ingests a received `OCKV` / `OCKC` coded wire frame.
+    pub fn ingest_frame(&mut self, frame: &[u8]) -> Result<()> {
+        let ptr = if frame.is_empty() {
+            EMPTY_FRAME_SENTINEL.as_ptr().cast::<c_void>()
+        } else {
+            frame.as_ptr().cast::<c_void>()
+        };
+        check(unsafe { sys::ocelot_kv_decoder_ingest_frame(self.handle.as_ptr(), ptr, frame.len()) })
+    }
+
+    /// Runs up to `work_budget` peeling steps and returns incremental [`Progress`].
+    pub fn poll(&mut self, work_budget: u32) -> Result<Progress> {
+        let mut raw = sys::ocelot_progress_t {
+            kind: sys::OCELOT_PROGRESS_NEED_INPUT,
+            remote_count: 0,
+            local_count: 0,
+        };
+        check(unsafe { sys::ocelot_kv_decoder_poll(self.handle.as_ptr(), work_budget, &mut raw) })?;
+        Ok(Progress::from_raw(raw))
+    }
+
+    /// Returns verified sorted [`KvDiffEntry`] items after `poll` reaches [`Progress::Verified`].
+    pub fn entries(&self) -> Result<Vec<KvDiffEntry>> {
+        let mut view = sys::ocelot_kv_diff_view_t {
+            entries: core::ptr::null(),
+            count: 0,
+            key_arena: core::ptr::null(),
+            key_stride: 0,
+            value_arena: core::ptr::null(),
+            value_arena_bytes: 0,
+        };
+        check(unsafe { sys::ocelot_kv_decoder_diff_view(self.handle.as_ptr(), &mut view) })?;
+        if view.count == 0 {
+            return Ok(Vec::new());
+        }
+        let raw_entries = unsafe { core::slice::from_raw_parts(view.entries, view.count) };
+        let mut out = Vec::with_capacity(view.count);
+        for e in raw_entries {
+            let op = KvDiffOp::from_u8(e.op);
+            let k_slice = unsafe {
+                core::slice::from_raw_parts(view.key_arena.add(e.key_offset as usize), view.key_stride)
+            };
+            let has_inline = matches!(op, KvDiffOp::Insert | KvDiffOp::Mutate)
+                && e.value_bytes > 0
+                && !view.value_arena.is_null();
+            let v_vec = if has_inline {
+                unsafe {
+                    core::slice::from_raw_parts(
+                        view.value_arena.add(e.value_offset as usize),
+                        e.value_bytes as usize,
+                    )
+                }
+                .to_vec()
+            } else {
+                Vec::new()
+            };
+            out.push(KvDiffEntry {
+                op,
+                key: k_slice.to_vec(),
+                value: v_vec,
+                value_bytes: e.value_bytes,
+                delta_multiplicity: e.delta_multiplicity,
+                local_index: e.local_index,
+                remote_digest128: e.remote_digest128,
+            });
+        }
+        Ok(out)
+    }
+}
+
+// =========================================================================
+// 5. Safe 4/8/16 KiB SQLite & B-Tree Page Delta-Sync Wrappers
+// =========================================================================
+
+/// Page synchronization protocol mode (`1.0 RTT` patch vs `0.5 RTT` one-way push).
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PageMode {
+    /// `1.0 RTT` replica `tag12` sketch -> primary sparse sub-blocks + `0x11D` Cauchy rescue.
+    #[default]
+    Patch1Rtt = sys::OCELOT_PAGE_MODE_PATCH_1RTT,
+    /// `0.5 RTT` primary inline `2t`-row `GF(256)` (`0x11D`) sub-page syndromes.
+    Oneway0Rtt = sys::OCELOT_PAGE_MODE_ONEWAY_0RTT,
+}
+
+/// Action reported per changed page by [`PageSync::apply`].
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PageActionOp {
+    /// Page reconstructed and verified against 128-bit target digest.
+    Healed = sys::OCELOT_PAGE_OP_HEALED,
+    /// Page present on replica B and absent on primary A.
+    Delete = sys::OCELOT_PAGE_OP_DELETE,
+    /// Heavy split (`> t` dirty sub-blocks in `0.5 RTT`) peeled with zero cascade stall.
+    NeedsFullFetch = sys::OCELOT_PAGE_OP_NEEDS_FULL_FETCH,
+}
+
+impl PageActionOp {
+    fn from_u8(v: u8) -> Self {
+        match v as i32 {
+            sys::OCELOT_PAGE_OP_DELETE => Self::Delete,
+            sys::OCELOT_PAGE_OP_NEEDS_FULL_FETCH => Self::NeedsFullFetch,
+            _ => Self::Healed,
+        }
+    }
+}
+
+/// Configuration for [`PageSync`] (`4,096`, `8,192`, or `16,384 B` pages).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageConfig {
+    /// Page byte size (`4096`, `8192`, or `16384`; `0` defaults to `4096`).
+    pub page_bytes: u16,
+    /// `1.0 RTT` patch or `0.5 RTT` one-way mode.
+    pub mode: PageMode,
+    /// Sub-page correction budget `t` (`{1, 2}` in `Patch1Rtt`, `{1, 2, 4, 8}` in `Oneway0Rtt`).
+    pub subpage_correct_t: u8,
+    /// Coded-cell skip schedule.
+    pub schedule: Schedule,
+    /// Keyed PRF family.
+    pub prf: Prf,
+    /// Runtime ISA selector.
+    pub isa: Isa,
+    /// Raw `OCELOT_PAGE_FLAG_*` bitmask.
+    pub flags: u8,
+    /// Provisioned local/primary page index capacity (`0` = `max_dirty_pages`).
+    pub max_pages: u32,
+    /// Provisioned changed-page ceiling in `[1, 262_144]`.
+    pub max_dirty_pages: u32,
+    /// Coded-cell bound (`0` = auto-sized from `max_dirty_pages`).
+    pub max_cells: u32,
+    /// Mandatory non-zero 128-bit session identifier.
+    pub session_id: [u8; 16],
+    /// Optional 32-byte authenticated channel exporter secret.
+    pub exporter: Option<[u8; 32]>,
+}
+
+impl PageConfig {
+    /// Creates an authenticated [`PageConfig`].
+    pub fn new(
+        page_bytes: u16,
+        mode: PageMode,
+        subpage_correct_t: u8,
+        max_pages: u32,
+        max_dirty_pages: u32,
+        session_id: [u8; 16],
+        exporter: [u8; 32],
+    ) -> Self {
+        Self {
+            page_bytes,
+            mode,
+            subpage_correct_t,
+            schedule: Schedule::Auto,
+            prf: Prf::Aes128Mmo,
+            isa: Isa::Auto,
+            flags: sys::OCELOT_PAGE_FLAG_NONE,
+            max_pages,
+            max_dirty_pages,
+            max_cells: 0,
+            session_id,
+            exporter: Some(exporter),
+        }
+    }
+
+    fn with_raw<T>(&self, f: impl FnOnce(&sys::ocelot_page_config_t) -> T) -> T {
+        let exp_ptr = self
+            .exporter
+            .as_ref()
+            .map_or(core::ptr::null(), |b| b.as_ptr());
+        let raw = sys::ocelot_page_config_t {
+            page_bytes: self.page_bytes,
+            mode: self.mode as u8,
+            subpage_correct_t: self.subpage_correct_t,
+            schedule: self.schedule as u8,
+            prf: self.prf as u8,
+            isa: self.isa as u8,
+            flags: self.flags,
+            max_pages: self.max_pages,
+            max_dirty_pages: self.max_dirty_pages,
+            max_cells: self.max_cells,
+            session_id: self.session_id,
+            reserved_u32: 0,
+            exporter_32: exp_ptr,
+        };
+        f(&raw)
+    }
+
+    /// Computes workspace sizes and resolved sub-page geometry for `max_threads`.
+    pub fn plan(&self, max_threads: u32) -> Result<PagePlan> {
+        let mut raw = sys::ocelot_page_plan_t {
+            alignment: 0,
+            workspace_bytes: 0,
+            mt_worker_scratch_bytes: 0,
+            sketch_cell_bytes: 0,
+            anchor_sketch_bytes: 0,
+            max_patch_bytes: 0,
+            resolved_page_bytes: 0,
+            resolved_subblock_bytes: 0,
+            resolved_correct_t: 0,
+            resolved_max_cells: 0,
+            active_isa: 0,
+        };
+        self.with_raw(|cfg| check(unsafe { sys::ocelot_page_plan(cfg, max_threads, &mut raw) }))?;
+        Ok(PagePlan { raw })
+    }
+}
+
+/// Precomputed workspace and wire geometry for [`PageConfig`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagePlan {
+    raw: sys::ocelot_page_plan_t,
+}
+
+impl PagePlan {
+    /// Required workspace byte size for [`PageSync`].
+    pub const fn workspace_bytes(&self) -> usize {
+        self.raw.workspace_bytes
+    }
+
+    /// Wire byte width of one coded page-sketch cell.
+    pub const fn sketch_cell_bytes(&self) -> usize {
+        self.raw.sketch_cell_bytes
+    }
+
+    /// Upper bound on serialized `OCPD` patch bytes.
+    pub const fn max_patch_bytes(&self) -> usize {
+        self.raw.max_patch_bytes
+    }
+
+    /// Resolved page byte size (`4096`, `8192`, or `16384`).
+    pub const fn resolved_page_bytes(&self) -> usize {
+        self.raw.resolved_page_bytes as usize
+    }
+
+    /// Resolved maximum coded cells.
+    pub const fn resolved_max_cells(&self) -> u32 {
+        self.raw.resolved_max_cells
+    }
+}
+
+/// Verified per-page action produced by [`PageSync::apply`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageAction {
+    /// Logical 32-bit page number.
+    pub page_no: u32,
+    /// Action kind (`Healed`, `Delete`, or `NeedsFullFetch`).
+    pub op: PageActionOp,
+    /// Number of changed sub-blocks (`0..=64`).
+    pub dirty_subblocks: u8,
+    /// Non-zero when `0x11D` Cauchy rescue healed a 12-bit sub-block tag collision.
+    pub collision_healed: u8,
+    /// Reconstructed verified page image (`Some(Vec<u8>)` when `op == PageActionOp::Healed`).
+    pub healed_page: Option<Vec<u8>>,
+    /// Verified 128-bit target primary page digest (`[0; 16]` on `Delete`).
+    pub target_digest128: [u8; 16],
+}
+
+/// Summary result returned by [`PageSync::apply`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageResult {
+    /// Sorted per-page actions.
+    pub actions: Vec<PageAction>,
+    /// Number of healed pages.
+    pub healed_count: usize,
+    /// Number of deleted pages.
+    pub deleted_count: usize,
+    /// Subset of actions requiring out-of-band full-page fetch (`0.5 RTT` heavy splits `> t`).
+    pub needs_full_fetch: Vec<PageAction>,
+}
+
+struct ContiguousPageTable<'a> {
+    page_nos: &'a [u32],
+    pages: &'a [u8],
+    stride: usize,
+    page_bytes: usize,
+}
+
+unsafe extern "C" fn rust_page_table_lookup(
+    raw_ctx: *mut c_void,
+    page_no: u32,
+    page_ptr_out: *mut *const c_void,
+) -> sys::ocelot_status_t {
+    if raw_ctx.is_null() || page_ptr_out.is_null() {
+        return sys::OCELOT_INVALID_INPUT;
+    }
+    let tbl = unsafe { &*(raw_ctx as *const ContiguousPageTable<'_>) };
+    for (idx, &pno) in tbl.page_nos.iter().enumerate() {
+        if pno == page_no {
+            let Some(off) = idx.checked_mul(tbl.stride) else {
+                return sys::OCELOT_INVALID_SIZE;
+            };
+            let Some(end) = off.checked_add(tbl.page_bytes) else {
+                return sys::OCELOT_INVALID_SIZE;
+            };
+            if end > tbl.pages.len() {
+                return sys::OCELOT_INVALID_SIZE;
+            }
+            unsafe {
+                *page_ptr_out = tbl.pages.as_ptr().add(off).cast::<c_void>();
+            }
+            return sys::OCELOT_OK;
+        }
+    }
+    unsafe {
+        *page_ptr_out = core::ptr::null();
+    }
+    sys::OCELOT_MISSING_KEY
+}
+
+/// RAII arena-backed SQLite & B-Tree Page Delta-Sync engine (`ocelot_page_sync_t`).
+pub struct PageSync {
+    handle: NonNull<sys::ocelot_page_sync_t>,
+    _arena: AlignedBuf,
+    plan: PagePlan,
+}
+
+unsafe impl Send for PageSync {}
+
+impl PageSync {
+    /// Allocates a 64-byte-aligned workspace and initializes a [`PageSync`] instance.
+    pub fn new(cfg: &PageConfig) -> Result<Self> {
+        let plan = cfg.plan(1)?;
+        let mut arena = AlignedBuf::new_zeroed(plan.workspace_bytes())?;
+        let mut raw_ptr: *mut sys::ocelot_page_sync_t = core::ptr::null_mut();
+        cfg.with_raw(|raw_cfg| {
+            check(unsafe {
+                sys::ocelot_page_sync_init(
+                    raw_cfg,
+                    arena.as_mut_void(),
+                    arena.capacity(),
+                    core::ptr::null(),
+                    &mut raw_ptr,
+                )
+            })
+        })?;
+        let handle = NonNull::new(raw_ptr).ok_or(Error::from_raw(sys::OCELOT_INVALID_INPUT))?;
+        Ok(Self {
+            handle,
+            _arena: arena,
+            plan,
+        })
+    }
+
+    /// Precomputed [`PagePlan`] for this handle.
+    pub const fn plan(&self) -> &PagePlan {
+        &self.plan
+    }
+
+    /// Ingests contiguous pages (`page_nos.len()` pages with byte stride `page_stride`, `0` = `page_bytes`).
+    pub fn ingest_contiguous_pages(
+        &mut self,
+        page_nos: &[u32],
+        pages: &[u8],
+        page_stride: usize,
+    ) -> Result<()> {
+        if page_nos.is_empty() {
+            return Ok(());
+        }
+        let pb = self.plan.resolved_page_bytes();
+        let stride = if page_stride == 0 { pb } else { page_stride };
+        if stride < pb {
+            return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
+        }
+        let needed = (page_nos.len() - 1)
+            .checked_mul(stride)
+            .and_then(|x| x.checked_add(pb))
+            .ok_or(Error::from_raw(sys::OCELOT_INVALID_SIZE))?;
+        if pages.len() < needed {
+            return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
+        }
+        check(unsafe {
+            sys::ocelot_page_sync_ingest_pages(
+                self.handle.as_ptr(),
+                page_nos.as_ptr(),
+                pages.as_ptr().cast::<c_void>(),
+                stride,
+                None,
+                core::ptr::null_mut(),
+                page_nos.len(),
+            )
+        })
+    }
+
+    /// Emits `cell_count` coded page-sketch cells starting at `cell_start`.
+    pub fn emit_sketch(&mut self, cell_start: u32, cell_count: u32) -> Result<Vec<u8>> {
+        let hdr = if cell_start == 0 { 48usize } else { 20usize };
+        let cap = hdr
+            .checked_add((cell_count as usize).saturating_mul(self.plan.sketch_cell_bytes()))
+            .ok_or(Error::from_raw(sys::OCELOT_INVALID_SIZE))?;
+        let mut out = vec![0u8; cap];
+        let mut written = 0usize;
+        check(unsafe {
+            sys::ocelot_page_sync_emit_sketch(
+                self.handle.as_ptr(),
+                cell_start,
+                cell_count,
+                out.as_mut_ptr().cast::<c_void>(),
+                out.len(),
+                &mut written,
+            )
+        })?;
+        out.truncate(written);
+        Ok(out)
+    }
+
+    /// Builds a compact `1.0 RTT` `OCPD` delta patch on the primary from replica `OCPG` sketch frames.
+    pub fn build_patch(
+        &mut self,
+        sketch_frames: &[&[u8]],
+        primary_page_nos: &[u32],
+        primary_pages: &[u8],
+    ) -> Result<Vec<u8>> {
+        let pb = self.plan.resolved_page_bytes();
+        let mut concat = Vec::new();
+        let mut lens = Vec::with_capacity(sketch_frames.len());
+        for f in sketch_frames {
+            concat.extend_from_slice(f);
+            lens.push(f.len());
+        }
+        let mut tbl = ContiguousPageTable {
+            page_nos: primary_page_nos,
+            pages: primary_pages,
+            stride: pb,
+            page_bytes: pb,
+        };
+        let mut out = vec![0u8; self.plan.max_patch_bytes()];
+        let mut written = 0usize;
+        check(unsafe {
+            sys::ocelot_page_sync_build_patch(
+                self.handle.as_ptr(),
+                if concat.is_empty() {
+                    core::ptr::null()
+                } else {
+                    concat.as_ptr().cast::<c_void>()
+                },
+                if lens.is_empty() {
+                    core::ptr::null()
+                } else {
+                    lens.as_ptr()
+                },
+                lens.len(),
+                Some(rust_page_table_lookup),
+                (&mut tbl as *mut ContiguousPageTable<'_>).cast::<c_void>(),
+                out.as_mut_ptr().cast::<c_void>(),
+                out.len(),
+                &mut written,
+            )
+        })?;
+        out.truncate(written);
+        Ok(out)
+    }
+
+    /// Applies an `OCPD` (`1.0 RTT`) patch or `OCPG` (`0.5 RTT`) one-way sketch on the replica.
+    pub fn apply(
+        &mut self,
+        wire_data: &[u8],
+        replica_page_nos: &[u32],
+        replica_pages: &[u8],
+    ) -> Result<PageResult> {
+        let pb = self.plan.resolved_page_bytes();
+        let mut tbl = ContiguousPageTable {
+            page_nos: replica_page_nos,
+            pages: replica_pages,
+            stride: pb,
+            page_bytes: pb,
+        };
+        let mut res = sys::ocelot_page_result_t {
+            actions: core::ptr::null(),
+            action_count: 0,
+            healed_pages: core::ptr::null(),
+            healed_count: 0,
+            deleted_count: 0,
+            needs_full_fetch: core::ptr::null(),
+            needs_full_fetch_count: 0,
+        };
+        check(unsafe {
+            sys::ocelot_page_sync_apply(
+                self.handle.as_ptr(),
+                if wire_data.is_empty() {
+                    EMPTY_FRAME_SENTINEL.as_ptr().cast::<c_void>()
+                } else {
+                    wire_data.as_ptr().cast::<c_void>()
+                },
+                wire_data.len(),
+                Some(rust_page_table_lookup),
+                (&mut tbl as *mut ContiguousPageTable<'_>).cast::<c_void>(),
+                &mut res,
+            )
+        })?;
+
+        let decode_slice = |ptr: *const sys::ocelot_page_action_t, cnt: usize| -> Vec<PageAction> {
+            if cnt == 0 || ptr.is_null() {
+                return Vec::new();
+            }
+            let raw = unsafe { core::slice::from_raw_parts(ptr, cnt) };
+            let mut v = Vec::with_capacity(cnt);
+            for a in raw {
+                let op = PageActionOp::from_u8(a.op);
+                let healed = if op == PageActionOp::Healed
+                    && a.healed_offset != u32::MAX
+                    && !res.healed_pages.is_null()
+                {
+                    Some(
+                        unsafe {
+                            core::slice::from_raw_parts(
+                                res.healed_pages.add(a.healed_offset as usize),
+                                pb,
+                            )
+                        }
+                        .to_vec(),
+                    )
+                } else {
+                    None
+                };
+                v.push(PageAction {
+                    page_no: a.page_no,
+                    op,
+                    dirty_subblocks: a.dirty_subblocks,
+                    collision_healed: a.collision_healed,
+                    healed_page: healed,
+                    target_digest128: a.target_digest128,
+                });
+            }
+            v
+        };
+
+        Ok(PageResult {
+            actions: decode_slice(res.actions, res.action_count),
+            healed_count: res.healed_count,
+            deleted_count: res.deleted_count,
+            needs_full_fetch: decode_slice(res.needs_full_fetch, res.needs_full_fetch_count),
         })
     }
 }

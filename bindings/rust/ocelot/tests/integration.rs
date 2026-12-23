@@ -685,3 +685,209 @@ fn concurrent_shared_threadpool_dispatch_safety() {
         h.join().unwrap();
     }
 }
+
+
+#[test]
+fn test_kv_map_varlen_and_multiset_v2() {
+    use ocelot::{KvBatch, KvConfig, KvDecoder, KvDiffOp, KvEncoder, KvMode, KvValueKind, Progress};
+
+    let sid = [0x42u8; 16];
+    let exp = [0x99u8; 32];
+    let cfg = KvConfig::new(16, KvMode::Map, KvValueKind::Varlen, 64, 128, 32, sid, exp);
+    let mut enc = KvEncoder::new(&cfg).expect("kv enc");
+    let mut dec = KvDecoder::new(&cfg).expect("kv dec");
+
+    let k_shared = [0x01u8; 16];
+    let v_shared = b"unchanged-inline-val".as_slice();
+    let k_ins = [0x02u8; 16];
+    let v_ins = b"brand-new-inline-val".as_slice();
+    let k_del = [0x03u8; 16];
+    let v_del = b"deleted-local-val".as_slice();
+    let k_mut = [0x04u8; 16];
+    let v_mut_a = b"mutated-remote-A-value".as_slice();
+    let v_mut_b = b"mutated-local-B-value".as_slice();
+    let k_big = [0x05u8; 16];
+    let v_big = vec![0xABu8; 160]; // > 64 B -> InsertOversize!
+
+    let mut rem_keys = Vec::new();
+    let mut rem_vals = Vec::new();
+    let mut rem_offs = Vec::new();
+    let mut rem_lens = Vec::new();
+    for (k, v) in [
+        (&k_shared[..], v_shared),
+        (&k_ins[..], v_ins),
+        (&k_mut[..], v_mut_a),
+        (&k_big[..], v_big.as_slice()),
+    ] {
+        rem_keys.extend_from_slice(k);
+        rem_offs.push(rem_vals.len() as u32);
+        rem_lens.push(v.len() as u32);
+        rem_vals.extend_from_slice(v);
+    }
+    enc.ingest_batch(&KvBatch {
+        keys: &rem_keys,
+        values: Some(&rem_vals),
+        value_offsets: Some(&rem_offs),
+        value_lengths: Some(&rem_lens),
+        multiplicities: None,
+        count: 4,
+        value_stride: 0,
+    })
+    .expect("kv rem ingest");
+
+    let mut loc_keys = Vec::new();
+    let mut loc_vals = Vec::new();
+    let mut loc_offs = Vec::new();
+    let mut loc_lens = Vec::new();
+    for (k, v) in [
+        (&k_shared[..], v_shared),
+        (&k_del[..], v_del),
+        (&k_mut[..], v_mut_b),
+    ] {
+        loc_keys.extend_from_slice(k);
+        loc_offs.push(loc_vals.len() as u32);
+        loc_lens.push(v.len() as u32);
+        loc_vals.extend_from_slice(v);
+    }
+    dec.ingest_local_batch(&KvBatch {
+        keys: &loc_keys,
+        values: Some(&loc_vals),
+        value_offsets: Some(&loc_offs),
+        value_lengths: Some(&loc_lens),
+        multiplicities: None,
+        count: 3,
+        value_stride: 0,
+    })
+    .expect("kv loc ingest");
+
+    let frame = enc.emit_cells(0, enc.plan().resolved_max_cells()).expect("kv emit");
+    dec.ingest_frame(&frame).expect("kv ingest frame");
+    assert!(dec.poll(u32::MAX).expect("kv poll").is_verified());
+
+    let entries = dec.entries().expect("kv entries");
+    assert_eq!(entries.len(), 4);
+    assert!(entries.iter().any(|e| e.key == k_ins && e.op == KvDiffOp::Insert && e.value == v_ins));
+    assert!(entries.iter().any(|e| e.key == k_del && e.op == KvDiffOp::Delete));
+    assert!(entries.iter().any(|e| e.key == k_mut && e.op == KvDiffOp::Mutate && e.value == v_mut_a));
+    assert!(entries.iter().any(|e| e.key == k_big && e.op == KvDiffOp::InsertOversize && e.value_bytes == 160));
+
+    // Multiset F_{2^61-1} signed multiplicities
+    let ms_cfg = KvConfig::new(8, KvMode::Multiset, KvValueKind::Fixed, 0, 64, 16, sid, exp);
+    let mut ms_enc = KvEncoder::new(&ms_cfg).expect("ms enc");
+    let mut ms_dec = KvDecoder::new(&ms_cfg).expect("ms dec");
+    ms_enc.upsert(&100u64.to_le_bytes(), None, 310).expect("ms upsert A");
+    ms_dec
+        .ingest_local_batch(&KvBatch {
+            keys: &100u64.to_le_bytes(),
+            values: None,
+            value_offsets: None,
+            value_lengths: None,
+            multiplicities: Some(&[10]),
+            count: 1,
+            value_stride: 0,
+        })
+        .expect("ms loc");
+    let ms_frame = ms_enc.emit_cells(0, ms_enc.plan().resolved_max_cells()).expect("ms emit");
+    ms_dec.ingest_frame(&ms_frame).expect("ms ingest");
+    assert!(matches!(ms_dec.poll(u32::MAX).expect("ms poll"), Progress::Verified { .. }));
+    let ms_entries = ms_dec.entries().expect("ms entries");
+    assert_eq!(ms_entries.len(), 1);
+    assert_eq!(ms_entries[0].op, KvDiffOp::MultisetDelta);
+    assert_eq!(ms_entries[0].delta_multiplicity, 300);
+}
+
+#[test]
+fn test_page_sync_patch_1rtt_and_oneway_0rtt_v2() {
+    use ocelot::{PageActionOp, PageConfig, PageMode, PageSync};
+
+    let sid = [0x77u8; 16];
+    let exp = [0x33u8; 32];
+    let pnos = [10u32, 20u32, 30u32];
+    let mut rep_pages = vec![0x11u8; 3 * 4096];
+    for (i, b) in rep_pages.iter_mut().enumerate() {
+        *b = ((i * 37 + 13) & 0xFF) as u8;
+    }
+    let mut prim_pages = rep_pages.clone();
+    // Mutate 2 sub-blocks of page 20 (index 1)
+    for b in &mut prim_pages[4096 + 3 * 64..4096 + 5 * 64] {
+        *b ^= 0xA5;
+    }
+
+    // 1.0-RTT PATCH_1RTT
+    let cfg1 = PageConfig::new(4096, PageMode::Patch1Rtt, 1, 16, 8, sid, exp);
+    let mut prim1 = PageSync::new(&cfg1).expect("prim1");
+    let mut rep1 = PageSync::new(&cfg1).expect("rep1");
+    prim1.ingest_contiguous_pages(&pnos, &prim_pages, 4096).expect("ing p1");
+    rep1.ingest_contiguous_pages(&pnos, &rep_pages, 4096).expect("ing r1");
+    let sk1 = rep1.emit_sketch(0, rep1.plan().resolved_max_cells()).expect("sk1");
+    let patch = prim1.build_patch(&[sk1.as_slice()], &pnos, &prim_pages).expect("patch");
+    let res1 = rep1.apply(&patch, &pnos, &rep_pages).expect("apply1");
+    assert_eq!(res1.healed_count, 1);
+    assert_eq!(res1.actions[0].page_no, 20);
+    assert_eq!(res1.actions[0].op, PageActionOp::Healed);
+    assert_eq!(res1.actions[0].healed_page.as_deref(), Some(&prim_pages[4096..8192]));
+
+    // 0.5-RTT ONEWAY_0RTT
+    let cfg0 = PageConfig::new(4096, PageMode::Oneway0Rtt, 4, 16, 8, sid, exp);
+    let mut prim0 = PageSync::new(&cfg0).expect("prim0");
+    let mut rep0 = PageSync::new(&cfg0).expect("rep0");
+    prim0.ingest_contiguous_pages(&pnos, &prim_pages, 4096).expect("ing p0");
+    rep0.ingest_contiguous_pages(&pnos, &rep_pages, 4096).expect("ing r0");
+    let sk0 = prim0.emit_sketch(0, prim0.plan().resolved_max_cells()).expect("sk0");
+    let res0 = rep0.apply(&sk0, &pnos, &rep_pages).expect("apply0");
+    assert_eq!(res0.healed_count, 1);
+    assert_eq!(res0.actions[0].healed_page.as_deref(), Some(&prim_pages[4096..8192]));
+}
+
+#[test]
+fn test_c_header_rust_enum_status_and_78_exports_parity() {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::PathBuf;
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo = manifest.join("../../..");
+    let hdr = fs::read_to_string(repo.join("include/ocelot.h")).expect("read ocelot.h");
+    let sys_rs = fs::read_to_string(manifest.join("../ocelot-sys/src/lib.rs")).expect("read ocelot-sys");
+
+    // Extract all OCELOT_API function names from include/ocelot.h
+    let mut c_apis = BTreeSet::new();
+    for chunk in hdr.split("OCELOT_API ") {
+        if let Some(paren) = chunk.find('(') {
+            let head = &chunk[..paren];
+            if let Some(tok) = head.split_whitespace().last() {
+                let sym = tok.trim_start_matches('*');
+                if sym.starts_with("ocelot_") {
+                    c_apis.insert(sym.to_string());
+                }
+            }
+        }
+    }
+    assert_eq!(c_apis.len(), 78, "Expected 78 OCELOT_API exports in include/ocelot.h");
+
+    // Extract all `pub fn ocelot_*` declarations in ocelot-sys/src/lib.rs
+    let mut rs_apis = BTreeSet::new();
+    for line in sys_rs.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("pub fn ") {
+            if let Some(paren) = rest.find('(') {
+                let sym = rest[..paren].trim();
+                if sym.starts_with("ocelot_") {
+                    rs_apis.insert(sym.to_string());
+                }
+            }
+        }
+    }
+    assert_eq!(c_apis, rs_apis, "ocelot-sys extern fn set must match include/ocelot.h 78 exports");
+
+    // Verify status & v2 enum numeric values against ocelot_sys
+    assert_eq!(ocelot::api_version(), 2);
+    assert_eq!(ocelot_sys::OCELOT_OK, 0);
+    assert_eq!(ocelot_sys::OCELOT_STALLED, 21);
+    assert_eq!(ocelot::KvMode::Map as i32, ocelot_sys::OCELOT_KV_MODE_MAP);
+    assert_eq!(ocelot::KvMode::Multiset as i32, ocelot_sys::OCELOT_KV_MODE_MULTISET);
+    assert_eq!(ocelot::KvDiffOp::MultisetDelta as i32, 5);
+    assert_eq!(ocelot::PageMode::Patch1Rtt as i32, 0);
+    assert_eq!(ocelot::PageMode::Oneway0Rtt as i32, 1);
+    assert_eq!(ocelot::PageActionOp::NeedsFullFetch as i32, 2);
+}

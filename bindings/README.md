@@ -1,10 +1,10 @@
 # Ocelot Language Bindings (`bindings/{rust,go,python,wasm}/`)
 
-Self-contained repository-local bindings for **`catid/ocelot` (`50/50` `OCELOT_1.0` C99 ABI exports across `ocelot_stream_*` and `ocelot_sync_*`, `15` kernel dispatch slots)** with **zero** Rust/Go/Python manifests in the repository root and strict per-TU baseline ISA isolation (`-fno-exceptions -fno-rtti -fno-lto -fstack-usage -Werror`, `-mno-outline-atomics` across all non-Apple ARM64 TUs, `-mno-mmx -mno-sse -mno-sse2 ...` on core/scalar TUs, and automatic per-TU SIMD compilation of `src/kernels/ocelot_kernels_*.cpp` and `src/kernels/ocelot_sync_ssse3.cpp`).
+Self-contained repository-local bindings for **`catid/ocelot` (`78/78` `OCELOT_2.0` C99 ABI exports across `ocelot_stream_*`, `ocelot_sync_*`, `ocelot_kv_*`, and `ocelot_page_*`, `19` kernel dispatch slots)** with **zero** Rust/Go/Python manifests in the repository root and strict per-TU baseline ISA isolation (`-fno-exceptions -fno-rtti -fno-lto -fstack-usage -Werror`, `-mno-outline-atomics` across all non-Apple ARM64 TUs, `-mno-mmx -mno-sse -mno-sse2 ...` on core/scalar TUs, and automatic per-TU SIMD compilation of `src/kernels/ocelot_kernels_*.cpp` and `src/kernels/ocelot_sync_ssse3.cpp`).
 
 ## Shared Binding Architecture & Zero-Allocation Contract
 
-All three bindings expose both engines with identical session validation, bit-for-bit wire compatibility (verified against the 28-vector 4-language `OCSY 1.0` KAT corpus in `tests/vectors/ocsy_4lang_kats.txt`), fail-closed multi-thread pool creation (`OCELOT_CAPACITY` if any requested worker fails to spawn), and zero-allocation steady-state hot paths:
+All four bindings (Rust, Go, Python, and WebAssembly) expose all four `OCELOT_2.0` engines (`Stream`, `Sync`, `Kv`, and `Page`) with identical session validation, bit-for-bit wire compatibility (verified against the 28-vector 4-language `OCSY 1.0` KAT corpus in `tests/vectors/ocsy_4lang_kats.txt`), fail-closed multi-thread pool creation (`OCELOT_CAPACITY` if any requested worker fails to spawn), and zero-allocation steady-state hot paths:
 
 1. **Interactive / Streaming Coded-Cell Engine (`StreamConfig`, `StreamEncoder`, `StreamDecoder`, `StreamPlan`):**
    - Orthogonal typed configuration (`key_bytes`, `count_width`, `schedule`, `prf`, `isa`, `flags`), 1-RTT `Packet-0` (`PinSketch` algebraic fastpath + rateless peeling cells), `20 B` continuation headers with 64-bit session tags, dynamic `add_key` / `remove_key` live deltas, unified `poll()` progress (`NeedInput` / `MoreWork` / `Verified`), borrowed `diff_view()` (Rust) / scoped `WithDiffView()` (Go) / lock-safe `bytes` `diff_view()` (Python) plus pre-allocated `extract_diff_into()`, and optional bound multi-threaded execution (`1..64` workers via `ocelot_exec_t`).
@@ -21,9 +21,9 @@ All three bindings expose both engines with identical session validation, bit-fo
 
 - **Repository-local layout vs standalone registry publication:** Inside this repository, all three bindings compile the sibling C++ sources directly without duplicating `src/` or `include/` in git:
   1. **Go (`bindings/go/`):** Uses `module github.com/catid/ocelot/bindings/go`. Prior to standalone Go module publication, vendor `include/`, `src/`, and `cmake/ocelot.map` inside the module directory (updating `#cgo CFLAGS: -I${SRCDIR}/../../include` in `ocelot.go` to `-I${SRCDIR}/include` alongside `build_native.sh` source paths), and ship or build `./native/libocelot.a` prior to `go build` / `go test` because `go get` does not execute `./build_native.sh` automatically.
-  2. **Rust (`bindings/rust/`):** In-repo `bindings/rust/ocelot-sys/build.rs` compiles directly from `CARGO_MANIFEST_DIR/../../..` (or links a prebuilt library via `OCELOT_LIB_DIR`). Prior to standalone `crates.io` publication, stage `include/` and `src/` into crate-local `bindings/rust/ocelot-sys/vendor/`, update `bindings/rust/ocelot-sys/build.rs` to check crate-local `./vendor` before falling back to `../../..`, and specify `version = "1.0.0"` alongside `path = "../ocelot-sys"` in `bindings/rust/ocelot/Cargo.toml`.
+  2. **Rust (`bindings/rust/`):** In-repo `bindings/rust/ocelot-sys/build.rs` compiles directly from `CARGO_MANIFEST_DIR/../../..` (or links a prebuilt library via `OCELOT_LIB_DIR`). Prior to standalone `crates.io` publication, stage `include/` and `src/` into crate-local `bindings/rust/ocelot-sys/vendor/`, update `bindings/rust/ocelot-sys/build.rs` to check crate-local `./vendor` before falling back to `../../..`, and specify `version = "2.0.0"` alongside `path = "../ocelot-sys"` in `bindings/rust/ocelot/Cargo.toml`.
   3. **Python (`bindings/python/`):** Direct in-repo wheel builds (`pip wheel bindings/python`) compile directly against sibling `REPO_ROOT`. For standalone source distributions (`python3 -m build --sdist`), `bindings/python/setup.py` provides `SdistWithNative`, which copies `include/`, `src/`, and `cmake/ocelot.map` into `bindings/python/_ocelot_native/` inside the tarball so downstream isolated wheel builds compile outside a repository checkout.
-- **CMake Integration:** C/C++ CMake projects use `find_package(ocelot 1.0 REQUIRED)` (or `1.0.0...<2.0.0`) under `SameMajorVersion`, linking `ocelot::ocelot` (static) or `ocelot::ocelot_shared` (`libocelot.so.1`, `SOVERSION 1`).
+- **CMake Integration:** C/C++ CMake projects use `find_package(ocelot 2.0 REQUIRED)` (or `2.0.0...<3.0.0`) under `SameMajorVersion`, linking `ocelot::ocelot` (static) or `ocelot::ocelot_shared` (`libocelot.so.2`, `SOVERSION 2`).
 
 ## Rust (`bindings/rust/`)
 
@@ -59,7 +59,7 @@ python3 -P bindings/python/demo.py
 
 ### WebAssembly SIMD128 (`bindings/wasm/`)
 
-Freestanding WebAssembly reactor build (`scripts/build_wasm.sh` -> `ocelot_simd128.wasm` + `ocelot_scalar.wasm`, exact `50/50` `OCELOT_1.0` C99 ABI exports + `malloc`/`free`/`memory`, `--stack-first` stack guard, single WebCrypto-compatible `wasi_snapshot_preview1.random_get` import) with a zero-copy ESM/TypeScript SDK (`bindings/wasm/ocelot.mjs`, `bindings/wasm/ocelot.d.ts`) covering both `ocelot_stream_*` and `ocelot_sync_*`:
+Freestanding WebAssembly reactor build (`scripts/build_wasm.sh` -> `ocelot_simd128.wasm` + `ocelot_scalar.wasm`, exact `78/78` `OCELOT_2.0` C99 ABI exports + `malloc`/`free`/`memory`, `--stack-first` stack guard, single WebCrypto-compatible `wasi_snapshot_preview1.random_get` import) with a zero-copy ESM/TypeScript SDK (`bindings/wasm/ocelot.mjs`, `bindings/wasm/ocelot.d.ts`) covering `ocelot_stream_*`, `ocelot_sync_*`, `ocelot_kv_*`, and `ocelot_page_*`:
 
 ```bash
 ./scripts/build_wasm.sh build_wasm

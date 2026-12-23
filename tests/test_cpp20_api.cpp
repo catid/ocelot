@@ -330,8 +330,172 @@ static void test_cpp20_wrapper_api() {
 #endif
 }
 
+
+struct Cpp20PageStore {
+    const uint8_t* pages{nullptr};
+    const uint32_t* nos{nullptr};
+    size_t count{0};
+    size_t pb{4096};
+};
+
+static ocelot_status_t cpp20_page_lookup(void* ctx, uint32_t pno, const void** out) noexcept {
+    const auto* st = static_cast<const Cpp20PageStore*>(ctx);
+    for (size_t i = 0u; i < st->count; ++i) {
+        if (st->nos[i] == pno) {
+            *out = st->pages + i * st->pb;
+            return OCELOT_OK;
+        }
+    }
+    *out = nullptr;
+    return OCELOT_MISSING_KEY;
+}
+
+static void test_cpp20_kv_and_page_api() {
+    uint8_t exporter[32]{};
+    for (uint32_t i = 0u; i < 32u; ++i) exporter[i] = static_cast<uint8_t>(0xA5u ^ i);
+
+    /* 5. KvEncoder / KvDecoder RAII + move semantics (INSERT + MUTATE + OVERSIZE) */
+    {
+        ocelot_kv_config_t kcfg{};
+        kcfg.key_bytes        = 8u;
+        kcfg.mode             = OCELOT_KV_MODE_MAP;
+        kcfg.value_kind       = OCELOT_KV_VALUE_VARLEN;
+        kcfg.value_slot_bytes = 64u;
+        kcfg.max_records      = 64u;
+        kcfg.max_diff         = 16u;
+        kcfg.exporter_32      = exporter;
+        kcfg.session_id[0]    = 0x42u;
+
+        auto kp = ocelot::v2::kv_plan(kcfg, 1u);
+        CHECK(kp.ok() && kp.value.resolved_value_slot_bytes == 64u);
+
+        auto kenc_r = ocelot::KvEncoder::create(kcfg);
+        auto kdec_r = ocelot::KvDecoder::create(kcfg);
+        CHECK(kenc_r.ok() && kdec_r.ok());
+
+        ocelot::KvEncoder kenc = std::move(kenc_r.value);
+        ocelot::KvDecoder kdec = std::move(kdec_r.value);
+        CHECK(kenc_r.value.raw() == nullptr && kdec_r.value.raw() == nullptr);
+
+        const uint64_t keys_a[3] = {10ULL, 20ULL, 30ULL};
+        uint8_t val_big[128]{};
+        for (size_t i = 0u; i < 128u; ++i) val_big[i] = static_cast<uint8_t>(i + 1u);
+        const char* v10_a = "same_v10";
+        const char* v20_a = "mutated_v20_remote";
+        const char* v20_b = "old_v20_local";
+
+        CHECK(kenc.upsert(&keys_a[0], v10_a, 8u, 1) == OCELOT_OK);
+        CHECK(kenc.upsert(&keys_a[1], v20_a, 18u, 1) == OCELOT_OK);
+        CHECK(kenc.upsert(&keys_a[2], val_big, 128u, 1) == OCELOT_OK);
+
+        const uint64_t keys_b[2] = {10ULL, 20ULL};
+        uint8_t blob_b[32]{};
+        std::memcpy(blob_b, v10_a, 8u);
+        std::memcpy(blob_b + 8u, v20_b, 13u);
+        const uint32_t offs_b[2] = {0u, 8u};
+        const uint32_t lens_b[2] = {8u, 13u};
+        ocelot_kv_batch_t b_batch{};
+        b_batch.keys          = keys_b;
+        b_batch.values        = blob_b;
+        b_batch.value_offsets = offs_b;
+        b_batch.value_lengths = lens_b;
+        b_batch.count         = 2u;
+        CHECK(kdec.ingest_local_batch(b_batch) == OCELOT_OK);
+
+        std::vector<uint8_t> frame(kp.value.anchor_frame_bytes + 32u * kp.value.wire_cell_bytes);
+        auto em = kenc.emit_cells(0u, 32u, frame);
+        CHECK(em.ok() && em.value > 0u);
+        CHECK(kdec.ingest_frame(std::span<const uint8_t>(frame.data(), em.value)) == OCELOT_OK);
+        auto pr = kdec.poll();
+        CHECK(pr.ok() && pr.value.kind == OCELOT_PROGRESS_VERIFIED);
+
+        auto dv = kdec.diff_view();
+        CHECK(dv.ok() && dv.value.entries.size() == 2u);
+        bool saw_mut = false, saw_over = false;
+        for (const auto& e : dv.value.entries) {
+            uint64_t k = 0;
+            std::memcpy(&k, dv.value.key_of(e).data(), 8u);
+            if (k == 20ULL) {
+                auto iv = dv.value.inline_value_of(e);
+                CHECK(e.op == OCELOT_KV_OP_MUTATE && iv.size() == 18u &&
+                      std::memcmp(iv.data(), v20_a, 18u) == 0);
+                saw_mut = true;
+            } else if (k == 30ULL) {
+                CHECK(e.op == OCELOT_KV_OP_INSERT_OVERSIZE && e.value_bytes == 128u &&
+                      dv.value.inline_value_of(e).empty());
+                saw_over = true;
+            }
+        }
+        CHECK(saw_mut && saw_over);
+    }
+
+    /* 6. PageSync RAII + move semantics (4 KiB PATCH_1RTT heal + delete) */
+    {
+        ocelot_page_config_t pcfg{};
+        pcfg.page_bytes        = 4096u;
+        pcfg.mode              = OCELOT_PAGE_MODE_PATCH_1RTT;
+        pcfg.subpage_correct_t = 1u;
+        pcfg.max_pages         = 16u;
+        pcfg.max_dirty_pages   = 8u;
+        pcfg.exporter_32       = exporter;
+        pcfg.session_id[0]     = 0x99u;
+
+        auto pp = ocelot::page_plan(pcfg, 1u);
+        CHECK(pp.ok() && pp.value.resolved_page_bytes == 4096u);
+
+        auto pri_r = ocelot::PageSync::create(pcfg);
+        auto rep_r = ocelot::PageSync::create(pcfg);
+        CHECK(pri_r.ok() && rep_r.ok());
+        ocelot::PageSync pri = std::move(pri_r.value);
+        ocelot::PageSync rep = std::move(rep_r.value);
+
+        std::vector<uint8_t> pages_a(2u * 4096u, 0x11u);
+        std::vector<uint8_t> pages_b(2u * 4096u, 0x11u);
+        /* Mutate 2 cachelines on page 1 in Primary A; page 2 only on A, page 3 only on B */
+        pages_a[128] ^= 0x5Au;
+        pages_a[1024] ^= 0xC3u;
+        for (size_t i = 0u; i < 4096u; ++i) {
+            pages_a[4096u + i] = static_cast<uint8_t>(i & 0xFFu);
+            pages_b[4096u + i] = static_cast<uint8_t>((i * 7u) & 0xFFu);
+        }
+        const uint32_t nos_a[2] = {1u, 2u};
+        const uint32_t nos_b[2] = {1u, 3u};
+        CHECK(pri.ingest_pages(nos_a, pages_a.data(), 4096u, 2u) == OCELOT_OK);
+        CHECK(rep.ingest_pages(nos_b, pages_b.data(), 4096u, 2u) == OCELOT_OK);
+
+        std::vector<uint8_t> sketch(pp.value.anchor_sketch_bytes + 32u * pp.value.sketch_cell_bytes);
+        auto sk_w = rep.emit_sketch(0u, 32u, sketch);
+        CHECK(sk_w.ok() && sk_w.value > 0u);
+
+        Cpp20PageStore st_a{pages_a.data(), nos_a, 2u, 4096u};
+        Cpp20PageStore st_b{pages_b.data(), nos_b, 2u, 4096u};
+        std::vector<uint8_t> patch(pp.value.max_patch_bytes);
+        auto pw = pri.build_patch(
+            std::span<const uint8_t>(sketch.data(), sk_w.value),
+            &cpp20_page_lookup, &st_a, patch);
+        CHECK(pw.ok() && pw.value > 0u && pw.value < 2u * 4096u);
+
+        auto ar = rep.apply(
+            std::span<const uint8_t>(patch.data(), pw.value),
+            &cpp20_page_lookup, &st_b);
+        CHECK(ar.ok() && ar.value.healed_count == 2u && ar.value.deleted_count == 1u);
+        for (const auto& act : ar.value.actions) {
+            if (act.page_no == 1u) {
+                auto hp = ar.value.healed_page_of(act);
+                CHECK(hp.size() == 4096u && std::memcmp(hp.data(), pages_a.data(), 4096u) == 0);
+            } else if (act.page_no == 2u) {
+                auto hp = ar.value.healed_page_of(act);
+                CHECK(hp.size() == 4096u && std::memcmp(hp.data(), pages_a.data() + 4096u, 4096u) == 0);
+            } else if (act.page_no == 3u) {
+                CHECK(act.op == OCELOT_PAGE_OP_DELETE);
+            }
+        }
+    }
+}
+
 int main() {
     test_cpp20_wrapper_api();
+    test_cpp20_kv_and_page_api();
     std::puts("PASS: test_cpp20_api (zero-exception C++20 ocelot.hpp RAII, move semantics, ThreadPool concurrency/reentrancy & set_sorted_local)");
     return 0;
 }

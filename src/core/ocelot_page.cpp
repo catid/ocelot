@@ -18,6 +18,9 @@
 #  endif
 #endif
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
 namespace ocelot {
 namespace {
 
@@ -1169,6 +1172,38 @@ static OCELOT_NOINLINE ocelot_status_t page_peel_and_verify(ocelot_page_sync_t* 
     return OCELOT_OK;
 }
 
+#if defined(__wasm__) || defined(__wasm32__)
+static constexpr uint32_t kWasmPageTableMagic = 0x4F435054u; /* "OCPT" */
+
+struct WasmPageTableDesc {
+    uint32_t magic;
+    uint32_t count;
+    uint32_t page_nos_ptr;
+    uint32_t pages_ptr;
+    uint32_t page_stride;
+};
+
+static ocelot_status_t wasm_builtin_page_lookup(
+    void* raw_ctx,
+    uint32_t page_no,
+    const void** page_ptr_out) noexcept
+{
+    const auto* const d = static_cast<const WasmPageTableDesc*>(raw_ctx);
+    if (!d || d->magic != kWasmPageTableMagic || !page_ptr_out) return OCELOT_INVALID_INPUT;
+    const auto* const pnos = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(d->page_nos_ptr));
+    const auto* const base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(d->pages_ptr));
+    if (d->count > 0u && (!pnos || !base)) return OCELOT_INVALID_INPUT;
+    for (uint32_t i = 0u; i < d->count; ++i) {
+        if (pnos[i] == page_no) {
+            *page_ptr_out = base + static_cast<size_t>(i) * d->page_stride;
+            return OCELOT_OK;
+        }
+    }
+    *page_ptr_out = nullptr;
+    return OCELOT_MISSING_KEY;
+}
+#endif
+
 static void page_sort_actions(ocelot_page_action_t* arr, size_t n) noexcept {
     size_t gap = n >> 1u;
     while (gap > 0u) {
@@ -1749,6 +1784,12 @@ ocelot_status_t ocelot_page_sync_build_patch(
     if (primary_sync->cfg.mode != static_cast<uint32_t>(OCELOT_PAGE_MODE_PATCH_1RTT)) {
         return OCELOT_BAD_STATE;
     }
+#if defined(__wasm__) || defined(__wasm32__)
+    if (!primary_lookup_fn && primary_lookup_ctx &&
+        static_cast<const ocelot::WasmPageTableDesc*>(primary_lookup_ctx)->magic == ocelot::kWasmPageTableMagic) {
+        primary_lookup_fn = &ocelot::wasm_builtin_page_lookup;
+    }
+#endif
     if (!primary_lookup_fn) return OCELOT_INVALID_INPUT;
     if (ocelot::spans_overlap(primary_sync->arena_base, primary_sync->plan.workspace_bytes, patch_dst, patch_dst_bytes) ||
         ocelot::spans_overlap(patch_dst, patch_dst_bytes, patch_written_out, sizeof(*patch_written_out))) {
@@ -1939,6 +1980,12 @@ ocelot_status_t ocelot_page_sync_apply(
     ocelot_page_result_t *result_out)
 {
     if (!replica_sync || !wire_data || !result_out) return OCELOT_INVALID_INPUT;
+#if defined(__wasm__) || defined(__wasm32__)
+    if (!replica_lookup_fn && replica_lookup_ctx &&
+        static_cast<const ocelot::WasmPageTableDesc*>(replica_lookup_ctx)->magic == ocelot::kWasmPageTableMagic) {
+        replica_lookup_fn = &ocelot::wasm_builtin_page_lookup;
+    }
+#endif
     if (ocelot::spans_overlap(replica_sync->arena_base, replica_sync->plan.workspace_bytes, result_out, sizeof(*result_out))) {
         return OCELOT_INVALID_INPUT;
     }
@@ -2039,7 +2086,7 @@ ocelot_status_t ocelot_page_sync_apply(
                 const size_t synd_bytes = static_cast<size_t>(srows) * sb;
                 if (pos + raw_bytes + synd_bytes > body_end) return OCELOT_CORRUPT;
 
-                if (!replica_lookup_fn) return OCELOT_INVALID_INPUT;
+            if (!replica_lookup_fn) return OCELOT_INVALID_INPUT;
                 const void* raw_loc = nullptr;
                 const ocelot_status_t lst = replica_lookup_fn(replica_lookup_ctx, pno, &raw_loc);
                 if (lst != OCELOT_OK) return lst;
@@ -2344,3 +2391,5 @@ ocelot_status_t ocelot_page_sync_apply(
 #    pragma clang attribute pop
 #  endif
 #endif
+
+OCELOT_SWIFTPM_BASELINE_END

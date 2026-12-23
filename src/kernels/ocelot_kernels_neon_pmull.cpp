@@ -20,7 +20,7 @@
 #include <string.h>
 
 #if defined(__clang__)
-#  pragma clang attribute push(__attribute__((target("neon,aes"))), apply_to=function)
+#  pragma clang attribute push(__attribute__((target("neon,aes,no-sha3,no-sve,no-dotprod,no-lse"))), apply_to=function)
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)

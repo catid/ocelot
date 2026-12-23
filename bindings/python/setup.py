@@ -1,4 +1,4 @@
-"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot and ocelot/_py_mt (exact 50 OCELOT_1.0 exports)."""
+"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot and ocelot/_py_mt (exact 78 OCELOT_2.0 exports)."""
 import os
 import pathlib
 import platform
@@ -27,8 +27,8 @@ X86_SIMD_TUS = [
     (
         "src/kernels/ocelot_kernels_ssse3.cpp",
         "OCELOT_HAS_KERNEL_SSSE3=1",
-        ["-mssse3", "-mpclmul", "-mno-avx", "-mno-avx2", "-mno-avx512f",
-         "-mno-aes", "-mno-gfni", "-mno-bmi", "-mno-bmi2"],
+        ["-mssse3", "-mpclmul", "-mno-sse4.1", "-mno-sse4.2", "-mno-avx", "-mno-avx2", "-mno-avx512f",
+         "-mno-aes", "-mno-gfni", "-mno-bmi", "-mno-bmi2", "-mno-lzcnt", "-mno-popcnt"],
         [],
     ),
     (
@@ -98,6 +98,8 @@ CORE_SOURCES = [
     "src/core/ocelot_sync_m4ri.cpp",
     "src/core/ocelot_sync_commit.cpp",
     "src/core/ocelot_sync_api.cpp",
+    "src/core/ocelot_kv.cpp",
+    "src/core/ocelot_page.cpp",
     "src/kernels/ocelot_kernels_scalar.cpp",
 ]
 
@@ -365,6 +367,8 @@ class BuildOcelotShared(build_ext):
         objs = []
         dispatch_defs = []
         for rel, define, gnu_flags, msvc_flags in simd_table:
+            if not is_clang_cl and ("_gfni" in rel or "ssse3" in rel):
+                continue
             src = native_root / rel
             if src.is_file():
                 obj = obj_dir / f"{src.stem}.obj"

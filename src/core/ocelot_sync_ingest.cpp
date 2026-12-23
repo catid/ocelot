@@ -6,6 +6,10 @@
 
 #include "../internal/ocelot_sync_internal.hpp"
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
+
 namespace ocelot {
 
 namespace {
@@ -876,3 +880,5 @@ OCELOT_NOINLINE void sync_finalize_sketch(SyncSketch& sk) noexcept {
 }
 
 } // namespace ocelot
+
+OCELOT_SWIFTPM_BASELINE_END

@@ -10,6 +10,9 @@
 
 #include "ocelot_core_internal.hpp"
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
 namespace ocelot {
 namespace {
 
@@ -4503,3 +4506,5 @@ __attribute__((noinline)) static ocelot_status_t stream_decoder_step_peel_gated_
 }
 
 
+
+OCELOT_SWIFTPM_BASELINE_END

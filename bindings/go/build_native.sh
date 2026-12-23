@@ -64,7 +64,7 @@ try_simd_tu() {
 case "$ARCH" in
   x86_64|amd64)
     try_simd_tu src/kernels/ocelot_kernels_ssse3.cpp OCELOT_HAS_KERNEL_SSSE3 \
-      -mssse3 -mpclmul -mno-avx -mno-avx2 -mno-avx512f -mno-aes -mno-gfni -mno-bmi -mno-bmi2
+      -mssse3 -mpclmul -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2 -mno-avx512f -mno-aes -mno-gfni -mno-bmi -mno-bmi2 -mno-lzcnt -mno-popcnt
     try_simd_tu src/kernels/ocelot_sync_ssse3.cpp OCELOT_HAS_KERNEL_SYNC_SSSE3 \
       -mssse3 -mno-pclmul -mno-aes -mno-sse4.1 -mno-sse4.2 -mno-avx -mno-avx2 -mno-avx512f -mno-gfni -mno-vaes -mno-vpclmulqdq -mno-bmi -mno-bmi2 -mno-lzcnt -mno-popcnt
     try_simd_tu src/kernels/ocelot_kernels_avx2.cpp OCELOT_HAS_KERNEL_AVX2 \
@@ -105,6 +105,8 @@ CORE_SOURCES=(
   src/core/ocelot_sync_m4ri.cpp
   src/core/ocelot_sync_commit.cpp
   src/core/ocelot_sync_api.cpp
+  src/core/ocelot_kv.cpp
+  src/core/ocelot_page.cpp
   src/kernels/ocelot_kernels_scalar.cpp
 )
 

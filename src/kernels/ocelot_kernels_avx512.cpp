@@ -27,7 +27,7 @@
 #include <string.h>
 
 #if defined(__clang__)
-#  pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,pclmul,vpclmulqdq,aes,bmi,bmi2,lzcnt,popcnt"))), apply_to=function)
+#  pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,pclmul,vpclmulqdq,aes,bmi,bmi2,lzcnt,popcnt,no-gfni,no-vaes"))), apply_to=function)
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)

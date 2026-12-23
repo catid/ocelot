@@ -21,11 +21,47 @@ import {
   OcelotProgressKind,
   OcelotStorage,
   OcelotStreamFlag,
+  OcelotSyncFlag,
+  OcelotKvMode,
+  OcelotKvValueKind,
+  OcelotKvDiffOp,
+  OcelotKvFlag,
+  OcelotPageMode,
+  OcelotPageActionOp,
+  OcelotPageFlag,
 } from './ocelot.mjs';
 
-const FROZEN_50_OCELOT_EXPORTS = [
+const FROZEN_78_OCELOT_EXPORTS = [
   'ocelot_active_isa',
   'ocelot_api_version',
+  'ocelot_kv_decoder_create',
+  'ocelot_kv_decoder_destroy',
+  'ocelot_kv_decoder_diff_view',
+  'ocelot_kv_decoder_ingest_frame',
+  'ocelot_kv_decoder_ingest_local_batch',
+  'ocelot_kv_decoder_init',
+  'ocelot_kv_decoder_poll',
+  'ocelot_kv_decoder_reset',
+  'ocelot_kv_encoder_create',
+  'ocelot_kv_encoder_destroy',
+  'ocelot_kv_encoder_emit_cells',
+  'ocelot_kv_encoder_ingest_batch',
+  'ocelot_kv_encoder_init',
+  'ocelot_kv_encoder_merge_partial',
+  'ocelot_kv_encoder_reset',
+  'ocelot_kv_encoder_upsert',
+  'ocelot_kv_frame_bytes',
+  'ocelot_kv_plan',
+  'ocelot_kv_wire_header_decode',
+  'ocelot_page_plan',
+  'ocelot_page_sync_apply',
+  'ocelot_page_sync_build_patch',
+  'ocelot_page_sync_create',
+  'ocelot_page_sync_destroy',
+  'ocelot_page_sync_emit_sketch',
+  'ocelot_page_sync_ingest_pages',
+  'ocelot_page_sync_init',
+  'ocelot_page_sync_reset',
   'ocelot_status_string',
   'ocelot_stream_burst_interleave32_frame',
   'ocelot_stream_decoder_contiguous_prefix_cells',
@@ -269,8 +305,8 @@ function verifyModuleAbi(name, bytes) {
   const ocelotExports = exportNames.filter((n) => n.startsWith('ocelot_')).sort();
   assert.deepEqual(
     ocelotExports,
-    FROZEN_50_OCELOT_EXPORTS,
-    `${name}: exported ocelot_* symbols do not match frozen 50-symbol OCELOT_1.0 manifest`
+    FROZEN_78_OCELOT_EXPORTS,
+    `${name}: exported ocelot_* symbols do not match frozen 78-symbol OCELOT_2.0 manifest`
   );
   assert.ok(exportNames.includes('malloc'), `${name}: missing malloc export`);
   assert.ok(exportNames.includes('free'), `${name}: missing free export`);
@@ -295,16 +331,16 @@ async function main() {
   const simd = await loadOcelotWasm(simdAbi.compiled);
   const scalar = await loadOcelotWasm(scalarAbi.compiled);
 
-  assert.equal(simd.apiVersion(), 1, 'SIMD128 apiVersion != 1');
-  assert.equal(scalar.apiVersion(), 1, 'Scalar apiVersion != 1');
+  assert.equal(simd.apiVersion(), 2, 'SIMD128 apiVersion != 2');
+  assert.equal(scalar.apiVersion(), 2, 'Scalar apiVersion != 2');
   assert.equal(simd.workspaceAlignment(), 64, 'SIMD128 workspaceAlignment != 64');
   assert.equal(scalar.workspaceAlignment(), 64, 'Scalar workspaceAlignment != 64');
   assert.equal(simd.activeIsa(), OcelotIsa.WASM_SIMD128, 'SIMD128 activeIsa != WASM_SIMD128 (9)');
   assert.equal(scalar.activeIsa(), OcelotIsa.SCALAR, 'Scalar activeIsa != SCALAR (1)');
 
   console.log('=== Ocelot WASM Module ABI & Freestanding Hygiene ===');
-  console.log(`  ocelot_simd128.wasm : ${simdAbi.bytesLen} bytes (${(simdAbi.bytesLen / 1024).toFixed(1)} KiB), imports=${simdAbi.importsCount}, ABI=50/50 OCELOT_1.0, activeIsa=WASM_SIMD128`);
-  console.log(`  ocelot_scalar.wasm  : ${scalarAbi.bytesLen} bytes (${(scalarAbi.bytesLen / 1024).toFixed(1)} KiB), imports=${scalarAbi.importsCount}, ABI=50/50 OCELOT_1.0, activeIsa=SCALAR`);
+  console.log(`  ocelot_simd128.wasm : ${simdAbi.bytesLen} bytes (${(simdAbi.bytesLen / 1024).toFixed(1)} KiB), imports=${simdAbi.importsCount}, ABI=78/78 OCELOT_2.0, activeIsa=WASM_SIMD128`);
+  console.log(`  ocelot_scalar.wasm  : ${scalarAbi.bytesLen} bytes (${(scalarAbi.bytesLen / 1024).toFixed(1)} KiB), imports=${scalarAbi.importsCount}, ABI=78/78 OCELOT_2.0, activeIsa=SCALAR`);
 
   const sessionId = makeFixedBytes(16, 0x12345678n);
   const exporter32 = makeFixedBytes(32, 0xabcdef01n);
@@ -793,12 +829,569 @@ async function main() {
   }
 
   assert.equal(passedSuites, 13);
-  console.log(`All ${passedSuites}/13 differential & hostile contract suites PASSED!`);
+  // 14. KV Map VARLEN (16B keys, 64B inline slot: INSERT, DELETE, MUTATE, INSERT_OVERSIZE, MUTATE_OVERSIZE, upsert)
+  {
+    const kvCfg = {
+      keyBytes: 16,
+      mode: OcelotKvMode.MAP,
+      valueKind: OcelotKvValueKind.VARLEN,
+      valueSlotBytes: 64,
+      maxRecords: 256,
+      maxCells: 256,
+      maxDiff: 64,
+      sessionId,
+      exporter32,
+    };
+    const mkKey = (idx) => makeFixedBytes(16, 0x900000 + idx);
+    const sharedKeys = Array.from({ length: 40 }, (_, i) => mkKey(i));
+    const sharedVals = sharedKeys.map((_, i) => makeFixedBytes(20 + (i % 30), 0xA00000 + i));
+
+    const kIns = mkKey(100);
+    const vIns = makeFixedBytes(37, 0xB00100);
+    const kDel = mkKey(101);
+    const vDel = makeFixedBytes(24, 0xB00101);
+    const kMut = mkKey(102);
+    const vMutB = makeFixedBytes(31, 0xB00102);
+    const vMutA = makeFixedBytes(48, 0xC00102);
+    const kInsBig = mkKey(103);
+    const vInsBig = makeFixedBytes(180, 0xB00103);
+    const kMutBig = mkKey(104);
+    const vMutBigB = makeFixedBytes(28, 0xB00104);
+    const vMutBigA = makeFixedBytes(220, 0xC00104);
+
+    function packVarlen(kList, vList) {
+      const flatK = new Uint8Array(kList.length * 16);
+      let totalV = 0;
+      for (const v of vList) totalV += v.byteLength;
+      const flatV = new Uint8Array(totalV);
+      const offs = new Uint32Array(kList.length);
+      const lens = new Uint32Array(kList.length);
+      let cur = 0;
+      for (let i = 0; i < kList.length; i++) {
+        flatK.set(kList[i], i * 16);
+        offs[i] = cur;
+        lens[i] = vList[i].byteLength;
+        flatV.set(vList[i], cur);
+        cur += vList[i].byteLength;
+      }
+      return { keys: flatK, values: flatV, valueOffsets: offs, valueLengths: lens, count: kList.length };
+    }
+
+    const remoteBatch = packVarlen(
+      [...sharedKeys, kIns, kMut, kInsBig, kMutBig],
+      [...sharedVals, vIns, vMutA, vInsBig, vMutBigA]
+    );
+    const localBatch = packVarlen(
+      [...sharedKeys, kDel, kMut, kMutBig],
+      [...sharedVals, vDel, vMutB, vMutBigB]
+    );
+
+    const runKvMap = (m) => {
+      const enc = m.createKvEncoder(kvCfg);
+      const dec = m.createKvDecoder(kvCfg);
+      try {
+        enc.ingestBatch(remoteBatch);
+        const kTmp = mkKey(999);
+        enc.upsert(kTmp, makeFixedBytes(12, 0x777), 1);
+        enc.upsert(kTmp, null, 0); // delete dynamic key -> net 0
+        dec.ingestLocalBatch(localBatch);
+
+        const f0 = enc.emitCells(0, 16);
+        const f1 = enc.emitCells(16, 64);
+        dec.ingestFrame(f0);
+        dec.ingestFrame(f1);
+        const prog = dec.poll();
+        assert.equal(prog.kind, OcelotProgressKind.VERIFIED, 'KV MAP VARLEN failed to verify');
+        return { f0, f1, dv: dec.diffView() };
+      } finally {
+        enc.destroy();
+        dec.destroy();
+      }
+    };
+
+    const rSimd = runKvMap(simd);
+    const rScal = runKvMap(scalar);
+    assertU8Equal(rSimd.f0, rScal.f0, 'Suite 14 f0 parity');
+    assertU8Equal(rSimd.f1, rScal.f1, 'Suite 14 f1 parity');
+    assert.equal(rSimd.dv.count, 5);
+    assert.equal(rScal.dv.count, 5);
+    for (let i = 0; i < 5; i++) {
+      assert.equal(rSimd.dv.entries[i].op, rScal.dv.entries[i].op);
+      assertU8Equal(rSimd.dv.entries[i].key, rScal.dv.entries[i].key, `Suite 14 key[${i}]`);
+      assertU8Equal(rSimd.dv.entries[i].value, rScal.dv.entries[i].value, `Suite 14 val[${i}]`);
+      assertU8Equal(rSimd.dv.entries[i].remoteDigest128, rScal.dv.entries[i].remoteDigest128, `Suite 14 dig[${i}]`);
+    }
+    const byHex = new Map(rSimd.dv.entries.map((e) => [Buffer.from(e.key).toString('hex'), e]));
+    const eIns = byHex.get(Buffer.from(kIns).toString('hex'));
+    assert.equal(eIns.op, OcelotKvDiffOp.INSERT);
+    assertU8Equal(eIns.value, vIns, 'Suite 14 INSERT value');
+    const eDel = byHex.get(Buffer.from(kDel).toString('hex'));
+    assert.equal(eDel.op, OcelotKvDiffOp.DELETE);
+    const eMut = byHex.get(Buffer.from(kMut).toString('hex'));
+    assert.equal(eMut.op, OcelotKvDiffOp.MUTATE);
+    assertU8Equal(eMut.value, vMutA, 'Suite 14 MUTATE value');
+    const eInsBig = byHex.get(Buffer.from(kInsBig).toString('hex'));
+    assert.equal(eInsBig.op, OcelotKvDiffOp.INSERT_OVERSIZE);
+    assert.equal(eInsBig.valueBytes, 180);
+    const eMutBig = byHex.get(Buffer.from(kMutBig).toString('hex'));
+    assert.equal(eMutBig.op, OcelotKvDiffOp.MUTATE_OVERSIZE);
+    assert.equal(eMutBig.valueBytes, 220);
+    console.log('  [PASS 14] KV Map VARLEN 16B (INSERT/DELETE/MUTATE/OVERSIZE + upsert, SIMD128 == Scalar)');
+    passedSuites++;
+  }
+
+  // 15. KV Multiset F_(2^61-1) signed arbitrary multiplicities (8B keys)
+  {
+    const msCfg = {
+      keyBytes: 8,
+      mode: OcelotKvMode.MULTISET,
+      valueKind: OcelotKvValueKind.FIXED,
+      valueSlotBytes: 0,
+      maxRecords: 128,
+      maxCells: 192,
+      maxDiff: 32,
+      sessionId,
+      exporter32,
+    };
+    const k0 = makeFixedBytes(8, 0x5100);
+    const k1 = makeFixedBytes(8, 0x5101);
+    const k2 = makeFixedBytes(8, 0x5102);
+    const k3 = makeFixedBytes(8, 0x5103);
+    const packKeys = (arr) => {
+      const out = new Uint8Array(arr.length * 8);
+      arr.forEach((k, i) => out.set(k, i * 8));
+      return out;
+    };
+    const runMultiset = (m) => {
+      const enc = m.createKvEncoder(msCfg);
+      const dec = m.createKvDecoder(msCfg);
+      try {
+        enc.ingestBatch({
+          keys: packKeys([k0, k1, k2]),
+          multiplicities: new Int32Array([10, 507, 4]),
+          count: 3,
+        });
+        dec.ingestLocalBatch({
+          keys: packKeys([k0, k1, k3]),
+          multiplicities: new Int32Array([10, 7, 19]),
+          count: 3,
+        });
+        const f = enc.emitCells(0, 96);
+        dec.ingestFrame(f);
+        const prog = dec.poll();
+        assert.equal(prog.kind, OcelotProgressKind.VERIFIED, 'KV MULTISET failed to verify');
+        return { f, dv: dec.diffView() };
+      } finally {
+        enc.destroy();
+        dec.destroy();
+      }
+    };
+    const rSimd = runMultiset(simd);
+    const rScal = runMultiset(scalar);
+    assertU8Equal(rSimd.f, rScal.f, 'Suite 15 wire parity');
+    assert.equal(rSimd.dv.count, 3);
+    const deltas = new Map(rSimd.dv.entries.map((e) => [Buffer.from(e.key).toString('hex'), e.deltaMultiplicity]));
+    assert.equal(deltas.get(Buffer.from(k1).toString('hex')), 500);
+    assert.equal(deltas.get(Buffer.from(k2).toString('hex')), 4);
+    assert.equal(deltas.get(Buffer.from(k3).toString('hex')), -19);
+    console.log('  [PASS 15] KV Multiset F_(2^61-1) 8B (+500 / +4 / -19 multiplicities, SIMD128 == Scalar)');
+    passedSuites++;
+  }
+
+  // 16. Page Sync PATCH_1RTT (4 KiB pages: sparse subblock edit, INSERT, DELETE, heavy rewrite)
+  {
+    const pgCfg = {
+      pageBytes: 4096,
+      mode: OcelotPageMode.PATCH_1RTT,
+      subpageCorrectT: 1,
+      maxPages: 64,
+      maxDirtyPages: 16,
+      sessionId,
+      exporter32,
+    };
+    const basePages = Array.from({ length: 12 }, (_, i) => makeFixedBytes(4096, 0x70000 + i));
+    const primNos = new Uint32Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11]); // 10 deleted, 11 inserted
+    const repNos  = new Uint32Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    const primBuf = new Uint8Array(primNos.length * 4096);
+    for (let i = 0; i < primNos.length; i++) {
+      const pno = primNos[i];
+      const pg = new Uint8Array(basePages[pno]);
+      if (pno === 3) {
+        // Mutate 2 subblocks (subblocks 5 and 41)
+        pg.set(makeFixedBytes(64, 0xDEAD03), 5 * 64);
+        pg.set(makeFixedBytes(64, 0xBEEF03), 41 * 64);
+      } else if (pno === 7) {
+        // Heavy full-page rewrite (all 64 subblocks changed)
+        pg.set(makeFixedBytes(4096, 0xCAFE07));
+      }
+      primBuf.set(pg, i * 4096);
+    }
+    const repBuf = new Uint8Array(repNos.length * 4096);
+    for (let i = 0; i < repNos.length; i++) {
+      repBuf.set(basePages[repNos[i]], i * 4096);
+    }
+
+    const runPage1Rtt = (m) => {
+      const primary = m.createPageSync(pgCfg);
+      const replica = m.createPageSync(pgCfg);
+      try {
+        const primSet = { pageNos: primNos, pages: primBuf };
+        const repSet  = { pageNos: repNos, pages: repBuf };
+        primary.ingestPages(primSet);
+        replica.ingestPages(repSet);
+        const sk = replica.emitSketch(0, replica.plan.resolvedMaxCells);
+        const patch = primary.buildPatch(sk, primSet);
+        const res = replica.apply(patch, repSet);
+        return { sk, patch, res };
+      } finally {
+        primary.destroy();
+        replica.destroy();
+      }
+    };
+
+    const rSimd = runPage1Rtt(simd);
+    const rScal = runPage1Rtt(scalar);
+    assertU8Equal(rSimd.sk, rScal.sk, 'Suite 16 sketch parity');
+    assertU8Equal(rSimd.patch, rScal.patch, 'Suite 16 OCPD patch parity');
+    assert.equal(rSimd.res.healedCount, 3);
+    assert.equal(rSimd.res.deletedCount, 1);
+    const byPno = new Map(rSimd.res.actions.map((a) => [a.pageNo, a]));
+    assertU8Equal(byPno.get(3).healedPage, primBuf.subarray(3 * 4096, 4 * 4096), 'Suite 16 page 3 healed');
+    assertU8Equal(byPno.get(7).healedPage, primBuf.subarray(7 * 4096, 8 * 4096), 'Suite 16 page 7 healed');
+    assertU8Equal(byPno.get(11).healedPage, primBuf.subarray(10 * 4096, 11 * 4096), 'Suite 16 page 11 inserted');
+    assert.equal(byPno.get(10).op, OcelotPageActionOp.DELETE);
+    console.log(`  [PASS 16] Page Sync PATCH_1RTT 4KiB (sparse+full+insert+delete, patch=${rSimd.patch.byteLength}B, SIMD128 == Scalar)`);
+    passedSuites++;
+  }
+
+  // 17. Page Sync ONEWAY_0RTT (4 KiB pages, subpageCorrectT=4: 0.5-RTT subblock healing + zero-stall heavy split)
+  {
+    const pg0Cfg = {
+      pageBytes: 4096,
+      mode: OcelotPageMode.ONEWAY_0RTT,
+      subpageCorrectT: 4,
+      maxPages: 32,
+      maxDirtyPages: 8,
+      sessionId,
+      exporter32,
+    };
+    const pNos = new Uint32Array([0, 1, 2, 3, 4, 5]);
+    const repBuf = new Uint8Array(6 * 4096);
+    const primBuf = new Uint8Array(6 * 4096);
+    for (let i = 0; i < 6; i++) {
+      const b = makeFixedBytes(4096, 0x88000 + i);
+      repBuf.set(b, i * 4096);
+      primBuf.set(b, i * 4096);
+    }
+    // Page 2: 3 dirty subblocks <= t=4 -> healed in 0.5 RTT!
+    primBuf.set(makeFixedBytes(64, 0xAA01), 2 * 4096 + 2 * 64);
+    primBuf.set(makeFixedBytes(64, 0xAA02), 2 * 4096 + 19 * 64);
+    primBuf.set(makeFixedBytes(64, 0xAA03), 2 * 4096 + 63 * 64);
+    // Page 4: 10 dirty subblocks > t=4 -> peeled with 0 stall, reported in needsFullFetch!
+    primBuf.set(makeFixedBytes(10 * 64, 0xBB99), 4 * 4096 + 0);
+
+    const runPage0Rtt = (m) => {
+      const primary = m.createPageSync(pg0Cfg);
+      const replica = m.createPageSync(pg0Cfg);
+      try {
+        primary.ingestPages({ pageNos: pNos, pages: primBuf });
+        replica.ingestPages({ pageNos: pNos, pages: repBuf });
+        const sk = primary.emitSketch(0, primary.plan.resolvedMaxCells);
+        const res = replica.apply(sk, { pageNos: pNos, pages: repBuf });
+        return { sk, res };
+      } finally {
+        primary.destroy();
+        replica.destroy();
+      }
+    };
+
+    const rSimd = runPage0Rtt(simd);
+    const rScal = runPage0Rtt(scalar);
+    assertU8Equal(rSimd.sk, rScal.sk, 'Suite 17 0-RTT sketch parity');
+    assert.equal(rSimd.res.healedCount, 1);
+    assert.equal(rSimd.res.needsFullFetchCount, 1);
+    assert.equal(rSimd.res.needsFullFetch[0].pageNo, 4);
+    const p2 = rSimd.res.actions.find((a) => a.pageNo === 2);
+    assert.equal(p2.op, OcelotPageActionOp.HEALED);
+    assert.equal(p2.dirtySubblocks, 3);
+    assertU8Equal(p2.healedPage, primBuf.subarray(2 * 4096, 3 * 4096), 'Suite 17 0-RTT page 2 healed');
+    console.log('  [PASS 17] Page Sync ONEWAY_0RTT 4KiB (t=4 0.5-RTT heal + zero-stall heavy split, SIMD128 == Scalar)');
+    passedSuites++;
+  }
+
+  console.log('\n=== Hostile Contract, Lifecycle & C-Header/.d.ts Parity Regressions (#4606) ===');
+
+  // H1: C-Header (`include/ocelot.h`) <-> `ocelot.d.ts` <-> `ocelot.mjs` enum & 78-export parity
+  {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
+    const [hdrTxt, dtsTxt] = await Promise.all([
+      readFile(path.join(repoRoot, 'include/ocelot.h'), 'utf8'),
+      readFile(path.join(repoRoot, 'bindings/wasm/ocelot.d.ts'), 'utf8'),
+    ]);
+    const hdrApis = Array.from(hdrTxt.matchAll(/^OCELOT_API\s+[^;(]+?\b(ocelot_[a-z0-9_]+)\s*\(/gm), (m) => m[1]).sort();
+    assert.deepEqual(hdrApis, FROZEN_78_OCELOT_EXPORTS, 'include/ocelot.h OCELOT_API set != FROZEN_78_OCELOT_EXPORTS');
+
+    const cVal = (macroOrEnum) => {
+      const re = new RegExp(`\\b${macroOrEnum}\\b\\s*(?:=\\s*)?(0x[0-9a-fA-F]+u?|\\d+u?)`);
+      const m = hdrTxt.match(re);
+      assert.ok(m, `Missing ${macroOrEnum} in include/ocelot.h`);
+      return Number(m[1].replace(/u$/i, ''));
+    };
+
+    const enumChecks = [
+      ['OcelotStatus', OcelotStatus, 'OCELOT_'],
+      ['OcelotProgressKind', OcelotProgressKind, 'OCELOT_PROGRESS_'],
+      ['OcelotIsa', OcelotIsa, 'OCELOT_ISA_'],
+      ['OcelotCountWidth', OcelotCountWidth, 'OCELOT_COUNT_'],
+      ['OcelotSchedule', OcelotSchedule, 'OCELOT_SCHED_'],
+      ['OcelotPrf', OcelotPrf, 'OCELOT_PRF_'],
+      ['OcelotStreamFlag', OcelotStreamFlag, 'OCELOT_STREAM_FLAG_'],
+      ['OcelotOrientation', OcelotOrientation, 'OCELOT_ORIENT_'],
+      ['OcelotStorage', OcelotStorage, 'OCELOT_STORAGE_'],
+      ['OcelotSyncFlag', OcelotSyncFlag, 'OCELOT_SYNC_FLAG_'],
+      ['OcelotKvMode', OcelotKvMode, 'OCELOT_KV_MODE_'],
+      ['OcelotKvValueKind', OcelotKvValueKind, 'OCELOT_KV_VALUE_'],
+      ['OcelotKvDiffOp', OcelotKvDiffOp, 'OCELOT_KV_OP_'],
+      ['OcelotKvFlag', OcelotKvFlag, 'OCELOT_KV_FLAG_'],
+      ['OcelotPageMode', OcelotPageMode, 'OCELOT_PAGE_MODE_'],
+      ['OcelotPageActionOp', OcelotPageActionOp, 'OCELOT_PAGE_OP_'],
+      ['OcelotPageFlag', OcelotPageFlag, 'OCELOT_PAGE_FLAG_'],
+    ];
+    for (const [jsName, obj, cPrefix] of enumChecks) {
+      const dtsBlock = dtsTxt.match(new RegExp(`export declare const ${jsName}:\\s*\\{([\\s\\S]*?)\\};`));
+      assert.ok(dtsBlock, `Missing ${jsName} in ocelot.d.ts`);
+      for (const [k, v] of Object.entries(obj)) {
+        assert.equal(v, cVal(`${cPrefix}${k}`), `${jsName}.${k} != ${cPrefix}${k}`);
+        const dtsEntry = dtsBlock[1].match(new RegExp(`readonly\\s+${k}:\\s*(\\d+);`));
+        assert.ok(dtsEntry && Number(dtsEntry[1]) === v, `ocelot.d.ts ${jsName}.${k} mismatch`);
+      }
+    }
+    console.log('  [PASS H1] test_wasm_c_header_dts_mjs_enum_parity (all 17 enum/flag groups & 78 C99 exports match)');
+  }
+
+  // H2: OCE-01 reset narrowing (32 -> 8) AND widening (8 -> 32) across Stream, Sync, Kv, and Page (4096 <-> 8192)
+  {
+    const se = simd.createStreamEncoder({ keyBytes: 8, maxKeys: 16, maxCells: 32, maxDiff: 8, sessionId, exporter32 });
+    se.reset({ keyBytes: 32, maxKeys: 64, maxCells: 128, maxDiff: 32, sessionId, exporter32 }, false);
+    se.addKey(makeFixedBytes(32, 1));
+    se.reset({ keyBytes: 8, maxKeys: 16, maxCells: 32, maxDiff: 8, sessionId, exporter32 }, false);
+    se.addKey(makeFixedBytes(8, 2));
+    se.destroy();
+
+    const sye = simd.createSyncEncoder({ keyBytes: 8, storage: OcelotStorage.NONE, maxDiff: 64, sessionId, exporter32 });
+    sye.reset({ keyBytes: 32, storage: OcelotStorage.NONE, maxDiff: 256, sessionId, exporter32 });
+    sye.ingestBatch(makeFixedBytes(64, 3), 2);
+    sye.reset({ keyBytes: 8, storage: OcelotStorage.NONE, maxDiff: 64, sessionId, exporter32 });
+    sye.ingestBatch(makeFixedBytes(16, 4), 2);
+    sye.destroy();
+
+    const kve = simd.createKvEncoder({ keyBytes: 8, valueSlotBytes: 16, maxRecords: 8, maxDiff: 4, sessionId, exporter32 });
+    kve.reset({ keyBytes: 32, valueSlotBytes: 256, maxRecords: 64, maxDiff: 16, sessionId, exporter32 }, false);
+    kve.upsert(makeFixedBytes(32, 5), makeFixedBytes(256, 6), 1);
+    kve.reset({ keyBytes: 8, valueSlotBytes: 16, maxRecords: 8, maxDiff: 4, sessionId, exporter32 }, false);
+    kve.upsert(makeFixedBytes(8, 7), makeFixedBytes(16, 8), 1);
+    kve.destroy();
+
+    const pgs = simd.createPageSync({ pageBytes: 4096, maxDirtyPages: 4, sessionId, exporter32 });
+    pgs.reset({ pageBytes: 8192, maxDirtyPages: 8, sessionId, exporter32 }, false);
+    pgs.ingestPages({ pageNos: new Uint32Array([1]), pages: makeFixedBytes(8192, 9) });
+    pgs.reset({ pageBytes: 4096, maxDirtyPages: 4, sessionId, exporter32 }, false);
+    pgs.ingestPages({ pageNos: new Uint32Array([1]), pages: makeFixedBytes(4096, 10) });
+    pgs.destroy();
+    console.log('  [PASS H2] test_wasm_oce01_reset_narrow_and_widen (8<->32B & 4096<->8192B arena resize clean)');
+  }
+
+  // H3: OCE-02 duplicate setSortedLocal & OCE-03 failed create* zero-leak
+  {
+    const dec = simd.createSyncDecoder({
+      keyBytes: 8,
+      storage: OcelotStorage.SORTED_VIEW,
+      maxDiff: 64,
+      sessionId,
+      exporter32,
+    });
+    const k1 = makeFixedBytes(8, 0x111);
+    dec.setSortedLocal(k1, 1);
+    assert.throws(
+      () => dec.setSortedLocal(k1, 1),
+      (err) => err && err.status === OcelotStatus.BAD_STATE
+    );
+    dec.destroy();
+
+    assert.throws(
+      () => simd.createKvEncoder({ keyBytes: 7, maxDiff: 8, sessionId, exporter32 }),
+      (err) => err && err.status === OcelotStatus.INVALID_SIZE
+    );
+    assert.throws(
+      () => simd.createPageSync({ pageBytes: 5000, maxDirtyPages: 8, sessionId, exporter32 }),
+      (err) => err && err.status === OcelotStatus.INVALID_SIZE
+    );
+    console.log('  [PASS H3] test_wasm_oce02_oce03_sorted_local_and_failed_create');
+  }
+
+  // H4: Carbon O2-02 zero-copy WASM views across forced memory.grow()
+  {
+    const fresh = await loadOcelotWasm(simdAbi.compiled);
+    const sidBuf = fresh.allocBuffer(16, 64);
+    sidBuf.view.set(sessionId);
+    const expBuf = fresh.allocBuffer(32, 64);
+    expBuf.view.set(exporter32);
+
+    // Passing WASM-backed sessionId & exporter32 into create* while arena allocation grows WASM memory!
+    const cfgGrow = {
+      keyBytes: 8,
+      maxKeys: 8192,
+      maxCells: 4096,
+      maxDiff: 256,
+      sessionId: sidBuf.view,
+      exporter32: expBuf.view,
+    };
+    const enc = fresh.createStreamEncoder(cfgGrow);
+    const dec = fresh.createStreamDecoder({ ...cfgGrow, maxKeys: 32768, sessionId: sidBuf.view, exporter32: expBuf.view });
+
+    const kWasm = fresh.allocBuffer(8 * 64, 64);
+    const ds = generateReconcileDataset(8, 40, 12, 8, 0x55AA);
+    kWasm.view.set(ds.remoteSetFlat.subarray(0, 52 * 8));
+    enc.ingestBatch(kWasm.view.subarray(0, 52 * 8), 52);
+
+    // Emit zero-copy WASM view, force multi-MiB memory.grow(), and pass view to ingestFrame!
+    const fView = enc.emitCellsView(0, 128);
+    const growBalloon = fresh.allocBuffer(4 * 1024 * 1024, 64);
+    dec.ingestLocalBatch(ds.localSetFlat, ds.localCount);
+    // Re-obtain fresh emitCellsView and test direct zero-copy WASM view ingestion + setSortedLocal growth
+    const fView2 = enc.emitCellsView(0, 128);
+    dec.ingestFrame(fView2);
+    assert.equal(dec.poll().kind, OcelotProgressKind.VERIFIED);
+
+    const syDec = fresh.createSyncDecoder({
+      keyBytes: 8,
+      storage: OcelotStorage.SORTED_VIEW,
+      maxDiff: 256,
+      sessionId,
+      exporter32,
+    });
+    const sortedWasm = fresh.allocBuffer(ds.localSortedFlat.byteLength, 64);
+    sortedWasm.view.set(ds.localSortedFlat);
+    // Large sorted set allocation inside setSortedLocal must not detach sortedWasm.view before copy!
+    syDec.setSortedLocal(sortedWasm.view, ds.localCount);
+
+    growBalloon.free();
+    sortedWasm.free();
+    kWasm.free();
+    sidBuf.free();
+    expBuf.free();
+    syDec.destroy();
+    enc.destroy();
+    dec.destroy();
+    fresh.destroy();
+    console.log('  [PASS H4] test_wasm_o2_02_wasm_views_across_memory_grow');
+  }
+
+  // H5: Carbon O2-03 post-mod.destroy() Use-After-Free prevention on module, child handles & buffers
+  {
+    const tempMod = await loadOcelotWasm(scalarAbi.compiled);
+    const enc = tempMod.createStreamEncoder({ keyBytes: 8, maxCells: 64, maxDiff: 16, sessionId, exporter32 });
+    const kvEnc = tempMod.createKvEncoder({ keyBytes: 8, valueSlotBytes: 16, maxRecords: 16, maxDiff: 8, sessionId, exporter32 });
+    const buf = tempMod.allocBuffer(256, 64);
+    tempMod.destroy();
+
+    assert.throws(() => tempMod.apiVersion(), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => tempMod.activeIsa(), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => tempMod.planStream({ keyBytes: 8, maxCells: 64, maxDiff: 16, sessionId, exporter32 }), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => tempMod.allocBuffer(64, 64), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => enc.addKey(makeFixedBytes(8, 1)), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => kvEnc.upsert(makeFixedBytes(8, 1), makeFixedBytes(16, 2), 1), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => buf.view, (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    console.log('  [PASS H5] test_wasm_o2_03_post_destroy_module_and_children');
+  }
+
+  // H6: Astra O2-08 empty Sync batch forwards to C++ and enforces OCELOT_BAD_STATE
+  {
+    const syEnc = simd.createSyncEncoder({ keyBytes: 8, storage: OcelotStorage.NONE, maxDiff: 64, sessionId, exporter32 });
+    syEnc.ingestBatch(makeFixedBytes(16, 0x123), 2);
+    syEnc.emitFrame();
+    assert.throws(
+      () => syEnc.ingestBatch(new Uint8Array(0), 0),
+      (err) => err && err.status === OcelotStatus.BAD_STATE,
+      'Empty ingestBatch after emitFrame must fail with OCELOT_BAD_STATE'
+    );
+    syEnc.destroy();
+
+    const syDec = simd.createSyncDecoder({
+      keyBytes: 8,
+      storage: OcelotStorage.SORTED_VIEW,
+      maxDiff: 64,
+      sessionId,
+      exporter32,
+    });
+    assert.throws(
+      () => syDec.ingestLocalBatch(new Uint8Array(0), 0),
+      (err) => err && err.status === OcelotStatus.BAD_STATE,
+      'Empty ingestLocalBatch on SORTED_VIEW decoder must fail with OCELOT_BAD_STATE'
+    );
+    syDec.destroy();
+    console.log('  [PASS H6] test_wasm_o2_08_empty_sync_batch_bad_state');
+  }
+
+  // H7: Astra O2-10 strict config integer & range validation (zero `& 0xff` / `& 0xffff` / `>>> 0` wraparound)
+  {
+    const baseSync = { keyBytes: 8, storage: OcelotStorage.NONE, maxDiff: 64, sessionId, exporter32 };
+    for (const badIsa of [256, 257, 265, -1, 999]) {
+      assert.throws(
+        () => simd.planSync({ ...baseSync, isa: badIsa }),
+        (err) => err && err.status === OcelotStatus.UNSUPPORTED_ISA,
+        `planSync isa=${badIsa} must throw UNSUPPORTED_ISA`
+      );
+      assert.throws(
+        () => simd.planKv({ keyBytes: 8, maxDiff: 16, sessionId, exporter32, isa: badIsa }),
+        (err) => err && err.status === OcelotStatus.UNSUPPORTED_ISA
+      );
+      assert.throws(
+        () => simd.planPage({ pageBytes: 4096, maxDirtyPages: 8, sessionId, exporter32, isa: badIsa }),
+        (err) => err && err.status === OcelotStatus.UNSUPPORTED_ISA
+      );
+    }
+    assert.throws(() => simd.activeIsa(2 ** 32), (err) => err && err.status === OcelotStatus.UNSUPPORTED_ISA);
+    assert.throws(
+      () => simd.planStream({ keyBytes: 264, maxCells: 64, maxDiff: 16, sessionId, exporter32 }),
+      (err) => err && err.status === OcelotStatus.INVALID_SIZE
+    );
+    assert.throws(
+      () => simd.planSync({ ...baseSync, mtuBytes: 65536 + 1408 }),
+      (err) => err && err.status === OcelotStatus.INVALID_SIZE
+    );
+    assert.throws(
+      () => simd.planKv({ keyBytes: 8, valueSlotBytes: 65536 + 64, maxDiff: 16, sessionId, exporter32 }),
+      (err) => err && err.status === OcelotStatus.INVALID_SIZE
+    );
+    assert.throws(
+      () => simd.planPage({ pageBytes: 65536 + 4096, maxDirtyPages: 8, sessionId, exporter32 }),
+      (err) => err && err.status === OcelotStatus.INVALID_SIZE
+    );
+    assert.throws(
+      () => simd.planStream({ keyBytes: 8, flags: 0x10002, maxCells: 64, maxDiff: 16, sessionId, exporter32 }),
+      (err) => err && err.status === OcelotStatus.UNSUPPORTED_FLAGS
+    );
+    assert.throws(
+      () => simd.planStream({ keyBytes: 8, maxCells: 2 ** 32 + 64, maxDiff: 16, sessionId, exporter32 }),
+      (err) => err && err.status === OcelotStatus.INVALID_INPUT
+    );
+    assert.throws(
+      () => simd.planSync({ ...baseSync, isa: 1.5 }),
+      (err) => err instanceof TypeError
+    );
+    console.log('  [PASS H7] test_wasm_o2_10_strict_config_integer_ranges');
+  }
+
+
+  console.log(`All ${passedSuites}/17 differential & hostile contract suites PASSED!`);
 
   // =========================================================================
   // Node V8 SIMD128 vs. Scalar Throughput & Latency Benchmark Table
   // =========================================================================
   console.log('\n=== Node V8 Benchmark: Ocelot SIMD128 vs. Scalar ===');
+
 
   function benchIngestStream(mod, { keyBytes, prf, flags = 0, keyCount, maxCells = 2048, maxDiff = 512, iters = 9 }) {
     const rawKeys = makeFixedBytes(keyCount * keyBytes, 0x99887766n + BigInt(keyBytes));

@@ -17,6 +17,9 @@
 #  endif
 #endif
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
 namespace ocelot {
 namespace {
 
@@ -3337,3 +3340,5 @@ ocelot_status_t ocelot_kv_decoder_diff_view(
 #    pragma clang attribute pop
 #  endif
 #endif
+
+OCELOT_SWIFTPM_BASELINE_END

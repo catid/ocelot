@@ -302,6 +302,7 @@ static v128_t siphash24_64_wasm(
 
 /* 100% Constant-Time In-Register GF((2^4)^2) OCELOT_WASM_SWIZZLE Single & Dual-Block AES-128-MMO
  * (`0` S-box memory loads, `0` store-forward stalls, 100% bit-exact under `-msimd128` & `-mrelaxed-simd`!) */
+OCELOT_NOINLINE void wasm_simd128_gf64_mul_batch(const uint64_t* a, const uint64_t* b, uint64_t* out, size_t count) noexcept;
 static inline void tu_v2_gf64_mul_batch(const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept { wasm_simd128_gf64_mul_batch(a, b, out, n); }
 #define OCELOT_SYNC_ISA_WASM_SIMD128 1
 #include "ocelot_sync_generic_impl.hpp"

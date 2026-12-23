@@ -8,7 +8,7 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 
 | Mathematical / Protocol Object | Source Symbol (`include/ocelot.h`) | Exact Layout / Value |
 | :--- | :--- | :--- |
-| Public C99 ABI inventory | `cmake/ocelot.map` | Exact `50` `OCELOT_1.0` exports (`4` common `ocelot_*` + `27` `ocelot_stream_*` + `19` `ocelot_sync_*`) |
+| Public C99 ABI inventory | `cmake/ocelot.map` | Exact `78` `OCELOT_2.0` exports (`4` common `ocelot_*` + `27` `ocelot_stream_*` + `19` `ocelot_sync_*` + `19` `ocelot_kv_*` + `9` `ocelot_page_*`) |
 | Workspace alignment | `OCELOT_WORKSPACE_ALIGNMENT` | `64` bytes (`ArenaSlicer` & `sync_align64_checked`) |
 | Runtime ISA selector enum | `ocelot_isa_t` (`include/ocelot.h:115–127`) | `OCELOT_ISA_{AUTO,SCALAR,SSSE3,AVX2,AVX2_GFNI,AVX512,AVX512_GFNI_VAES,NEON_V80,NEON_PMULL,WASM_SIMD128}` (`0..9`) |
 | Stream session config & plan | `ocelot_stream_config_t`, `ocelot_stream_plan_t` | `56 B` LP64 / `48 B` ILP32 config (`key_bytes`, `count_width`, `schedule`, `prf`, `isa`, `flags`, `session_id[16]`, nullable `exporter_32`, `remote_commitment_32`); `64 B` LP64 / `36 B` ILP32 plan |
@@ -20,9 +20,9 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 
 ---
 
-## 2. `15`-Slot Per-TU Dispatch Table (`src/internal/ocelot_kernels.hpp:241–351`)
+## 2. `19`-Slot Per-TU Dispatch Table (`src/internal/ocelot_kernels.hpp:241–351`)
 
-`sizeof(OcelotKernelTable) == 136` on LP64: byte offset `0` holds `ocelot_isa_t isa_id` (`4 B` + `4 B` alignment padding), byte offset `8` holds `const char* isa_name` (`8 B`), and byte offsets `16..128` hold the **`15` non-null kernel function pointers**. Each of the `9` canonical per-TU getters (`ocelot_get_kernels_*`) populates all `15` slots for its target ISA; the isolated pure-`SSSE3` sync TU (`ocelot_get_sync_kernels_ssse3_pure` in `src/kernels/ocelot_sync_ssse3.cpp`, compiled with `-mssse3 -mno-pclmul -mno-aes`) delegates stream slots `1..9` (`16..80`) to scalar fallbacks while populating sync slots `10..15` (`88..128`) with pure-`SSSE3` 8-lane Karatsuba `clmul8` / `PSHUFB` kernels (while `OCELOT_ISA_SSSE3` resolves to `+PCLMUL` `kSsse3Kernels` whenever `PCLMULQDQ` is present).
+`sizeof(OcelotKernelTable) == 168` on LP64: byte offset `0` holds `ocelot_isa_t isa_id` (`4 B` + `4 B` alignment padding), byte offset `8` holds `const char* isa_name` (`8 B`), and byte offsets `16..160` hold the **`19` non-null kernel function pointers**. Each of the `9` canonical per-TU getters (`ocelot_get_kernels_*`) populates all `19` slots for its target ISA; the isolated pure-`SSSE3` sync TU (`ocelot_get_sync_kernels_ssse3_pure` in `src/kernels/ocelot_sync_ssse3.cpp`, compiled with `-mssse3 -mno-pclmul -mno-aes`) delegates stream slots `1..9` (`16..80`) to scalar fallbacks while populating sync slots `10..15` (`88..128`) with pure-`SSSE3` 8-lane Karatsuba `clmul8` / `PSHUFB` kernels (while `OCELOT_ISA_SSSE3` resolves to `+PCLMUL` `kSsse3Kernels` whenever `PCLMULQDQ` is present).
 
 | Slot | Offset (LP64) | `OcelotKernelTable` Field | Mathematical Operation |
 | ---: | ---: | :--- | :--- |
@@ -43,6 +43,10 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 | `13` | `112` | `sync_binary_factor` | `512`-column (`8 × 64`-bit) slab-major M4RI factorization with `4`-bit subset-XOR lookup tables (`prev = m & (m - 1)`; `6`-bit `64`-entry tables when `nz_cnt >= 640` on both `AVX-512` and `AVX2`) |
 | `14` | `120` | `sync_binary_backsub` | `512`-column slab-major M4RI back-substitution (`4`-bit `16`-entry subset-XOR lookup tables for Stage-2A local groups; `8`-bit `256`-entry subset-XOR tables for Stage-2B global core in `src/kernels/ocelot_sync_m4ri_impl.hpp:949–1075`) |
 | `15` | `128` | `sync_recover_tile` | Inverse `4`-round Feistel full-key reconstruction from $`(u_i, v_i)`$ + two-lane `DualVtc128` hashing |
+| `16` | `136` | `kv_moments_batch` | Batched Horner key evaluation $`\tau(k) = \bigoplus k_\ell \alpha^\ell`$ and $`\mathbb{F}_{2^{64}}`$ (`0x1B`) weighted moments $`(w \tau, w \tau^2, w k_\ell)`$ |
+| `17` | `144` | `kv_cells_xor_purity_scan` | `64`-cell block SIMD XOR/Mersenne-$`p`$ merge + rank-1 Cauchy–Schwarz $`S_1^2 = S_0 S_2`$ purity bitmask scan |
+| `18` | `152` | `page_digest_tags_syndromes` | Single-pass `128`-bit page digest + `64 × 12`-bit sub-block tags (`96 B`) + $`2t`$-row `GF(256)` (`0x11D`) Cauchy syndromes |
+| `19` | `160` | `page_cauchy0x11d_apply_64b` | Vectorized `64 B`-aligned `GF(256)` (`0x11D`) Cauchy sub-block linear combination (`VGF2P8MULB` / `PSHUFB` / `TBL` / `swizzle`) |
 
 ---
 
@@ -74,3 +78,14 @@ This reference maps every mathematical object, `.rodata` table, wire header fiel
 | Stateless 1-bit $`\mathbb{Z}/4\mathbb{Z} \to \mathbb{F}_2`$ projection | `src/internal/ocelot_sync_plane2.hpp:58–62` | `sync_stateless_rhs_bit(n_inc, rx_a_hi, local_b4)` (`((n_inc - a4 + b4) & 3) >> 1`) applied prior to `owner[]` disjoint-leaf push-down |
 | `512`-col slab-major `M4RI` & `11`-row `GF(256)` completion | `src/core/ocelot_sync_m4ri.cpp`, `src/core/ocelot_sync_plane2.cpp:469–615` | `sync_binary_factor` (`4`-bit subset-XOR lookup; `6`-bit on `AVX-512` & `AVX2` + parallel trailing slabs; `nz_r` sized to `C <= 6,144`), `sync_binary_backsub` (`4`-bit local / `8`-bit global core tables), `sync_dense_complete` (`11` `0x11B` field rows with packed stateless orientation byte in `B[r].b[pv]`) |
 | `DualVtc128` barrier, partition, sort & duplicate check | `src/core/ocelot_sync_commit.cpp:170–385` | `sync_verify_commit`: reconstruct keys & `DualVtc128` sums, check `cand_vtc{0,1} == target_vtc{0,1}`, partition directions, MSB `radix_sort_keys_lex` + duplicate rejection before `SyncDecState::kVerified` |
+
+---
+
+## 5. Key-Value, Multiset & Page Delta-Sync Mapping (`src/core/ocelot_kv.cpp`, `src/core/ocelot_page.cpp`, `src/kernels/ocelot_v2_kernels_impl.hpp`)
+
+| Mathematical Object (Chapter 7) | Source File & Symbol | Implementation Details |
+| :--- | :--- | :--- |
+| KV wire headers (`OCKV` / `OCKC` `2.0`) | `include/ocelot.h`, `src/core/ocelot_kv.cpp` | `48 B` anchor (`0x564B434F` `"OCKV"`, `session_id[16]`, `DualVtc128` `vtc_sum128[16]`) + `20 B` continuation (`0x434B434F` `"OCKC"`) |
+| Rank-1 Cauchy–Schwarz `MAP` & `F_(2^61-1)` `MULTISET` | `src/core/ocelot_kv.cpp`, `src/kernels/ocelot_v2_kernels_impl.hpp` | `tu_kv_moments_batch` (Slot `16`), `tu_kv_cells_xor_purity_scan` (Slot `17`), `v2_fp61_mul` (`2^61 - 1` shift-add reduction), inline `0..512 B` `v_A ^ v_B` + `128`-bit `OVERSIZE` digest peeling |
+| Sub-page digest, `12`-bit tags & `0x11D` syndromes | `src/core/ocelot_page.cpp`, `src/kernels/ocelot_v2_kernels_impl.hpp` | `tu_page_digest_tags_syndromes` (Slot `18`: `64` sub-blocks of `64/128/256 B`, `96 B` packed `tag12` in `PATCH_1RTT`, $`2t \cdot B_s`$ `0x11D` syndromes in `ONEWAY_0RTT`) |
+| `0x11D` BM + Chien + Forney sub-block solver | `src/core/ocelot_page.cpp` | `page_solve_subblocks_0x11d` + `tu_page_cauchy0x11d_apply_64b` (Slot `19`), `OCPD` (`0x4450434F`) `SipHash-2-4-128` authenticated patch framing, `128`-bit per-page target digest gate |

@@ -96,6 +96,9 @@
 extern "C" int OCELOT_WASM_HOST_ENTROPY_FN(uint8_t* dst, size_t len) noexcept;
 #endif
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
 namespace ocelot {
 
 /* Single non-COMDAT .rodata table definitions (> 256 B shared across TUs; 0 .init_array, 0 COMDAT groups) */
@@ -1348,3 +1351,5 @@ const OcelotKernelTable* ocelot_resolve_sync_kernels(
 }
 
 } // namespace ocelot
+
+OCELOT_SWIFTPM_BASELINE_END

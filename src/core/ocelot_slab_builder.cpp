@@ -9,6 +9,9 @@
 
 #include "ocelot_core_internal.hpp"
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
 namespace ocelot {
 namespace {
 
@@ -1390,3 +1393,5 @@ ocelot_status_t ocelot_stream_encoder_emit_cells(
 }
 
 } // extern "C"
+
+OCELOT_SWIFTPM_BASELINE_END

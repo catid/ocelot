@@ -1,6 +1,6 @@
 # Chapter 6: Grouped Payload Recovery (`G_grp = 128`), `512`-Column M4RI & Stateless Mod-4 Orientation
 
-[← Chapter 5: One-Way Rateless Sync — Whitening, GF(2^48) & Two-Tree BCH(3)](05-rateless-sync-haar-bch3.md) | [Index (`math_details.md`)](../../math_details.md)
+[← Chapter 5: One-Way Rateless Sync — Whitening, GF(2^48) & Two-Tree BCH(3)](05-rateless-sync-haar-bch3.md) | [Index (`math_details.md`)](../../math_details.md) | [Chapter 7: KV, Multiset & Page Delta-Sync →](07-kv-multiset-and-page-delta-sync.md)
 
 Assuming distinct 48-bit locators on $`\Delta`$ (any rare $`2^{-48}`$ collision is rejected at `DualVtc128` verification, barring a simultaneous `DualVtc128` collision, see [§5.5](05-rateless-sync-haar-bch3.md)), once Plane 1 recovers the sorted set of distinct difference locators $`\mathcal{U} = \{u_0 \lt u_1 \lt \dots \lt u_{d-1}\} \subset \mathbb{F}_{2^{48}}`$, **Plane 2 (Payload & Orientation Recovery)** reconstructs each item's $`P = K - 6`$-byte residual value $`v_i \in \{0, 1\}^{8P}`$ (`2 B`, `10 B`, or `26 B`), applies the inverse 4-round Feistel permutation to recover full $`K`$-byte keys $`x_i`$, classifies each key into $`A \setminus B`$ (`remote_only`) or $`B \setminus A`$ (`local_only`), and verifies `DualVtc128` plus canonical duplicate-free ordering before publishing outputs.
 

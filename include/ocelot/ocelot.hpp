@@ -1,5 +1,5 @@
 /*
- * Ocelot (OCELOT_1.0) — Header-Only Zero-Exception C++20 Interface
+ * Ocelot (OCELOT_2.0) — Header-Only Zero-Exception C++20 Interface
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
@@ -80,6 +80,24 @@ inline Result<ocelot_sync_plan_t> sync_plan(
 {
     ocelot_sync_plan_t pl{};
     const ocelot_status_t st = ocelot_sync_plan(&cfg, max_threads, &pl);
+    return {pl, st};
+}
+
+inline Result<ocelot_kv_plan_t> kv_plan(
+    const ocelot_kv_config_t& cfg,
+    uint32_t max_threads = 1u) noexcept
+{
+    ocelot_kv_plan_t pl{};
+    const ocelot_status_t st = ocelot_kv_plan(&cfg, max_threads, &pl);
+    return {pl, st};
+}
+
+inline Result<ocelot_page_plan_t> page_plan(
+    const ocelot_page_config_t& cfg,
+    uint32_t max_threads = 1u) noexcept
+{
+    ocelot_page_plan_t pl{};
+    const ocelot_status_t st = ocelot_page_plan(&cfg, max_threads, &pl);
     return {pl, st};
 }
 
@@ -891,7 +909,393 @@ private:
     bool                   owned_{false};
 };
 
+
+/* ==========================================================================
+ * OCELOT_2.0: Zero-Exception C++20 KV-Map/Multiset & Page-Sync RAII Wrappers
+ * ========================================================================== */
+
+struct KvDiffView {
+    std::span<const ocelot_kv_diff_entry_t> entries{};
+    std::span<const uint8_t>                key_arena{};
+    size_t                                  key_stride{0};
+    std::span<const uint8_t>                value_arena{};
+
+    constexpr std::span<const uint8_t> key_of(const ocelot_kv_diff_entry_t& e) const noexcept {
+        return key_arena.subspan(e.key_offset, key_stride);
+    }
+
+    constexpr std::span<const uint8_t> inline_value_of(const ocelot_kv_diff_entry_t& e) const noexcept {
+        if (e.op == OCELOT_KV_OP_DELETE ||
+            e.op == OCELOT_KV_OP_INSERT_OVERSIZE ||
+            e.op == OCELOT_KV_OP_MUTATE_OVERSIZE ||
+            e.op == OCELOT_KV_OP_MULTISET_DELTA ||
+            e.value_bytes == 0u) {
+            return {};
+        }
+        return value_arena.subspan(e.value_offset, e.value_bytes);
+    }
+};
+
+class KvEncoder {
+public:
+    constexpr KvEncoder() noexcept = default;
+    ~KvEncoder() noexcept { reset_handle(); }
+
+    KvEncoder(const KvEncoder&) = delete;
+    KvEncoder& operator=(const KvEncoder&) = delete;
+
+    KvEncoder(KvEncoder&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)),
+          owned_(std::exchange(other.owned_, false)) {}
+
+    KvEncoder& operator=(KvEncoder&& other) noexcept {
+        if (this != &other) {
+            reset_handle();
+            handle_ = std::exchange(other.handle_, nullptr);
+            owned_  = std::exchange(other.owned_, false);
+        }
+        return *this;
+    }
+
+    static Result<KvEncoder> create(
+        const ocelot_kv_config_t& cfg,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        static const ocelot_allocator_t alloc = system_allocator();
+        ocelot_kv_encoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_kv_encoder_create(&cfg, &alloc, exec, &h);
+        return {KvEncoder(h, st == OCELOT_OK && h != nullptr), st};
+    }
+
+    static Result<KvEncoder> init_in_arena(
+        const ocelot_kv_config_t& cfg,
+        std::span<uint8_t> arena,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        ocelot_kv_encoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_kv_encoder_init(
+            &cfg, arena.data(), arena.size(), exec, &h);
+        return {KvEncoder(h, false), st};
+    }
+
+    ocelot_status_t reset(
+        const ocelot_kv_config_t* cfg = nullptr,
+        const ocelot_exec_t* exec = nullptr,
+        bool keep_records = false) noexcept
+    {
+        return ocelot_kv_encoder_reset(handle_, cfg, exec, keep_records ? 1u : 0u);
+    }
+
+    ocelot_status_t ingest_batch(const ocelot_kv_batch_t& batch) noexcept {
+        return ocelot_kv_encoder_ingest_batch(handle_, &batch);
+    }
+
+    ocelot_status_t upsert(
+        const void* key,
+        const void* value,
+        uint32_t value_bytes,
+        int32_t multiplicity = 1) noexcept
+    {
+        return ocelot_kv_encoder_upsert(handle_, key, value, value_bytes, multiplicity);
+    }
+
+    ocelot_status_t merge_partial(const KvEncoder& src) noexcept {
+        return ocelot_kv_encoder_merge_partial(handle_, src.handle_);
+    }
+
+    Result<size_t> emit_cells(
+        uint32_t cell_start,
+        uint32_t cell_count,
+        std::span<uint8_t> dst) noexcept
+    {
+        size_t written = 0u;
+        const ocelot_status_t st = ocelot_kv_encoder_emit_cells(
+            handle_, cell_start, cell_count, dst.data(), dst.size(), &written);
+        return {written, st};
+    }
+
+    ocelot_kv_encoder_t*       raw() & noexcept { return handle_; }
+    const ocelot_kv_encoder_t* raw() const & noexcept { return handle_; }
+    ocelot_kv_encoder_t*       raw() && = delete;
+    const ocelot_kv_encoder_t* raw() const && = delete;
+
+private:
+    explicit constexpr KvEncoder(ocelot_kv_encoder_t* h, bool owned) noexcept
+        : handle_(h), owned_(owned) {}
+    void reset_handle() noexcept {
+        if (handle_ && owned_) {
+            ocelot_kv_encoder_destroy(handle_);
+        }
+        handle_ = nullptr;
+        owned_  = false;
+    }
+    ocelot_kv_encoder_t* handle_{nullptr};
+    bool                 owned_{false};
+};
+
+class KvDecoder {
+public:
+    constexpr KvDecoder() noexcept = default;
+    ~KvDecoder() noexcept { reset_handle(); }
+
+    KvDecoder(const KvDecoder&) = delete;
+    KvDecoder& operator=(const KvDecoder&) = delete;
+
+    KvDecoder(KvDecoder&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)),
+          owned_(std::exchange(other.owned_, false)) {}
+
+    KvDecoder& operator=(KvDecoder&& other) noexcept {
+        if (this != &other) {
+            reset_handle();
+            handle_ = std::exchange(other.handle_, nullptr);
+            owned_  = std::exchange(other.owned_, false);
+        }
+        return *this;
+    }
+
+    static Result<KvDecoder> create(
+        const ocelot_kv_config_t& cfg,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        static const ocelot_allocator_t alloc = system_allocator();
+        ocelot_kv_decoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_kv_decoder_create(&cfg, &alloc, exec, &h);
+        return {KvDecoder(h, st == OCELOT_OK && h != nullptr), st};
+    }
+
+    static Result<KvDecoder> init_in_arena(
+        const ocelot_kv_config_t& cfg,
+        std::span<uint8_t> arena,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        ocelot_kv_decoder_t* h = nullptr;
+        const ocelot_status_t st = ocelot_kv_decoder_init(
+            &cfg, arena.data(), arena.size(), exec, &h);
+        return {KvDecoder(h, false), st};
+    }
+
+    ocelot_status_t reset(
+        const ocelot_kv_config_t* cfg = nullptr,
+        const ocelot_exec_t* exec = nullptr,
+        bool keep_records = false) noexcept
+    {
+        return ocelot_kv_decoder_reset(handle_, cfg, exec, keep_records ? 1u : 0u);
+    }
+
+    ocelot_status_t ingest_local_batch(const ocelot_kv_batch_t& batch) noexcept {
+        return ocelot_kv_decoder_ingest_local_batch(handle_, &batch);
+    }
+
+    ocelot_status_t ingest_frame(std::span<const uint8_t> frame) noexcept {
+        return ocelot_kv_decoder_ingest_frame(handle_, frame.data(), frame.size());
+    }
+
+    Result<ocelot_progress_t> poll(uint32_t work_budget = 0xFFFFFFFFu) noexcept {
+        ocelot_progress_t prog{};
+        const ocelot_status_t st = ocelot_kv_decoder_poll(handle_, work_budget, &prog);
+        return {prog, st};
+    }
+
+    Result<KvDiffView> diff_view() const & noexcept {
+        ocelot_kv_diff_view_t raw_v{};
+        const ocelot_status_t st = ocelot_kv_decoder_diff_view(handle_, &raw_v);
+        if (st != OCELOT_OK) return {KvDiffView{}, st};
+        KvDiffView out{};
+        out.entries = {raw_v.entries, raw_v.count};
+        out.key_arena = {raw_v.key_arena, raw_v.count * raw_v.key_stride};
+        out.key_stride = raw_v.key_stride;
+        out.value_arena = {raw_v.value_arena, raw_v.value_arena_bytes};
+        return {out, OCELOT_OK};
+    }
+    Result<KvDiffView> diff_view() const && = delete;
+
+    ocelot_kv_decoder_t*       raw() & noexcept { return handle_; }
+    const ocelot_kv_decoder_t* raw() const & noexcept { return handle_; }
+    ocelot_kv_decoder_t*       raw() && = delete;
+    const ocelot_kv_decoder_t* raw() const && = delete;
+
+private:
+    explicit constexpr KvDecoder(ocelot_kv_decoder_t* h, bool owned) noexcept
+        : handle_(h), owned_(owned) {}
+    void reset_handle() noexcept {
+        if (handle_ && owned_) {
+            ocelot_kv_decoder_destroy(handle_);
+        }
+        handle_ = nullptr;
+        owned_  = false;
+    }
+    ocelot_kv_decoder_t* handle_{nullptr};
+    bool                 owned_{false};
+};
+
+struct PageResultView {
+    std::span<const ocelot_page_action_t> actions{};
+    std::span<const uint8_t>              healed_pages{};
+    size_t                                healed_count{0};
+    size_t                                deleted_count{0};
+    std::span<const ocelot_page_action_t> needs_full_fetch{};
+    uint32_t                              page_bytes{4096u};
+
+    constexpr std::span<const uint8_t> healed_page_of(const ocelot_page_action_t& a) const noexcept {
+        if (a.op != OCELOT_PAGE_OP_HEALED || a.healed_offset == 0xFFFFFFFFu || healed_pages.empty()) {
+            return {};
+        }
+        return healed_pages.subspan(a.healed_offset, page_bytes);
+    }
+};
+
+class PageSync {
+public:
+    constexpr PageSync() noexcept = default;
+    ~PageSync() noexcept { reset_handle(); }
+
+    PageSync(const PageSync&) = delete;
+    PageSync& operator=(const PageSync&) = delete;
+
+    PageSync(PageSync&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)),
+          page_bytes_(std::exchange(other.page_bytes_, 4096u)),
+          owned_(std::exchange(other.owned_, false)) {}
+
+    PageSync& operator=(PageSync&& other) noexcept {
+        if (this != &other) {
+            reset_handle();
+            handle_     = std::exchange(other.handle_, nullptr);
+            page_bytes_ = std::exchange(other.page_bytes_, 4096u);
+            owned_      = std::exchange(other.owned_, false);
+        }
+        return *this;
+    }
+
+    static Result<PageSync> create(
+        const ocelot_page_config_t& cfg,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        static const ocelot_allocator_t alloc = system_allocator();
+        ocelot_page_sync_t* h = nullptr;
+        const ocelot_status_t st = ocelot_page_sync_create(&cfg, &alloc, exec, &h);
+        const uint32_t pb = (cfg.page_bytes == 0u) ? 4096u : cfg.page_bytes;
+        return {PageSync(h, pb, st == OCELOT_OK && h != nullptr), st};
+    }
+
+    static Result<PageSync> init_in_arena(
+        const ocelot_page_config_t& cfg,
+        std::span<uint8_t> workspace,
+        const ocelot_exec_t* exec = nullptr) noexcept
+    {
+        ocelot_page_sync_t* h = nullptr;
+        const ocelot_status_t st = ocelot_page_sync_init(
+            &cfg, workspace.data(), workspace.size(), exec, &h);
+        const uint32_t pb = (cfg.page_bytes == 0u) ? 4096u : cfg.page_bytes;
+        return {PageSync(h, pb, false), st};
+    }
+
+    ocelot_status_t reset(
+        const ocelot_page_config_t* cfg = nullptr,
+        const ocelot_exec_t* exec = nullptr,
+        bool keep_pages = false) noexcept
+    {
+        const ocelot_status_t st = ocelot_page_sync_reset(handle_, cfg, exec, keep_pages ? 1u : 0u);
+        if (st == OCELOT_OK && cfg != nullptr) {
+            page_bytes_ = (cfg->page_bytes == 0u) ? 4096u : cfg->page_bytes;
+        }
+        return st;
+    }
+
+    ocelot_status_t ingest_pages(
+        const uint32_t* page_nos,
+        const void* pages_contiguous,
+        size_t page_stride,
+        size_t count) noexcept
+    {
+        return ocelot_page_sync_ingest_pages(
+            handle_, page_nos, pages_contiguous, page_stride, nullptr, nullptr, count);
+    }
+
+    ocelot_status_t ingest_pages_callback(
+        const uint32_t* page_nos,
+        ocelot_page_lookup_fn_t lookup_fn,
+        void* lookup_ctx,
+        size_t count) noexcept
+    {
+        return ocelot_page_sync_ingest_pages(
+            handle_, page_nos, nullptr, 0u, lookup_fn, lookup_ctx, count);
+    }
+
+    Result<size_t> emit_sketch(
+        uint32_t cell_start,
+        uint32_t cell_count,
+        std::span<uint8_t> dst) noexcept
+    {
+        size_t written = 0u;
+        const ocelot_status_t st = ocelot_page_sync_emit_sketch(
+            handle_, cell_start, cell_count, dst.data(), dst.size(), &written);
+        return {written, st};
+    }
+
+    Result<size_t> build_patch(
+        std::span<const uint8_t> sketch_frame,
+        ocelot_page_lookup_fn_t primary_lookup_fn,
+        void* primary_lookup_ctx,
+        std::span<uint8_t> patch_dst) noexcept
+    {
+        const size_t flen = sketch_frame.size();
+        size_t written = 0u;
+        const ocelot_status_t st = ocelot_page_sync_build_patch(
+            handle_, sketch_frame.data(), &flen, 1u,
+            primary_lookup_fn, primary_lookup_ctx,
+            patch_dst.data(), patch_dst.size(), &written);
+        return {written, st};
+    }
+
+    Result<PageResultView> apply(
+        std::span<const uint8_t> wire_data,
+        ocelot_page_lookup_fn_t replica_lookup_fn,
+        void* replica_lookup_ctx) & noexcept
+    {
+        ocelot_page_result_t raw_r{};
+        const ocelot_status_t st = ocelot_page_sync_apply(
+            handle_, wire_data.data(), wire_data.size(),
+            replica_lookup_fn, replica_lookup_ctx, &raw_r);
+        if (st != OCELOT_OK) return {PageResultView{}, st};
+        PageResultView out{};
+        out.actions = {raw_r.actions, raw_r.action_count};
+        out.healed_pages = {
+            raw_r.healed_pages,
+            raw_r.healed_pages ? (raw_r.healed_count * static_cast<size_t>(page_bytes_)) : 0u
+        };
+        out.healed_count = raw_r.healed_count;
+        out.deleted_count = raw_r.deleted_count;
+        out.needs_full_fetch = {raw_r.needs_full_fetch, raw_r.needs_full_fetch_count};
+        out.page_bytes = page_bytes_;
+        return {out, OCELOT_OK};
+    }
+    Result<PageResultView> apply(std::span<const uint8_t>, ocelot_page_lookup_fn_t, void*) && = delete;
+
+    ocelot_page_sync_t*       raw() & noexcept { return handle_; }
+    const ocelot_page_sync_t* raw() const & noexcept { return handle_; }
+    ocelot_page_sync_t*       raw() && = delete;
+    const ocelot_page_sync_t* raw() const && = delete;
+
+private:
+    explicit constexpr PageSync(ocelot_page_sync_t* h, uint32_t pb, bool owned) noexcept
+        : handle_(h), page_bytes_(pb), owned_(owned) {}
+    void reset_handle() noexcept {
+        if (handle_ && owned_) {
+            ocelot_page_sync_destroy(handle_);
+        }
+        handle_     = nullptr;
+        page_bytes_ = 4096u;
+        owned_      = false;
+    }
+    ocelot_page_sync_t* handle_{nullptr};
+    uint32_t            page_bytes_{4096u};
+    bool                owned_{false};
+};
+
 } // namespace v1
+namespace v2 = v1;
 } // namespace ocelot
 
 #endif /* OCELOT_HPP */

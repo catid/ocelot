@@ -1,4 +1,4 @@
-"""Zero-allocation, fork-safe Python bindings for catid/ocelot (OCELOT_1.0, 50 exports)."""
+"""Zero-allocation, fork-safe Python bindings for catid/ocelot (OCELOT_2.0, 78 exports)."""
 from __future__ import annotations
 
 import ctypes
@@ -207,15 +207,21 @@ def workspace_alignment() -> int:
 
 
 def stream_estimated_wire_crossover(set_cardinality: int, key_bytes: int) -> int:
-    return int(_ffi.lib.ocelot_stream_estimated_wire_crossover(int(set_cardinality), int(key_bytes)))
+    sc = _check_uint(set_cardinality, 32, "set_cardinality")
+    kb = _check_uint(key_bytes, 32, "key_bytes")
+    return int(_ffi.lib.ocelot_stream_estimated_wire_crossover(sc, kb))
 
 
 def stream_burst_interleave32_frame(slot_idx: int) -> int:
-    return int(_ffi.lib.ocelot_stream_burst_interleave32_frame(int(slot_idx)))
+    si = _check_uint(slot_idx, 32, "slot_idx")
+    return int(_ffi.lib.ocelot_stream_burst_interleave32_frame(si))
 
 
 def stream_schedule_tx_frame(tx_slot: int, anchor_dup_slot: int, use_interleave32: bool = True) -> int:
-    return int(_ffi.lib.ocelot_stream_schedule_tx_frame(int(tx_slot), int(anchor_dup_slot), 1 if use_interleave32 else 0))
+    ts = _check_uint(tx_slot, 32, "tx_slot")
+    ad = _check_uint(anchor_dup_slot, 32, "anchor_dup_slot")
+    ui = _check_bool(use_interleave32, "use_interleave32")
+    return int(_ffi.lib.ocelot_stream_schedule_tx_frame(ts, ad, 1 if ui else 0))
 
 
 @dataclass(frozen=True)
@@ -329,11 +335,13 @@ class StreamPlan:
     _raw: _ffi.OcelotStreamPlanC
 
     def frame_bytes(self, cell_start: int, cell_count: int) -> int:
+        cs = _check_uint(cell_start, 32, "cell_start")
+        cc = _check_uint(cell_count, 32, "cell_count")
         out = ctypes.c_size_t(0)
         _check(
             int(
                 _ffi.lib.ocelot_stream_frame_bytes(
-                    ctypes.byref(self._raw), int(cell_start), int(cell_count), ctypes.byref(out)
+                    ctypes.byref(self._raw), cs, cc, ctypes.byref(out)
                 )
             )
         )
@@ -402,7 +410,7 @@ class StreamConfig:
     def plan(self, max_threads: int = 1) -> StreamPlan:
         raw_cfg, _e, _c = self._to_c()
         raw_plan = _ffi.OcelotStreamPlanC()
-        _check(int(_ffi.lib.ocelot_stream_plan(ctypes.byref(raw_cfg), int(max_threads), ctypes.byref(raw_plan))))
+        _check(int(_ffi.lib.ocelot_stream_plan(ctypes.byref(raw_cfg), _check_uint(max_threads, 32, 'max_threads'), ctypes.byref(raw_plan))))
         return StreamPlan(
             encoder_workspace_bytes=int(raw_plan.encoder_workspace_bytes),
             decoder_workspace_bytes=int(raw_plan.decoder_workspace_bytes),
@@ -943,7 +951,7 @@ class SyncConfig:
     def plan(self, max_threads: int = 1) -> SyncPlan:
         raw_cfg, _e = self._to_c()
         raw_plan = _ffi.OcelotSyncPlanC()
-        _check(int(_ffi.lib.ocelot_sync_plan(ctypes.byref(raw_cfg), int(max_threads), ctypes.byref(raw_plan))))
+        _check(int(_ffi.lib.ocelot_sync_plan(ctypes.byref(raw_cfg), _check_uint(max_threads, 32, 'max_threads'), ctypes.byref(raw_plan))))
         return SyncPlan(
             encoder_workspace_bytes=int(raw_plan.encoder_workspace_bytes),
             decoder_workspace_bytes=int(raw_plan.decoder_workspace_bytes),
@@ -1299,6 +1307,710 @@ class SyncDecoder:
         return v.remote_only, v.local_only
 
 
+
+# ---------------------------------------------------------------------------
+# 4. Key-Value Map & Arbitrary-Multiplicity Multiset Engine (`ocelot_kv_*`)
+# ---------------------------------------------------------------------------
+import threading as _threading
+
+OCELOT_KV_WIRE_MAGIC_ANCHOR = _ffi.OCELOT_KV_WIRE_MAGIC_ANCHOR
+OCELOT_KV_WIRE_MAGIC_CONT = _ffi.OCELOT_KV_WIRE_MAGIC_CONT
+OCELOT_KV_WIRE_MAJOR = _ffi.OCELOT_KV_WIRE_MAJOR
+OCELOT_KV_WIRE_MINOR = _ffi.OCELOT_KV_WIRE_MINOR
+OCELOT_KV_WIRE_HEADER_BYTES = _ffi.OCELOT_KV_WIRE_HEADER_BYTES
+OCELOT_KV_WIRE_CONT_HEADER_BYTES = _ffi.OCELOT_KV_WIRE_CONT_HEADER_BYTES
+OCELOT_KV_PACKET0_CELLS = _ffi.OCELOT_KV_PACKET0_CELLS
+OCELOT_KV_MAX_INLINE_BYTES = _ffi.OCELOT_KV_MAX_INLINE_BYTES
+OCELOT_KV_DEFAULT_INLINE = _ffi.OCELOT_KV_DEFAULT_INLINE
+OCELOT_KV_MAX_DIFF = _ffi.OCELOT_KV_MAX_DIFF
+OCELOT_KV_FLAG_NONE = _ffi.OCELOT_KV_FLAG_NONE
+OCELOT_KV_FLAG_PINSKETCH_D32 = _ffi.OCELOT_KV_FLAG_PINSKETCH_D32
+OCELOT_KV_FLAG_PUBLIC_SESSION = _ffi.OCELOT_KV_FLAG_PUBLIC_SESSION
+
+OCELOT_PAGE_WIRE_MAGIC_SKETCH = _ffi.OCELOT_PAGE_WIRE_MAGIC_SKETCH
+OCELOT_PAGE_WIRE_MAGIC_PATCH = _ffi.OCELOT_PAGE_WIRE_MAGIC_PATCH
+OCELOT_PAGE_WIRE_MAJOR = _ffi.OCELOT_PAGE_WIRE_MAJOR
+OCELOT_PAGE_WIRE_MINOR = _ffi.OCELOT_PAGE_WIRE_MINOR
+OCELOT_PAGE_SUBBLOCKS = _ffi.OCELOT_PAGE_SUBBLOCKS
+OCELOT_PAGE_TAGS_BYTES = _ffi.OCELOT_PAGE_TAGS_BYTES
+OCELOT_PAGE_MAX_DIRTY_PAGES = _ffi.OCELOT_PAGE_MAX_DIRTY_PAGES
+OCELOT_PAGE_FLAG_NONE = _ffi.OCELOT_PAGE_FLAG_NONE
+OCELOT_PAGE_FLAG_PUBLIC_SESSION = _ffi.OCELOT_PAGE_FLAG_PUBLIC_SESSION
+OCELOT_PAGE_FLAG_DIGEST_ONLY = _ffi.OCELOT_PAGE_FLAG_DIGEST_ONLY
+
+
+class KvMode(IntEnum):
+    MAP = 0
+    MULTISET = 1
+
+
+class KvValueKind(IntEnum):
+    FIXED = 0
+    VARLEN = 1
+
+
+class KvDiffOp(IntEnum):
+    INSERT = 0
+    DELETE = 1
+    MUTATE = 2
+    INSERT_OVERSIZE = 3
+    MUTATE_OVERSIZE = 4
+    MULTISET_DELTA = 5
+
+
+class PageMode(IntEnum):
+    PATCH_1RTT = 0
+    ONEWAY_0RTT = 1
+
+
+class PageActionOp(IntEnum):
+    HEALED = 0
+    DELETE = 1
+    NEEDS_FULL_FETCH = 2
+
+
+def _alloc_aligned_ctypes_buf(byte_len: int, align: int = 64):
+    cap = max(align, int(byte_len))
+    raw = (ctypes.c_uint8 * (cap + align))()
+    base = ctypes.addressof(raw)
+    aligned = (base + (align - 1)) & ~(align - 1)
+    return raw, aligned, cap
+
+
+@dataclass(frozen=True)
+class KvPlan:
+    alignment: int
+    encoder_arena_bytes: int
+    decoder_arena_bytes: int
+    mt_worker_scratch_bytes: int
+    anchor_frame_bytes: int
+    wire_cell_bytes: int
+    resolved_max_cells: int
+    resolved_key_bytes: int
+    resolved_value_slot_bytes: int
+    active_isa: ISA
+    _raw: _ffi.OcelotKvPlanC
+
+    def frame_bytes(self, cell_start: int, cell_count: int, use_pinsketch_d32: bool = False) -> int:
+        cs = _check_uint(cell_start, 32, "cell_start")
+        cc = _check_uint(cell_count, 32, "cell_count")
+        up = 1 if _check_bool(use_pinsketch_d32, "use_pinsketch_d32") else 0
+        out = ctypes.c_size_t(0)
+        _check(int(_ffi.lib.ocelot_kv_frame_bytes(ctypes.byref(self._raw), up, cs, cc, ctypes.byref(out))))
+        return int(out.value)
+
+
+@dataclass(frozen=True)
+class KvConfig:
+    key_bytes: int = 8
+    mode: KvMode = KvMode.MAP
+    value_kind: KvValueKind = KvValueKind.FIXED
+    schedule: Schedule = Schedule.AUTO
+    prf: Prf = Prf.AES128_MMO
+    isa: ISA = ISA.AUTO
+    value_slot_bytes: int = 0
+    flags: int = 0
+    max_records: int = 0
+    max_cells: int = 0
+    max_diff: int = 64
+    session_id: bytes = b"\x01" * 16
+    exporter: Optional[bytes] = None
+    remote_commitment: Optional[bytes] = None
+
+    def _to_c(self):
+        raw = _ffi.OcelotKvConfigC()
+        raw.key_bytes = _check_uint(self.key_bytes, 8, "key_bytes")
+        raw.mode = _check_uint(int(self.mode), 8, "mode")
+        raw.value_kind = _check_uint(int(self.value_kind), 8, "value_kind")
+        raw.schedule = _check_uint(int(self.schedule), 8, "schedule")
+        raw.prf = _check_uint(int(self.prf), 8, "prf")
+        raw.isa = _check_uint(int(self.isa), 8, "isa")
+        raw.value_slot_bytes = _check_uint(self.value_slot_bytes, 16, "value_slot_bytes")
+        raw.flags = _check_uint(self.flags, 16, "flags")
+        raw.reserved_u16 = 0
+        raw.max_records = _check_uint(self.max_records, 32, "max_records")
+        raw.max_cells = _check_uint(self.max_cells, 32, "max_cells")
+        raw.max_diff = _check_uint(self.max_diff, 32, "max_diff")
+        sid = _check_exact_bytes(self.session_id, 16, "session_id", Status.INVALID_SIZE)
+        ctypes.memmove(raw.session_id, sid, 16)
+        exp_buf = None
+        if self.exporter is not None:
+            eb = _check_exact_bytes(self.exporter, 32, "exporter", Status.INVALID_SIZE)
+            exp_buf = (ctypes.c_uint8 * 32).from_buffer_copy(eb)
+            raw.exporter_32 = ctypes.addressof(exp_buf)
+        cmt_buf = None
+        if self.remote_commitment is not None:
+            cb = _check_exact_bytes(self.remote_commitment, 32, "remote_commitment", Status.INVALID_SIZE)
+            cmt_buf = (ctypes.c_uint8 * 32).from_buffer_copy(cb)
+            raw.remote_commitment_32 = ctypes.addressof(cmt_buf)
+        return raw, exp_buf, cmt_buf
+
+    def plan(self, max_threads: int = 1) -> KvPlan:
+        nt = _check_uint(max_threads, 32, "max_threads")
+        raw_cfg, _e, _c = self._to_c()
+        raw_plan = _ffi.OcelotKvPlanC()
+        _check(int(_ffi.lib.ocelot_kv_plan(ctypes.byref(raw_cfg), nt, ctypes.byref(raw_plan))))
+        return KvPlan(
+            alignment=int(raw_plan.alignment),
+            encoder_arena_bytes=int(raw_plan.encoder_arena_bytes),
+            decoder_arena_bytes=int(raw_plan.decoder_arena_bytes),
+            mt_worker_scratch_bytes=int(raw_plan.mt_worker_scratch_bytes),
+            anchor_frame_bytes=int(raw_plan.anchor_frame_bytes),
+            wire_cell_bytes=int(raw_plan.wire_cell_bytes),
+            resolved_max_cells=int(raw_plan.resolved_max_cells),
+            resolved_key_bytes=int(raw_plan.resolved_key_bytes),
+            resolved_value_slot_bytes=int(raw_plan.resolved_value_slot_bytes),
+            active_isa=ISA(int(raw_plan.active_isa)),
+            _raw=raw_plan,
+        )
+
+
+@dataclass(frozen=True)
+class KvDiffEntry:
+    op: KvDiffOp
+    key: bytes
+    value: bytes
+    value_bytes: int
+    delta_multiplicity: int
+    local_index: int
+    remote_digest128: bytes
+
+
+def _build_kv_batch_c(
+    keys,
+    count: int,
+    kb: int,
+    vsb: int,
+    vkind: KvValueKind,
+    values=None,
+    value_offsets=None,
+    value_lengths=None,
+    multiplicities=None,
+    value_stride: int = 0,
+):
+    if count < 0:
+        raise OcelotError(Status.INVALID_SIZE, "negative count")
+    k_bytes = bytes(keys)
+    if len(k_bytes) < count * kb:
+        raise OcelotError(Status.INVALID_SIZE, "keys buffer too short")
+    k_buf = (ctypes.c_uint8 * max(1, len(k_bytes))).from_buffer_copy(k_bytes or b"\x00")
+    v_buf = None
+    v_ptr = None
+    if values is not None:
+        vb = bytes(values)
+        v_buf = (ctypes.c_uint8 * max(1, len(vb))).from_buffer_copy(vb or b"\x00")
+        v_ptr = ctypes.addressof(v_buf)
+
+    off_arr = None
+    if value_offsets is not None:
+        if len(value_offsets) < count:
+            raise OcelotError(Status.INVALID_SIZE, "value_offsets too short")
+        off_arr = (ctypes.c_uint32 * max(1, count))(*[_check_uint(x, 32, "value_offset") for x in value_offsets[:count]])
+
+    len_arr = None
+    if value_lengths is not None:
+        if len(value_lengths) < count:
+            raise OcelotError(Status.INVALID_SIZE, "value_lengths too short")
+        len_arr = (ctypes.c_uint32 * max(1, count))(*[_check_uint(x, 32, "value_length") for x in value_lengths[:count]])
+
+    mult_arr = None
+    if multiplicities is not None:
+        if len(multiplicities) < count:
+            raise OcelotError(Status.INVALID_SIZE, "multiplicities too short")
+        mult_arr = (ctypes.c_int32 * max(1, count))(*[int(x) for x in multiplicities[:count]])
+
+    if values is not None and count > 0:
+        vb_len = len(bytes(values))
+        eff_stride = value_stride if value_stride > 0 else vsb
+        if value_offsets is not None:
+            for i in range(count):
+                o = int(value_offsets[i])
+                ln = int(value_lengths[i]) if value_lengths is not None else vsb
+                if o + ln > vb_len:
+                    raise OcelotError(Status.INVALID_SIZE, "value offset+length exceeds values buffer")
+        elif vkind == KvValueKind.VARLEN:
+            if value_lengths is None:
+                raise OcelotError(Status.INVALID_INPUT, "VARLEN requires value_lengths")
+            for i in range(count):
+                if i * eff_stride + int(value_lengths[i]) > vb_len:
+                    raise OcelotError(Status.INVALID_SIZE, "value stride+length exceeds values buffer")
+        elif vsb > 0 and (count - 1) * eff_stride + vsb > vb_len:
+            raise OcelotError(Status.INVALID_SIZE, "values buffer smaller than count * stride")
+
+    b = _ffi.OcelotKvBatchC()
+    b.keys = ctypes.addressof(k_buf) if count > 0 else None
+    b.values = v_ptr
+    b.value_offsets = ctypes.cast(off_arr, ctypes.POINTER(ctypes.c_uint32)) if off_arr is not None else None
+    b.value_lengths = ctypes.cast(len_arr, ctypes.POINTER(ctypes.c_uint32)) if len_arr is not None else None
+    b.multiplicities = ctypes.cast(mult_arr, ctypes.POINTER(ctypes.c_int32)) if mult_arr is not None else None
+    b.count = count
+    b.value_stride = _check_uint(value_stride, 32, "value_stride")
+    keep = (k_buf, v_buf, off_arr, len_arr, mult_arr)
+    return b, keep
+
+
+class KvEncoder:
+    def __init__(self, config: KvConfig) -> None:
+        self._lock = _threading.RLock()
+        self._config = config
+        self._plan = config.plan(1)
+        self._raw_buf, self._arena_addr, self._arena_cap = _alloc_aligned_ctypes_buf(
+            self._plan.encoder_arena_bytes, self._plan.alignment
+        )
+        raw_cfg, _e, _c = config._to_c()
+        h = ctypes.c_void_p(0)
+        _check(int(_ffi.lib.ocelot_kv_encoder_init(ctypes.byref(raw_cfg), self._arena_addr, self._arena_cap, None, ctypes.byref(h))))
+        self._handle = h
+
+    @property
+    def plan(self) -> KvPlan:
+        return self._plan
+
+    def close(self) -> None:
+        with self._lock:
+            self._handle = ctypes.c_void_p(0)
+            self._raw_buf = None
+
+    def __enter__(self) -> "KvEncoder":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _ensure_open(self) -> ctypes.c_void_p:
+        if not self._handle or not self._handle.value:
+            raise OcelotError(Status.BAD_STATE, "KvEncoder closed")
+        return self._handle
+
+    def ingest_batch(
+        self,
+        keys: bytes | bytearray | memoryview,
+        *,
+        count: Optional[int] = None,
+        values: Optional[bytes | bytearray | memoryview] = None,
+        value_offsets=None,
+        value_lengths=None,
+        multiplicities=None,
+        value_stride: int = 0,
+    ) -> None:
+        with self._lock:
+            h = self._ensure_open()
+            kb = self._plan.resolved_key_bytes
+            kb_bytes = bytes(keys)
+            if count is None:
+                if len(kb_bytes) % kb != 0:
+                    raise OcelotError(Status.INVALID_SIZE, "keys length not a multiple of key_bytes")
+                count = len(kb_bytes) // kb
+            b, _keep = _build_kv_batch_c(
+                kb_bytes,
+                count,
+                kb,
+                self._plan.resolved_value_slot_bytes,
+                self._config.value_kind,
+                values=values,
+                value_offsets=value_offsets,
+                value_lengths=value_lengths,
+                multiplicities=multiplicities,
+                value_stride=value_stride,
+            )
+            _check(int(_ffi.lib.ocelot_kv_encoder_ingest_batch(h, ctypes.byref(b))))
+
+    def upsert(self, key: bytes | bytearray | memoryview, value: Optional[bytes | bytearray | memoryview] = None, multiplicity: int = 1) -> None:
+        with self._lock:
+            h = self._ensure_open()
+            kb = _check_exact_bytes(key, self._plan.resolved_key_bytes, "key")
+            k_buf = (ctypes.c_uint8 * len(kb)).from_buffer_copy(kb)
+            v_buf = None
+            v_ptr = None
+            v_len = 0
+            if value is not None:
+                vb = bytes(value)
+                v_len = _check_uint(len(vb), 32, "len(value)")
+                v_buf = (ctypes.c_uint8 * max(1, len(vb))).from_buffer_copy(vb or b"\x00")
+                v_ptr = ctypes.addressof(v_buf)
+            _check(int(_ffi.lib.ocelot_kv_encoder_upsert(h, ctypes.addressof(k_buf), v_ptr, v_len, int(multiplicity))))
+
+    def emit_cells(self, cell_start: int, cell_count: int) -> bytes:
+        with self._lock:
+            h = self._ensure_open()
+            cs = _check_uint(cell_start, 32, "cell_start")
+            cc = _check_uint(cell_count, 32, "cell_count")
+            use_pin = (self._config.flags & OCELOT_KV_FLAG_PINSKETCH_D32) != 0
+            cap = self._plan.frame_bytes(cs, cc, use_pin)
+            out_buf = (ctypes.c_uint8 * max(1, cap))()
+            written = ctypes.c_size_t(0)
+            _check(int(_ffi.lib.ocelot_kv_encoder_emit_cells(h, cs, cc, ctypes.addressof(out_buf), cap, ctypes.byref(written))))
+            return bytes(out_buf[: int(written.value)])
+
+
+class KvDecoder:
+    def __init__(self, config: KvConfig) -> None:
+        self._lock = _threading.RLock()
+        self._config = config
+        self._plan = config.plan(1)
+        self._raw_buf, self._arena_addr, self._arena_cap = _alloc_aligned_ctypes_buf(
+            self._plan.decoder_arena_bytes, self._plan.alignment
+        )
+        raw_cfg, _e, _c = config._to_c()
+        h = ctypes.c_void_p(0)
+        _check(int(_ffi.lib.ocelot_kv_decoder_init(ctypes.byref(raw_cfg), self._arena_addr, self._arena_cap, None, ctypes.byref(h))))
+        self._handle = h
+
+    @property
+    def plan(self) -> KvPlan:
+        return self._plan
+
+    def close(self) -> None:
+        with self._lock:
+            self._handle = ctypes.c_void_p(0)
+            self._raw_buf = None
+
+    def __enter__(self) -> "KvDecoder":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _ensure_open(self) -> ctypes.c_void_p:
+        if not self._handle or not self._handle.value:
+            raise OcelotError(Status.BAD_STATE, "KvDecoder closed")
+        return self._handle
+
+    def ingest_local_batch(
+        self,
+        keys: bytes | bytearray | memoryview,
+        *,
+        count: Optional[int] = None,
+        values: Optional[bytes | bytearray | memoryview] = None,
+        value_offsets=None,
+        value_lengths=None,
+        multiplicities=None,
+        value_stride: int = 0,
+    ) -> None:
+        with self._lock:
+            h = self._ensure_open()
+            kb = self._plan.resolved_key_bytes
+            kb_bytes = bytes(keys)
+            if count is None:
+                if len(kb_bytes) % kb != 0:
+                    raise OcelotError(Status.INVALID_SIZE, "keys length not a multiple of key_bytes")
+                count = len(kb_bytes) // kb
+            b, _keep = _build_kv_batch_c(
+                kb_bytes,
+                count,
+                kb,
+                self._plan.resolved_value_slot_bytes,
+                self._config.value_kind,
+                values=values,
+                value_offsets=value_offsets,
+                value_lengths=value_lengths,
+                multiplicities=multiplicities,
+                value_stride=value_stride,
+            )
+            _check(int(_ffi.lib.ocelot_kv_decoder_ingest_local_batch(h, ctypes.byref(b))))
+
+    def ingest_frame(self, frame: bytes | bytearray | memoryview) -> None:
+        with self._lock:
+            h = self._ensure_open()
+            fb = bytes(frame)
+            f_buf = (ctypes.c_uint8 * max(1, len(fb))).from_buffer_copy(fb or b"\x00")
+            _check(int(_ffi.lib.ocelot_kv_decoder_ingest_frame(h, ctypes.addressof(f_buf), len(fb))))
+
+    def poll(self, work_budget: int = 0xFFFFFFFF) -> Progress:
+        with self._lock:
+            h = self._ensure_open()
+            wb = _check_uint(work_budget, 32, "work_budget")
+            prog = _ffi.OcelotProgressC()
+            _check(int(_ffi.lib.ocelot_kv_decoder_poll(h, wb, ctypes.byref(prog))))
+            return Progress(ProgressKind(int(prog.kind)), int(prog.remote_count), int(prog.local_count))
+
+    def entries(self) -> list[KvDiffEntry]:
+        with self._lock:
+            h = self._ensure_open()
+            view = _ffi.OcelotKvDiffViewC()
+            _check(int(_ffi.lib.ocelot_kv_decoder_diff_view(h, ctypes.byref(view))))
+            cnt = int(view.count)
+            if cnt == 0:
+                return []
+            ks = int(view.key_stride)
+            k_base = ctypes.cast(view.key_arena, ctypes.c_void_p).value or 0
+            v_base = ctypes.cast(view.value_arena, ctypes.c_void_p).value or 0
+            out: list[KvDiffEntry] = []
+            for i in range(cnt):
+                e = view.entries[i]
+                op = KvDiffOp(int(e.op))
+                k_bytes = ctypes.string_at(k_base + int(e.key_offset), ks)
+                vb = int(e.value_bytes)
+                if op in (KvDiffOp.INSERT, KvDiffOp.MUTATE) and vb > 0 and v_base != 0:
+                    val_bytes = ctypes.string_at(v_base + int(e.value_offset), vb)
+                else:
+                    val_bytes = b""
+                out.append(
+                    KvDiffEntry(
+                        op=op,
+                        key=k_bytes,
+                        value=val_bytes,
+                        value_bytes=vb,
+                        delta_multiplicity=int(e.delta_multiplicity),
+                        local_index=int(e.local_index),
+                        remote_digest128=bytes(e.remote_digest128),
+                    )
+                )
+            return out
+
+
+# ---------------------------------------------------------------------------
+# 5. 4/8/16 KiB SQLite & B-Tree Page Delta-Sync Engine (`ocelot_page_*`)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class PagePlan:
+    alignment: int
+    workspace_bytes: int
+    mt_worker_scratch_bytes: int
+    sketch_cell_bytes: int
+    anchor_sketch_bytes: int
+    max_patch_bytes: int
+    resolved_page_bytes: int
+    resolved_subblock_bytes: int
+    resolved_correct_t: int
+    resolved_max_cells: int
+    active_isa: ISA
+
+
+@dataclass(frozen=True)
+class PageConfig:
+    page_bytes: int = 4096
+    mode: PageMode = PageMode.PATCH_1RTT
+    subpage_correct_t: int = 0
+    schedule: Schedule = Schedule.AUTO
+    prf: Prf = Prf.AES128_MMO
+    isa: ISA = ISA.AUTO
+    flags: int = 0
+    max_pages: int = 0
+    max_dirty_pages: int = 16
+    max_cells: int = 0
+    session_id: bytes = b"\x01" * 16
+    exporter: Optional[bytes] = None
+
+    def _to_c(self):
+        raw = _ffi.OcelotPageConfigC()
+        raw.page_bytes = _check_uint(self.page_bytes, 16, "page_bytes")
+        raw.mode = _check_uint(int(self.mode), 8, "mode")
+        raw.subpage_correct_t = _check_uint(self.subpage_correct_t, 8, "subpage_correct_t")
+        raw.schedule = _check_uint(int(self.schedule), 8, "schedule")
+        raw.prf = _check_uint(int(self.prf), 8, "prf")
+        raw.isa = _check_uint(int(self.isa), 8, "isa")
+        raw.flags = _check_uint(self.flags, 8, "flags")
+        raw.max_pages = _check_uint(self.max_pages, 32, "max_pages")
+        raw.max_dirty_pages = _check_uint(self.max_dirty_pages, 32, "max_dirty_pages")
+        raw.max_cells = _check_uint(self.max_cells, 32, "max_cells")
+        raw.reserved_u32 = 0
+        sid = _check_exact_bytes(self.session_id, 16, "session_id", Status.INVALID_SIZE)
+        ctypes.memmove(raw.session_id, sid, 16)
+        exp_buf = None
+        if self.exporter is not None:
+            eb = _check_exact_bytes(self.exporter, 32, "exporter", Status.INVALID_SIZE)
+            exp_buf = (ctypes.c_uint8 * 32).from_buffer_copy(eb)
+            raw.exporter_32 = ctypes.addressof(exp_buf)
+        return raw, exp_buf
+
+    def plan(self, max_threads: int = 1) -> PagePlan:
+        nt = _check_uint(max_threads, 32, "max_threads")
+        raw_cfg, _e = self._to_c()
+        raw_plan = _ffi.OcelotPagePlanC()
+        _check(int(_ffi.lib.ocelot_page_plan(ctypes.byref(raw_cfg), nt, ctypes.byref(raw_plan))))
+        return PagePlan(
+            alignment=int(raw_plan.alignment),
+            workspace_bytes=int(raw_plan.workspace_bytes),
+            mt_worker_scratch_bytes=int(raw_plan.mt_worker_scratch_bytes),
+            sketch_cell_bytes=int(raw_plan.sketch_cell_bytes),
+            anchor_sketch_bytes=int(raw_plan.anchor_sketch_bytes),
+            max_patch_bytes=int(raw_plan.max_patch_bytes),
+            resolved_page_bytes=int(raw_plan.resolved_page_bytes),
+            resolved_subblock_bytes=int(raw_plan.resolved_subblock_bytes),
+            resolved_correct_t=int(raw_plan.resolved_correct_t),
+            resolved_max_cells=int(raw_plan.resolved_max_cells),
+            active_isa=ISA(int(raw_plan.active_isa)),
+        )
+
+
+@dataclass(frozen=True)
+class PageAction:
+    page_no: int
+    op: PageActionOp
+    dirty_subblocks: int
+    collision_healed: int
+    healed_page: Optional[bytes]
+    target_digest128: bytes
+
+
+@dataclass(frozen=True)
+class PageResult:
+    actions: list[PageAction]
+    healed_count: int
+    deleted_count: int
+    needs_full_fetch: list[PageAction]
+
+
+class PageSync:
+    def __init__(self, config: PageConfig) -> None:
+        self._lock = _threading.RLock()
+        self._config = config
+        self._plan = config.plan(1)
+        self._raw_buf, self._arena_addr, self._arena_cap = _alloc_aligned_ctypes_buf(
+            self._plan.workspace_bytes, self._plan.alignment
+        )
+        raw_cfg, _e = config._to_c()
+        h = ctypes.c_void_p(0)
+        _check(int(_ffi.lib.ocelot_page_sync_init(ctypes.byref(raw_cfg), self._arena_addr, self._arena_cap, None, ctypes.byref(h))))
+        self._handle = h
+
+    @property
+    def plan(self) -> PagePlan:
+        return self._plan
+
+    def close(self) -> None:
+        with self._lock:
+            self._handle = ctypes.c_void_p(0)
+            self._raw_buf = None
+
+    def __enter__(self) -> "PageSync":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _ensure_open(self) -> ctypes.c_void_p:
+        if not self._handle or not self._handle.value:
+            raise OcelotError(Status.BAD_STATE, "PageSync closed")
+        return self._handle
+
+    def ingest_pages(self, page_nos, pages: bytes | bytearray | memoryview, page_stride: int = 0) -> None:
+        with self._lock:
+            h = self._ensure_open()
+            pnos = [_check_uint(p, 32, "page_no") for p in page_nos]
+            if not pnos:
+                return
+            pb = self._plan.resolved_page_bytes
+            stride = pb if page_stride == 0 else _check_uint(page_stride, 32, "page_stride")
+            pg_bytes = bytes(pages)
+            if stride < pb or len(pg_bytes) < (len(pnos) - 1) * stride + pb:
+                raise OcelotError(Status.INVALID_SIZE, "pages buffer too small")
+            pno_arr = (ctypes.c_uint32 * len(pnos))(*pnos)
+            pg_buf = (ctypes.c_uint8 * len(pg_bytes)).from_buffer_copy(pg_bytes)
+            null_cb = _ffi.PAGE_LOOKUP_FN_TYPE()
+            _check(
+                int(
+                    _ffi.lib.ocelot_page_sync_ingest_pages(
+                        h,
+                        pno_arr,
+                        ctypes.addressof(pg_buf),
+                        stride,
+                        null_cb,
+                        None,
+                        len(pnos),
+                    )
+                )
+            )
+
+    def emit_sketch(self, cell_start: int, cell_count: int) -> bytes:
+        with self._lock:
+            h = self._ensure_open()
+            cs = _check_uint(cell_start, 32, "cell_start")
+            cc = _check_uint(cell_count, 32, "cell_count")
+            hdr = 48 if cs == 0 else 20
+            cap = hdr + cc * self._plan.sketch_cell_bytes
+            out_buf = (ctypes.c_uint8 * max(1, cap))()
+            written = ctypes.c_size_t(0)
+            _check(int(_ffi.lib.ocelot_page_sync_emit_sketch(h, cs, cc, ctypes.addressof(out_buf), cap, ctypes.byref(written))))
+            return bytes(out_buf[: int(written.value)])
+
+    def _make_lookup_cb(self, page_map: dict[int, bytes]):
+        pb = self._plan.resolved_page_bytes
+        pinned: dict[int, ctypes.Array] = {}
+        for pno, data in page_map.items():
+            b = _check_exact_bytes(data, pb, f"page[{pno}]")
+            pinned[int(pno)] = (ctypes.c_uint8 * pb).from_buffer_copy(b)
+
+        @_ffi.PAGE_LOOKUP_FN_TYPE
+        def _cb(_ctx, pno, out_ptr):
+            buf = pinned.get(int(pno))
+            if buf is None:
+                out_ptr[0] = None
+                return int(Status.MISSING_KEY)
+            out_ptr[0] = ctypes.addressof(buf)
+            return int(Status.OK)
+
+        return _cb, pinned
+
+    def build_patch(self, sketch_frames: list[bytes], primary_pages: dict[int, bytes]) -> bytes:
+        with self._lock:
+            h = self._ensure_open()
+            concat = b"".join(bytes(f) for f in sketch_frames)
+            sk_buf = (ctypes.c_uint8 * max(1, len(concat))).from_buffer_copy(concat or b"\x00")
+            lens_arr = (ctypes.c_size_t * max(1, len(sketch_frames)))(*[len(f) for f in sketch_frames])
+            cb, _pinned = self._make_lookup_cb(primary_pages)
+            cap = self._plan.max_patch_bytes
+            out_buf = (ctypes.c_uint8 * max(1, cap))()
+            written = ctypes.c_size_t(0)
+            _check(
+                int(
+                    _ffi.lib.ocelot_page_sync_build_patch(
+                        h,
+                        ctypes.addressof(sk_buf) if sketch_frames else None,
+                        lens_arr if sketch_frames else None,
+                        len(sketch_frames),
+                        cb,
+                        None,
+                        ctypes.addressof(out_buf),
+                        cap,
+                        ctypes.byref(written),
+                    )
+                )
+            )
+            return bytes(out_buf[: int(written.value)])
+
+    def apply(self, wire_data: bytes | bytearray | memoryview, replica_pages: Optional[dict[int, bytes]] = None) -> PageResult:
+        with self._lock:
+            h = self._ensure_open()
+            wb = bytes(wire_data)
+            w_buf = (ctypes.c_uint8 * max(1, len(wb))).from_buffer_copy(wb or b"\x00")
+            cb, _pinned = self._make_lookup_cb(replica_pages or {})
+            res = _ffi.OcelotPageResultC()
+            _check(int(_ffi.lib.ocelot_page_sync_apply(h, ctypes.addressof(w_buf), len(wb), cb, None, ctypes.byref(res))))
+            pb = self._plan.resolved_page_bytes
+            h_base = ctypes.cast(res.healed_pages, ctypes.c_void_p).value or 0
+
+            def _decode(arr_ptr, n: int) -> list[PageAction]:
+                out: list[PageAction] = []
+                for i in range(n):
+                    a = arr_ptr[i]
+                    op = PageActionOp(int(a.op))
+                    hoff = int(a.healed_offset)
+                    healed = (
+                        ctypes.string_at(h_base + hoff, pb)
+                        if (op == PageActionOp.HEALED and hoff != 0xFFFFFFFF and h_base != 0)
+                        else None
+                    )
+                    out.append(
+                        PageAction(
+                            page_no=int(a.page_no),
+                            op=op,
+                            dirty_subblocks=int(a.dirty_subblocks),
+                            collision_healed=int(a.collision_healed),
+                            healed_page=healed,
+                            target_digest128=bytes(a.target_digest128),
+                        )
+                    )
+                return out
+
+            return PageResult(
+                actions=_decode(res.actions, int(res.action_count)),
+                healed_count=int(res.healed_count),
+                deleted_count=int(res.deleted_count),
+                needs_full_fetch=_decode(res.needs_full_fetch, int(res.needs_full_fetch_count)),
+            )
+
 __all__ = [
     "OCELOT_API_VERSION",
     "OCELOT_WORKSPACE_ALIGNMENT",
@@ -1343,6 +2055,21 @@ __all__ = [
     "SyncWireHeader",
     "SyncEncoder",
     "SyncDecoder",
+    "KvMode",
+    "KvValueKind",
+    "KvDiffOp",
+    "KvConfig",
+    "KvPlan",
+    "KvDiffEntry",
+    "KvEncoder",
+    "KvDecoder",
+    "PageMode",
+    "PageActionOp",
+    "PageConfig",
+    "PagePlan",
+    "PageAction",
+    "PageResult",
+    "PageSync",
     "api_version",
     "status_string",
     "active_isa",

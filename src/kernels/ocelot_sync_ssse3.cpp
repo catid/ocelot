@@ -20,7 +20,7 @@
 #include <string.h>
 
 #if defined(__clang__)
-#  pragma clang attribute push(__attribute__((target("ssse3"))), apply_to=function)
+#  pragma clang attribute push(__attribute__((target("ssse3,no-pclmul,no-aes,no-sse4.1,no-sse4.2,no-avx,no-avx2,no-avx512f,no-gfni,no-vaes,no-vpclmulqdq,no-bmi,no-bmi2,no-lzcnt,no-popcnt"))), apply_to=function)
 #endif
 
 namespace ocelot {

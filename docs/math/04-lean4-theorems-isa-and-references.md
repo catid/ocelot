@@ -2,13 +2,13 @@
 
 [← Chapter 3: PinSketch, Joint Peeling & VTC-128](03-pinsketch-peeling-and-vtc.md) | [Index (`math_details.md`)](../../math_details.md) | [Chapter 5: One-Way Rateless Sync →](05-rateless-sync-haar-bch3.md)
 
-This chapter catalogs all **`34` machine-checked Lean 4 theorems** (`31` primary + `3` supplemental across `9` modules in [`proofs/ocelot_bounds/`](../../proofs/ocelot_bounds/README.md)), the **`15`-slot per-TU runtime ISA dispatch table** (`OcelotKernelTable`, `50` `OCELOT_1.0` C99 exports), exact wire framing for both `ocelot_stream_*` (`OCL1`/`OCLC`) and `ocelot_sync_*` (`OCSY` `1.0`), and the primary bibliography.
+This chapter catalogs all **`42` machine-checked Lean 4 theorems** (`39` primary + `3` supplemental across `11` modules in [`proofs/ocelot_bounds/`](../../proofs/ocelot_bounds/README.md)), the **`19`-slot per-TU runtime ISA dispatch table** (`OcelotKernelTable`, `78` `OCELOT_2.0` C99 exports), exact wire framing for both `ocelot_stream_*` (`OCL1`/`OCLC`) and `ocelot_sync_*` (`OCSY` `1.0`), and the primary bibliography.
 
 ---
 
-## 4.1 Machine-Checked Lean 4 Proof Inventory (`34` Audited Theorems)
+## 4.1 Machine-Checked Lean 4 Proof Inventory (`42` Audited Theorems)
 
-`AxiomAudit.lean` verifies at compile time (`Lean.collectAxioms`, `-DwarningAsError=true`) that all `34` theorems depend **only** on Lean's standard logical foundation (`propext`, `Classical.choice`, `Quot.sound`) — `0` `sorry`, `0` custom axioms, and `0` `native_decide` compiler-trust axioms:
+`AxiomAudit.lean` verifies at compile time (`Lean.collectAxioms`, `-DwarningAsError=true`) that all `42` theorems depend **only** on Lean's standard logical foundation (`propext`, `Classical.choice`, `Quot.sound`) — `0` `sorry`, `0` custom axioms, and `0` `native_decide` compiler-trust axioms:
 
 | # | Module | Theorem | Formal Statement Summary |
 | ---: | :--- | :--- | :--- |
@@ -46,14 +46,23 @@ This chapter catalogs all **`34` machine-checked Lean 4 theorems** (`31` primary
 | 32 | `Sampler.lean` *(supp.)* | `q24_step_progress_and_monotone` | Positive progress & transition monotonicity of `next_cell_q24` for ordered supplied inverse deviates `inv1 <= inv2` |
 | 33 | `PinSketch.lean` *(supp.)* | `cnt8_signed_unit_injective` | Modulo-`256` `cnt8` injectivity on signed unit deltas $`\{-1, 0, +1\}`$ |
 | 34 | `Summary.lean` *(supp.)* | `candDiffWeight_eq_iff_exact_sets` | `WellFormedDiffLists` lifts signed weight equality to exact directional set equality |
+| 35 | `KvCauchySchwarz.lean` | `kv_rank1_cauchy_schwarz_singleton` | Nonzero $`w \in \mathbb{F}_{2^{64}}^\times`$ (`0x1B`) singleton moments $`(w, w\tau, w\tau^2)`$ satisfy $`S_1^2 \oplus S_0 S_2 = 0`$ and $`S_1 S_0^{-1} = \tau`$ |
+| 36 | `KvCauchySchwarz.lean` | `kv_rank1_two_key_collision_rejected` | Exact 2-key cross-term $`S_1^2 \oplus S_0 S_2 = w_1 w_2 (\tau_1 \oplus \tau_2)^2 \ne 0`$ rejects all $`\tau_1 \ne \tau_2`$ collisions (incl. $`\Delta c = 0`$) |
+| 37 | `KvCauchySchwarz.lean` | `kv_multilimb_horner_key_recovery` | Zero-$`K_0`$-wire-storage exact linear limb recovery for `16 B` / `32 B` keys and $`\le L - 1`$ Horner root collision bound |
+| 38 | `KvCauchySchwarz.lean` | `kv_mersenne61_multiset_cauchy_schwarz` | Two-step Mersenne $`p = 2^{61} - 1`$ reduction, even-$`\Delta \mu`$ survival, singleton purity, and 2-key collision rejection |
+| 39 | `KvCauchySchwarz.lean` | `kv_vtc_commit_exact_or_collision` | Unchanged `(k, v)` zero-wire cancellation and `DualVtc128` commit soundness across KV maps and signed multisets |
+| 40 | `PageSubblockCauchy.lean` | `page_heavy_mutation_singleton_peel_exact` | $`\mathbb{F}_2`$-linear sub-page syndromes peel heavy $`u \in [0, 64]`$-sub-block page splits cleanly with `0` cascade stall |
+| 41 | `PageSubblockCauchy.lean` | `page_gf256_0x11d_vandermonde_unique_subblock` | Distinctness of `64` locators $`\alpha^j \in \mathrm{GF}(256)^\times`$ (`0x11D`) and unique $`\le t`$-sub-block recovery from $`2t`$ syndrome rows |
+| 42 | `PageSubblockCauchy.lean` | `page_tag_plus_rescue_exact_recovery` | `PATCH_1RTT` tag-mismatch patching isolates `12`-bit tag collisions and heals up to $`t_{\mathrm{rescue}}`$ collided sub-blocks |
 
 ---
 
-## 4.2 Per-TU ISA Isolation & `15`-Slot `OcelotKernelTable`
+## 4.2 Per-TU ISA Isolation & `19`-Slot `OcelotKernelTable`
 
-Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` constructors, `0` hot-path heap allocations, `0` floating-point instructions, exact `50` `OCELOT_1.0` C99 exports: `4` common + `27` `ocelot_stream_*` + `19` `ocelot_sync_*`) populating `OcelotKernelTable` (`sizeof == 136` on LP64: `isa_id` at offset `0`, `isa_name` pointer at offset `8`, and `15` function pointers at offsets `16..128`):
+Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` constructors, `0` hot-path heap allocations, `0` floating-point instructions, exact `78` `OCELOT_2.0` C99 exports: `4` common + `27` `ocelot_stream_*` + `19` `ocelot_sync_*` + `19` `ocelot_kv_*` + `9` `ocelot_page_*`) populating `OcelotKernelTable` (`sizeof == 168` on LP64: `isa_id` at offset `0`, `isa_name` pointer at offset `8`, and `19` function pointers at offsets `16..160`):
 - **Slots `1..9` (`16..80`, `ocelot_stream_*`):** `prf_eval_batch`, `splitmix64_step_batch`, `gf64_mul_batch`, `gf64_cube_batch`, `gf64_artin_schreier_batch`, `gf64_pinsketch_accum_d32`, `gf64_mul_scalar_xor_batch`, `cells_combine_homomorphic`, `ingest_q24_stream`.
 - **Slots `10..15` (`88..128`, `ocelot_sync_*`):** `sync_ingest_tile`, `sync_locator_batch`, `sync_bch3_batch`, `sync_binary_factor`, `sync_binary_backsub`, `sync_recover_tile`.
+- **Slots `16..19` (`136..160`, `ocelot_kv_*` & `ocelot_page_*`):** `kv_moments_batch`, `kv_cells_xor_purity_scan`, `page_digest_tags_syndromes`, `page_cauchy0x11d_apply_64b`.
 - **Pure-SSSE3 Split (`ocelot_sync_ssse3.cpp`):** Because `ocelot_kernels_ssse3.cpp` requires `-mssse3 -mpclmul` for stream `GF(2^64)` kernels while `ocelot_sync_*` supports pure `SSSE3` CPUs lacking `PCLMULQDQ` / `AES-NI`, `ocelot_get_sync_kernels_ssse3_pure()` compiles in a separate `-mssse3 -mno-pclmul -mno-aes` TU that delegates stream slots `1..9` to scalar fallbacks and populates sync slots `10..15` with 8-lane Karatsuba `clmul8` / `PSHUFB` nibble-table kernels (selected only when `PCLMULQDQ` is absent; when `PCLMULQDQ` is present, `OCELOT_ISA_SSSE3` uses `kSsse3Kernels`).
 
 | `ocelot_isa_t` Enum | Architecture & Required CPU Features | Key SIMD Primitives (`stream` + `sync`) |

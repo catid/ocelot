@@ -7,6 +7,10 @@
 #include "ocelot_core_internal.hpp"
 #include "../internal/ocelot_sync_internal.hpp"
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
+
 namespace ocelot {
 
 ocelot_status_t sync_validate_config(
@@ -846,3 +850,5 @@ ocelot_status_t SyncLocalKeyIndex::insert_batch_transactional_mt(
 }
 
 } // namespace ocelot
+
+OCELOT_SWIFTPM_BASELINE_END

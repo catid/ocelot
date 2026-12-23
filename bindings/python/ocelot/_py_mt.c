@@ -54,7 +54,7 @@
 #define OCELOT_PY_ENABLE_TEST_HOOKS 0
 #endif
 
-/* Exact C99 ABI function pointer typedefs matching include/ocelot.h (OCELOT_1.0, 50 exports) */
+/* Exact C99 ABI function pointer typedefs matching include/ocelot.h (OCELOT_2.0, 78 exports) */
 typedef ocelot_status_t (*ocelot_stream_encoder_init_fn_t)(
     const ocelot_stream_config_t *config,
     void *arena,
@@ -3999,6 +3999,14 @@ static PyObject *NativeScratch_close(NativeScratchObject *self, PyObject *Py_UNU
                     same_os_err = 1;
                 } else {
                     (void)py_mt_os_timedwait_ms(s, 50u);
+                    /* Carbon O2-08: drain any active_ops started while timedwait released s->mu */
+                    while (p->owner_tid != me && p->active_ops > 0u) {
+                        if (p->owner_os_tid != 0ULL && p->owner_os_tid == cur_os_tid) {
+                            same_os_err = 1;
+                            break;
+                        }
+                        py_mt_os_wait(s);
+                    }
                 }
             }
         }

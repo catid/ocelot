@@ -8,6 +8,10 @@
 
 #include "../internal/ocelot_sync_prp.hpp"
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
+
 namespace ocelot {
 
 /* Single strong `.rodata` definition of all consteval GF(2^48), GF(256), and AES tables (`0` `.init_array`!) */
@@ -228,3 +232,5 @@ OCELOT_NOINLINE void sync_prp_init(
 }
 
 } // namespace ocelot
+
+OCELOT_SWIFTPM_BASELINE_END

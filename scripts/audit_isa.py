@@ -22,12 +22,40 @@ from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tup
 # 1. Unified 50-Symbol OCELOT_1.0 C99 ABI Manifest
 # ============================================================================
 
-EXPECTED_ELF_VERSION_NODE = "OCELOT_1.0"
+EXPECTED_ELF_VERSION_NODE = "OCELOT_2.0"
 EXPECTED_ELF_VERSION_NODES: Tuple[str, ...] = (EXPECTED_ELF_VERSION_NODE,)
 
-FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = frozenset({
+FROZEN_OCELOT_2_0_EXPORTS: FrozenSet[str] = frozenset({
     "ocelot_active_isa",
     "ocelot_api_version",
+    "ocelot_kv_decoder_create",
+    "ocelot_kv_decoder_destroy",
+    "ocelot_kv_decoder_diff_view",
+    "ocelot_kv_decoder_ingest_frame",
+    "ocelot_kv_decoder_ingest_local_batch",
+    "ocelot_kv_decoder_init",
+    "ocelot_kv_decoder_poll",
+    "ocelot_kv_decoder_reset",
+    "ocelot_kv_encoder_create",
+    "ocelot_kv_encoder_destroy",
+    "ocelot_kv_encoder_emit_cells",
+    "ocelot_kv_encoder_ingest_batch",
+    "ocelot_kv_encoder_init",
+    "ocelot_kv_encoder_merge_partial",
+    "ocelot_kv_encoder_reset",
+    "ocelot_kv_encoder_upsert",
+    "ocelot_kv_frame_bytes",
+    "ocelot_kv_plan",
+    "ocelot_kv_wire_header_decode",
+    "ocelot_page_plan",
+    "ocelot_page_sync_apply",
+    "ocelot_page_sync_build_patch",
+    "ocelot_page_sync_create",
+    "ocelot_page_sync_destroy",
+    "ocelot_page_sync_emit_sketch",
+    "ocelot_page_sync_ingest_pages",
+    "ocelot_page_sync_init",
+    "ocelot_page_sync_reset",
     "ocelot_status_string",
     "ocelot_stream_burst_interleave32_frame",
     "ocelot_stream_decoder_contiguous_prefix_cells",
@@ -77,14 +105,15 @@ FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = frozenset({
     "ocelot_sync_wire_header_decode",
     "ocelot_workspace_alignment",
 })
+FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = FROZEN_OCELOT_2_0_EXPORTS
 
-FROZEN_ALL_OCELOT_EXPORTS: FrozenSet[str] = FROZEN_OCELOT_1_0_EXPORTS
+FROZEN_ALL_OCELOT_EXPORTS: FrozenSet[str] = FROZEN_OCELOT_2_0_EXPORTS
 EXPECTED_SYMBOL_VERSIONS: Dict[str, str] = {
-    s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_1_0_EXPORTS
+    s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_2_0_EXPORTS
 }
 
-if len(FROZEN_OCELOT_1_0_EXPORTS) != 50 or len(FROZEN_ALL_OCELOT_EXPORTS) != 50:
-    raise RuntimeError(f"Corrupted FROZEN_OCELOT_1_0_EXPORTS count: {len(FROZEN_OCELOT_1_0_EXPORTS)}")
+if len(FROZEN_OCELOT_2_0_EXPORTS) != 78 or len(FROZEN_ALL_OCELOT_EXPORTS) != 78:
+    raise RuntimeError(f"Corrupted FROZEN_OCELOT_2_0_EXPORTS count: {len(FROZEN_OCELOT_2_0_EXPORTS)}")
 
 # ============================================================================
 # 2. Per-ISA Disassembly Patterns (x86-64, ARM64 v8.0 & PMULL, WASM SIMD128)
@@ -3498,7 +3527,7 @@ def check_wasm_module_abi(label: str, wasm_bytes: bytes) -> List[str]:
     oc_exports = {k for k in fn_exports if k.startswith("ocelot_")}
     if oc_exports != FROZEN_ALL_OCELOT_EXPORTS:
         errors.append(
-            f"{label}: OCELOT_1.0 WASM export drift! "
+            f"{label}: OCELOT_2.0 WASM export drift! "
             f"missing={sorted(FROZEN_ALL_OCELOT_EXPORTS - oc_exports)}, "
             f"extra={sorted(oc_exports - FROZEN_ALL_OCELOT_EXPORTS)}"
         )
@@ -3739,8 +3768,8 @@ def parse_expected_map_versioned_symbols(map_path: Path) -> Tuple[Dict[str, Set[
     raw_text = map_path.read_text(encoding="utf-8")
     clean = _strip_version_map_comments(raw_text)
     by_ver: Dict[str, Set[str]] = {}
-    if re.search(r"\bOCELOT_2\.0\b", clean):
-        errors.append(f"{map_path}: forbidden legacy OCELOT_2.0 block (single OCELOT_1.0 ABI required)")
+    if re.search(r"\bOCELOT_1\.0\b", clean):
+        errors.append(f"{map_path}: forbidden legacy OCELOT_1.0 block (single OCELOT_2.0 ABI required)")
     if clean.count("{") != 1 or clean.count("}") != 1:
         errors.append(f"{map_path}: expected strictly 1 version block ({EXPECTED_ELF_VERSION_NODE}), found {clean.count('{')} block(s)")
     all_blks = list(re.finditer(r"([A-Za-z0-9_.]*)\s*\{([^}]*)\}\s*([^;]*);", clean, re.S))
@@ -4029,7 +4058,7 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
     hdr_syms = parse_header_c_exports(hdr_path)
     if hdr_syms != FROZEN_ALL_OCELOT_EXPORTS:
         errors.append(
-            f"{hdr_path}: header drift vs frozen 50-symbol (50 OCELOT_1.0) ABI! "
+            f"{hdr_path}: header drift vs frozen 50-symbol (78 OCELOT_2.0) ABI! "
             f"missing={sorted(FROZEN_ALL_OCELOT_EXPORTS - hdr_syms)}, "
             f"extra={sorted(hdr_syms - FROZEN_ALL_OCELOT_EXPORTS)}"
         )
@@ -4205,7 +4234,7 @@ def _parse_version_map_manifest(map_path: Path) -> Tuple[Dict[str, str], List[st
 
 
 def audit_consumer_abi_imports(build_dir: Path, source_dir: Path) -> List[str]:
-    """Enforce exact normalized 50-symbol OCELOT_1.0 import set
+    """Enforce exact normalized 78-symbol OCELOT_2.0 import set
     and linked ELF symbol versions on test_c99_abi."""
     errs: List[str] = []
     map_manifest, map_errs = _parse_version_map_manifest(source_dir / "cmake" / "ocelot.map")
@@ -4534,29 +4563,66 @@ def is_macho_filetype(path: Path, expected_filetype: int) -> bool:
     return False
 
 
-def is_arm64_macho(path: Path) -> bool:
+def get_linked_macho_cputype(path: Path) -> Optional[int]:
     if not path.is_file():
-        return False
+        return None
     with path.open("rb") as f:
         hdr = f.read(16)
     if len(hdr) < 16:
-        return False
+        return None
     magic, cputype, _cpusubtype, filetype = struct.unpack("<IIII", hdr)
-    # MH_EXECUTE = 2, MH_DYLIB = 6 (rejects MH_OBJECT = 1)
-    return magic == 0xFEEDFACF and cputype == 0x0100000C and filetype in (2, 6)
+    # MH_EXECUTE = 2, MH_DYLIB = 6; CPU_TYPE_ARM64 = 0x0100000C, CPU_TYPE_X86_64 = 0x01000007
+    if magic == 0xFEEDFACF and cputype in (0x0100000C, 0x01000007) and filetype in (2, 6):
+        return cputype
+    return None
+
+
+def is_arm64_macho(path: Path) -> bool:
+    return get_linked_macho_cputype(path) == 0x0100000C
+
+
+def is_supported_linked_macho(path: Path) -> bool:
+    return get_linked_macho_cputype(path) is not None
 
 
 def audit_linked_macho(
-    path: Path, tiers: Dict[str, str], errors: List[str], *, library: bool,
+    path: Path,
+    tiers: Dict[str, str],
+    errors: List[str],
+    *,
+    library: bool,
+    tier_flags: Optional[Dict[str, Set[str]]] = None,
 ) -> None:
-    """Check every dylib function and the Ocelot code statically linked into tests."""
+    """Check every dylib function and the Ocelot code statically linked into tests (arm64 & x86_64 Mach-O)."""
     exp_ft = 6 if library else 2
     if not is_macho_filetype(path, exp_ft):
         errors.append(
             f"{path}: expected Mach-O {'MH_DYLIB (6)' if library else 'MH_EXECUTE (2)'} for {'shared library' if library else 'executable'}"
         )
         return
+    cputype = get_linked_macho_cputype(path)
+    if cputype is None:
+        errors.append(f"{path}: expected arm64 or x86_64 64-bit Mach-O")
+        return
     tool = pick_tool("llvm-objdump-20", "llvm-objdump", "objdump")
+    if cputype == 0x01000007:
+        dis = subprocess.check_output(
+            [tool, "-d", "-C", "--show-raw-insn", "--section=__text", str(path)],
+            text=True,
+        )
+        default_tier = "BASELINE" if library else "HOST_BASELINE"
+        insn_count, _ = audit_disassembly_by_symbol_tier(
+            path.name,
+            dis,
+            tiers,
+            errors,
+            default_unmapped_tier=default_tier,
+            tier_flags=tier_flags or {},
+            is_arm64=False,
+        )
+        if insn_count == 0:
+            errors.append(f"{path}: decoded 0 machine instructions in x86_64 Mach-O")
+        return
     dis = subprocess.check_output([tool, "-d", "--section=__text", str(path)], text=True)
     matched = 0
     for block in re.split(r"(?m)^(?=[0-9a-fA-F]+ <)", dis):
@@ -4592,17 +4658,27 @@ def verify_linked_elf_arch(elf_path: Path, *, is_library: bool = False) -> Tuple
     if not elf_path.is_file():
         return f"linked ELF does not exist: {elf_path}", 0
     raw = elf_path.read_bytes()
-    if len(raw) < 64 or raw[:4] != b"\x7fELF":
+    if len(raw) < 52 or raw[:4] != b"\x7fELF":
         return f"not an ELF file: {elf_path}", 0
-    if raw[4] != 2 or raw[5] != 1:
-        return f"expected 64-bit little-endian ELF: {elf_path}", 0
-    e_type, e_machine, _ev, e_entry, e_phoff, _eshoff, _efl, _eehsz, e_phentsize, e_phnum = (
-        struct.unpack_from("<HHIQQQIHHH", raw, 16)
-    )
+    elf_class = raw[4]
+    if elf_class not in (1, 2) or raw[5] != 1:
+        return f"expected 32/64-bit little-endian ELF: {elf_path}", 0
+    if elf_class == 2:
+        if len(raw) < 64:
+            return f"truncated 64-bit ELF header: {elf_path}", 0
+        e_type, e_machine, _ev, e_entry, e_phoff, _eshoff, _efl, _eehsz, e_phentsize, e_phnum = (
+            struct.unpack_from("<HHIQQQIHHH", raw, 16)
+        )
+        valid_machines = (62, 183)  # EM_X86_64=62, EM_AARCH64=183
+    else:
+        e_type, e_machine, _ev, e_entry, e_phoff, _eshoff, _efl, _eehsz, e_phentsize, e_phnum = (
+            struct.unpack_from("<HHIIIIIHHHH", raw, 16)
+        )
+        valid_machines = (40,)  # EM_ARM=40 (`armeabi-v7a`)
     if e_type not in (2, 3):  # ET_EXEC=2, ET_DYN=3
         return f"expected ET_EXEC/ET_DYN linked ELF, got e_type={e_type} (ET_REL rejected)", 0
-    if e_machine not in (62, 183):  # EM_X86_64=62, EM_AARCH64=183
-        return f"expected x86-64 (62) or AArch64 (183) linked ELF, got e_machine={e_machine}", 0
+    if e_machine not in valid_machines:
+        return f"expected x86-64 (62), AArch64 (183), or 32-bit ARM (40) linked ELF, got class={elf_class} e_machine={e_machine}", 0
     if is_library:
         if e_type != 3:
             return f"expected ET_DYN (3) shared library ELF, got e_type={e_type}", 0
@@ -4610,12 +4686,13 @@ def verify_linked_elf_arch(elf_path: Path, *, is_library: bool = False) -> Tuple
         # R7-P2-02: Distinguish linked executables (ET_EXEC or PIE ET_DYN) from zero-entry shared objects!
         if e_entry == 0:
             return f"expected non-zero e_entry for linked ELF executable, got zero-entry shared object (e_type={e_type})", 0
-        if e_type == 3 and e_phoff > 0 and e_phentsize >= 56 and e_phnum > 0:
+        min_phent = 56 if elf_class == 2 else 32
+        if e_type == 3 and e_phoff > 0 and e_phentsize >= min_phent and e_phnum > 0:
             ph_types: Set[int] = set()
             has_df_1_pie = False
             for pi in range(e_phnum):
                 poff = e_phoff + pi * e_phentsize
-                if poff + 56 <= len(raw):
+                if elf_class == 2 and poff + 56 <= len(raw):
                     p_type, _p_flags, p_offset, _p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = (
                         struct.unpack_from("<IIQQQQQQ", raw, poff)
                     )
@@ -4624,9 +4701,23 @@ def verify_linked_elf_arch(elf_path: Path, *, is_library: bool = False) -> Tuple
                         dyn_end = min(len(raw), p_offset + p_filesz)
                         for doff in range(p_offset, dyn_end - 15, 16):
                             d_tag, d_val = struct.unpack_from("<QQ", raw, doff)
-                            if d_tag == 0:  # DT_NULL
+                            if d_tag == 0:
                                 break
-                            if d_tag == 0x6FFFFFFB and (d_val & 0x08000000) != 0:  # DT_FLAGS_1 & DF_1_PIE
+                            if d_tag == 0x6FFFFFFB and (d_val & 0x08000000) != 0:
+                                has_df_1_pie = True
+                                break
+                elif elf_class == 1 and poff + 32 <= len(raw):
+                    p_type, p_offset, _p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_flags, _p_align = (
+                        struct.unpack_from("<IIIIIIII", raw, poff)
+                    )
+                    ph_types.add(p_type)
+                    if p_type == 2 and p_filesz >= 8 and p_offset + 8 <= len(raw):  # PT_DYNAMIC
+                        dyn_end = min(len(raw), p_offset + p_filesz)
+                        for doff in range(p_offset, dyn_end - 7, 8):
+                            d_tag, d_val = struct.unpack_from("<II", raw, doff)
+                            if d_tag == 0:
+                                break
+                            if d_tag == 0x6FFFFFFB and (d_val & 0x08000000) != 0:
                                 has_df_1_pie = True
                                 break
                 elif poff + 4 <= len(raw):
@@ -4898,7 +4989,7 @@ def _audit_linked_targets(
     executable aliases to a shared library are never skipped after library auditing (R8-P2-03)."""
     verified_linked = 0
     verified_macho = 0
-    has_macho = any(is_arm64_macho(lp) for lp, _ in linked_targets if lp.is_file())
+    has_macho = any(is_supported_linked_macho(lp) for lp, _ in linked_targets if lp.is_file())
     has_elf = any(not is_any_macho(lp) for lp, _ in linked_targets)
     sym_to_tier_elf = build_symbol_tier_map(objs_by_tier, errs, macho=False) if has_elf else {}
     sym_to_tier_macho = build_symbol_tier_map(objs_by_tier, errs, macho=True) if has_macho else {}
@@ -4909,10 +5000,10 @@ def _audit_linked_targets(
             continue
         seen_lnk.add(lnk_key)
         if is_any_macho(lp):
-            if not is_arm64_macho(lp):
-                errs.append(f"{lp}: expected arm64 Mach-O (MH_EXECUTE/MH_DYLIB)")
+            if not is_supported_linked_macho(lp):
+                errs.append(f"{lp}: expected arm64 or x86_64 Mach-O (MH_EXECUTE/MH_DYLIB)")
                 continue
-            audit_linked_macho(lp, sym_to_tier_macho, errs, library=is_so)
+            audit_linked_macho(lp, sym_to_tier_macho, errs, library=is_so, tier_flags=tier_flags)
             verified_macho += 1
             continue
         audit_linked_elf(lp, sym_to_tier_elf, tier_flags, errs, is_library_so=is_so)
@@ -4932,6 +5023,32 @@ def audit_linked_elf(
     if elf_err is not None:
         errors.append(f"{elf_path.name}: {elf_err}")
         return 0
+    if e_machine == 40:
+        objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "arm-linux-gnueabihf-objdump", "objdump")
+        dis = subprocess.run(
+            [objdump_bin, "-d", "-C", str(elf_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        arm32_insns = 0
+        cur_sym = ""
+        arm32_crypto_re = re.compile(r"^(?:aese|aesd|aesmc|aesimc|sha1[a-z0-9]*|sha256[a-z0-9]*|vmull\.p64)\b", re.IGNORECASE)
+        for line in dis.splitlines():
+            mh = X86_SYM_HDR_RE.match(line.strip())
+            if mh and "\t" not in line:
+                cur_sym = mh.group(1)
+                continue
+            if re.match(r"^\s*[0-9a-fA-F]+:\s+[0-9a-fA-F]+\s+", line):
+                arm32_insns += 1
+                parts = line.split("\t")
+                if len(parts) >= 2:
+                    mnem = parts[-1].strip().split()[0] if parts[-1].strip() else ""
+                    if arm32_crypto_re.match(mnem):
+                        errors.append(f"{elf_path.name} <{cur_sym}>: forbidden ARMv8 Crypto instruction {mnem!r} in 32-bit ARM ELF")
+        if arm32_insns == 0:
+            errors.append(f"{elf_path.name}: decoded 0 machine instructions in linked 32-bit ARM ELF")
+        return arm32_insns
     if e_machine == 183:
         objdump_bin = pick_tool("llvm-objdump-20", "llvm-objdump", "aarch64-linux-gnu-objdump", "objdump")
         dis = subprocess.run(
@@ -5233,8 +5350,8 @@ def run_selftest() -> None:
     dynsym_lines = ["   0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND "]
     versym_entries = ["0 (*local*)"]
     for idx, s in enumerate(sorted_59, start=1):
-        dynsym_lines.append(f"   {idx}: 0000000000001000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_1.0")
-        versym_entries.append("2 (OCELOT_1.0)")
+        dynsym_lines.append(f"   {idx}: 0000000000001000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_2.0")
+        versym_entries.append("2 (OCELOT_2.0)")
     ver_lines = [
         f"Version symbols section '.gnu.version' contains {len(versym_entries)} entries:",
         " Addr: 0x0000000000000500  Offset: 0x000500  Link: 4 (.dynsym)",
@@ -5244,7 +5361,7 @@ def run_selftest() -> None:
     ver_lines.extend([
         "Version definition section '.gnu.version_d' contains 2 entries:",
         "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: libocelot.so.1",
-        "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: OCELOT_1.0",
+        "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: OCELOT_2.0",
     ])
     got, non_oc, bad_u, ok_vd, v_errs = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(ver_lines))
     expect(got == FROZEN_ALL_OCELOT_EXPORTS and not non_oc and not bad_u and ok_vd and not v_errs,
@@ -5252,12 +5369,12 @@ def run_selftest() -> None:
 
     # Wrong version symbol tag (@@OCELOT_2.0 on OCELOT_1.0 symbol) must fail
     wrong_ver_dynsym = list(dynsym_lines)
-    wrong_ver_dynsym[-1] = f"   {len(sorted_59)}: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {sorted_59[-1]}@@OCELOT_2.0"
+    wrong_ver_dynsym[-1] = f"   {len(sorted_59)}: 0000000000002000    64 FUNC    GLOBAL DEFAULT   12 {sorted_59[-1]}@@OCELOT_1.0"
     _, non_oc_wv, _, _, _ = parse_shared_readelf("\n".join(wrong_ver_dynsym), "\n".join(ver_lines))
     expect(bool(non_oc_wv), "wrong @@OCELOT_2.0 tag on OCELOT_1.0 symbol was not rejected")
 
     # Unexpected extra ELF version node in .gnu.version_d must fail
-    extra_ver_lines = list(ver_lines) + ["  0x0038: Rev: 1  Flags: none  Index: 3  Cnt: 1  Name: OCELOT_2.0"]
+    extra_ver_lines = list(ver_lines) + ["  0x0038: Rev: 1  Flags: none  Index: 3  Cnt: 1  Name: OCELOT_3.0"]
     _, _, _, ok_vd_ex, v_errs_ex = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(extra_ver_lines))
     expect(not ok_vd_ex and any("unexpected extra ELF version" in e for e in v_errs_ex),
            f"unexpected OCELOT_2.0 version definition node not rejected: {v_errs_ex}")
@@ -5302,7 +5419,7 @@ def run_selftest() -> None:
 
     # Hidden @OCELOT_1.0 + forbidden __cxa_throw must fail
     bad_dynsym = "\n".join(dynsym_lines) + (
-        "\n  62: 0000000000002000    16 FUNC    GLOBAL DEFAULT   12 ocelot_extra@OCELOT_1.0"
+        "\n  92: 0000000000002000    16 FUNC    GLOBAL DEFAULT   12 ocelot_extra@OCELOT_2.0"
         "\n  63: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND __cxa_throw"
     )
     _, non_oc_b, bad_u_b, _, _ = parse_shared_readelf(bad_dynsym, "\n".join(ver_lines))
@@ -5321,7 +5438,7 @@ def run_selftest() -> None:
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
         wild_map = td_p / "wild.map"
-        wild_map.write_text("OCELOT_1.0 {\n  global:\n    ocelot_*;\n  local:\n    *;\n};\n", encoding="utf-8")
+        wild_map.write_text("OCELOT_2.0 {\n  global:\n    ocelot_*;\n  local:\n    *;\n};\n", encoding="utf-8")
         _, w_errs = parse_expected_map_symbols(wild_map)
         expect(bool(w_errs), "wildcard in ocelot.map global: was not rejected")
 
@@ -5988,7 +6105,7 @@ def run_selftest() -> None:
     got_m1, bad_m1 = parse_consumer_obj_nm_undef(mut_sub_nm)
     expect(not bad_m1 and got_m1 != FROZEN_ALL_OCELOT_EXPORTS, "R5-P2-02: 50-symbol substitution not caught on object nm")
     mut_sub_dyn = "\n".join(
-        f"    {i+1}: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND {s}@OCELOT_1.0 (2)"
+        f"    {i+1}: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND {s}@OCELOT_2.0 (2)"
         for i, s in enumerate(all_list[:-1] + ["ocelot_extra_fake"])
     )
     got_d1, bad_d1 = parse_consumer_elf_dynsym_imports(mut_sub_dyn)
@@ -8013,7 +8130,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_selftest()
 
     ap = argparse.ArgumentParser(
-        description="Audit Ocelot 7-ISA per-TU isolation, .su stack ceiling, Hooks-OFF, linked ELFs & 50-symbol OCELOT_1.0 ABI."
+        description="Audit Ocelot 7-ISA per-TU isolation, .su stack ceiling, Hooks-OFF, linked ELFs & 78-symbol OCELOT_2.0 ABI."
     )
     ap.add_argument("build_dir_pos", nargs="?", type=Path, help="Optional positional CMake build directory.")
     ap.add_argument("--build-dir", default=None, type=Path, help="CMake build directory (default: build).")
@@ -8027,7 +8144,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--require-shared", action="store_true", help="Fail if shared library is missing.")
     ap.add_argument("--hooks-off", action="store_true", help="Fail if any test-hook symbol exists in library artifacts.")
     ap.add_argument("--check-linked-elfs", action="store_true", help="Audit linked x86-64/AArch64 ELF or arm64 Mach-O library and tests per symbol tier.")
-    ap.add_argument("--check-consumer-imports", action="store_true", help="Audit exact 50-symbol OCELOT_1.0 consumer object & linked-ELF imports on test_c99_abi.")
+    ap.add_argument("--check-consumer-imports", action="store_true", help="Audit exact 78-symbol OCELOT_2.0 consumer object & linked-ELF imports on test_c99_abi.")
     ap.add_argument("--linked-elf", action="append", default=[], type=Path, help="Extra linked ELF to audit (implies --check-linked-elfs).")
     ap.add_argument("--arm64-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A NEON .o to audit.")
     ap.add_argument("--arm64-baseline-obj", action="append", default=[], type=Path, help="Baseline ARMv8.0-A core/scalar .o to audit.")
@@ -8053,7 +8170,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             "PASS: audit_isa.py 7-ISA (x86-64/ARMv8.0-A/ARM64-PMULL/WASM-SIMD128), EVEX/VEX/opmask, "
             "ZMM/Q-spill, GFNI isolation, .su stack ceiling, linked-ELF, @rsp/-march=native & "
-            "frozen 50-export (50 OCELOT_1.0) ELF/Mach-O ABI self-tests passed."
+            "frozen 50-export (78 OCELOT_2.0) ELF/Mach-O ABI self-tests passed."
         )
         return 0
 
@@ -8276,7 +8393,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if so_path and is_arm64_macho(so_path):
             parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_ALL_OCELOT_EXPORTS)} Mach-O exports)")
         else:
-            parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_ALL_OCELOT_EXPORTS)} @@OCELOT_1.0 exports)")
+            parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_ALL_OCELOT_EXPORTS)} @@OCELOT_2.0 exports)")
     if verified_macho:
         parts.append(f"linked Mach-O per-symbol ISA verified ({verified_macho} binaries)")
     if verified_linked > 0:

@@ -9,6 +9,10 @@
 #include "ocelot_core_internal.hpp"
 #include "../internal/ocelot_sync_internal.hpp"
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
+
 static_assert(sizeof(ocelot_sync_encoder_t) <= ocelot::kSyncHeaderArenaBytes, "encoder header overflow");
 static_assert(sizeof(ocelot_sync_decoder_t) <= ocelot::kSyncHeaderArenaBytes, "decoder header overflow");
 
@@ -1371,3 +1375,5 @@ ocelot_status_t ocelot_sync_wire_header_decode(
 }
 
 } // extern "C"
+
+OCELOT_SWIFTPM_BASELINE_END

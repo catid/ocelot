@@ -582,6 +582,10 @@ static inline void tu_gf64_pinsketch_accum_d32(
 static inline void tu_v2_gf64_mul_batch(const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept { scalar_gf64_mul_batch(a, b, out, n); }
 #define OCELOT_SYNC_ISA_SCALAR 1
 #include "ocelot_sync_generic_impl.hpp"
+
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
 #undef OCELOT_SYNC_ISA_SCALAR
 
 
@@ -666,3 +670,5 @@ const OcelotKernelTable* ocelot_get_kernels_scalar() noexcept {
 }
 
 } // namespace ocelot
+
+OCELOT_SWIFTPM_BASELINE_END

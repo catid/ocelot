@@ -7,6 +7,10 @@
 #include "ocelot_core_internal.hpp"
 #include "../internal/ocelot_sync_internal.hpp"
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
+
 namespace ocelot {
 
 uint64_t sync_compute_total_stream_bits(
@@ -435,3 +439,5 @@ OCELOT_NOINLINE ocelot_status_t sync_consume_frame(
 }
 
 } // namespace ocelot
+
+OCELOT_SWIFTPM_BASELINE_END

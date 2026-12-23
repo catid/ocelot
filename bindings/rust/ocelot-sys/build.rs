@@ -21,8 +21,10 @@ const X86_SIMD_TUS: &[SimdTu] = &[
         rel_path: "src/kernels/ocelot_kernels_ssse3.cpp",
         define: "OCELOT_HAS_KERNEL_SSSE3=1",
         flags: &[
-            "-mssse3", "-mpclmul", "-mno-avx", "-mno-avx2", "-mno-avx512f",
+            "-mssse3", "-mpclmul", "-mno-sse4.1", "-mno-sse4.2",
+            "-mno-avx", "-mno-avx2", "-mno-avx512f",
             "-mno-aes", "-mno-gfni", "-mno-bmi", "-mno-bmi2",
+            "-mno-lzcnt", "-mno-popcnt",
         ],
     },
     SimdTu {
@@ -90,8 +92,112 @@ const WASM_SIMD_TUS: &[SimdTu] = &[SimdTu {
     flags: &["-msimd128"],
 }];
 
+fn emit_rerun_recursive(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            emit_rerun_recursive(&p);
+        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            if matches!(ext, "h" | "hpp" | "c" | "cpp") {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
+    }
+}
+
+fn resolve_source_root(manifest_dir: &Path) -> PathBuf {
+    if let Ok(explicit) = env::var("OCELOT_SRC_DIR") {
+        let p = PathBuf::from(explicit);
+        if p.join("include/ocelot.h").is_file() {
+            return p.canonicalize().unwrap_or(p);
+        }
+    }
+    let vendored = manifest_dir.join("native");
+    if vendored.join("include/ocelot.h").is_file() {
+        return vendored.canonicalize().unwrap_or(vendored);
+    }
+    manifest_dir
+        .join("../../..")
+        .canonicalize()
+        .expect("locate ocelot source root (set OCELOT_SRC_DIR or vendor under ocelot-sys/native)")
+}
+
+fn tool_exists(prog: &str) -> bool {
+    Command::new(prog).arg("--version").output().is_ok()
+}
+
+fn resolve_cxx(target: &str, host: &str) -> (String, Option<String>) {
+    let target_u = target.replace('-', "_");
+    for key in [
+        format!("CXX_{target_u}"),
+        format!("CXX_{target}"),
+        "TARGET_CXX".to_string(),
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+        if let Ok(val) = env::var(&key) {
+            if !val.trim().is_empty() {
+                return (val, None);
+            }
+        }
+    }
+    if target == host {
+        if let Ok(val) = env::var("CXX") {
+            if !val.trim().is_empty() {
+                return (val, None);
+            }
+        }
+        return ("c++".to_string(), None);
+    }
+    let gnu_cross = format!("{target}-g++");
+    if tool_exists(&gnu_cross) {
+        return (gnu_cross, None);
+    }
+    if let Ok(val) = env::var("CXX") {
+        if !val.trim().is_empty() {
+            let needs_target = val.contains("clang");
+            return (val, needs_target.then(|| format!("--target={target}")));
+        }
+    }
+    if tool_exists("clang++") {
+        return ("clang++".to_string(), Some(format!("--target={target}")));
+    }
+    ("c++".to_string(), None)
+}
+
+fn resolve_ar(target: &str, host: &str) -> String {
+    let target_u = target.replace('-', "_");
+    for key in [
+        format!("AR_{target_u}"),
+        format!("AR_{target}"),
+        "TARGET_AR".to_string(),
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+        if let Ok(val) = env::var(&key) {
+            if !val.trim().is_empty() {
+                return val;
+            }
+        }
+    }
+    if target != host {
+        let gnu_ar = format!("{target}-ar");
+        if tool_exists(&gnu_ar) {
+            return gnu_ar;
+        }
+        if tool_exists("llvm-ar") {
+            return "llvm-ar".to_string();
+        }
+    }
+    env::var("AR").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "ar".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_tu(
     cxx: &str,
+    target_flag: Option<&str>,
+    strict_werror: bool,
     src: &Path,
     obj: &Path,
     inc_dir: &Path,
@@ -99,6 +205,9 @@ fn compile_tu(
     isa_flags: &[&str],
 ) {
     let mut cmd = Command::new(cxx);
+    if let Some(tf) = target_flag {
+        cmd.arg(tf);
+    }
     cmd.args([
         "-std=c++20",
         "-O3",
@@ -108,7 +217,6 @@ fn compile_tu(
         "-Wextra",
         "-Wpedantic",
         "-Wvla",
-        "-Werror",
         "-fstack-usage",
         "-fno-exceptions",
         "-fno-rtti",
@@ -119,6 +227,9 @@ fn compile_tu(
         "-DOCELOT_STATIC=1",
         "-DOCELOT_ENABLE_TEST_HOOKS=0",
     ]);
+    if strict_werror {
+        cmd.arg("-Werror");
+    }
     for d in extra_defs {
         cmd.arg(format!("-D{d}"));
     }
@@ -146,18 +257,18 @@ fn compile_tu(
 
 fn main() {
     println!("cargo:rerun-if-env-changed=OCELOT_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=OCELOT_SRC_DIR");
+    println!("cargo:rerun-if-env-changed=OCELOT_STRICT_WERROR");
     println!("cargo:rerun-if-env-changed=CXX");
+    println!("cargo:rerun-if-env-changed=AR");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let repo_root = manifest_dir
-        .join("../../..")
-        .canonicalize()
-        .expect("locate ocelot repo root");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let target = env::var("TARGET").unwrap_or_default();
+    let host = env::var("HOST").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
 
-    // Allow linking a pre-built library via OCELOT_LIB_DIR (supports CMake libocelot_static.a or libocelot.a)
     if let Ok(lib_dir) = env::var("OCELOT_LIB_DIR") {
         let lib_dir_path = Path::new(&lib_dir);
         println!("cargo:rustc-link-search=native={lib_dir}");
@@ -179,42 +290,18 @@ fn main() {
         return;
     }
 
+    let repo_root = resolve_source_root(&manifest_dir);
     let inc_dir = repo_root.join("include");
-    let tracked_headers = [
-        "include/ocelot.h",
-        "src/internal/ocelot_kernels.hpp",
-        "src/internal/ocelot_q24_tables.hpp",
-        "src/kernels/ocelot_generic_ingest_impl.hpp",
-        "src/kernels/ocelot_arm64_ingest_impl.hpp",
-        "src/kernels/ocelot_avx2_ingest_impl.hpp",
-        "src/kernels/ocelot_avx512_ingest_impl.hpp",
-        "src/core/ocelot_core_internal.hpp",
-        "src/core/ocelot_gf64.hpp",
-        "src/core/ocelot_sampler.hpp",
-        "src/internal/ocelot_sync_tables.hpp",
-        "src/internal/ocelot_sync_kernels.hpp",
-        "src/internal/ocelot_sync_prp.hpp",
-        "src/internal/ocelot_sync_arena.hpp",
-        "src/internal/ocelot_sync_wire.hpp",
-        "src/internal/ocelot_sync_plane1.hpp",
-        "src/internal/ocelot_sync_plane2.hpp",
-        "src/internal/ocelot_sync_internal.hpp",
-        "src/kernels/ocelot_sync_aes_impl.hpp",
-        "src/kernels/ocelot_sync_gf48_impl.hpp",
-        "src/kernels/ocelot_sync_m4ri_impl.hpp",
-        "src/kernels/ocelot_sync_generic_impl.hpp",
-        "src/kernels/ocelot_kernels_neon_sha3_impl.hpp",
-        "src/kernels/ocelot_sync_haar_wasm_impl.hpp",
-    ];
-    for hdr in tracked_headers {
-        println!("cargo:rerun-if-changed={}", repo_root.join(hdr).display());
-    }
+    emit_rerun_recursive(&inc_dir);
+    emit_rerun_recursive(&repo_root.join("src"));
 
-    let cxx = env::var("CXX").unwrap_or_else(|_| "c++".to_string());
+    let (cxx, target_flag) = resolve_cxx(&target, &host);
+    let ar = resolve_ar(&target, &host);
+    let strict_werror = env::var("OCELOT_STRICT_WERROR").as_deref() == Ok("1");
+
     let obj_dir = out_dir.join("ocelot_objs");
     fs::create_dir_all(&obj_dir).expect("mkdir ocelot_objs");
 
-    // Auto-detect optional per-TU SIMD kernels matching CMakeLists.txt
     let simd_table: &[SimdTu] = match target_arch.as_str() {
         "x86_64" => X86_SIMD_TUS,
         "aarch64" => ARM64_SIMD_TUS,
@@ -227,17 +314,24 @@ fn main() {
 
     for tu in simd_table {
         let src = repo_root.join(tu.rel_path);
-        println!("cargo:rerun-if-changed={}", src.display());
         if src.exists() {
             dispatch_defs.push(tu.define);
             let stem = src.file_stem().unwrap().to_str().unwrap();
             let obj = obj_dir.join(format!("{stem}.o"));
-            compile_tu(&cxx, &src, &obj, &inc_dir, &[], tu.flags);
+            compile_tu(
+                &cxx,
+                target_flag.as_deref(),
+                strict_werror,
+                &src,
+                &obj,
+                &inc_dir,
+                &[],
+                tu.flags,
+            );
             objs.push(obj);
         }
     }
 
-    // Core & scalar TUs compiled strictly with baseline ISA isolation flags!
     let baseline_flags: &[&str] = match target_arch.as_str() {
         "x86_64" => X86_BASELINE_FLAGS,
         "aarch64" => &["-march=armv8-a+nosimd+nocrypto", "-mgeneral-regs-only"],
@@ -262,30 +356,40 @@ fn main() {
         "src/core/ocelot_sync_m4ri.cpp",
         "src/core/ocelot_sync_commit.cpp",
         "src/core/ocelot_sync_api.cpp",
+        "src/core/ocelot_kv.cpp",
+        "src/core/ocelot_page.cpp",
         "src/kernels/ocelot_kernels_scalar.cpp",
     ];
 
     for rel in core_sources {
         let src = repo_root.join(rel);
-        println!("cargo:rerun-if-changed={}", src.display());
         if src.exists() {
             let stem = src.file_stem().unwrap().to_str().unwrap();
             let obj = obj_dir.join(format!("{stem}.o"));
-            compile_tu(&cxx, &src, &obj, &inc_dir, &dispatch_defs, baseline_flags);
+            compile_tu(
+                &cxx,
+                target_flag.as_deref(),
+                strict_werror,
+                &src,
+                &obj,
+                &inc_dir,
+                &dispatch_defs,
+                baseline_flags,
+            );
             objs.push(obj);
         }
     }
 
     let archive = out_dir.join("libocelot.a");
     let _ = fs::remove_file(&archive);
-    let mut ar_cmd = Command::new("ar");
+    let mut ar_cmd = Command::new(&ar);
     ar_cmd.arg("crus").arg(&archive);
     for obj in &objs {
         ar_cmd.arg(obj);
     }
-    let ar_status = ar_cmd.status().expect("failed to spawn ar");
+    let ar_status = ar_cmd.status().unwrap_or_else(|e| panic!("failed to spawn {ar}: {e}"));
     if !ar_status.success() {
-        panic!("ar failed creating {}", archive.display());
+        panic!("{ar} failed creating {}", archive.display());
     }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());

@@ -41,6 +41,9 @@ static inline ocelot_status_t validate_wire_frame_fields(
 
 } // namespace
 
+#include "../internal/ocelot_swiftpm_baseline.hpp"
+OCELOT_SWIFTPM_BASELINE_BEGIN
+
 namespace ocelot {
 
 ocelot_status_t stream_frame_bytes_internal(
@@ -368,3 +371,5 @@ ocelot_status_t ocelot_stream_wire_header_decode(
 }
 
 } // extern "C"
+
+OCELOT_SWIFTPM_BASELINE_END

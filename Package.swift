@@ -1,5 +1,5 @@
 // swift-tools-version: 5.9
-// Ocelot (OCELOT_1.0) — Zero-Allocation SIMD Algebraic & Rateless Set Reconciliation
+// Ocelot (OCELOT_2.0) — Zero-Allocation SIMD Algebraic & Rateless Set, KV & Page Reconciliation
 // SPDX-License-Identifier: BSD-3-Clause
 
 import PackageDescription
@@ -42,11 +42,14 @@ let package = Package(
                 "proofs",
                 "results",
                 "scripts",
+                "src/kernels/ocelot_kernels_wasm_simd128.cpp",
                 "tests",
             ],
             sources: [
                 "src/core/ocelot_api.cpp",
                 "src/core/ocelot_dispatch.cpp",
+                "src/core/ocelot_kv.cpp",
+                "src/core/ocelot_page.cpp",
                 "src/core/ocelot_peel_decoder.cpp",
                 "src/core/ocelot_pinsketch.cpp",
                 "src/core/ocelot_slab_builder.cpp",
@@ -69,7 +72,6 @@ let package = Package(
                 "src/kernels/ocelot_kernels_neon_v80.cpp",
                 "src/kernels/ocelot_kernels_scalar.cpp",
                 "src/kernels/ocelot_kernels_ssse3.cpp",
-                "src/kernels/ocelot_kernels_wasm_simd128.cpp",
                 "src/kernels/ocelot_sync_ssse3.cpp",
             ],
             publicHeadersPath: "include",

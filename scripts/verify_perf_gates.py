@@ -77,6 +77,34 @@ from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 EXPECTED_61_SYMBOLS: Tuple[str, ...] = (
     "ocelot_active_isa",
     "ocelot_api_version",
+    "ocelot_kv_decoder_create",
+    "ocelot_kv_decoder_destroy",
+    "ocelot_kv_decoder_diff_view",
+    "ocelot_kv_decoder_ingest_frame",
+    "ocelot_kv_decoder_ingest_local_batch",
+    "ocelot_kv_decoder_init",
+    "ocelot_kv_decoder_poll",
+    "ocelot_kv_decoder_reset",
+    "ocelot_kv_encoder_create",
+    "ocelot_kv_encoder_destroy",
+    "ocelot_kv_encoder_emit_cells",
+    "ocelot_kv_encoder_ingest_batch",
+    "ocelot_kv_encoder_init",
+    "ocelot_kv_encoder_merge_partial",
+    "ocelot_kv_encoder_reset",
+    "ocelot_kv_encoder_upsert",
+    "ocelot_kv_frame_bytes",
+    "ocelot_kv_plan",
+    "ocelot_kv_wire_header_decode",
+    "ocelot_page_plan",
+    "ocelot_page_sync_apply",
+    "ocelot_page_sync_build_patch",
+    "ocelot_page_sync_create",
+    "ocelot_page_sync_destroy",
+    "ocelot_page_sync_emit_sketch",
+    "ocelot_page_sync_ingest_pages",
+    "ocelot_page_sync_init",
+    "ocelot_page_sync_reset",
     "ocelot_status_string",
     "ocelot_stream_burst_interleave32_frame",
     "ocelot_stream_decoder_contiguous_prefix_cells",
@@ -145,6 +173,10 @@ EXPECTED_15_KERNEL_SLOTS: Tuple[str, ...] = (
     "sync_binary_factor",
     "sync_binary_backsub",
     "sync_recover_tile",
+    "kv_moments_batch",
+    "kv_cells_xor_purity_scan",
+    "page_digest_tags_syndromes",
+    "page_cauchy0x11d_apply_64b",
 )
 EXPECTED_13_KERNEL_SLOTS = EXPECTED_15_KERNEL_SLOTS
 
@@ -231,9 +263,9 @@ FORBIDDEN_ROOT_MANIFESTS: Tuple[str, ...] = (
 
 EXPECTED_SPEC_ANCHOR_LINES: Tuple[str, ...] = (
     '### Repo Spec Anchor (Compaction-Proof — Edit Only on Explicit User Instruction)',
-    '- **Core invariants** — BSD-3-Clause C++20 integer-only set reconciliation behind a unified 50-symbol OCELOT_1.0 C99 ABI. Preserve the existing ocelot_stream_* Q24*Q15 Beta and exact HARMONIC samplers, SplitMix64, SipHash-2-4-128, AES-128-MMO, 512-cell radix slabs, GF(2^64) PAIR3, Artin-Schreier, odd checksums, NextIndex purity, modular VTC and Packet-0 PinSketch. Implement ocelot_sync_* as one-way rateless OCSY 1.0 with Gold G12, optional G24, GF(2^48) 0x2D, two depth-15 Haar trees, BCH3 transactional peeling, 128 groups, three 1024-slot tables per group, nine depth-10 global trees, eighteen depth-8 local trees, eleven GF(256) 0x11B completion rows, optional mod-4 orientation and DualVtc128 verification.',
+    '- **Core invariants** — BSD-3-Clause C++20 integer-only set, KV-map/multiset, and page reconciliation behind a unified 78-symbol OCELOT_2.0 C99 ABI. Preserve the existing ocelot_stream_* Q24*Q15 Beta and exact HARMONIC samplers, SplitMix64, SipHash-2-4-128, AES-128-MMO, 512-cell radix slabs, GF(2^64) PAIR3, Artin-Schreier, odd checksums, NextIndex purity, modular VTC and Packet-0 PinSketch. Implement ocelot_sync_* as one-way rateless OCSY 1.0 with Gold G12, optional G24, GF(2^48) 0x2D, two depth-15 Haar trees, BCH3 transactional peeling, 128 groups, three 1024-slot tables per group, nine depth-10 global trees, eighteen depth-8 local trees, eleven GF(256) 0x11B completion rows, optional mod-4 orientation and DualVtc128 verification. Implement ocelot_kv_* (OCKV 2.0) with Rank-1 GF(2^64) 0x1B and Mersenne F_{2^61-1} Cauchy-Schwarz singleton purity, inline 0..512 B (64 B default) value XOR recovery, automatic 128-bit digest OVERSIZE peeling, and DualVtc128 verification, plus ocelot_page_* (OCPG/OCPD 2.0) 4/8/16 KiB 64-sub-block PATCH_1RTT (12-bit tags + GF(256) 0x11D Cauchy rescue) and ONEWAY_0RTT (2t-row GF(256) 0x11D Berlekamp-Massey + zero-stall heavy-split peeling).',
     '- **Banned regressions** — Zero floating-point wire decisions, binary-heap bulk construction, XOR-only global verification, weak default wire PRFs, hot-path heap or VM allocations, speculative caller-output mutation, hot-loop vector spills, baseline ISA leaks, unconfigured GFNI, gf2p8affineinvqb, exceptions, RTTI, LTO and root binding-package manifests. Preserve all stream source, ABI, wire and performance gates.',
-    '- **Primary floors** — Zero silent false reconciliations across at least 2,000,000 randomized and crafted adversarial synchronization sessions, zero cross-ISA golden-vector mismatches, 9980X stream 1T cold build <= 60 ms at N=1,000,000 and d=1,000 with the existing 100 ms feasibility cap, 25 ms stretch target and >=5x matched RIBLT throughput, stream PAIR3 <=16.0 B/diff at d>=1,000, synchronization bounded decode working memory <16 MiB through d=100,000 and eight workers under the documented memory contract, and exactly 50 @@OCELOT_1.0 C99 exports.',
+    '- **Primary floors** — Zero silent false reconciliations across at least 2,000,000 randomized and crafted adversarial synchronization sessions, zero cross-ISA golden-vector mismatches, 9980X stream 1T cold build <= 60 ms at N=1,000,000 and d=1,000 with the existing 100 ms feasibility cap, 25 ms stretch target and >=5x matched RIBLT throughput, stream PAIR3 <=16.0 B/diff at d>=1,000, synchronization bounded decode working memory <16 MiB through d=100,000 and eight workers under the documented memory contract, and exactly 78 @@OCELOT_2.0 C99 exports.',
 )
 EXPECTED_SPEC_ANCHOR_BLOCK_NORM: str = " ".join(" ".join(EXPECTED_SPEC_ANCHOR_LINES).split())
 
@@ -886,28 +918,28 @@ def strip_dead_runtime_if_blocks(code: str) -> Tuple[str, bool]:
 def parse_version_map_symbols(map_text: str) -> Tuple[List[str], List[str]]:
     errors: List[str] = []
     clean = "\n".join(ln.split("#", 1)[0] for ln in strip_comments_and_strings(map_text).splitlines())
-    if re.search(r"\bOCELOT_2\.0\b", clean):
-        errors.append("cmake/ocelot.map: forbidden legacy OCELOT_2.0 block (single OCELOT_1.0 ABI required)")
+    if re.search(r"\bOCELOT_1\.0\b", clean):
+        errors.append("cmake/ocelot.map: forbidden legacy OCELOT_1.0 block (single OCELOT_2.0 ABI required)")
     if clean.count("{") != 1 or clean.count("}") != 1:
-        return [], [f"cmake/ocelot.map: expected strictly 1 version block (OCELOT_1.0), found {clean.count('{')} block(s)"]
-    m1 = re.fullmatch(r"\s*OCELOT_1\.0\s*\{([^}]*)\}\s*;\s*", clean, re.DOTALL)
+        return [], [f"cmake/ocelot.map: expected strictly 1 version block (OCELOT_2.0), found {clean.count('{')} block(s)"]
+    m1 = re.fullmatch(r"\s*OCELOT_2\.0\s*\{([^}]*)\}\s*;\s*", clean, re.DOTALL)
     if not m1:
-        return [], ["cmake/ocelot.map: must contain strictly one standalone OCELOT_1.0 { ... }; block with no extra version nodes"]
+        return [], ["cmake/ocelot.map: must contain strictly one standalone OCELOT_2.0 { ... }; block with no extra version nodes"]
     body1 = m1.group(1)
     gm1 = re.search(r"global\s*:(.*?)local\s*:(.*)", body1, re.DOTALL)
     if not gm1:
-        return [], ["cmake/ocelot.map: missing explicit global: ... local: ... sections in OCELOT_1.0"]
+        return [], ["cmake/ocelot.map: missing explicit global: ... local: ... sections in OCELOT_2.0"]
     global_sec1, local_sec1 = gm1.group(1), gm1.group(2)
     if "*" in global_sec1 or "?" in global_sec1:
-        errors.append("cmake/ocelot.map: forbidden wildcard in OCELOT_1.0 global: export list")
+        errors.append("cmake/ocelot.map: forbidden wildcard in OCELOT_2.0 global: export list")
     if "*" not in local_sec1:
-        errors.append("cmake/ocelot.map: OCELOT_1.0 local: section must hide all non-listed symbols via '*;'")
+        errors.append("cmake/ocelot.map: OCELOT_2.0 local: section must hide all non-listed symbols via '*;'")
     syms1 = [tok.strip() for tok in global_sec1.split(";") if tok.strip()]
     if len(syms1) != len(set(syms1)):
-        errors.append("cmake/ocelot.map: duplicate symbol in OCELOT_1.0 global list")
+        errors.append("cmake/ocelot.map: duplicate symbol in OCELOT_2.0 global list")
     if sorted(syms1) != list(EXPECTED_59_SYMBOLS):
         errors.append(
-            f"cmake/ocelot.map: OCELOT_1.0 symbols ({len(syms1)}) != expected {len(EXPECTED_59_SYMBOLS)} "
+            f"cmake/ocelot.map: OCELOT_2.0 symbols ({len(syms1)}) != expected {len(EXPECTED_59_SYMBOLS)} "
             f"(diff={sorted(set(syms1) ^ set(EXPECTED_59_SYMBOLS))})"
         )
     return syms1, errors
@@ -3177,6 +3209,8 @@ def verify_lowered_asm_reachability(
 
     stream_nodes = _walk_nodes_from_abi_subset(lambda s: s.startswith("ocelot_stream_"))
     sync_nodes = _walk_nodes_from_abi_subset(lambda s: s.startswith("ocelot_sync_"))
+    kv_nodes = _walk_nodes_from_abi_subset(lambda s: s.startswith("ocelot_kv_"))
+    page_nodes = _walk_nodes_from_abi_subset(lambda s: s.startswith("ocelot_page_"))
     stream_slots: Set[str] = set()
     for node in stream_nodes:
         if node[0].startswith("src/core/"):
@@ -3185,15 +3219,33 @@ def verify_lowered_asm_reachability(
     for node in sync_nodes:
         if node[0].startswith("src/core/"):
             sync_slots |= node_called_slots.get(node, set())
+    kv_slots: Set[str] = set()
+    for node in kv_nodes:
+        if node[0].startswith("src/core/"):
+            kv_slots |= node_called_slots.get(node, set())
+    page_slots: Set[str] = set()
+    for node in page_nodes:
+        if node[0].startswith("src/core/"):
+            page_slots |= node_called_slots.get(node, set())
     for sl in EXPECTED_15_KERNEL_SLOTS[:9]:
         if sl not in stream_slots:
             errs.append(
                 f"S5-ASM: stream kernel slot '->{sl}(...)' is unreachable from ocelot_stream_* ABI roots"
             )
-    for sl in EXPECTED_15_KERNEL_SLOTS[9:]:
+    for sl in EXPECTED_15_KERNEL_SLOTS[9:15]:
         if sl not in sync_slots:
             errs.append(
                 f"S5-ASM: sync kernel slot '->{sl}(...)' is unreachable from ocelot_sync_* ABI roots"
+            )
+    for sl in EXPECTED_15_KERNEL_SLOTS[15:17]:
+        if sl not in kv_slots:
+            errs.append(
+                f"S5-ASM: kv kernel slot '->{sl}(...)' is unreachable from ocelot_kv_* ABI roots"
+            )
+    for sl in EXPECTED_15_KERNEL_SLOTS[17:19]:
+        if sl not in page_slots:
+            errs.append(
+                f"S5-ASM: page kernel slot '->{sl}(...)' is unreachable from ocelot_page_* ABI roots"
             )
 
     def _dispatch_callees_in(nodes: Set[Node]) -> Set[str]:
@@ -3459,8 +3511,8 @@ FROZEN_C99_ABI_VERIFY_SNIPPET: str = """
     typedef char chk_off_##ST##_##FLD[(offsetof(ST, FLD) == (OFF) && sizeof(((ST *)0)->FLD) == (SZ)) ? 1 : -1]
 
 typedef char chk_ver_consts[
-    (OCELOT_VERSION_MAJOR == 1 && OCELOT_VERSION_MINOR == 0 && OCELOT_VERSION_PATCH == 0 &&
-     OCELOT_API_VERSION == 1 && OCELOT_SYNC_MAX_THREADS == 64u) ? 1 : -1];
+    (OCELOT_VERSION_MAJOR == 2 && OCELOT_VERSION_MINOR == 0 && OCELOT_VERSION_PATCH == 0 &&
+     OCELOT_API_VERSION == 2 && OCELOT_SYNC_MAX_THREADS == 64u) ? 1 : -1];
 
 #define OC20_CHK_SIZE(ST, SZ)     typedef char chk_sz_##ST[(sizeof(ST) == (SZ)) ? 1 : -1]
 
@@ -3635,6 +3687,40 @@ static void ocelot_c99_prototype_freeze_check(void) {
     ocelot_status_t (*v17)(ocelot_sync_decoder_t *, ocelot_progress_t *) = &ocelot_sync_decoder_poll;
     ocelot_status_t (*v18)(const ocelot_sync_decoder_t *, ocelot_diff_view_t *) = &ocelot_sync_decoder_diff_view;
     ocelot_status_t (*v19)(const ocelot_sync_decoder_t *, void *, size_t, void *, size_t, size_t *, size_t *) = &ocelot_sync_decoder_extract_diff;
+
+    ocelot_status_t (*k01)(const ocelot_kv_config_t *, uint32_t, ocelot_kv_plan_t *) = &ocelot_kv_plan;
+    ocelot_status_t (*k02)(const ocelot_kv_plan_t *, uint32_t, uint32_t, uint32_t, size_t *) = &ocelot_kv_frame_bytes;
+    ocelot_status_t (*k03)(const void *, size_t, ocelot_kv_wire_header_t *, size_t *) = &ocelot_kv_wire_header_decode;
+    ocelot_status_t (*k04)(const ocelot_kv_config_t *, void *, size_t, const ocelot_exec_t *, ocelot_kv_encoder_t **) = &ocelot_kv_encoder_init;
+    ocelot_status_t (*k05)(const ocelot_kv_config_t *, const ocelot_allocator_t *, const ocelot_exec_t *, ocelot_kv_encoder_t **) = &ocelot_kv_encoder_create;
+    void (*k06)(ocelot_kv_encoder_t *) = &ocelot_kv_encoder_destroy;
+    ocelot_status_t (*k07)(ocelot_kv_encoder_t *, const ocelot_kv_config_t *, const ocelot_exec_t *, uint32_t) = &ocelot_kv_encoder_reset;
+    ocelot_status_t (*k08)(ocelot_kv_encoder_t *, const ocelot_kv_batch_t *) = &ocelot_kv_encoder_ingest_batch;
+    ocelot_status_t (*k09)(ocelot_kv_encoder_t *, const void *, const void *, uint32_t, int32_t) = &ocelot_kv_encoder_upsert;
+    ocelot_status_t (*k10)(ocelot_kv_encoder_t *, const ocelot_kv_encoder_t *) = &ocelot_kv_encoder_merge_partial;
+    ocelot_status_t (*k11)(ocelot_kv_encoder_t *, uint32_t, uint32_t, void *, size_t, size_t *) = &ocelot_kv_encoder_emit_cells;
+    ocelot_status_t (*k12)(const ocelot_kv_config_t *, void *, size_t, const ocelot_exec_t *, ocelot_kv_decoder_t **) = &ocelot_kv_decoder_init;
+    ocelot_status_t (*k13)(const ocelot_kv_config_t *, const ocelot_allocator_t *, const ocelot_exec_t *, ocelot_kv_decoder_t **) = &ocelot_kv_decoder_create;
+    void (*k14)(ocelot_kv_decoder_t *) = &ocelot_kv_decoder_destroy;
+    ocelot_status_t (*k15)(ocelot_kv_decoder_t *, const ocelot_kv_config_t *, const ocelot_exec_t *, uint32_t) = &ocelot_kv_decoder_reset;
+    ocelot_status_t (*k16)(ocelot_kv_decoder_t *, const ocelot_kv_batch_t *) = &ocelot_kv_decoder_ingest_local_batch;
+    ocelot_status_t (*k17)(ocelot_kv_decoder_t *, const void *, size_t) = &ocelot_kv_decoder_ingest_frame;
+    ocelot_status_t (*k18)(ocelot_kv_decoder_t *, uint32_t, ocelot_progress_t *) = &ocelot_kv_decoder_poll;
+    ocelot_status_t (*k19)(const ocelot_kv_decoder_t *, ocelot_kv_diff_view_t *) = &ocelot_kv_decoder_diff_view;
+
+    ocelot_status_t (*g01)(const ocelot_page_config_t *, uint32_t, ocelot_page_plan_t *) = &ocelot_page_plan;
+    ocelot_status_t (*g02)(const ocelot_page_config_t *, void *, size_t, const ocelot_exec_t *, ocelot_page_sync_t **) = &ocelot_page_sync_init;
+    ocelot_status_t (*g03)(const ocelot_page_config_t *, const ocelot_allocator_t *, const ocelot_exec_t *, ocelot_page_sync_t **) = &ocelot_page_sync_create;
+    void (*g04)(ocelot_page_sync_t *) = &ocelot_page_sync_destroy;
+    ocelot_status_t (*g05)(ocelot_page_sync_t *, const ocelot_page_config_t *, const ocelot_exec_t *, uint32_t) = &ocelot_page_sync_reset;
+    ocelot_status_t (*g06)(ocelot_page_sync_t *, const uint32_t *, const void *, size_t, ocelot_page_lookup_fn_t, void *, size_t) = &ocelot_page_sync_ingest_pages;
+    ocelot_status_t (*g07)(ocelot_page_sync_t *, uint32_t, uint32_t, void *, size_t, size_t *) = &ocelot_page_sync_emit_sketch;
+    ocelot_status_t (*g08)(ocelot_page_sync_t *, const void *, const size_t *, size_t, ocelot_page_lookup_fn_t, void *, void *, size_t, size_t *) = &ocelot_page_sync_build_patch;
+    ocelot_status_t (*g09)(ocelot_page_sync_t *, const void *, size_t, ocelot_page_lookup_fn_t, void *, ocelot_page_result_t *) = &ocelot_page_sync_apply;
+
+    (void)k01; (void)k02; (void)k03; (void)k04; (void)k05; (void)k06; (void)k07; (void)k08; (void)k09; (void)k10;
+    (void)k11; (void)k12; (void)k13; (void)k14; (void)k15; (void)k16; (void)k17; (void)k18; (void)k19;
+    (void)g01; (void)g02; (void)g03; (void)g04; (void)g05; (void)g06; (void)g07; (void)g08; (void)g09;
 
     void (*cb_task)(void *, uint32_t, uint32_t) = (ocelot_task_fn_t)0;
     ocelot_task_fn_t cb_task_rev = cb_task;
@@ -4489,7 +4575,7 @@ def _verify_dataset_homogeneity(
         rev = str(r["revision"])
         if impl == "ocelot":
             ocelot_revs.add(rev)
-            if rev != "OCELOT_1.0" and not re.fullmatch(r"[0-9a-f]{40}", rev):
+            if rev not in ("OCELOT_1.0", "OCELOT_2.0") and not re.fullmatch(r"[0-9a-f]{40}", rev):
                 errs.append(
                     f"{prefix_label}: record #{idx} ocelot revision {rev!r} must be 'OCELOT_1.0' or 40-hex git_sha"
                 )
@@ -4805,7 +4891,7 @@ def _make_clean_virtual_repo() -> VirtualFS:
         + "\n\n### Mandatory Anti-Regression Rules (No Exceptions)\n"
     )
     files["cmake/ocelot.map"] = (
-        "OCELOT_1.0 {\n    global:\n"
+        "OCELOT_2.0 {\n    global:\n"
         + "".join(f"        {s};\n" for s in EXPECTED_59_SYMBOLS)
         + "    local:\n        *;\n};\n"
     )
@@ -5006,9 +5092,13 @@ def _make_clean_virtual_repo() -> VirtualFS:
     )
 
     stream_slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_15_KERNEL_SLOTS[:9])
-    sync_slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_15_KERNEL_SLOTS[9:])
+    sync_slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_15_KERNEL_SLOTS[9:15])
+    kv_slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_15_KERNEL_SLOTS[15:17])
+    page_slot_calls = "\n".join(f"    kt->{sl}(0);" for sl in EXPECTED_15_KERNEL_SLOTS[17:19])
     special_abis = {
         "ocelot_stream_plan",
+        "ocelot_kv_plan",
+        "ocelot_page_plan",
         "ocelot_sync_encoder_emit_frame",
         "ocelot_sync_decoder_ingest_frame",
         "ocelot_sync_encoder_ingest_batch",
@@ -5020,6 +5110,12 @@ def _make_clean_virtual_repo() -> VirtualFS:
         'extern "C" int ocelot_stream_plan(int x) { '
         "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); "
         "return ocelot::run_core(kt); }",
+        'extern "C" int ocelot_kv_plan(int x) { '
+        "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); "
+        "return ocelot::run_kv_only(kt); }",
+        'extern "C" int ocelot_page_plan(int x) { '
+        "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_kernels(x); "
+        "return ocelot::run_page_only(kt); }",
         'extern "C" int ocelot_sync_encoder_emit_frame(int x) { '
         "const ocelot::OcelotKernelTable* kt = ocelot::ocelot_resolve_sync_kernels(x); "
         "return ocelot::run_enc_only(kt); }",
@@ -5154,6 +5250,14 @@ def _make_clean_virtual_repo() -> VirtualFS:
         "    acc += try_peel_pair3_batch(1);\n"
         f"{stream_slot_calls}\n"
         "    return acc;\n"
+        "}\n"
+        "int run_kv_only(const OcelotKernelTable* kt) {\n"
+        f"{kv_slot_calls}\n"
+        "    return kt->isa_id;\n"
+        "}\n"
+        "int run_page_only(const OcelotKernelTable* kt) {\n"
+        f"{page_slot_calls}\n"
+        "    return kt->isa_id;\n"
         "}\n"
         "}\n"
         + "\n".join(abi_defs)
@@ -5296,8 +5400,8 @@ def run_self_tests() -> int:
         ("SplitMix64, SipHash-2-4-128, AES-128-MMO", "REMOVED", "missing stream PRFs"),
         ("zero cross-ISA golden-vector mismatches", "REMOVED", "missing 0 cross-ISA floor"),
         ("N=1,000,000", "N=1,000", "mutated N=1,000,000 -> N=1,000"),
-        ("unified 50-symbol OCELOT_1.0 C99 ABI", "REMOVED", "missing 50-symbol OCELOT_1.0 ABI"),
-        ("exactly 50 @@OCELOT_1.0 C99 exports", "REMOVED", "missing 50-symbol @@OCELOT_1.0 floor"),
+        ("unified 78-symbol OCELOT_2.0 C99 ABI", "REMOVED", "missing 78-symbol OCELOT_2.0 ABI"),
+        ("exactly 78 @@OCELOT_2.0 C99 exports", "REMOVED", "missing 78-symbol @@OCELOT_2.0 floor"),
         ("Gold G12, optional G24, GF(2^48) 0x2D", "REMOVED", "missing Gold G12/G24 GF(2^48) 0x2D"),
         ("two depth-15 Haar trees, BCH3 transactional peeling", "REMOVED", "missing Plane 1 Haar/BCH3"),
         ("128 groups, three 1024-slot tables per group", "REMOVED", "missing Plane 2 128-group layout"),
@@ -5360,7 +5464,7 @@ def run_self_tests() -> int:
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "missing OCELOT_1.0 sync symbol in ocelot.map not caught")
 
     mfs = clean.clone()
-    mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"] + "\nOCELOT_1.1 { } OCELOT_1.0;\n"
+    mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"] + "\nOCELOT_2.1 { } OCELOT_2.0;\n"
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "appended OCELOT_1.1 { } OCELOT_1.0; block in ocelot.map not caught")
 
     # 26b..26j. Wave 2 sync specialization & fastpath negative mutation self-tests (Blueprint §6.6):
