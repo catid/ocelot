@@ -762,7 +762,7 @@ typedef struct ocelot_kv_config_t {
     uint32_t       max_diff;             /* Provisioned changed-key bound in [0, 1000000] */
     uint8_t        session_id[16];       /* Mandatory non-zero 128-bit session nonce */
     const uint8_t *exporter_32;          /* Optional 32 B TLS/QUIC/Noise channel exporter */
-    const uint8_t *remote_commitment_32; /* Optional 32 B whole-store commitment */
+    const uint8_t *remote_commitment_32; /* Reserved optional 32 B unauthenticated whole-store consistency commitment */
 } ocelot_kv_config_t;
 
 typedef struct ocelot_kv_plan_t {
@@ -935,6 +935,164 @@ OCELOT_API ocelot_status_t ocelot_kv_decoder_poll(
 OCELOT_API ocelot_status_t ocelot_kv_decoder_diff_view(
     const ocelot_kv_decoder_t *decoder,
     ocelot_kv_diff_view_t *view_out);
+
+/* --------------------------------------------------------------------------
+ * 5. 4/8/16 KiB SQLite & B-Tree Page Delta-Sync Engine (`ocelot_page_*`)
+ * -------------------------------------------------------------------------- */
+
+#define OCELOT_PAGE_WIRE_MAGIC_SKETCH UINT32_C(0x4750434F) /* "OCPG" LE */
+#define OCELOT_PAGE_WIRE_MAGIC_PATCH  UINT32_C(0x4450434F) /* "OCPD" LE */
+#define OCELOT_PAGE_WIRE_MAJOR        2u
+#define OCELOT_PAGE_WIRE_MINOR        0u
+#define OCELOT_PAGE_SUBBLOCKS         64u
+#define OCELOT_PAGE_TAGS_BYTES        96u
+#define OCELOT_PAGE_MAX_DIRTY_PAGES   262144u
+
+#define OCELOT_PAGE_FLAG_NONE           0x00u
+#define OCELOT_PAGE_FLAG_PUBLIC_SESSION 0x04u
+#define OCELOT_PAGE_FLAG_DIGEST_ONLY    0x08u
+
+typedef enum ocelot_page_mode_t OCELOT_ENUM_U32 {
+    OCELOT_PAGE_MODE_PATCH_1RTT  = 0, /* 1.0-RTT: Replica tag12 sketch -> Primary sparse subblocks + 0x11D Cauchy rescue */
+    OCELOT_PAGE_MODE_ONEWAY_0RTT = 1, /* 0.5-RTT: Primary pushes inline 2t-row GF(256) 0x11D sub-page syndromes */
+    OCELOT_PAGE_MODE_PADDING     = 0x7fffffff
+} ocelot_page_mode_t;
+
+typedef enum ocelot_page_action_op_t OCELOT_ENUM_U32 {
+    OCELOT_PAGE_OP_HEALED           = 0, /* Verified page reconstructed in `result.healed_pages + healed_offset` */
+    OCELOT_PAGE_OP_DELETE           = 1, /* Page present on Replica B, absent on Primary A */
+    OCELOT_PAGE_OP_NEEDS_FULL_FETCH = 2, /* 0-RTT heavy split (> t dirty sub-blocks) peeled with 0 cascade stall */
+    OCELOT_PAGE_OP_PADDING          = 0x7fffffff
+} ocelot_page_action_op_t;
+
+typedef struct ocelot_page_sync_t ocelot_page_sync_t;
+
+typedef ocelot_status_t (*ocelot_page_lookup_fn_t)(
+    void *ctx,
+    uint32_t page_no,
+    const void **page_ptr_out);
+
+typedef struct ocelot_page_config_t {
+    uint16_t       page_bytes;           /* 4096 (default when 0), 8192, or 16384 (64 sub-blocks of 64/128/256 B) */
+    uint8_t        mode;                 /* ocelot_page_mode_t */
+    uint8_t        subpage_correct_t;    /* 0-RTT: {1, 2, 4, 8} (default 4); 1-RTT: tag-collision rescue {1, 2} (default 1) */
+    uint8_t        schedule;             /* ocelot_schedule_t */
+    uint8_t        prf;                  /* ocelot_prf_t */
+    uint8_t        isa;                  /* ocelot_isa_t (0 = OCELOT_ISA_AUTO) */
+    uint8_t        flags;                /* OCELOT_PAGE_FLAG_PUBLIC_SESSION | OCELOT_PAGE_FLAG_DIGEST_ONLY */
+    uint32_t       max_pages;            /* Local/source page index capacity (0 -> max_dirty_pages) */
+    uint32_t       max_dirty_pages;      /* Provisioned changed-page ceiling in [1, 262144] */
+    uint32_t       max_cells;            /* 0 -> auto-sized from max_dirty_pages */
+    uint8_t        session_id[16];       /* Mandatory non-zero 128-bit session nonce */
+    uint32_t       reserved_u32;         /* Must be 0 (explicit 0-padding across ILP32 & LP64) */
+    const uint8_t *exporter_32;          /* Optional 32 B authenticated channel exporter (NULL = disabled) */
+} ocelot_page_config_t;
+
+typedef struct ocelot_page_plan_t {
+    size_t       alignment;
+    size_t       workspace_bytes;
+    size_t       mt_worker_scratch_bytes;
+    size_t       sketch_cell_bytes;
+    size_t       anchor_sketch_bytes;
+    size_t       max_patch_bytes;
+    uint32_t     resolved_page_bytes;
+    uint32_t     resolved_subblock_bytes;
+    uint32_t     resolved_correct_t;
+    uint32_t     resolved_max_cells;
+    ocelot_isa_t active_isa;
+} ocelot_page_plan_t;
+
+typedef struct ocelot_page_action_t {
+    uint32_t page_no;
+    uint32_t healed_offset;              /* Byte offset into `result.healed_pages` (`UINT32_MAX` otherwise) */
+    uint8_t  op;                         /* ocelot_page_action_op_t */
+    uint8_t  dirty_subblocks;            /* Changed sub-block count (0..64) */
+    uint8_t  collision_healed;           /* >0 when 0x11D Cauchy rescue healed a 12-bit sub-block tag collision */
+    uint8_t  reserved0;
+    uint8_t  target_digest128[16];       /* Verified 128-bit primary page digest (0 on DELETE) */
+} ocelot_page_action_t;
+
+typedef struct ocelot_page_result_t {
+    const ocelot_page_action_t *actions;
+    size_t                      action_count;
+    const uint8_t              *healed_pages;
+    size_t                      healed_count;
+    size_t                      deleted_count;
+    const ocelot_page_action_t *needs_full_fetch;
+    size_t                      needs_full_fetch_count;
+} ocelot_page_result_t;
+
+typedef char ocelot_page_abi_static_checks[
+    (sizeof(ocelot_page_mode_t) == 4 &&
+     sizeof(ocelot_page_action_op_t) == 4 &&
+     sizeof(ocelot_page_config_t) == 40u + sizeof(void *) &&
+     sizeof(ocelot_page_action_t) == 28 &&
+     sizeof(ocelot_page_result_t) == 7u * sizeof(size_t))
+    ? 1 : -1];
+
+OCELOT_API ocelot_status_t ocelot_page_plan(
+    const ocelot_page_config_t *config,
+    uint32_t max_threads,
+    ocelot_page_plan_t *plan_out);
+
+OCELOT_API ocelot_status_t ocelot_page_sync_init(
+    const ocelot_page_config_t *config,
+    void *workspace,
+    size_t workspace_bytes,
+    const ocelot_exec_t *exec,
+    ocelot_page_sync_t **sync_out);
+
+OCELOT_API ocelot_status_t ocelot_page_sync_create(
+    const ocelot_page_config_t *config,
+    const ocelot_allocator_t *alloc,
+    const ocelot_exec_t *exec,
+    ocelot_page_sync_t **sync_out);
+
+OCELOT_API void ocelot_page_sync_destroy(
+    ocelot_page_sync_t *sync);
+
+OCELOT_API ocelot_status_t ocelot_page_sync_reset(
+    ocelot_page_sync_t *sync,
+    const ocelot_page_config_t *config,
+    const ocelot_exec_t *exec,
+    uint32_t keep_pages);
+
+OCELOT_API ocelot_status_t ocelot_page_sync_ingest_pages(
+    ocelot_page_sync_t *sync,
+    const uint32_t *page_nos,
+    const void *pages_contiguous,
+    size_t page_stride,
+    ocelot_page_lookup_fn_t lookup_fn,
+    void *lookup_ctx,
+    size_t count);
+
+OCELOT_API ocelot_status_t ocelot_page_sync_emit_sketch(
+    ocelot_page_sync_t *sync,
+    uint32_t cell_start,
+    uint32_t cell_count,
+    void *dst,
+    size_t dst_bytes,
+    size_t *written_out);
+
+OCELOT_API ocelot_status_t ocelot_page_sync_build_patch(
+    ocelot_page_sync_t *primary_sync,
+    const void *sketch_frames,
+    const size_t *frame_lengths,
+    size_t frame_count,
+    ocelot_page_lookup_fn_t primary_lookup_fn,
+    void *primary_lookup_ctx,
+    void *patch_dst,
+    size_t patch_dst_bytes,
+    size_t *patch_written_out);
+
+OCELOT_API ocelot_status_t ocelot_page_sync_apply(
+    ocelot_page_sync_t *replica_sync,
+    const void *wire_data,
+    size_t wire_bytes,
+    ocelot_page_lookup_fn_t replica_lookup_fn,
+    void *replica_lookup_ctx,
+    ocelot_page_result_t *result_out);
+
 
 #ifdef __cplusplus
 }

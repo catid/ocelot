@@ -145,6 +145,7 @@ set(OCELOT_CORE_SOURCES
     src/core/ocelot_sync_commit.cpp
     src/core/ocelot_sync_api.cpp
     src/core/ocelot_kv.cpp
+    src/core/ocelot_page.cpp
     src/kernels/ocelot_kernels_scalar.cpp
 )
 

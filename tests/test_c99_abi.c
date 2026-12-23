@@ -17,7 +17,7 @@
 } while (0)
 
 /* Externally visible volatile ABI symbol table preventing -O3 DCE of all 50 OCELOT_1.0 exports */
-const void *volatile g_ocelot_c99_abi_69[69] = {
+const void *volatile g_ocelot_c99_abi_78[78] = {
     (const void *)(uintptr_t)&ocelot_active_isa,
     (const void *)(uintptr_t)&ocelot_api_version,
     (const void *)(uintptr_t)&ocelot_status_string,
@@ -86,7 +86,16 @@ const void *volatile g_ocelot_c99_abi_69[69] = {
     (const void *)(uintptr_t)&ocelot_kv_encoder_upsert,
     (const void *)(uintptr_t)&ocelot_kv_frame_bytes,
     (const void *)(uintptr_t)&ocelot_kv_plan,
-    (const void *)(uintptr_t)&ocelot_kv_wire_header_decode
+    (const void *)(uintptr_t)&ocelot_kv_wire_header_decode,
+    (const void *)(uintptr_t)&ocelot_page_plan,
+    (const void *)(uintptr_t)&ocelot_page_sync_apply,
+    (const void *)(uintptr_t)&ocelot_page_sync_build_patch,
+    (const void *)(uintptr_t)&ocelot_page_sync_create,
+    (const void *)(uintptr_t)&ocelot_page_sync_destroy,
+    (const void *)(uintptr_t)&ocelot_page_sync_emit_sketch,
+    (const void *)(uintptr_t)&ocelot_page_sync_ingest_pages,
+    (const void *)(uintptr_t)&ocelot_page_sync_init,
+    (const void *)(uintptr_t)&ocelot_page_sync_reset
 };
 
 static void c99_sync_pool(
@@ -710,12 +719,12 @@ int main(void) {
     if (test_ocelot_stream_c99_abi() != 0) return 1;
     if (test_ocelot_sync_c99_abi() != 0) return 1;
 
-    for (i = 0u; i < 69u; ++i) {
-        CHECK(g_ocelot_c99_abi_69[i] != NULL);
-        for (j = i + 1u; j < 69u; ++j) {
-            CHECK(g_ocelot_c99_abi_69[i] != g_ocelot_c99_abi_69[j]);
+    for (i = 0u; i < 78u; ++i) {
+        CHECK(g_ocelot_c99_abi_78[i] != NULL);
+        for (j = i + 1u; j < 78u; ++j) {
+            CHECK(g_ocelot_c99_abi_78[i] != g_ocelot_c99_abi_78[j]);
         }
     }
-    printf("test_c99_abi: 69/69 OCELOT_2.0 Phase-1 symbols & wire header KATs PASS\n");
+    printf("test_c99_abi: 78/78 OCELOT_2.0 symbols & wire header KATs PASS\n");
     return 0;
 }

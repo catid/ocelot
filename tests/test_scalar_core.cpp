@@ -5701,6 +5701,7 @@ int main() {
         TCHECK(::ocelot_sync_plan(&scfg, 1u, &splan) == OCELOT_OK);
         std::vector<uint8_t> dws_raw(splan.decoder_workspace_bytes + 128u, 0u);
         void* dws_p = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(dws_raw.data()) + 63u) & ~uintptr_t{63u});
+        (void)dws_p;
 
 #if defined(OCELOT_HAS_ENTROPY_PID_INTERPOSE)
         {
