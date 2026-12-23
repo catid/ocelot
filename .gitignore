@@ -43,3 +43,4 @@ __pycache__/
 bindings/rust/ocelot-sys/_csrc/
 bindings/rust/ocelot-sys/LICENSE
 bindings/rust/ocelot/LICENSE
+bindings/python/_ocelot_native/

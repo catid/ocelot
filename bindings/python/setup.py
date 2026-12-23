@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+from concurrent.futures import ThreadPoolExecutor
 
 from setuptools import Extension, find_packages, setup
 from setuptools.command.build_ext import build_ext
@@ -435,23 +436,31 @@ class BuildOcelotShared(build_ext):
         objs = []
         dispatch_defs = []
 
+        compile_jobs = []
         for rel, define, isa_flags, _msvc_flags in simd_table:
             src = native_root / rel
             if src.is_file():
                 obj = obj_dir / f"{src.stem}.o"
-                subprocess.run([*cxx_cmd, *common, *isa_flags, "-c", str(src), "-o", str(obj)], check=True)
-                objs.append(str(obj))
+                compile_jobs.append(([*cxx_cmd, *common, *isa_flags, "-c", str(src), "-o", str(obj)], str(obj)))
                 dispatch_defs.append(f"-D{define}")
 
         for rel in CORE_SOURCES:
             src = native_root / rel
             if src.is_file():
                 obj = obj_dir / f"{src.stem}.o"
-                subprocess.run(
+                compile_jobs.append((
                     [*cxx_cmd, *common, *baseline_flags, *dispatch_defs, "-c", str(src), "-o", str(obj)],
-                    check=True,
-                )
-                objs.append(str(obj))
+                    str(obj),
+                ))
+
+        try:
+            avail_cpus = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            avail_cpus = os.cpu_count() or 1
+        max_workers = min(16, max(1, avail_cpus), max(1, len(compile_jobs)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            list(pool.map(lambda j: subprocess.run(j[0], check=True), compile_jobs))
+        objs = [j[1] for j in compile_jobs]
 
         link_cmd = [*cxx_cmd, "-shared", "-fno-lto", "-fvisibility=hidden", *arch_flags]
         version_script = native_root / "cmake" / "ocelot.map"

@@ -1,13 +1,52 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ocelot-fec-reconcile"
+name = "purrfec-ocelot"
 version = "2.0.0"
-description = "Safe Python bindings for catid/ocelot (OCELOT_2.0) zero-allocation SIMD hybrid rateless set reconciliation"
-license = { text = "BSD-3-Clause" }
+description = "Zero-allocation SIMD set, key-value, multiset, and sub-page reconciliation (OCELOT_2.0)"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
+authors = [
+    { name = "Christopher A. Taylor" },
+]
+keywords = [
+    "set-reconciliation",
+    "pinsketch",
+    "iblt",
+    "bch",
+    "sync",
+    "fec",
+    "simd",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications",
+    "Topic :: Database",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Distributed Computing",
+]
+
+[project.urls]
+Homepage = "https://purrfec.com"
+Repository = "https://github.com/catid/ocelot"
+Issues = "https://github.com/catid/ocelot/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]
