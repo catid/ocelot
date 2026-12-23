@@ -24,8 +24,13 @@
 
 #if defined(_WIN32)
 #  include <malloc.h>
-#elif !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+#  define OCELOT_HPP_HAS_PTHREADS 0
+#elif (!defined(__wasm__) && !defined(__wasm32__) && !defined(__wasm64__) && !defined(__wasi__) && !defined(__EMSCRIPTEN__)) || \
+      defined(__EMSCRIPTEN_PTHREADS__) || (defined(__wasi__) && defined(_REENTRANT))
 #  include <pthread.h>
+#  define OCELOT_HPP_HAS_PTHREADS 1
+#else
+#  define OCELOT_HPP_HAS_PTHREADS 0
 #endif
 
 namespace ocelot {
@@ -201,7 +206,7 @@ public:
         if (num_threads == 1u) {
             return {ThreadPool{}, OCELOT_OK};
         }
-#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+#if OCELOT_HPP_HAS_PTHREADS
         State* st = static_cast<State*>(detail::sys_aligned_alloc(nullptr, sizeof(State), 64u));
         if (!st) return {ThreadPool{}, OCELOT_CAPACITY};
         new (st) State();
@@ -275,7 +280,7 @@ public:
      * inside an active pool task callback) before resetting, move-assigning, or destroying.
      */
     void reset() noexcept {
-#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+#if OCELOT_HPP_HAS_PTHREADS
         if (!state_) return;
         State* st = state_;
         state_ = nullptr;
@@ -303,7 +308,7 @@ public:
     }
 
     uint32_t max_threads() const noexcept {
-#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+#if OCELOT_HPP_HAS_PTHREADS
         return state_ ? state_->num_threads : 1u;
 #else
         return 1u;
@@ -316,7 +321,7 @@ public:
         uint32_t nt = (active_threads == 0u || active_threads > cap) ? cap : active_threads;
         if (nt <= 1u) nt = 1u;
         ex.num_threads   = nt;
-#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+#if OCELOT_HPP_HAS_PTHREADS
         ex.thread_fn     = (ex.num_threads > 1u && state_) ? &ThreadPool::c_trampoline : nullptr;
         ex.pool_ctx      = (ex.thread_fn != nullptr) ? state_ : nullptr;
 #else
@@ -332,7 +337,7 @@ public:
     ocelot_exec_t bind(AlignedBuffer&&, uint32_t = 0u) && = delete;
 
 private:
-#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+#if OCELOT_HPP_HAS_PTHREADS
     struct State {
         struct WorkerArg {
             State*   self;

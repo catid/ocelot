@@ -11,13 +11,14 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "ocelot_portability.hpp"
 
 namespace ocelot {
 
 static inline uint32_t sync_ctz64(uint64_t x) noexcept {
 #if defined(__BMI__) || defined(__aarch64__) || defined(__wasm__)
     return static_cast<uint32_t>(__builtin_ctzll(x));
-#elif (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     uint64_t r = 0ULL;
     __asm__("bsfq %1, %0" : "=r"(r) : "rm"(x) : "cc");
     return static_cast<uint32_t>(r);

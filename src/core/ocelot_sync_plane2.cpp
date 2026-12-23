@@ -105,7 +105,7 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
     }
 
     memcpy(tmp_locs, dec.locators, static_cast<size_t>(d) * sizeof(uint64_t));
-    uint16_t* const slots_lo16 = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(p2.core_z0) + 36864u);
+    uint16_t* const slots_lo16 = p2.slots_lo16;
     uint32_t cur_pos[kSyncP2Groups];
     memcpy(cur_pos, p2.grp_off, sizeof(cur_pos));
     for (uint32_t i = 0u; i < d; ++i) {
@@ -168,6 +168,7 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
     uint32_t c_lb = 0u;
     uint32_t null_def_lb = 0u;
     uint32_t grp127_null_excess = 0u;
+    uint32_t min_nullity_r = 0u;
     for (uint32_t g = 0u; g < kSyncP2Groups; ++g) {
         if (loc_rcnt[g] > 768u) {
             dec.prepare_stage2a_err = kSyncS2aHardCap;
@@ -183,6 +184,9 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
                 if (err > dec.prepare_stage2a_err) dec.prepare_stage2a_err = err;
                 null_def_lb += (lb_g - 256u);
                 if (g == 127u) grp127_null_excess = lb_g - 256u;
+                p2.grp_nullity[g] = lb_g;
+                const uint32_t r_g = sync_p2_min_r_for_group_rows(g, n_g - 256u);
+                if (r_g > min_nullity_r) min_nullity_r = r_g;
             }
             c_lb += lb_g;
         }
@@ -190,6 +194,9 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
     /* P1-4: crossing binary row 2174 -> 2175 synthesizes group-127 root (+1 free local row) */
     if (p2.synth_grp127 == 0u && grp127_null_excess > 0u && null_def_lb > 1u) {
         --null_def_lb;
+    }
+    if (min_nullity_r > r_rx && (min_nullity_r - r_rx) > null_def_lb) {
+        null_def_lb = min_nullity_r - r_rx;
     }
     if (dec.prepare_stage2a_err == kSyncS2aHardCap) {
         for (uint32_t i = 0u; i < d; ++i) dec.locators[i] &= kSyncGf48Mask;
@@ -384,7 +391,7 @@ OCELOT_NOINLINE bool sync_build_local(
         }
 
         if (max_tree_used > 0u) {
-            const uint16_t* const slots_lo16 = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(p2.core_z0) + 36864u) + i_start;
+            const uint16_t* const slots_lo16 = p2.slots_lo16 + i_start;
             const uint64_t* const locs_g     = dec.locators + i_start;
             const uint32_t max_tbl = (max_tree_used + 5u) / 6u;
             for (uint32_t c = 0u; c < n_g; ++c) {

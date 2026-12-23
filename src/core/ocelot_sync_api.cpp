@@ -158,12 +158,29 @@ static ocelot_status_t sync_try_plane2_and_commit(
         };
         if (s2a_err == ocelot::kSyncS2aNullityCap) {
             uint32_t nd = 0u;
+            uint32_t min_nullity_r = 0u;
+            uint32_t min_pool_r = UINT32_MAX;
             for (uint32_t g = 0u; g < ocelot::kSyncP2Groups; ++g) {
-                if (dec.p2.grp_nullity[g] > 256u) nd += (dec.p2.grp_nullity[g] - 256u);
+                const uint32_t c_g = dec.p2.grp_nullity[g];
+                const uint32_t m_g = dec.p2.grp_loc_roff[g + 1u] - dec.p2.grp_loc_roff[g];
+                if (c_g > 256u) {
+                    nd += (c_g - 256u);
+                    const uint32_t r_g = ocelot::sync_p2_min_r_for_group_rows(g, m_g + (c_g - 256u));
+                    if (r_g > min_nullity_r) min_nullity_r = r_g;
+                } else if (c_g > 128u) {
+                    const uint32_t r_p = ocelot::sync_p2_min_r_for_group_rows(g, m_g + (c_g - 128u));
+                    if (r_p < min_pool_r) min_pool_r = r_p;
+                }
             }
             /* P1-4: crossing binary row 2174 -> 2175 synthesizes group-127 root (+1 free local row) */
             if (dec.p2.synth_grp127 == 0u && dec.p2.grp_nullity[127u] > 256u && nd > 1u) {
                 --nd;
+            }
+            if (min_nullity_r == 0u && min_pool_r != UINT32_MAX) {
+                min_nullity_r = min_pool_r;
+            }
+            if (min_nullity_r > dec.parse_p2_r && (min_nullity_r - dec.parse_p2_r) > nd) {
+                nd = min_nullity_r - dec.parse_p2_r;
             }
             if (nd > dec.p2.rank_deficit) dec.p2.rank_deficit = nd;
             dec.last_fail_nullity_cap = 1u;
@@ -204,13 +221,14 @@ static ocelot_status_t sync_try_plane2_and_commit(
 static void sync_noop_worker(void*, uint32_t, uint32_t) noexcept {}
 
 static inline uint64_t load_be64(const uint8_t* p) noexcept {
-    uint64_t w = 0ULL;
-    memcpy(&w, p, 8u);
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-    return __builtin_bswap64(w);
-#else
-    return w;
-#endif
+    return (static_cast<uint64_t>(p[0]) << 56u) |
+           (static_cast<uint64_t>(p[1]) << 48u) |
+           (static_cast<uint64_t>(p[2]) << 40u) |
+           (static_cast<uint64_t>(p[3]) << 32u) |
+           (static_cast<uint64_t>(p[4]) << 24u) |
+           (static_cast<uint64_t>(p[5]) << 16u) |
+           (static_cast<uint64_t>(p[6]) <<  8u) |
+           static_cast<uint64_t>(p[7]);
 }
 
 struct SyncBorrowValidateCtx {
@@ -316,6 +334,7 @@ static ocelot_status_t sync_decode_step(ocelot::SyncDecoder& dec) noexcept {
     };
 
     bool     had_prev_gate      = false;
+    uint8_t  prev_gate_null_cap = 0u;
     uint32_t prev_gate_count    = 0u;
     uint32_t prev_gate_min_r    = 0u;
     uint64_t prev_gate_sig0     = 0ULL;
@@ -324,13 +343,15 @@ static ocelot_status_t sync_decode_step(ocelot::SyncDecoder& dec) noexcept {
         const bool have_new_p1 = (dec.parse_p1_split > dec.last_p1_fail_splits ||
                                   dec.wire_head_rx > dec.last_p1_fail_hm);
         if (dec.last_fail_commit_corrupt != 0u || have_new_p1) {
-            /* R2-P1-1: Always reconsider fresh Plane-1 splits/head moments before any rank-deficit skip;
-             * suppress redundant Plane-2 retry when re-solved Plane-1 matches the prior 128-bit locator fingerprint. */
-            if (dec.last_fail_commit_corrupt == 0u && dec.last_fail_nullity_cap == 0u &&
+            /* R2-P1-1 + O2-01: Always reconsider fresh Plane-1 splits/head moments first; if the
+             * re-solved Plane-1 locator set matches the prior 128-bit fingerprint, preserve
+             * `min_useful_p2_r` (including `kSyncS2aNullityCap` schedule jumps). */
+            if (dec.last_fail_commit_corrupt == 0u &&
                 dec.min_useful_p2_r > dec.parse_p2_r && !stream_exhausted) {
-                had_prev_gate   = true;
-                prev_gate_count = dec.cached_loc_count;
-                prev_gate_min_r = dec.min_useful_p2_r;
+                had_prev_gate      = true;
+                prev_gate_null_cap = dec.last_fail_nullity_cap;
+                prev_gate_count    = dec.cached_loc_count;
+                prev_gate_min_r    = dec.min_useful_p2_r;
                 sync_loc_set_sig(dec.locators, dec.cached_loc_count, prev_gate_sig0, prev_gate_sig1);
             }
             dec.have_cached_locs = 0u;
@@ -420,7 +441,8 @@ static ocelot_status_t sync_decode_step(ocelot::SyncDecoder& dec) noexcept {
         uint64_t new_sig0 = 0ULL, new_sig1 = 0ULL;
         sync_loc_set_sig(dec.locators, dec.p1.out_count, new_sig0, new_sig1);
         if (new_sig0 == prev_gate_sig0 && new_sig1 == prev_gate_sig1) {
-            dec.min_useful_p2_r = prev_gate_min_r;
+            dec.min_useful_p2_r       = prev_gate_min_r;
+            dec.last_fail_nullity_cap = prev_gate_null_cap;
             return OCELOT_NEED_MORE;
         }
     }
@@ -518,6 +540,7 @@ ocelot_status_t ocelot_sync_encoder_init(
     if (ocelot::spans_overlap(workspace, plan.enc_ws, config, sizeof(*config)) ||
         (exec && ocelot::spans_overlap(workspace, plan.enc_ws, exec, sizeof(*exec))) ||
         (config->exporter_32 && ocelot::spans_overlap(workspace, plan.enc_ws, config->exporter_32, 32u))) {
+        *encoder_out = nullptr;
         return OCELOT_INVALID_INPUT;
     }
 
@@ -840,6 +863,7 @@ ocelot_status_t ocelot_sync_decoder_init(
     if (ocelot::spans_overlap(workspace, plan.dec_ws, config, sizeof(*config)) ||
         (exec && ocelot::spans_overlap(workspace, plan.dec_ws, exec, sizeof(*exec))) ||
         (config->exporter_32 && ocelot::spans_overlap(workspace, plan.dec_ws, config->exporter_32, 32u))) {
+        *decoder_out = nullptr;
         return OCELOT_INVALID_INPUT;
     }
 

@@ -1,5 +1,5 @@
 /*
- * Ocelot (OCELOT_1.0) — Zero-Allocation SIMD Algebraic & Rateless Set Reconciliation
+ * Ocelot (OCELOT_2.0) — Zero-Allocation SIMD Set, Key-Value, Multiset & Page Reconciliation
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -35,10 +35,10 @@ extern "C" {
  * Version, Alignment & Wire Framing Constants
  * -------------------------------------------------------------------------- */
 
-#define OCELOT_VERSION_MAJOR                   1u
+#define OCELOT_VERSION_MAJOR                   2u
 #define OCELOT_VERSION_MINOR                   0u
 #define OCELOT_VERSION_PATCH                   0u
-#define OCELOT_API_VERSION                     1u
+#define OCELOT_API_VERSION                     2u
 
 #define OCELOT_WORKSPACE_ALIGNMENT             64u
 
@@ -701,6 +701,240 @@ OCELOT_API ocelot_status_t ocelot_sync_decoder_extract_diff(
     size_t local_capacity,
     size_t *remote_count_out,
     size_t *local_count_out);
+
+
+/* --------------------------------------------------------------------------
+ * 4. Key-Value Map & Arbitrary-Multiplicity Multiset Engine (`ocelot_kv_*`)
+ * -------------------------------------------------------------------------- */
+
+#define OCELOT_KV_WIRE_MAGIC_ANCHOR        UINT32_C(0x564B434F) /* "OCKV" LE */
+#define OCELOT_KV_WIRE_MAGIC_CONT          UINT32_C(0x434B434F) /* "OCKC" LE */
+#define OCELOT_KV_WIRE_MAJOR               2u
+#define OCELOT_KV_WIRE_MINOR               0u
+#define OCELOT_KV_WIRE_HEADER_BYTES        48u
+#define OCELOT_KV_WIRE_CONT_HEADER_BYTES   20u
+#define OCELOT_KV_PACKET0_CELLS            16u
+#define OCELOT_KV_MAX_INLINE_BYTES         512u
+#define OCELOT_KV_DEFAULT_INLINE           64u
+#define OCELOT_KV_MAX_DIFF                 1000000u
+
+#define OCELOT_KV_FLAG_NONE                0x0000u
+#define OCELOT_KV_FLAG_PINSKETCH_D32       0x0002u /* Valid strictly when mode==MAP, key_bytes<=8, value_slot_bytes==0 */
+#define OCELOT_KV_FLAG_PUBLIC_SESSION      0x0004u
+
+typedef enum ocelot_kv_mode_t OCELOT_ENUM_U32 {
+    OCELOT_KV_MODE_MAP      = 0, /* Unique primary-key map: GF(2^64) 0x1B Cauchy-Schwarz + inline v_A XOR v_B */
+    OCELOT_KV_MODE_MULTISET = 1, /* Arbitrary signed int32 multiplicity bag: Mersenne F_(2^61-1) moments */
+    OCELOT_KV_MODE_PADDING  = 0x7fffffff
+} ocelot_kv_mode_t;
+
+typedef enum ocelot_kv_value_kind_t OCELOT_ENUM_U32 {
+    OCELOT_KV_VALUE_FIXED   = 0, /* Every value is exact `value_slot_bytes` (0..512 B; 0 B = key-only/multiset) */
+    OCELOT_KV_VALUE_VARLEN  = 1, /* Variable `0..value_slot_bytes` inline; `> value_slot_bytes` emits 128b digest */
+    OCELOT_KV_VALUE_PADDING = 0x7fffffff
+} ocelot_kv_value_kind_t;
+
+typedef enum ocelot_kv_diff_op_t OCELOT_ENUM_U32 {
+    OCELOT_KV_OP_INSERT          = 0, /* Present on remote A, absent on local B (inline value recovered) */
+    OCELOT_KV_OP_DELETE          = 1, /* Absent on remote A, present on local B */
+    OCELOT_KV_OP_MUTATE          = 2, /* Present on both with v_A != v_B (inline v_A recovered in 0-RTT) */
+    OCELOT_KV_OP_INSERT_OVERSIZE = 3, /* Insert with len(v_A) > value_slot_bytes (`remote_digest128` valid) */
+    OCELOT_KV_OP_MUTATE_OVERSIZE = 4, /* Mutate with len(v_A) > value_slot_bytes (`remote_digest128` & `value_bytes` valid) */
+    OCELOT_KV_OP_MULTISET_DELTA  = 5, /* Multiset mode: non-zero `delta_multiplicity = mu_A(k) - mu_B(k)` */
+    OCELOT_KV_OP_PADDING         = 0x7fffffff
+} ocelot_kv_diff_op_t;
+
+typedef struct ocelot_kv_encoder_t ocelot_kv_encoder_t;
+typedef struct ocelot_kv_decoder_t ocelot_kv_decoder_t;
+
+typedef struct ocelot_kv_config_t {
+    uint8_t        key_bytes;            /* 4, 8 (or 0 -> 8), 16, or 32 */
+    uint8_t        mode;                 /* ocelot_kv_mode_t */
+    uint8_t        value_kind;           /* ocelot_kv_value_kind_t */
+    uint8_t        schedule;             /* ocelot_schedule_t (`AUTO` Beta=1.50 default) */
+    uint8_t        prf;                  /* ocelot_prf_t (`AES128_MMO` default, `SIPHASH24` fallback) */
+    uint8_t        isa;                  /* ocelot_isa_t (`0` = `OCELOT_ISA_AUTO`) */
+    uint16_t       value_slot_bytes;     /* Inline payload capacity in [0, 512] (`0` in VARLEN -> 64 B default) */
+    uint16_t       flags;                /* `OCELOT_KV_FLAG_*` */
+    uint16_t       reserved_u16;         /* Must be 0 */
+    uint32_t       max_records;          /* Maintained/local hash index capacity (required >0 for `MUTATE` / `upsert`) */
+    uint32_t       max_cells;            /* Provisioned coded-cell bound in [0, 16777216] (`0` -> auto from `max_diff`) */
+    uint32_t       max_diff;             /* Provisioned changed-key bound in [0, 1000000] */
+    uint8_t        session_id[16];       /* Mandatory non-zero 128-bit session nonce */
+    const uint8_t *exporter_32;          /* Optional 32 B TLS/QUIC/Noise channel exporter */
+    const uint8_t *remote_commitment_32; /* Optional 32 B whole-store commitment */
+} ocelot_kv_config_t;
+
+typedef struct ocelot_kv_plan_t {
+    size_t       alignment;
+    size_t       encoder_arena_bytes;
+    size_t       decoder_arena_bytes;
+    size_t       mt_worker_scratch_bytes;
+    size_t       anchor_frame_bytes;
+    size_t       wire_cell_bytes;
+    uint32_t     resolved_max_cells;
+    uint32_t     resolved_key_bytes;
+    uint32_t     resolved_value_slot_bytes;
+    ocelot_isa_t active_isa;
+} ocelot_kv_plan_t;
+
+typedef struct ocelot_kv_wire_header_t {
+    uint32_t magic;
+    uint8_t  version_major;
+    uint8_t  version_minor;
+    uint8_t  key_bytes;
+    uint8_t  mode_flags;
+    uint16_t value_slot_bytes;
+    uint16_t reserved_u16;
+    uint32_t cell_start;
+    uint32_t cell_count;
+    uint8_t  session_id[16];
+    uint8_t  vtc_sum128[16];
+} ocelot_kv_wire_header_t;
+
+typedef struct ocelot_kv_batch_t {
+    const void     *keys;                /* Contiguous `count * key_bytes` key array */
+    const void     *values;              /* Contiguous strided values or packed blob (`NULL` when `value_slot_bytes == 0`) */
+    const uint32_t *value_offsets;       /* Optional byte offsets into `values` for VARLEN (`NULL` = `i * value_stride`) */
+    const uint32_t *value_lengths;       /* Required for VARLEN; `NULL` for FIXED (`== value_slot_bytes`) */
+    const int32_t  *multiplicities;      /* Optional signed multiplicities (`NULL` = +1 per record) */
+    size_t          count;
+    size_t          value_stride;        /* Used when `value_offsets == NULL` (`0` -> `value_slot_bytes`) */
+} ocelot_kv_batch_t;
+
+typedef struct ocelot_kv_diff_entry_t {
+    uint32_t key_offset;                 /* Byte offset into `ocelot_kv_diff_view_t.key_arena` */
+    uint32_t value_offset;               /* Byte offset into `ocelot_kv_diff_view_t.value_arena` */
+    uint32_t value_bytes;                /* Exact remote `len(v_A)` (valid even for `*_OVERSIZE`) */
+    int32_t  delta_multiplicity;         /* `+1` insert, `-1` delete, `0` mutate, or `mu_A - mu_B` */
+    uint32_t local_index;                /* Index into local ingested records (`UINT32_MAX` if absent locally) */
+    uint8_t  op;                         /* ocelot_kv_diff_op_t */
+    uint8_t  reserved[3];
+    uint8_t  remote_digest128[16];       /* Verified 128-bit digest of `v_A` (`0` on DELETE / MULTISET) */
+} ocelot_kv_diff_entry_t;
+
+typedef struct ocelot_kv_diff_view_t {
+    const ocelot_kv_diff_entry_t *entries;
+    size_t                        count;
+    const uint8_t                *key_arena;
+    size_t                        key_stride;
+    const uint8_t                *value_arena;
+    size_t                        value_arena_bytes;
+} ocelot_kv_diff_view_t;
+
+typedef char ocelot_kv_abi_static_checks[
+    (sizeof(ocelot_kv_mode_t) == 4 &&
+     sizeof(ocelot_kv_value_kind_t) == 4 &&
+     sizeof(ocelot_kv_diff_op_t) == 4 &&
+     sizeof(ocelot_kv_config_t) == 40u + 2u * sizeof(void *) &&
+     sizeof(ocelot_kv_wire_header_t) == 52 &&
+     sizeof(ocelot_kv_batch_t) == 5u * sizeof(void *) + 2u * sizeof(size_t) &&
+     sizeof(ocelot_kv_diff_entry_t) == 40 &&
+     sizeof(ocelot_kv_diff_view_t) == 6u * sizeof(size_t))
+    ? 1 : -1];
+
+OCELOT_API ocelot_status_t ocelot_kv_plan(
+    const ocelot_kv_config_t *config,
+    uint32_t max_threads,
+    ocelot_kv_plan_t *plan_out);
+
+OCELOT_API ocelot_status_t ocelot_kv_frame_bytes(
+    const ocelot_kv_plan_t *plan,
+    uint32_t use_pinsketch_d32,
+    uint32_t cell_start,
+    uint32_t cell_count,
+    size_t *bytes_out);
+
+OCELOT_API ocelot_status_t ocelot_kv_wire_header_decode(
+    const void *src,
+    size_t src_bytes,
+    ocelot_kv_wire_header_t *header_out,
+    size_t *header_bytes_out);
+
+OCELOT_API ocelot_status_t ocelot_kv_encoder_init(
+    const ocelot_kv_config_t *config,
+    void *arena,
+    size_t arena_bytes,
+    const ocelot_exec_t *exec,
+    ocelot_kv_encoder_t **encoder_out);
+
+OCELOT_API ocelot_status_t ocelot_kv_encoder_create(
+    const ocelot_kv_config_t *config,
+    const ocelot_allocator_t *alloc,
+    const ocelot_exec_t *exec,
+    ocelot_kv_encoder_t **encoder_out);
+
+OCELOT_API void ocelot_kv_encoder_destroy(
+    ocelot_kv_encoder_t *encoder);
+
+OCELOT_API ocelot_status_t ocelot_kv_encoder_reset(
+    ocelot_kv_encoder_t *encoder,
+    const ocelot_kv_config_t *config,
+    const ocelot_exec_t *exec,
+    uint32_t keep_records);
+
+OCELOT_API ocelot_status_t ocelot_kv_encoder_ingest_batch(
+    ocelot_kv_encoder_t *encoder,
+    const ocelot_kv_batch_t *batch);
+
+OCELOT_API ocelot_status_t ocelot_kv_encoder_upsert(
+    ocelot_kv_encoder_t *encoder,
+    const void *key,
+    const void *value,
+    uint32_t value_bytes,
+    int32_t multiplicity);
+
+OCELOT_API ocelot_status_t ocelot_kv_encoder_merge_partial(
+    ocelot_kv_encoder_t *dst,
+    const ocelot_kv_encoder_t *src);
+
+OCELOT_API ocelot_status_t ocelot_kv_encoder_emit_cells(
+    ocelot_kv_encoder_t *encoder,
+    uint32_t cell_start,
+    uint32_t cell_count,
+    void *dst,
+    size_t dst_bytes,
+    size_t *written_out);
+
+OCELOT_API ocelot_status_t ocelot_kv_decoder_init(
+    const ocelot_kv_config_t *config,
+    void *arena,
+    size_t arena_bytes,
+    const ocelot_exec_t *exec,
+    ocelot_kv_decoder_t **decoder_out);
+
+OCELOT_API ocelot_status_t ocelot_kv_decoder_create(
+    const ocelot_kv_config_t *config,
+    const ocelot_allocator_t *alloc,
+    const ocelot_exec_t *exec,
+    ocelot_kv_decoder_t **decoder_out);
+
+OCELOT_API void ocelot_kv_decoder_destroy(
+    ocelot_kv_decoder_t *decoder);
+
+OCELOT_API ocelot_status_t ocelot_kv_decoder_reset(
+    ocelot_kv_decoder_t *decoder,
+    const ocelot_kv_config_t *config,
+    const ocelot_exec_t *exec,
+    uint32_t keep_records);
+
+OCELOT_API ocelot_status_t ocelot_kv_decoder_ingest_local_batch(
+    ocelot_kv_decoder_t *decoder,
+    const ocelot_kv_batch_t *batch);
+
+OCELOT_API ocelot_status_t ocelot_kv_decoder_ingest_frame(
+    ocelot_kv_decoder_t *decoder,
+    const void *frame,
+    size_t frame_bytes);
+
+OCELOT_API ocelot_status_t ocelot_kv_decoder_poll(
+    ocelot_kv_decoder_t *decoder,
+    uint32_t work_budget,
+    ocelot_progress_t *progress_out);
+
+OCELOT_API ocelot_status_t ocelot_kv_decoder_diff_view(
+    const ocelot_kv_decoder_t *decoder,
+    ocelot_kv_diff_view_t *view_out);
 
 #ifdef __cplusplus
 }

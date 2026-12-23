@@ -302,6 +302,7 @@ static v128_t siphash24_64_wasm(
 
 /* 100% Constant-Time In-Register GF((2^4)^2) OCELOT_WASM_SWIZZLE Single & Dual-Block AES-128-MMO
  * (`0` S-box memory loads, `0` store-forward stalls, 100% bit-exact under `-msimd128` & `-mrelaxed-simd`!) */
+static inline void tu_v2_gf64_mul_batch(const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept { wasm_simd128_gf64_mul_batch(a, b, out, n); }
 #define OCELOT_SYNC_ISA_WASM_SIMD128 1
 #include "ocelot_sync_generic_impl.hpp"
 #undef OCELOT_SYNC_ISA_WASM_SIMD128
@@ -1249,9 +1250,13 @@ static constexpr OcelotKernelTable kWasmSimd128Kernels = {
     &tu_sync_bch3_batch,
     &tu_sync_binary_factor,
     &tu_sync_binary_backsub,
-    &tu_sync_recover_tile
+    &tu_sync_recover_tile,
+    &tu_kv_moments_batch,
+    &tu_kv_cells_xor_purity_scan,
+    &tu_page_digest_tags_syndromes,
+    &tu_page_cauchy0x11d_apply_64b
 };
-static_assert(ocelot_kernel_table_complete(kWasmSimd128Kernels), "kWasmSimd128Kernels must populate all 15 kernel slots");
+static_assert(ocelot_kernel_table_complete(kWasmSimd128Kernels), "kWasmSimd128Kernels must populate all 19 kernel slots");
 
 } // namespace wasm_simd128_impl
 } // namespace

@@ -985,8 +985,8 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
         ecfg.orientation  = OCELOT_ORIENT_MOD4;
         ecfg.storage      = OCELOT_STORAGE_NONE;
         ecfg.head_moments = 12u;
-        ecfg.mtu_bytes    = 256u;
-        ecfg.max_diff     = 8192u;
+        ecfg.mtu_bytes    = 96u;
+        ecfg.max_diff     = 16384u;
         memcpy(ecfg.session_id, sid_h, 16u);
         ecfg.exporter_32  = exp_h;
 
@@ -1014,7 +1014,10 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
             acc.stateless = 1u;
             dec->impl.sketch.kt->sync_ingest_tile(&dec->impl.sketch.prp, cand, 64u, &tile, &acc);
             for (uint32_t j = 0u; j < 64u && rem_h.size() < kSkewDiff * 8u; ++j) {
-                if ((tile.p2h[j] & kSyncP2GroupMask) == 0u) {
+                /* Force group 0 AND empty upper Haar quadrants so m_0 == 44 has dependent rows (c_0 > 256)! */
+                const uint32_t s30 = static_cast<uint32_t>((tile.p2h[j] >> 7u) & 0x3FFFFFFFu);
+                if ((tile.p2h[j] & kSyncP2GroupMask) == 0u &&
+                    sync_p2_loc_leaf(sync_p2_loc_word(0u, 0u, s30 & kSyncP2SlotMask), 0u) < 64u) {
                     rem_h.insert(rem_h.end(), cand + static_cast<size_t>(j) * 8u, cand + static_cast<size_t>(j + 1u) * 8u);
                 }
             }
@@ -1025,8 +1028,9 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
         std::vector<uint8_t> frame(plan.max_frame_bytes);
         bool saw_m0_nullity_300 = false;
         bool saw_m4ri_nullity_gt256 = false;
+        uint32_t p2_tries = 0u;
         ocelot_status_t st = OCELOT_NEED_MORE;
-        for (uint32_t seq = 0u; seq < 3000u && st == OCELOT_NEED_MORE; ++seq) {
+        for (uint32_t seq = 0u; seq < 20000u && st == OCELOT_NEED_MORE; ++seq) {
             size_t fb = 0u;
             CHECK(ocelot_sync_encoder_emit_frame(enc, frame.data(), frame.size(), &fb) == OCELOT_OK);
             CHECK(ocelot_sync_decoder_ingest_frame(dec, frame.data(), fb) == OCELOT_OK);
@@ -1034,14 +1038,18 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
             const uint32_t prev_try = dec->impl.last_p2_try_r;
             st = poll_sync_once(dec);
             if (st == OCELOT_NEED_MORE && dec->impl.have_cached_locs != 0u && dec->impl.last_p2_try_r != prev_try) {
+                ++p2_tries;
                 const uint32_t m0 = dec->impl.p2.grp_loc_roff[1u] - dec->impl.p2.grp_loc_roff[0u];
                 const uint32_t c0 = dec->impl.p2.grp_nullity[0u];
                 if (m0 == 0u && c0 == kSkewDiff) {
-                    CHECK(dec->impl.min_useful_p2_r == pre_r + (kSkewDiff - 256u));
+                    const uint32_t exp_r = sync_p2_min_r_for_group_rows(0u, kSkewDiff - 256u);
+                    CHECK(dec->impl.min_useful_p2_r == exp_r);
+                    CHECK(exp_r > 2059u + 42u * 128u);
                     saw_m0_nullity_300 = true;
                 }
                 if (m0 > 0u && c0 > 256u) {
-                    CHECK(dec->impl.min_useful_p2_r >= pre_r + (c0 - 256u));
+                    const uint32_t exp_r = sync_p2_min_r_for_group_rows(0u, m0 + (c0 - 256u));
+                    CHECK(dec->impl.min_useful_p2_r >= exp_r && exp_r > pre_r);
                     saw_m4ri_nullity_gt256 = true;
                 }
             }
@@ -1049,6 +1057,7 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
         CHECK(st == OCELOT_OK);
         CHECK(saw_m0_nullity_300);
         CHECK(saw_m4ri_nullity_gt256);
+        CHECK(p2_tries <= 16u);
 
         size_t rn = 0u, ln = 0u;
         CHECK(get_sync_counts(dec, &rn, &ln) == OCELOT_OK);

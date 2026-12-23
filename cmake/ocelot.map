@@ -1,7 +1,26 @@
-OCELOT_1.0 {
+OCELOT_2.0 {
     global:
         ocelot_active_isa;
         ocelot_api_version;
+        ocelot_kv_decoder_create;
+        ocelot_kv_decoder_destroy;
+        ocelot_kv_decoder_diff_view;
+        ocelot_kv_decoder_ingest_frame;
+        ocelot_kv_decoder_ingest_local_batch;
+        ocelot_kv_decoder_init;
+        ocelot_kv_decoder_poll;
+        ocelot_kv_decoder_reset;
+        ocelot_kv_encoder_create;
+        ocelot_kv_encoder_destroy;
+        ocelot_kv_encoder_emit_cells;
+        ocelot_kv_encoder_ingest_batch;
+        ocelot_kv_encoder_init;
+        ocelot_kv_encoder_merge_partial;
+        ocelot_kv_encoder_reset;
+        ocelot_kv_encoder_upsert;
+        ocelot_kv_frame_bytes;
+        ocelot_kv_plan;
+        ocelot_kv_wire_header_decode;
         ocelot_status_string;
         ocelot_stream_burst_interleave32_frame;
         ocelot_stream_decoder_contiguous_prefix_cells;

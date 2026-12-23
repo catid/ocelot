@@ -837,6 +837,7 @@ static inline void tu_gf64_pinsketch_accum_d32(
 #include "ocelot_avx512_ingest_impl.hpp"
 #undef OCELOT_A512_INGEST_INLINE
 
+static inline void tu_v2_gf64_mul_batch(const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept { avx512_gf64_mul_batch(a, b, out, n); }
 #define OCELOT_SYNC_ISA_AVX512 1
 #include "ocelot_sync_generic_impl.hpp"
 #undef OCELOT_SYNC_ISA_AVX512
@@ -858,9 +859,13 @@ static constexpr OcelotKernelTable kAvx512Kernels = {
     &tu_sync_bch3_batch,
     &tu_sync_binary_factor,
     &tu_sync_binary_backsub,
-    &tu_sync_recover_tile
+    &tu_sync_recover_tile,
+    &tu_kv_moments_batch,
+    &tu_kv_cells_xor_purity_scan,
+    &tu_page_digest_tags_syndromes,
+    &tu_page_cauchy0x11d_apply_64b
 };
-static_assert(ocelot_kernel_table_complete(kAvx512Kernels), "kAvx512Kernels must populate all 15 kernel slots");
+static_assert(ocelot_kernel_table_complete(kAvx512Kernels), "kAvx512Kernels must populate all 19 kernel slots");
 
 } // namespace avx512_impl
 } // namespace

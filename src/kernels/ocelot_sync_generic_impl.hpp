@@ -719,3 +719,5 @@ OCELOT_NOINLINE static void tu_sync_recover_tile(
         hash1[i] = hv.h1;
     }
 }
+
+#include "ocelot_v2_kernels_impl.hpp"

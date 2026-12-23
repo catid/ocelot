@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(ocelot
-    VERSION 1.0.0
+    VERSION 2.0.0
     LANGUAGES C CXX
 )
 
@@ -144,6 +144,7 @@ set(OCELOT_CORE_SOURCES
     src/core/ocelot_sync_m4ri.cpp
     src/core/ocelot_sync_commit.cpp
     src/core/ocelot_sync_api.cpp
+    src/core/ocelot_kv.cpp
     src/kernels/ocelot_kernels_scalar.cpp
 )
 
@@ -196,7 +197,7 @@ if(EMSCRIPTEN OR CMAKE_SYSTEM_PROCESSOR MATCHES "wasm")
             src/kernels/ocelot_kernels_wasm_simd128.cpp OCELOT_HAS_KERNEL_WASM_SIMD128
             ${_ocelot_wasm_simd_flags})
     endif()
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     ocelot_try_add_simd_tu(ocelot_k_ssse3
         src/kernels/ocelot_kernels_ssse3.cpp OCELOT_HAS_KERNEL_SSSE3
         -mno-sse4.1 -mno-sse4.2 -mno-popcnt -mno-lzcnt -mssse3 -mpclmul -mno-avx -mno-avx2 -mno-avx512f -mno-aes -mno-gfni -mno-bmi -mno-bmi2)
@@ -221,7 +222,7 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
     ocelot_try_add_simd_tu(ocelot_k_avx512_gfni_vaes
         src/kernels/ocelot_kernels_avx512_gfni_vaes.cpp OCELOT_HAS_KERNEL_AVX512_GFNI_VAES
         -mavx512f -mavx512bw -mavx512vl -mavx512dq -mpclmul -mvpclmulqdq -maes -mvaes -mgfni -mbmi -mbmi2 -mlzcnt -mpopcnt)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|arm64e|ARM64)$")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|arm64e|ARM64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # Baseline ARMv8.0-A NEON: STRICTLY +simd+nocrypto (0 PMULL64, 0 AESE, 0 SHA3, 0 SVE!)
     ocelot_try_add_simd_tu(ocelot_k_neon_v80
         src/kernels/ocelot_kernels_neon_v80.cpp OCELOT_HAS_KERNEL_NEON_V80
@@ -410,6 +411,8 @@ if(OCELOT_BUILD_TESTS)
         test_sync_grouped
         test_sync_mt
         test_sync_arena
+        test_kv_sync
+        test_page_sync
     )
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_cxx_test}.cpp")
             add_executable(${_cxx_test} "tests/${_cxx_test}.cpp")
@@ -506,17 +509,46 @@ if(OCELOT_BUILD_FUZZERS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_ocelot
             target_link_libraries(fuzz_ocelot_sync PRIVATE Threads::Threads)
         endif()
     endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/fuzz_ocelot_kv_and_page.cpp")
+        add_executable(fuzz_ocelot_kv_and_page fuzz/fuzz_ocelot_kv_and_page.cpp ${OCELOT_FUZZ_OBJ_TARGETS})
+        target_include_directories(fuzz_ocelot_kv_and_page PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_compile_definitions(fuzz_ocelot_kv_and_page PRIVATE OCELOT_STATIC)
+        target_compile_options(fuzz_ocelot_kv_and_page PRIVATE ${OCELOT_COMMON_CXX_FLAGS} -fsanitize=fuzzer)
+        target_link_options(fuzz_ocelot_kv_and_page PRIVATE -fsanitize=fuzzer)
+        if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
+            target_link_libraries(fuzz_ocelot_kv_and_page PRIVATE bcrypt)
+        elseif(OCELOT_NEEDS_POSIX_THREADS)
+            target_link_libraries(fuzz_ocelot_kv_and_page PRIVATE Threads::Threads)
+        endif()
+    endif()
 endif()
 
 # Installation, pkg-config (ocelot.pc + ocelot_static.pc), and CMake package config [P2-08..10]
-set(OCELOT_INSTALL_INCLUDEDIR "include")
+if(DEFINED CMAKE_INSTALL_INCLUDEDIR AND NOT "${CMAKE_INSTALL_INCLUDEDIR}" STREQUAL "")
+    set(OCELOT_INSTALL_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+else()
+    set(OCELOT_INSTALL_INCLUDEDIR "include")
+endif()
 if(DEFINED CMAKE_INSTALL_LIBDIR AND NOT "${CMAKE_INSTALL_LIBDIR}" STREQUAL "")
     set(OCELOT_INSTALL_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
 else()
     set(OCELOT_INSTALL_LIBDIR "lib")
 endif()
 
-file(RELATIVE_PATH OCELOT_PC_REL_PREFIX "/${OCELOT_INSTALL_LIBDIR}/pkgconfig" "/")
+if("${OCELOT_INSTALL_LIBDIR}" MATCHES "^(/|[A-Za-z]:[\\\\/])")
+    set(OCELOT_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
+    set(OCELOT_PC_LIBDIR "${OCELOT_INSTALL_LIBDIR}")
+else()
+    file(RELATIVE_PATH OCELOT_PC_REL_PREFIX "/${OCELOT_INSTALL_LIBDIR}/pkgconfig" "/")
+    set(OCELOT_PC_PREFIX "${pcfiledir}/${OCELOT_PC_REL_PREFIX}")
+    set(OCELOT_PC_LIBDIR "${prefix}/${OCELOT_INSTALL_LIBDIR}")
+endif()
+if("${OCELOT_INSTALL_INCLUDEDIR}" MATCHES "^(/|[A-Za-z]:[\\\\/])")
+    set(OCELOT_PC_INCLUDEDIR "${OCELOT_INSTALL_INCLUDEDIR}")
+else()
+    set(OCELOT_PC_INCLUDEDIR "${prefix}/${OCELOT_INSTALL_INCLUDEDIR}")
+endif()
 
 set(OCELOT_INSTALL_TARGETS ocelot)
 set(OCELOT_PC_LIBNAME "ocelot_static")

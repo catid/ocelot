@@ -102,6 +102,9 @@ bool sync_compute_arena_plan(
     if (!sync_align64_checked(p.D, ad) || !sync_mul_checked(16u, ad, p.Q2_ng2)) return false;
     if (!sync_mul_checked(p.M, p.C / 8u, tmp) || !sync_align64_checked(tmp, p.Q2_core_mat)) return false;
     if (!sync_mul_checked(96u, p.C, p.Q2_core_aux)) return false;
+    /* OCE-08: Verify transient `slots_lo16[D + 64]` overlay inside `[core_z0 + 36864 .. core_z0 + 40*C)`
+     * (`core_z0` 32*C + `core_orig_w0` 8*C = 40*C bytes; phase-disjoint before `core_orig_w0` factor). */
+    if (36864u + 2u * (static_cast<size_t>(p.D) + 64u) > 40u * static_cast<size_t>(p.C)) return false;
 
     p.Q2_bytes = 0u;
     if (!sync_add_checked(p.Q2_v0, p.Q2_ng2, p.Q2_bytes)) return false;
@@ -327,6 +330,11 @@ void sync_bind_plane2_overlay(SyncDecoder& dec) noexcept {
     /* 96 * C exact breakdown (C is a multiple of 512, so every pointer below is 64 B aligned!) */
     const size_t C = p.C;
     p2.core_rhs      = reinterpret_cast<OcelotSyncRhs256*>(cur); cur += C * 32u;
+    /* OCE-08: Bind `slots_lo16` directly from outer `uint8_t* cur` (`40 * C` span covering
+     * `core_z0` + `core_orig_w0`) so indexing `0 .. d-1` up to `D=100,000` never crosses a
+     * typed `core_z0` sub-array pointer; `slots_lo16` lifetime ends at `sync_build_gt_worker`
+     * join barrier before `core_orig_w0` is first touched by `invoke_sync_binary_factor`. */
+    p2.slots_lo16    = reinterpret_cast<uint16_t*>(cur + 36864u);
     p2.core_z0       = reinterpret_cast<OcelotSyncRhs256*>(cur); cur += C * 32u;
     p2.core_orig_w0  = reinterpret_cast<uint64_t*>(cur);         cur += C * 8u;
     p2.core_cur_w0   = reinterpret_cast<uint64_t*>(cur);         cur += C * 8u;

@@ -88,7 +88,7 @@ static void sync_build_gt_worker(void* raw, uint32_t wid, uint32_t nw) noexcept 
     uint32_t* const         sub_cnt  = reinterpret_cast<uint32_t*>(ws.gray_mat + 8192u);
     OcelotSyncRhs256* const leaf_v0  = reinterpret_cast<OcelotSyncRhs256*>(ws.u.s2a.loc_mat);
 
-    const uint16_t* const slots_lo16_all = reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(p2.core_z0) + 36864u);
+    const uint16_t* const slots_lo16_all = p2.slots_lo16;
     const uint64_t* const locs_all       = dec.locators;
 
     auto xor_word64_at_col = [&](uint32_t r_dst, uint32_t col_base, uint64_t wval) noexcept {

@@ -1416,7 +1416,7 @@ OCELOT_SHA3_TARGET OCELOT_NOINLINE void neon_sha3_gf64_pinsketch_accum_d32(
         const uint64x2_t cc = gf64_sqr_tbl_2x(c, sq_8, vlut_8);
         const uint64x2_t dd = gf64_sqr_tbl_2x(d, sq_8, vlut_8);
         for (unsigned j = 0; ; ++j) {
-            const uint64x2_t sum = neon_xor_u64x2(neon_xor_u64x2(a, b), neon_xor_u64x2(c, d));
+            const uint64x2_t sum = neon_xor_u64x2(neon_eor3_u64x2(a, b, c), d);
             syndromes_odd[j] ^= vgetq_lane_u64(sum, 0) ^ vgetq_lane_u64(sum, 1);
             if (j == 31u) break;
             a = gf64_mul_pmull_2x(a, aa, vlut_8);
@@ -1427,31 +1427,6 @@ OCELOT_SHA3_TARGET OCELOT_NOINLINE void neon_sha3_gf64_pinsketch_accum_d32(
     }
     const uint8x16_t vlut = vld1q_u8(opaque_ptr(kVlutBytes));
     const uint8x16_t sq_tbl = vld1q_u8(opaque_ptr(kSqSpreadBytes));
-    for (; i + 8u <= count; i += 8u) {
-        uint64x2_t p0 = vld1q_u64(x + i + 0u);
-        uint64x2_t p1 = vld1q_u64(x + i + 2u);
-        uint64x2_t p2 = vld1q_u64(x + i + 4u);
-        uint64x2_t p3 = vld1q_u64(x + i + 6u);
-        const uint64x2_t x2_0 = gf64_sqr_tbl_2x(p0, sq_tbl, vlut);
-        const uint64x2_t x2_1 = gf64_sqr_tbl_2x(p1, sq_tbl, vlut);
-        const uint64x2_t x2_2 = gf64_sqr_tbl_2x(p2, sq_tbl, vlut);
-        const uint64x2_t x2_3 = gf64_sqr_tbl_2x(p3, sq_tbl, vlut);
-        const uint64x2_t s0 = neon_xor_u64x2(neon_eor3_u64x2(p0, p1, p2), p3);
-        syndromes_odd[0] ^= vgetq_lane_u64(s0, 0) ^ vgetq_lane_u64(s0, 1);
-#if defined(__clang__)
-        _Pragma("clang loop unroll(disable)")
-#elif defined(__GNUC__)
-        _Pragma("GCC unroll 1")
-#endif
-        for (unsigned j = 1; j < 32u; ++j) {
-            p0 = gf64_mul_pmull_2x(p0, x2_0, vlut);
-            p1 = gf64_mul_pmull_2x(p1, x2_1, vlut);
-            p2 = gf64_mul_pmull_2x(p2, x2_2, vlut);
-            p3 = gf64_mul_pmull_2x(p3, x2_3, vlut);
-            const uint64x2_t sj = neon_xor_u64x2(neon_eor3_u64x2(p0, p1, p2), p3);
-            syndromes_odd[j] ^= vgetq_lane_u64(sj, 0) ^ vgetq_lane_u64(sj, 1);
-        }
-    }
     for (; i + 4u <= count; i += 4u) {
         uint64x2_t p0 = vld1q_u64(x + i);
         uint64x2_t p1 = vld1q_u64(x + i + 2u);
@@ -1587,6 +1562,7 @@ static inline void tu_gf64_pinsketch_accum_d32(
 #include "ocelot_arm64_ingest_impl.hpp"
 #undef OCELOT_ARM_INGEST_SHA3
 
+static inline void tu_v2_gf64_mul_batch(const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept { neon_sha3_gf64_mul_batch(a, b, out, n); }
 #define OCELOT_SYNC_ISA_NEON_PMULL 1
 #define OCELOT_SYNC_ISA_NEON_SHA3 1
 #include "ocelot_sync_generic_impl.hpp"
@@ -1613,9 +1589,13 @@ extern constexpr OcelotKernelTable kNeonSha3Kernels = {
     &neon_sha3_impl::tu_sync_bch3_batch,
     &neon_sha3_impl::tu_sync_binary_factor,
     &neon_sha3_impl::tu_sync_binary_backsub,
-    &neon_sha3_impl::tu_sync_recover_tile
+    &neon_sha3_impl::tu_sync_recover_tile,
+    &neon_sha3_impl::tu_kv_moments_batch,
+    &neon_sha3_impl::tu_kv_cells_xor_purity_scan,
+    &neon_sha3_impl::tu_page_digest_tags_syndromes,
+    &neon_sha3_impl::tu_page_cauchy0x11d_apply_64b
 };
-static_assert(ocelot_kernel_table_complete(kNeonSha3Kernels), "kNeonSha3Kernels must populate all 15 kernel slots");
+static_assert(ocelot_kernel_table_complete(kNeonSha3Kernels), "kNeonSha3Kernels must populate all 19 kernel slots");
 
 } // namespace ocelot
 

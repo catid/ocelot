@@ -13,6 +13,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "ocelot_portability.hpp"
 #include "ocelot.h"
 
 namespace ocelot {

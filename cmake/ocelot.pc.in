@@ -1,7 +1,7 @@
-prefix=${pcfiledir}/@OCELOT_PC_REL_PREFIX@
+prefix=@OCELOT_PC_PREFIX@
 exec_prefix=${prefix}
-libdir=${prefix}/@OCELOT_INSTALL_LIBDIR@
-includedir=${prefix}/@OCELOT_INSTALL_INCLUDEDIR@
+libdir=@OCELOT_PC_LIBDIR@
+includedir=@OCELOT_PC_INCLUDEDIR@
 
 Name: ocelot
 Description: High-throughput streaming set reconciliation and algebraic PinSketch/PAIR3 C99 library

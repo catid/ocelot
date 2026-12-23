@@ -203,6 +203,52 @@ int main() {
         std::free(draw);
     }
 
-    std::puts("PASS: test_sync_arena (D8 < 16 MiB @ d=100k, 64B alignment, 0 hot-path heap allocs)");
+    /* 4. Fable OCE-08 Regression: Reconcile `d = 80,500 > 79,872` items at `max_diff = 100,000`
+     *    so `p2.slots_lo16[79872..80499]` exercises the `[core_z0 + 36864 .. core_z0 + 40*C)` span! */
+    {
+        const uint32_t kBigD = 80500u;
+        ocelot_sync_config_t cfg{};
+        cfg.key_bytes    = 8u;
+        cfg.orientation  = static_cast<uint8_t>(OCELOT_ORIENT_MOD4);
+        cfg.storage      = static_cast<uint8_t>(OCELOT_STORAGE_NONE);
+        cfg.head_moments = 12u;
+        cfg.flags        = OCELOT_SYNC_FLAG_PUBLIC_SESSION;
+        cfg.max_diff     = 100000u;
+        cfg.mtu_bytes    = 1200u;
+        cfg.session_id[0] = 0x88u;
+
+        ocelot_sync_plan_t plan{};
+        CHECK(ocelot_sync_plan(&cfg, 1u, &plan) == OCELOT_OK);
+        void* eraw = std::malloc(plan.encoder_workspace_bytes + 128u);
+        void* draw = std::malloc(plan.decoder_workspace_bytes + 128u);
+        CHECK(eraw && draw);
+        uint8_t* ea = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(eraw) + 63u) & ~uintptr_t(63u));
+        uint8_t* da = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(draw) + 63u) & ~uintptr_t(63u));
+
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t* dec = nullptr;
+        CHECK(ocelot_sync_encoder_init(&cfg, ea, plan.encoder_workspace_bytes, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&cfg, da, plan.decoder_workspace_bytes, nullptr, &dec) == OCELOT_OK);
+
+        std::vector<uint64_t> keys(kBigD);
+        for (uint32_t i = 0u; i < kBigD; ++i) {
+            keys[i] = 0x7100000000000000ULL + static_cast<uint64_t>(i) * 0x9E3779B185EBCA87ULL;
+        }
+        CHECK(ocelot_sync_encoder_ingest_batch(enc, keys.data(), kBigD) == OCELOT_OK);
+
+        std::vector<uint8_t> frame(plan.max_frame_bytes);
+        ocelot_progress_t prog{};
+        for (uint32_t f = 0u; f < 4096u && prog.kind != OCELOT_PROGRESS_VERIFIED; ++f) {
+            size_t flen = 0u;
+            CHECK(ocelot_sync_encoder_emit_frame(enc, frame.data(), frame.size(), &flen) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec, frame.data(), flen) == OCELOT_OK);
+            CHECK(ocelot_sync_decoder_poll(dec, &prog) == OCELOT_OK);
+        }
+        CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == kBigD && prog.local_count == 0u);
+        std::free(eraw);
+        std::free(draw);
+    }
+
+    std::puts("PASS: test_sync_arena (D8 < 16 MiB @ d=100k, OCE-08 d=80500, 64B alignment, 0 hot-path heap allocs)");
     return 0;
 }

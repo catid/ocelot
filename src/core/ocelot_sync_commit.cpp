@@ -27,13 +27,14 @@ OCELOT_NOINLINE static void invoke_sync_recover_tile(
 
 
 static inline uint64_t commit_load_be64(const uint8_t* p) noexcept {
-    uint64_t v = 0ULL;
-    memcpy(&v, p, 8u);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    return __builtin_bswap64(v);
-#else
-    return v;
-#endif
+    return (static_cast<uint64_t>(p[0]) << 56u) |
+           (static_cast<uint64_t>(p[1]) << 48u) |
+           (static_cast<uint64_t>(p[2]) << 40u) |
+           (static_cast<uint64_t>(p[3]) << 32u) |
+           (static_cast<uint64_t>(p[4]) << 24u) |
+           (static_cast<uint64_t>(p[5]) << 16u) |
+           (static_cast<uint64_t>(p[6]) <<  8u) |
+           static_cast<uint64_t>(p[7]);
 }
 
 static inline int commit_cmp_key(const uint8_t* a, const uint8_t* b, uint32_t kb) noexcept {

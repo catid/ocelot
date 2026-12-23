@@ -812,6 +812,7 @@ ocelot_status_t ocelot_stream_encoder_init(
         (exec && ocelot::spans_overlap(arena, need, exec, sizeof(*exec))) ||
         (config->exporter_32 && ocelot::spans_overlap(arena, need, config->exporter_32, 32u)) ||
         (config->remote_commitment_32 && ocelot::spans_overlap(arena, need, config->remote_commitment_32, 32u))) {
+        *encoder_out = nullptr;
         return OCELOT_INVALID_INPUT;
     }
 

@@ -54,6 +54,18 @@ static inline uint32_t sync_p2_loc_ord_to_b(uint32_t l_ord, uint32_t& g_cursor) 
     return l_ord + g_cursor;
 }
 
+/* Exact minimum stored Plane-2 wire row `parse_p2_r` (`11 + b`) at which group `g` (`0..127`)
+ * receives at least `target_rcnt` local rows (`synth_grp127` at `b=2175` + `1/128` round-robin). */
+static inline uint32_t sync_p2_min_r_for_group_rows(uint32_t g, uint32_t target_rcnt) noexcept {
+    if (target_rcnt == 0u) return 0u;
+    const uint32_t l_need = (target_rcnt == 1u)
+        ? ((g >= 127u) ? 127u : (g + 1u))
+        : (127u + (target_rcnt - 2u) * 128u + (g + 1u));
+    uint32_t g_cur = 2048u;
+    const uint32_t b_need = sync_p2_loc_ord_to_b(l_need, g_cur);
+    return kSyncP2DenseRows + b_need;
+}
+
 /* Exact 1-bit mod-4 orientation formula: n - a + b = 2 * |B \ A| (mod 4) */
 static inline uint8_t sync_stateless_rhs_bit(uint32_t n_inc, uint8_t rx_a_hi, uint8_t local_b4) noexcept {
     const uint32_t b4 = static_cast<uint32_t>(local_b4) & 3u;
@@ -69,6 +81,7 @@ struct SyncPlane2State {
     uint64_t*         core_mat;      /* [M * (C / 64)] */
     OcelotSyncRhs256* core_rhs;      /* [C] */
     OcelotSyncRhs256* core_z0;       /* [C] */
+    uint16_t*         slots_lo16;    /* [D + 64] transient overlay at [core_z0 + 36864 .. core_orig_w0_end) */
     uint16_t*         core_zmask;    /* [C] */
     uint32_t*         core_piv_cols; /* [C] */
     uint32_t*         s2b_gbids;     /* [C] */

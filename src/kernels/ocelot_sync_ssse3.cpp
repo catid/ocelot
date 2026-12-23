@@ -27,6 +27,7 @@ namespace ocelot {
 namespace {
 namespace sync_ssse3_pure {
 
+static inline void tu_v2_gf64_mul_batch(const uint64_t* a, const uint64_t* b, uint64_t* out, size_t n) noexcept { ocelot_get_kernels_scalar()->gf64_mul_batch(a, b, out, n); }
 #define OCELOT_SYNC_ISA_SSSE3_PURE 1
 #include "ocelot_sync_generic_impl.hpp"
 #undef OCELOT_SYNC_ISA_SSSE3_PURE
@@ -121,8 +122,12 @@ static constexpr OcelotKernelTable kSyncSsse3PureKernels = {
     &sync_ssse3_pure::tu_sync_binary_factor,
     &sync_ssse3_pure::tu_sync_binary_backsub,
     &sync_ssse3_pure::tu_sync_recover_tile,
+    &sync_ssse3_pure::tu_kv_moments_batch,
+    &sync_ssse3_pure::tu_kv_cells_xor_purity_scan,
+    &sync_ssse3_pure::tu_page_digest_tags_syndromes,
+    &sync_ssse3_pure::tu_page_cauchy0x11d_apply_64b,
 };
-static_assert(ocelot_kernel_table_complete(kSyncSsse3PureKernels), "kSyncSsse3PureKernels must populate all 15 kernel slots");
+static_assert(ocelot_kernel_table_complete(kSyncSsse3PureKernels), "kSyncSsse3PureKernels must populate all 19 kernel slots");
 
 const OcelotKernelTable* ocelot_get_sync_kernels_ssse3_pure() noexcept {
     return &kSyncSsse3PureKernels;

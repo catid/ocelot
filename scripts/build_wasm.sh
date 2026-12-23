@@ -129,7 +129,7 @@ build_variant() {
 
     cmake --build "${bdir}" --parallel "${JOBS}"
 
-    "${CLANG_BIN}" --target=wasm32-wasi --sysroot="${WASI_SYSROOT}" "${RESOURCE_FLAG[@]}" \
+    "${CLANG_BIN}" --target=wasm32-wasi --sysroot="${WASI_SYSROOT}" ${RESOURCE_FLAG[@]+"${RESOURCE_FLAG[@]}"} \
         -O3 ${extra_cflag} -mexec-model=reactor -fno-lto \
         "${STUBS_C}" "${bdir}/libocelot_static.a" \
         -Wl,--no-entry -Wl,--stack-first -Wl,-z,stack-size=262144 -Wl,--gc-sections -Wl,--strip-all \

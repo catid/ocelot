@@ -14,6 +14,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "ocelot_portability.hpp"
 #include "ocelot.h"
 #include "ocelot_sync_kernels.hpp"
 
@@ -382,49 +383,102 @@ struct OcelotKernelTable {
         uint8_t* raw_keys,
         uint64_t* hash0,
         uint64_t* hash1) noexcept;
+
+    void (*kv_moments_batch)(
+        const uint64_t* weights,
+        const uint64_t* keys_flat,
+        uint32_t limbs,
+        uint64_t alpha,
+        size_t count,
+        uint64_t* out_s1,
+        uint64_t* out_s2,
+        uint64_t* out_upper) noexcept;
+
+    uint64_t (*kv_cells_xor_purity_scan)(
+        uint8_t* dst_cells,
+        const uint8_t* src_cells,
+        size_t cell_count,
+        uint32_t cell_stride,
+        uint32_t mode,
+        int32_t sign) noexcept;
+
+    void (*page_digest_tags_syndromes)(
+        const OcelotPrfCtx* prf_ctx,
+        uint32_t page_no,
+        const uint8_t* page_data,
+        uint32_t page_bytes,
+        uint32_t syndrome_rows,
+        uint8_t out_digest16[16],
+        uint8_t* out_tags96,
+        uint8_t* out_syndromes) noexcept;
+
+    void (*page_cauchy0x11d_apply_64b)(
+        uint8_t* io_dst,
+        const uint8_t* const* srcs,
+        const uint8_t* coeffs,
+        uint32_t num_srcs,
+        uint32_t subblock_bytes) noexcept;
 };
 
-static_assert(sizeof(void*) != 4u || sizeof(OcelotKernelTable) == 68u,
-              "ILP32 OcelotKernelTable must be 68 bytes (2 metadata + 15 function slots)");
-static_assert(sizeof(void*) != 8u || sizeof(OcelotKernelTable) == 136u,
-              "LP64 OcelotKernelTable must be 136 bytes (2 metadata + 15 function slots)");
+struct alignas(64) OcelotKvCellRamHdr {
+    int32_t  count;
+    uint32_t meta32;
+    uint64_t s0;
+    uint64_t s1;
+    uint64_t s2;
+    uint64_t upper[4];
+};
+static_assert(sizeof(OcelotKvCellRamHdr) == 64u, "OcelotKvCellRamHdr must be exactly 64 bytes");
+
+static_assert(sizeof(void*) != 4u || sizeof(OcelotKernelTable) == 84u,
+              "ILP32 OcelotKernelTable must be 84 bytes (2 metadata + 19 function slots)");
+static_assert(sizeof(void*) != 8u || sizeof(OcelotKernelTable) == 168u,
+              "LP64 OcelotKernelTable must be 168 bytes (2 metadata + 19 function slots)");
 static_assert(sizeof(void*) != 8u || (
-    offsetof(OcelotKernelTable, isa_id)                    ==   0u &&
-    offsetof(OcelotKernelTable, isa_name)                  ==   8u &&
-    offsetof(OcelotKernelTable, prf_eval_batch)            ==  16u &&
-    offsetof(OcelotKernelTable, splitmix64_step_batch)     ==  24u &&
-    offsetof(OcelotKernelTable, gf64_mul_batch)            ==  32u &&
-    offsetof(OcelotKernelTable, gf64_cube_batch)           ==  40u &&
-    offsetof(OcelotKernelTable, gf64_artin_schreier_batch) ==  48u &&
-    offsetof(OcelotKernelTable, gf64_pinsketch_accum_d32)  ==  56u &&
-    offsetof(OcelotKernelTable, gf64_mul_scalar_xor_batch) ==  64u &&
-    offsetof(OcelotKernelTable, cells_combine_homomorphic) ==  72u &&
-    offsetof(OcelotKernelTable, ingest_q24_stream)         ==  80u &&
-    offsetof(OcelotKernelTable, sync_ingest_tile)          ==  88u &&
-    offsetof(OcelotKernelTable, sync_locator_batch)        ==  96u &&
-    offsetof(OcelotKernelTable, sync_bch3_batch)           == 104u &&
-    offsetof(OcelotKernelTable, sync_binary_factor)        == 112u &&
-    offsetof(OcelotKernelTable, sync_binary_backsub)       == 120u &&
-    offsetof(OcelotKernelTable, sync_recover_tile)         == 128u),
+    offsetof(OcelotKernelTable, isa_id)                     ==   0u &&
+    offsetof(OcelotKernelTable, isa_name)                   ==   8u &&
+    offsetof(OcelotKernelTable, prf_eval_batch)             ==  16u &&
+    offsetof(OcelotKernelTable, splitmix64_step_batch)      ==  24u &&
+    offsetof(OcelotKernelTable, gf64_mul_batch)             ==  32u &&
+    offsetof(OcelotKernelTable, gf64_cube_batch)            ==  40u &&
+    offsetof(OcelotKernelTable, gf64_artin_schreier_batch)  ==  48u &&
+    offsetof(OcelotKernelTable, gf64_pinsketch_accum_d32)   ==  56u &&
+    offsetof(OcelotKernelTable, gf64_mul_scalar_xor_batch)  ==  64u &&
+    offsetof(OcelotKernelTable, cells_combine_homomorphic)  ==  72u &&
+    offsetof(OcelotKernelTable, ingest_q24_stream)          ==  80u &&
+    offsetof(OcelotKernelTable, sync_ingest_tile)           ==  88u &&
+    offsetof(OcelotKernelTable, sync_locator_batch)         ==  96u &&
+    offsetof(OcelotKernelTable, sync_bch3_batch)            == 104u &&
+    offsetof(OcelotKernelTable, sync_binary_factor)         == 112u &&
+    offsetof(OcelotKernelTable, sync_binary_backsub)        == 120u &&
+    offsetof(OcelotKernelTable, sync_recover_tile)          == 128u &&
+    offsetof(OcelotKernelTable, kv_moments_batch)           == 136u &&
+    offsetof(OcelotKernelTable, kv_cells_xor_purity_scan)   == 144u &&
+    offsetof(OcelotKernelTable, page_digest_tags_syndromes) == 152u &&
+    offsetof(OcelotKernelTable, page_cauchy0x11d_apply_64b) == 160u),
     "LP64 OcelotKernelTable slot offset mismatch");
 
 constexpr bool ocelot_kernel_table_complete(const OcelotKernelTable& t) noexcept {
-    return t.isa_name                  != nullptr &&
-           t.prf_eval_batch            != nullptr &&
-           t.splitmix64_step_batch     != nullptr &&
-           t.gf64_mul_batch            != nullptr &&
-           t.gf64_cube_batch           != nullptr &&
-           t.gf64_artin_schreier_batch != nullptr &&
-           t.gf64_pinsketch_accum_d32  != nullptr &&
-           t.gf64_mul_scalar_xor_batch != nullptr &&
-           t.cells_combine_homomorphic != nullptr &&
-           t.ingest_q24_stream         != nullptr &&
-           t.sync_ingest_tile          != nullptr &&
-           t.sync_locator_batch        != nullptr &&
-           t.sync_bch3_batch           != nullptr &&
-           t.sync_binary_factor        != nullptr &&
-           t.sync_binary_backsub       != nullptr &&
-           t.sync_recover_tile         != nullptr;
+    return t.isa_name                   != nullptr &&
+           t.prf_eval_batch             != nullptr &&
+           t.splitmix64_step_batch      != nullptr &&
+           t.gf64_mul_batch             != nullptr &&
+           t.gf64_cube_batch            != nullptr &&
+           t.gf64_artin_schreier_batch  != nullptr &&
+           t.gf64_pinsketch_accum_d32   != nullptr &&
+           t.gf64_mul_scalar_xor_batch  != nullptr &&
+           t.cells_combine_homomorphic  != nullptr &&
+           t.ingest_q24_stream          != nullptr &&
+           t.sync_ingest_tile           != nullptr &&
+           t.sync_locator_batch         != nullptr &&
+           t.sync_bch3_batch            != nullptr &&
+           t.sync_binary_factor         != nullptr &&
+           t.sync_binary_backsub        != nullptr &&
+           t.sync_recover_tile          != nullptr &&
+           t.kv_moments_batch           != nullptr &&
+           t.kv_cells_xor_purity_scan   != nullptr &&
+           t.page_digest_tags_syndromes != nullptr &&
+           t.page_cauchy0x11d_apply_64b != nullptr;
 }
 
 /* Per-TU immutable `.rodata` kernel-table getters (one per isolated translation unit) */

@@ -2629,10 +2629,10 @@ static void test_wave_a_101_hardening_regressions() {
 
 static void test_r2_613_hardening_regressions() {
     /* 0. [P2-03] Release version 1.0.1 constants & frozen ABI version 1 */
-    TCHECK(OCELOT_VERSION_MAJOR == 1u);
+    TCHECK(OCELOT_VERSION_MAJOR == 2u);
     TCHECK(OCELOT_VERSION_MINOR == 0u);
     TCHECK(OCELOT_VERSION_PATCH == 0u);
-    TCHECK(ocelot_api_version() == 1u);
+    TCHECK(ocelot_api_version() == 2u);
 
     /* 1. [P0-01 + P2-05] Split-frame continuation `{3, 5, 6, 11, 12}` across ALL 8 partitions of [0, 4)
      *    and pop_budget in {1, 2, UINT32_MAX} in both stateless (max_keys=0) and stateful (max_keys=16) modes! */
@@ -5807,10 +5807,115 @@ int main() {
         TCHECK(::ocelot_stream_encoder_emit_cells(re4, 0u, 16u, wf4.data(), wf4.size(), &wl4) == OCELOT_OK);
         TCHECK(wl1 == wl4 && memcmp(wf1.data(), wf4.data(), wl1) == 0);
 
+
         TCHECK(::ocelot_stream_decoder_ingest_frame(rd4, wf4.data(), wl4) == OCELOT_OK);
         ::ocelot_progress_t rprog{};
         TCHECK(::ocelot_stream_decoder_poll(rd4, UINT32_MAX, 0u, &rprog) == OCELOT_OK);
         TCHECK(rprog.kind == OCELOT_PROGRESS_VERIFIED && rprog.remote_count == 12u && rprog.local_count == 12u);
+    }
+
+    /* Round-2 Quad-Model Regressions: Astra O2-02, Astra O2-03, Fable OCE-07 */
+    {
+        /* (a) Astra O2-02: `max_cells = 1` + `PINSKETCH_D32` where Cell 0 is universally hit by `+1` and `-1`
+         *     items that collide/vanish to `count == 0` in Cell 0 (`rx_cell_count == 1`, all coded cells zero),
+         *     yet non-zero PinSketch `[0, 16)` MUST solve cleanly instead of prematurely failing `OCELOT_CORRUPT`! */
+        ::ocelot_stream_config_t pcfg{};
+        pcfg.key_bytes = 8u;
+        pcfg.flags     = OCELOT_STREAM_FLAG_PINSKETCH_D32;
+        pcfg.max_keys  = 16u;
+        pcfg.max_cells = 1u; /* Only Cell 0 exists! */
+        pcfg.max_diff  = 16u;
+        pcfg.session_id[0] = 0xD2u;
+
+        ::ocelot_stream_plan_t pplan{};
+        TCHECK(::ocelot_stream_plan(&pcfg, 1u, &pplan) == OCELOT_OK);
+        std::vector<uint8_t> pe_raw(pplan.encoder_workspace_bytes + 128u), pd_raw(pplan.decoder_workspace_bytes + 128u);
+        auto al64_p = [](std::vector<uint8_t>& v) -> void* {
+            return reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(v.data()) + 63u) & ~uintptr_t{63u});
+        };
+        ::ocelot_stream_encoder_t* penc = nullptr;
+        ::ocelot_stream_decoder_t* pdec = nullptr;
+        TCHECK(::ocelot_stream_encoder_init(&pcfg, al64_p(pe_raw), pplan.encoder_workspace_bytes, nullptr, &penc) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_init(&pcfg, al64_p(pd_raw), pplan.decoder_workspace_bytes, nullptr, &pdec) == OCELOT_OK);
+
+        /* Because Cell 0 is universal, ANY 1 remote key + 1 local key produces `count == 0` in Cell 0!
+         * With 2 remote keys + 2 local keys (4 total >PAIR3 capacity 2), PAIR3 rejects Cell 0 (`count=0, >2 items`),
+         * leaving PinSketch as the sole solver while `max_cells == 1` (`rx_cell_count == 1`). */
+        const uint64_t r2[2] = {0x1111222233334444ULL, 0x5555666677778888ULL};
+        const uint64_t l2[2] = {0x9999AAAABBBBCCCCULL, 0xDDDDEEEEFFFF0001ULL};
+        TCHECK(::ocelot_stream_encoder_ingest_batch(penc, r2, 2u) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_ingest_local_batch(pdec, l2, 2u) == OCELOT_OK);
+
+        std::vector<uint8_t> pf(512u);
+        size_t pflen = 0u;
+        TCHECK(::ocelot_stream_encoder_emit_cells(penc, 0u, 1u, pf.data(), pf.size(), &pflen) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_ingest_frame(pdec, pf.data(), pflen) == OCELOT_OK);
+        ::ocelot_progress_t pprog{};
+        TCHECK(::ocelot_stream_decoder_poll(pdec, UINT32_MAX, 0u, &pprog) == OCELOT_OK);
+        TCHECK(pprog.kind == OCELOT_PROGRESS_VERIFIED && pprog.remote_count == 2u && pprog.local_count == 2u);
+
+        /* (b) Astra O2-03: Stateless (`max_keys = 0`) `PINSKETCH_D32` where continuation `[16, 17)` arrives
+         *     BEFORE anchor `[0, 16)` (`rx_cell_count == 17 > 16` when anchor arrives), yet PinSketch still fires! */
+        ::ocelot_stream_config_t scfg = pcfg;
+        scfg.max_keys  = 0u;
+        scfg.max_cells = 17u;
+        scfg.session_id[0] = 0xD3u;
+        ::ocelot_stream_plan_t splan{};
+        TCHECK(::ocelot_stream_plan(&scfg, 1u, &splan) == OCELOT_OK);
+        std::vector<uint8_t> se_raw(splan.encoder_workspace_bytes + 128u), sd_raw(splan.decoder_workspace_bytes + 128u);
+        ::ocelot_stream_encoder_t* senc = nullptr;
+        ::ocelot_stream_decoder_t* sdec = nullptr;
+        TCHECK(::ocelot_stream_encoder_init(&scfg, al64_p(se_raw), splan.encoder_workspace_bytes, nullptr, &senc) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_init(&scfg, al64_p(sd_raw), splan.decoder_workspace_bytes, nullptr, &sdec) == OCELOT_OK);
+
+        const uint64_t r5[5] = {101ULL, 202ULL, 303ULL, 404ULL, 505ULL};
+        TCHECK(::ocelot_stream_encoder_ingest_batch(senc, r5, 5u) == OCELOT_OK);
+        std::vector<uint8_t> f_anchor(1024u), f_cont(256u);
+        size_t la = 0u, lc = 0u;
+        TCHECK(::ocelot_stream_encoder_emit_cells(senc, 0u, 16u, f_anchor.data(), f_anchor.size(), &la) == OCELOT_OK);
+        TCHECK(::ocelot_stream_encoder_emit_cells(senc, 16u, 1u, f_cont.data(), f_cont.size(), &lc) == OCELOT_OK);
+
+        TCHECK(::ocelot_stream_decoder_ingest_frame(sdec, f_cont.data(), lc) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_ingest_frame(sdec, f_anchor.data(), la) == OCELOT_OK);
+        ::ocelot_progress_t sprog{};
+        TCHECK(::ocelot_stream_decoder_poll(sdec, UINT32_MAX, 0u, &sprog) == OCELOT_OK);
+        TCHECK(sprog.kind == OCELOT_PROGRESS_VERIFIED && sprog.remote_count == 5u && sprog.local_count == 0u);
+
+        /* (c) Fable OCE-07: Overlapping `config` inside `arena` clears `*out = nullptr` across stream & sync init! */
+        auto* ov_scfg = reinterpret_cast<::ocelot_stream_config_t*>(static_cast<uint8_t*>(al64_p(se_raw)) + 64u);
+        *ov_scfg = scfg;
+        ::ocelot_stream_encoder_t* bad_se = reinterpret_cast<::ocelot_stream_encoder_t*>(uintptr_t{0x1234u});
+        TCHECK(::ocelot_stream_encoder_init(ov_scfg, al64_p(se_raw), splan.encoder_workspace_bytes, nullptr, &bad_se) == OCELOT_INVALID_INPUT);
+        TCHECK(bad_se == nullptr);
+
+        auto* ov_sdcfg = reinterpret_cast<::ocelot_stream_config_t*>(static_cast<uint8_t*>(al64_p(sd_raw)) + 64u);
+        *ov_sdcfg = scfg;
+        ::ocelot_stream_decoder_t* bad_sd = reinterpret_cast<::ocelot_stream_decoder_t*>(uintptr_t{0x1234u});
+        TCHECK(::ocelot_stream_decoder_init(ov_sdcfg, al64_p(sd_raw), splan.decoder_workspace_bytes, nullptr, &bad_sd) == OCELOT_INVALID_INPUT);
+        TCHECK(bad_sd == nullptr);
+
+        ::ocelot_sync_config_t ycfg{};
+        ycfg.key_bytes = 8u;
+        ycfg.orientation = OCELOT_ORIENT_MOD4;
+        ycfg.storage = OCELOT_STORAGE_NONE;
+        ycfg.head_moments = 12u;
+        ycfg.flags = OCELOT_SYNC_FLAG_PUBLIC_SESSION;
+        ycfg.max_diff = 1024u;
+        ycfg.session_id[0] = 0xD7u;
+        ::ocelot_sync_plan_t yplan{};
+        TCHECK(::ocelot_sync_plan(&ycfg, 1u, &yplan) == OCELOT_OK);
+        std::vector<uint8_t> ye_raw(yplan.encoder_workspace_bytes + 128u), yd_raw(yplan.decoder_workspace_bytes + 128u);
+        auto* ov_yecfg = reinterpret_cast<::ocelot_sync_config_t*>(static_cast<uint8_t*>(al64_p(ye_raw)) + 64u);
+        *ov_yecfg = ycfg;
+        ::ocelot_sync_encoder_t* bad_ye = reinterpret_cast<::ocelot_sync_encoder_t*>(uintptr_t{0x1234u});
+        TCHECK(::ocelot_sync_encoder_init(ov_yecfg, al64_p(ye_raw), yplan.encoder_workspace_bytes, nullptr, &bad_ye) == OCELOT_INVALID_INPUT);
+        TCHECK(bad_ye == nullptr);
+
+        auto* ov_ydcfg = reinterpret_cast<::ocelot_sync_config_t*>(static_cast<uint8_t*>(al64_p(yd_raw)) + 64u);
+        *ov_ydcfg = ycfg;
+        ::ocelot_sync_decoder_t* bad_yd = reinterpret_cast<::ocelot_sync_decoder_t*>(uintptr_t{0x1234u});
+        TCHECK(::ocelot_sync_decoder_init(ov_ydcfg, al64_p(yd_raw), yplan.decoder_workspace_bytes, nullptr, &bad_yd) == OCELOT_INVALID_INPUT);
+        TCHECK(bad_yd == nullptr);
     }
 
     return 0;
