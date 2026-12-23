@@ -13,8 +13,8 @@
     5. `gf64_0x1b_artin_schreier_right_inverse`: Certifies the verbatim production 512-byte
        `kArtinSchreierH[64]` right-inverse table: for every trace-zero `h`, `(H_AS h)^2 ^^^ (H_AS h) = h`
        with canonical bit-0 pinning `(H_AS h)[0] = 0`, and kernel `{u : u^2 ^^^ u = 0} = {0, 1}`.
-    6. `gf64_0x1b_field_mul_inv`: Certifies the exact production 11-multiply Itoh-Tsujii inversion
-       chain `gf64Inv`: `∀ a ≠ 0, gf64Mul a (gf64Inv a) = 1` (and zero zero-divisors).
+    6. `gf64_0x1b_field_mul_inv`: Certifies the exact production 10-multiply (plus 63 squarings)
+       Itoh-Tsujii inversion chain `gf64Inv`: `∀ a ≠ 0, gf64Mul a (gf64Inv a) = 1` (and zero zero-divisors).
 -/
 
 namespace OcelotBounds
@@ -919,7 +919,7 @@ theorem gf64_0x1b_artin_schreier_right_inverse :
 def gf64Cube (a : BitVec 64) : BitVec 64 :=
   gf64Mul (gf64Sq a) a
 
-/-- 10-step Itoh-Tsujii exponentiation computing `a^(2^63 - 1)` (`ocelot_gf64.hpp:132-166`). -/
+/-- 10-multiply Itoh-Tsujii exponentiation computing `a^(2^63 - 1)` (`src/core/ocelot_gf64.hpp:123-162`). -/
 def gf64Pow2Minus1_63 (a : BitVec 64) : BitVec 64 :=
   let a1  := a
   let a2  := gf64Mul (gf64Sq a1) a1
@@ -933,7 +933,7 @@ def gf64Pow2Minus1_63 (a : BitVec 64) : BitVec 64 :=
   let a62 := gf64Mul (iterSq 31 a31) a31
   gf64Mul (gf64Sq a62) a1
 
-/-- Exact production 11-multiply + 63-squaring Itoh-Tsujii inversion (`ocelot_gf64.hpp:129-168`). -/
+/-- Exact production 10-multiply + 63-squaring Itoh-Tsujii inversion (`src/core/ocelot_gf64.hpp:123-162`). -/
 def gf64Inv (a : BitVec 64) : BitVec 64 :=
   if a == 0#64 then 0#64 else gf64Sq (gf64Pow2Minus1_63 a)
 
@@ -1042,5 +1042,123 @@ theorem irreducible_x64_x4_x3_x_1 (a b : BitVec 64) (ha : a ≠ 0#64) (hb : b �
   rcases (gf64Mul_eq_zero_iff a b).mp hmul0 with rfl | rfl
   · exact ha rfl
   · exact hb rfl
+
+
+/-! ### 6. Verbatim Production `kGf64SqByte[256]` Lookup-Table Equivalence (`OCE-09`) -/
+
+/-- Verbatim 256-entry byte-interleave table `kGf64SqByte[256]` (`src/core/ocelot_dispatch.cpp:338`). -/
+def kGf64SqByte : Array (BitVec 16) := #[
+  0x0000#16, 0x0001#16, 0x0004#16, 0x0005#16, 0x0010#16, 0x0011#16, 0x0014#16, 0x0015#16, 0x0040#16, 0x0041#16, 0x0044#16, 0x0045#16, 0x0050#16, 0x0051#16, 0x0054#16, 0x0055#16,
+  0x0100#16, 0x0101#16, 0x0104#16, 0x0105#16, 0x0110#16, 0x0111#16, 0x0114#16, 0x0115#16, 0x0140#16, 0x0141#16, 0x0144#16, 0x0145#16, 0x0150#16, 0x0151#16, 0x0154#16, 0x0155#16,
+  0x0400#16, 0x0401#16, 0x0404#16, 0x0405#16, 0x0410#16, 0x0411#16, 0x0414#16, 0x0415#16, 0x0440#16, 0x0441#16, 0x0444#16, 0x0445#16, 0x0450#16, 0x0451#16, 0x0454#16, 0x0455#16,
+  0x0500#16, 0x0501#16, 0x0504#16, 0x0505#16, 0x0510#16, 0x0511#16, 0x0514#16, 0x0515#16, 0x0540#16, 0x0541#16, 0x0544#16, 0x0545#16, 0x0550#16, 0x0551#16, 0x0554#16, 0x0555#16,
+  0x1000#16, 0x1001#16, 0x1004#16, 0x1005#16, 0x1010#16, 0x1011#16, 0x1014#16, 0x1015#16, 0x1040#16, 0x1041#16, 0x1044#16, 0x1045#16, 0x1050#16, 0x1051#16, 0x1054#16, 0x1055#16,
+  0x1100#16, 0x1101#16, 0x1104#16, 0x1105#16, 0x1110#16, 0x1111#16, 0x1114#16, 0x1115#16, 0x1140#16, 0x1141#16, 0x1144#16, 0x1145#16, 0x1150#16, 0x1151#16, 0x1154#16, 0x1155#16,
+  0x1400#16, 0x1401#16, 0x1404#16, 0x1405#16, 0x1410#16, 0x1411#16, 0x1414#16, 0x1415#16, 0x1440#16, 0x1441#16, 0x1444#16, 0x1445#16, 0x1450#16, 0x1451#16, 0x1454#16, 0x1455#16,
+  0x1500#16, 0x1501#16, 0x1504#16, 0x1505#16, 0x1510#16, 0x1511#16, 0x1514#16, 0x1515#16, 0x1540#16, 0x1541#16, 0x1544#16, 0x1545#16, 0x1550#16, 0x1551#16, 0x1554#16, 0x1555#16,
+  0x4000#16, 0x4001#16, 0x4004#16, 0x4005#16, 0x4010#16, 0x4011#16, 0x4014#16, 0x4015#16, 0x4040#16, 0x4041#16, 0x4044#16, 0x4045#16, 0x4050#16, 0x4051#16, 0x4054#16, 0x4055#16,
+  0x4100#16, 0x4101#16, 0x4104#16, 0x4105#16, 0x4110#16, 0x4111#16, 0x4114#16, 0x4115#16, 0x4140#16, 0x4141#16, 0x4144#16, 0x4145#16, 0x4150#16, 0x4151#16, 0x4154#16, 0x4155#16,
+  0x4400#16, 0x4401#16, 0x4404#16, 0x4405#16, 0x4410#16, 0x4411#16, 0x4414#16, 0x4415#16, 0x4440#16, 0x4441#16, 0x4444#16, 0x4445#16, 0x4450#16, 0x4451#16, 0x4454#16, 0x4455#16,
+  0x4500#16, 0x4501#16, 0x4504#16, 0x4505#16, 0x4510#16, 0x4511#16, 0x4514#16, 0x4515#16, 0x4540#16, 0x4541#16, 0x4544#16, 0x4545#16, 0x4550#16, 0x4551#16, 0x4554#16, 0x4555#16,
+  0x5000#16, 0x5001#16, 0x5004#16, 0x5005#16, 0x5010#16, 0x5011#16, 0x5014#16, 0x5015#16, 0x5040#16, 0x5041#16, 0x5044#16, 0x5045#16, 0x5050#16, 0x5051#16, 0x5054#16, 0x5055#16,
+  0x5100#16, 0x5101#16, 0x5104#16, 0x5105#16, 0x5110#16, 0x5111#16, 0x5114#16, 0x5115#16, 0x5140#16, 0x5141#16, 0x5144#16, 0x5145#16, 0x5150#16, 0x5151#16, 0x5154#16, 0x5155#16,
+  0x5400#16, 0x5401#16, 0x5404#16, 0x5405#16, 0x5410#16, 0x5411#16, 0x5414#16, 0x5415#16, 0x5440#16, 0x5441#16, 0x5444#16, 0x5445#16, 0x5450#16, 0x5451#16, 0x5454#16, 0x5455#16,
+  0x5500#16, 0x5501#16, 0x5504#16, 0x5505#16, 0x5510#16, 0x5511#16, 0x5514#16, 0x5515#16, 0x5540#16, 0x5541#16, 0x5544#16, 0x5545#16, 0x5550#16, 0x5551#16, 0x5554#16, 0x5555#16
+]
+
+def gf64SqByteLookup (b : BitVec 8) : BitVec 16 :=
+  kGf64SqByte.getD b.toNat 0#16
+
+theorem gf64SqByteLookup_eq_spread (b : BitVec 8) :
+    gf64SqByteLookup b = (gf64Spread32 (b.zeroExtend 32)).truncate 16 := by
+  have hall : (List.range 256).all (fun v =>
+      gf64SqByteLookup (BitVec.ofNat 8 v) ==
+      (gf64Spread32 ((BitVec.ofNat 8 v).zeroExtend 32)).truncate 16) = true := by decide
+  have h := of_range_all hall b.toNat b.isLt
+  simpa using beq_iff_eq.mp h
+
+theorem gf64SqByteLookup_xor (a b : BitVec 8) :
+    gf64SqByteLookup (a ^^^ b) = gf64SqByteLookup a ^^^ gf64SqByteLookup b := by
+  rw [gf64SqByteLookup_eq_spread, gf64SqByteLookup_eq_spread, gf64SqByteLookup_eq_spread,
+      bv_zeroExtend_xor, gf64Spread32_xor, bv_truncate_xor]
+
+/-- Exact production 4-lookup `gf64_spread32` (`src/core/ocelot_gf64.hpp:102-107`). -/
+def gf64Spread32Lut (x : BitVec 32) : BitVec 64 :=
+  (gf64SqByteLookup (x.truncate 8)).zeroExtend 64 |||
+  (((gf64SqByteLookup ((x >>> 8).truncate 8)).zeroExtend 64) <<< 16) |||
+  (((gf64SqByteLookup ((x >>> 16).truncate 8)).zeroExtend 64) <<< 32) |||
+  (((gf64SqByteLookup ((x >>> 24).truncate 8)).zeroExtend 64) <<< 48)
+
+private theorem bv16_lanes4_or_eq_xor (a b c d : BitVec 16) :
+    ((a.zeroExtend 64 ||| ((b.zeroExtend 64) <<< 16)) ||| ((c.zeroExtend 64) <<< 32)) ||| ((d.zeroExtend 64) <<< 48) =
+    ((a.zeroExtend 64 ^^^ ((b.zeroExtend 64) <<< 16)) ^^^ ((c.zeroExtend 64) <<< 32)) ^^^ ((d.zeroExtend 64) <<< 48) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft,
+             BitVec.getLsbD_setWidth, hi, decide_true, Bool.true_and]
+  by_cases h16 : i < 16
+  · have hd1 : decide (i < 16) = true := decide_eq_true h16
+    have hd2 : decide (i < 32) = true := decide_eq_true (by omega)
+    have hd3 : decide (i < 48) = true := decide_eq_true (by omega)
+    simp [hd1, hd2, hd3]
+  · have ha0 : a.getLsbD i = false := BitVec.getLsbD_of_ge a i (by omega)
+    by_cases h32 : i < 32
+    · have hd0 : decide (i < 16) = false := decide_eq_false h16
+      have hd2 : decide (i < 32) = true := decide_eq_true h32
+      have hd3 : decide (i < 48) = true := decide_eq_true (by omega)
+      have hb_lt : decide (i - 16 < 64) = true := decide_eq_true (by omega)
+      simp [ha0, hd0, hd2, hd3, hb_lt]
+    · have hb0 : b.getLsbD (i - 16) = false := BitVec.getLsbD_of_ge b (i - 16) (by omega)
+      by_cases h48 : i < 48
+      · have hd0 : decide (i < 16) = false := decide_eq_false h16
+        have hd2 : decide (i < 32) = false := decide_eq_false h32
+        have hd3 : decide (i < 48) = true := decide_eq_true h48
+        have hc_lt : decide (i - 32 < 64) = true := decide_eq_true (by omega)
+        simp [ha0, hb0, hd0, hd2, hd3, hc_lt]
+      · have hc0 : c.getLsbD (i - 32) = false := BitVec.getLsbD_of_ge c (i - 32) (by omega)
+        have hd0 : decide (i < 16) = false := decide_eq_false h16
+        have hd2 : decide (i < 32) = false := decide_eq_false h32
+        have hd3 : decide (i < 48) = false := decide_eq_false h48
+        have hd_lt : decide (i - 48 < 64) = true := decide_eq_true (by omega)
+        simp [ha0, hb0, hc0, hd0, hd2, hd3, hd_lt]
+
+theorem gf64Spread32Lut_eq_gf64Spread32 (x : BitVec 32) :
+    gf64Spread32Lut x = gf64Spread32 x := by
+  have hl0 : gf64Spread32Lut 0#32 = 0#64 := by decide
+  have hlx : ∀ u v : BitVec 32, gf64Spread32Lut (u ^^^ v) = gf64Spread32Lut u ^^^ gf64Spread32Lut v := by
+    intro u v
+    unfold gf64Spread32Lut
+    rw [bv16_lanes4_or_eq_xor, bv16_lanes4_or_eq_xor, bv16_lanes4_or_eq_xor]
+    simp only [bv_ushiftRight_xor, bv_truncate_xor, gf64SqByteLookup_xor, bv_shiftLeft_xor]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i _hi
+    simp only [BitVec.getLsbD_xor]
+    generalize ((gf64SqByteLookup (u.truncate 8)).zeroExtend 64).getLsbD i = a0
+    generalize ((gf64SqByteLookup (v.truncate 8)).zeroExtend 64).getLsbD i = b0
+    generalize (((gf64SqByteLookup ((u >>> 8).truncate 8)).zeroExtend 64) <<< 16).getLsbD i = a1
+    generalize (((gf64SqByteLookup ((v >>> 8).truncate 8)).zeroExtend 64) <<< 16).getLsbD i = b1
+    generalize (((gf64SqByteLookup ((u >>> 16).truncate 8)).zeroExtend 64) <<< 32).getLsbD i = a2
+    generalize (((gf64SqByteLookup ((v >>> 16).truncate 8)).zeroExtend 64) <<< 32).getLsbD i = b2
+    generalize (((gf64SqByteLookup ((u >>> 24).truncate 8)).zeroExtend 64) <<< 48).getLsbD i = a3
+    generalize (((gf64SqByteLookup ((v >>> 24).truncate 8)).zeroExtend 64) <<< 48).getLsbD i = b3
+    cases a0 <;> cases b0 <;> cases a1 <;> cases b1 <;>
+      cases a2 <;> cases b2 <;> cases a3 <;> cases b3 <;> rfl
+  refine f2_linear_eq_of_basis gf64Spread32Lut gf64Spread32 hl0 (by rfl) hlx gf64Spread32_xor ?_ x
+  have hall : (List.range 32).all
+      (fun i => gf64Spread32Lut (bvBasis 32 i) == gf64Spread32 (bvBasis 32 i)) = true := by decide
+  intro i hi
+  exact beq_iff_eq.mp (of_range_all hall i hi)
+
+/-- Exact production `kGf64SqByte[256]`-backed `gf64_sq` (`src/core/ocelot_gf64.hpp:113-120`). -/
+def gf64SqLut (a : BitVec 64) : BitVec 64 :=
+  let lo := gf64Spread32Lut (a.truncate 32)
+  let hi := gf64Spread32Lut ((a >>> 32).truncate 32)
+  let r0 := hi ^^^ (hi <<< 1) ^^^ (hi <<< 3) ^^^ (hi <<< 4)
+  let r1 := gf64RedTopNib (hi >>> 60)
+  lo ^^^ r0 ^^^ r1
+
+theorem gf64SqLut_eq_gf64Sq (a : BitVec 64) : gf64SqLut a = gf64Sq a := by
+  unfold gf64SqLut gf64Sq
+  rw [gf64Spread32Lut_eq_gf64Spread32, gf64Spread32Lut_eq_gf64Spread32]
 
 end OcelotBounds

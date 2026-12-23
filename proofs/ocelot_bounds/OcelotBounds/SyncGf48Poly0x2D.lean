@@ -251,7 +251,7 @@ theorem polyMod0x2D_xor (p q : BitVec 96) :
   unfold polyMod0x2D
   rw [polyMod0x2DAux_xor, bv_truncate_xor]
 
-/-- Verbatim 2-pass `0x2D` carryless fold (`sync_gf48_fold96` in `ocelot_sync_tables.hpp:69-73`). -/
+/-- Verbatim 2-pass `0x2D` carryless fold (`sync_gf48_fold96` in `src/internal/ocelot_sync_tables.hpp:74-78`). -/
 def gf48Mul0x2D64 (v : BitVec 64) : BitVec 64 :=
   v ^^^ (v <<< 2) ^^^ (v <<< 3) ^^^ (v <<< 5)
 
@@ -545,7 +545,7 @@ theorem gf48_artin_schreier_kernel (u : BitVec 48) :
   · rintro (rfl | rfl) <;> decide
 
 /-- Exact production 9-multiply Itoh-Tsujii chain `1 -> 2 -> 3 -> 6 -> 12 -> 5 -> 11 -> 23 -> 24 -> 47`
-    computing `a^(2^47 - 1)` (`sync_core_gf48_inv` in `src/core/ocelot_sync_bch.cpp:303-316`). -/
+    computing `a^(2^47 - 1)` (`sync_core_gf48_inv` in `src/core/ocelot_sync_bch.cpp:451-464`). -/
 def gf48Pow2Minus1_47 (a : BitVec 48) : BitVec 48 :=
   let x1  := a
   let x2  := gf48Mul (gf48Sq x1) x1
@@ -752,5 +752,229 @@ theorem irreducible_x48_x5_x3_x2_1 :
   rcases (gf48Mul_eq_zero_iff a b).mp hmul0 with rfl | rfl
   · exact ha rfl
   · exact hb rfl
+
+
+/-! ### 5. Verbatim Production `kSyncSqSpreadNib[16]`, `clmul4x4`, and `pack_nibble48_lut` Equivalence (`OCE-09`) -/
+
+/-- Verbatim 16-entry nibble-interleave table `kSyncSqSpreadNib[16]` (`src/internal/ocelot_sync_tables.hpp:38-41`). -/
+def kSyncSqSpreadNib : Array (BitVec 8) := #[
+  0x00#8, 0x01#8, 0x04#8, 0x05#8, 0x10#8, 0x11#8, 0x14#8, 0x15#8,
+  0x40#8, 0x41#8, 0x44#8, 0x45#8, 0x50#8, 0x51#8, 0x54#8, 0x55#8
+]
+
+def syncSqSpreadNib (n : BitVec 4) : BitVec 8 :=
+  kSyncSqSpreadNib.getD n.toNat 0#8
+
+/-- Verbatim `4x4 -> 8` carryless polynomial product `g_sync_tbl.clmul4x4[a][b]` (`src/internal/ocelot_sync_tables.hpp:246-254`). -/
+def syncClmul4x4 (a b : BitVec 4) : BitVec 8 :=
+  let a8 := a.zeroExtend 8
+  (if b.getLsbD 0 then a8 else 0#8) ^^^
+  (if b.getLsbD 1 then a8 <<< 1 else 0#8) ^^^
+  (if b.getLsbD 2 then a8 <<< 2 else 0#8) ^^^
+  (if b.getLsbD 3 then a8 <<< 3 else 0#8)
+
+theorem syncSqSpreadNib_and_clmul4x4_diag_eq (n : BitVec 4) :
+    syncSqSpreadNib n = (gf48Spread24 (n.zeroExtend 24)).truncate 8 ∧
+    syncClmul4x4 n n = syncSqSpreadNib n := by
+  have hall1 : (List.range 16).all (fun v =>
+      syncSqSpreadNib (BitVec.ofNat 4 v) ==
+      (gf48Spread24 ((BitVec.ofNat 4 v).zeroExtend 24)).truncate 8) = true := by decide
+  have hall2 : (List.range 16).all (fun v =>
+      syncClmul4x4 (BitVec.ofNat 4 v) (BitVec.ofNat 4 v) ==
+      syncSqSpreadNib (BitVec.ofNat 4 v)) = true := by decide
+  have h1 := of_range_all hall1 n.toNat n.isLt
+  have h2 := of_range_all hall2 n.toNat n.isLt
+  exact ⟨by simpa using beq_iff_eq.mp h1, by simpa using beq_iff_eq.mp h2⟩
+
+theorem syncSqSpreadNib_xor (a b : BitVec 4) :
+    syncSqSpreadNib (a ^^^ b) = syncSqSpreadNib a ^^^ syncSqSpreadNib b := by
+  rw [(syncSqSpreadNib_and_clmul4x4_diag_eq (a ^^^ b)).1,
+      (syncSqSpreadNib_and_clmul4x4_diag_eq a).1,
+      (syncSqSpreadNib_and_clmul4x4_diag_eq b).1,
+      bv_zeroExtend_xor, gf48Spread24_xor, bv_truncate_xor]
+
+/-- Production nibble-table 24->48 bit-spread (`sync_gf48_sqr_ce` & SIMD `PSHUFB`/`TBL` kernels). -/
+def gf48Spread24NibLut (x : BitVec 24) : BitVec 48 :=
+  (syncSqSpreadNib (x.truncate 4)).zeroExtend 48 ^^^
+  (((syncSqSpreadNib ((x >>> 4).truncate 4)).zeroExtend 48) <<< 8) ^^^
+  (((syncSqSpreadNib ((x >>> 8).truncate 4)).zeroExtend 48) <<< 16) ^^^
+  (((syncSqSpreadNib ((x >>> 12).truncate 4)).zeroExtend 48) <<< 24) ^^^
+  (((syncSqSpreadNib ((x >>> 16).truncate 4)).zeroExtend 48) <<< 32) ^^^
+  (((syncSqSpreadNib ((x >>> 20).truncate 4)).zeroExtend 48) <<< 40)
+
+theorem gf48Spread24NibLut_eq_gf48Spread24 (x : BitVec 24) :
+    gf48Spread24NibLut x = gf48Spread24 x := by
+  have hl0 : gf48Spread24NibLut 0#24 = 0#48 := by decide
+  have hlx : ∀ u v : BitVec 24, gf48Spread24NibLut (u ^^^ v) = gf48Spread24NibLut u ^^^ gf48Spread24NibLut v := by
+    intro u v
+    unfold gf48Spread24NibLut
+    simp only [bv_ushiftRight_xor, bv_truncate_xor, syncSqSpreadNib_xor, bv_shiftLeft_xor]
+    apply BitVec.eq_of_getLsbD_eq
+    intro i _hi
+    simp only [BitVec.getLsbD_xor]
+    generalize ((syncSqSpreadNib (u.truncate 4)).zeroExtend 48).getLsbD i = a0
+    generalize ((syncSqSpreadNib (v.truncate 4)).zeroExtend 48).getLsbD i = b0
+    generalize (((syncSqSpreadNib ((u >>> 4).truncate 4)).zeroExtend 48) <<< 8).getLsbD i = a1
+    generalize (((syncSqSpreadNib ((v >>> 4).truncate 4)).zeroExtend 48) <<< 8).getLsbD i = b1
+    generalize (((syncSqSpreadNib ((u >>> 8).truncate 4)).zeroExtend 48) <<< 16).getLsbD i = a2
+    generalize (((syncSqSpreadNib ((v >>> 8).truncate 4)).zeroExtend 48) <<< 16).getLsbD i = b2
+    generalize (((syncSqSpreadNib ((u >>> 12).truncate 4)).zeroExtend 48) <<< 24).getLsbD i = a3
+    generalize (((syncSqSpreadNib ((v >>> 12).truncate 4)).zeroExtend 48) <<< 24).getLsbD i = b3
+    generalize (((syncSqSpreadNib ((u >>> 16).truncate 4)).zeroExtend 48) <<< 32).getLsbD i = a4
+    generalize (((syncSqSpreadNib ((v >>> 16).truncate 4)).zeroExtend 48) <<< 32).getLsbD i = b4
+    generalize (((syncSqSpreadNib ((u >>> 20).truncate 4)).zeroExtend 48) <<< 40).getLsbD i = a5
+    generalize (((syncSqSpreadNib ((v >>> 20).truncate 4)).zeroExtend 48) <<< 40).getLsbD i = b5
+    cases a0 <;> cases b0 <;> cases a1 <;> cases b1 <;> cases a2 <;> cases b2 <;>
+      cases a3 <;> cases b3 <;> cases a4 <;> cases b4 <;> cases a5 <;> cases b5 <;> rfl
+  refine f2_linear_eq_of_basis gf48Spread24NibLut gf48Spread24 hl0 (by decide) hlx gf48Spread24_xor ?_ x
+  have hall : (List.range 24).all
+      (fun i => gf48Spread24NibLut (bvBasis 24 i) == gf48Spread24 (bvBasis 24 i)) = true := by decide
+  intro i hi
+  exact beq_iff_eq.mp (of_range_all hall i hi)
+
+def gf48SqNibLut (a : BitVec 48) : BitVec 48 :=
+  let lo : BitVec 48 := gf48Spread24NibLut (a.truncate 24)
+  let hi : BitVec 48 := gf48Spread24NibLut ((a >>> 24).truncate 24)
+  gf48Fold96 (lo.zeroExtend 96 ^^^ (hi.zeroExtend 96 <<< 48))
+
+theorem gf48SqNibLut_eq_gf48Sq (a : BitVec 48) : gf48SqNibLut a = gf48Sq a := by
+  unfold gf48SqNibLut gf48Sq
+  rw [gf48Spread24NibLut_eq_gf48Spread24, gf48Spread24NibLut_eq_gf48Spread24]
+
+/-- Verbatim `12 x 16` nibble-packed `F_2`-linear operator generator `pack_nibble48_lut`
+    (`src/internal/ocelot_sync_tables.hpp:198-207`, used for `frob_nibble`, `as_nibble`, `pi1_nibble`). -/
+def packNibble48Entry (basisImg : Nat → BitVec 48) (nib : Nat) (m : BitVec 4) : BitVec 48 :=
+  (if m.getLsbD 0 then basisImg (nib * 4 + 0) else 0#48) ^^^
+  (if m.getLsbD 1 then basisImg (nib * 4 + 1) else 0#48) ^^^
+  (if m.getLsbD 2 then basisImg (nib * 4 + 2) else 0#48) ^^^
+  (if m.getLsbD 3 then basisImg (nib * 4 + 3) else 0#48)
+
+def evalNibble48Aux (basisImg : Nat → BitVec 48) (a : BitVec 48) : Nat → BitVec 48
+  | 0 => 0#48
+  | nib + 1 =>
+    evalNibble48Aux basisImg a nib ^^^
+    packNibble48Entry basisImg nib ((a >>> (nib * 4)).truncate 4)
+
+def evalNibble48Lut (basisImg : Nat → BitVec 48) (a : BitVec 48) : BitVec 48 :=
+  evalNibble48Aux basisImg a 12
+
+private theorem packNibble48Entry_zero (basisImg : Nat → BitVec 48) (nib : Nat) :
+    packNibble48Entry basisImg nib 0#4 = 0#48 := by
+  simp [packNibble48Entry]
+
+private theorem packNibble48Entry_xor (basisImg : Nat → BitVec 48) (nib : Nat) (m1 m2 : BitVec 4) :
+    packNibble48Entry basisImg nib (m1 ^^^ m2) =
+    packNibble48Entry basisImg nib m1 ^^^ packNibble48Entry basisImg nib m2 := by
+  unfold packNibble48Entry
+  rw [bv_ite_xor_bit, bv_ite_xor_bit, bv_ite_xor_bit, bv_ite_xor_bit]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i _hi
+  simp only [BitVec.getLsbD_xor]
+  generalize (if m1.getLsbD 0 then basisImg (nib * 4 + 0) else 0#48).getLsbD i = a0
+  generalize (if m2.getLsbD 0 then basisImg (nib * 4 + 0) else 0#48).getLsbD i = b0
+  generalize (if m1.getLsbD 1 then basisImg (nib * 4 + 1) else 0#48).getLsbD i = a1
+  generalize (if m2.getLsbD 1 then basisImg (nib * 4 + 1) else 0#48).getLsbD i = b1
+  generalize (if m1.getLsbD 2 then basisImg (nib * 4 + 2) else 0#48).getLsbD i = a2
+  generalize (if m2.getLsbD 2 then basisImg (nib * 4 + 2) else 0#48).getLsbD i = b2
+  generalize (if m1.getLsbD 3 then basisImg (nib * 4 + 3) else 0#48).getLsbD i = a3
+  generalize (if m2.getLsbD 3 then basisImg (nib * 4 + 3) else 0#48).getLsbD i = b3
+  cases a0 <;> cases b0 <;> cases a1 <;> cases b1 <;>
+    cases a2 <;> cases b2 <;> cases a3 <;> cases b3 <;> rfl
+
+private theorem evalNibble48Lut_zero (basisImg : Nat → BitVec 48) :
+    evalNibble48Lut basisImg 0#48 = 0#48 := by
+  unfold evalNibble48Lut
+  have haux : ∀ k, evalNibble48Aux basisImg 0#48 k = 0#48 := by
+    intro k
+    induction k with
+    | zero => rfl
+    | succ m ih => simp [evalNibble48Aux, ih, packNibble48Entry_zero]
+  exact haux 12
+
+private theorem evalNibble48Lut_xor (basisImg : Nat → BitVec 48) (a b : BitVec 48) :
+    evalNibble48Lut basisImg (a ^^^ b) = evalNibble48Lut basisImg a ^^^ evalNibble48Lut basisImg b := by
+  unfold evalNibble48Lut
+  have haux : ∀ k, evalNibble48Aux basisImg (a ^^^ b) k = evalNibble48Aux basisImg a k ^^^ evalNibble48Aux basisImg b k := by
+    intro k
+    induction k with
+    | zero => simp [evalNibble48Aux]
+    | succ m ih =>
+      simp only [evalNibble48Aux, ih, bv_ushiftRight_xor, bv_truncate_xor, packNibble48Entry_xor, bv_xor_xor_comm]
+  exact haux 12
+
+/-- Exact equivalence of `frob_nibble` (`pack_nibble48_lut` applied to Frobenius basis images) with
+    `iterSq48 s a` (`a^{2^s}`) across all Frobenius shifts `s` (including all 10 production
+    `kFrobShifts = {1, 2, 3, 4, 5, 6, 11, 12, 18, 23}`) and all `2^48` elements `a`. -/
+theorem frobNibble48Lut_eq_iterSq48 (s : Nat) (a : BitVec 48) :
+    evalNibble48Lut (fun b => iterSq48 s (bvBasis 48 b)) a = iterSq48 s a := by
+  let f := evalNibble48Lut (fun b => iterSq48 s (bvBasis 48 b))
+  refine f2_linear_eq_of_basis f (iterSq48 s)
+    (evalNibble48Lut_zero _) (iterSq48_zero s)
+    (evalNibble48Lut_xor _) (iterSq48_xor s) ?_ a
+  intro i hi
+  -- Each standard basis bit `i < 48` activates strictly `nib = i / 4`, `k = i % 4` (`nib * 4 + k = i`).
+  have hbasis_id :
+      ∀ (g : Nat → BitVec 48), evalNibble48Lut g (bvBasis 48 i) = g i := by
+    intro g
+    -- Express via the 48-indicator selection on `bvBasis 48 i`
+    have hind : ∀ k ≤ 12,
+        evalNibble48Aux g (bvBasis 48 i) k =
+        if i < k * 4 then g i else 0#48 := by
+      intro k hk
+      induction k with
+      | zero => simp [evalNibble48Aux]
+      | succ m ih =>
+        simp only [evalNibble48Aux, ih (by omega)]
+        by_cases him : i < m * 4
+        · have him1 : i < (m + 1) * 4 := by omega
+          have hnib0 : ((bvBasis 48 i >>> (m * 4)).truncate 4) = 0#4 := by
+            have hall0 : (List.range 48).all (fun idx =>
+                (List.range 12).all (fun nb =>
+                  !(decide (idx < nb * 4)) || (((bvBasis 48 idx >>> (nb * 4)).truncate 4) == 0#4))) = true := by decide
+            have h1 := of_range_all hall0 i hi
+            have h2 := of_range_all h1 m (by omega)
+            simp [him] at h2
+            exact h2
+          simp [him, him1, hnib0, packNibble48Entry_zero]
+        · by_cases him1 : i < (m + 1) * 4
+          · simp only [him, ite_false, BitVec.zero_xor, him1, ite_true]
+            have hrem : i = m * 4 + (i % 4) ∧ i % 4 < 4 := ⟨by omega, by omega⟩
+            have hbits :
+                ∀ r < 4, (((bvBasis 48 i >>> (m * 4)).truncate 4).getLsbD r) = decide (r = i % 4) := by
+              intro r hr
+              have hallb : (List.range 48).all (fun idx =>
+                  (List.range 12).all (fun nb =>
+                    (List.range 4).all (fun rr =>
+                      !(decide (nb * 4 ≤ idx ∧ idx < (nb + 1) * 4)) ||
+                      ((((bvBasis 48 idx >>> (nb * 4)).truncate 4).getLsbD rr) == decide (rr = idx % 4))))) = true := by decide
+              have h1 := of_range_all hallb i hi
+              have h2 := of_range_all h1 m (by omega)
+              have h3 := of_range_all h2 r hr
+              have hrange : m * 4 ≤ i ∧ i < (m + 1) * 4 := ⟨by omega, him1⟩
+              simp [hrange] at h3
+              simpa using h3
+            unfold packNibble48Entry
+            rw [hbits 0 (by omega), hbits 1 (by omega), hbits 2 (by omega), hbits 3 (by omega)]
+            rcases hrem with ⟨hi_eq, hmod4⟩
+            match hcase : i % 4 with
+            | 0 => rw [hcase] at hi_eq; simp [← hi_eq]
+            | 1 => rw [hcase] at hi_eq; simp [← hi_eq]
+            | 2 => rw [hcase] at hi_eq; simp [← hi_eq]
+            | 3 => rw [hcase] at hi_eq; simp [← hi_eq]
+            | n + 4 => omega
+          · have hnib0 : ((bvBasis 48 i >>> (m * 4)).truncate 4) = 0#4 := by
+              have hall0 : (List.range 48).all (fun idx =>
+                  (List.range 12).all (fun nb =>
+                    !(decide ((nb + 1) * 4 ≤ idx)) || (((bvBasis 48 idx >>> (nb * 4)).truncate 4) == 0#4))) = true := by decide
+              have h1 := of_range_all hall0 i hi
+              have h2 := of_range_all h1 m (by omega)
+              have hge : (m + 1) * 4 ≤ i := by omega
+              simp [hge] at h2
+              exact h2
+            simp [him, him1, hnib0, packNibble48Entry_zero]
+    unfold evalNibble48Lut
+    rw [hind 12 (Nat.le_refl 12)]
+    simp [hi]
+  exact hbasis_id (fun b => iterSq48 s (bvBasis 48 b))
 
 end OcelotBounds

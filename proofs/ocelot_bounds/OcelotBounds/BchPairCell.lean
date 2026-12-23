@@ -99,7 +99,7 @@ theorem bch_cubic_identity_and_nonzero_sum (a b : BitVec 64) :
       _ = gf64Mul (a ^^^ b) (gf64Sq a) ^^^ gf64Mul (gf64Sq (a ^^^ b)) a := by
           rw [← gf64Mul_assoc (a ^^^ b) (a ^^^ b) a, ← gf64Sq_eq_mul_self]
 
-/-- Production `PAIR3` degree-2 quadratic solver (`ocelot_gf64.hpp:gf64_solve_pair`). -/
+/-- Production `PAIR3` degree-2 quadratic solver (`src/core/ocelot_gf64.hpp:282`, `gf64_solve_pair3_lane0`). -/
 def solvePairFromSyndromes (s1 s3 : BitVec 64) : Bool × BitVec 64 × BitVec 64 :=
   if s1 == 0#64 then (false, 0#64, 0#64)
   else

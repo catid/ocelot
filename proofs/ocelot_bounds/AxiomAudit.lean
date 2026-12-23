@@ -5,7 +5,7 @@ namespace OcelotBounds.AxiomAudit
 
 open Lean Elab Command
 
-def expected31Theorems : List Name := [
+def expected39Theorems : List Name := [
   `OcelotBounds.sampler_monotone_telescopes,
   `OcelotBounds.sampler_nonhit_telescopes,
   `OcelotBounds.sampler_cell_zero_universal,
@@ -36,7 +36,15 @@ def expected31Theorems : List Name := [
   `OcelotBounds.gf48_0x2d_two_pass_clmul_reduction_exact,
   `OcelotBounds.irreducible_x48_x5_x3_x2_1,
   `OcelotBounds.sync_stateless_1bit_mod4_rhs_exact,
-  `OcelotBounds.sync_haar_disjoint_leaf_and_m4ri_orientation_sound
+  `OcelotBounds.sync_haar_disjoint_leaf_and_m4ri_orientation_sound,
+  `OcelotBounds.kv_rank1_cauchy_schwarz_singleton,
+  `OcelotBounds.kv_rank1_two_key_collision_rejected,
+  `OcelotBounds.kv_multilimb_horner_key_recovery,
+  `OcelotBounds.kv_mersenne61_multiset_cauchy_schwarz,
+  `OcelotBounds.kv_vtc_commit_exact_or_collision,
+  `OcelotBounds.page_heavy_mutation_singleton_peel_exact,
+  `OcelotBounds.page_gf256_0x11d_vandermonde_unique_subblock,
+  `OcelotBounds.page_tag_plus_rescue_exact_recovery
 ]
 
 def permittedStandardAxioms : List Name := [
@@ -45,7 +53,7 @@ def permittedStandardAxioms : List Name := [
   `Quot.sound
 ]
 
-def verifyTheoremList (names : List Name) (expectedCount : Option Nat := some 31) : CommandElabM Unit := do
+def verifyTheoremList (names : List Name) (expectedCount : Option Nat := some 39) : CommandElabM Unit := do
   if let some exp := expectedCount then
     if names.length != exp then
       throwError "AxiomAudit: expected {exp} theorems, got {names.length}"
@@ -72,17 +80,17 @@ def expectedSupplementTheorems : List Name := [
   `OcelotBounds.candDiffWeight_eq_iff_exact_sets
 ]
 
-def expectedAll34Theorems : List Name :=
-  expected31Theorems ++ expectedSupplementTheorems
+def expectedAll42Theorems : List Name :=
+  expected39Theorems ++ expectedSupplementTheorems
 
 elab "#run_ocelot_axiom_audit" : command => do
-  verifyTheoremList expected31Theorems (some 31)
+  verifyTheoremList expected39Theorems (some 39)
   verifyTheoremList expectedSupplementTheorems (some 3)
-  verifyTheoremList expectedAll34Theorems (some 34)
+  verifyTheoremList expectedAll42Theorems (some 42)
 
 #run_ocelot_axiom_audit
 
-theorem all_31_public_theorems_verified : True := trivial
-theorem all_34_audited_theorems_verified : True := trivial
+theorem all_39_public_theorems_verified : True := trivial
+theorem all_42_audited_theorems_verified : True := trivial
 
 end OcelotBounds.AxiomAudit

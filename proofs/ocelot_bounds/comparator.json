@@ -32,14 +32,16 @@
     "OcelotBounds.irreducible_x48_x5_x3_x2_1",
     "OcelotBounds.sync_stateless_1bit_mod4_rhs_exact",
     "OcelotBounds.sync_haar_disjoint_leaf_and_m4ri_orientation_sound",
+    "OcelotBounds.kv_rank1_cauchy_schwarz_singleton",
+    "OcelotBounds.kv_rank1_two_key_collision_rejected",
+    "OcelotBounds.kv_multilimb_horner_key_recovery",
+    "OcelotBounds.kv_mersenne61_multiset_cauchy_schwarz",
+    "OcelotBounds.kv_vtc_commit_exact_or_collision",
+    "OcelotBounds.page_heavy_mutation_singleton_peel_exact",
+    "OcelotBounds.page_gf256_0x11d_vandermonde_unique_subblock",
+    "OcelotBounds.page_tag_plus_rescue_exact_recovery",
     "OcelotBounds.q24_step_progress_and_monotone",
     "OcelotBounds.cnt8_signed_unit_injective",
     "OcelotBounds.candDiffWeight_eq_iff_exact_sets"
-  ],
-  "permitted_axioms": [
-    "propext",
-    "Classical.choice",
-    "Quot.sound"
-  ],
-  "enable_nanoda": false
+  ]
 }
