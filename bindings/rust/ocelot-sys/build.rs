@@ -272,16 +272,26 @@ fn main() {
     if let Ok(lib_dir) = env::var("OCELOT_LIB_DIR") {
         let lib_dir_path = Path::new(&lib_dir);
         println!("cargo:rustc-link-search=native={lib_dir}");
-        let name = if lib_dir_path.join("libocelot_static.a").is_file() {
-            "ocelot_static"
-        } else {
-            "ocelot"
-        };
-        let archive = lib_dir_path.join(format!("lib{name}.a"));
-        if archive.is_file() {
+        if lib_dir_path.join("libocelot_static.a").is_file() {
+            let archive = lib_dir_path.join("libocelot_static.a");
             println!("cargo:rerun-if-changed={}", archive.display());
+            println!("cargo:rustc-link-lib=static=ocelot_static");
+        } else if lib_dir_path.join("libocelot.a").is_file() || lib_dir_path.join("ocelot.lib").is_file() {
+            let archive = lib_dir_path.join("libocelot.a");
+            if archive.is_file() {
+                println!("cargo:rerun-if-changed={}", archive.display());
+            }
+            println!("cargo:rustc-link-lib=static=ocelot");
+        } else {
+            for cand in ["libocelot.so.2", "libocelot.so", "libocelot.2.dylib", "libocelot.dylib", "ocelot.dll"] {
+                let cp = lib_dir_path.join(cand);
+                if cp.exists() {
+                    println!("cargo:rerun-if-changed={}", cp.display());
+                    break;
+                }
+            }
+            println!("cargo:rustc-link-lib=dylib=ocelot");
         }
-        println!("cargo:rustc-link-lib=static={name}");
         if target_os == "windows" {
             println!("cargo:rustc-link-lib=bcrypt");
         } else if !target_arch.starts_with("wasm") {

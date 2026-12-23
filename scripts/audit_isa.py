@@ -3862,7 +3862,7 @@ def parse_shared_readelf(
     dynsym_text: str,
     version_text: str,
     *,
-    expected_soname: str = "libocelot.so.1",
+    expected_soname: str = "libocelot.so.2",
 ) -> Tuple[Set[str], List[str], List[str], bool, List[str]]:
     """Fail-closed ELF dynamic export & GNU symbol-version parser using readelf --dyn-syms -W and -V -W."""
     ver_section = ""
@@ -4082,7 +4082,7 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
         return 0, [f"{so_path}: 'readelf' tool not found; cannot verify ELF dynamic ABI"]
     sec_out = subprocess.run([readelf_bin, "-S", "-W", str(so_path)], check=True, capture_output=True, text=True).stdout
     is_android_elf = ".note.android.ident" in sec_out
-    expected_soname = "libocelot.so" if is_android_elf else "libocelot.so.1"
+    expected_soname = "libocelot.so" if is_android_elf else "libocelot.so.2"
     dyn_out = subprocess.run([readelf_bin, "-d", "-W", str(so_path)], check=True, capture_output=True, text=True).stdout
     m_soname = re.search(r"\(SONAME\)\s+Library soname:\s*\[([^\]]+)\]", dyn_out)
     if not m_soname or m_soname.group(1).strip() != expected_soname:
@@ -5360,7 +5360,7 @@ def run_selftest() -> None:
         ver_lines.append(f"  {off:03x}:   " + "   ".join(versym_entries[off:off + 4]))
     ver_lines.extend([
         "Version definition section '.gnu.version_d' contains 2 entries:",
-        "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: libocelot.so.1",
+        "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: libocelot.so.2",
         "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: OCELOT_2.0",
     ])
     got, non_oc, bad_u, ok_vd, v_errs = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(ver_lines))

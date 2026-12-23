@@ -278,14 +278,14 @@ if(OCELOT_ATOMIC_LIB)
     target_link_libraries(ocelot PUBLIC ${OCELOT_ATOMIC_LIB})
 endif()
 
-# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with unified 50-export OCELOT_1.0 map)
+# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with unified 78-export OCELOT_2.0 map)
 if(OCELOT_BUILD_SHARED)
     add_library(ocelot_shared SHARED ${OCELOT_OBJ_TARGETS})
     add_library(ocelot::ocelot_shared ALIAS ocelot_shared)
     set_target_properties(ocelot_shared PROPERTIES
         OUTPUT_NAME ocelot
         VERSION ${PROJECT_VERSION}
-        SOVERSION 1
+        SOVERSION 2
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN YES
     )
