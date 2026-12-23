@@ -13,6 +13,15 @@ For Rust, Go, Python, and WebAssembly SIMD128 APIs, see **[bindings/README.md](.
 - **`ocelot_stream_*` (Coded-Cell Peeling):** Best when CPU time, microsecond decode latency, or live incremental set mutations (`add_key` / `remove_key`) dominate. Supports `4`, `8`, `16`, and `32`-byte keys, optional `640 B` opening `PinSketch` Packet-0 anchor frames (resolving up to `32` differences in one packet), `20 B` session-tagged continuation headers, and 32-slot burst-loss interleaving (`ocelot_stream_burst_interleave32_frame` / `ocelot_stream_schedule_tx_frame`).
 - **`ocelot_sync_*` (Two-Plane Haar `BCH(3)` + `M4RI`):** Best when wire bandwidth dominates on strictly unidirectional or multicast streams. Supports `8`, `16`, and `32`-byte keys, configurable frame MTU (`96–8,192 B`, default `1,408 B`), heterogeneous peer `max_diff` ceilings on multicast streams, and `< 16 MiB` combined decoder + `8`-thread scratch memory up to `d = 100,000`.
 
+### Workload & Schedule Routing Guide
+
+| Workload Regime | Recommended Engine & Configuration | Why It Wins |
+| :--- | :--- | :--- |
+| **`d <= 36`** (`4 B` / `8 B` keys, `0.5 RTT`) | `ocelot_stream_*` + `OCELOT_STREAM_FLAG_PINSKETCH_D32` + `OCELOT_SCHED_AUTO` | Resolves `d <= 32` in one `640 B` anchor packet (`19.5 B/diff` at `d = 32` vs. `44.0 B/diff` for a single `1,408 B` `OCSY` frame) and closes `d = 20..36` via stateful post-peel `PinSketch-32` once initial coded-cell peeling drops the residual difference to `<= 32` items (`>= 600 B` continuation frames). |
+| **`36 < d <= 100,000`** (`8, 16, 32 B` keys, one-way batch `0.5 RTT`) | `ocelot_sync_*` (`OCSY 1.0`) | `~8.8–9.9 B/diff` (`8 B` keys) and `~33–35 B/diff` (`32 B` keys) at `~20 ns/key` batch ingestion (`4.2×–5.8×` less single-core CPU than streaming coded cells on `100K+`-key snapshots) inside `< 16 MiB` RAM. |
+| **Live mutable sets** (`add_key` / `remove_key` / `merge_partial`), `4 B` keys, or unordered/lossy UDP (`unknown` or `d < 3,000`) | `ocelot_stream_*` + `OCELOT_SCHED_AUTO` (`Beta = 1.50`, default) | Universal default across unknown and small `d`: avoids early degree-2 peeling stalls with sub-millisecond incremental decode. |
+| **Large streaming gaps** (`known / estimated d >= 3,000`, or `d > 100,000`) | `ocelot_stream_*` + `OCELOT_SCHED_BETA_120` (`Beta = 1.20`) | Lowers asymptotic coded-cell wire overhead (`~12.9 B/diff` vs. `~14.4 B/diff` on `8 B` keys at `d >= 3,000`). Keep `OCELOT_SCHED_AUTO` whenever `d <= 1,000` or `d` is unknown so finite-sample variance never stalls early peeling. |
+
 ### Receiver Orientation & Local Key Storage (`ocelot_sync_*`)
 
 Once Ocelot recovers the unsigned symmetric difference `A △ B`, the receiver splits keys into `remote_only` (`A \ B`) and `local_only` (`B \ A`) using one of three storage configurations:

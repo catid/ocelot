@@ -1609,7 +1609,39 @@ __attribute__((noinline)) static ocelot_status_t try_peel_singleton_batch(
     return OCELOT_OK;
 }
 
-/* Batch-solve up to 24 degree-2 PAIR3 candidate cells (48 keys = 3x16 SIMD!) without discarding remaining pairs! */
+/*
+ * PAIR3 Degree-2 Artin-Schreier Purity & Anti-Address-Inversion Security Invariant:
+ *
+ *   Cell c (|cnt| in {0, 2}, s1 != 0)
+ *     |
+ *     +---> x0 ^ y0 = s1,  x0^3 ^ y0^3 = s3  over GF(2^64) (0x1B)
+ *     |     Substitute x0 = s1 * u  ==>  u^2 ^ u = 1 ^ (s3 * s1^{-3}) = h
+ *     |     Collided degree >= 3 cell satisfies Tr(h) == 0 with Pr = 1/2,
+ *     |     emitting two uniformly pseudo-random roots (x0, y0 = x0 ^ s1).
+ *     v
+ *   Full Uninverted Key Reconstruction & Joint 2k-Cell Walk Purity Gate:
+ *     +-----------------------+       +-----------------------+
+ *     | Root A -> full key kA |       | Root B -> full key kB |
+ *     | SplitMix64 skip walk: |       | SplitMix64 skip walk: |
+ *     |   cA[0], ..., cA[k-1] |       |   cB[0], ..., cB[k-1] |
+ *     +-----------+-----------+       +-----------+-----------+
+ *                 |                               |
+ *                 +---------------+---------------+
+ *                                 v
+ *        BOTH walks must hit c (cA contains c AND cB contains c),
+ *        stay inside active received cells with non-zero tag/count envelope,
+ *        and pass tag32 + upper-limb moment consistency => 2k independent
+ *        walk/tag verification bits (O(1 / d^2) session false-peel rate,
+ *        followed by VTC-128 < 2^{-126} commit gate & Phase-3/7 unwind).
+ *
+ *   WHY ADDRESS INVERSION IS BANNED:
+ *     If m bits of cell index c were inverted back into key bits instead of
+ *     hashing the full uninverted key across all k visited cells, both roots
+ *     would hit cell c by construction -- losing m independent check bits per
+ *     root (2m bits across the pair) and amplifying false peels by 2^{2m}!
+ *
+ * Batch-solve up to 24 degree-2 PAIR3 candidate cells (48 keys = 3x16 SIMD!) without discarding remaining pairs!
+ */
 __attribute__((noinline)) static ocelot_status_t try_peel_pair3_batch(
     ocelot_stream_decoder_t* dec,
     const uint32_t* cell_ids,

@@ -214,9 +214,15 @@ typedef enum ocelot_count_width_t OCELOT_ENUM_U32 {
     OCELOT_COUNT_PADDING       = 0x7fffffff
 } ocelot_count_width_t;
 
+/*
+ * Coded-cell degree/skip schedule (`ocelot_stream_*`):
+ *   - `OCELOT_SCHED_AUTO` (Beta=1.50): universal default across unknown and small/medium `d` (zero early-peel stall).
+ *   - `OCELOT_SCHED_BETA_120` (Beta=1.20): lower wire overhead strictly when known/estimated `d >= 3,000` (avoid at `d <= 1,000`).
+ *   - For one-shot `0.5 RTT` batch snapshots with `36 < d <= 100,000` (`8..32 B` keys), prefer `ocelot_sync_*` (`OCSY 1.0`).
+ */
 typedef enum ocelot_schedule_t OCELOT_ENUM_U32 {
-    OCELOT_SCHED_AUTO     = 0, /* Default: Beta=1.50 PAIR3 Q24 schedule */
-    OCELOT_SCHED_BETA_120 = 1, /* Asymptotic PAIR3 Beta=1.20 Q24 schedule */
+    OCELOT_SCHED_AUTO     = 0, /* Universal default: Beta=1.50 PAIR3 Q24 schedule */
+    OCELOT_SCHED_BETA_120 = 1, /* Large-gap PAIR3 Beta=1.20 Q24 schedule (use strictly when known/estimated d >= 3,000) */
     OCELOT_SCHED_BETA_162 = 2, /* Finite-stabilized Beta=1.62 Q24 schedule */
     OCELOT_SCHED_HARMONIC = 3, /* Exact 128-bit integer isqrt Yang rho(k)=2/(k+2) schedule */
     OCELOT_SCHED_PADDING  = 0x7fffffff
@@ -229,7 +235,7 @@ typedef enum ocelot_prf_t OCELOT_ENUM_U32 {
 } ocelot_prf_t;
 
 /* Stream feature flags. */
-#define OCELOT_STREAM_FLAG_PINSKETCH_D32  0x0002u /* Include 256 B Packet-0 PinSketch (d <= 32, 4B/8B keys) */
+#define OCELOT_STREAM_FLAG_PINSKETCH_D32  0x0002u /* Include 256 B Packet-0 PinSketch (1-packet d <= 32 + stateful post-peel closure across d <= 36 on 4B/8B keys) */
 
 /* Low-level serialized 1-byte wire header flags (used in ocelot_stream_wire_header_t). */
 #define OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32  0x02u

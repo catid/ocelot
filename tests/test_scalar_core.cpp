@@ -5519,5 +5519,160 @@ int main() {
         TCHECK(!(ocelot_stream_decoder_diff_counts(dec, &rn, &ln) != OCELOT_OK || rn != 2u || ln != 0u));
     }
 
+    /* W6-1: Small-d OCELOT_SCHED_AUTO 0-stall verification across d in {10, 32, 100, 1000} */
+    {
+        const uint32_t d_cases[4] = {10u, 32u, 100u, 1000u};
+        for (uint32_t ci = 0u; ci < 4u; ++ci) {
+            const uint32_t d_tot = d_cases[ci];
+            const uint32_t d_rem = d_tot / 2u + 1u;
+            const uint32_t d_loc = d_tot - d_rem;
+            const uint32_t n_sh  = 256u;
+
+            ::ocelot_stream_config_t cfg{};
+            cfg.key_bytes = 8u;
+            cfg.schedule  = OCELOT_SCHED_AUTO;
+            cfg.flags     = 0u;
+            cfg.max_keys  = n_sh + d_tot + 32u;
+            cfg.max_cells = d_tot * 4u + 64u;
+            cfg.max_diff  = d_tot + 32u;
+            for (uint32_t i = 0u; i < 16u; ++i) cfg.session_id[i] = static_cast<uint8_t>(0x31u + ci * 13u + i);
+
+            ::ocelot_stream_plan_t plan{};
+            TCHECK(::ocelot_stream_plan(&cfg, 1u, &plan) == OCELOT_OK);
+            std::vector<uint8_t> ea(plan.encoder_workspace_bytes + 64u), da(plan.decoder_workspace_bytes + 64u);
+            void* eptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ea.data()) + 63u) & ~uintptr_t{63});
+            void* dptr = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(da.data()) + 63u) & ~uintptr_t{63});
+
+            ::ocelot_stream_encoder_t* enc = nullptr;
+            ::ocelot_stream_decoder_t* dec = nullptr;
+            TCHECK(::ocelot_stream_encoder_init(&cfg, eptr, plan.encoder_workspace_bytes, nullptr, &enc) == OCELOT_OK);
+            TCHECK(::ocelot_stream_decoder_init(&cfg, dptr, plan.decoder_workspace_bytes, nullptr, &dec) == OCELOT_OK);
+
+            std::vector<uint64_t> ka, kb;
+            for (uint32_t i = 0u; i < n_sh; ++i) {
+                const uint64_t v = 0x1000000000000000ULL + uint64_t{i} * 1315423911ULL;
+                ka.push_back(v); kb.push_back(v);
+            }
+            for (uint32_t i = 0u; i < d_rem; ++i) ka.push_back(0xAAAA000000000001ULL + i);
+            for (uint32_t i = 0u; i < d_loc; ++i) kb.push_back(0xBBBB000000000001ULL + i);
+
+            TCHECK(::ocelot_stream_encoder_ingest_batch(enc, ka.data(), ka.size()) == OCELOT_OK);
+            TCHECK(::ocelot_stream_decoder_ingest_local_batch(dec, kb.data(), kb.size()) == OCELOT_OK);
+
+            std::vector<uint8_t> fbuf(plan.packet0_frame_bytes + 16u * plan.wire_cell_bytes + 128u);
+            uint32_t cursor = 0u;
+            ::ocelot_progress_t prog{OCELOT_PROGRESS_NEED_INPUT, 0u, 0u};
+            while (prog.kind != OCELOT_PROGRESS_VERIFIED) {
+                const uint32_t step = (cursor == 0u) ? OCELOT_STREAM_PACKET0_CELLS : 16u;
+                TCHECK(cursor + step <= cfg.max_cells); /* 0 peeling stall! */
+                size_t fl = 0u;
+                TCHECK(::ocelot_stream_encoder_emit_cells(enc, cursor, step, fbuf.data(), fbuf.size(), &fl) == OCELOT_OK);
+                TCHECK(::ocelot_stream_decoder_ingest_frame(dec, fbuf.data(), fl) == OCELOT_OK);
+                TCHECK(::ocelot_stream_decoder_poll(dec, UINT32_MAX, 0u, &prog) == OCELOT_OK);
+                cursor += step;
+            }
+            /* Tight cell ceiling: verifies 0 early-peeling stall on OCELOT_SCHED_AUTO */
+            TCHECK(cursor <= d_tot + 32u);
+            std::vector<uint64_t> out_r(d_rem), out_l(d_loc);
+            size_t rn = 0u, ln = 0u;
+            TCHECK(::ocelot_stream_decoder_extract_diff(dec, out_r.data(), d_rem, out_l.data(), d_loc, &rn, &ln) == OCELOT_OK);
+            TCHECK(rn == d_rem && ln == d_loc);
+        }
+    }
+
+    /* W6-2: Stateful post-peel PinSketch-32 residual closure:
+     *   Case A (d = 40 > 32): Packet 0's 16 PAIR3 cells peel >= 8 items (reducing residual 40 -> <= 32),
+     *                         allowing stateful PinSketch-32 to close in Packet 0 alone (16 cells) while
+     *                         identical 16 cells without PinSketch-32 remain NEED_INPUT!
+     *   Case B (d = 46 > 32): Packet 0 returns NEED_INPUT even with PinSketch-32, and 1-cell continuation
+     *                         peeling crosses <= 32 residual and closes strictly earlier than pure peeling! */
+    for (uint32_t case_id = 0u; case_id < 2u; ++case_id) {
+        const uint32_t kRem = (case_id == 0u) ? 22u : 25u;
+        const uint32_t kLoc = (case_id == 0u) ? 18u : 21u;
+        const uint32_t kTot = kRem + kLoc; /* d = 40 (Case A) and d = 46 (Case B) */
+
+        ::ocelot_stream_config_t cfg_ps{};
+        cfg_ps.key_bytes = 8u;
+        cfg_ps.schedule  = OCELOT_SCHED_AUTO;
+        cfg_ps.flags     = OCELOT_STREAM_FLAG_PINSKETCH_D32;
+        cfg_ps.max_keys  = 512u;
+        cfg_ps.max_cells = 192u;
+        cfg_ps.max_diff  = 96u;
+        for (uint32_t i = 0u; i < 16u; ++i) cfg_ps.session_id[i] = static_cast<uint8_t>(0x77u + case_id * 31u + i);
+
+        ::ocelot_stream_config_t cfg_nops = cfg_ps;
+        cfg_nops.flags = 0u; /* Identical coded cells without PinSketch-32 */
+
+        ::ocelot_stream_plan_t plan_ps{}, plan_nops{};
+        TCHECK(::ocelot_stream_plan(&cfg_ps, 1u, &plan_ps) == OCELOT_OK);
+        TCHECK(::ocelot_stream_plan(&cfg_nops, 1u, &plan_nops) == OCELOT_OK);
+
+        std::vector<uint8_t> ea1(plan_ps.encoder_workspace_bytes + 64u), da1(plan_ps.decoder_workspace_bytes + 64u);
+        std::vector<uint8_t> ea2(plan_nops.encoder_workspace_bytes + 64u), da2(plan_nops.decoder_workspace_bytes + 64u);
+        void* ep1 = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ea1.data()) + 63u) & ~uintptr_t{63});
+        void* dp1 = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(da1.data()) + 63u) & ~uintptr_t{63});
+        void* ep2 = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(ea2.data()) + 63u) & ~uintptr_t{63});
+        void* dp2 = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(da2.data()) + 63u) & ~uintptr_t{63});
+
+        ::ocelot_stream_encoder_t *enc1 = nullptr, *enc2 = nullptr;
+        ::ocelot_stream_decoder_t *dec1 = nullptr, *dec2 = nullptr;
+        TCHECK(::ocelot_stream_encoder_init(&cfg_ps, ep1, plan_ps.encoder_workspace_bytes, nullptr, &enc1) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_init(&cfg_ps, dp1, plan_ps.decoder_workspace_bytes, nullptr, &dec1) == OCELOT_OK);
+        TCHECK(::ocelot_stream_encoder_init(&cfg_nops, ep2, plan_nops.encoder_workspace_bytes, nullptr, &enc2) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_init(&cfg_nops, dp2, plan_nops.decoder_workspace_bytes, nullptr, &dec2) == OCELOT_OK);
+
+        std::vector<uint64_t> ka, kb;
+        for (uint32_t i = 0u; i < 200u; ++i) {
+            const uint64_t v = 0x2000000000000000ULL + uint64_t{i} * 0x9E3779B185EBCA87ULL;
+            ka.push_back(v); kb.push_back(v);
+        }
+        for (uint32_t i = 0u; i < kRem; ++i) ka.push_back(0xCCCC000000000101ULL + uint64_t{i} * 17ULL);
+        for (uint32_t i = 0u; i < kLoc; ++i) kb.push_back(0xDDDD000000000201ULL + uint64_t{i} * 19ULL);
+
+        TCHECK(::ocelot_stream_encoder_ingest_batch(enc1, ka.data(), ka.size()) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_ingest_local_batch(dec1, kb.data(), kb.size()) == OCELOT_OK);
+        TCHECK(::ocelot_stream_encoder_ingest_batch(enc2, ka.data(), ka.size()) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_ingest_local_batch(dec2, kb.data(), kb.size()) == OCELOT_OK);
+
+        std::vector<uint8_t> fbuf(2048u);
+        size_t fl1 = 0u, fl2 = 0u;
+        TCHECK(::ocelot_stream_encoder_emit_cells(enc1, 0u, 16u, fbuf.data(), fbuf.size(), &fl1) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_ingest_frame(dec1, fbuf.data(), fl1) == OCELOT_OK);
+        ::ocelot_progress_t prog1{}, prog2{};
+        TCHECK(::ocelot_stream_decoder_poll(dec1, UINT32_MAX, 0u, &prog1) == OCELOT_OK);
+
+        TCHECK(::ocelot_stream_encoder_emit_cells(enc2, 0u, 16u, fbuf.data(), fbuf.size(), &fl2) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_ingest_frame(dec2, fbuf.data(), fl2) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_poll(dec2, UINT32_MAX, 0u, &prog2) == OCELOT_OK);
+
+        /* Without PinSketch-32, 16 coded cells alone CANNOT solve d = 40 or d = 46! */
+        TCHECK(prog2.kind == OCELOT_PROGRESS_NEED_INPUT);
+
+        uint32_t cells_ps = 16u, cells_nops = 16u;
+        while (prog1.kind != OCELOT_PROGRESS_VERIFIED) {
+            TCHECK(cells_ps + 1u <= cfg_ps.max_cells);
+            TCHECK(::ocelot_stream_encoder_emit_cells(enc1, cells_ps, 1u, fbuf.data(), fbuf.size(), &fl1) == OCELOT_OK);
+            TCHECK(::ocelot_stream_decoder_ingest_frame(dec1, fbuf.data(), fl1) == OCELOT_OK);
+            TCHECK(::ocelot_stream_decoder_poll(dec1, UINT32_MAX, 1u, &prog1) == OCELOT_OK);
+            cells_ps += 1u;
+        }
+        while (prog2.kind != OCELOT_PROGRESS_VERIFIED) {
+            TCHECK(cells_nops + 1u <= cfg_nops.max_cells);
+            TCHECK(::ocelot_stream_encoder_emit_cells(enc2, cells_nops, 1u, fbuf.data(), fbuf.size(), &fl2) == OCELOT_OK);
+            TCHECK(::ocelot_stream_decoder_ingest_frame(dec2, fbuf.data(), fl2) == OCELOT_OK);
+            TCHECK(::ocelot_stream_decoder_poll(dec2, UINT32_MAX, 0u, &prog2) == OCELOT_OK);
+            cells_nops += 1u;
+        }
+        /* Stateful post-peel PinSketch-32 closes in strictly fewer cells in BOTH d=40 and d=46! */
+        TCHECK(cells_ps < kTot && cells_ps < cells_nops);
+
+        std::vector<uint64_t> out_r1(kRem), out_l1(kLoc), out_r2(kRem), out_l2(kLoc);
+        size_t rn1 = 0u, ln1 = 0u, rn2 = 0u, ln2 = 0u;
+        TCHECK(::ocelot_stream_decoder_extract_diff(dec1, out_r1.data(), kRem, out_l1.data(), kLoc, &rn1, &ln1) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_extract_diff(dec2, out_r2.data(), kRem, out_l2.data(), kLoc, &rn2, &ln2) == OCELOT_OK);
+        TCHECK(rn1 == kRem && ln1 == kLoc && rn1 + ln1 == kTot);
+        TCHECK(out_r1 == out_r2 && out_l1 == out_l2);
+    }
+
     return 0;
 }

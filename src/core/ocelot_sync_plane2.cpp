@@ -117,6 +117,28 @@ bool sync_p2_prepare_groups(SyncDecoder& dec, bool allow_underdetermined) noexce
         slots_lo16[dst]    = static_cast<uint16_t>(s30 & 0xFFFFu);
     }
 
+    /*
+     * Plane-2 Row Schedule & Group-127 Root Synthesis Transition (b_rx = 2174 -> 2175):
+     *
+     *   parse_p2_r: [0 .. 10]                [11 .. 2058]             [2059 .. 2185]        [2186 (b_rx = 2175)]
+     *               11 dense GF(256) rows    b_rx = 1..2048           b_rx = 2049..2174     b_rx = 2175 (127th local root)
+     *               (0x11B completion h_rx)  Global Haar rows (gb)    Local roots g=0..125  Local root g=126 arrives!
+     *                                                                                               |
+     *               +-------------------------------------------------------------------------------+
+     *               v
+     *     Algebraic Conservation Identity:
+     *       (Global Tree-1 Root [b=1]) == XOR_{g=0..127} (Group-g Local Root)
+     *       ==> Group-127's local root is synthesized for free:
+     *             grp127_root_rhs = row(b=1) ^ XOR_{g=0..126} row(b=2049+g)
+     *       ==> `synth_grp127` flips 0 -> 1 (`loc_rcnt[127]` gains +1 local row), while
+     *           `g_rows_active` DECREMENTS BY 1 (`total_gb` -> `total_gb - 1`, i.e., 2048 -> 2047)
+     *           to drop redundant global row b=1 from Stage-2B!
+     *
+     *     Total independent binary budget `g_rows_active + sum_g loc_rcnt[g]` remains strictly
+     *     monotonic (2174 -> 2175). MAINTAINER WARNING: NEVER compute an unguarded unsigned
+     *     `uint32_t` delta `new_g_rows_active - old_g_rows_active` across `b_rx = 2174 -> 2175`
+     *     (2047u - 2048u underflows `uint32_t` to `UINT32_MAX`)!
+     */
     p2.synth_grp127 = (b_rx >= 2175u) ? 1u : 0u;
     uint32_t loc_rcnt[kSyncP2Groups] = {0};
     if (p2.synth_grp127 != 0u) {

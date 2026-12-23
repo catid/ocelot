@@ -828,6 +828,144 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
         CHECK(got_rem == rem_only && got_loc == loc_only);
     }
 
-    std::puts("PASS: test_sync_grouped (b=0..100640 bijection, 3x3x2 + d=4096 modes, SA-P0-03 nullity capacity & locator-collision guard)");
+    /* 4. Exact b_rx = 2174 -> 2175 (p2_r = 2185 -> 2186) 96B-MTU Plane-2 frame-stepping regression
+     *    in BOTH borrowed sorted-view (s=0) and stateless mod-4 (s=1) modes at d = 2,200 (32B keys, 2-3 P2 rows/frame) */
+    for (uint32_t mode = 0u; mode < 2u; ++mode) {
+        constexpr size_t kShared = 512u;
+        constexpr size_t kRemOnly = 1120u;
+        constexpr size_t kLocOnly = 1080u;
+        constexpr size_t kDiff = kRemOnly + kLocOnly; /* d = 2,200 crosses b_rx = 2174 -> 2175! */
+
+        auto sort32_lex = [](std::vector<uint8_t>& v) {
+            const size_t n = v.size() / 32u;
+            std::vector<size_t> ord(n);
+            for (size_t i = 0u; i < n; ++i) ord[i] = i;
+            std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+                return std::memcmp(v.data() + a * 32u, v.data() + b * 32u, 32u) < 0;
+            });
+            std::vector<uint8_t> tmp(v.size());
+            for (size_t i = 0u; i < n; ++i) std::memcpy(tmp.data() + i * 32u, v.data() + ord[i] * 32u, 32u);
+            v.swap(tmp);
+        };
+
+        auto fill_key32 = [](uint8_t* dst, uint64_t tag, uint64_t idx) {
+            uint64_t s = (tag << 48u) ^ (idx * 0x9E3779B97F4A7C15ULL + 0xD1B54A32D192ED03ULL);
+            for (int w = 0; w < 4; ++w) {
+                s += 0x9E3779B97F4A7C15ULL;
+                uint64_t z = s;
+                z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+                z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+                z ^= (z >> 31u);
+                std::memcpy(dst + w * 8, &z, 8u);
+            }
+        };
+
+        std::vector<uint8_t> shared_keys(kShared * 32u), rem_only(kRemOnly * 32u), loc_only(kLocOnly * 32u);
+        for (size_t i = 0u; i < kShared; ++i) fill_key32(shared_keys.data() + i * 32u, 1ULL, i);
+        for (size_t i = 0u; i < kRemOnly; ++i) fill_key32(rem_only.data() + i * 32u, 2ULL, i);
+        for (size_t i = 0u; i < kLocOnly; ++i) fill_key32(loc_only.data() + i * 32u, 3ULL, i);
+        sort32_lex(rem_only);
+        sort32_lex(loc_only);
+
+        std::vector<uint8_t> set_a = shared_keys;
+        set_a.insert(set_a.end(), rem_only.begin(), rem_only.end());
+        std::vector<uint8_t> set_b = shared_keys;
+        set_b.insert(set_b.end(), loc_only.begin(), loc_only.end());
+        sort32_lex(set_a);
+        sort32_lex(set_b);
+
+        ocelot_sync_config_t enc_cfg{};
+        enc_cfg.key_bytes   = 32u;
+        enc_cfg.orientation = (mode == 0u) ? OCELOT_ORIENT_MEMBER_INDEX : OCELOT_ORIENT_MOD4;
+        enc_cfg.storage     = OCELOT_STORAGE_NONE;
+        enc_cfg.flags       = OCELOT_SYNC_FLAG_PUBLIC_SESSION;
+        enc_cfg.mtu_bytes   = 96u; /* Minimum 96B MTU -> 2..3 Plane-2 rows per frame across 2174 -> 2175 */
+        enc_cfg.max_diff    = 4096u;
+        for (uint32_t i = 0u; i < 16u; ++i) enc_cfg.session_id[i] = static_cast<uint8_t>(0xA0u + mode * 17u + i);
+
+        ocelot_sync_config_t dec_cfg = enc_cfg;
+        dec_cfg.storage = (mode == 0u) ? OCELOT_STORAGE_SORTED_VIEW : OCELOT_STORAGE_NONE;
+
+        ocelot_sync_plan_t ep{}, dp{};
+        CHECK(ocelot_sync_plan(&enc_cfg, 1u, &ep) == OCELOT_OK);
+        CHECK(ocelot_sync_plan(&dec_cfg, 1u, &dp) == OCELOT_OK);
+        AlignedBuf ea(ep.encoder_workspace_bytes), da(dp.decoder_workspace_bytes);
+        ocelot_sync_encoder_t* enc = nullptr;
+        ocelot_sync_decoder_t* dec = nullptr;
+        CHECK(ocelot_sync_encoder_init(&enc_cfg, ea.ptr, ep.encoder_workspace_bytes, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_sync_decoder_init(&dec_cfg, da.ptr, dp.decoder_workspace_bytes, nullptr, &dec) == OCELOT_OK);
+        CHECK(ocelot_sync_encoder_ingest_batch(enc, set_a.data(), set_a.size() / 32u) == OCELOT_OK);
+        if (mode == 0u) {
+            CHECK(ocelot_sync_decoder_set_sorted_local(dec, set_b.data(), set_b.size() / 32u) == OCELOT_OK);
+        } else {
+            CHECK(ocelot_sync_decoder_ingest_local_batch(dec, set_b.data(), set_b.size() / 32u) == OCELOT_OK);
+        }
+
+        uint8_t fbuf[96];
+        ocelot_status_t st = OCELOT_NEED_MORE;
+        bool checked_2174_to_2175_transition = false;
+        uint32_t prev_min_useful = 0u;
+
+        while (st == OCELOT_NEED_MORE) {
+            size_t fl = 0u;
+            CHECK(ocelot_sync_encoder_emit_frame(enc, fbuf, sizeof(fbuf), &fl) == OCELOT_OK);
+            CHECK(fl <= 96u);
+            CHECK(ocelot_sync_decoder_ingest_frame(dec, fbuf, fl) == OCELOT_OK);
+
+            /* The moment parse_p2_r reaches >= 2186 (b_rx >= 2175) with Plane-1 locators cached,
+             * directly verify exact Stage-2A transition invariants at p2_r = 2185 (b_rx = 2174)
+             * and p2_r = 2186 (b_rx = 2175) before continuing live polling! */
+            if (!checked_2174_to_2175_transition &&
+                dec->impl.have_cached_locs != 0u &&
+                dec->impl.parse_p2_r >= 2186u) {
+                const uint32_t saved_r = dec->impl.parse_p2_r;
+                sync_bind_plane2_overlay(dec->impl);
+                dec->impl.active_overlay = 2u;
+                dec->impl.p1.out_count   = dec->impl.cached_loc_count;
+
+                dec->impl.parse_p2_r = 2185u; /* b_rx = 2174 */
+                (void)sync_p2_prepare_groups(dec->impl, true);
+                const uint8_t  synth_2174 = dec->impl.p2.synth_grp127;
+                const uint32_t gact_2174  = dec->impl.p2.g_rows_active;
+                const uint32_t ltot_2174  = dec->impl.p2.grp_loc_roff[kSyncP2Groups];
+                const uint32_t def_2174   = dec->impl.p2.rank_deficit;
+                for (uint32_t i = 0u; i < dec->impl.p2.d_items; ++i) dec->impl.locators[i] &= kSyncGf48Mask;
+
+                dec->impl.parse_p2_r = 2186u; /* b_rx = 2175 */
+                (void)sync_p2_prepare_groups(dec->impl, true);
+                const uint8_t  synth_2175 = dec->impl.p2.synth_grp127;
+                const uint32_t gact_2175  = dec->impl.p2.g_rows_active;
+                const uint32_t ltot_2175  = dec->impl.p2.grp_loc_roff[kSyncP2Groups];
+                const uint32_t def_2175   = dec->impl.p2.rank_deficit;
+                for (uint32_t i = 0u; i < dec->impl.p2.d_items; ++i) dec->impl.locators[i] &= kSyncGf48Mask;
+
+                CHECK(synth_2174 == 0u && gact_2174 == 2048u && ltot_2174 == 126u);
+                CHECK(synth_2175 == 1u && gact_2175 == 2047u && ltot_2175 == 128u);
+                CHECK(gact_2175 + ltot_2175 == gact_2174 + ltot_2174 + 1u); /* 2175 vs 2174 monotonic! */
+                CHECK(def_2175 <= def_2174); /* 0 unsigned underflow across g_rows_active 2048 -> 2047! */
+
+                dec->impl.parse_p2_r = saved_r;
+                checked_2174_to_2175_transition = true;
+            }
+
+            st = poll_sync_once(dec);
+            if (dec->impl.have_cached_locs != 0u && st == OCELOT_NEED_MORE) {
+                /* Verify min_useful_p2_r never underflows to huge UINT32 values */
+                CHECK(dec->impl.min_useful_p2_r < 100000u);
+                CHECK(dec->impl.min_useful_p2_r >= prev_min_useful);
+                prev_min_useful = dec->impl.min_useful_p2_r;
+            }
+        }
+        CHECK(st == OCELOT_OK);
+        CHECK(checked_2174_to_2175_transition);
+
+        std::vector<uint8_t> got_rem(kRemOnly * 32u, 0u), got_loc(kLocOnly * 32u, 0u);
+        size_t rn = 0u, ln = 0u;
+        CHECK(ocelot_sync_decoder_extract_diff(dec, got_rem.data(), kRemOnly, got_loc.data(), kLocOnly, &rn, &ln) == OCELOT_OK);
+        CHECK(rn == kRemOnly && ln == kLocOnly && rn + ln == kDiff);
+        CHECK(got_rem == rem_only && got_loc == loc_only);
+    }
+
+    std::puts("PASS: test_sync_grouped (b=0..100640 bijection, 3x3x2 + d=4096 modes, b_rx=2174->2175 96B-MTU s=0/s=1 transition, SA-P0-03 guard)");
     return 0;
 }
