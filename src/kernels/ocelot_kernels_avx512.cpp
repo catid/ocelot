@@ -464,6 +464,7 @@ OCELOT_NOINLINE void prf_aesni(
         return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
     };
 
+    const bool want_item = (out_prng_lo != nullptr || out_prng_hi != nullptr || out_tag32_odd != nullptr);
     size_t i = 0;
     for (; i + 4u <= count; i += 4u) {
         const uint8_t* p0 = ptr + (i + 0u) * kb;
@@ -471,29 +472,31 @@ OCELOT_NOINLINE void prf_aesni(
         const uint8_t* p2 = ptr + (i + 2u) * kb;
         const uint8_t* p3 = ptr + (i + 3u) * kb;
         const __m128i m0 = load1(p0), m1 = load1(p1), m2 = load1(p2), m3 = load1(p3);
-        __m128i h0, h1, h2, h3;
-        aes128_mmo_4x_xmm(ctx->aes_rk1, m0, m1, m2, m3, h0, h1, h2, h3);
-        if (kb == 32u) {
-            const __m128i t0 = h0, t1 = h1, t2 = h2, t3 = h3;
-            aes128_mmo_4x_xmm(ctx->aes_rk2,
-                              _mm_xor_si128(t0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + 16))),
-                              _mm_xor_si128(t1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + 16))),
-                              _mm_xor_si128(t2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + 16))),
-                              _mm_xor_si128(t3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + 16))),
-                              h0, h1, h2, h3);
-            h0 = _mm_xor_si128(h0, t0);
-            h1 = _mm_xor_si128(h1, t1);
-            h2 = _mm_xor_si128(h2, t2);
-            h3 = _mm_xor_si128(h3, t3);
-        }
-        const __m128i hs[4] = {h0, h1, h2, h3};
         const uint8_t* ps[4] = {p0, p1, p2, p3};
-        for (size_t k = 0; k < 4u; ++k) {
-            const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hs[k]));
-            const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hs[k], 8)));
-            if (out_prng_lo) out_prng_lo[i + k] = h_lo;
-            if (out_prng_hi) out_prng_hi[i + k] = h_hi | 1ULL;
-            if (out_tag32_odd) out_tag32_odd[i + k] = static_cast<uint32_t>(h_hi >> 32) | 1u;
+        if (want_item) {
+            __m128i h0, h1, h2, h3;
+            aes128_mmo_4x_xmm(ctx->aes_rk1, m0, m1, m2, m3, h0, h1, h2, h3);
+            if (kb == 32u) {
+                const __m128i t0 = h0, t1 = h1, t2 = h2, t3 = h3;
+                aes128_mmo_4x_xmm(ctx->aes_rk2,
+                                  _mm_xor_si128(t0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + 16))),
+                                  _mm_xor_si128(t1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + 16))),
+                                  _mm_xor_si128(t2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + 16))),
+                                  _mm_xor_si128(t3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + 16))),
+                                  h0, h1, h2, h3);
+                h0 = _mm_xor_si128(h0, t0);
+                h1 = _mm_xor_si128(h1, t1);
+                h2 = _mm_xor_si128(h2, t2);
+                h3 = _mm_xor_si128(h3, t3);
+            }
+            const __m128i hs[4] = {h0, h1, h2, h3};
+            for (size_t k = 0; k < 4u; ++k) {
+                const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hs[k]));
+                const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hs[k], 8)));
+                if (out_prng_lo) out_prng_lo[i + k] = h_lo;
+                if (out_prng_hi) out_prng_hi[i + k] = h_hi | 1ULL;
+                if (out_tag32_odd) out_tag32_odd[i + k] = static_cast<uint32_t>(h_hi >> 32) | 1u;
+            }
         }
         if (out_whitened_x0) {
             if (kb == 4u) for (size_t k = 0; k < 4u; ++k) out_whitened_x0[i + k] = static_cast<uint64_t>(load_le32(ps[k]));
@@ -551,16 +554,18 @@ OCELOT_NOINLINE void prf_aesni(
     for (; i < count; ++i) {
         const uint8_t* p = ptr + i * kb;
         const __m128i m0 = load1(p);
-        __m128i hb = aes128_mmo_1x(ctx->aes_rk1, m0);
-        if (kb == 32u) {
-            const __m128i t0 = hb;
-            hb = _mm_xor_si128(aes128_mmo_1x(ctx->aes_rk2, _mm_xor_si128(t0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)))), t0);
+        if (want_item) {
+            __m128i hb = aes128_mmo_1x(ctx->aes_rk1, m0);
+            if (kb == 32u) {
+                const __m128i t0 = hb;
+                hb = _mm_xor_si128(aes128_mmo_1x(ctx->aes_rk2, _mm_xor_si128(t0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)))), t0);
+            }
+            const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hb));
+            const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hb, 8)));
+            if (out_prng_lo) out_prng_lo[i] = h_lo;
+            if (out_prng_hi) out_prng_hi[i] = h_hi | 1ULL;
+            if (out_tag32_odd) out_tag32_odd[i] = static_cast<uint32_t>(h_hi >> 32) | 1u;
         }
-        const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hb));
-        const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hb, 8)));
-        if (out_prng_lo) out_prng_lo[i] = h_lo;
-        if (out_prng_hi) out_prng_hi[i] = h_hi | 1ULL;
-        if (out_tag32_odd) out_tag32_odd[i] = static_cast<uint32_t>(h_hi >> 32) | 1u;
         if (out_whitened_x0) {
             if (kb == 4u) out_whitened_x0[i] = static_cast<uint64_t>(load_le32(p));
             else if (kb == 8u) out_whitened_x0[i] = load_le64(p);

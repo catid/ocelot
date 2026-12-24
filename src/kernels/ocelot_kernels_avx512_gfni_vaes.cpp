@@ -547,6 +547,7 @@ OCELOT_NOINLINE void prf_aes_le16(
     uint32_t* out_tag32_odd, uint64_t* out_whitened_x0,
     uint64_t* io_vtc_lo, uint64_t* io_vtc_hi, int32_t vtc_sign) noexcept {
     const uint32_t kb = ctx->key_bytes;
+    const bool want_item = (out_prng_lo != nullptr || out_prng_hi != nullptr || out_tag32_odd != nullptr);
     const bool want_vtc = (io_vtc_lo != nullptr && io_vtc_hi != nullptr);
     uint64_t vtc_lo = want_vtc ? *io_vtc_lo : 0ULL;
     uint64_t vtc_hi = want_vtc ? *io_vtc_hi : 0ULL;
@@ -558,16 +559,17 @@ OCELOT_NOINLINE void prf_aes_le16(
         const __m512i m2 = load_4_m0_blocks(ptr + (i + 8u) * kb, kb);
         const __m512i m3 = load_4_m0_blocks(ptr + (i + 12u) * kb, kb);
 
-        __m512i h0, h1, h2, h3;
-        aes128_mmo_16x(ctx->aes_rk1, m0, m1, m2, m3, h0, h1, h2, h3);
+        if (want_item) {
+            __m512i h0, h1, h2, h3, hlo0, hhi0, hlo1, hhi1;
+            aes128_mmo_16x(ctx->aes_rk1, m0, m1, m2, m3, h0, h1, h2, h3);
+            deinterleave_8x128_to_lohi(h0, h1, hlo0, hhi0);
+            deinterleave_8x128_to_lohi(h2, h3, hlo1, hhi1);
+            emit_8_prf_outputs(i,      0xFFu, hlo0, hhi0, _mm512_setzero_si512(), out_prng_lo, out_prng_hi, out_tag32_odd, nullptr);
+            emit_8_prf_outputs(i + 8u, 0xFFu, hlo1, hhi1, _mm512_setzero_si512(), out_prng_lo, out_prng_hi, out_tag32_odd, nullptr);
+        }
 
-        __m512i hlo0, hhi0, hlo1, hhi1;
-        deinterleave_8x128_to_lohi(h0, h1, hlo0, hhi0);
-        deinterleave_8x128_to_lohi(h2, h3, hlo1, hhi1);
-
-        __m512i wx0 = _mm512_setzero_si512(), wx1 = _mm512_setzero_si512();
         if (out_whitened_x0) {
-            __m512i k0_lo, k0_hi, k1_lo, k1_hi;
+            __m512i k0_lo, k0_hi, k1_lo, k1_hi, wx0, wx1;
             deinterleave_8x128_to_lohi(m0, m1, k0_lo, k0_hi);
             deinterleave_8x128_to_lohi(m2, m3, k1_lo, k1_hi);
             if (kb == 16u) {
@@ -591,10 +593,9 @@ OCELOT_NOINLINE void prf_aes_le16(
                 wx0 = k0_lo;
                 wx1 = k1_lo;
             }
+            _mm512_storeu_si512(out_whitened_x0 + i,      wx0);
+            _mm512_storeu_si512(out_whitened_x0 + i + 8u, wx1);
         }
-
-        emit_8_prf_outputs(i,      0xFFu, hlo0, hhi0, wx0, out_prng_lo, out_prng_hi, out_tag32_odd, out_whitened_x0);
-        emit_8_prf_outputs(i + 8u, 0xFFu, hlo1, hhi1, wx1, out_prng_lo, out_prng_hi, out_tag32_odd, out_whitened_x0);
 
         if (want_vtc) {
             __m512i v0, v1, v2, v3;
@@ -621,12 +622,14 @@ OCELOT_NOINLINE void prf_aes_le16(
         } else {
             m0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
         }
-        const __m128i hblk = aes128_mmo_1x(ctx->aes_rk1, m0);
-        const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hblk));
-        const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hblk, 8)));
-        if (out_prng_lo) out_prng_lo[i] = h_lo;
-        if (out_prng_hi) out_prng_hi[i] = h_hi | 1ULL;
-        if (out_tag32_odd) out_tag32_odd[i] = static_cast<uint32_t>(h_hi >> 32) | 1u;
+        if (want_item) {
+            const __m128i hblk = aes128_mmo_1x(ctx->aes_rk1, m0);
+            const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hblk));
+            const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hblk, 8)));
+            if (out_prng_lo) out_prng_lo[i] = h_lo;
+            if (out_prng_hi) out_prng_hi[i] = h_hi | 1ULL;
+            if (out_tag32_odd) out_tag32_odd[i] = static_cast<uint32_t>(h_hi >> 32) | 1u;
+        }
         if (out_whitened_x0) {
             if (kb == 16u) {
                 const __m128i bw = _mm_set_epi64x(static_cast<long long>(kFeistelPadConst),
@@ -743,19 +746,22 @@ OCELOT_NOINLINE void prf_aes_32(
         i += blk;
     }
 
+    const bool want_item = (out_prng_lo != nullptr || out_prng_hi != nullptr || out_tag32_odd != nullptr);
     const __m128i cxor128 = _mm_set_epi64x(
         static_cast<long long>(kVtcChainXorHi), static_cast<long long>(kVtcChainXorLo));
     for (; i < count; ++i) {
         const uint8_t* p = ptr + i * 32u;
         const __m128i m0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
         const __m128i m1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
-        const __m128i t0 = aes128_mmo_1x(ctx->aes_rk1, m0);
-        const __m128i hb = _mm_xor_si128(aes128_mmo_1x(ctx->aes_rk2, _mm_xor_si128(t0, m1)), t0);
-        const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hb));
-        const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hb, 8)));
-        if (out_prng_lo) out_prng_lo[i] = h_lo;
-        if (out_prng_hi) out_prng_hi[i] = h_hi | 1ULL;
-        if (out_tag32_odd) out_tag32_odd[i] = static_cast<uint32_t>(h_hi >> 32) | 1u;
+        if (want_item) {
+            const __m128i t0 = aes128_mmo_1x(ctx->aes_rk1, m0);
+            const __m128i hb = _mm_xor_si128(aes128_mmo_1x(ctx->aes_rk2, _mm_xor_si128(t0, m1)), t0);
+            const uint64_t h_lo = static_cast<uint64_t>(_mm_cvtsi128_si64(hb));
+            const uint64_t h_hi = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_srli_si128(hb, 8)));
+            if (out_prng_lo) out_prng_lo[i] = h_lo;
+            if (out_prng_hi) out_prng_hi[i] = h_hi | 1ULL;
+            if (out_tag32_odd) out_tag32_odd[i] = static_cast<uint32_t>(h_hi >> 32) | 1u;
+        }
         if (out_whitened_x0) {
             const __m128i w0 = aes128_mmo_1x(ctx->aes_rk_vtc, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 8)));
             const __m128i p1 = _mm_set_epi64x(static_cast<long long>(kFeistelPadConst),

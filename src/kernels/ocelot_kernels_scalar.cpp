@@ -309,9 +309,12 @@ OCELOT_NOINLINE void scalar_prf_eval_batch(
         uint64_t v_lo = 0, v_hi = 0;
         uint64_t wx0 = 0;
 
+        const bool want_item = (out_prng_lo != nullptr || out_prng_hi != nullptr || out_tag32_odd != nullptr);
         if (ctx->prf_mode == 0u) {
             /* Mode 0: Universal SipHash-2-4-128 */
-            siphash24_128(ctx->sip_item_k0, ctx->sip_item_k1, ptr, kb, h_lo, h_hi);
+            if (want_item) {
+                siphash24_128(ctx->sip_item_k0, ctx->sip_item_k1, ptr, kb, h_lo, h_hi);
+            }
             if (want_vtc) {
                 siphash24_128(ctx->sip_vtc_k0, ctx->sip_vtc_k1, ptr, kb, v_lo, v_hi);
             }
@@ -338,10 +341,12 @@ OCELOT_NOINLINE void scalar_prf_eval_batch(
             }
 
             if (kb <= 16u) {
-                uint8_t h_blk[16];
-                aes128_mmo_block(ctx->aes_rk1, m0, h_blk);
-                h_lo = load_le64(h_blk + 0);
-                h_hi = load_le64(h_blk + 8);
+                if (want_item) {
+                    uint8_t h_blk[16];
+                    aes128_mmo_block(ctx->aes_rk1, m0, h_blk);
+                    h_lo = load_le64(h_blk + 0);
+                    h_hi = load_le64(h_blk + 8);
+                }
                 if (want_vtc) {
                     uint8_t v_blk[16];
                     aes128_mmo_block(ctx->aes_rk_vtc, m0, v_blk);
@@ -357,13 +362,15 @@ OCELOT_NOINLINE void scalar_prf_eval_batch(
                 }
             } else {
                 /* kb == 32u: Sequential 2-block chained MMO (feed-forward m1 only [C5]) */
-                uint8_t t0[16], in1[16], h_blk[16];
-                aes128_mmo_block(ctx->aes_rk1, m0, t0);
-                for (unsigned b = 0; b < 16; ++b) in1[b] = t0[b] ^ ptr[16 + b];
-                aes128_mmo_block(ctx->aes_rk2, in1, h_blk);
-                for (unsigned b = 0; b < 16; ++b) h_blk[b] ^= t0[b];
-                h_lo = load_le64(h_blk + 0);
-                h_hi = load_le64(h_blk + 8);
+                if (want_item) {
+                    uint8_t t0[16], in1[16], h_blk[16];
+                    aes128_mmo_block(ctx->aes_rk1, m0, t0);
+                    for (unsigned b = 0; b < 16; ++b) in1[b] = t0[b] ^ ptr[16 + b];
+                    aes128_mmo_block(ctx->aes_rk2, in1, h_blk);
+                    for (unsigned b = 0; b < 16; ++b) h_blk[b] ^= t0[b];
+                    h_lo = load_le64(h_blk + 0);
+                    h_hi = load_le64(h_blk + 8);
+                }
 
                 if (want_vtc) {
                     uint8_t v0[16], vin1[16], v_blk[16], cxor[16];

@@ -421,21 +421,23 @@ OCELOT_NOINLINE void wasm_simd128_prf_eval_batch(
                      : (kb == 8u) ? wasm_v128_load64_zero(p)
                                   : wasm_v128_load(p);
             }
-            aes128_mmo_x8_wasm(ctx->aes_rk1, m, hb);
-            if (kb == 32u) {
-                v128_t m2[8], u[8];
-                for (unsigned j = 0u; j < 8u; ++j) {
-                    m2[j] = wasm_v128_xor(hb[j], wasm_v128_load(ptr + (i + j) * 32u + 16u));
+            if (out_prng_lo || out_prng_hi || out_tag32_odd) {
+                aes128_mmo_x8_wasm(ctx->aes_rk1, m, hb);
+                if (kb == 32u) {
+                    v128_t m2[8], u[8];
+                    for (unsigned j = 0u; j < 8u; ++j) {
+                        m2[j] = wasm_v128_xor(hb[j], wasm_v128_load(ptr + (i + j) * 32u + 16u));
+                    }
+                    aes128_mmo_x8_wasm(ctx->aes_rk2, m2, u);
+                    for (unsigned j = 0u; j < 8u; ++j) hb[j] = wasm_v128_xor(u[j], hb[j]);
                 }
-                aes128_mmo_x8_wasm(ctx->aes_rk2, m2, u);
-                for (unsigned j = 0u; j < 8u; ++j) hb[j] = wasm_v128_xor(u[j], hb[j]);
-            }
-            for (unsigned j = 0u; j < 8u; ++j) {
-                const uint64_t h_lo = wasm_u64x2_extract_lane(hb[j], 0);
-                const uint64_t h_hi = wasm_u64x2_extract_lane(hb[j], 1);
-                if (out_prng_lo)   out_prng_lo[i + j]   = h_lo;
-                if (out_prng_hi)   out_prng_hi[i + j]   = h_hi | 1ULL;
-                if (out_tag32_odd) out_tag32_odd[i + j] = static_cast<uint32_t>(h_hi >> 32) | 1u;
+                for (unsigned j = 0u; j < 8u; ++j) {
+                    const uint64_t h_lo = wasm_u64x2_extract_lane(hb[j], 0);
+                    const uint64_t h_hi = wasm_u64x2_extract_lane(hb[j], 1);
+                    if (out_prng_lo)   out_prng_lo[i + j]   = h_lo;
+                    if (out_prng_hi)   out_prng_hi[i + j]   = h_hi | 1ULL;
+                    if (out_tag32_odd) out_tag32_odd[i + j] = static_cast<uint32_t>(h_hi >> 32) | 1u;
+                }
             }
             if (out_whitened_x0) {
                 if (kb == 4u) {
@@ -482,25 +484,27 @@ OCELOT_NOINLINE void wasm_simd128_prf_eval_batch(
             const v128_t m1 = (kb == 4u) ? wasm_u64x2_make(static_cast<uint64_t>(load_le32(p1)), 0ULL)
                             : (kb == 8u) ? wasm_u64x2_make(load_le64(p1), 0ULL)
                                          : wasm_v128_load(p1);
-            v128_t hb0, hb1;
-            aes128_mmo_x2_wasm(ctx->aes_rk1, m0, m1, hb0, hb1);
-            if (kb == 32u) {
-                const v128_t t0 = hb0, t1 = hb1;
-                v128_t u0, u1;
-                aes128_mmo_x2_wasm(ctx->aes_rk2,
-                    wasm_v128_xor(t0, wasm_v128_load(p0 + 16)),
-                    wasm_v128_xor(t1, wasm_v128_load(p1 + 16)),
-                    u0, u1);
-                hb0 = wasm_v128_xor(u0, t0);
-                hb1 = wasm_v128_xor(u1, t1);
-            }
-            const uint64_t h0_lo = wasm_u64x2_extract_lane(hb0, 0), h0_hi = wasm_u64x2_extract_lane(hb0, 1);
-            const uint64_t h1_lo = wasm_u64x2_extract_lane(hb1, 0), h1_hi = wasm_u64x2_extract_lane(hb1, 1);
-            if (out_prng_lo) { out_prng_lo[i] = h0_lo; out_prng_lo[i + 1u] = h1_lo; }
-            if (out_prng_hi) { out_prng_hi[i] = h0_hi | 1ULL; out_prng_hi[i + 1u] = h1_hi | 1ULL; }
-            if (out_tag32_odd) {
-                out_tag32_odd[i]      = static_cast<uint32_t>(h0_hi >> 32) | 1u;
-                out_tag32_odd[i + 1u] = static_cast<uint32_t>(h1_hi >> 32) | 1u;
+            if (out_prng_lo || out_prng_hi || out_tag32_odd) {
+                v128_t hb0, hb1;
+                aes128_mmo_x2_wasm(ctx->aes_rk1, m0, m1, hb0, hb1);
+                if (kb == 32u) {
+                    const v128_t t0 = hb0, t1 = hb1;
+                    v128_t u0, u1;
+                    aes128_mmo_x2_wasm(ctx->aes_rk2,
+                        wasm_v128_xor(t0, wasm_v128_load(p0 + 16)),
+                        wasm_v128_xor(t1, wasm_v128_load(p1 + 16)),
+                        u0, u1);
+                    hb0 = wasm_v128_xor(u0, t0);
+                    hb1 = wasm_v128_xor(u1, t1);
+                }
+                const uint64_t h0_lo = wasm_u64x2_extract_lane(hb0, 0), h0_hi = wasm_u64x2_extract_lane(hb0, 1);
+                const uint64_t h1_lo = wasm_u64x2_extract_lane(hb1, 0), h1_hi = wasm_u64x2_extract_lane(hb1, 1);
+                if (out_prng_lo) { out_prng_lo[i] = h0_lo; out_prng_lo[i + 1u] = h1_lo; }
+                if (out_prng_hi) { out_prng_hi[i] = h0_hi | 1ULL; out_prng_hi[i + 1u] = h1_hi | 1ULL; }
+                if (out_tag32_odd) {
+                    out_tag32_odd[i]      = static_cast<uint32_t>(h0_hi >> 32) | 1u;
+                    out_tag32_odd[i + 1u] = static_cast<uint32_t>(h1_hi >> 32) | 1u;
+                }
             }
             if (out_whitened_x0) {
                 if (kb == 4u) {
@@ -546,16 +550,18 @@ OCELOT_NOINLINE void wasm_simd128_prf_eval_batch(
             const v128_t m0 = (kb == 4u) ? wasm_u64x2_make(static_cast<uint64_t>(load_le32(p)), 0ULL)
                             : (kb == 8u) ? wasm_u64x2_make(load_le64(p), 0ULL)
                                          : wasm_v128_load(p);
-            v128_t hb = aes128_mmo_wasm(ctx->aes_rk1, m0);
-            if (kb == 32u) {
-                const v128_t t0 = hb;
-                hb = wasm_v128_xor(aes128_mmo_wasm(ctx->aes_rk2, wasm_v128_xor(t0, wasm_v128_load(p + 16))), t0);
+            if (out_prng_lo || out_prng_hi || out_tag32_odd) {
+                v128_t hb = aes128_mmo_wasm(ctx->aes_rk1, m0);
+                if (kb == 32u) {
+                    const v128_t t0 = hb;
+                    hb = wasm_v128_xor(aes128_mmo_wasm(ctx->aes_rk2, wasm_v128_xor(t0, wasm_v128_load(p + 16))), t0);
+                }
+                const uint64_t h_lo = wasm_u64x2_extract_lane(hb, 0);
+                const uint64_t h_hi = wasm_u64x2_extract_lane(hb, 1);
+                if (out_prng_lo) out_prng_lo[i] = h_lo;
+                if (out_prng_hi) out_prng_hi[i] = h_hi | 1ULL;
+                if (out_tag32_odd) out_tag32_odd[i] = static_cast<uint32_t>(h_hi >> 32) | 1u;
             }
-            const uint64_t h_lo = wasm_u64x2_extract_lane(hb, 0);
-            const uint64_t h_hi = wasm_u64x2_extract_lane(hb, 1);
-            if (out_prng_lo) out_prng_lo[i] = h_lo;
-            if (out_prng_hi) out_prng_hi[i] = h_hi | 1ULL;
-            if (out_tag32_odd) out_tag32_odd[i] = static_cast<uint32_t>(h_hi >> 32) | 1u;
             if (out_whitened_x0) {
                 if (kb == 4u) out_whitened_x0[i] = static_cast<uint64_t>(load_le32(p));
                 else if (kb == 8u) out_whitened_x0[i] = load_le64(p);

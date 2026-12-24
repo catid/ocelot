@@ -12,13 +12,20 @@ This chapter derives the two structured-state engines introduced in `OCELOT_2.0`
 
 In a mutable key-value store where Primary $`A`$ and Replica $`B`$ map unique $`K`$-byte primary keys ($`K \in \{4, 8, 16, 32\}`$, $`L = \lceil K / 8 \rceil \in \{1, 2, 4\}`$) to variable-length payloads, a key $`k`$ mutated in place ($`v_A(k) \ne v_B(k)`$) contributes $`+1`$ on $`A`$ and $`-1`$ on $`B`$, yielding net count delta $`\Delta c = (+1) - (+1) = 0`$ and key-only XOR $`k \oplus k = 0`$. Key-only set sketches therefore erase in-place mutations!
 
-`ocelot_kv_*` solves in-place mutations in `0.5 RTT` without round-trip key probing by weighting each record's algebraic moments by a session-PRF nonzero value weight $`w(k, v) \in \mathbb{F}_{2^{64}}^\times`$ (`0x1B`: $`T^{64} + T^4 + T^3 + T + 1`$). Let $`k = (k_0, k_1, \dots, k_{L-1}) \in (\mathbb{F}_{2^{64}})^L`$ and define the session Horner scalar locator with $`\alpha \in \mathbb{F}_{2^{64}}^\times`$:
+`ocelot_kv_*` solves in-place mutations in `0.5 RTT` without round-trip key probing — and eliminates `8 B` per wire cell (`-8.7%` at `64 B` values down to `-22.2%` at `8 B` values) — by weighting each record's algebraic moments with an **invertible Horner polynomial value weight** $`w_k(\mathrm{meta}_{32}, v) \in \mathbb{F}_{2^{64}}`$ (`0x1B`: $`T^{64} + T^4 + T^3 + T + 1`$). Let $`k = (k_0, k_1, \dots, k_{L-1}) \in (\mathbb{F}_{2^{64}})^L`$ and define the session Horner scalar locator with $`\alpha \in \mathbb{F}_{2^{64}}^\times`$:
 
 ```math
 \tau(k) = \bigoplus_{\ell = 0}^{L - 1} k_\ell \cdot \alpha^\ell \in \mathbb{F}_{2^{64}}.
 ```
 
-Each coded cell visited by key $`k`$ (using a key-only skip-sampler stream $`\mathrm{PRF}_{\mathrm{loc}}(k)`$, so $`(k, v_A)`$ and $`(k, v_B)`$ hit the **exact same cell trajectory**) accumulates:
+Partition the canonical $`B_{\mathrm{slot}}`$-byte representation $`\mathrm{Repr}(v)`$ ($`B_{\mathrm{slot}} \in [0, 512]`$, default `64 B` in `VARLEN`, storing inline bytes $`0 \le \lvert v \rvert \le B_{\mathrm{slot}}`$ zero-padded to $`B_{\mathrm{slot}}`$ or a `128`-bit `OVERSIZE` digest when $`\lvert v \rvert \gt B_{\mathrm{slot}}`$) into $`M = \lceil B_{\mathrm{slot}} / 8 \rceil`$ little-endian limbs $`(v_0, v_1, \dots, v_{M-1}) \in (\mathbb{F}_{2^{64}})^M`$, and let $`\mu = \mathrm{meta}_{32}`$ in `VARLEN` ($`0`$ in `FIXED`). From a domain-separated key PRF pair $`(c_k, a_k) = \mathrm{PRF}_{\mathrm{poly}}(k)`$ with $`a_k \mathbin{\&} 1 = 1`$ ($`a_k \ne 0`$), define for $`B_{\mathrm{slot}} \gt 0`$ (with $`w_k = c_k \ne 0`$ when $`B_{\mathrm{slot}} = 0`$):
+
+```math
+P_{\mathrm{tail}}(\mu, v_1, \dots, v_{M-1};\, a_k) = \left(\bigoplus_{j = 1}^{M - 1} v_j \cdot a_k^j\right) \oplus \mu \cdot a_k^M, \qquad
+w_k(\mathrm{meta}_{32}, v) = c_k \oplus \bigl(v_0 \oplus P_{\mathrm{tail}}\bigr) \cdot a_k \in \mathbb{F}_{2^{64}}.
+```
+
+Because $`v_0`$ enters $`w_k`$ via the invertible affine map $`v_0 \mapsto c_k \oplus (v_0 \oplus P_{\mathrm{tail}}) a_k`$, **wire cells omit the leading `8 B` value limb $`v_0`$ completely**, transmitting only the $`B_{\mathrm{wire}} = \max(0,\, B_{\mathrm{slot}} - 8)`$-byte tail $`\mathrm{Tail}(v) = \mathrm{Repr}(v)[8 \mathrel{..} B_{\mathrm{slot}})`$ (`0 B` of value payload when $`B_{\mathrm{slot}} \le 8`$!). Each coded cell visited by key $`k`$ (using a key-only skip-sampler stream $`\mathrm{PRF}_{\mathrm{loc}}(k)`$, so $`(k, v_A)`$ and $`(k, v_B)`$ hit the **exact same cell trajectory**) accumulates:
 
 ```math
 \begin{aligned}
@@ -27,16 +34,20 @@ S_0 &= \bigoplus_i w_i, &
 S_1 &= \bigoplus_i w_i \tau(k_i), &
 S_2 &= \bigoplus_i w_i \tau(k_i)^2, \\
 K_\ell &= \bigoplus_i w_i k_{i,\ell} \quad (1 \le \ell \lt L), &
-V &= \bigoplus_i \mathrm{Repr}(v_i),
+V_{\mathrm{tail}} &= \bigoplus_i \mathrm{Tail}(v_i),
 \end{aligned}
 ```
 
-where $`s_i = +1`$ on $`A`$ and $`s_i = -1`$ on $`B`$, and $`\mathrm{Repr}(v)`$ encodes inline lengths $`0 \le \lvert v \rvert \le B_{\mathrm{slot}}`$ ($`B_{\mathrm{slot}} \in [0, 512]`$, default `64 B` in `VARLEN`) or a domain-separated `128`-bit digest marker when $`\lvert v \rvert \gt B_{\mathrm{slot}}`$ (`OVERSIZE`).
+where $`s_i = +1`$ on $`A`$ and $`s_i = -1`$ on $`B`$ (plus $`M_{32} = \bigoplus_i \mathrm{meta}_{32,i}`$ in `VARLEN`).
 
-### Exact Cancellation, Mutation Survival & 2-Key Collision Rejection
+### Exact Cancellation, $`O(1)`$ First-Limb Inversion & 2-Key Collision Rejection
 
-1. **Zero Churn on Unchanged Records:** Whenever $`v_A(k) = v_B(k)`$, $`w(k, v_A) = w(k, v_B)`$ and $`\mathrm{Repr}(v_A) = \mathrm{Repr}(v_B)`$, so every contribution of $`k`$ cancels to $`0`$ across $`(C, S_0, S_1, S_2, K_\ell, V)`$ (`kv_vtc_commit_exact_or_collision`).
-2. **In-Place `MUTATE` Survival ($`C = 0`$):** When $`v_A(k) \ne v_B(k)`$, the residual cell holds effective weight $`\Delta w = w_A \oplus w_B`$ (nonzero with probability $`1 - 2^{-64}`$), moments $`(S_0, S_1, S_2) = (\Delta w,\; \Delta w \cdot \tau(k),\; \Delta w \cdot \tau(k)^2)`$, upper-limb moments $`K_\ell = \Delta w \cdot k_\ell`$, and payload residual $`V = \mathrm{Repr}(v_A) \oplus \mathrm{Repr}(v_B)`$.
+1. **Zero Churn on Unchanged Records:** Whenever $`(\mathrm{meta}_A, v_A(k)) = (\mathrm{meta}_B, v_B(k))`$, $`w_k(\mathrm{meta}_A, v_A) = w_k(\mathrm{meta}_B, v_B)`$ and $`\mathrm{Tail}(v_A) = \mathrm{Tail}(v_B)`$, so every contribution of $`k`$ cancels to $`0`$ across $`(C, M_{32}, S_0, S_1, S_2, K_\ell, V_{\mathrm{tail}})`$ (`kv_vtc_commit_exact_or_collision`).
+2. **In-Place `MUTATE` Survival ($`C = 0`$) & $`O(1)`$ Recovery of $`v_{A,0}`$:** Whenever $`(\mathrm{meta}_A, v_A) \ne (\mathrm{meta}_B, v_B)`$, $`\Delta w = w_A \oplus w_B`$ is a nonzero polynomial in $`a_k`$ of degree $`\le M + 1 \le 65`$ (vanishing with probability $`\le (M + 1) / (2^{63}) \approx 7 \times 10^{-18}`$, and deterministically nonzero on single-limb or length-only mutations). Once a pure singleton cell recovers $`k`$ and $`w_A`$ ($`w_A = S_0`$ on `INSERT`, $`w_A = S_0 \oplus w_B`$ on `MUTATE`) alongside $`\mathrm{meta}_A`$ and $`\mathrm{Tail}(v_A)`$, evaluating $`P_{\mathrm{tail}}(\mu_A, v_{A,1..M-1};\, a_k)`$ recovers the omitted `8 B` limb in one field inversion:
+
+```math
+v_{A,0} = \bigl((w_A \oplus c_k) \cdot a_k^{-1}\bigr) \oplus P_{\mathrm{tail}}(\mu_A, v_{A,1..M-1};\, a_k).
+```
 3. **Rank-1 Cauchy–Schwarz Purity Identity (`KvCauchySchwarz.lean`):**
    - For any single active key (`INSERT` with $`C = +1`$, `DELETE` with $`C = -1`$, or `MUTATE` with $`C = 0`$) with $`S_0 \ne 0`$:
 

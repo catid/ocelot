@@ -40,7 +40,13 @@
 static std::atomic<bool> g_kv_trap_alloc{false};
 static std::atomic<uint64_t> g_kv_alloc_violations{0};
 
-void* operator new(std::size_t sz) {
+#if defined(__GNUC__) || defined(__clang__)
+#  define OCELOT_TEST_NOINLINE __attribute__((noinline))
+#else
+#  define OCELOT_TEST_NOINLINE
+#endif
+
+OCELOT_TEST_NOINLINE void* operator new(std::size_t sz) {
     if (g_kv_trap_alloc.load(std::memory_order_acquire)) {
         g_kv_alloc_violations.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -48,8 +54,8 @@ void* operator new(std::size_t sz) {
     if (!p) std::abort();
     return p;
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+OCELOT_TEST_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
+OCELOT_TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -1627,6 +1633,301 @@ static void test_suite11_round3_bug_regressions() {
     std::puts("  [PASS] Suite 11: Round-3 P0/P1/P2 regressions (FIXED value_lengths, key-0 PinSketch, atomic batch, slot compaction, stateless MAP, INT32_MAX wrap, reset->1T)");
 }
 
+static void test_suite12_invertible_poly_value_weight_r4() {
+    /* 1. Exact OCKV v2 wire cell byte savings (-8.70% at 64B, -18.18% at 16B, -20.00% at 12B, -22.22% at 8B) */
+    struct WireCheck {
+        uint8_t  kb;
+        uint8_t  vkind;
+        uint16_t vsb;
+        size_t   expected_wcb;
+    };
+    const WireCheck wchecks[] = {
+        {8u,  OCELOT_KV_VALUE_FIXED,    0u,  28u},
+        {8u,  OCELOT_KV_VALUE_FIXED,    1u,  28u},
+        {8u,  OCELOT_KV_VALUE_FIXED,    7u,  28u},
+        {8u,  OCELOT_KV_VALUE_FIXED,    8u,  28u}, /* 36 -> 28 B (-22.22%) */
+        {8u,  OCELOT_KV_VALUE_FIXED,   12u,  32u}, /* 40 -> 32 B (-20.00%) */
+        {8u,  OCELOT_KV_VALUE_FIXED,   16u,  36u}, /* 44 -> 36 B (-18.18%) */
+        {8u,  OCELOT_KV_VALUE_FIXED,   64u,  84u}, /* 92 -> 84 B (-8.70%)  */
+        {16u, OCELOT_KV_VALUE_FIXED,   64u,  92u}, /* 100 -> 92 B (-8.00%) */
+        {32u, OCELOT_KV_VALUE_VARLEN,  64u, 112u}, /* 120 -> 112 B (-6.67%) */
+        {8u,  OCELOT_KV_VALUE_VARLEN,  16u,  40u}, /* 48 -> 40 B (-16.67%) */
+        {4u,  OCELOT_KV_VALUE_FIXED,  512u, 532u}, /* 540 -> 532 B */
+    };
+    for (const auto& wc : wchecks) {
+        ocelot_kv_config_t cfg{};
+        cfg.key_bytes = wc.kb;
+        cfg.mode = OCELOT_KV_MODE_MAP;
+        cfg.value_kind = wc.vkind;
+        cfg.value_slot_bytes = wc.vsb;
+        cfg.max_records = 32u;
+        cfg.max_cells = 32u;
+        cfg.max_diff = 16u;
+        cfg.session_id[0] = 0x91u;
+        ocelot_kv_plan_t plan{};
+        CHECK(ocelot_kv_plan(&cfg, 1u, &plan) == OCELOT_OK);
+        CHECK(plan.wire_cell_bytes == wc.expected_wcb);
+        CHECK(plan.resolved_value_slot_bytes == wc.vsb);
+    }
+
+    /* 2. FIXED value sweep across odd/short/boundary sizes (0..512 B) & both PRFs,
+     *    including mutations strictly inside the omitted first 8 bytes! */
+    const uint16_t fixed_sizes[] = {0u, 1u, 3u, 5u, 7u, 8u, 9u, 12u, 13u, 16u, 63u, 64u, 65u, 512u};
+    uint64_t rng = 0xC0FFEE123456789BULL;
+    for (uint8_t prf : {uint8_t{OCELOT_PRF_AES128_MMO}, uint8_t{OCELOT_PRF_SIPHASH24}}) {
+        for (uint16_t vsb : fixed_sizes) {
+            ocelot_kv_config_t cfg{};
+            cfg.key_bytes = (vsb == 13u) ? 16u : ((vsb == 65u) ? 32u : ((vsb == 3u) ? 4u : 8u));
+            cfg.mode = OCELOT_KV_MODE_MAP;
+            cfg.value_kind = OCELOT_KV_VALUE_FIXED;
+            cfg.prf = prf;
+            cfg.value_slot_bytes = vsb;
+            cfg.max_records = 64u;
+            cfg.max_cells = 96u;
+            cfg.max_diff = 32u;
+            cfg.session_id[0] = static_cast<uint8_t>(0xA0u ^ prf ^ (vsb & 0x3Fu));
+
+            ocelot_kv_plan_t plan{};
+            CHECK(ocelot_kv_plan(&cfg, 1u, &plan) == OCELOT_OK);
+            AlignedBuf ews(plan.encoder_arena_bytes), dws(plan.decoder_arena_bytes);
+            ocelot_kv_encoder_t* enc = nullptr;
+            ocelot_kv_decoder_t* dec = nullptr;
+            CHECK(ocelot_kv_encoder_init(&cfg, ews.ptr, plan.encoder_arena_bytes, nullptr, &enc) == OCELOT_OK);
+            CHECK(ocelot_kv_decoder_init(&cfg, dws.ptr, plan.decoder_arena_bytes, nullptr, &dec) == OCELOT_OK);
+
+            const uint32_t kb = cfg.key_bytes;
+            const uint32_t stride_v = (vsb > 0u) ? vsb : 1u;
+            std::vector<uint8_t> rk, rv, lk, lv;
+            struct ExpFix {
+                uint8_t key[32];
+                uint8_t op;
+                std::vector<uint8_t> val;
+            };
+            std::vector<ExpFix> expected;
+
+            /* 8 shared unchanged, 6 inserts, 5 deletes, and (if vsb > 0) 6 mutations (half in byte 0..min(vsb,8)-1!) */
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                uint8_t k[32]; make_key(k, kb, 1000u + i);
+                std::vector<uint8_t> v(stride_v, 0u);
+                if (vsb > 0u) fill_prng(v.data(), vsb, rng);
+                rk.insert(rk.end(), k, k + kb);
+                lk.insert(lk.end(), k, k + kb);
+                if (vsb > 0u) {
+                    rv.insert(rv.end(), v.begin(), v.end());
+                    lv.insert(lv.end(), v.begin(), v.end());
+                }
+            }
+            for (uint32_t i = 0u; i < 6u; ++i) {
+                uint8_t k[32]; make_key(k, kb, 2000u + i);
+                std::vector<uint8_t> v(stride_v, 0u);
+                if (vsb > 0u) fill_prng(v.data(), vsb, rng);
+                rk.insert(rk.end(), k, k + kb);
+                if (vsb > 0u) rv.insert(rv.end(), v.begin(), v.end());
+                ExpFix ex{}; std::memcpy(ex.key, k, kb); ex.op = OCELOT_KV_OP_INSERT;
+                if (vsb > 0u) ex.val = v;
+                expected.push_back(ex);
+            }
+            for (uint32_t i = 0u; i < 5u; ++i) {
+                uint8_t k[32]; make_key(k, kb, 3000u + i);
+                std::vector<uint8_t> v(stride_v, 0u);
+                if (vsb > 0u) fill_prng(v.data(), vsb, rng);
+                lk.insert(lk.end(), k, k + kb);
+                if (vsb > 0u) lv.insert(lv.end(), v.begin(), v.end());
+                ExpFix ex{}; std::memcpy(ex.key, k, kb); ex.op = OCELOT_KV_OP_DELETE;
+                expected.push_back(ex);
+            }
+            if (vsb > 0u) {
+                for (uint32_t i = 0u; i < 6u; ++i) {
+                    uint8_t k[32]; make_key(k, kb, 4000u + i);
+                    std::vector<uint8_t> va(vsb), vb(vsb);
+                    fill_prng(vb.data(), vsb, rng);
+                    va = vb;
+                    if (i < 3u) {
+                        /* Mutate ONLY inside the omitted first 8 bytes! */
+                        va[i % ((vsb < 8u) ? vsb : 8u)] ^= static_cast<uint8_t>(1u << (i & 7u));
+                    } else if (vsb > 8u) {
+                        /* Mutate ONLY inside the wire tail [8..vsb) */
+                        va[8u + ((i - 3u) % (vsb - 8u))] ^= 0x80u;
+                    } else {
+                        va[vsb - 1u] ^= 0x5Au;
+                    }
+                    rk.insert(rk.end(), k, k + kb); rv.insert(rv.end(), va.begin(), va.end());
+                    lk.insert(lk.end(), k, k + kb); lv.insert(lv.end(), vb.begin(), vb.end());
+                    ExpFix ex{}; std::memcpy(ex.key, k, kb); ex.op = OCELOT_KV_OP_MUTATE; ex.val = va;
+                    expected.push_back(ex);
+                }
+            }
+
+            ocelot_kv_batch_t eb{}, db{};
+            eb.keys = rk.data(); eb.values = (vsb > 0u) ? rv.data() : nullptr;
+            eb.count = rk.size() / kb; eb.value_stride = vsb;
+            db.keys = lk.data(); db.values = (vsb > 0u) ? lv.data() : nullptr;
+            db.count = lk.size() / kb; db.value_stride = vsb;
+            CHECK(ocelot_kv_encoder_ingest_batch(enc, &eb) == OCELOT_OK);
+            CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &db) == OCELOT_OK);
+
+            ocelot_progress_t prog{};
+            CHECK(run_kv_session(enc, dec, plan, 0u, 8u, 24u, prog) == OCELOT_OK);
+            CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED);
+
+            ocelot_kv_diff_view_t view{};
+            CHECK(ocelot_kv_decoder_diff_view(dec, &view) == OCELOT_OK);
+            CHECK(view.count == expected.size());
+            for (size_t i = 0u; i < view.count; ++i) {
+                const auto& ent = view.entries[i];
+                const uint8_t* kp = view.key_arena + ent.key_offset;
+                bool matched = false;
+                for (const auto& ex : expected) {
+                    if (std::memcmp(ex.key, kp, kb) == 0) {
+                        matched = true;
+                        CHECK(ent.op == ex.op);
+                        if (ent.op != OCELOT_KV_OP_DELETE) {
+                            CHECK(ent.value_bytes == vsb);
+                            if (vsb > 0u) {
+                                CHECK(std::memcmp(view.value_arena + ent.value_offset, ex.val.data(), vsb) == 0);
+                            }
+                        }
+                        break;
+                    }
+                }
+                CHECK(matched);
+            }
+        }
+    }
+
+    /* 3. VARLEN length-only all-zero mutations ("" <-> "\x00" <-> "\x00"^4 <-> "\x00"^12),
+     *    0-byte values, 1..7B short values, OVERSIZE transitions, and hostile bit-flip rejection! */
+    for (uint16_t vsb : {uint16_t{16u}, uint16_t{64u}}) {
+        ocelot_kv_config_t cfg{};
+        cfg.key_bytes = 8u;
+        cfg.mode = OCELOT_KV_MODE_MAP;
+        cfg.value_kind = OCELOT_KV_VALUE_VARLEN;
+        cfg.value_slot_bytes = vsb;
+        cfg.max_records = 64u;
+        cfg.max_cells = 96u;
+        cfg.max_diff = 32u;
+        cfg.session_id[0] = static_cast<uint8_t>(0xB0u ^ vsb);
+
+        ocelot_kv_plan_t plan{};
+        CHECK(ocelot_kv_plan(&cfg, 1u, &plan) == OCELOT_OK);
+        AlignedBuf ews(plan.encoder_arena_bytes), dws(plan.decoder_arena_bytes);
+        ocelot_kv_encoder_t* enc = nullptr;
+        ocelot_kv_decoder_t* dec = nullptr;
+        CHECK(ocelot_kv_encoder_init(&cfg, ews.ptr, plan.encoder_arena_bytes, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_init(&cfg, dws.ptr, plan.decoder_arena_bytes, nullptr, &dec) == OCELOT_OK);
+
+        const uint8_t zbuf[128] = {};
+        uint8_t ovbuf[128];
+        fill_prng(ovbuf, sizeof(ovbuf), rng);
+
+        struct VarCase {
+            uint64_t key;
+            bool in_a;
+            const uint8_t* va;
+            uint32_t la;
+            bool in_b;
+            const uint8_t* vb;
+            uint32_t lb;
+            uint8_t exp_op;
+        };
+        const uint8_t short3[3] = {0x11u, 0x22u, 0x33u};
+        const uint8_t short7[7] = {0xFEu, 0xDCu, 0xBAu, 0x98u, 0x76u, 0x54u, 0x32u};
+        const VarCase cases[] = {
+            /* Length-only all-zero mutations! */
+            {101ULL, true, zbuf,  1u, true, zbuf,  0u, OCELOT_KV_OP_MUTATE},
+            {102ULL, true, zbuf,  0u, true, zbuf,  4u, OCELOT_KV_OP_MUTATE},
+            {103ULL, true, zbuf, 12u, true, zbuf,  8u, OCELOT_KV_OP_MUTATE},
+            /* 0-byte insert & delete */
+            {104ULL, true, zbuf,  0u, false, nullptr, 0u, OCELOT_KV_OP_INSERT},
+            {105ULL, false, nullptr, 0u, true, zbuf, 0u, OCELOT_KV_OP_DELETE},
+            /* 3B and 7B short inline values (< 8B, completely omitted from wire tail!) */
+            {106ULL, true, short3, 3u, false, nullptr, 0u, OCELOT_KV_OP_INSERT},
+            {107ULL, true, short7, 7u, true, short3, 3u, OCELOT_KV_OP_MUTATE},
+            /* Inline <-> OVERSIZE transitions */
+            {108ULL, true, ovbuf, static_cast<uint32_t>(vsb + 17u), true, short7, 7u, OCELOT_KV_OP_MUTATE_OVERSIZE},
+            {109ULL, true, short3, 3u, true, ovbuf, static_cast<uint32_t>(vsb + 25u), OCELOT_KV_OP_MUTATE},
+            {110ULL, true, ovbuf, static_cast<uint32_t>(vsb + 33u), false, nullptr, 0u, OCELOT_KV_OP_INSERT_OVERSIZE},
+        };
+
+        std::vector<uint64_t> rk, lk;
+        std::vector<uint8_t> rblob, lblob;
+        std::vector<uint32_t> rlen, roff, llen, loff;
+        for (const auto& c : cases) {
+            if (c.in_a) {
+                rk.push_back(c.key);
+                roff.push_back(static_cast<uint32_t>(rblob.size()));
+                rlen.push_back(c.la);
+                if (c.la > 0u) rblob.insert(rblob.end(), c.va, c.va + c.la);
+            }
+            if (c.in_b) {
+                lk.push_back(c.key);
+                loff.push_back(static_cast<uint32_t>(lblob.size()));
+                llen.push_back(c.lb);
+                if (c.lb > 0u) lblob.insert(lblob.end(), c.vb, c.vb + c.lb);
+            }
+        }
+        if (rblob.empty()) rblob.push_back(0u);
+        if (lblob.empty()) lblob.push_back(0u);
+
+        ocelot_kv_batch_t eb{rk.data(), rblob.data(), roff.data(), rlen.data(), nullptr, rk.size(), 0u};
+        ocelot_kv_batch_t db{lk.data(), lblob.data(), loff.data(), llen.data(), nullptr, lk.size(), 0u};
+        CHECK(ocelot_kv_encoder_ingest_batch(enc, &eb) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &db) == OCELOT_OK);
+
+        ocelot_progress_t prog{};
+        CHECK(run_kv_session(enc, dec, plan, 0u, 16u, 16u, prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED);
+
+        ocelot_kv_diff_view_t view{};
+        CHECK(ocelot_kv_decoder_diff_view(dec, &view) == OCELOT_OK);
+        CHECK(view.count == sizeof(cases) / sizeof(cases[0]));
+        for (size_t i = 0u; i < view.count; ++i) {
+            uint64_t k = 0ULL;
+            std::memcpy(&k, view.key_arena + view.entries[i].key_offset, 8u);
+            bool found = false;
+            for (const auto& c : cases) {
+                if (c.key == k) {
+                    found = true;
+                    CHECK(view.entries[i].op == c.exp_op);
+                    if (c.exp_op == OCELOT_KV_OP_INSERT || c.exp_op == OCELOT_KV_OP_MUTATE) {
+                        CHECK(view.entries[i].value_bytes == c.la);
+                        if (c.la > 0u) {
+                            CHECK(std::memcmp(view.value_arena + view.entries[i].value_offset, c.va, c.la) == 0);
+                        }
+                    } else if (c.exp_op == OCELOT_KV_OP_INSERT_OVERSIZE || c.exp_op == OCELOT_KV_OP_MUTATE_OVERSIZE) {
+                        CHECK(view.entries[i].value_bytes == c.la);
+                    }
+                    break;
+                }
+            }
+            CHECK(found);
+        }
+
+        /* Hostile bit-flip sweep across the entire OCKV v2 wire frame -> 0 false verifies! */
+        size_t fb = 0u, fw = 0u;
+        CHECK(ocelot_kv_frame_bytes(&plan, 0u, 0u, 48u, &fb) == OCELOT_OK);
+        std::vector<uint8_t> good_wire(fb);
+        CHECK(ocelot_kv_encoder_emit_cells(enc, 0u, 48u, good_wire.data(), fb, &fw) == OCELOT_OK);
+        uint32_t false_commits = 0u;
+        for (size_t boff = 24u; boff < fw; boff += 11u) {
+            CHECK(ocelot_kv_decoder_reset(dec, nullptr, nullptr, 0u) == OCELOT_OK);
+            CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &db) == OCELOT_OK);
+            std::vector<uint8_t> tampered = good_wire;
+            tampered[boff] ^= 0x04u;
+            if (ocelot_kv_decoder_ingest_frame(dec, tampered.data(), fw) == OCELOT_OK) {
+                ocelot_progress_t tp{};
+                const ocelot_status_t pst = ocelot_kv_decoder_poll(dec, UINT32_MAX, &tp);
+                if (pst == OCELOT_OK && tp.kind == OCELOT_PROGRESS_VERIFIED) {
+                    ++false_commits;
+                }
+            }
+        }
+        CHECK(false_commits == 0u);
+    }
+
+    std::puts("  [PASS] Suite 12: OC-ALG-R4-01 invertible polynomial value weight (-8.7%..-22.2% wire, odd/0B/VARLEN-zero/OVERSIZE)");
+}
+
 } // namespace
 
 int main() {
@@ -1642,6 +1943,7 @@ int main() {
     test_suite9_reorder_dup_and_hostile_wire();
     test_suite10_cross_isa_parity();
     test_suite11_round3_bug_regressions();
-    std::puts("PASS: test_kv_sync (11/11 suites passed)");
+    test_suite12_invertible_poly_value_weight_r4();
+    std::puts("PASS: test_kv_sync (12/12 suites passed)");
     return 0;
 }
