@@ -252,3 +252,93 @@ func TestCHeaderGoEnumStatusAnd78ExportsParity(t *testing.T) {
 		t.Fatalf("page enum parity failed")
 	}
 }
+
+
+func TestRound3KvFixedValueLengthsAndOverflowBounds(t *testing.T) {
+	var sid [16]byte
+	var exp [32]byte
+	sid[0] = 0x61
+	exp[0] = 0x91
+
+	fcfg := ocelot.KvConfig{
+		KeyBytes:       8,
+		Mode:           ocelot.KvModeMap,
+		ValueKind:      ocelot.KvValueFixed,
+		ValueSlotBytes: 16,
+		MaxRecords:     16,
+		MaxDiff:        8,
+		SessionID:      sid,
+		Exporter:       &exp,
+	}
+	enc, err := ocelot.NewKvEncoder(fcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+
+	// B-BUG-P0-03: FIXED mode rejects non-nil ValueLengths
+	err = enc.IngestBatch(ocelot.KvBatch{
+		Keys:         make([]byte, 8),
+		Values:       make([]byte, 16),
+		ValueLengths: []uint32{8},
+		Count:        1,
+	})
+	if se, ok := err.(ocelot.StatusError); !ok || se.Code != ocelot.StatusInvalidInput {
+		t.Fatalf("expected StatusInvalidInput for FIXED + ValueLengths, got %v", err)
+	}
+
+	// B-BUG-P1-21: Huge ValueOffsets[0] = 0xFFFFFFFF must fail cleanly with StatusInvalidSize
+	err = enc.IngestBatch(ocelot.KvBatch{
+		Keys:         make([]byte, 8),
+		Values:       make([]byte, 16),
+		ValueOffsets: []uint32{0xFFFFFFFF},
+		Count:        1,
+	})
+	if se, ok := err.(ocelot.StatusError); !ok || se.Code != ocelot.StatusInvalidSize {
+		t.Fatalf("expected StatusInvalidSize for overflowing ValueOffsets, got %v", err)
+	}
+
+	// Rank 13: Unsorted pageNos [30, 10, 20] in PageSync
+	pcfg := ocelot.PageConfig{
+		PageBytes:       4096,
+		Mode:            ocelot.PageModePatch1Rtt,
+		SubpageCorrectT: 1,
+		MaxPages:        16,
+		MaxDirtyPages:   4,
+		SessionID:       sid,
+		Exporter:        &exp,
+	}
+	pA, err := ocelot.NewPageSync(pcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pA.Close()
+	pB, err := ocelot.NewPageSync(pcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pB.Close()
+
+	pnos := []uint32{30, 10, 20}
+	pgsA := bytes.Repeat([]byte{0x44}, 3*4096)
+	pgsB := append([]byte(nil), pgsA...)
+	pgsA[2*4096+11] ^= 0x3C
+	if err := pA.IngestContiguousPages(pnos, pgsA, 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := pB.IngestContiguousPages(pnos, pgsB, 4096); err != nil {
+		t.Fatal(err)
+	}
+	sk, err := pB.EmitSketch(0, pB.Plan().ResolvedMaxCells)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch, err := pA.BuildPatch([][]byte{sk}, pnos, pgsA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := pB.Apply(patch, pnos, pgsB)
+	if err != nil || res.HealedCount != 1 || res.Actions[0].PageNo != 20 || !bytes.Equal(res.Actions[0].HealedPage, pgsA[2*4096:3*4096]) {
+		t.Fatalf("unsorted PageSync failed: err=%v res=%+v", err, res)
+	}
+}

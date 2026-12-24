@@ -93,7 +93,7 @@ void ocelot_commitment_accum_batch(
 namespace {
 
 template <uint32_t NumXorWords, uint32_t Stride>
-__attribute__((always_inline)) static inline void accum_cell_fast(
+static OCELOT_PORTABLE_FORCE_INLINE void accum_cell_fast(
     uint8_t* __restrict io_cells,
     uint32_t idx,
     const uint64_t* __restrict xor_words,
@@ -118,7 +118,7 @@ __attribute__((always_inline)) static inline void accum_cell_fast(
 }
 
 template <uint32_t SchedId>
-__attribute__((always_inline)) static inline uint32_t next_cell_fast(
+static OCELOT_PORTABLE_FORCE_INLINE uint32_t next_cell_fast(
     uint32_t idx,
     uint64_t u_rand,
     uint32_t max_cells,
@@ -133,7 +133,7 @@ __attribute__((always_inline)) static inline uint32_t next_cell_fast(
 }
 
 template <uint32_t SchedId, uint32_t NumXorWords, uint32_t Stride>
-__attribute__((always_inline)) static inline void push_or_drain_far_item(
+static OCELOT_PORTABLE_FORCE_INLINE void push_or_drain_far_item(
     uint32_t fidx,
     uint64_t st,
     uint64_t inc,
@@ -977,6 +977,14 @@ ocelot_status_t ocelot_stream_encoder_reset(
         }
     }
 
+    const ocelot::InternalStreamConfig prev_cfg = encoder->cfg;
+    const ocelot_stream_config_t prev_pub_cfg = encoder->pub_cfg;
+    const ocelot_exec_t prev_exec = encoder->bound_exec;
+    const ocelot::OcelotPrfCtx prev_prf = encoder->prf_ctx;
+    const ocelot::OcelotKernelTable* const prev_kt = encoder->kt;
+    const ocelot::ProfileSpec prev_spec = encoder->spec;
+    const uint32_t prev_sched = encoder->sched_id;
+
     encoder->cfg      = new_cfg;
     encoder->pub_cfg  = pub_src;
     encoder->pub_cfg.exporter_32 = (new_cfg.exporter_bytes == 32u) ? encoder->cfg.channel_exporter : nullptr;
@@ -1023,7 +1031,21 @@ ocelot_status_t ocelot_stream_encoder_reset(
                     if (__atomic_load_n(&workers[w].completed, __ATOMIC_ACQUIRE) != 2u) all_ok = false;
                 }
                 if (!all_ok) {
+                    encoder->cfg = prev_cfg;
+                    encoder->pub_cfg = prev_pub_cfg;
+                    encoder->pub_cfg.exporter_32 = (prev_cfg.exporter_bytes == 32u) ? encoder->cfg.channel_exporter : nullptr;
+                    encoder->pub_cfg.remote_commitment_32 = (prev_cfg.commitment_bytes == 32u) ? encoder->cfg.remote_commitment : nullptr;
+                    encoder->bound_exec = prev_exec;
+                    encoder->prf_ctx = prev_prf;
+                    encoder->kt = prev_kt;
+                    encoder->spec = prev_spec;
+                    encoder->sched_id = prev_sched;
                     ocelot::zero_encoder_sketch(encoder);
+                    ocelot::ocelot_accum_keys_into_sketch(
+                        &encoder->prf_ctx, encoder->kt, encoder->spec, encoder->cfg.flags, encoder->sched_id,
+                        encoder->cfg.max_cells, encoder->key_set.key_store, encoder->key_set.num_keys, +1,
+                        encoder->cells, encoder->vtc_lo, encoder->vtc_hi, encoder->pinsketch_odd,
+                        encoder->commit_acc, encoder->cfg.commitment_bytes, encoder->cursor_scratch);
                     return OCELOT_BAD_STATE;
                 }
                 for (uint32_t w = 0; w < aux_w; ++w) {

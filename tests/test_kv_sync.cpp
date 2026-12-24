@@ -1195,6 +1195,438 @@ static void test_suite10_cross_isa_parity() {
     std::printf("  [PASS] Suite 10: Cross-ISA bit-exact wire & diff parity (%u active ISAs verified)\n", tested_isas);
 }
 
+static void noop_broken_pool(void*, uint32_t, ocelot_task_fn_t, void*) {}
+
+static void test_suite11_round3_bug_regressions() {
+    /* 1. B-BUG-P0-03: FIXED & MULTISET batches must reject non-null `value_lengths` */
+    {
+        ocelot_kv_config_t cfg{};
+        cfg.key_bytes = 8u;
+        cfg.mode = OCELOT_KV_MODE_MAP;
+        cfg.value_kind = OCELOT_KV_VALUE_FIXED;
+        cfg.value_slot_bytes = 32u;
+        cfg.max_records = 16u;
+        cfg.max_cells = 32u;
+        cfg.max_diff = 8u;
+        cfg.session_id[0] = 0x51u;
+
+        ocelot_kv_plan_t plan{};
+        CHECK(ocelot_kv_plan(&cfg, 1u, &plan) == OCELOT_OK);
+        AlignedBuf ews(plan.encoder_arena_bytes), dws(plan.decoder_arena_bytes);
+        ocelot_kv_encoder_t* enc = nullptr;
+        ocelot_kv_decoder_t* dec = nullptr;
+        CHECK(ocelot_kv_encoder_init(&cfg, ews.ptr, plan.encoder_arena_bytes, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_init(&cfg, dws.ptr, plan.decoder_arena_bytes, nullptr, &dec) == OCELOT_OK);
+
+        const uint64_t k1 = 0x1122334455667788ULL;
+        uint8_t v32[32] = {1, 2, 3, 4};
+        const uint32_t bad_len = 8u;
+        ocelot_kv_batch_t b{};
+        b.keys = &k1;
+        b.values = v32;
+        b.value_lengths = &bad_len;
+        b.count = 1u;
+        CHECK(ocelot_kv_encoder_ingest_batch(enc, &b) == OCELOT_INVALID_INPUT);
+        CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &b) == OCELOT_INVALID_INPUT);
+
+        /* B-BUG-P2-38: written_out / progress_out overlapping workspace rejected */
+        size_t fb = 0u;
+        CHECK(ocelot_kv_frame_bytes(&plan, 0u, 0u, 16u, &fb) == OCELOT_OK);
+        std::vector<uint8_t> wire(fb);
+        auto* ov_written = reinterpret_cast<size_t*>(ews.ptr + 16u);
+        CHECK(ocelot_kv_encoder_emit_cells(enc, 0u, 16u, wire.data(), fb, ov_written) == OCELOT_INVALID_INPUT);
+        auto* ov_prog = reinterpret_cast<ocelot_progress_t*>(dws.ptr + 16u);
+        CHECK(ocelot_kv_decoder_poll(dec, UINT32_MAX, ov_prog) == OCELOT_INVALID_INPUT);
+    }
+
+    /* 2. B-BUG-P1-02: PinSketch-32 with all-zero key {0..0} in A Δ B (4B & 8B, INSERT & DELETE, odd & even |Delta|)
+     *    + partial RIBLT peel unlocking PinSketch-32 + post-PinSketch peel_queue drain */
+    for (uint8_t kb : {4u, 8u}) {
+        for (int zero_role = 0; zero_role < 2; ++zero_role) {
+            for (uint32_t extra_n : {23u, 24u}) { /* |Delta| = 24 (even) and 25 (odd) */
+                ocelot_kv_config_t cfg{};
+                cfg.key_bytes = kb;
+                cfg.mode = OCELOT_KV_MODE_MAP;
+                cfg.value_kind = OCELOT_KV_VALUE_FIXED;
+                cfg.value_slot_bytes = 0u; /* PinSketch-32 is key-only MAP */
+                cfg.flags = OCELOT_KV_FLAG_PINSKETCH_D32;
+                cfg.max_records = 64u;
+                cfg.max_cells = 16u; /* tight 16 cells forces RIBLT collisions so PinSketch-32 must close! */
+                cfg.max_diff = 32u;
+                cfg.session_id[0] = static_cast<uint8_t>(0x60u + kb + zero_role * 4u + (extra_n & 1u));
+
+                ocelot_kv_plan_t plan{};
+                CHECK(ocelot_kv_plan(&cfg, 1u, &plan) == OCELOT_OK);
+                AlignedBuf ews(plan.encoder_arena_bytes), dws(plan.decoder_arena_bytes);
+                ocelot_kv_encoder_t* enc = nullptr;
+                ocelot_kv_decoder_t* dec = nullptr;
+                CHECK(ocelot_kv_encoder_init(&cfg, ews.ptr, plan.encoder_arena_bytes, nullptr, &enc) == OCELOT_OK);
+                CHECK(ocelot_kv_decoder_init(&cfg, dws.ptr, plan.decoder_arena_bytes, nullptr, &dec) == OCELOT_OK);
+
+                uint8_t zero_k[8] = {0,0,0,0,0,0,0,0};
+                if (zero_role == 0) { /* INSERT key 0 */
+                    CHECK(ocelot_kv_encoder_upsert(enc, zero_k, nullptr, 0u, 1) == OCELOT_OK);
+                } else { /* DELETE key 0 */
+                    ocelot_kv_batch_t lb{};
+                    lb.keys = zero_k; lb.count = 1u;
+                    CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &lb) == OCELOT_OK);
+                }
+
+                for (uint32_t i = 1u; i <= extra_n; ++i) {
+                    uint8_t k[8] = {};
+                    make_key(k, kb, 5000u + i);
+                    CHECK(ocelot_kv_encoder_upsert(enc, k, nullptr, 0u, 1) == OCELOT_OK);
+                }
+
+                size_t fb = 0u, w = 0u;
+                CHECK(ocelot_kv_frame_bytes(&plan, 1u, 0u, 16u, &fb) == OCELOT_OK);
+                std::vector<uint8_t> anchor(fb);
+                CHECK(ocelot_kv_encoder_emit_cells(enc, 0u, 16u, anchor.data(), fb, &w) == OCELOT_OK);
+                CHECK(ocelot_kv_decoder_ingest_frame(dec, anchor.data(), w) == OCELOT_OK);
+
+                ocelot_progress_t prog{};
+                /* Poll with small work_budget=2 first, then drain */
+                ocelot_status_t pst = ocelot_kv_decoder_poll(dec, 2u, &prog);
+                if (pst != OCELOT_OK || prog.kind != OCELOT_PROGRESS_VERIFIED) {
+                    pst = ocelot_kv_decoder_poll(dec, UINT32_MAX, &prog);
+                }
+                CHECK(pst == OCELOT_OK && prog.kind == OCELOT_PROGRESS_VERIFIED);
+
+                const uint32_t total_d = extra_n + 1u;
+                ocelot_kv_diff_view_t view{};
+                CHECK(ocelot_kv_decoder_diff_view(dec, &view) == OCELOT_OK);
+                CHECK(view.count == total_d);
+                /* Key 0 is lexicographically first! */
+                CHECK(std::memcmp(view.key_arena + view.entries[0].key_offset, zero_k, kb) == 0);
+                const uint8_t exp_op = (zero_role == 0) ? OCELOT_KV_OP_INSERT : OCELOT_KV_OP_DELETE;
+                CHECK(view.entries[0].op == exp_op);
+                if (zero_role == 0) CHECK(prog.remote_count == total_d && prog.local_count == 0u);
+                if (zero_role == 1) CHECK(prog.remote_count == extra_n && prog.local_count == 1u);
+            }
+        }
+    }
+
+    /* 2b. B-BUG-P2-05: MUTATE counts towards BOTH remote_count and local_count */
+    {
+        ocelot_kv_config_t cfg{};
+        cfg.key_bytes = 8u;
+        cfg.mode = OCELOT_KV_MODE_MAP;
+        cfg.value_kind = OCELOT_KV_VALUE_FIXED;
+        cfg.value_slot_bytes = 16u;
+        cfg.max_records = 16u;
+        cfg.max_cells = 32u;
+        cfg.max_diff = 16u;
+        cfg.session_id[0] = 0x6Fu;
+        ocelot_kv_plan_t plan{};
+        CHECK(ocelot_kv_plan(&cfg, 1u, &plan) == OCELOT_OK);
+        AlignedBuf ews(plan.encoder_arena_bytes), dws(plan.decoder_arena_bytes);
+        ocelot_kv_encoder_t* enc = nullptr;
+        ocelot_kv_decoder_t* dec = nullptr;
+        CHECK(ocelot_kv_encoder_init(&cfg, ews.ptr, plan.encoder_arena_bytes, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_init(&cfg, dws.ptr, plan.decoder_arena_bytes, nullptr, &dec) == OCELOT_OK);
+        const uint64_t k_ins = 1ULL, k_del = 2ULL, k_mut = 3ULL;
+        const uint8_t va[16] = {0xAA}, vb[16] = {0xBB};
+        CHECK(ocelot_kv_encoder_upsert(enc, &k_ins, va, 16u, 1) == OCELOT_OK);
+        CHECK(ocelot_kv_encoder_upsert(enc, &k_mut, va, 16u, 1) == OCELOT_OK);
+        const uint64_t lk2[2] = {k_del, k_mut};
+        const uint8_t lv2[32] = {0xCC,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0xBB,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+        ocelot_kv_batch_t lb{lk2, lv2, nullptr, nullptr, nullptr, 2u, 16u};
+        CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &lb) == OCELOT_OK);
+        ocelot_progress_t prog{};
+        CHECK(run_kv_session(enc, dec, plan, 0u, 16u, 4u, prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 2u && prog.local_count == 2u);
+        (void)vb;
+    }
+
+    /* 3. B-BUG-P1-03: Atomic mid-batch error leaves encoder & decoder 100% unmutated + broken MT poisons */
+    {
+        ocelot_kv_config_t cfg{};
+        cfg.key_bytes = 8u;
+        cfg.mode = OCELOT_KV_MODE_MAP;
+        cfg.value_kind = OCELOT_KV_VALUE_VARLEN;
+        cfg.value_slot_bytes = 32u;
+        cfg.max_records = 32u;
+        cfg.max_cells = 64u;
+        cfg.max_diff = 16u;
+        cfg.session_id[0] = 0x71u;
+
+        ocelot_kv_plan_t plan{};
+        CHECK(ocelot_kv_plan(&cfg, 1u, &plan) == OCELOT_OK);
+        AlignedBuf ews(plan.encoder_arena_bytes), dws(plan.decoder_arena_bytes);
+        ocelot_kv_encoder_t* enc = nullptr;
+        ocelot_kv_decoder_t* dec = nullptr;
+        CHECK(ocelot_kv_encoder_init(&cfg, ews.ptr, plan.encoder_arena_bytes, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_init(&cfg, dws.ptr, plan.decoder_arena_bytes, nullptr, &dec) == OCELOT_OK);
+
+        uint64_t base_k[4] = {11ULL, 22ULL, 33ULL, 44ULL};
+        uint8_t base_v[4 * 32] = {};
+        uint32_t base_l[4] = {8u, 12u, 16u, 20u};
+        for (uint32_t i = 0u; i < 4u; ++i) base_v[i * 32u] = static_cast<uint8_t>(0xA0u + i);
+        ocelot_kv_batch_t b0{};
+        b0.keys = base_k; b0.values = base_v; b0.value_lengths = base_l; b0.count = 4u; b0.value_stride = 32u;
+        CHECK(ocelot_kv_encoder_ingest_batch(enc, &b0) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &b0) == OCELOT_OK);
+
+        size_t fb = 0u, w0 = 0u, w1 = 0u;
+        CHECK(ocelot_kv_frame_bytes(&plan, 0u, 0u, 64u, &fb) == OCELOT_OK);
+        std::vector<uint8_t> snap0(fb), snap1(fb);
+        CHECK(ocelot_kv_encoder_emit_cells(enc, 0u, 64u, snap0.data(), fb, &w0) == OCELOT_OK);
+
+        /* Bad batch: records 0..3 valid (including mutation of key 22ULL!), record 4 has >2GiB length */
+        uint64_t bad_k[5] = {101ULL, 22ULL, 103ULL, 104ULL, 105ULL};
+        uint8_t bad_v[5 * 32] = {9, 9, 9};
+        uint32_t bad_l[5] = {8u, 10u, 8u, 8u, 0x80000001u};
+        ocelot_kv_batch_t b_bad{};
+        b_bad.keys = bad_k; b_bad.values = bad_v; b_bad.value_lengths = bad_l; b_bad.count = 5u; b_bad.value_stride = 32u;
+        CHECK(ocelot_kv_encoder_ingest_batch(enc, &b_bad) == OCELOT_INVALID_SIZE);
+        CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &b_bad) == OCELOT_INVALID_SIZE);
+
+        /* Intra-batch duplicate key on decoder must also roll back cleanly */
+        uint64_t dup_k[3] = {201ULL, 202ULL, 201ULL};
+        uint32_t dup_l[3] = {4u, 4u, 4u};
+        ocelot_kv_batch_t b_dup{};
+        b_dup.keys = dup_k; b_dup.values = bad_v; b_dup.value_lengths = dup_l; b_dup.count = 3u; b_dup.value_stride = 32u;
+        CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &b_dup) == OCELOT_DUPLICATE_KEY);
+
+        CHECK(ocelot_kv_encoder_emit_cells(enc, 0u, 64u, snap1.data(), fb, &w1) == OCELOT_OK);
+        CHECK(w0 == w1 && snap0 == snap1);
+        CHECK(ocelot_kv_decoder_ingest_frame(dec, snap1.data(), w1) == OCELOT_OK);
+        ocelot_progress_t prog{};
+        CHECK(ocelot_kv_decoder_poll(dec, UINT32_MAX, &prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 0u && prog.local_count == 0u);
+
+        /* Broken 4T thread_fn returns OCELOT_BAD_STATE and poisons encoder */
+        ocelot_kv_plan_t p4{};
+        CHECK(ocelot_kv_plan(&cfg, 4u, &p4) == OCELOT_OK);
+        AlignedBuf ews4(p4.encoder_arena_bytes), sc4(p4.mt_worker_scratch_bytes * 3u);
+        ocelot_exec_t bad_ex{4u, noop_broken_pool, nullptr, sc4.ptr, sc4.len};
+        ocelot_kv_encoder_t* enc4 = nullptr;
+        ocelot_kv_config_t s_cfg = cfg;
+        s_cfg.max_records = 0u;
+        CHECK(ocelot_kv_encoder_init(&s_cfg, ews4.ptr, p4.encoder_arena_bytes, &bad_ex, &enc4) == OCELOT_OK);
+        std::vector<uint64_t> k64(64u);
+        std::vector<uint8_t> v64(64u * 32u, 1u);
+        std::vector<uint32_t> l64(64u, 8u);
+        for (uint32_t i = 0u; i < 64u; ++i) k64[i] = 1000ULL + i;
+        ocelot_kv_batch_t b64{k64.data(), v64.data(), nullptr, l64.data(), nullptr, 64u, 32u};
+        CHECK(ocelot_kv_encoder_ingest_batch(enc4, &b64) == OCELOT_BAD_STATE);
+        CHECK(ocelot_kv_encoder_emit_cells(enc4, 0u, 16u, snap1.data(), fb, &w1) == OCELOT_BAD_STATE);
+    }
+
+    /* 4. B-BUG-P1-05: 600 insert/delete churn cycles inside max_records = 32 (slot free_head + compaction) */
+    {
+        ocelot_kv_config_t cfg{};
+        cfg.key_bytes = 8u;
+        cfg.mode = OCELOT_KV_MODE_MAP;
+        cfg.value_kind = OCELOT_KV_VALUE_FIXED;
+        cfg.value_slot_bytes = 16u;
+        cfg.max_records = 32u;
+        cfg.max_cells = 64u;
+        cfg.max_diff = 16u;
+        cfg.session_id[0] = 0x72u;
+
+        ocelot_kv_plan_t plan{};
+        CHECK(ocelot_kv_plan(&cfg, 1u, &plan) == OCELOT_OK);
+        AlignedBuf ews(plan.encoder_arena_bytes), dws(plan.decoder_arena_bytes);
+        ocelot_kv_encoder_t* enc = nullptr;
+        ocelot_kv_decoder_t* dec = nullptr;
+        CHECK(ocelot_kv_encoder_init(&cfg, ews.ptr, plan.encoder_arena_bytes, nullptr, &enc) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_init(&cfg, dws.ptr, plan.decoder_arena_bytes, nullptr, &dec) == OCELOT_OK);
+
+        for (uint64_t cycle = 1ULL; cycle <= 600ULL; ++cycle) {
+            uint8_t v[16] = {};
+            std::memcpy(v, &cycle, 8u);
+            CHECK(ocelot_kv_encoder_upsert(enc, &cycle, v, 16u, 1) == OCELOT_OK);
+            if (cycle > 8ULL) {
+                const uint64_t old_k = cycle - 8ULL;
+                CHECK(ocelot_kv_encoder_upsert(enc, &old_k, nullptr, 0u, 0) == OCELOT_OK);
+            }
+        }
+        ocelot_progress_t prog{};
+        CHECK(run_kv_session(enc, dec, plan, 0u, 16u, 8u, prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 8u && prog.local_count == 0u);
+    }
+
+    /* 5. B-BUG-P1-06: Stateless (max_records = 0) key-only MAP reconciles INSERT + DELETE via RIBLT & PinSketch-32 */
+    {
+        /* Value-carrying stateless MAP decoder rejects non-empty local batch */
+        ocelot_kv_config_t vcfg{};
+        vcfg.key_bytes = 8u;
+        vcfg.mode = OCELOT_KV_MODE_MAP;
+        vcfg.value_kind = OCELOT_KV_VALUE_FIXED;
+        vcfg.value_slot_bytes = 16u;
+        vcfg.max_records = 0u;
+        vcfg.max_cells = 32u;
+        vcfg.max_diff = 16u;
+        vcfg.session_id[0] = 0x73u;
+        ocelot_kv_plan_t vplan{};
+        CHECK(ocelot_kv_plan(&vcfg, 1u, &vplan) == OCELOT_OK);
+        AlignedBuf vdws(vplan.decoder_arena_bytes);
+        ocelot_kv_decoder_t* vdec = nullptr;
+        CHECK(ocelot_kv_decoder_init(&vcfg, vdws.ptr, vplan.decoder_arena_bytes, nullptr, &vdec) == OCELOT_OK);
+        const uint64_t k_one = 1ULL;
+        const uint8_t v_one[16] = {1};
+        ocelot_kv_batch_t vb{&k_one, v_one, nullptr, nullptr, nullptr, 1u, 16u};
+        CHECK(ocelot_kv_decoder_ingest_local_batch(vdec, &vb) == OCELOT_INVALID_INPUT);
+        /* B-BUG-P2-06: keep_records=1 on max_records=0 rejected */
+        CHECK(ocelot_kv_decoder_reset(vdec, nullptr, nullptr, 1u) == OCELOT_INVALID_INPUT);
+
+        for (uint16_t flags : {uint16_t{0u}, uint16_t{OCELOT_KV_FLAG_PINSKETCH_D32}}) {
+            ocelot_kv_config_t cfg{};
+            cfg.key_bytes = 8u;
+            cfg.mode = OCELOT_KV_MODE_MAP;
+            cfg.value_kind = OCELOT_KV_VALUE_FIXED;
+            cfg.value_slot_bytes = 0u;
+            cfg.flags = flags;
+            cfg.max_records = 0u;
+            cfg.max_cells = (flags != 0u) ? 20u : 96u;
+            cfg.max_diff = 32u;
+            cfg.session_id[0] = static_cast<uint8_t>(0x74u + flags);
+
+            ocelot_kv_plan_t plan{};
+            CHECK(ocelot_kv_plan(&cfg, 1u, &plan) == OCELOT_OK);
+            AlignedBuf ews(plan.encoder_arena_bytes), dws(plan.decoder_arena_bytes);
+            ocelot_kv_encoder_t* enc = nullptr;
+            ocelot_kv_decoder_t* dec = nullptr;
+            CHECK(ocelot_kv_encoder_init(&cfg, ews.ptr, plan.encoder_arena_bytes, nullptr, &enc) == OCELOT_OK);
+            CHECK(ocelot_kv_decoder_init(&cfg, dws.ptr, plan.decoder_arena_bytes, nullptr, &dec) == OCELOT_OK);
+
+            /* Shared: 10..17; Remote-only INSERT: 100..104; Local-only DELETE: 0 (key zero!) and 200..203 */
+            std::vector<uint64_t> rk = {10,11,12,13,14,15,16,17, 100,101,102,103,104};
+            std::vector<uint64_t> lk = {10,11,12,13,14,15,16,17, 0,200,201,202,203};
+            ocelot_kv_batch_t eb{rk.data(), nullptr, nullptr, nullptr, nullptr, rk.size(), 0u};
+            ocelot_kv_batch_t db{lk.data(), nullptr, nullptr, nullptr, nullptr, lk.size(), 0u};
+            CHECK(ocelot_kv_encoder_ingest_batch(enc, &eb) == OCELOT_OK);
+            CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &db) == OCELOT_OK);
+
+            ocelot_progress_t prog{};
+            CHECK(run_kv_session(enc, dec, plan, (flags != 0u) ? 1u : 0u, 16u, 8u, prog) == OCELOT_OK);
+            CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 5u && prog.local_count == 5u);
+
+            /* Late continuation frame replay on stateless MAP decoder must not deref null local_meta! */
+            if (flags != 0u) {
+                size_t cfb = 0u, cw = 0u;
+                CHECK(ocelot_kv_frame_bytes(&plan, 1u, 16u, 4u, &cfb) == OCELOT_OK);
+                std::vector<uint8_t> cont(cfb);
+                CHECK(ocelot_kv_encoder_emit_cells(enc, 16u, 4u, cont.data(), cfb, &cw) == OCELOT_OK);
+                CHECK(ocelot_kv_decoder_ingest_frame(dec, cont.data(), cw) == OCELOT_OK);
+            }
+
+            ocelot_kv_diff_view_t view{};
+            CHECK(ocelot_kv_decoder_diff_view(dec, &view) == OCELOT_OK);
+            CHECK(view.count == 10u);
+            uint32_t ins_c = 0u, del_c = 0u;
+            for (size_t i = 0u; i < view.count; ++i) {
+                if (view.entries[i].op == OCELOT_KV_OP_INSERT) ++ins_c;
+                if (view.entries[i].op == OCELOT_KV_OP_DELETE) ++del_c;
+            }
+            CHECK(ins_c == 5u && del_c == 5u);
+        }
+    }
+
+    /* 6. B-BUG-P1-22 (MULTISET INT32_MAX + 5 wrap), B-BUG-P1-23 (reset exec=nullptr -> 1T),
+     *    B-BUG-P2-02 (max_cells=8 full queue), B-BUG-P2-03 (max_records & cell_start+cell_count overflow) */
+    {
+        ocelot_kv_config_t bad{};
+        bad.key_bytes = 8u;
+        bad.max_records = 0x40000000u;
+        bad.max_diff = 16u;
+        bad.session_id[0] = 0x77u;
+        ocelot_kv_plan_t bplan{};
+        CHECK(ocelot_kv_plan(&bad, 1u, &bplan) == OCELOT_INVALID_SIZE);
+
+        ocelot_kv_config_t mcfg{};
+        mcfg.key_bytes = 8u;
+        mcfg.mode = OCELOT_KV_MODE_MULTISET;
+        mcfg.max_records = 0u;
+        mcfg.max_cells = 32u;
+        mcfg.max_diff = 8u;
+        mcfg.session_id[0] = 0x78u;
+
+        std::atomic<uint32_t> pool_calls{0u};
+        ocelot_kv_plan_t p4{};
+        CHECK(ocelot_kv_plan(&mcfg, 4u, &p4) == OCELOT_OK);
+        AlignedBuf ews(p4.encoder_arena_bytes), dws(p4.decoder_arena_bytes);
+        ocelot_kv_encoder_t* enc = nullptr;
+        ocelot_kv_decoder_t* dec = nullptr;
+        {
+            AlignedBuf sc_e(p4.mt_worker_scratch_bytes * 3u), sc_d(p4.mt_worker_scratch_bytes * 3u);
+            ocelot_exec_t ex_e{4u, sync_4t_pool, &pool_calls, sc_e.ptr, sc_e.len};
+            ocelot_exec_t ex_d{4u, sync_4t_pool, &pool_calls, sc_d.ptr, sc_d.len};
+            CHECK(ocelot_kv_encoder_init(&mcfg, ews.ptr, p4.encoder_arena_bytes, &ex_e, &enc) == OCELOT_OK);
+            CHECK(ocelot_kv_decoder_init(&mcfg, dws.ptr, p4.decoder_arena_bytes, &ex_d, &dec) == OCELOT_OK);
+            /* Reset with exec=nullptr -> must drop stale scratch pointers before sc_e/sc_d are freed! */
+            CHECK(ocelot_kv_encoder_reset(enc, nullptr, nullptr, 0u) == OCELOT_OK);
+            CHECK(ocelot_kv_decoder_reset(dec, nullptr, nullptr, 0u) == OCELOT_OK);
+        }
+        pool_calls.store(0u);
+        std::vector<uint64_t> shared70(70u);
+        std::vector<int32_t> mult70(70u, 3);
+        for (uint32_t i = 0u; i < 70u; ++i) shared70[i] = 9000ULL + i;
+        ocelot_kv_batch_t sb70{shared70.data(), nullptr, nullptr, nullptr, mult70.data(), 70u, 0u};
+        CHECK(ocelot_kv_encoder_ingest_batch(enc, &sb70) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &sb70) == OCELOT_OK);
+        CHECK(pool_calls.load() == 0u);
+
+        /* Add two diff keys whose multiplicities sum > INT32_MAX in cell 0 (INT32_MAX + 5 wrap!) */
+        const uint64_t wrap_k[2] = {0xAAAABBBBCCCC0001ULL, 0xAAAABBBBCCCC0002ULL};
+        const int32_t wrap_m[2] = {INT32_MAX, 5};
+        ocelot_kv_batch_t wb{wrap_k, nullptr, nullptr, nullptr, wrap_m, 2u, 0u};
+        CHECK(ocelot_kv_encoder_ingest_batch(enc, &wb) == OCELOT_OK);
+
+        ocelot_progress_t prog{};
+        CHECK(run_kv_session(enc, dec, p4, 0u, 16u, 4u, prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 2u && prog.local_count == 0u);
+
+        /* B-BUG-P2-02: max_cells = 4 where a single key hits all 4 cells simultaneously (4 pure cells enqueued!) */
+        ocelot_kv_config_t qcfg{};
+        qcfg.key_bytes = 8u;
+        qcfg.mode = OCELOT_KV_MODE_MAP;
+        qcfg.value_slot_bytes = 0u;
+        qcfg.max_records = 8u;
+        qcfg.max_cells = 4u;
+        qcfg.max_diff = 4u;
+        qcfg.session_id[0] = 0x79u;
+        ocelot_kv_plan_t qplan{};
+        CHECK(ocelot_kv_plan(&qcfg, 1u, &qplan) == OCELOT_OK);
+        AlignedBuf qews(qplan.encoder_arena_bytes), qdws(qplan.decoder_arena_bytes);
+        ocelot_kv_encoder_t* qenc = nullptr;
+        ocelot_kv_decoder_t* qdec = nullptr;
+        CHECK(ocelot_kv_encoder_init(&qcfg, qews.ptr, qplan.encoder_arena_bytes, nullptr, &qenc) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_init(&qcfg, qdws.ptr, qplan.decoder_arena_bytes, nullptr, &qdec) == OCELOT_OK);
+
+        size_t qfb = 0u, qw = 0u;
+        CHECK(ocelot_kv_frame_bytes(&qplan, 0u, 0u, 4u, &qfb) == OCELOT_OK);
+        std::vector<uint8_t> qframe(qfb);
+        uint64_t all4_key = 0ULL;
+        bool found_all4 = false;
+        for (uint64_t cand = 1ULL; cand < 10000ULL; ++cand) {
+            CHECK(ocelot_kv_encoder_reset(qenc, nullptr, nullptr, 0u) == OCELOT_OK);
+            CHECK(ocelot_kv_encoder_upsert(qenc, &cand, nullptr, 0u, 1) == OCELOT_OK);
+            CHECK(ocelot_kv_encoder_emit_cells(qenc, 0u, 4u, qframe.data(), qfb, &qw) == OCELOT_OK);
+            /* Wire header is 48B; each wire cell is 28B with int32 count at offset 0 */
+            bool hit_all = true;
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                uint32_t cnt_le = 0u;
+                std::memcpy(&cnt_le, qframe.data() + 48u + c * qplan.wire_cell_bytes, 4u);
+                if (cnt_le != 1u) { hit_all = false; break; }
+            }
+            if (hit_all) {
+                all4_key = cand;
+                found_all4 = true;
+                break;
+            }
+        }
+        CHECK(found_all4 && all4_key != 0ULL);
+        CHECK(ocelot_kv_decoder_ingest_frame(qdec, qframe.data(), qw) == OCELOT_OK);
+        ocelot_progress_t qprog{};
+        CHECK(ocelot_kv_decoder_poll(qdec, UINT32_MAX, &qprog) == OCELOT_OK);
+        CHECK(qprog.kind == OCELOT_PROGRESS_VERIFIED && qprog.remote_count == 1u && qprog.local_count == 0u);
+    }
+
+    std::puts("  [PASS] Suite 11: Round-3 P0/P1/P2 regressions (FIXED value_lengths, key-0 PinSketch, atomic batch, slot compaction, stateless MAP, INT32_MAX wrap, reset->1T)");
+}
+
 } // namespace
 
 int main() {
@@ -1209,6 +1641,7 @@ int main() {
     test_suite8_mt_parity_and_zero_alloc();
     test_suite9_reorder_dup_and_hostile_wire();
     test_suite10_cross_isa_parity();
-    std::puts("PASS: test_kv_sync (10/10 suites passed)");
+    test_suite11_round3_bug_regressions();
+    std::puts("PASS: test_kv_sync (11/11 suites passed)");
     return 0;
 }

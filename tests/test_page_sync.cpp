@@ -638,6 +638,247 @@ static void test_suite5_mt_zero_alloc_hostile_and_cross_isa() {
     std::printf("  [PASS] Suite 5: 4T 1T==4T parity, 0 heap allocs, hostile VTC rejection & Cross-ISA parity (%u ISAs)\n", tested_isas);
 }
 
+static void noop_page_broken_pool(void*, uint32_t, ocelot_task_fn_t, void*) {}
+
+static ocelot_status_t fail_second_page_lookup(void* ctx, uint32_t page_no, const void** out_ptr) {
+    auto* count = static_cast<uint32_t*>(ctx);
+    ++(*count);
+    if (*count >= 2u) {
+        *out_ptr = nullptr;
+        return OCELOT_MISSING_KEY;
+    }
+    static const uint8_t dummy_zero[4096] = {};
+    (void)page_no;
+    *out_ptr = dummy_zero;
+    return OCELOT_OK;
+}
+
+static void test_suite6_round3_bug_regressions() {
+    static constexpr uint8_t kExp[32] = {
+        0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x01,
+        0x12,0x23,0x34,0x45,0x56,0x67,0x78,0x89,0x9a,0xab,0xbc,0xcd,0xde,0xef,0xf0,0x02
+    };
+
+    /* 1. B-BUG-P1-04: reset(keep_pages=1) with new session_id reconciled against fresh peer at new session_id */
+    for (uint8_t mode : {uint8_t{OCELOT_PAGE_MODE_PATCH_1RTT}, uint8_t{OCELOT_PAGE_MODE_ONEWAY_0RTT}}) {
+        for (uint8_t prf : {uint8_t{OCELOT_PRF_AES128_MMO}, uint8_t{OCELOT_PRF_SIPHASH24}}) {
+            uint64_t rng = 0x5152535455565758ULL ^ (mode * 17u) ^ prf;
+            MockDb db_a, db_b;
+            std::vector<uint8_t> pg(4096u);
+            for (uint32_t pno = 1u; pno <= 64u; ++pno) {
+                fill_prng(pg.data(), 4096u, rng);
+                db_a.put(pno, pg.data());
+                db_b.put(pno, pg.data());
+            }
+
+            ocelot_page_config_t cfg_s1{};
+            cfg_s1.page_bytes = 4096u;
+            cfg_s1.mode = mode;
+            cfg_s1.subpage_correct_t = (mode == OCELOT_PAGE_MODE_PATCH_1RTT) ? 1u : 2u;
+            cfg_s1.prf = prf;
+            cfg_s1.max_pages = 128u;
+            cfg_s1.max_dirty_pages = 16u;
+            cfg_s1.session_id[0] = 0x01u;
+            cfg_s1.exporter_32 = kExp;
+
+            ocelot_page_plan_t plan{};
+            CHECK(ocelot_page_plan(&cfg_s1, 1u, &plan) == OCELOT_OK);
+            AlignedBuf ws_a(plan.workspace_bytes), ws_b(plan.workspace_bytes);
+            ocelot_page_sync_t *sa = nullptr, *sb = nullptr;
+            CHECK(ocelot_page_sync_init(&cfg_s1, ws_a.ptr, plan.workspace_bytes, nullptr, &sa) == OCELOT_OK);
+            CHECK(ocelot_page_sync_ingest_pages(sa, db_a.page_nos.data(), db_a.pages.data(), 4096u, nullptr, nullptr, 64u) == OCELOT_OK);
+
+            /* Rotate session_id S1 -> S2 on A with keep_pages = 1 */
+            ocelot_page_config_t cfg_s2 = cfg_s1;
+            cfg_s2.session_id[0] = 0x02u;
+            cfg_s2.session_id[7] = 0x99u;
+            CHECK(ocelot_page_sync_reset(sa, &cfg_s2, nullptr, 1u) == OCELOT_OK);
+
+            /* Changing PRF or exporter with keep_pages = 1 must be rejected */
+            ocelot_page_config_t bad_prf = cfg_s2;
+            bad_prf.prf = static_cast<uint8_t>(prf ^ 1u);
+            CHECK(ocelot_page_sync_reset(sa, &bad_prf, nullptr, 1u) == OCELOT_INVALID_INPUT);
+
+            /* Mutate ONLY page 17 on A under session S2 */
+            std::vector<uint8_t> mod17(db_a.find(17u), db_a.find(17u) + 4096u);
+            mod17[3u * 64u + 5u] ^= 0x5Au;
+            db_a.put(17u, mod17.data());
+            const uint32_t p17 = 17u;
+            CHECK(ocelot_page_sync_ingest_pages(sa, &p17, mod17.data(), 4096u, nullptr, nullptr, 1u) == OCELOT_OK);
+
+            /* Fresh replica B initialized directly at session S2! */
+            CHECK(ocelot_page_sync_init(&cfg_s2, ws_b.ptr, plan.workspace_bytes, nullptr, &sb) == OCELOT_OK);
+            CHECK(ocelot_page_sync_ingest_pages(sb, db_b.page_nos.data(), db_b.pages.data(), 4096u, nullptr, nullptr, 64u) == OCELOT_OK);
+
+            const uint32_t mc = plan.resolved_max_cells;
+            std::vector<uint8_t> sk(48u + mc * plan.sketch_cell_bytes);
+            size_t sk_len = 0u;
+            ocelot_page_result_t res{};
+            if (mode == OCELOT_PAGE_MODE_PATCH_1RTT) {
+                CHECK(ocelot_page_sync_emit_sketch(sb, 0u, mc, sk.data(), sk.size(), &sk_len) == OCELOT_OK);
+                std::vector<uint8_t> patch(plan.max_patch_bytes);
+                size_t plen = 0u;
+                CHECK(ocelot_page_sync_build_patch(sa, sk.data(), &sk_len, 1u, MockDb::lookup_cb, &db_a, patch.data(), patch.size(), &plen) == OCELOT_OK);
+                CHECK(ocelot_page_sync_apply(sb, patch.data(), plen, MockDb::lookup_cb, &db_b, &res) == OCELOT_OK);
+            } else {
+                CHECK(ocelot_page_sync_emit_sketch(sa, 0u, mc, sk.data(), sk.size(), &sk_len) == OCELOT_OK);
+                CHECK(ocelot_page_sync_apply(sb, sk.data(), sk_len, MockDb::lookup_cb, &db_b, &res) == OCELOT_OK);
+            }
+            CHECK(res.action_count == 1u && res.healed_count == 1u);
+            CHECK(res.actions[0].page_no == 17u);
+            CHECK(std::memcmp(res.healed_pages + res.actions[0].healed_offset, mod17.data(), 4096u) == 0);
+        }
+    }
+
+    /* 2. B-BUG-P2-04: PATCH_1RTT unrecoverable (> t) 12-bit tag collision on 1 page downgrades ONLY that page
+     *    to NEEDS_FULL_FETCH while healing other dirty pages in the same patch! */
+    {
+        ocelot_page_config_t cfg{};
+        cfg.page_bytes = 4096u;
+        cfg.mode = OCELOT_PAGE_MODE_PATCH_1RTT;
+        cfg.subpage_correct_t = 1u; /* rescue_t = 1 -> 2 colliding sub-blocks exceed t! */
+        cfg.max_pages = 32u;
+        cfg.max_dirty_pages = 8u;
+        cfg.session_id[0] = 0x84u;
+
+        ocelot_page_plan_t plan{};
+        CHECK(ocelot_page_plan(&cfg, 1u, &plan) == OCELOT_OK);
+
+        auto get_tag12 = [&](uint32_t pno, const std::vector<uint8_t>& pg, uint32_t sub_idx) -> uint16_t {
+            AlignedBuf tws(plan.workspace_bytes);
+            ocelot_page_sync_t* ts = nullptr;
+            CHECK(ocelot_page_sync_init(&cfg, tws.ptr, plan.workspace_bytes, nullptr, &ts) == OCELOT_OK);
+            CHECK(ocelot_page_sync_ingest_pages(ts, &pno, pg.data(), 4096u, nullptr, nullptr, 1u) == OCELOT_OK);
+            std::vector<uint8_t> sk(plan.anchor_sketch_bytes);
+            size_t w = 0u;
+            CHECK(ocelot_page_sync_emit_sketch(ts, 0u, 1u, sk.data(), sk.size(), &w) == OCELOT_OK);
+            const uint8_t* tags96 = sk.data() + 92u;
+            const uint32_t p = sub_idx >> 1u;
+            const uint32_t v = static_cast<uint32_t>(tags96[3u * p + 0u]) |
+                               (static_cast<uint32_t>(tags96[3u * p + 1u]) << 8u) |
+                               (static_cast<uint32_t>(tags96[3u * p + 2u]) << 16u);
+            return static_cast<uint16_t>(((sub_idx & 1u) == 0u) ? (v & 0x0FFFu) : ((v >> 12u) & 0x0FFFu));
+        };
+
+        uint64_t rng = 0xCAFEBABE12345678ULL;
+        std::vector<uint8_t> p1_b(4096u), p2_b(4096u);
+        fill_prng(p1_b.data(), 4096u, rng);
+        fill_prng(p2_b.data(), 4096u, rng);
+        std::vector<uint8_t> p1_a = p1_b, p2_a = p2_b;
+        p1_a[4u * 64u + 1u] ^= 0x77u; /* normal 1-subblock mutation on page 1 */
+
+        /* Mine 2 > t colliding sub-blocks (indices 3 and 19) + 1 normal dirty sub-block (index 40) on page 2 */
+        for (uint32_t j : {3u, 19u}) {
+            const uint16_t tgt = get_tag12(2u, p2_b, j);
+            bool found = false;
+            for (uint32_t att = 1u; att < 100000u; ++att) {
+                std::memcpy(p2_a.data() + j * 64u, &att, 4u);
+                p2_a[j * 64u + 63u] ^= 0x51u;
+                if (std::memcmp(p2_a.data() + j * 64u, p2_b.data() + j * 64u, 64u) != 0 &&
+                    get_tag12(2u, p2_a, j) == tgt) {
+                    found = true;
+                    break;
+                }
+            }
+            CHECK(found);
+        }
+        p2_a[40u * 64u + 2u] ^= 0x33u;
+
+        MockDb prim, rep;
+        prim.put(1u, p1_a.data()); prim.put(2u, p2_a.data());
+        rep.put(1u, p1_b.data());  rep.put(2u, p2_b.data());
+
+        AlignedBuf pws(plan.workspace_bytes), rws(plan.workspace_bytes);
+        ocelot_page_sync_t *ps = nullptr, *rs = nullptr;
+        CHECK(ocelot_page_sync_init(&cfg, pws.ptr, plan.workspace_bytes, nullptr, &ps) == OCELOT_OK);
+        CHECK(ocelot_page_sync_init(&cfg, rws.ptr, plan.workspace_bytes, nullptr, &rs) == OCELOT_OK);
+        CHECK(ocelot_page_sync_ingest_pages(ps, prim.page_nos.data(), prim.pages.data(), 4096u, nullptr, nullptr, 2u) == OCELOT_OK);
+        CHECK(ocelot_page_sync_ingest_pages(rs, rep.page_nos.data(), rep.pages.data(), 4096u, nullptr, nullptr, 2u) == OCELOT_OK);
+
+        const uint32_t mc = plan.resolved_max_cells;
+        std::vector<uint8_t> sk(48u + mc * plan.sketch_cell_bytes);
+        size_t sk_len = 0u;
+        CHECK(ocelot_page_sync_emit_sketch(rs, 0u, mc, sk.data(), sk.size(), &sk_len) == OCELOT_OK);
+
+        /* B-BUG-P2-39: failing primary_lookup_fn on 2nd dirty page leaves patch_dst untouched and written_out == 0 */
+        std::vector<uint8_t> patch(plan.max_patch_bytes, 0xAAu);
+        size_t plen = 999u;
+        uint32_t cb_cnt = 0u;
+        CHECK(ocelot_page_sync_build_patch(ps, sk.data(), &sk_len, 1u, fail_second_page_lookup, &cb_cnt, patch.data(), patch.size(), &plen) == OCELOT_MISSING_KEY);
+        CHECK(plen == 0u && patch[0] == 0xAAu && patch[32] == 0xAAu);
+
+        CHECK(ocelot_page_sync_build_patch(ps, nullptr, nullptr, 0u, MockDb::lookup_cb, &prim, patch.data(), patch.size(), &plen) == OCELOT_OK);
+        ocelot_page_result_t res{};
+        CHECK(ocelot_page_sync_apply(rs, patch.data(), plen, MockDb::lookup_cb, &rep, &res) == OCELOT_OK);
+        CHECK(res.action_count == 2u && res.healed_count == 1u && res.needs_full_fetch_count == 1u);
+        CHECK(res.actions[0].page_no == 1u && res.actions[0].op == OCELOT_PAGE_OP_HEALED);
+        CHECK(std::memcmp(res.healed_pages + res.actions[0].healed_offset, p1_a.data(), 4096u) == 0);
+        CHECK(res.actions[1].page_no == 2u && res.actions[1].op == OCELOT_PAGE_OP_NEEDS_FULL_FETCH);
+        CHECK(res.needs_full_fetch[0].page_no == 2u);
+    }
+
+    /* 3. B-BUG-P1-23 (reset exec=nullptr -> 1T), B-BUG-P2-07 (broken MT thread_fn -> BAD_STATE),
+     *    B-BUG-P2-03 (overflowing cell_start+cell_count), B-BUG-P2-08 (overloaded max_cells -> EXHAUSTED) */
+    {
+        ocelot_page_config_t cfg{};
+        cfg.page_bytes = 4096u;
+        cfg.mode = OCELOT_PAGE_MODE_ONEWAY_0RTT;
+        cfg.subpage_correct_t = 1u;
+        cfg.max_pages = 64u;
+        cfg.max_dirty_pages = 32u;
+        cfg.max_cells = 16u;
+        cfg.session_id[0] = 0x85u;
+
+        ocelot_page_plan_t p4{};
+        CHECK(ocelot_page_plan(&cfg, 4u, &p4) == OCELOT_OK);
+        AlignedBuf ws(p4.workspace_bytes), sc_bad(p4.mt_worker_scratch_bytes * 3u);
+        ocelot_exec_t bad_ex{4u, noop_page_broken_pool, nullptr, sc_bad.ptr, sc_bad.len};
+        ocelot_page_sync_t* ps = nullptr;
+        CHECK(ocelot_page_sync_init(&cfg, ws.ptr, p4.workspace_bytes, &bad_ex, &ps) == OCELOT_OK);
+
+        std::vector<uint32_t> pnos(40u);
+        std::vector<uint8_t> pgs(40u * 4096u, 0x42u);
+        for (uint32_t i = 0u; i < 40u; ++i) {
+            pnos[i] = i + 1u;
+            pgs[i * 4096u] = static_cast<uint8_t>(i + 1u);
+        }
+        /* Broken 4T thread_fn must fail closed with OCELOT_BAD_STATE */
+        CHECK(ocelot_page_sync_ingest_pages(ps, pnos.data(), pgs.data(), 4096u, nullptr, nullptr, 40u) == OCELOT_BAD_STATE);
+
+        /* Reset with exec=nullptr drops broken 4T exec back to serial 1T! */
+        CHECK(ocelot_page_sync_reset(ps, nullptr, nullptr, 0u) == OCELOT_OK);
+        CHECK(ocelot_page_sync_ingest_pages(ps, pnos.data(), pgs.data(), 4096u, nullptr, nullptr, 28u) == OCELOT_OK);
+
+        AlignedBuf rws(p4.workspace_bytes);
+        ocelot_page_sync_t* rs = nullptr;
+        CHECK(ocelot_page_sync_init(&cfg, rws.ptr, p4.workspace_bytes, nullptr, &rs) == OCELOT_OK);
+
+        std::vector<uint8_t> sk(48u + 16u * p4.sketch_cell_bytes);
+        size_t sk_len = 0u;
+        CHECK(ocelot_page_sync_emit_sketch(ps, 0u, 16u, sk.data(), sk.size(), &sk_len) == OCELOT_OK);
+        ocelot_page_result_t res{};
+        /* 28 dirty pages into all 16 provisioned cells -> cannot peel, all cells exhausted -> OCELOT_EXHAUSTED! */
+        CHECK(ocelot_page_sync_apply(rs, sk.data(), sk_len, nullptr, nullptr, &res) == OCELOT_EXHAUSTED);
+
+        /* Crafted 0x21 continuation frame with cell_start = 0xFFFFFFFF, cell_count = 2 -> OCELOT_INVALID_SIZE */
+        CHECK(ocelot_page_sync_reset(rs, nullptr, nullptr, 0u) == OCELOT_OK);
+        uint8_t bad_cont[20 + 2 * 256] = {};
+        const uint32_t magic = OCELOT_PAGE_WIRE_MAGIC_SKETCH;
+        std::memcpy(bad_cont + 0u, &magic, 4u);
+        bad_cont[4] = 0x21u;
+        bad_cont[5] = sk[6];
+        bad_cont[6] = sk[7];
+        bad_cont[7] = 4u; /* 4 KiB */
+        const uint32_t cs_ov = 0xFFFFFFFFu, cc_ov = 2u;
+        std::memcpy(bad_cont + 8u, &cs_ov, 4u);
+        std::memcpy(bad_cont + 12u, &cc_ov, 4u);
+        std::memcpy(bad_cont + 16u, cfg.session_id, 4u);
+        CHECK(ocelot_page_sync_apply(rs, bad_cont, 20u + 2u * p4.sketch_cell_bytes, nullptr, nullptr, &res) == OCELOT_INVALID_SIZE);
+    }
+
+    std::puts("  [PASS] Suite 6: Round-3 P1/P2 regressions (keep_pages=1 session rotation, >t sparse collision NEEDS_FULL_FETCH, preflight lookup, broken MT pool, EXHAUSTED)");
+}
+
 } // namespace
 
 int main() {
@@ -647,6 +888,7 @@ int main() {
     test_suite3_forced_tag12_collision_rescue();
     test_suite4_oneway_0rtt_and_zero_stall_splits();
     test_suite5_mt_zero_alloc_hostile_and_cross_isa();
-    std::puts("PASS: test_page_sync (5/5 suites passed)");
+    test_suite6_round3_bug_regressions();
+    std::puts("PASS: test_page_sync (6/6 suites passed)");
     return 0;
 }

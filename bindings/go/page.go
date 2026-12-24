@@ -30,7 +30,16 @@ typedef struct {
     const uint8_t  *pages;
     size_t          count;
     size_t          stride;
+    int             is_sorted;
 } ocelot_go_page_tbl_t;
+
+static int ocelot_go_page_nos_is_sorted(const uint32_t *page_nos, size_t count) {
+    if (!page_nos || count <= 1u) return 1;
+    for (size_t i = 1u; i < count; ++i) {
+        if (page_nos[i - 1u] >= page_nos[i]) return 0;
+    }
+    return 1;
+}
 
 static ocelot_status_t ocelot_go_page_tbl_lookup(
     void *raw_ctx,
@@ -39,10 +48,27 @@ static ocelot_status_t ocelot_go_page_tbl_lookup(
 {
     const ocelot_go_page_tbl_t *t = (const ocelot_go_page_tbl_t *)raw_ctx;
     if (!t || !page_ptr_out) return OCELOT_INVALID_INPUT;
-    for (size_t i = 0u; i < t->count; ++i) {
-        if (t->page_nos[i] == page_no) {
-            *page_ptr_out = t->pages + i * t->stride;
-            return OCELOT_OK;
+    if (t->is_sorted) {
+        size_t lo = 0u, hi = t->count;
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1u);
+            const uint32_t cur = t->page_nos[mid];
+            if (cur == page_no) {
+                *page_ptr_out = t->pages + mid * t->stride;
+                return OCELOT_OK;
+            }
+            if (cur < page_no) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+    } else {
+        for (size_t i = 0u; i < t->count; ++i) {
+            if (t->page_nos[i] == page_no) {
+                *page_ptr_out = t->pages + i * t->stride;
+                return OCELOT_OK;
+            }
         }
     }
     *page_ptr_out = NULL;
@@ -63,10 +89,11 @@ static ocelot_status_t ocelot_go_page_build_patch(
     size_t *written_out)
 {
     ocelot_go_page_tbl_t tbl;
-    tbl.page_nos = page_nos;
-    tbl.pages    = pages;
-    tbl.count    = page_count;
-    tbl.stride   = page_stride;
+    tbl.page_nos  = page_nos;
+    tbl.pages     = pages;
+    tbl.count     = page_count;
+    tbl.stride    = page_stride;
+    tbl.is_sorted = ocelot_go_page_nos_is_sorted(page_nos, page_count);
     return ocelot_page_sync_build_patch(
         primary_sync,
         sketch_frames,
@@ -90,10 +117,11 @@ static ocelot_status_t ocelot_go_page_apply(
     ocelot_page_result_t *res_out)
 {
     ocelot_go_page_tbl_t tbl;
-    tbl.page_nos = page_nos;
-    tbl.pages    = pages;
-    tbl.count    = page_count;
-    tbl.stride   = page_stride;
+    tbl.page_nos  = page_nos;
+    tbl.pages     = pages;
+    tbl.count     = page_count;
+    tbl.stride    = page_stride;
+    tbl.is_sorted = ocelot_go_page_nos_is_sorted(page_nos, page_count);
     return ocelot_page_sync_apply(
         replica_sync,
         wire_data,

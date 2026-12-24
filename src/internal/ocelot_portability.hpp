@@ -127,6 +127,30 @@ static __forceinline bool __atomic_compare_exchange_n(
         ocelot_msvc_memorder(succ_mo), ocelot_msvc_memorder(fail_mo));
 }
 
+template <typename T, typename V>
+static __forceinline T __atomic_fetch_sub(T* ptr, V val, int mo) noexcept {
+    return std::atomic_ref<T>(*ptr).fetch_sub(static_cast<T>(val), ocelot_msvc_memorder(mo));
+}
+
+template <typename T, typename V>
+static __forceinline T __atomic_add_fetch(T* ptr, V val, int mo) noexcept {
+    const T step = static_cast<T>(val);
+    return std::atomic_ref<T>(*ptr).fetch_add(step, ocelot_msvc_memorder(mo)) + step;
+}
+
+template <typename T, typename V>
+static __forceinline T __atomic_exchange_n(T* ptr, V val, int mo) noexcept {
+    return std::atomic_ref<T>(*ptr).exchange(static_cast<T>(val), ocelot_msvc_memorder(mo));
+}
+
 #endif /* defined(_MSC_VER) && !defined(__clang__) */
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#  define OCELOT_PORTABLE_FORCE_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#  define OCELOT_PORTABLE_FORCE_INLINE __attribute__((always_inline)) inline
+#else
+#  define OCELOT_PORTABLE_FORCE_INLINE inline
+#endif
 
 #endif /* OCELOT_INTERNAL_PORTABILITY_HPP */

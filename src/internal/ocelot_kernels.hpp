@@ -72,6 +72,107 @@ static constexpr uint64_t kVtcChainXorLo   = 0x6A09E667F3BCC908ULL;
 static constexpr uint64_t kVtcChainXorHi   = 0xBB67AE8584CAA73BULL;
 static constexpr uint64_t kFeistelPadConst = 0x9E3779B97F4A7C15ULL;
 
+/* Shared Mersenne prime F_{2^61 - 1} arithmetic & SipHash-2-4 round (0 floats, 0 COMDAT) */
+static constexpr uint64_t kFp61Prime = 0x1FFFFFFFFFFFFFFFULL; /* 2^61 - 1 */
+
+static inline uint64_t ocelot_fp61_add(uint64_t a, uint64_t b) noexcept {
+    uint64_t s = a + b;
+    if (s >= kFp61Prime) s -= kFp61Prime;
+    return s;
+}
+
+static inline uint64_t ocelot_fp61_sub(uint64_t a, uint64_t b) noexcept {
+    return (a >= b) ? (a - b) : (kFp61Prime - (b - a));
+}
+
+static inline uint64_t ocelot_fp61_mul(uint64_t a, uint64_t b) noexcept {
+#if defined(__SIZEOF_INT128__)
+    __extension__ typedef unsigned __int128 ocelot_fp61_u128_t;
+    const ocelot_fp61_u128_t p = static_cast<ocelot_fp61_u128_t>(a) * static_cast<ocelot_fp61_u128_t>(b);
+    const uint64_t lo = static_cast<uint64_t>(p) & kFp61Prime;
+    const uint64_t hi = static_cast<uint64_t>(p >> 61u);
+    uint64_t s = lo + hi;
+    s = (s & kFp61Prime) + (s >> 61u);
+    if (s >= kFp61Prime) s -= kFp61Prime;
+    return s;
+#else
+    const uint64_t a0 = static_cast<uint32_t>(a);
+    const uint64_t a1 = a >> 32u;
+    const uint64_t b0 = static_cast<uint32_t>(b);
+    const uint64_t b1 = b >> 32u;
+    const uint64_t p00 = a0 * b0;
+    const uint64_t p01 = a0 * b1;
+    const uint64_t p10 = a1 * b0;
+    const uint64_t p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32u) + static_cast<uint32_t>(p01) + static_cast<uint32_t>(p10);
+    const uint64_t lo64 = (p00 & 0xFFFFFFFFULL) | (mid << 32u);
+    const uint64_t hi64 = p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u);
+    const uint64_t lo = lo64 & kFp61Prime;
+    const uint64_t hi = (lo64 >> 61u) | (hi64 << 3u);
+    uint64_t s = lo + hi;
+    s = (s & kFp61Prime) + (s >> 61u);
+    if (s >= kFp61Prime) s -= kFp61Prime;
+    return s;
+#endif
+}
+
+static inline void ocelot_sipround(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
+    auto rotl64 = [](uint64_t x, unsigned b) noexcept -> uint64_t {
+        return (x << b) | (x >> (64u - b));
+    };
+    v0 += v1;
+    v1 = rotl64(v1, 13u);
+    v1 ^= v0;
+    v0 = rotl64(v0, 32u);
+    v2 += v3;
+    v3 = rotl64(v3, 16u);
+    v3 ^= v2;
+    v0 += v3;
+    v3 = rotl64(v3, 21u);
+    v3 ^= v0;
+    v2 += v1;
+    v1 = rotl64(v1, 17u);
+    v1 ^= v2;
+    v2 = rotl64(v2, 32u);
+}
+
+/* Primitive Reed-Solomon GF(256) (0x11D: x^8 + x^4 + x^3 + x^2 + 1) shared split tables */
+consteval uint8_t v2_gf256_mul_0x11d_ce(uint8_t a, uint8_t b) {
+    uint8_t acc = 0u;
+    for (unsigned i = 0u; i < 8u; ++i) {
+        if ((b >> i) & 1u) acc ^= a;
+        const uint8_t hi = static_cast<uint8_t>(a & 0x80u);
+        a = static_cast<uint8_t>(a << 1u);
+        if (hi) a ^= 0x1Du;
+    }
+    return acc;
+}
+
+struct V2Gf256SplitTables {
+    alignas(64) uint8_t lo[256][16];
+    alignas(64) uint8_t hi[256][16];
+    alignas(64) uint8_t exp_pow[256];
+};
+
+consteval V2Gf256SplitTables v2_make_gf256_split_tables() {
+    V2Gf256SplitTables t{};
+    for (unsigned c = 0u; c < 256u; ++c) {
+        for (unsigned n = 0u; n < 16u; ++n) {
+            t.lo[c][n] = v2_gf256_mul_0x11d_ce(static_cast<uint8_t>(c), static_cast<uint8_t>(n));
+            t.hi[c][n] = v2_gf256_mul_0x11d_ce(static_cast<uint8_t>(c), static_cast<uint8_t>(n << 4u));
+        }
+    }
+    uint8_t cur = 1u;
+    for (unsigned k = 0u; k < 255u; ++k) {
+        t.exp_pow[k] = cur;
+        cur = v2_gf256_mul_0x11d_ce(cur, 0x02u);
+    }
+    t.exp_pow[255] = 1u;
+    return t;
+}
+
+extern const V2Gf256SplitTables kV2Gf256Tbl;
+
 /*
  * Rank-63 Artin-Schreier Right-Inverse Matrix H_AS (512 B in .rodata):
  *   For any h in GF(2^64) (0x1B) with Tr(h) = ((h >> 63) ^ (h >> 61)) & 1 == 0,

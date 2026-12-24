@@ -28,45 +28,24 @@ static constexpr uint32_t kKvMaxThreads = 64u;
 static constexpr int32_t  kKvSlotEmpty = -1;
 static constexpr int32_t  kKvSlotTombstone = -2;
 
+static inline int32_t kv_i32_wrap_add(int32_t a, int32_t b) noexcept {
+    return static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b));
+}
+
+static inline int32_t kv_i32_wrap_sub(int32_t a, int32_t b) noexcept {
+    return static_cast<int32_t>(static_cast<uint32_t>(a) - static_cast<uint32_t>(b));
+}
+
 static inline uint64_t kv_fp61_add(uint64_t a, uint64_t b) noexcept {
-    uint64_t s = a + b;
-    if (s >= kKvFp61Prime) s -= kKvFp61Prime;
-    return s;
+    return ocelot_fp61_add(a, b);
 }
 
 static inline uint64_t kv_fp61_sub(uint64_t a, uint64_t b) noexcept {
-    return (a >= b) ? (a - b) : (kKvFp61Prime - (b - a));
+    return ocelot_fp61_sub(a, b);
 }
 
 static inline uint64_t kv_fp61_mul(uint64_t a, uint64_t b) noexcept {
-#if defined(__SIZEOF_INT128__)
-    __extension__ typedef unsigned __int128 kv_u128_t;
-    const kv_u128_t p = static_cast<kv_u128_t>(a) * static_cast<kv_u128_t>(b);
-    const uint64_t lo = static_cast<uint64_t>(p) & kKvFp61Prime;
-    const uint64_t hi = static_cast<uint64_t>(p >> 61u);
-    uint64_t s = lo + hi;
-    s = (s & kKvFp61Prime) + (s >> 61u);
-    if (s >= kKvFp61Prime) s -= kKvFp61Prime;
-    return s;
-#else
-    const uint64_t a0 = static_cast<uint32_t>(a);
-    const uint64_t a1 = a >> 32u;
-    const uint64_t b0 = static_cast<uint32_t>(b);
-    const uint64_t b1 = b >> 32u;
-    const uint64_t p00 = a0 * b0;
-    const uint64_t p01 = a0 * b1;
-    const uint64_t p10 = a1 * b0;
-    const uint64_t p11 = a1 * b1;
-    const uint64_t mid = (p00 >> 32u) + static_cast<uint32_t>(p01) + static_cast<uint32_t>(p10);
-    const uint64_t lo64 = (p00 & 0xFFFFFFFFULL) | (mid << 32u);
-    const uint64_t hi64 = p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u);
-    const uint64_t lo = lo64 & kKvFp61Prime;
-    const uint64_t hi = (lo64 >> 61u) | (hi64 << 3u);
-    uint64_t s = lo + hi;
-    s = (s & kKvFp61Prime) + (s >> 61u);
-    if (s >= kKvFp61Prime) s -= kKvFp61Prime;
-    return s;
-#endif
+    return ocelot_fp61_mul(a, b);
 }
 
 static inline uint64_t kv_fp61_from_i64(int64_t m) noexcept {
@@ -132,13 +111,7 @@ static inline void kv_vtc128_accum_scaled(
 
 /* Portable SipHash-2-4-128 for arbitrary-length value envelopes & salts */
 static inline void kv_sipround(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
-    auto rotl64 = [](uint64_t x, unsigned b) noexcept -> uint64_t {
-        return (x << b) | (x >> (64u - b));
-    };
-    v0 += v1; v1 = rotl64(v1, 13u); v1 ^= v0; v0 = rotl64(v0, 32u);
-    v2 += v3; v3 = rotl64(v3, 16u); v3 ^= v2;
-    v0 += v3; v3 = rotl64(v3, 21u); v3 ^= v0;
-    v2 += v1; v1 = rotl64(v1, 17u); v1 ^= v2; v2 = rotl64(v2, 32u);
+    ocelot_sipround(v0, v1, v2, v3);
 }
 
 static OCELOT_NOINLINE void kv_siphash24_128_stream(
@@ -290,6 +263,7 @@ static ocelot_status_t kv_validate_and_resolve(
         }
     }
 
+    if (pub->max_records > 0x3FFFFFFFu) return OCELOT_INVALID_SIZE;
     if (pub->max_diff > OCELOT_KV_MAX_DIFF) return OCELOT_INVALID_SIZE;
     uint32_t mc = pub->max_cells;
     if (mc == 0u) {
@@ -362,7 +336,8 @@ struct KvStoredRecMeta {
     uint8_t  digest16[16];
     uint8_t  active;
     uint8_t  peeled;
-    uint8_t  pad[6];
+    uint8_t  pad[2];
+    int32_t  next_free;
 };
 static_assert(sizeof(KvStoredRecMeta) == 56u, "KvStoredRecMeta size check");
 
@@ -450,10 +425,10 @@ static OCELOT_NOINLINE ocelot_status_t kv_encode_value_envelope(
     uint32_t ov = 0u;
     if (cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_FIXED)) {
         if (val_len != vsb) return OCELOT_INVALID_SIZE;
-        if (vsb > 0u) memcpy(out_repr, raw_val, vsb);
+        if (vsb > 0u && out_repr != raw_val) memcpy(out_repr, raw_val, vsb);
     } else {
         if (val_len <= vsb) {
-            if (val_len > 0u) memcpy(out_repr, raw_val, val_len);
+            if (val_len > 0u && out_repr != raw_val) memcpy(out_repr, raw_val, val_len);
             if (vsb > val_len) memset(out_repr + val_len, 0, vsb - val_len);
         } else {
             if (vsb < 16u) return OCELOT_INVALID_SIZE;
@@ -644,7 +619,7 @@ static OCELOT_NOINLINE void kv_scatter_single_record(
         while (idx < max_c) {
             uint8_t* const cp = cells + static_cast<size_t>(idx) * stride;
             OcelotKvCellRamHdr* const h = reinterpret_cast<OcelotKvCellRamHdr*>(cp);
-            h->count += delta_cnt;
+            h->count = kv_i32_wrap_add(h->count, delta_cnt);
             h->meta32 ^= meta32;
             h->s0 ^= s0_contrib;
             h->s1 ^= s1_contrib;
@@ -670,7 +645,7 @@ static OCELOT_NOINLINE void kv_scatter_single_record(
         while (idx < max_c) {
             OcelotKvCellRamHdr* const h =
                 reinterpret_cast<OcelotKvCellRamHdr*>(cells + static_cast<size_t>(idx) * stride);
-            h->count += delta_cnt;
+            h->count = kv_i32_wrap_add(h->count, delta_cnt);
             h->s0 = kv_fp61_add(h->s0, s0_contrib);
             h->s1 = kv_fp61_add(h->s1, s1_contrib);
             h->s2 = kv_fp61_add(h->s2, s2_contrib);
@@ -797,6 +772,7 @@ static OCELOT_NOINLINE ocelot_status_t kv_accum_batch_range(
         if (cfg.mode == 0u) {
             uint32_t meta_tile[16];
             int32_t  mult_tile[16];
+            uint8_t  d16_tile[16][16];
             for (size_t j = 0u; j < n; ++j) {
                 const size_t ridx = pos + j;
                 const int32_t raw_m = batch.multiplicities ? batch.multiplicities[ridx] : 1;
@@ -812,15 +788,14 @@ static OCELOT_NOINLINE ocelot_status_t kv_accum_batch_range(
                 const uint8_t* const vptr = (vlen > 0u && vals_base != nullptr) ? (vals_base + voff) : nullptr;
                 const uint8_t* const kptr = keys_base + ridx * kb;
 
-                uint8_t d16[16];
                 uint64_t vlo = 0ULL, vhi = 0ULL;
                 const ocelot_status_t est = kv_encode_value_envelope(
-                    cfg, prf_val, kptr, vptr, vlen, meta_tile[j], repr_one, d16, wt_tile[j], vlo, vhi);
+                    cfg, prf_val, kptr, vptr, vlen, meta_tile[j], repr_one, d16_tile[j], wt_tile[j], vlo, vhi);
                 if (est != OCELOT_OK) return est;
 
                 core_vtc128_accum(io_vtc_lo, io_vtc_hi, vlo, vhi, mult_tile[j]);
                 if (opt_commit_acc != nullptr) {
-                    kv_commit_accum_one(prf_val, kptr, kb, meta_tile[j], d16, mult_tile[j], opt_commit_acc);
+                    kv_commit_accum_one(prf_val, kptr, kb, meta_tile[j], d16_tile[j], mult_tile[j], opt_commit_acc);
                 }
                 kv_unpack_key_map_limbs(kptr, kb, klimb_tile + j * cfg.map_limbs);
             }
@@ -838,7 +813,6 @@ static OCELOT_NOINLINE ocelot_status_t kv_accum_batch_range(
                                         ? static_cast<size_t>(batch.value_offsets[ridx])
                                         : (ridx * val_stride);
                 const uint8_t* const vptr = (vlen > 0u && vals_base != nullptr) ? (vals_base + voff) : nullptr;
-                const uint8_t* const kptr = keys_base + ridx * kb;
 
                 const uint8_t* repr_ptr = nullptr;
                 if (vsb > 0u) {
@@ -849,12 +823,7 @@ static OCELOT_NOINLINE ocelot_status_t kv_accum_batch_range(
                         if (vsb > vlen) memset(repr_one + vlen, 0, vsb - vlen);
                         repr_ptr = repr_one;
                     } else {
-                        uint64_t d0 = 0ULL, d1 = 0ULL;
-                        kv_siphash24_128_stream(
-                            prf_val.sip_item_k0, prf_val.sip_item_k1, 0x4B564F56u,
-                            kptr, kb, vlen, vptr, vlen, d0, d1);
-                        core_store_le64(repr_one + 0u, d0);
-                        core_store_le64(repr_one + 8u, d1);
+                        memcpy(repr_one, d16_tile[j], 16u);
                         if (vsb > 16u) memset(repr_one + 16u, 0, vsb - 16u);
                         repr_ptr = repr_one;
                     }
@@ -899,6 +868,8 @@ struct KvKeyIndex {
     uint32_t max_records;
     uint32_t num_used;
     uint32_t active_count;
+    uint32_t tomb_count;
+    int32_t  free_head;
     uint32_t key_bytes;
     uint64_t salt_k0;
     uint64_t salt_k1;
@@ -906,6 +877,8 @@ struct KvKeyIndex {
     void clear_entries() noexcept {
         num_used = 0u;
         active_count = 0u;
+        tomb_count = 0u;
+        free_head = -1;
         if (slots && slot_cap > 0u) {
             for (size_t i = 0u; i < slot_cap; ++i) slots[i] = kKvSlotEmpty;
         }
@@ -915,6 +888,8 @@ struct KvKeyIndex {
         if (slot_cap == 0u) {
             num_used = 0u;
             active_count = 0u;
+            tomb_count = 0u;
+            free_head = -1;
             return true;
         }
         if (!ocelot_next_local_hash_salt(salt_k0, salt_k1, prf_fallback)) return false;
@@ -943,6 +918,54 @@ struct KvKeyIndex {
         }
         if (opt_insert_pos) *opt_insert_pos = (first_tomb != SIZE_MAX) ? first_tomb : 0u;
         return -1;
+    }
+
+    void rebuild_active_slots(const KvStoredRecMeta* meta) noexcept {
+        if (!slots || slot_cap == 0u) return;
+        for (size_t i = 0u; i < slot_cap; ++i) slots[i] = kKvSlotEmpty;
+        tomb_count = 0u;
+        const size_t mask = slot_cap - 1u;
+        for (uint32_t idx = 0u; idx < num_used; ++idx) {
+            if (meta[idx].active == 1u) {
+                const uint8_t* const kp = keys + static_cast<size_t>(idx) * key_bytes;
+                size_t pos = static_cast<size_t>(kv_hash_key_salted(salt_k0, salt_k1, kp, key_bytes)) & mask;
+                while (slots[pos] != kKvSlotEmpty) pos = (pos + 1u) & mask;
+                slots[pos] = static_cast<int32_t>(idx);
+            }
+        }
+    }
+
+    uint32_t alloc_record_slot(size_t ins_pos, const uint8_t* kp, KvStoredRecMeta* meta) noexcept {
+        if (slots[ins_pos] == kKvSlotTombstone && tomb_count > 0u) {
+            --tomb_count;
+        }
+        uint32_t nidx = 0u;
+        if (free_head >= 0) {
+            nidx = static_cast<uint32_t>(free_head);
+            free_head = meta[nidx].next_free;
+        } else {
+            nidx = num_used++;
+        }
+        ++active_count;
+        memcpy(keys + static_cast<size_t>(nidx) * key_bytes, kp, key_bytes);
+        slots[ins_pos] = static_cast<int32_t>(nidx);
+        return nidx;
+    }
+
+    void maybe_compact_tombstones(const KvStoredRecMeta* meta) noexcept {
+        if (tomb_count > 0u && (static_cast<size_t>(active_count) + tomb_count) * 4u >= slot_cap * 3u) {
+            rebuild_active_slots(meta);
+        }
+    }
+
+    void free_record_slot(size_t slot_pos, uint32_t rec_idx, KvStoredRecMeta* meta) noexcept {
+        meta[rec_idx].active = 0u;
+        meta[rec_idx].multiplicity = 0;
+        meta[rec_idx].next_free = free_head;
+        free_head = static_cast<int32_t>(rec_idx);
+        slots[slot_pos] = kKvSlotTombstone;
+        --active_count;
+        ++tomb_count;
     }
 };
 
@@ -1061,6 +1084,7 @@ struct alignas(64) ocelot_kv_encoder_t {
     ocelot_exec_t                    bound_exec;
     ocelot_allocator_t               owned_alloc;
     bool                             owns_arena;
+    bool                             poisoned;
 };
 
 struct alignas(64) ocelot_kv_decoder_t {
@@ -1161,8 +1185,8 @@ static bool kv_slice_decoder_arena(
     const size_t bm_bytes = (static_cast<size_t>(cfg.max_cells) + 7u) / 8u;
     uint8_t* rxbm = static_cast<uint8_t*>(s.alloc(bm_bytes, 1u));
     uint8_t* qbm  = static_cast<uint8_t*>(s.alloc(bm_bytes, 1u));
-    uint32_t* pq  = static_cast<uint32_t*>(s.alloc(cfg.max_cells, sizeof(uint32_t)));
-    uint8_t* utile = static_cast<uint8_t*>(s.alloc(64u, cfg.ram_cell_stride));
+    uint32_t* pq  = static_cast<uint32_t*>(s.alloc(static_cast<size_t>(cfg.max_cells) + 1u, sizeof(uint32_t)));
+    uint8_t* utile = static_cast<uint8_t*>(s.alloc(1u, cfg.ram_cell_stride));
 
     const size_t lhcap = kv_next_pow2_slots(cfg.max_records);
     int32_t* lslots = (lhcap > 0u) ? static_cast<int32_t*>(s.alloc(lhcap, sizeof(int32_t))) : nullptr;
@@ -1331,7 +1355,8 @@ static inline void kv_enqueue_cell(ocelot_kv_decoder_t* dec, uint32_t c) noexcep
     if (kv_bm_get(dec->in_q_bitmap, c)) return;
     kv_bm_set(dec->in_q_bitmap, c);
     dec->peel_queue[dec->q_tail] = c;
-    dec->q_tail = (dec->q_tail + 1u == dec->cfg.max_cells) ? 0u : (dec->q_tail + 1u);
+    const uint32_t qcap = dec->cfg.max_cells + 1u;
+    dec->q_tail = (dec->q_tail + 1u == qcap) ? 0u : (dec->q_tail + 1u);
 }
 
 static OCELOT_NOINLINE void kv_sort_diff_entries(ocelot_kv_decoder_t* dec) noexcept {
@@ -1399,8 +1424,16 @@ static OCELOT_NOINLINE ocelot_status_t kv_try_verify_and_commit(ocelot_kv_decode
             const uint8_t* const kp = dec->diff_key_arena + e.key_offset;
             if (dec->cfg.mode == 0u) {
                 if (e.op == OCELOT_KV_OP_DELETE) {
-                    const KvStoredRecMeta& lm = dec->local_meta[e.local_index];
-                    kv_commit_accum_one(dec->prf_val, kp, kb, lm.meta32, lm.digest16, -1, recon);
+                    if (e.local_index != UINT32_MAX && dec->local_meta != nullptr) {
+                        const KvStoredRecMeta& lm = dec->local_meta[e.local_index];
+                        kv_commit_accum_one(dec->prf_val, kp, kb, lm.meta32, lm.digest16, -1, recon);
+                    } else {
+                        uint32_t m0 = 0u;
+                        uint8_t d16[16];
+                        uint64_t wt = 0ULL, vlo = 0ULL, vhi = 0ULL;
+                        (void)kv_encode_value_envelope(dec->cfg, dec->prf_val, kp, nullptr, 0u, m0, nullptr, d16, wt, vlo, vhi);
+                        kv_commit_accum_one(dec->prf_val, kp, kb, m0, d16, -1, recon);
+                    }
                 } else if (e.op == OCELOT_KV_OP_INSERT || e.op == OCELOT_KV_OP_INSERT_OVERSIZE) {
                     const uint32_t ov = (e.op == OCELOT_KV_OP_INSERT_OVERSIZE) ? 1u : 0u;
                     const uint32_t m32 = (ov << 31u) | e.value_bytes;
@@ -1455,6 +1488,7 @@ static OCELOT_NOINLINE void kv_cancel_peeled_delta(
     }
     if ((dec->cfg.flags & OCELOT_KV_FLAG_PINSKETCH_D32) != 0u && (delta_cnt & 1) != 0) {
         dec->kt->gf64_pinsketch_accum_d32(&wx0, 1u, dec->diff_pinsketch_odd);
+        dec->pinsketch_tried = false;
     }
 
     const uint32_t max_c = dec->cfg.max_cells;
@@ -1469,7 +1503,7 @@ static OCELOT_NOINLINE void kv_cancel_peeled_delta(
             uint8_t* const cp = dec->diff_cells + static_cast<size_t>(idx) * stride;
             OcelotKvCellRamHdr* const h = reinterpret_cast<OcelotKvCellRamHdr*>(cp);
             if (dec->cfg.mode == 0u) {
-                h->count -= delta_cnt;
+                h->count = kv_i32_wrap_sub(h->count, delta_cnt);
                 h->meta32 ^= delta_meta32;
                 h->s0 ^= delta_s0;
                 h->s1 ^= delta_s1;
@@ -1484,7 +1518,7 @@ static OCELOT_NOINLINE void kv_cancel_peeled_delta(
                     for (; off < vsb; ++off) rp[off] ^= delta_repr[off];
                 }
             } else {
-                h->count -= delta_cnt;
+                h->count = kv_i32_wrap_sub(h->count, delta_cnt);
                 h->s0 = kv_fp61_sub(h->s0, delta_s0);
                 h->s1 = kv_fp61_sub(h->s1, delta_s1);
                 h->s2 = kv_fp61_sub(h->s2, delta_s2);
@@ -1579,19 +1613,31 @@ static OCELOT_NOINLINE ocelot_status_t kv_try_peel_cell(ocelot_kv_decoder_t* dec
                      : static_cast<uint8_t>(OCELOT_KV_OP_INSERT);
             vtc_s1 = -1; v1_lo = vtc_a_lo; v1_hi = vtc_a_hi;
         } else if (cnt == -1) {
-            if (loc_idx < 0 || dec->local_meta[loc_idx].active == 0u || dec->local_meta[loc_idx].peeled != 0u) {
-                return OCELOT_NEED_MORE;
+            if (dec->cfg.max_records == 0u) {
+                if (vsb != 0u || dec->cfg.wire_has_meta != 0u || h->meta32 != 0u) {
+                    return OCELOT_NEED_MORE;
+                }
+                uint32_t m0 = 0u;
+                (void)kv_encode_value_envelope(
+                    dec->cfg, dec->prf_val, cand_key, nullptr, 0u, m0, nullptr, digest_a, w_a, vtc_a_lo, vtc_a_hi);
+                if (w_a != s0) return OCELOT_NEED_MORE;
+                op = static_cast<uint8_t>(OCELOT_KV_OP_DELETE);
+                vtc_s1 = +1; v1_lo = vtc_a_lo; v1_hi = vtc_a_hi;
+            } else {
+                if (loc_idx < 0 || dec->local_meta[loc_idx].active == 0u || dec->local_meta[loc_idx].peeled != 0u) {
+                    return OCELOT_NEED_MORE;
+                }
+                const KvStoredRecMeta& lm = dec->local_meta[loc_idx];
+                const uint32_t exp_meta = (dec->cfg.wire_has_meta != 0u) ? lm.meta32 : 0u;
+                if (lm.weight != s0 || h->meta32 != exp_meta) return OCELOT_NEED_MORE;
+                if (vsb > 0u) {
+                    const uint8_t* const lr = dec->local_repr + static_cast<size_t>(loc_idx) * vsb;
+                    if (memcmp(cell_repr, lr, vsb) != 0) return OCELOT_NEED_MORE;
+                    memcpy(delta_repr, lr, vsb);
+                }
+                op = static_cast<uint8_t>(OCELOT_KV_OP_DELETE);
+                vtc_s1 = +1; v1_lo = lm.vtc_lo; v1_hi = lm.vtc_hi;
             }
-            const KvStoredRecMeta& lm = dec->local_meta[loc_idx];
-            const uint32_t exp_meta = (dec->cfg.wire_has_meta != 0u) ? lm.meta32 : 0u;
-            if (lm.weight != s0 || h->meta32 != exp_meta) return OCELOT_NEED_MORE;
-            if (vsb > 0u) {
-                const uint8_t* const lr = dec->local_repr + static_cast<size_t>(loc_idx) * vsb;
-                if (memcmp(cell_repr, lr, vsb) != 0) return OCELOT_NEED_MORE;
-                memcpy(delta_repr, lr, vsb);
-            }
-            op = static_cast<uint8_t>(OCELOT_KV_OP_DELETE);
-            vtc_s1 = +1; v1_lo = lm.vtc_lo; v1_hi = lm.vtc_hi;
         } else {
             if (loc_idx < 0 || dec->local_meta[loc_idx].active == 0u || dec->local_meta[loc_idx].peeled != 0u) {
                 return OCELOT_NEED_MORE;
@@ -1664,6 +1710,7 @@ static OCELOT_NOINLINE ocelot_status_t kv_try_peel_cell(ocelot_kv_decoder_t* dec
         return OCELOT_OK;
     } else {
         const int32_t cnt = h->count;
+        if (cnt == 0 || cnt == INT32_MIN) return OCELOT_NEED_MORE;
         const uint64_t s0 = h->s0;
         const uint64_t s0_inv = kv_fp61_inv(s0);
         const uint64_t hat_tau = kv_fp61_mul(h->s1, s0_inv);
@@ -1733,19 +1780,291 @@ static OCELOT_NOINLINE ocelot_status_t kv_try_peel_cell(ocelot_kv_decoder_t* dec
     }
 }
 
+static OCELOT_NOINLINE bool kv_orient_stateless_pinsketch(
+    const ocelot_kv_decoder_t* dec,
+    uint32_t M,
+    const uint64_t plo[32],
+    const uint64_t phi[32],
+    const uint64_t vlo[32],
+    const uint64_t vhi[32],
+    int32_t out_cnt[32]) noexcept
+{
+    if (M == 0u) return (dec->diff_vtc_lo == 0ULL && dec->diff_vtc_hi == 0ULL);
+
+    const uint32_t max_c = (dec->max_rx_cell_plus1 < 64u) ? dec->max_rx_cell_plus1 : 64u;
+    uint32_t hit_mask[64] = {};
+    uint32_t c_idx[64] = {};
+    int32_t  target_b[64] = {};
+    uint32_t nrows = 0u;
+
+    for (uint32_t c = 0u; c < max_c; ++c) {
+        if (!kv_bm_get(dec->rx_bitmap, c)) continue;
+        const OcelotKvCellRamHdr* const h =
+            reinterpret_cast<const OcelotKvCellRamHdr*>(dec->diff_cells + static_cast<size_t>(c) * dec->cfg.ram_cell_stride);
+        uint32_t hmask = 0u;
+        int32_t hcnt = 0;
+        for (uint32_t j = 0u; j < M; ++j) {
+            if (ocelot_item_hits_cell(plo[j], phi[j], c, dec->sched_id)) {
+                hmask |= (1u << j);
+                ++hcnt;
+            }
+        }
+        const int64_t num = static_cast<int64_t>(hcnt) - static_cast<int64_t>(h->count);
+        if ((num & 1) != 0 || num < 0 || num > 2 * static_cast<int64_t>(hcnt)) return false;
+        hit_mask[nrows] = hmask;
+        c_idx[nrows] = c;
+        target_b[nrows] = static_cast<int32_t>(num / 2);
+        ++nrows;
+    }
+
+    uint64_t sum_vlo = 0ULL, sum_vhi = 0ULL;
+    for (uint32_t j = 0u; j < M; ++j) {
+        core_vtc128_accum(sum_vlo, sum_vhi, vlo[j], vhi[j], +1);
+    }
+    uint64_t w_lo = sum_vlo, w_hi = sum_vhi;
+    core_vtc128_accum(w_lo, w_hi, dec->diff_vtc_lo, dec->diff_vtc_hi, -1);
+    if ((w_lo & 1ULL) != 0ULL) return false;
+    const uint64_t target_vlo63 = (w_lo >> 1u) & 0x7FFFFFFFFFFFFFFFULL;
+
+    /* 1. Forced {0, 1} propagation from exact integer cell counts */
+    int8_t fixed_b[32];
+    for (uint32_t j = 0u; j < M; ++j) fixed_b[j] = -1;
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (uint32_t r = 0u; r < nrows; ++r) {
+            int32_t rem_t = target_b[r];
+            int32_t unfixed = 0;
+            for (uint32_t j = 0u; j < M; ++j) {
+                if (((hit_mask[r] >> j) & 1u) == 0u) continue;
+                if (fixed_b[j] >= 0) rem_t -= static_cast<int32_t>(fixed_b[j]);
+                else ++unfixed;
+            }
+            if (rem_t < 0 || rem_t > unfixed) return false;
+            if (unfixed > 0 && (rem_t == 0 || rem_t == unfixed)) {
+                const int8_t val = (rem_t == 0) ? 0 : 1;
+                for (uint32_t j = 0u; j < M; ++j) {
+                    if (((hit_mask[r] >> j) & 1u) != 0u && fixed_b[j] < 0) fixed_b[j] = val;
+                }
+                progress = true;
+            }
+        }
+    }
+
+    auto verify_full_mask = [&](uint32_t bmask) noexcept -> bool {
+        uint64_t tv_lo = dec->diff_vtc_lo, tv_hi = dec->diff_vtc_hi;
+        for (uint32_t j = 0u; j < M; ++j) {
+            const int32_t sgn = ((bmask >> j) & 1u) ? +1 : -1; /* cancel: -cnt_j = -(1 - 2*b_j) */
+            core_vtc128_accum(tv_lo, tv_hi, vlo[j], vhi[j], sgn);
+        }
+        if (tv_lo != 0ULL || tv_hi != 0ULL) return false;
+        for (uint32_t r = 0u; r < nrows; ++r) {
+            const uint32_t sub = bmask & hit_mask[r];
+            if (static_cast<int32_t>(__builtin_popcount(sub)) != target_b[r]) return false;
+        }
+        for (uint32_t j = 0u; j < M; ++j) {
+            out_cnt[j] = ((bmask >> j) & 1u) ? -1 : +1;
+        }
+        return true;
+    };
+
+    /* 2. Partition unfixed variables into multi_cols (hit >= 1 cell c > 0) vs c0_cols (hit only cell 0) */
+    uint32_t multi_cols[32], c0_cols[32];
+    uint32_t n_multi = 0u, n_c0 = 0u;
+    uint32_t fixed_mask = 0u;
+    uint64_t fixed_vlo63 = 0ULL;
+    for (uint32_t j = 0u; j < M; ++j) {
+        if (fixed_b[j] >= 0) {
+            if (fixed_b[j] == 1) {
+                fixed_mask |= (1u << j);
+                fixed_vlo63 = (fixed_vlo63 + vlo[j]) & 0x7FFFFFFFFFFFFFFFULL;
+            }
+            continue;
+        }
+        bool hits_pos = false;
+        for (uint32_t r = 0u; r < nrows; ++r) {
+            if (c_idx[r] > 0u && ((hit_mask[r] >> j) & 1u) != 0u) {
+                hits_pos = true;
+                break;
+            }
+        }
+        if (hits_pos) multi_cols[n_multi++] = j;
+        else          c0_cols[n_c0++] = j;
+    }
+
+    const uint32_t k_left = n_c0 / 2u;
+    const uint32_t k_right = n_c0 - k_left;
+    if (k_left > 8u || k_right > 8u) return false;
+
+    /* 3. GF(2) RREF over multi_cols from cells c > 0 (plus VTC bit-1 parity when n_c0 == 0) */
+    uint32_t gf2_mat[65] = {};
+    uint8_t  gf2_rhs[65] = {};
+    uint32_t neq = 0u;
+    for (uint32_t r = 0u; r < nrows; ++r) {
+        if (c_idx[r] == 0u && n_c0 > 0u) continue;
+        int32_t rem_t = target_b[r] - static_cast<int32_t>(__builtin_popcount(fixed_mask & hit_mask[r]));
+        if (rem_t < 0) return false;
+        uint32_t row = 0u;
+        for (uint32_t mc = 0u; mc < n_multi; ++mc) {
+            if (((hit_mask[r] >> multi_cols[mc]) & 1u) != 0u) row |= (1u << mc);
+        }
+        gf2_mat[neq] = row;
+        gf2_rhs[neq] = static_cast<uint8_t>(rem_t & 1);
+        ++neq;
+    }
+
+    int32_t piv_row_for_col[32];
+    for (uint32_t mc = 0u; mc < n_multi; ++mc) piv_row_for_col[mc] = -1;
+    uint32_t rank = 0u;
+    for (uint32_t mc = 0u; mc < n_multi; ++mc) {
+        uint32_t sel = neq;
+        for (uint32_t r = rank; r < neq; ++r) {
+            if (((gf2_mat[r] >> mc) & 1u) != 0u) { sel = r; break; }
+        }
+        if (sel == neq) continue;
+        if (sel != rank) {
+            const uint32_t tr = gf2_mat[rank]; gf2_mat[rank] = gf2_mat[sel]; gf2_mat[sel] = tr;
+            const uint8_t tb = gf2_rhs[rank]; gf2_rhs[rank] = gf2_rhs[sel]; gf2_rhs[sel] = tb;
+        }
+        for (uint32_t r = 0u; r < neq; ++r) {
+            if (r != rank && ((gf2_mat[r] >> mc) & 1u) != 0u) {
+                gf2_mat[r] ^= gf2_mat[rank];
+                gf2_rhs[r] ^= gf2_rhs[rank];
+            }
+        }
+        piv_row_for_col[mc] = static_cast<int32_t>(rank);
+        ++rank;
+    }
+    for (uint32_t r = rank; r < neq; ++r) {
+        if (gf2_mat[r] == 0u && gf2_rhs[r] != 0u) return false;
+    }
+
+    uint32_t free_cols[32];
+    uint32_t n_free = 0u;
+    for (uint32_t mc = 0u; mc < n_multi; ++mc) {
+        if (piv_row_for_col[mc] < 0) free_cols[n_free++] = mc;
+    }
+    if (n_free > 12u) return false;
+
+    uint32_t b0_multi = 0u;
+    uint32_t basis_multi[12] = {};
+    for (uint32_t mc = 0u; mc < n_multi; ++mc) {
+        if (piv_row_for_col[mc] >= 0 && gf2_rhs[piv_row_for_col[mc]] != 0u) {
+            b0_multi |= (1u << multi_cols[mc]);
+        }
+    }
+    for (uint32_t f = 0u; f < n_free; ++f) {
+        const uint32_t fc = free_cols[f];
+        uint32_t vec = (1u << multi_cols[fc]);
+        for (uint32_t mc = 0u; mc < n_multi; ++mc) {
+            const int32_t pr = piv_row_for_col[mc];
+            if (pr >= 0 && ((gf2_mat[pr] >> fc) & 1u) != 0u) {
+                vec |= (1u << multi_cols[mc]);
+            }
+        }
+        basis_multi[f] = vec;
+    }
+
+    /* Precompute Meet-in-the-Middle left half for c0_cols (<= 256 entries, 2 KiB stack) */
+    const uint32_t n_left = 1u << k_left;
+    const uint32_t n_right = 1u << k_right;
+    uint64_t left_sum63[256];
+    uint32_t left_bmask[256];
+    for (uint32_t lm = 0u; lm < n_left; ++lm) {
+        uint64_t s = 0ULL;
+        uint32_t bm = 0u;
+        for (uint32_t i = 0u; i < k_left; ++i) {
+            if (((lm >> i) & 1u) != 0u) {
+                const uint32_t col = c0_cols[i];
+                s = (s + vlo[col]) & 0x7FFFFFFFFFFFFFFFULL;
+                bm |= (1u << col);
+            }
+        }
+        left_sum63[lm] = s;
+        left_bmask[lm] = bm;
+    }
+
+    uint64_t right_sum63[256];
+    uint32_t right_bmask[256];
+    for (uint32_t rm = 0u; rm < n_right; ++rm) {
+        uint64_t s = 0ULL;
+        uint32_t bm = 0u;
+        for (uint32_t i = 0u; i < k_right; ++i) {
+            if (((rm >> i) & 1u) != 0u) {
+                const uint32_t col = c0_cols[k_left + i];
+                s = (s + vlo[col]) & 0x7FFFFFFFFFFFFFFFULL;
+                bm |= (1u << col);
+            }
+        }
+        right_sum63[rm] = s;
+        right_bmask[rm] = bm;
+    }
+
+    const uint32_t n_aff = 1u << n_free;
+    for (uint32_t am = 0u; am < n_aff; ++am) {
+        uint32_t mmask = fixed_mask | b0_multi;
+        for (uint32_t f = 0u; f < n_free; ++f) {
+            if (((am >> f) & 1u) != 0u) mmask ^= basis_multi[f];
+        }
+        bool cells_ok = true;
+        for (uint32_t r = 0u; r < nrows; ++r) {
+            if (c_idx[r] == 0u) continue;
+            if (static_cast<int32_t>(__builtin_popcount(mmask & hit_mask[r])) != target_b[r]) {
+                cells_ok = false;
+                break;
+            }
+        }
+        if (!cells_ok) continue;
+
+        if (n_c0 == 0u) {
+            if (verify_full_mask(mmask)) return true;
+            continue;
+        }
+
+        uint64_t mv63 = fixed_vlo63;
+        for (uint32_t mc = 0u; mc < n_multi; ++mc) {
+            const uint32_t col = multi_cols[mc];
+            if (((mmask >> col) & 1u) != 0u) mv63 = (mv63 + vlo[col]) & 0x7FFFFFFFFFFFFFFFULL;
+        }
+        const uint64_t need_c0_63 = (target_vlo63 - mv63) & 0x7FFFFFFFFFFFFFFFULL;
+        for (uint32_t rm = 0u; rm < n_right; ++rm) {
+            const uint64_t want_l = (need_c0_63 - right_sum63[rm]) & 0x7FFFFFFFFFFFFFFFULL;
+            for (uint32_t lm = 0u; lm < n_left; ++lm) {
+                if (left_sum63[lm] == want_l) {
+                    if (verify_full_mask(mmask | left_bmask[lm] | right_bmask[rm])) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static OCELOT_NOINLINE ocelot_status_t kv_try_pinsketch_closure(ocelot_kv_decoder_t* dec) noexcept {
     if ((dec->cfg.flags & OCELOT_KV_FLAG_PINSKETCH_D32) == 0u || dec->pinsketch_tried || !dec->anchor_received) {
         return OCELOT_NEED_MORE;
     }
+    if (!kv_bm_get(dec->rx_bitmap, 0u)) return OCELOT_NEED_MORE;
     dec->pinsketch_tried = true;
+
+    const OcelotKvCellRamHdr* const cell0 = reinterpret_cast<const OcelotKvCellRamHdr*>(dec->diff_cells);
+    const int32_t expected_parity = static_cast<int32_t>(static_cast<uint32_t>(cell0->count) & 1u);
 
     uint64_t roots[32];
     uint32_t n_roots = 0u;
-    if (!ocelot_pinsketch_solve_d32(dec->kt, dec->diff_pinsketch_odd, roots, n_roots)) {
+    if (!ocelot_pinsketch_solve_cap(dec->kt, dec->diff_pinsketch_odd, 32u, expected_parity, roots, n_roots)) {
         return OCELOT_NEED_MORE;
     }
 
     const uint32_t kb = dec->cfg.key_bytes;
+    uint8_t  rem_keys[32][8] = {};
+    uint64_t rem_root[32] = {};
+    uint64_t rem_plo[32] = {}, rem_phi[32] = {}, rem_wx0[32] = {};
+    uint64_t rem_wt[32] = {}, rem_vlo[32] = {}, rem_vhi[32] = {};
+    uint8_t  rem_d16[32][16] = {};
+    int32_t  rem_loc_idx[32] = {};
+    int32_t  rem_cnt[32] = {};
+    uint32_t M = 0u;
+
     for (uint32_t r = 0u; r < n_roots; ++r) {
         uint8_t rk[8] = {};
         if (kb == 4u) {
@@ -1754,52 +2073,79 @@ static OCELOT_NOINLINE ocelot_status_t kv_try_pinsketch_closure(ocelot_kv_decode
         } else {
             core_store_le64(rk, roots[r]);
         }
-        size_t peel_ins_pos = 0u;
-        if (dec->peeled_index.find_slot(rk, &peel_ins_pos) >= 0) continue;
+        if (dec->peeled_index.find_slot(rk) >= 0) continue;
 
-        const int32_t loc_idx = dec->local_index.find_slot(rk);
-        const bool in_local = (loc_idx >= 0 && dec->local_meta[loc_idx].active != 0u);
-        const int32_t cnt = in_local ? -1 : +1;
-
-        if (dec->peeled_count >= dec->cfg.max_diff || dec->peeled_count >= dec->diff_entry_cap) {
-            dec->capacity_exceeded = true;
-            return OCELOT_CAPACITY;
-        }
-
-        uint64_t plo = 0ULL, phi = 0ULL, wx0 = 0ULL, dv0 = 0ULL, dv1 = 0ULL;
+        memcpy(rem_keys[M], rk, kb);
+        rem_root[M] = roots[r];
+        uint64_t dv0 = 0ULL, dv1 = 0ULL;
         uint32_t dtag = 0u;
-        dec->kt->prf_eval_batch(&dec->prf_loc, rk, 1u, &plo, &phi, &dtag, &wx0, &dv0, &dv1, 1);
+        dec->kt->prf_eval_batch(&dec->prf_loc, rk, 1u, &rem_plo[M], &rem_phi[M], &dtag, &rem_wx0[M], &dv0, &dv1, 1);
 
         uint32_t meta0 = 0u;
-        uint8_t d16[16];
-        uint64_t wt = 0ULL, vlo = 0ULL, vhi = 0ULL;
-        (void)kv_encode_value_envelope(dec->cfg, dec->prf_val, rk, nullptr, 0u, meta0, nullptr, d16, wt, vlo, vhi);
-        uint64_t klimbs[4] = {roots[r], 0ULL, 0ULL, 0ULL};
+        (void)kv_encode_value_envelope(
+            dec->cfg, dec->prf_val, rk, nullptr, 0u, meta0, nullptr, rem_d16[M], rem_wt[M], rem_vlo[M], rem_vhi[M]);
+        rem_loc_idx[M] = -1;
+        ++M;
+    }
+
+    if (dec->cfg.max_records > 0u) {
+        int32_t sum_cnt = 0;
+        uint64_t tv_lo = dec->diff_vtc_lo, tv_hi = dec->diff_vtc_hi;
+        for (uint32_t j = 0u; j < M; ++j) {
+            const int32_t lidx = dec->local_index.find_slot(rem_keys[j]);
+            const bool in_loc = (lidx >= 0 && dec->local_meta[lidx].active != 0u && dec->local_meta[lidx].peeled == 0u);
+            rem_loc_idx[j] = in_loc ? lidx : -1;
+            rem_cnt[j] = in_loc ? -1 : +1;
+            sum_cnt = kv_i32_wrap_add(sum_cnt, rem_cnt[j]);
+            core_vtc128_accum(tv_lo, tv_hi, rem_vlo[j], rem_vhi[j], -static_cast<int64_t>(rem_cnt[j]));
+        }
+        if (sum_cnt != cell0->count || tv_lo != 0ULL || tv_hi != 0ULL) {
+            return OCELOT_NEED_MORE;
+        }
+    } else {
+        if (!kv_orient_stateless_pinsketch(dec, M, rem_plo, rem_phi, rem_vlo, rem_vhi, rem_cnt)) {
+            return OCELOT_NEED_MORE;
+        }
+    }
+
+    if (dec->peeled_count + M > dec->cfg.max_diff || dec->peeled_count + M > dec->diff_entry_cap) {
+        dec->capacity_exceeded = true;
+        return OCELOT_CAPACITY;
+    }
+
+    for (uint32_t j = 0u; j < M; ++j) {
+        size_t peel_ins_pos = 0u;
+        if (dec->peeled_index.find_slot(rem_keys[j], &peel_ins_pos) >= 0) continue;
+
+        uint64_t klimbs[4] = {rem_root[j], 0ULL, 0ULL, 0ULL};
         uint64_t s1_c = 0ULL, s2_c = 0ULL, up_c[4] = {};
-        dec->kt->kv_moments_batch(&wt, klimbs, 1u, dec->alpha64, 1u, &s1_c, &s2_c, nullptr);
+        dec->kt->kv_moments_batch(&rem_wt[j], klimbs, 1u, dec->alpha64, 1u, &s1_c, &s2_c, nullptr);
 
         const uint32_t eidx = dec->peeled_count;
         const uint32_t koff = eidx * kb;
-        memcpy(dec->diff_key_arena + koff, rk, kb);
+        memcpy(dec->diff_key_arena + koff, rem_keys[j], kb);
         dec->peeled_index.slots[peel_ins_pos] = static_cast<int32_t>(eidx);
         dec->peeled_index.num_used = eidx + 1u;
         dec->peeled_index.active_count = eidx + 1u;
-        if (in_local) dec->local_meta[loc_idx].peeled = 1u;
+
+        const bool is_del = (rem_cnt[j] < 0);
+        if (is_del && rem_loc_idx[j] >= 0) dec->local_meta[rem_loc_idx[j]].peeled = 1u;
 
         ocelot_kv_diff_entry_t& ent = dec->diff_entries[eidx];
         memset(&ent, 0, sizeof(ent));
         ent.key_offset         = koff;
-        ent.delta_multiplicity = cnt;
-        ent.local_index        = in_local ? static_cast<uint32_t>(loc_idx) : UINT32_MAX;
-        ent.op                 = in_local ? static_cast<uint8_t>(OCELOT_KV_OP_DELETE)
-                                          : static_cast<uint8_t>(OCELOT_KV_OP_INSERT);
-        if (!in_local) memcpy(ent.remote_digest128, d16, 16u);
+        ent.delta_multiplicity = rem_cnt[j];
+        ent.local_index        = (is_del && rem_loc_idx[j] >= 0) ? static_cast<uint32_t>(rem_loc_idx[j]) : UINT32_MAX;
+        ent.op                 = is_del ? static_cast<uint8_t>(OCELOT_KV_OP_DELETE)
+                                        : static_cast<uint8_t>(OCELOT_KV_OP_INSERT);
+        if (!is_del) memcpy(ent.remote_digest128, rem_d16[j], 16u);
         dec->peeled_count = eidx + 1u;
 
         kv_cancel_peeled_delta(
-            dec, plo, phi, wx0, cnt, 0u, wt, s1_c, s2_c, up_c,
-            nullptr, -static_cast<int64_t>(cnt), vlo, vhi, 0, 0ULL, 0ULL);
+            dec, rem_plo[j], rem_phi[j], rem_wx0[j], rem_cnt[j], 0u, rem_wt[j], s1_c, s2_c, up_c,
+            nullptr, -static_cast<int64_t>(rem_cnt[j]), rem_vlo[j], rem_vhi[j], 0, 0ULL, 0ULL);
     }
+    dec->pinsketch_tried = true;
     return kv_try_verify_and_commit(dec);
 }
 
@@ -1875,12 +2221,12 @@ ocelot_status_t ocelot_kv_frame_bytes(
     size_t *bytes_out)
 {
     if (!plan || !bytes_out) return OCELOT_INVALID_INPUT;
-    if (cell_count == 0u || cell_start > OCELOT_MAX_CELL || cell_count - 1u > OCELOT_MAX_CELL - cell_start) {
+    if (cell_count == 0u || static_cast<uint64_t>(cell_start) + static_cast<uint64_t>(cell_count) > static_cast<uint64_t>(OCELOT_MAX_CELL) + 1ULL) {
         return OCELOT_INVALID_SIZE;
     }
     if (cell_start > 0u && cell_count > 65535u) return OCELOT_INVALID_SIZE;
     if (plan->wire_cell_bytes < 28u || plan->resolved_max_cells == 0u) return OCELOT_INVALID_INPUT;
-    if (cell_start >= plan->resolved_max_cells || cell_count > plan->resolved_max_cells - cell_start) {
+    if (static_cast<uint64_t>(cell_start) + static_cast<uint64_t>(cell_count) > static_cast<uint64_t>(plan->resolved_max_cells)) {
         return OCELOT_INVALID_SIZE;
     }
 
@@ -1960,7 +2306,7 @@ ocelot_status_t ocelot_kv_wire_header_decode(
         h.cell_count = static_cast<uint32_t>(p[6] | (static_cast<uint32_t>(p[7]) << 8u));
         h.cell_start = ocelot::core_load_le32(p + 8u);
         if (h.cell_start == 0u || h.cell_count == 0u ||
-            h.cell_start > OCELOT_MAX_CELL || h.cell_count - 1u > OCELOT_MAX_CELL - h.cell_start) {
+            static_cast<uint64_t>(h.cell_start) + static_cast<uint64_t>(h.cell_count) > static_cast<uint64_t>(ocelot::kMaxProvisionedCells)) {
             return OCELOT_CORRUPT;
         }
         memcpy(h.session_id, p + 12u, 8u);
@@ -2099,6 +2445,9 @@ ocelot_status_t ocelot_kv_encoder_reset(
     uint32_t keep_records)
 {
     if (!encoder || keep_records > 1u) return OCELOT_INVALID_INPUT;
+    if (keep_records != 0u && (encoder->cfg.max_records == 0u || encoder->poisoned)) {
+        return (encoder->cfg.max_records == 0u) ? OCELOT_INVALID_INPUT : OCELOT_BAD_STATE;
+    }
 
     if ((config && ocelot::spans_overlap(encoder->arena_base, encoder->arena_capacity, config, sizeof(*config))) ||
         (exec && ocelot::spans_overlap(encoder->arena_base, encoder->arena_capacity, exec, sizeof(*exec)))) {
@@ -2107,8 +2456,17 @@ ocelot_status_t ocelot_kv_encoder_reset(
     uint8_t saved_exp[32] = {};
     uint8_t saved_com[32] = {};
     ocelot_kv_config_t synth{};
-    const ocelot_kv_config_t* eff_cfg = config;
-    if (!eff_cfg) {
+    if (config) {
+        synth = *config;
+        if (config->exporter_32) {
+            memcpy(saved_exp, config->exporter_32, 32u);
+            synth.exporter_32 = saved_exp;
+        }
+        if (config->remote_commitment_32) {
+            memcpy(saved_com, config->remote_commitment_32, 32u);
+            synth.remote_commitment_32 = saved_com;
+        }
+    } else {
         if (encoder->cfg.has_exporter) memcpy(saved_exp, encoder->cfg.exporter, 32u);
         if (encoder->cfg.has_remote_commit) memcpy(saved_com, encoder->cfg.remote_commit, 32u);
         synth.key_bytes            = static_cast<uint8_t>(encoder->cfg.key_bytes);
@@ -2125,11 +2483,15 @@ ocelot_status_t ocelot_kv_encoder_reset(
         memcpy(synth.session_id, encoder->cfg.session_id, 16u);
         synth.exporter_32          = encoder->cfg.has_exporter ? saved_exp : nullptr;
         synth.remote_commitment_32 = encoder->cfg.has_remote_commit ? saved_com : nullptr;
-        eff_cfg = &synth;
     }
+    const ocelot_kv_config_t* eff_cfg = &synth;
 
-    const ocelot_exec_t saved_exec = exec ? *exec : encoder->bound_exec;
-    const ocelot_exec_t* eff_exec = (exec || encoder->bound_exec.num_threads > 1u) ? &saved_exec : nullptr;
+    ocelot_exec_t saved_exec{};
+    const ocelot_exec_t* eff_exec = nullptr;
+    if (exec) {
+        saved_exec = *exec;
+        eff_exec = &saved_exec;
+    }
     const uint32_t req_nt = (eff_exec && eff_exec->num_threads > 1u) ? eff_exec->num_threads : 1u;
     ocelot_kv_plan_t plan{};
     const ocelot_status_t pst = ocelot_kv_plan(eff_cfg, req_nt, &plan);
@@ -2188,6 +2550,7 @@ ocelot_status_t ocelot_kv_encoder_reset(
     encoder->alpha64    = a64;
     encoder->alpha_fp61 = afp;
     encoder->bound_exec = valid_exec;
+    encoder->poisoned   = false;
     encoder->vtc_lo     = 0ULL;
     encoder->vtc_hi     = 0ULL;
     memset(encoder->pinsketch_odd, 0, sizeof(encoder->pinsketch_odd));
@@ -2216,10 +2579,201 @@ ocelot_status_t ocelot_kv_encoder_reset(
         ocelot::kv_apply_prepared_record(
             rcfg, kt, prf_loc, prf_val, encoder->sched_id, a64, afp,
             kp, wire_meta, rp, rm.digest16, rm.weight, rm.vtc_lo, rm.vtc_hi, rm.multiplicity,
-            encoder->cells, encoder->vtc_lo, encoder->vtc_hi, encoder->pinsketch_odd, encoder->commit_acc);
+            encoder->cells, encoder->vtc_lo, encoder->vtc_hi, encoder->pinsketch_odd, nullptr);
     }
     return OCELOT_OK;
 }
+
+namespace ocelot {
+namespace {
+
+/* Atomic pre-validation + reversible index staging for maintained (max_records > 0) & stateless batches */
+static ocelot_status_t kv_prevalidate_and_stage_batch(
+    const KvResolvedConfig& cfg,
+    const OcelotPrfCtx& prf_val,
+    const ocelot_kv_batch_t& batch,
+    KvKeyIndex* opt_index,
+    KvStoredRecMeta* opt_meta,
+    uint8_t* opt_repr,
+    uint64_t* opt_local_commit) noexcept
+{
+    if (!batch.keys) return OCELOT_INVALID_INPUT;
+    const uint32_t kb = cfg.key_bytes;
+    const uint32_t vsb = cfg.value_slot_bytes;
+    const size_t vstride = (batch.value_stride != 0u) ? batch.value_stride : static_cast<size_t>(vsb);
+    const uint8_t* const kbase = static_cast<const uint8_t*>(batch.keys);
+    const uint8_t* const vbase = static_cast<const uint8_t*>(batch.values);
+
+    if (cfg.mode == 0u) {
+        if (cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN)) {
+            if (!batch.value_lengths) return OCELOT_INVALID_INPUT;
+        } else {
+            if (batch.value_lengths != nullptr) return OCELOT_INVALID_INPUT;
+            if (vsb > 0u && !batch.values) return OCELOT_INVALID_INPUT;
+        }
+    } else {
+        if (batch.value_lengths != nullptr) return OCELOT_INVALID_INPUT;
+    }
+
+    for (size_t i = 0u; i < batch.count; ++i) {
+        const int32_t mu = batch.multiplicities ? batch.multiplicities[i] : 1;
+        if (cfg.mode == 0u) {
+            if (mu != 1) return OCELOT_INVALID_INPUT;
+            const uint32_t vlen = (cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN))
+                                      ? batch.value_lengths[i]
+                                      : vsb;
+            if (vlen > 0x7FFFFFFFu) return OCELOT_INVALID_SIZE;
+            if (cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN) && vlen > vsb && vsb < 16u) {
+                return OCELOT_INVALID_SIZE;
+            }
+            if (vlen > 0u && vbase == nullptr) return OCELOT_INVALID_INPUT;
+        } else {
+            if (mu == 0 || mu == INT32_MIN) return OCELOT_INVALID_INPUT;
+        }
+    }
+
+    if (!opt_index || cfg.max_records == 0u) return OCELOT_OK;
+
+    const uint32_t saved_num_used = opt_index->num_used;
+    const uint32_t saved_active   = opt_index->active_count;
+    const int32_t  saved_free     = opt_index->free_head;
+
+    auto rollback_staged = [&]() noexcept {
+        /* Restore any slots popped from free_head or appended past saved_num_used */
+        for (uint32_t idx = 0u; idx < opt_index->num_used; ++idx) {
+            if (opt_meta[idx].active == 2u) {
+                opt_meta[idx].active = 0u;
+                opt_meta[idx].multiplicity = 0;
+            } else if (opt_meta[idx].active == 1u && opt_meta[idx].peeled == 2u) {
+                opt_meta[idx].peeled = 0u;
+                opt_meta[idx].next_free = -1;
+            }
+        }
+        opt_index->num_used = saved_num_used;
+        opt_index->active_count = saved_active;
+        opt_index->free_head = saved_free;
+        opt_index->rebuild_active_slots(opt_meta);
+    };
+
+    for (size_t i = 0u; i < batch.count; ++i) {
+        const uint8_t* const kp = kbase + i * kb;
+        const int32_t mu = batch.multiplicities ? batch.multiplicities[i] : 1;
+        size_t ins_pos = 0u;
+        const int32_t existing = opt_index->find_slot(kp, &ins_pos);
+
+        if (cfg.mode == 0u) {
+            if (existing >= 0 && opt_meta[existing].active != 0u) {
+                rollback_staged();
+                return OCELOT_DUPLICATE_KEY;
+            }
+            if (opt_index->active_count >= cfg.max_records) {
+                rollback_staged();
+                return OCELOT_CAPACITY;
+            }
+            const uint32_t nidx = opt_index->alloc_record_slot(ins_pos, kp, opt_meta);
+            KvStoredRecMeta& m = opt_meta[nidx];
+            const int32_t prev_nf = m.next_free;
+            memset(&m, 0, sizeof(m));
+            m.next_free = prev_nf;
+            m.active = 2u;
+            m.multiplicity = 1;
+        } else {
+            if (existing >= 0 && opt_meta[existing].active != 0u) {
+                KvStoredRecMeta& m = opt_meta[existing];
+                const int64_t cur_mu = (m.active == 2u)
+                    ? static_cast<int64_t>(m.multiplicity)
+                    : (static_cast<int64_t>(m.multiplicity) + ((m.peeled == 2u) ? static_cast<int64_t>(m.next_free) : 0LL));
+                const int64_t nmu = cur_mu + static_cast<int64_t>(mu);
+                if (nmu < INT32_MIN + 1 || nmu > INT32_MAX) {
+                    rollback_staged();
+                    return OCELOT_INVALID_INPUT;
+                }
+                if (m.active == 2u) {
+                    if (nmu == 0) {
+                        opt_index->free_record_slot(ins_pos, static_cast<uint32_t>(existing), opt_meta);
+                    } else {
+                        m.multiplicity = static_cast<int32_t>(nmu);
+                    }
+                } else {
+                    m.peeled = 2u;
+                    m.next_free = static_cast<int32_t>(nmu - static_cast<int64_t>(m.multiplicity));
+                }
+            } else {
+                if (opt_index->active_count >= cfg.max_records) {
+                    rollback_staged();
+                    return OCELOT_CAPACITY;
+                }
+                const uint32_t nidx = opt_index->alloc_record_slot(ins_pos, kp, opt_meta);
+                KvStoredRecMeta& m = opt_meta[nidx];
+                const int32_t prev_nf = m.next_free;
+                memset(&m, 0, sizeof(m));
+                m.next_free = prev_nf;
+                m.active = 2u;
+                m.multiplicity = mu;
+            }
+        }
+    }
+
+    /* Commit staged index updates & compute stored envelopes (0 errors possible after pre-validation!) */
+    if (cfg.mode == 0u) {
+        for (size_t i = 0u; i < batch.count; ++i) {
+            const uint8_t* const kp = kbase + i * kb;
+            const int32_t ridx = opt_index->find_slot(kp);
+            KvStoredRecMeta& m = opt_meta[ridx];
+            const uint32_t vlen = (cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN))
+                                      ? batch.value_lengths[i]
+                                      : vsb;
+            const size_t voff = batch.value_offsets ? static_cast<size_t>(batch.value_offsets[i]) : (i * vstride);
+            const uint8_t* const vp = (vlen > 0u && vbase != nullptr) ? (vbase + voff) : nullptr;
+            alignas(64) uint8_t repr_buf[OCELOT_KV_MAX_INLINE_BYTES];
+            (void)kv_encode_value_envelope(
+                cfg, prf_val, kp, vp, vlen, m.meta32, repr_buf, m.digest16, m.weight, m.vtc_lo, m.vtc_hi);
+            m.active = 1u;
+            m.peeled = 0u;
+            if (vsb > 0u && opt_repr != nullptr) {
+                memcpy(opt_repr + static_cast<size_t>(ridx) * vsb, repr_buf, vsb);
+            }
+            if (opt_local_commit != nullptr) {
+                kv_commit_accum_one(prf_val, kp, kb, m.meta32, m.digest16, +1, opt_local_commit);
+            }
+        }
+    } else {
+        for (uint32_t idx = 0u; idx < opt_index->num_used; ++idx) {
+            KvStoredRecMeta& m = opt_meta[idx];
+            if (m.active == 2u) {
+                const uint8_t* const kp = opt_index->keys + static_cast<size_t>(idx) * kb;
+                uint32_t m0 = 0u;
+                (void)kv_encode_value_envelope(cfg, prf_val, kp, nullptr, 0u, m0, nullptr, m.digest16, m.weight, m.vtc_lo, m.vtc_hi);
+                m.active = 1u;
+                m.peeled = 0u;
+                if (opt_local_commit != nullptr) {
+                    kv_commit_accum_one(prf_val, kp, kb, 0u, m.digest16, m.multiplicity, opt_local_commit);
+                }
+            } else if (m.active == 1u && m.peeled == 2u) {
+                const int32_t delta = m.next_free;
+                const int32_t nmu = static_cast<int32_t>(static_cast<int64_t>(m.multiplicity) + static_cast<int64_t>(delta));
+                m.peeled = 0u;
+                m.next_free = -1;
+                const uint8_t* const kp = opt_index->keys + static_cast<size_t>(idx) * kb;
+                if (opt_local_commit != nullptr && delta != 0) {
+                    kv_commit_accum_one(prf_val, kp, kb, 0u, m.digest16, delta, opt_local_commit);
+                }
+                if (nmu == 0) {
+                    size_t pos = 0u;
+                    const int32_t found = opt_index->find_slot(kp, &pos);
+                    if (found >= 0) opt_index->free_record_slot(pos, idx, opt_meta);
+                } else {
+                    m.multiplicity = nmu;
+                }
+            }
+        }
+    }
+    opt_index->maybe_compact_tombstones(opt_meta);
+    return OCELOT_OK;
+}
+
+} // namespace
+} // namespace ocelot
 
 ocelot_status_t ocelot_kv_encoder_upsert(
     ocelot_kv_encoder_t *encoder,
@@ -2229,12 +2783,11 @@ ocelot_status_t ocelot_kv_encoder_upsert(
     int32_t multiplicity)
 {
     if (!encoder || !key) return OCELOT_INVALID_INPUT;
-    if (encoder->cfg.max_records == 0u) return OCELOT_BAD_STATE;
+    if (encoder->poisoned || encoder->cfg.max_records == 0u) return OCELOT_BAD_STATE;
     if (multiplicity == INT32_MIN) return OCELOT_INVALID_INPUT;
 
     const uint8_t* const kp = static_cast<const uint8_t*>(key);
     const uint8_t* const vp = static_cast<const uint8_t*>(value);
-    const uint32_t kb = encoder->cfg.key_bytes;
     const uint32_t vsb = encoder->cfg.value_slot_bytes;
 
     size_t ins_pos = 0u;
@@ -2252,10 +2805,7 @@ ocelot_status_t ocelot_kv_encoder_upsert(
                 encoder->sched_id, encoder->alpha64, encoder->alpha_fp61,
                 kp, old_wmeta, old_r, old_m.digest16, old_m.weight, old_m.vtc_lo, old_m.vtc_hi, -1,
                 encoder->cells, encoder->vtc_lo, encoder->vtc_hi, encoder->pinsketch_odd, nullptr);
-            ocelot::kv_commit_accum_one(encoder->prf_val, kp, kb, old_m.meta32, old_m.digest16, -1, encoder->commit_acc);
-            old_m.active = 0u;
-            encoder->index.slots[ins_pos] = ocelot::kKvSlotTombstone;
-            --encoder->index.active_count;
+            encoder->index.free_record_slot(ins_pos, static_cast<uint32_t>(slot_idx), encoder->rec_meta);
             return OCELOT_OK;
         }
 
@@ -2278,14 +2828,11 @@ ocelot_status_t ocelot_kv_encoder_upsert(
                 encoder->sched_id, encoder->alpha64, encoder->alpha_fp61,
                 kp, old_wmeta, old_r, old_m.digest16, old_m.weight, old_m.vtc_lo, old_m.vtc_hi, -1,
                 encoder->cells, encoder->vtc_lo, encoder->vtc_hi, encoder->pinsketch_odd, nullptr);
-            ocelot::kv_commit_accum_one(encoder->prf_val, kp, kb, old_m.meta32, old_m.digest16, -1, encoder->commit_acc);
-
             ocelot::kv_apply_prepared_record(
                 encoder->cfg, encoder->kt, encoder->prf_loc, encoder->prf_val,
                 encoder->sched_id, encoder->alpha64, encoder->alpha_fp61,
                 kp, new_wmeta, new_repr, new_d16, new_wt, new_vlo, new_vhi, +1,
                 encoder->cells, encoder->vtc_lo, encoder->vtc_hi, encoder->pinsketch_odd, nullptr);
-            ocelot::kv_commit_accum_one(encoder->prf_val, kp, kb, new_meta32, new_d16, +1, encoder->commit_acc);
 
             old_m.meta32 = new_meta32;
             old_m.weight = new_wt;
@@ -2296,11 +2843,8 @@ ocelot_status_t ocelot_kv_encoder_upsert(
             return OCELOT_OK;
         }
 
-        if (encoder->index.num_used >= encoder->cfg.max_records) return OCELOT_CAPACITY;
-        const uint32_t nidx = encoder->index.num_used++;
-        ++encoder->index.active_count;
-        memcpy(encoder->index.keys + static_cast<size_t>(nidx) * kb, kp, kb);
-        encoder->index.slots[ins_pos] = static_cast<int32_t>(nidx);
+        if (encoder->index.active_count >= encoder->cfg.max_records) return OCELOT_CAPACITY;
+        const uint32_t nidx = encoder->index.alloc_record_slot(ins_pos, kp, encoder->rec_meta);
         ocelot::KvStoredRecMeta& nm = encoder->rec_meta[nidx];
         memset(&nm, 0, sizeof(nm));
         nm.weight       = new_wt;
@@ -2311,13 +2855,13 @@ ocelot_status_t ocelot_kv_encoder_upsert(
         nm.active       = 1u;
         memcpy(nm.digest16, new_d16, 16u);
         if (vsb > 0u) memcpy(encoder->rec_repr + static_cast<size_t>(nidx) * vsb, new_repr, vsb);
+        encoder->index.maybe_compact_tombstones(encoder->rec_meta);
 
         ocelot::kv_apply_prepared_record(
             encoder->cfg, encoder->kt, encoder->prf_loc, encoder->prf_val,
             encoder->sched_id, encoder->alpha64, encoder->alpha_fp61,
             kp, new_wmeta, new_repr, new_d16, new_wt, new_vlo, new_vhi, +1,
             encoder->cells, encoder->vtc_lo, encoder->vtc_hi, encoder->pinsketch_odd, nullptr);
-        ocelot::kv_commit_accum_one(encoder->prf_val, kp, kb, new_meta32, new_d16, +1, encoder->commit_acc);
         return OCELOT_OK;
     }
 
@@ -2335,23 +2879,17 @@ ocelot_status_t ocelot_kv_encoder_upsert(
             encoder->cfg, encoder->kt, encoder->prf_loc, encoder->prf_val,
             encoder->sched_id, encoder->alpha64, encoder->alpha_fp61,
             kp, 0u, nullptr, d16, wt, vlo, vhi, multiplicity,
-            encoder->cells, encoder->vtc_lo, encoder->vtc_hi, nullptr, encoder->commit_acc);
+            encoder->cells, encoder->vtc_lo, encoder->vtc_hi, nullptr, nullptr);
         if (next_mu == 0) {
-            rm.active = 0u;
-            rm.multiplicity = 0;
-            encoder->index.slots[ins_pos] = ocelot::kKvSlotTombstone;
-            --encoder->index.active_count;
+            encoder->index.free_record_slot(ins_pos, static_cast<uint32_t>(slot_idx), encoder->rec_meta);
         } else {
             rm.multiplicity = static_cast<int32_t>(next_mu);
         }
         return OCELOT_OK;
     }
 
-    if (encoder->index.num_used >= encoder->cfg.max_records) return OCELOT_CAPACITY;
-    const uint32_t nidx = encoder->index.num_used++;
-    ++encoder->index.active_count;
-    memcpy(encoder->index.keys + static_cast<size_t>(nidx) * kb, kp, kb);
-    encoder->index.slots[ins_pos] = static_cast<int32_t>(nidx);
+    if (encoder->index.active_count >= encoder->cfg.max_records) return OCELOT_CAPACITY;
+    const uint32_t nidx = encoder->index.alloc_record_slot(ins_pos, kp, encoder->rec_meta);
     ocelot::KvStoredRecMeta& nm = encoder->rec_meta[nidx];
     memset(&nm, 0, sizeof(nm));
     nm.weight       = wt;
@@ -2360,11 +2898,12 @@ ocelot_status_t ocelot_kv_encoder_upsert(
     nm.multiplicity = multiplicity;
     nm.active       = 1u;
     memcpy(nm.digest16, d16, 16u);
+    encoder->index.maybe_compact_tombstones(encoder->rec_meta);
     ocelot::kv_apply_prepared_record(
         encoder->cfg, encoder->kt, encoder->prf_loc, encoder->prf_val,
         encoder->sched_id, encoder->alpha64, encoder->alpha_fp61,
         kp, 0u, nullptr, d16, wt, vlo, vhi, multiplicity,
-        encoder->cells, encoder->vtc_lo, encoder->vtc_hi, nullptr, encoder->commit_acc);
+        encoder->cells, encoder->vtc_lo, encoder->vtc_hi, nullptr, nullptr);
     return OCELOT_OK;
 }
 
@@ -2373,47 +2912,14 @@ ocelot_status_t ocelot_kv_encoder_ingest_batch(
     const ocelot_kv_batch_t *batch)
 {
     if (!encoder || !batch) return OCELOT_INVALID_INPUT;
+    if (encoder->poisoned) return OCELOT_BAD_STATE;
     if (batch->count == 0u) return OCELOT_OK;
-    if (!batch->keys) return OCELOT_INVALID_INPUT;
-    if (encoder->cfg.mode == 0u &&
-        encoder->cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN) &&
-        !batch->value_lengths) {
-        return OCELOT_INVALID_INPUT;
-    }
-    if (encoder->cfg.mode == 0u &&
-        encoder->cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_FIXED) &&
-        encoder->cfg.value_slot_bytes > 0u && !batch->values) {
-        return OCELOT_INVALID_INPUT;
-    }
 
-    if (encoder->cfg.max_records > 0u) {
-        const uint32_t kb = encoder->cfg.key_bytes;
-        const uint32_t vsb = encoder->cfg.value_slot_bytes;
-        const size_t vstride = (batch->value_stride != 0u) ? batch->value_stride : static_cast<size_t>(vsb);
-        const uint8_t* const kbase = static_cast<const uint8_t*>(batch->keys);
-        const uint8_t* const vbase = static_cast<const uint8_t*>(batch->values);
-
-        for (size_t i = 0u; i < batch->count; ++i) {
-            const uint8_t* const kp = kbase + i * kb;
-            const int32_t mu = batch->multiplicities ? batch->multiplicities[i] : 1;
-            if (encoder->cfg.mode == 0u) {
-                if (mu != 1) return OCELOT_INVALID_INPUT;
-                const int32_t ex = encoder->index.find_slot(kp);
-                if (ex >= 0 && encoder->rec_meta[ex].active != 0u) return OCELOT_DUPLICATE_KEY;
-                const uint32_t vlen = (encoder->cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN))
-                                          ? batch->value_lengths[i]
-                                          : vsb;
-                const size_t voff = batch->value_offsets ? static_cast<size_t>(batch->value_offsets[i]) : (i * vstride);
-                const uint8_t* const vp = (vlen > 0u && vbase != nullptr) ? (vbase + voff) : nullptr;
-                const ocelot_status_t ust = ocelot_kv_encoder_upsert(encoder, kp, vp, vlen, 1);
-                if (ust != OCELOT_OK) return ust;
-            } else {
-                const ocelot_status_t ust = ocelot_kv_encoder_upsert(encoder, kp, nullptr, 0u, mu);
-                if (ust != OCELOT_OK) return ust;
-            }
-        }
-        return OCELOT_OK;
-    }
+    const ocelot_status_t pst = ocelot::kv_prevalidate_and_stage_batch(
+        encoder->cfg, encoder->prf_val, *batch,
+        (encoder->cfg.max_records > 0u) ? &encoder->index : nullptr,
+        encoder->rec_meta, encoder->rec_repr, nullptr);
+    if (pst != OCELOT_OK) return pst;
 
     const uint32_t nt = encoder->bound_exec.num_threads;
     if (nt > 1u && encoder->bound_exec.thread_fn && batch->count >= 64u) {
@@ -2443,8 +2949,7 @@ ocelot_status_t ocelot_kv_encoder_ingest_batch(
             ctx.w0_vtc_lo   = encoder->vtc_lo;
             ctx.w0_vtc_hi   = encoder->vtc_hi;
             memcpy(ctx.w0_pin, encoder->pinsketch_odd, sizeof(ctx.w0_pin));
-            memcpy(ctx.w0_commit, encoder->commit_acc, sizeof(ctx.w0_commit));
-            ctx.want_commit = true;
+            ctx.want_commit = false;
             ctx.workers     = workers;
             ctx.expected_nt = nt;
 
@@ -2453,18 +2958,27 @@ ocelot_status_t ocelot_kv_encoder_ingest_batch(
 
             if (__atomic_load_n(&ctx.bad_cb, __ATOMIC_ACQUIRE) != 0u ||
                 __atomic_load_n(&ctx.w0_done, __ATOMIC_ACQUIRE) != 2u) {
+                encoder->poisoned = true;
                 return OCELOT_BAD_STATE;
             }
-            if (ctx.w0_err != 0u) return static_cast<ocelot_status_t>(ctx.w0_err);
+            if (ctx.w0_err != 0u) {
+                encoder->poisoned = true;
+                return static_cast<ocelot_status_t>(ctx.w0_err);
+            }
             for (uint32_t w = 0u; w < aux; ++w) {
-                if (__atomic_load_n(&workers[w].completed, __ATOMIC_ACQUIRE) != 2u) return OCELOT_BAD_STATE;
-                if (workers[w].bad_err != 0u) return static_cast<ocelot_status_t>(workers[w].bad_err);
+                if (__atomic_load_n(&workers[w].completed, __ATOMIC_ACQUIRE) != 2u) {
+                    encoder->poisoned = true;
+                    return OCELOT_BAD_STATE;
+                }
+                if (workers[w].bad_err != 0u) {
+                    encoder->poisoned = true;
+                    return static_cast<ocelot_status_t>(workers[w].bad_err);
+                }
             }
 
             encoder->vtc_lo = ctx.w0_vtc_lo;
             encoder->vtc_hi = ctx.w0_vtc_hi;
             memcpy(encoder->pinsketch_odd, ctx.w0_pin, sizeof(encoder->pinsketch_odd));
-            memcpy(encoder->commit_acc, ctx.w0_commit, sizeof(encoder->commit_acc));
 
             for (uint32_t w = 0u; w < aux; ++w) {
                 const ocelot::KvMtWorkerSlice& s = workers[w];
@@ -2479,8 +2993,6 @@ ocelot_status_t ocelot_kv_encoder_ingest_batch(
                 }
                 ocelot::core_vtc128_accum(encoder->vtc_lo, encoder->vtc_hi, s.vtc_lo, s.vtc_hi, +1);
                 for (uint32_t j = 0u; j < 32u; ++j) encoder->pinsketch_odd[j] ^= s.pinsketch_odd[j];
-                ocelot::core_vtc128_accum(encoder->commit_acc[0], encoder->commit_acc[1], s.commit_acc[0], s.commit_acc[1], +1);
-                ocelot::core_vtc128_accum(encoder->commit_acc[2], encoder->commit_acc[3], s.commit_acc[2], s.commit_acc[3], +1);
             }
             return OCELOT_OK;
         }
@@ -2490,7 +3002,7 @@ ocelot_status_t ocelot_kv_encoder_ingest_batch(
         encoder->cfg, encoder->kt, encoder->prf_loc, encoder->prf_val,
         encoder->sched_id, encoder->alpha64, encoder->alpha_fp61,
         *batch, 0u, batch->count, +1, encoder->cells,
-        encoder->vtc_lo, encoder->vtc_hi, encoder->pinsketch_odd, encoder->commit_acc);
+        encoder->vtc_lo, encoder->vtc_hi, encoder->pinsketch_odd, nullptr);
 }
 
 ocelot_status_t ocelot_kv_encoder_merge_partial(
@@ -2498,6 +3010,7 @@ ocelot_status_t ocelot_kv_encoder_merge_partial(
     const ocelot_kv_encoder_t *src)
 {
     if (!dst || !src || dst == src) return OCELOT_INVALID_INPUT;
+    if (dst->poisoned || src->poisoned) return OCELOT_BAD_STATE;
     if (dst->cfg.max_records > 0u || src->cfg.max_records > 0u) return OCELOT_BAD_STATE;
     if (dst->cfg.key_bytes != src->cfg.key_bytes ||
         dst->cfg.mode != src->cfg.mode ||
@@ -2524,8 +3037,6 @@ ocelot_status_t ocelot_kv_encoder_merge_partial(
     }
     ocelot::core_vtc128_accum(dst->vtc_lo, dst->vtc_hi, src->vtc_lo, src->vtc_hi, +1);
     for (uint32_t j = 0u; j < 32u; ++j) dst->pinsketch_odd[j] ^= src->pinsketch_odd[j];
-    ocelot::core_vtc128_accum(dst->commit_acc[0], dst->commit_acc[1], src->commit_acc[0], src->commit_acc[1], +1);
-    ocelot::core_vtc128_accum(dst->commit_acc[2], dst->commit_acc[3], src->commit_acc[2], src->commit_acc[3], +1);
     return OCELOT_OK;
 }
 
@@ -2538,7 +3049,9 @@ ocelot_status_t ocelot_kv_encoder_emit_cells(
     size_t *written_out)
 {
     if (!encoder || !dst || !written_out) return OCELOT_INVALID_INPUT;
+    if (encoder->poisoned) return OCELOT_BAD_STATE;
     if (ocelot::spans_overlap(encoder->arena_base, encoder->plan.encoder_arena_bytes, dst, dst_bytes) ||
+        ocelot::spans_overlap(encoder->arena_base, encoder->plan.encoder_arena_bytes, written_out, sizeof(*written_out)) ||
         ocelot::spans_overlap(dst, dst_bytes, written_out, sizeof(*written_out))) {
         return OCELOT_INVALID_INPUT;
     }
@@ -2719,6 +3232,7 @@ ocelot_status_t ocelot_kv_decoder_reset(
     uint32_t keep_records)
 {
     if (!decoder || keep_records > 1u) return OCELOT_INVALID_INPUT;
+    if (keep_records != 0u && decoder->cfg.max_records == 0u) return OCELOT_INVALID_INPUT;
 
     if ((config && ocelot::spans_overlap(decoder->arena_base, decoder->arena_capacity, config, sizeof(*config))) ||
         (exec && ocelot::spans_overlap(decoder->arena_base, decoder->arena_capacity, exec, sizeof(*exec)))) {
@@ -2727,8 +3241,17 @@ ocelot_status_t ocelot_kv_decoder_reset(
     uint8_t saved_exp[32] = {};
     uint8_t saved_com[32] = {};
     ocelot_kv_config_t synth{};
-    const ocelot_kv_config_t* eff_cfg = config;
-    if (!eff_cfg) {
+    if (config) {
+        synth = *config;
+        if (config->exporter_32) {
+            memcpy(saved_exp, config->exporter_32, 32u);
+            synth.exporter_32 = saved_exp;
+        }
+        if (config->remote_commitment_32) {
+            memcpy(saved_com, config->remote_commitment_32, 32u);
+            synth.remote_commitment_32 = saved_com;
+        }
+    } else {
         if (decoder->cfg.has_exporter) memcpy(saved_exp, decoder->cfg.exporter, 32u);
         if (decoder->cfg.has_remote_commit) memcpy(saved_com, decoder->cfg.remote_commit, 32u);
         synth.key_bytes            = static_cast<uint8_t>(decoder->cfg.key_bytes);
@@ -2745,11 +3268,15 @@ ocelot_status_t ocelot_kv_decoder_reset(
         memcpy(synth.session_id, decoder->cfg.session_id, 16u);
         synth.exporter_32          = decoder->cfg.has_exporter ? saved_exp : nullptr;
         synth.remote_commitment_32 = decoder->cfg.has_remote_commit ? saved_com : nullptr;
-        eff_cfg = &synth;
     }
+    const ocelot_kv_config_t* eff_cfg = &synth;
 
-    const ocelot_exec_t saved_exec = exec ? *exec : decoder->bound_exec;
-    const ocelot_exec_t* eff_exec = (exec || decoder->bound_exec.num_threads > 1u) ? &saved_exec : nullptr;
+    ocelot_exec_t saved_exec{};
+    const ocelot_exec_t* eff_exec = nullptr;
+    if (exec) {
+        saved_exec = *exec;
+        eff_exec = &saved_exec;
+    }
     const uint32_t req_nt = (eff_exec && eff_exec->num_threads > 1u) ? eff_exec->num_threads : 1u;
     ocelot_kv_plan_t plan{};
     const ocelot_status_t pst = ocelot_kv_plan(eff_cfg, req_nt, &plan);
@@ -2856,7 +3383,9 @@ ocelot_status_t ocelot_kv_decoder_reset(
             kp, wire_meta, rp, lm.digest16, lm.weight, lm.vtc_lo, lm.vtc_hi, -lm.multiplicity,
             decoder->diff_cells, decoder->diff_vtc_lo, decoder->diff_vtc_hi,
             decoder->diff_pinsketch_odd, nullptr);
-        ocelot::kv_commit_accum_one(prf_val, kp, kb, lm.meta32, lm.digest16, lm.multiplicity, decoder->local_commit);
+        if (rcfg.has_remote_commit != 0u) {
+            ocelot::kv_commit_accum_one(prf_val, kp, kb, lm.meta32, lm.digest16, lm.multiplicity, decoder->local_commit);
+        }
     }
     return OCELOT_OK;
 }
@@ -2866,105 +3395,20 @@ ocelot_status_t ocelot_kv_decoder_ingest_local_batch(
     const ocelot_kv_batch_t *batch)
 {
     if (!decoder || !batch) return OCELOT_INVALID_INPUT;
+    if (decoder->corrupt) return OCELOT_CORRUPT;
     if (decoder->frame_ingested || decoder->reconciled) return OCELOT_BAD_STATE;
     if (batch->count == 0u) return OCELOT_OK;
-    if (!batch->keys) return OCELOT_INVALID_INPUT;
-    if (decoder->cfg.mode == 0u &&
-        decoder->cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN) &&
-        !batch->value_lengths) {
-        return OCELOT_INVALID_INPUT;
-    }
-    if (decoder->cfg.mode == 0u &&
-        decoder->cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_FIXED) &&
-        decoder->cfg.value_slot_bytes > 0u && !batch->values) {
+    if (decoder->cfg.mode == 0u && decoder->cfg.max_records == 0u &&
+        (decoder->cfg.value_slot_bytes > 0u || decoder->cfg.wire_has_meta != 0u)) {
         return OCELOT_INVALID_INPUT;
     }
 
-    const uint32_t kb = decoder->cfg.key_bytes;
-    const uint32_t vsb = decoder->cfg.value_slot_bytes;
-    const size_t vstride = (batch->value_stride != 0u) ? batch->value_stride : static_cast<size_t>(vsb);
-    const uint8_t* const kbase = static_cast<const uint8_t*>(batch->keys);
-    const uint8_t* const vbase = static_cast<const uint8_t*>(batch->values);
-
-    if (decoder->cfg.max_records > 0u) {
-        for (size_t i = 0u; i < batch->count; ++i) {
-            const uint8_t* const kp = kbase + i * kb;
-            const int32_t mu = batch->multiplicities ? batch->multiplicities[i] : 1;
-            size_t ins_pos = 0u;
-            const int32_t existing = decoder->local_index.find_slot(kp, &ins_pos);
-
-            if (decoder->cfg.mode == 0u) {
-                if (mu != 1) return OCELOT_INVALID_INPUT;
-                if (existing >= 0 && decoder->local_meta[existing].active != 0u) return OCELOT_DUPLICATE_KEY;
-                if (decoder->local_index.num_used >= decoder->cfg.max_records) return OCELOT_CAPACITY;
-
-                const uint32_t vlen = (decoder->cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN))
-                                          ? batch->value_lengths[i]
-                                          : vsb;
-                const size_t voff = batch->value_offsets ? static_cast<size_t>(batch->value_offsets[i]) : (i * vstride);
-                const uint8_t* const vp = (vlen > 0u && vbase != nullptr) ? (vbase + voff) : nullptr;
-
-                alignas(64) uint8_t repr_buf[OCELOT_KV_MAX_INLINE_BYTES];
-                uint32_t m32 = 0u;
-                uint8_t d16[16];
-                uint64_t wt = 0ULL, vlo = 0ULL, vhi = 0ULL;
-                const ocelot_status_t est = ocelot::kv_encode_value_envelope(
-                    decoder->cfg, decoder->prf_val, kp, vp, vlen, m32, repr_buf, d16, wt, vlo, vhi);
-                if (est != OCELOT_OK) return est;
-
-                const uint32_t nidx = decoder->local_index.num_used++;
-                ++decoder->local_index.active_count;
-                memcpy(decoder->local_index.keys + static_cast<size_t>(nidx) * kb, kp, kb);
-                decoder->local_index.slots[ins_pos] = static_cast<int32_t>(nidx);
-                ocelot::KvStoredRecMeta& lm = decoder->local_meta[nidx];
-                memset(&lm, 0, sizeof(lm));
-                lm.weight       = wt;
-                lm.vtc_lo       = vlo;
-                lm.vtc_hi       = vhi;
-                lm.meta32       = m32;
-                lm.multiplicity = 1;
-                lm.active       = 1u;
-                memcpy(lm.digest16, d16, 16u);
-                if (vsb > 0u) memcpy(decoder->local_repr + static_cast<size_t>(nidx) * vsb, repr_buf, vsb);
-                ocelot::kv_commit_accum_one(decoder->prf_val, kp, kb, m32, d16, +1, decoder->local_commit);
-            } else {
-                if (mu == 0 || mu == INT32_MIN) return OCELOT_INVALID_INPUT;
-                uint32_t m0 = 0u;
-                uint8_t d16[16];
-                uint64_t wt = 0ULL, vlo = 0ULL, vhi = 0ULL;
-                (void)ocelot::kv_encode_value_envelope(
-                    decoder->cfg, decoder->prf_val, kp, nullptr, 0u, m0, nullptr, d16, wt, vlo, vhi);
-                if (existing >= 0 && decoder->local_meta[existing].active != 0u) {
-                    ocelot::KvStoredRecMeta& lm = decoder->local_meta[existing];
-                    const int64_t nmu = static_cast<int64_t>(lm.multiplicity) + static_cast<int64_t>(mu);
-                    if (nmu < INT32_MIN + 1 || nmu > INT32_MAX) return OCELOT_INVALID_INPUT;
-                    if (nmu == 0) {
-                        lm.active = 0u;
-                        lm.multiplicity = 0;
-                        decoder->local_index.slots[ins_pos] = ocelot::kKvSlotTombstone;
-                        --decoder->local_index.active_count;
-                    } else {
-                        lm.multiplicity = static_cast<int32_t>(nmu);
-                    }
-                } else {
-                    if (decoder->local_index.num_used >= decoder->cfg.max_records) return OCELOT_CAPACITY;
-                    const uint32_t nidx = decoder->local_index.num_used++;
-                    ++decoder->local_index.active_count;
-                    memcpy(decoder->local_index.keys + static_cast<size_t>(nidx) * kb, kp, kb);
-                    decoder->local_index.slots[ins_pos] = static_cast<int32_t>(nidx);
-                    ocelot::KvStoredRecMeta& lm = decoder->local_meta[nidx];
-                    memset(&lm, 0, sizeof(lm));
-                    lm.weight       = wt;
-                    lm.vtc_lo       = vlo;
-                    lm.vtc_hi       = vhi;
-                    lm.multiplicity = mu;
-                    lm.active       = 1u;
-                    memcpy(lm.digest16, d16, 16u);
-                }
-                ocelot::kv_commit_accum_one(decoder->prf_val, kp, kb, 0u, d16, mu, decoder->local_commit);
-            }
-        }
-    }
+    const ocelot_status_t pst = ocelot::kv_prevalidate_and_stage_batch(
+        decoder->cfg, decoder->prf_val, *batch,
+        (decoder->cfg.max_records > 0u) ? &decoder->local_index : nullptr,
+        decoder->local_meta, decoder->local_repr,
+        (decoder->cfg.max_records > 0u && decoder->cfg.has_remote_commit != 0u) ? decoder->local_commit : nullptr);
+    if (pst != OCELOT_OK) return pst;
 
     const uint32_t nt = decoder->bound_exec.num_threads;
     const bool want_stateless_commit = (decoder->cfg.max_records == 0u && decoder->cfg.has_remote_commit != 0u);
@@ -3005,12 +3449,22 @@ ocelot_status_t ocelot_kv_decoder_ingest_local_batch(
 
             if (__atomic_load_n(&ctx.bad_cb, __ATOMIC_ACQUIRE) != 0u ||
                 __atomic_load_n(&ctx.w0_done, __ATOMIC_ACQUIRE) != 2u) {
+                decoder->corrupt = true;
                 return OCELOT_BAD_STATE;
             }
-            if (ctx.w0_err != 0u) return static_cast<ocelot_status_t>(ctx.w0_err);
+            if (ctx.w0_err != 0u) {
+                decoder->corrupt = true;
+                return static_cast<ocelot_status_t>(ctx.w0_err);
+            }
             for (uint32_t w = 0u; w < aux; ++w) {
-                if (__atomic_load_n(&workers[w].completed, __ATOMIC_ACQUIRE) != 2u) return OCELOT_BAD_STATE;
-                if (workers[w].bad_err != 0u) return static_cast<ocelot_status_t>(workers[w].bad_err);
+                if (__atomic_load_n(&workers[w].completed, __ATOMIC_ACQUIRE) != 2u) {
+                    decoder->corrupt = true;
+                    return OCELOT_BAD_STATE;
+                }
+                if (workers[w].bad_err != 0u) {
+                    decoder->corrupt = true;
+                    return static_cast<ocelot_status_t>(workers[w].bad_err);
+                }
             }
 
             decoder->diff_vtc_lo = ctx.w0_vtc_lo;
@@ -3081,7 +3535,7 @@ ocelot_status_t ocelot_kv_decoder_ingest_frame(
     } else {
         if (memcmp(hdr.session_id, decoder->cfg.session_id, 8u) != 0) return OCELOT_SESSION_MISMATCH;
     }
-    if (hdr.cell_start >= decoder->cfg.max_cells || hdr.cell_count > decoder->cfg.max_cells - hdr.cell_start) {
+    if (static_cast<uint64_t>(hdr.cell_start) + static_cast<uint64_t>(hdr.cell_count) > static_cast<uint64_t>(decoder->cfg.max_cells)) {
         return OCELOT_INVALID_SIZE;
     }
 
@@ -3157,10 +3611,19 @@ ocelot_status_t ocelot_kv_decoder_ingest_frame(
                 uint64_t d_s0 = 0ULL;
                 alignas(64) uint8_t d_repr[OCELOT_KV_MAX_INLINE_BYTES] = {};
                 if (e.op == OCELOT_KV_OP_DELETE) {
-                    const ocelot::KvStoredRecMeta& lm = decoder->local_meta[e.local_index];
-                    d_meta = (decoder->cfg.wire_has_meta != 0u) ? lm.meta32 : 0u;
-                    d_s0 = lm.weight;
-                    if (vsb > 0u) memcpy(d_repr, decoder->local_repr + static_cast<size_t>(e.local_index) * vsb, vsb);
+                    if (e.local_index != UINT32_MAX && decoder->local_meta != nullptr) {
+                        const ocelot::KvStoredRecMeta& lm = decoder->local_meta[e.local_index];
+                        d_meta = (decoder->cfg.wire_has_meta != 0u) ? lm.meta32 : 0u;
+                        d_s0 = lm.weight;
+                        if (vsb > 0u) memcpy(d_repr, decoder->local_repr + static_cast<size_t>(e.local_index) * vsb, vsb);
+                    } else {
+                        uint32_t m0 = 0u;
+                        uint8_t d16[16];
+                        uint64_t vlo = 0ULL, vhi = 0ULL;
+                        (void)ocelot::kv_encode_value_envelope(
+                            decoder->cfg, decoder->prf_val, kp, nullptr, 0u, m0, nullptr, d16, d_s0, vlo, vhi);
+                        d_meta = 0u;
+                    }
                 } else {
                     const uint32_t ov = (e.op == OCELOT_KV_OP_INSERT_OVERSIZE || e.op == OCELOT_KV_OP_MUTATE_OVERSIZE) ? 1u : 0u;
                     const uint32_t m_a = (ov << 31u) | e.value_bytes;
@@ -3189,7 +3652,7 @@ ocelot_status_t ocelot_kv_decoder_ingest_frame(
                 decoder->kt->kv_moments_batch(
                     &d_s0, klimbs, decoder->cfg.map_limbs, decoder->alpha64, 1u,
                     &d_s1, &d_s2, (decoder->cfg.map_limbs > 1u) ? d_up : nullptr);
-                th->count -= e.delta_multiplicity;
+                th->count = ocelot::kv_i32_wrap_sub(th->count, e.delta_multiplicity);
                 th->meta32 ^= d_meta;
                 th->s0 ^= d_s0;
                 th->s1 ^= d_s1;
@@ -3212,7 +3675,7 @@ ocelot_status_t ocelot_kv_decoder_ingest_frame(
                 }
                 const uint64_t d_s1 = ocelot::kv_fp61_mul(d_s0, tau);
                 const uint64_t d_s2 = ocelot::kv_fp61_mul(d_s1, tau);
-                th->count -= e.delta_multiplicity;
+                th->count = ocelot::kv_i32_wrap_sub(th->count, e.delta_multiplicity);
                 th->s0 = ocelot::kv_fp61_sub(th->s0, d_s0);
                 th->s1 = ocelot::kv_fp61_sub(th->s1, d_s1);
                 th->s2 = ocelot::kv_fp61_sub(th->s2, d_s2);
@@ -3239,14 +3702,40 @@ ocelot_status_t ocelot_kv_decoder_poll(
     ocelot_progress_t *progress_out)
 {
     if (!decoder || !progress_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(decoder->arena_base, decoder->plan.decoder_arena_bytes, progress_out, sizeof(*progress_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
     memset(progress_out, 0, sizeof(*progress_out));
     if (decoder->corrupt) return OCELOT_CORRUPT;
     if (decoder->capacity_exceeded) return OCELOT_CAPACITY;
 
     auto fill_progress = [&](ocelot_progress_kind_t kind) noexcept {
         progress_out->kind = kind;
-        progress_out->remote_count = decoder->peeled_count;
-        progress_out->local_count  = decoder->rx_cell_count;
+        if (kind == OCELOT_PROGRESS_VERIFIED) {
+            uint32_t rem_cnt = 0u, loc_cnt = 0u;
+            for (uint32_t i = 0u; i < decoder->peeled_count; ++i) {
+                const ocelot_kv_diff_entry_t& e = decoder->diff_entries[i];
+                if (decoder->cfg.mode == 0u) {
+                    if (e.op == static_cast<uint8_t>(OCELOT_KV_OP_DELETE)) {
+                        ++loc_cnt;
+                    } else if (e.op == static_cast<uint8_t>(OCELOT_KV_OP_MUTATE) ||
+                               e.op == static_cast<uint8_t>(OCELOT_KV_OP_MUTATE_OVERSIZE)) {
+                        ++rem_cnt;
+                        ++loc_cnt;
+                    } else {
+                        ++rem_cnt;
+                    }
+                } else {
+                    if (e.delta_multiplicity > 0) ++rem_cnt;
+                    else if (e.delta_multiplicity < 0) ++loc_cnt;
+                }
+            }
+            progress_out->remote_count = rem_cnt;
+            progress_out->local_count  = loc_cnt;
+        } else {
+            progress_out->remote_count = 0u;
+            progress_out->local_count  = 0u;
+        }
     };
 
     if (decoder->reconciled) {
@@ -3254,11 +3743,12 @@ ocelot_status_t ocelot_kv_decoder_poll(
         return OCELOT_OK;
     }
 
-    const bool pin_pending =
-        ((decoder->cfg.flags & OCELOT_KV_FLAG_PINSKETCH_D32) != 0u &&
-         decoder->anchor_received && !decoder->pinsketch_tried);
+    auto has_pin_pending = [&]() noexcept -> bool {
+        return ((decoder->cfg.flags & OCELOT_KV_FLAG_PINSKETCH_D32) != 0u &&
+                decoder->anchor_received && !decoder->pinsketch_tried);
+    };
 
-    if (!pin_pending) {
+    if (!has_pin_pending()) {
         const ocelot_status_t vst0 = ocelot::kv_try_verify_and_commit(decoder);
         if (vst0 == OCELOT_OK) {
             fill_progress(OCELOT_PROGRESS_VERIFIED);
@@ -3268,35 +3758,48 @@ ocelot_status_t ocelot_kv_decoder_poll(
     }
 
     if (work_budget == 0u) {
-        const bool has_work = (decoder->q_head != decoder->q_tail) || pin_pending;
+        const bool has_work = (decoder->q_head != decoder->q_tail) || has_pin_pending();
         fill_progress(has_work ? OCELOT_PROGRESS_MORE_WORK : OCELOT_PROGRESS_NEED_INPUT);
         return OCELOT_OK;
     }
 
+    const uint32_t qcap = decoder->cfg.max_cells + 1u;
     uint32_t steps = 0u;
-    while (decoder->q_head != decoder->q_tail && steps < work_budget) {
-        const uint32_t c = decoder->peel_queue[decoder->q_head];
-        decoder->q_head = (decoder->q_head + 1u == decoder->cfg.max_cells) ? 0u : (decoder->q_head + 1u);
-        ocelot::kv_bm_clr(decoder->in_q_bitmap, c);
-        ++steps;
+    auto drain_peel_queue = [&]() noexcept -> ocelot_status_t {
+        while (decoder->q_head != decoder->q_tail && steps < work_budget) {
+            const uint32_t c = decoder->peel_queue[decoder->q_head];
+            decoder->q_head = (decoder->q_head + 1u == qcap) ? 0u : (decoder->q_head + 1u);
+            ocelot::kv_bm_clr(decoder->in_q_bitmap, c);
+            ++steps;
 
-        const ocelot_status_t pst = ocelot::kv_try_peel_cell(decoder, c);
-        if (pst == OCELOT_CAPACITY) return OCELOT_CAPACITY;
-        if (pst == OCELOT_CORRUPT) return OCELOT_CORRUPT;
-    }
-
-    if (decoder->q_head != decoder->q_tail) {
-        fill_progress(OCELOT_PROGRESS_MORE_WORK);
+            const ocelot_status_t pst = ocelot::kv_try_peel_cell(decoder, c);
+            if (pst == OCELOT_CAPACITY || pst == OCELOT_CORRUPT) return pst;
+        }
         return OCELOT_OK;
-    }
+    };
 
-    if (pin_pending) {
+    for (;;) {
+        const ocelot_status_t dst = drain_peel_queue();
+        if (dst != OCELOT_OK) return dst;
+
+        if (decoder->q_head != decoder->q_tail) {
+            fill_progress(OCELOT_PROGRESS_MORE_WORK);
+            return OCELOT_OK;
+        }
+
+        if (!has_pin_pending()) break;
+        if (steps >= work_budget) {
+            fill_progress(OCELOT_PROGRESS_MORE_WORK);
+            return OCELOT_OK;
+        }
+        ++steps;
         const ocelot_status_t p0_st = ocelot::kv_try_pinsketch_closure(decoder);
         if (p0_st == OCELOT_OK) {
             fill_progress(OCELOT_PROGRESS_VERIFIED);
             return OCELOT_OK;
         }
         if (p0_st == OCELOT_CAPACITY || p0_st == OCELOT_CORRUPT) return p0_st;
+        if (decoder->q_head == decoder->q_tail) break;
     }
 
     const ocelot_status_t vst = ocelot::kv_try_verify_and_commit(decoder);

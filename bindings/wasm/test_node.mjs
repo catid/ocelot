@@ -1384,6 +1384,88 @@ async function main() {
     console.log('  [PASS H7] test_wasm_o2_10_strict_config_integer_ranges');
   }
 
+  // H8: Round-3 KV & Page regressions (B-BUG-P0-03, B-BUG-P1-21, B-BUG-P2-11, Rank 13 sorted/unsorted PageSync)
+  {
+    const fixedCfg = {
+      keyBytes: 8,
+      mode: OcelotKvMode.MAP,
+      valueKind: OcelotKvValueKind.FIXED,
+      valueSlotBytes: 16,
+      maxRecords: 16,
+      maxCells: 32,
+      maxDiff: 8,
+      sessionId,
+      exporter32,
+    };
+    const encF = simd.createKvEncoder(fixedCfg);
+    const decF = simd.createKvDecoder(fixedCfg);
+    // B-BUG-P0-03: FIXED batch with valueLengths must throw INVALID_INPUT
+    assert.throws(
+      () => encF.ingestBatch({
+        keys: makeFixedBytes(8, 1),
+        values: makeFixedBytes(16, 2),
+        valueLengths: new Uint32Array([8]),
+        count: 1,
+      }),
+      (err) => err && err.status === OcelotStatus.INVALID_INPUT
+    );
+    // B-BUG-P1-21: FIXED multi-record batch with explicit valueStride: 0 must copy all 3 records!
+    const k3 = new Uint8Array(24);
+    k3[0] = 1; k3[8] = 2; k3[16] = 3;
+    const v3 = makeFixedBytes(48, 0x77);
+    encF.ingestBatch({ keys: k3, values: v3, count: 3, valueStride: 0 });
+    decF.ingestFrame(encF.emitCells(0, 32));
+    const pF = decF.poll();
+    assert.strictEqual(pF.kind, OcelotProgressKind.VERIFIED);
+    const eF = decF.diffView().entries;
+    assert.strictEqual(eF.length, 3);
+    assert.deepStrictEqual(eF[1].value, v3.subarray(16, 32));
+    assert.deepStrictEqual(eF[2].value, v3.subarray(32, 48));
+    encF.destroy();
+    decF.destroy();
+
+    // B-BUG-P2-11: VARLEN oversize batch with explicit valueStride: 0
+    const varCfg = { ...fixedCfg, valueKind: OcelotKvValueKind.VARLEN, valueSlotBytes: 32 };
+    const encV = simd.createKvEncoder(varCfg);
+    const decV = simd.createKvDecoder(varCfg);
+    const bigVal = makeFixedBytes(96, 0x91);
+    encV.ingestBatch({
+      keys: makeFixedBytes(8, 0x44),
+      values: bigVal,
+      valueLengths: new Uint32Array([96]),
+      count: 1,
+      valueStride: 0,
+    });
+    decV.ingestFrame(encV.emitCells(0, 32));
+    assert.strictEqual(decV.poll().kind, OcelotProgressKind.VERIFIED);
+    const eV = decV.diffView().entries;
+    assert.strictEqual(eV.length, 1);
+    assert.strictEqual(eV[0].op, OcelotKvDiffOp.INSERT_OVERSIZE);
+    assert.strictEqual(eV[0].valueBytes, 96);
+    encV.destroy();
+    decV.destroy();
+
+    // Rank 13: Unsorted pageNos [30, 10, 20] + sorted pageNos [10, 20, 30] in PageSync
+    const pgCfg = { pageBytes: 4096, mode: OcelotPageMode.PATCH_1RTT, maxPages: 16, maxDirtyPages: 4, sessionId, exporter32 };
+    const pA = simd.createPageSync(pgCfg);
+    const pB = simd.createPageSync(pgCfg);
+    const pnosUnsorted = new Uint32Array([30, 10, 20]);
+    const pgsA = makeFixedBytes(3 * 4096, 0x31);
+    const pgsB = new Uint8Array(pgsA);
+    pgsA[2 * 4096 + 7] ^= 0x55; // mutate page 20
+    pA.ingestPages({ pageNos: pnosUnsorted, pages: pgsA });
+    pB.ingestPages({ pageNos: pnosUnsorted, pages: pgsB });
+    const sk = pB.emitSketch(0, pB.plan.resolvedMaxCells);
+    const patch = pA.buildPatch([sk], { pageNos: pnosUnsorted, pages: pgsA });
+    const pres = pB.apply(patch, { pageNos: pnosUnsorted, pages: pgsB });
+    assert.strictEqual(pres.healedCount, 1);
+    assert.strictEqual(pres.actions[0].pageNo, 20);
+    assert.deepStrictEqual(pres.actions[0].healedPage, pgsA.subarray(2 * 4096, 3 * 4096));
+    pA.destroy();
+    pB.destroy();
+    console.log('  [PASS H8] test_wasm_round3_kv_and_page_regressions');
+  }
+
 
   console.log(`All ${passedSuites}/17 differential & hostile contract suites PASSED!`);
 

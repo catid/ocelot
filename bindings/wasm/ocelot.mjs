@@ -1471,6 +1471,12 @@ export async function loadOcelotWasm(source, options = {}) {
       throw new TypeError('batch.multiplicities must be an Int32Array or null');
     }
 
+    if (valueLengths !== null && valueKind !== OcelotKvValueKind.VARLEN) {
+      checkStatus(OcelotStatus.INVALID_INPUT, 'batch.valueLengths requires VARLEN');
+    }
+    if (valueKind === OcelotKvValueKind.VARLEN && cnt > 0 && valueLengths === null) {
+      checkStatus(OcelotStatus.INVALID_INPUT, 'batch.valueLengths required for VARLEN');
+    }
     if (valueOffsets !== null && valueOffsets.length < cnt) {
       checkStatus(OcelotStatus.INVALID_SIZE, 'batch.valueOffsets.length');
     }
@@ -1484,7 +1490,9 @@ export async function loadOcelotWasm(source, options = {}) {
     let valueStride = 0;
     if (batch.valueStride !== undefined && batch.valueStride !== null) {
       valueStride = checkCallUint32(batch.valueStride, 'batch.valueStride', OcelotStatus.INVALID_SIZE);
-    } else if (valueOffsets === null) {
+    }
+    const effStride = (valueStride === 0 && valueOffsets === null) ? vsb : valueStride;
+    if (valueKind === OcelotKvValueKind.FIXED && valueStride === 0 && valueOffsets === null) {
       valueStride = vsb;
     }
 
@@ -1501,10 +1509,10 @@ export async function loadOcelotWasm(source, options = {}) {
           if (off + len > maxEnd) maxEnd = off + len;
         }
         valuesBytes = maxEnd;
-      } else if (valueKind === OcelotKvValueKind.VARLEN && valueLengths !== null && valueStride > 0) {
+      } else if (valueKind === OcelotKvValueKind.VARLEN) {
         let maxEnd = 0;
         for (let i = 0; i < cnt; i++) {
-          const off = i * valueStride;
+          const off = i * effStride;
           const len = valueLengths[i] >>> 0;
           if (off + len > values.byteLength) {
             checkStatus(OcelotStatus.INVALID_SIZE, 'batch.values stride+length');
@@ -1513,11 +1521,11 @@ export async function loadOcelotWasm(source, options = {}) {
         }
         valuesBytes = maxEnd;
       } else {
-        const needed = cnt > 0 ? ((cnt - 1) * valueStride + vsb) : 0;
+        const needed = cnt > 0 ? ((cnt - 1) * effStride + vsb) : 0;
         if (needed > values.byteLength) {
           checkStatus(OcelotStatus.INVALID_SIZE, 'batch.values.byteLength');
         }
-        valuesBytes = Math.min(values.byteLength, Math.max(needed, cnt * valueStride));
+        valuesBytes = Math.min(values.byteLength, Math.max(needed, cnt * effStride));
       }
     }
 
@@ -1929,9 +1937,17 @@ export async function loadOcelotWasm(source, options = {}) {
       checkStatus(OcelotStatus.INVALID_SIZE, 'pageSet.pages.byteLength');
     }
     const copyBytes = cnt > 0 ? Math.min(pages.byteLength, Math.max(neededBytes, cnt * stride)) : 0;
+    let isSorted = 1;
+    for (let i = 1; i < cnt; i++) {
+      if ((pageNos[i - 1] >>> 0) >= (pageNos[i] >>> 0)) {
+        isSorted = 0;
+        break;
+      }
+    }
     return {
       cnt,
       stride,
+      isSorted,
       pnosRef: captureBytesRef(new Uint8Array(pageNos.buffer, pageNos.byteOffset, cnt * 4)),
       pagesRef: captureBytesRef(pages),
       copyBytes,
@@ -2068,6 +2084,7 @@ export async function loadOcelotWasm(source, options = {}) {
         cachedDV.setUint32(P_PAGETBL + 8, ps.cnt > 0 ? pPnos : 0, true);
         cachedDV.setUint32(P_PAGETBL + 12, ps.cnt > 0 ? pPages : 0, true);
         cachedDV.setUint32(P_PAGETBL + 16, ps.stride >>> 0, true);
+        cachedDV.setUint32(P_PAGETBL + 20, ps.isSorted >>> 0, true);
 
         checkStatus(
           exp.ocelot_page_sync_build_patch(
@@ -2119,6 +2136,7 @@ export async function loadOcelotWasm(source, options = {}) {
         cachedDV.setUint32(P_PAGETBL + 8, pPnos, true);
         cachedDV.setUint32(P_PAGETBL + 12, pPages, true);
         cachedDV.setUint32(P_PAGETBL + 16, ps ? (ps.stride >>> 0) : pb, true);
+        cachedDV.setUint32(P_PAGETBL + 20, ps ? (ps.isSorted >>> 0) : 1, true);
 
         checkStatus(
           exp.ocelot_page_sync_apply(

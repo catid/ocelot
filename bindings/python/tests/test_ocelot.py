@@ -961,3 +961,56 @@ def test_c_header_python_enum_status_and_78_exports_parity():
         check(int(e) == c_val(f"OCELOT_PAGE_MODE_{e.name}"), f"PageMode.{e.name} mismatch")
     for e in ocelot.PageActionOp:
         check(int(e) == c_val(f"OCELOT_PAGE_OP_{e.name}"), f"PageActionOp.{e.name} mismatch")
+
+
+
+def test_round3_kv_fixed_value_lengths_and_int32_multiplicity_bounds():
+    sid = b"\x42" * 16
+    exp = b"\x99" * 32
+    fcfg = ocelot.KvConfig(
+        key_bytes=8,
+        mode=ocelot.KvMode.MAP,
+        value_kind=ocelot.KvValueKind.FIXED,
+        value_slot_bytes=16,
+        max_records=16,
+        max_diff=8,
+        session_id=sid,
+        exporter=exp,
+    )
+    with ocelot.KvEncoder(fcfg) as enc, ocelot.KvDecoder(fcfg) as dec:
+        # B-BUG-P0-03: FIXED mode rejects non-None value_lengths
+        for fn in (
+            lambda: enc.ingest_batch(b"\x01" * 8, values=b"\xaa" * 16, value_lengths=[8]),
+            lambda: dec.ingest_local_batch(b"\x01" * 8, values=b"\xaa" * 16, value_lengths=[8]),
+        ):
+            raised = False
+            try:
+                fn()
+            except ocelot.OcelotError as e:
+                raised = (e.code == ocelot.Status.INVALID_INPUT)
+            check(raised, "Expected INVALID_INPUT for FIXED KV batch with value_lengths")
+
+    mcfg = ocelot.KvConfig(
+        key_bytes=8,
+        mode=ocelot.KvMode.MULTISET,
+        value_kind=ocelot.KvValueKind.FIXED,
+        value_slot_bytes=0,
+        max_records=16,
+        max_diff=8,
+        session_id=sid,
+        exporter=exp,
+    )
+    with ocelot.KvEncoder(mcfg) as menc, ocelot.KvDecoder(mcfg) as mdec:
+        # B-BUG-P2-37: Out-of-range int32 multiplicities rejected instead of mod-2^32 wrap
+        for bad_m in (1 << 31, (1 << 32) + 1, -(1 << 31) - 1, -(1 << 40)):
+            for fn in (
+                lambda m=bad_m: menc.ingest_batch(b"\x02" * 8, multiplicities=[m]),
+                lambda m=bad_m: mdec.ingest_local_batch(b"\x02" * 8, multiplicities=[m]),
+                lambda m=bad_m: menc.upsert(b"\x02" * 8, None, m),
+            ):
+                raised = False
+                try:
+                    fn()
+                except ocelot.OcelotError as e:
+                    raised = (e.code == ocelot.Status.INVALID_INPUT)
+                check(raised, f"Expected INVALID_INPUT for out-of-range multiplicity {bad_m}")

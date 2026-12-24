@@ -35,34 +35,34 @@ struct ArenaSlicer {
     size_t   offset;
     bool     overflow;
 
-    __attribute__((always_inline)) static inline bool align_up_checked(size_t val, size_t align, size_t& out) noexcept {
+    static OCELOT_PORTABLE_FORCE_INLINE bool align_up_checked(size_t val, size_t align, size_t& out) noexcept {
         const size_t mask = align - 1u;
         if (val > SIZE_MAX - mask) return false;
         out = (val + mask) & ~mask;
         return true;
     }
 
-    __attribute__((always_inline)) static inline bool mul_checked(size_t a, size_t b, size_t& out) noexcept {
+    static OCELOT_PORTABLE_FORCE_INLINE bool mul_checked(size_t a, size_t b, size_t& out) noexcept {
         if (a != 0u && b > SIZE_MAX / a) return false;
         out = a * b;
         return true;
     }
 
-    __attribute__((always_inline)) inline void init_sizing() noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void init_sizing() noexcept {
         base = nullptr;
         capacity = SIZE_MAX;
         offset = 0u;
         overflow = false;
     }
 
-    __attribute__((always_inline)) inline void init_arena(void* ptr, size_t bytes) noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void init_arena(void* ptr, size_t bytes) noexcept {
         base = static_cast<uint8_t*>(ptr);
         capacity = bytes;
         offset = 0u;
         overflow = false;
     }
 
-    __attribute__((always_inline)) inline void* alloc(size_t count, size_t elem_bytes, size_t align = OCELOT_WORKSPACE_ALIGNMENT) noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void* alloc(size_t count, size_t elem_bytes, size_t align = OCELOT_WORKSPACE_ALIGNMENT) noexcept {
         if (overflow) return nullptr;
         size_t aligned_off = 0u;
         if (!align_up_checked(offset, align, aligned_off)) {
@@ -82,7 +82,7 @@ struct ArenaSlicer {
         return base ? (base + aligned_off) : nullptr;
     }
 
-    __attribute__((always_inline)) inline bool finish_bytes(size_t& out_bytes) const noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE bool finish_bytes(size_t& out_bytes) const noexcept {
         if (overflow) return false;
         return align_up_checked(offset, OCELOT_WORKSPACE_ALIGNMENT, out_bytes);
     }
@@ -261,7 +261,7 @@ static inline size_t ht_capacity_for(uint32_t max_items) noexcept {
 
 /* Per-instance 128-bit CSPRNG local hash salt generator (`src/core/ocelot_dispatch.cpp`) [C1] */
 /* Overflow-free disjoint byte-span overlap check [P1-OC-2] */
-__attribute__((always_inline)) static inline bool spans_overlap(
+static OCELOT_PORTABLE_FORCE_INLINE bool spans_overlap(
     const void* a,
     size_t a_len,
     const void* b,
@@ -290,7 +290,7 @@ static inline void sipround_local(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint
 }
 
 /* Non-invertible 128-bit-keyed fixed-width SipHash-1-3 for local open-addressed key tables [C1] */
-__attribute__((always_inline)) static inline uint64_t hash_key_local(
+static OCELOT_PORTABLE_FORCE_INLINE uint64_t hash_key_local(
     const uint8_t* key,
     uint32_t key_bytes,
     uint64_t k0,
@@ -357,14 +357,14 @@ struct ArenaKeySetBase {
     bool     disable_resalt;       /* false (default) = up to 4 CSPRNG re-salt attempts on probe cap */
     bool     emergency_resalted;
 
-    __attribute__((always_inline)) inline void bump_salt_epoch() noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void bump_salt_epoch() noexcept {
         ++salt_epoch;
         if (salt_epoch == 0u) salt_epoch = 1u;
     }
 
     static constexpr size_t kShardedMaskMin = 16383u; /* cap >= 16,384 => 32 shards of >= 512 slots (overflow < 2^-142) */
 
-    __attribute__((always_inline)) inline size_t shard_mask() const noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE size_t shard_mask() const noexcept {
         if constexpr (AllowSharding) {
             return (slot_mask >= kShardedMaskMin) ? (slot_mask >> 5u) : slot_mask;
         } else {
@@ -372,7 +372,7 @@ struct ArenaKeySetBase {
         }
     }
 
-    __attribute__((always_inline)) inline void shard_bounds(uint64_t h, size_t& out_base, size_t& out_mask) const noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void shard_bounds(uint64_t h, size_t& out_base, size_t& out_mask) const noexcept {
         if constexpr (AllowSharding) {
             if (slot_mask >= kShardedMaskMin) {
                 out_mask = slot_mask >> 5u;
@@ -385,13 +385,13 @@ struct ArenaKeySetBase {
         out_base = 0u;
     }
 
-    __attribute__((always_inline)) inline size_t effective_probe_limit() const noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE size_t effective_probe_limit() const noexcept {
         const size_t sm  = shard_mask();
         const size_t lim = (probe_limit_override > 0u) ? probe_limit_override : kMaxProbeLimit;
         return (lim < sm) ? lim : sm;
     }
 
-    __attribute__((always_inline)) inline void reset_metadata_zero() noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void reset_metadata_zero() noexcept {
         num_keys = 0u;
         tombstones = 0u;
         hash_salt_k0 = 0ULL;
@@ -403,7 +403,7 @@ struct ArenaKeySetBase {
         emergency_resalted = false;
     }
 
-    __attribute__((always_inline)) inline void apply_salt(uint64_t k0, uint64_t k1) noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void apply_salt(uint64_t k0, uint64_t k1) noexcept {
         hash_salt_k0 = k0;
         hash_salt_k1 = k1;
         max_probe_seen = 0u;
@@ -413,7 +413,7 @@ struct ArenaKeySetBase {
         bump_salt_epoch();
     }
 
-    __attribute__((always_inline)) inline bool init_random_salt(
+    OCELOT_PORTABLE_FORCE_INLINE bool init_random_salt(
         const OcelotPrfCtx* fallback_prf = nullptr) noexcept {
         uint64_t k0 = 0ULL, k1 = 0ULL;
         if (!ocelot_next_local_hash_salt(k0, k1, fallback_prf)) {
@@ -423,7 +423,7 @@ struct ArenaKeySetBase {
         return true;
     }
 
-    __attribute__((always_inline)) inline void clear() noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void clear() noexcept {
         num_keys = 0u;
         tombstones = 0u;
         max_probe_seen = 0u;
@@ -433,7 +433,7 @@ struct ArenaKeySetBase {
         }
     }
 
-    __attribute__((always_inline)) inline bool reindex_try_salt(
+    OCELOT_PORTABLE_FORCE_INLINE bool reindex_try_salt(
         uint64_t try_k0,
         uint64_t try_k1,
         size_t max_steps,
@@ -485,7 +485,7 @@ struct ArenaKeySetBase {
      *   3. If all bounded attempts fail (e.g. deterministic probe-cap test with `max_resalt_attempts == 0`),
      *      run a complete unbounded pass so `slots[]` is 100% guaranteed complete on EVERY exit path!
      */
-    __attribute__((always_inline)) inline bool reindex_retained() noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE bool reindex_retained() noexcept {
         if (!slots || slot_mask == 0u) {
             tombstones = 0u;
             max_probe_seen = 0u;
@@ -508,11 +508,11 @@ struct ArenaKeySetBase {
         return false;
     }
 
-    __attribute__((always_inline)) inline uint64_t hash_of(const uint8_t* key) const noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE uint64_t hash_of(const uint8_t* key) const noexcept {
         return hash_key_local(key, key_bytes, hash_salt_k0, hash_salt_k1);
     }
 
-    __attribute__((always_inline)) inline int32_t find_with_hash(const uint8_t* key, uint64_t h) const noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE int32_t find_with_hash(const uint8_t* key, uint64_t h) const noexcept {
         if (!slots || num_keys == 0u) return -1;
         if constexpr (AllowSharding) {
             if (slot_mask >= kShardedMaskMin) {
@@ -533,20 +533,20 @@ struct ArenaKeySetBase {
         return -1;
     }
 
-    __attribute__((always_inline)) inline int32_t find(const uint8_t* key) const noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE int32_t find(const uint8_t* key) const noexcept {
         if (!slots || num_keys == 0u) return -1;
         return find_with_hash(key, hash_of(key));
     }
 
-    __attribute__((always_inline)) inline bool contains_with_hash(const uint8_t* key, uint64_t h) const noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE bool contains_with_hash(const uint8_t* key, uint64_t h) const noexcept {
         return find_with_hash(key, h) >= 0;
     }
 
-    __attribute__((always_inline)) inline bool contains(const uint8_t* key) const noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE bool contains(const uint8_t* key) const noexcept {
         return find(key) >= 0;
     }
 
-    __attribute__((always_inline)) inline ocelot_status_t insert_with_hash(
+    OCELOT_PORTABLE_FORCE_INLINE ocelot_status_t insert_with_hash(
         const uint8_t* key,
         uint64_t h_init,
         uint32_t* out_idx = nullptr) noexcept {
@@ -629,7 +629,7 @@ struct ArenaKeySetBase {
         return OCELOT_CORRUPT;
     }
 
-    __attribute__((always_inline)) inline ocelot_status_t insert(const uint8_t* key, uint32_t* out_idx = nullptr) noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE ocelot_status_t insert(const uint8_t* key, uint32_t* out_idx = nullptr) noexcept {
         if (num_keys >= max_keys || !slots) return OCELOT_CAPACITY;
         /* Take one immutable stack snapshot so hash, dedup compare, and key_store copy see identical bytes [P2-02, N9] */
         uint8_t key_snap[32];
@@ -637,7 +637,7 @@ struct ArenaKeySetBase {
         return insert_with_hash(key_snap, hash_of(key_snap), out_idx);
     }
 
-    __attribute__((always_inline)) inline ocelot_status_t erase(const uint8_t* key) noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE ocelot_status_t erase(const uint8_t* key) noexcept {
         if (!slots || num_keys == 0u) return OCELOT_MISSING_KEY;
         uint8_t key_snap[32];
         memcpy(key_snap, key, key_bytes);
@@ -690,7 +690,7 @@ struct ArenaKeySetBase {
      *     at the end of a full rewind, eliminating all tombstones; partial rewinds (`new_count > 0`) compact
      *     via `O(slot_mask + 1)` `reindex_retained()` at most once at `reached_final_target` if `(num_keys + tombstones) >= 75%`.
      */
-    __attribute__((always_inline)) inline bool pop_back_tail(
+    OCELOT_PORTABLE_FORCE_INLINE bool pop_back_tail(
         uint32_t new_count,
         bool reached_final_target) noexcept {
         if (num_keys <= new_count) return true;
@@ -758,6 +758,14 @@ void ocelot_unpack_and_accum_wire_cells(
     uint8_t* io_ram_cells) noexcept;
 
 /* Packet-0 PinSketch capacity-32 GF(2^64) BCH solver (`src/core/ocelot_pinsketch.cpp`) */
+bool ocelot_pinsketch_solve_cap(
+    const OcelotKernelTable* kt,
+    const uint64_t* syndromes_odd,
+    uint32_t cap,
+    int32_t expected_parity,
+    uint64_t out_roots[32],
+    uint32_t& out_root_count) noexcept;
+
 bool ocelot_pinsketch_solve_d32(
     const OcelotKernelTable* kt,
     const uint64_t syndromes_odd[32],

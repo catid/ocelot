@@ -74,6 +74,7 @@ static ocelot_status_t ocelot_go_kv_dec_ingest_local(
 import "C"
 
 import (
+	"math/bits"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -238,11 +239,20 @@ func validateKvBatchPtrs(b KvBatch, kb, vsb int, vkind KvValueKind) (
 	cnt, stride C.size_t,
 	err error,
 ) {
-	if b.Count < 0 {
+	if b.Count < 0 || kb < 0 || vsb < 0 {
 		err = StatusError{Code: StatusInvalidSize}
 		return
 	}
-	if len(b.Keys) < b.Count*kb {
+	if vkind != KvValueVarlen && b.ValueLengths != nil {
+		err = StatusError{Code: StatusInvalidInput}
+		return
+	}
+	if vkind == KvValueVarlen && b.Count > 0 && b.ValueLengths == nil {
+		err = StatusError{Code: StatusInvalidInput}
+		return
+	}
+	needKHi, needKLo := bits.Mul64(uint64(b.Count), uint64(kb))
+	if needKHi != 0 || needKLo > uint64(len(b.Keys)) {
 		err = StatusError{Code: StatusInvalidSize}
 		return
 	}
@@ -267,32 +277,36 @@ func validateKvBatchPtrs(b KvBatch, kb, vsb int, vkind KvValueKind) (
 		effStride = vsb
 	}
 	if b.Values != nil && b.Count > 0 {
+		valLen := uint64(len(b.Values))
 		if b.ValueOffsets != nil {
 			for i := 0; i < b.Count; i++ {
-				o := int(b.ValueOffsets[i])
-				l := vsb
+				o := uint64(b.ValueOffsets[i])
+				l := uint64(vsb)
 				if b.ValueLengths != nil {
-					l = int(b.ValueLengths[i])
+					l = uint64(b.ValueLengths[i])
 				}
-				if o+l > len(b.Values) {
+				end, carry := bits.Add64(o, l, 0)
+				if carry != 0 || end > valLen {
 					err = StatusError{Code: StatusInvalidSize}
 					return
 				}
 			}
 		} else if vkind == KvValueVarlen {
-			if b.ValueLengths == nil {
-				err = StatusError{Code: StatusInvalidInput}
-				return
-			}
 			for i := 0; i < b.Count; i++ {
-				if i*effStride+int(b.ValueLengths[i]) > len(b.Values) {
+				offHi, offLo := bits.Mul64(uint64(i), uint64(effStride))
+				end, carry := bits.Add64(offLo, uint64(b.ValueLengths[i]), 0)
+				if offHi != 0 || carry != 0 || end > valLen {
 					err = StatusError{Code: StatusInvalidSize}
 					return
 				}
 			}
-		} else if vsb > 0 && (b.Count-1)*effStride+vsb > len(b.Values) {
-			err = StatusError{Code: StatusInvalidSize}
-			return
+		} else if vsb > 0 {
+			offHi, offLo := bits.Mul64(uint64(b.Count-1), uint64(effStride))
+			end, carry := bits.Add64(offLo, uint64(vsb), 0)
+			if offHi != 0 || carry != 0 || end > valLen {
+				err = StatusError{Code: StatusInvalidSize}
+				return
+			}
 		}
 	}
 	if b.Count > 0 && len(b.Keys) > 0 {

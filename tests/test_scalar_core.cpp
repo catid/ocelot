@@ -5917,6 +5917,46 @@ int main() {
         ::ocelot_sync_decoder_t* bad_yd = reinterpret_cast<::ocelot_sync_decoder_t*>(uintptr_t{0x1234u});
         TCHECK(::ocelot_sync_decoder_init(ov_ydcfg, al64_p(yd_raw), yplan.decoder_workspace_bytes, nullptr, &bad_yd) == OCELOT_INVALID_INPUT);
         TCHECK(bad_yd == nullptr);
+
+        /* (d) B-BUG-P2-06: ocelot_stream_{encoder,decoder}_reset(keep_keys=1) with broken MT thread_fn
+         *     returns OCELOT_BAD_STATE and transactionally rolls back to the intact pre-reset session! */
+        ::ocelot_stream_config_t rcfg1{};
+        rcfg1.key_bytes = 8u;
+        rcfg1.max_keys = 128u;
+        rcfg1.max_cells = 64u;
+        rcfg1.max_diff = 16u;
+        rcfg1.session_id[0] = 0xE1u;
+        ::ocelot_stream_plan_t rplan4{};
+        TCHECK(::ocelot_stream_plan(&rcfg1, 4u, &rplan4) == OCELOT_OK);
+        std::vector<uint8_t> re_raw(rplan4.encoder_workspace_bytes + 128u);
+        std::vector<uint8_t> rd_raw(rplan4.decoder_workspace_bytes + 128u);
+        std::vector<uint8_t> rsc_raw((rplan4.encoder_scratch_bytes + rplan4.decoder_scratch_bytes) * 4u + 128u);
+        ::ocelot_stream_encoder_t* renc = nullptr;
+        ::ocelot_stream_decoder_t* rdec = nullptr;
+        TCHECK(::ocelot_stream_encoder_init(&rcfg1, al64_p(re_raw), rplan4.encoder_workspace_bytes, nullptr, &renc) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_init(&rcfg1, al64_p(rd_raw), rplan4.decoder_workspace_bytes, nullptr, &rdec) == OCELOT_OK);
+
+        std::vector<uint64_t> rk80(80u), lk78(78u);
+        for (uint32_t i = 0u; i < 80u; ++i) rk80[i] = 50000ULL + i;
+        for (uint32_t i = 0u; i < 78u; ++i) lk78[i] = 50000ULL + i;
+        TCHECK(::ocelot_stream_encoder_ingest_batch(renc, rk80.data(), 80u) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_ingest_local_batch(rdec, lk78.data(), 78u) == OCELOT_OK);
+
+        auto noop_mt = [](void*, uint32_t, ::ocelot_task_fn_t, void*) {};
+        ::ocelot_exec_t broken_exec{4u, noop_mt, nullptr, al64_p(rsc_raw), rsc_raw.size() - 128u};
+        ::ocelot_stream_config_t rcfg2 = rcfg1;
+        rcfg2.session_id[0] = 0xE2u;
+        TCHECK(::ocelot_stream_encoder_reset(renc, &rcfg2, &broken_exec, 1u) == OCELOT_BAD_STATE);
+        TCHECK(::ocelot_stream_decoder_reset(rdec, &rcfg2, &broken_exec, 1u) == OCELOT_BAD_STATE);
+
+        /* Pre-reset session S1 (0xE1) and retained 80 vs 78 keys must still reconcile cleanly! */
+        std::vector<uint8_t> rf(2048u);
+        size_t rflen = 0u;
+        TCHECK(::ocelot_stream_encoder_emit_cells(renc, 0u, 32u, rf.data(), rf.size(), &rflen) == OCELOT_OK);
+        TCHECK(::ocelot_stream_decoder_ingest_frame(rdec, rf.data(), rflen) == OCELOT_OK);
+        ::ocelot_progress_t rprog{};
+        TCHECK(::ocelot_stream_decoder_poll(rdec, UINT32_MAX, 0u, &rprog) == OCELOT_OK);
+        TCHECK(rprog.kind == OCELOT_PROGRESS_VERIFIED && rprog.remote_count == 2u && rprog.local_count == 0u);
     }
 
     return 0;

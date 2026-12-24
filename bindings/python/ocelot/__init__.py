@@ -170,6 +170,15 @@ def _check_uint(val: object, bits: int, name: str, *, allow_enum: bool = False) 
     return iv
 
 
+def _check_int32(val: object, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"{name} must be an int, got {type(val).__name__}")
+    iv = int(val)
+    if iv < -2147483648 or iv > 2147483647:
+        raise OcelotError(Status.INVALID_INPUT, f"{name} out of int32 range: {iv}")
+    return iv
+
+
 def _check_exact_bytes(
     val: object,
     expected_len: int,
@@ -1507,6 +1516,11 @@ def _build_kv_batch_c(
             raise OcelotError(Status.INVALID_SIZE, "value_offsets too short")
         off_arr = (ctypes.c_uint32 * max(1, count))(*[_check_uint(x, 32, "value_offset") for x in value_offsets[:count]])
 
+    if value_lengths is not None and vkind != KvValueKind.VARLEN:
+        raise OcelotError(Status.INVALID_INPUT, "value_lengths is only valid for KvValueKind.VARLEN")
+    if vkind == KvValueKind.VARLEN and count > 0 and value_lengths is None:
+        raise OcelotError(Status.INVALID_INPUT, "VARLEN requires value_lengths")
+
     len_arr = None
     if value_lengths is not None:
         if len(value_lengths) < count:
@@ -1517,7 +1531,7 @@ def _build_kv_batch_c(
     if multiplicities is not None:
         if len(multiplicities) < count:
             raise OcelotError(Status.INVALID_SIZE, "multiplicities too short")
-        mult_arr = (ctypes.c_int32 * max(1, count))(*[int(x) for x in multiplicities[:count]])
+        mult_arr = (ctypes.c_int32 * max(1, count))(*[_check_int32(x, "multiplicity") for x in multiplicities[:count]])
 
     if values is not None and count > 0:
         vb_len = len(bytes(values))
@@ -1628,7 +1642,8 @@ class KvEncoder:
                 v_len = _check_uint(len(vb), 32, "len(value)")
                 v_buf = (ctypes.c_uint8 * max(1, len(vb))).from_buffer_copy(vb or b"\x00")
                 v_ptr = ctypes.addressof(v_buf)
-            _check(int(_ffi.lib.ocelot_kv_encoder_upsert(h, ctypes.addressof(k_buf), v_ptr, v_len, int(multiplicity))))
+            m_val = _check_int32(multiplicity, "multiplicity")
+            _check(int(_ffi.lib.ocelot_kv_encoder_upsert(h, ctypes.addressof(k_buf), v_ptr, v_len, m_val)))
 
     def emit_cells(self, cell_start: int, cell_count: int) -> bytes:
         with self._lock:

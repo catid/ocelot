@@ -81,13 +81,57 @@ static inline uint32_t page_popcount64(uint64_t x) noexcept {
 }
 
 static inline void page_sipround(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
-    auto rotl64 = [](uint64_t x, unsigned b) noexcept -> uint64_t {
-        return (x << b) | (x >> (64u - b));
-    };
-    v0 += v1; v1 = rotl64(v1, 13u); v1 ^= v0; v0 = rotl64(v0, 32u);
-    v2 += v3; v3 = rotl64(v3, 16u); v3 ^= v2;
-    v0 += v3; v3 = rotl64(v3, 21u); v3 ^= v0;
-    v2 += v1; v1 = rotl64(v1, 17u); v1 ^= v2; v2 = rotl64(v2, 32u);
+    ocelot_sipround(v0, v1, v2, v3);
+}
+
+static inline int32_t page_i32_wrap_add(int32_t a, int32_t b) noexcept {
+    return static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b));
+}
+
+static inline int32_t page_i32_wrap_sub(int32_t a, int32_t b) noexcept {
+    return static_cast<int32_t>(static_cast<uint32_t>(a) - static_cast<uint32_t>(b));
+}
+
+static inline int32_t page_i32_wrap_neg(int32_t a) noexcept {
+    return static_cast<int32_t>(0u - static_cast<uint32_t>(a));
+}
+
+static inline void page_mem_xor(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
+    size_t off = 0u;
+    while (off + 8u <= n) {
+        core_store_le64(dst + off, core_load_le64(dst + off) ^ core_load_le64(src + off));
+        off += 8u;
+    }
+    while (off < n) {
+        dst[off] ^= src[off];
+        ++off;
+    }
+}
+
+static inline void page_mem_xor_to(uint8_t* dst, const uint8_t* a, const uint8_t* b, size_t n) noexcept {
+    size_t off = 0u;
+    while (off + 8u <= n) {
+        core_store_le64(dst + off, core_load_le64(a + off) ^ core_load_le64(b + off));
+        off += 8u;
+    }
+    while (off < n) {
+        dst[off] = static_cast<uint8_t>(a[off] ^ b[off]);
+        ++off;
+    }
+}
+
+static inline bool page_mem_is_zero(const uint8_t* src, size_t n) noexcept {
+    size_t off = 0u;
+    uint64_t acc = 0ULL;
+    while (off + 8u <= n) {
+        acc |= core_load_le64(src + off);
+        off += 8u;
+    }
+    while (off < n) {
+        acc |= src[off];
+        ++off;
+    }
+    return acc == 0ULL;
 }
 
 static OCELOT_NOINLINE void page_siphash24_128(
@@ -308,7 +352,7 @@ struct PageHashIndex {
 
     uint64_t hash_page(uint32_t page_no) const noexcept {
         uint64_t x = static_cast<uint64_t>(page_no) ^ salt_k0;
-        x = (x ^ (x >> 30u)) * (0xBF58476D1CE4E5B9ULL ^ (salt_k1 | 1ULL));
+        x = (x ^ (x >> 30u)) * ((0xBF58476D1CE4E5B9ULL ^ salt_k1) | 1ULL);
         x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
         return x ^ (x >> 31u);
     }
@@ -393,15 +437,8 @@ static OCELOT_NOINLINE bool page_solve_subblocks_0x11d(
     const uint32_t max_t = synd_rows >> 1u;
     if (max_t == 0u || max_t > 8u || (synd_rows & 1u) != 0u) return false;
 
-    bool any_nz = false;
     const size_t total_synd_bytes = static_cast<size_t>(synd_rows) * sub_bytes;
-    for (size_t i = 0u; i < total_synd_bytes; ++i) {
-        if (delta_synd[i] != 0u) {
-            any_nz = true;
-            break;
-        }
-    }
-    if (!any_nz) return true;
+    if (page_mem_is_zero(delta_synd, total_synd_bytes)) return true;
 
     uint64_t union_mask = 0ULL;
     for (uint32_t b = 0u; b < sub_bytes; ++b) {
@@ -557,6 +594,7 @@ struct ocelot_page_sync_t {
     const ocelot::OcelotKernelTable* kt;
     ocelot::OcelotPrfCtx             prf_loc;
     ocelot::OcelotPrfCtx             prf_val;
+    ocelot::OcelotPrfCtx             prf_content;
     uint32_t                         sched_id;
 
     void*                            arena_base;
@@ -709,7 +747,8 @@ static bool page_layout_workspace(
 static void page_init_crypto(
     const PageResolvedConfig& cfg,
     OcelotPrfCtx& prf_loc,
-    OcelotPrfCtx& prf_val) noexcept
+    OcelotPrfCtx& prf_val,
+    OcelotPrfCtx& prf_content) noexcept
 {
     const uint32_t internal_prf = (cfg.prf == static_cast<uint32_t>(OCELOT_PRF_AES128_MMO)) ? 1u : 0u;
     ocelot_prf_ctx_init(
@@ -722,6 +761,17 @@ static void page_init_crypto(
     for (uint32_t i = 0u; i < 16u; ++i) val_sid[i] = static_cast<uint8_t>(cfg.session_id[i] ^ 0x9Du);
     ocelot_prf_ctx_init(
         &prf_val, val_sid,
+        cfg.has_exporter ? cfg.exporter : nullptr,
+        cfg.has_exporter ? 32u : 0u,
+        internal_prf, 4u);
+
+    /* Session-invariant content representation PRF (keyed on exporter + PRF mode) so `keep_pages=1`
+     * retains valid `local_repr` digests/tags/syndromes across per-round `session_id` rotation. */
+    static constexpr uint8_t kPageContentSid[16] = {
+        'O', 'C', 'E', 'L', 'O', 'T', '_', 'P', 'G', '_', 'R', 'E', 'P', 'R', '2', '0'
+    };
+    ocelot_prf_ctx_init(
+        &prf_content, kPageContentSid,
         cfg.has_exporter ? cfg.exporter : nullptr,
         cfg.has_exporter ? 32u : 0u,
         internal_prf, 4u);
@@ -782,12 +832,11 @@ static void page_accum_cell_walk(
     while (c < mc) {
         uint8_t* const cp = cells_base + static_cast<size_t>(c) * stride;
         auto* const h = reinterpret_cast<OcelotKvCellRamHdr*>(cp);
-        h->count += sign;
+        h->count = page_i32_wrap_add(h->count, sign);
         h->s0 ^= weight;
         h->s1 ^= s1;
         h->s2 ^= s2;
-        uint8_t* const rp = cp + 64u;
-        for (uint32_t b = 0u; b < rb; ++b) rp[b] ^= repr[b];
+        page_mem_xor(cp + 64u, repr, rb);
 
         uint64_t rnd = 0ULL;
         sync->kt->splitmix64_step_batch(&st, &inc, &rnd, 1u);
@@ -805,11 +854,11 @@ static void page_compute_repr(
     if (sync->cfg.mode == static_cast<uint32_t>(OCELOT_PAGE_MODE_PATCH_1RTT)) {
         uint8_t* const tags_dst = ((sync->cfg.flags & OCELOT_PAGE_FLAG_DIGEST_ONLY) != 0u) ? nullptr : (out_repr + 16u);
         sync->kt->page_digest_tags_syndromes(
-            &sync->prf_val, page_no, page_data, sync->cfg.page_bytes,
+            &sync->prf_content, page_no, page_data, sync->cfg.page_bytes,
             0u, out_repr, tags_dst, nullptr);
     } else {
         sync->kt->page_digest_tags_syndromes(
-            &sync->prf_val, page_no, page_data, sync->cfg.page_bytes,
+            &sync->prf_content, page_no, page_data, sync->cfg.page_bytes,
             sync->cfg.syndrome_rows, out_repr, nullptr, out_repr + 16u);
     }
 }
@@ -847,11 +896,7 @@ static inline void page_wq_push(ocelot_page_sync_t* sync, uint32_t c) noexcept {
 static inline bool page_cell_is_zero(const ocelot_page_sync_t* sync, const uint8_t* cp) noexcept {
     const auto* const h = reinterpret_cast<const OcelotKvCellRamHdr*>(cp);
     if (h->count != 0 || h->s0 != 0ULL || h->s1 != 0ULL || h->s2 != 0ULL) return false;
-    const uint8_t* const rp = cp + 64u;
-    for (uint32_t b = 0u; b < sync->cfg.repr_bytes; ++b) {
-        if (rp[b] != 0u) return false;
-    }
-    return true;
+    return page_mem_is_zero(cp + 64u, sync->cfg.repr_bytes);
 }
 
 static OCELOT_NOINLINE ocelot_status_t page_ingest_sketch_frame(
@@ -896,8 +941,8 @@ static OCELOT_NOINLINE ocelot_status_t page_ingest_sketch_frame(
         return OCELOT_UNSUPPORTED_VERSION;
     }
 
-    if (cell_count == 0u || cell_start >= sync->cfg.max_cells ||
-        cell_count > sync->cfg.max_cells - cell_start) {
+    if (cell_count == 0u ||
+        static_cast<uint64_t>(cell_start) + static_cast<uint64_t>(cell_count) > static_cast<uint64_t>(sync->cfg.max_cells)) {
         return OCELOT_INVALID_SIZE;
     }
     const size_t expected_bytes = hdr_bytes + static_cast<size_t>(cell_count) * sync->cfg.wire_cell_bytes;
@@ -933,7 +978,7 @@ static OCELOT_NOINLINE ocelot_status_t page_ingest_sketch_frame(
         const uint8_t* const loc_cp = sync->enc_cells + static_cast<size_t>(cidx) * stride;
         memcpy(dst_cp, loc_cp, stride);
         auto* const dh = reinterpret_cast<OcelotKvCellRamHdr*>(dst_cp);
-        dh->count = -dh->count;
+        dh->count = page_i32_wrap_neg(dh->count);
 
         /* Add wire cell */
         uint8_t* const tmp_cp = sync->scratch_repr0;
@@ -946,51 +991,58 @@ static OCELOT_NOINLINE ocelot_status_t page_ingest_sketch_frame(
         memcpy(tmp_cp + 64u, wp + 28u, rb);
 
         const uint64_t pmask = sync->kt->kv_cells_xor_purity_scan(dst_cp, tmp_cp, 1u, stride, 0u, +1);
-        (void)pmask;
+        bool is_pure = ((pmask & 1ULL) != 0ULL);
 
         /* Subtract any already-peeled items that hit `cidx` */
-        for (uint32_t pidx = 0u; pidx < sync->peeled_count; ++pidx) {
-            const PagePeeledItem& pi = sync->peeled_items[pidx];
-            uint8_t k4[4];
-            core_store_le32(k4, pi.page_no);
-            uint64_t plo = 0ULL, phi = 0ULL, wx0 = 0ULL, dv0 = 0ULL, dv1 = 0ULL;
-            uint32_t dtag = 0u;
-            sync->kt->prf_eval_batch(&sync->prf_loc, k4, 1u, &plo, &phi, &dtag, &wx0, &dv0, &dv1, 1);
-            if (!ocelot_item_hits_cell(plo, phi, cidx, sync->sched_id)) continue;
+        if (sync->peeled_count > 0u) {
+            bool touched = false;
+            for (uint32_t pidx = 0u; pidx < sync->peeled_count; ++pidx) {
+                const PagePeeledItem& pi = sync->peeled_items[pidx];
+                uint8_t k4[4];
+                core_store_le32(k4, pi.page_no);
+                uint64_t plo = 0ULL, phi = 0ULL, wx0 = 0ULL, dv0 = 0ULL, dv1 = 0ULL;
+                uint32_t dtag = 0u;
+                sync->kt->prf_eval_batch(&sync->prf_loc, k4, 1u, &plo, &phi, &dtag, &wx0, &dv0, &dv1, 1);
+                if (!ocelot_item_hits_cell(plo, phi, cidx, sync->sched_id)) continue;
 
-            const uint8_t* const rem_r = sync->peeled_repr_arena + static_cast<size_t>(pi.repr_idx) * rb;
-            uint64_t d_w = 0ULL, v0 = 0ULL, v1 = 0ULL;
-            uint8_t* const d_r = sync->scratch_repr1;
-            if (pi.delta_cnt == -1) {
-                const PageStoredMeta& lm = sync->local_meta[pi.local_idx];
-                d_w = lm.weight;
-                memcpy(d_r, sync->local_repr + static_cast<size_t>(pi.local_idx) * rb, rb);
-            } else if (pi.delta_cnt == +1) {
-                page_derive_weight_and_vtc(sync->prf_val, pi.page_no, rem_r, rb, d_w, v0, v1);
-                memcpy(d_r, rem_r, rb);
-            } else {
-                const PageStoredMeta& lm = sync->local_meta[pi.local_idx];
-                uint64_t w_a = 0ULL;
-                page_derive_weight_and_vtc(sync->prf_val, pi.page_no, rem_r, rb, w_a, v0, v1);
-                d_w = w_a ^ lm.weight;
-                const uint8_t* const lr = sync->local_repr + static_cast<size_t>(pi.local_idx) * rb;
-                for (uint32_t b = 0u; b < rb; ++b) d_r[b] = static_cast<uint8_t>(rem_r[b] ^ lr[b]);
+                const uint8_t* const rem_r = sync->peeled_repr_arena + static_cast<size_t>(pi.repr_idx) * rb;
+                uint64_t d_w = 0ULL, v0 = 0ULL, v1 = 0ULL;
+                uint8_t* const d_r = sync->scratch_repr1;
+                if (pi.delta_cnt == -1) {
+                    const PageStoredMeta& lm = sync->local_meta[pi.local_idx];
+                    d_w = lm.weight;
+                    memcpy(d_r, sync->local_repr + static_cast<size_t>(pi.local_idx) * rb, rb);
+                } else if (pi.delta_cnt == +1) {
+                    page_derive_weight_and_vtc(sync->prf_val, pi.page_no, rem_r, rb, d_w, v0, v1);
+                    memcpy(d_r, rem_r, rb);
+                } else {
+                    const PageStoredMeta& lm = sync->local_meta[pi.local_idx];
+                    uint64_t w_a = 0ULL;
+                    page_derive_weight_and_vtc(sync->prf_val, pi.page_no, rem_r, rb, w_a, v0, v1);
+                    d_w = w_a ^ lm.weight;
+                    const uint8_t* const lr = sync->local_repr + static_cast<size_t>(pi.local_idx) * rb;
+                    page_mem_xor_to(d_r, rem_r, lr, rb);
+                }
+                const uint64_t kl = static_cast<uint64_t>(pi.page_no);
+                uint64_t ds1 = 0ULL, ds2 = 0ULL;
+                sync->kt->kv_moments_batch(&d_w, &kl, 1u, 1ULL, 1u, &ds1, &ds2, nullptr);
+                dh->count = page_i32_wrap_sub(dh->count, pi.delta_cnt);
+                dh->s0 ^= d_w;
+                dh->s1 ^= ds1;
+                dh->s2 ^= ds2;
+                page_mem_xor(dst_cp + 64u, d_r, rb);
+                touched = true;
             }
-            const uint64_t kl = static_cast<uint64_t>(pi.page_no);
-            uint64_t ds1 = 0ULL, ds2 = 0ULL;
-            sync->kt->kv_moments_batch(&d_w, &kl, 1u, 1ULL, 1u, &ds1, &ds2, nullptr);
-            dh->count -= pi.delta_cnt;
-            dh->s0 ^= d_w;
-            dh->s1 ^= ds1;
-            dh->s2 ^= ds2;
-            for (uint32_t b = 0u; b < rb; ++b) dst_cp[64u + b] ^= d_r[b];
+            if (touched) {
+                is_pure = ((sync->kt->kv_cells_xor_purity_scan(dst_cp, nullptr, 1u, stride, 0u, 0) & 1ULL) != 0ULL);
+            }
         }
 
         page_bm_set(sync->rx_bitmap, cidx);
         ++sync->rx_cell_count;
         if (cidx + 1u > sync->max_rx_cell_plus1) sync->max_rx_cell_plus1 = cidx + 1u;
 
-        if ((sync->kt->kv_cells_xor_purity_scan(dst_cp, nullptr, 1u, stride, 0u, 0) & 1ULL) != 0ULL) {
+        if (is_pure) {
             page_wq_push(sync, cidx);
         }
     }
@@ -1080,10 +1132,8 @@ static OCELOT_NOINLINE ocelot_status_t page_peel_and_verify(ocelot_page_sync_t* 
             }
             const PageStoredMeta& lm = sync->local_meta[loc_idx];
             const uint8_t* const lr = sync->local_repr + static_cast<size_t>(loc_idx) * rb;
-            for (uint32_t b = 0u; b < rb; ++b) {
-                del_repr[b] = cell_repr[b];
-                rem_repr[b] = static_cast<uint8_t>(cell_repr[b] ^ lr[b]);
-            }
+            memcpy(del_repr, cell_repr, rb);
+            page_mem_xor_to(rem_repr, cell_repr, lr, rb);
             if (memcmp(rem_repr, lr, rb) == 0) continue;
             page_derive_weight_and_vtc(sync->prf_val, cand_pno, rem_repr, rb, w_rem, v_rem_lo, v_rem_hi);
             if ((w_rem ^ lm.weight) != s0) continue;
@@ -1126,11 +1176,11 @@ static OCELOT_NOINLINE ocelot_status_t page_peel_and_verify(ocelot_page_sync_t* 
             if (page_bm_get(sync->rx_bitmap, vc)) {
                 uint8_t* const vcp = sync->diff_cells + static_cast<size_t>(vc) * stride;
                 auto* const vh = reinterpret_cast<OcelotKvCellRamHdr*>(vcp);
-                vh->count -= cnt;
+                vh->count = page_i32_wrap_sub(vh->count, cnt);
                 vh->s0 ^= d_s0;
                 vh->s1 ^= ds1;
                 vh->s2 ^= ds2;
-                for (uint32_t b = 0u; b < rb; ++b) vcp[64u + b] ^= del_repr[b];
+                page_mem_xor(vcp + 64u, del_repr, rb);
                 if ((sync->kt->kv_cells_xor_purity_scan(vcp, nullptr, 1u, stride, 0u, 0) & 1ULL) != 0ULL) {
                     page_wq_push(sync, vc);
                 }
@@ -1145,7 +1195,7 @@ static OCELOT_NOINLINE ocelot_status_t page_peel_and_verify(ocelot_page_sync_t* 
     for (uint32_t c = 0u; c < sync->max_rx_cell_plus1; ++c) {
         if (!page_bm_get(sync->rx_bitmap, c)) continue;
         if (!page_cell_is_zero(sync, sync->diff_cells + static_cast<size_t>(c) * stride)) {
-            return OCELOT_NEED_MORE;
+            return (sync->rx_cell_count >= sync->cfg.max_cells) ? OCELOT_EXHAUSTED : OCELOT_NEED_MORE;
         }
     }
     if (sync->diff_vtc_lo != 0ULL || sync->diff_vtc_hi != 0ULL) {
@@ -1181,22 +1231,47 @@ struct WasmPageTableDesc {
     uint32_t page_nos_ptr;
     uint32_t pages_ptr;
     uint32_t page_stride;
+    uint32_t is_sorted;
 };
+
+static inline bool wasm_load_page_table_desc(const void* raw_ctx, WasmPageTableDesc& out) noexcept {
+    if (!raw_ctx || (reinterpret_cast<uintptr_t>(raw_ctx) & 3u) != 0u) return false;
+    memcpy(&out, raw_ctx, sizeof(out));
+    return out.magic == kWasmPageTableMagic;
+}
 
 static ocelot_status_t wasm_builtin_page_lookup(
     void* raw_ctx,
     uint32_t page_no,
     const void** page_ptr_out) noexcept
 {
-    const auto* const d = static_cast<const WasmPageTableDesc*>(raw_ctx);
-    if (!d || d->magic != kWasmPageTableMagic || !page_ptr_out) return OCELOT_INVALID_INPUT;
-    const auto* const pnos = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(d->page_nos_ptr));
-    const auto* const base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(d->pages_ptr));
-    if (d->count > 0u && (!pnos || !base)) return OCELOT_INVALID_INPUT;
-    for (uint32_t i = 0u; i < d->count; ++i) {
-        if (pnos[i] == page_no) {
-            *page_ptr_out = base + static_cast<size_t>(i) * d->page_stride;
-            return OCELOT_OK;
+    WasmPageTableDesc d{};
+    if (!wasm_load_page_table_desc(raw_ctx, d) || !page_ptr_out) return OCELOT_INVALID_INPUT;
+    if ((d.page_nos_ptr & 3u) != 0u) return OCELOT_INVALID_INPUT;
+    const auto* const pnos = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(d.page_nos_ptr));
+    const auto* const base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(d.pages_ptr));
+    if (d.count > 0u && (!pnos || !base)) return OCELOT_INVALID_INPUT;
+    if (d.is_sorted != 0u) {
+        uint32_t lo = 0u, hi = d.count;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1u);
+            const uint32_t cur = pnos[mid];
+            if (cur == page_no) {
+                *page_ptr_out = base + static_cast<size_t>(mid) * d.page_stride;
+                return OCELOT_OK;
+            }
+            if (cur < page_no) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+    } else {
+        for (uint32_t i = 0u; i < d.count; ++i) {
+            if (pnos[i] == page_no) {
+                *page_ptr_out = base + static_cast<size_t>(i) * d.page_stride;
+                return OCELOT_OK;
+            }
         }
     }
     *page_ptr_out = nullptr;
@@ -1319,8 +1394,8 @@ ocelot_status_t ocelot_page_sync_init(
         exec, plan.mt_worker_scratch_bytes, workspace, plan.workspace_bytes, valid_exec);
     if (est != OCELOT_OK) return est;
 
-    ocelot::OcelotPrfCtx prf_loc{}, prf_val{};
-    ocelot::page_init_crypto(rcfg, prf_loc, prf_val);
+    ocelot::OcelotPrfCtx prf_loc{}, prf_val{}, prf_content{};
+    ocelot::page_init_crypto(rcfg, prf_loc, prf_val, prf_content);
 
     uint64_t lk0 = 0ULL, lk1 = 0ULL, pk0 = 0ULL, pk1 = 0ULL;
     if (!ocelot::ocelot_next_local_hash_salt(lk0, lk1, &prf_loc) ||
@@ -1338,6 +1413,7 @@ ocelot_status_t ocelot_page_sync_init(
     sync->kt             = kt;
     sync->prf_loc        = prf_loc;
     sync->prf_val        = prf_val;
+    sync->prf_content    = prf_content;
     sync->sched_id       = ocelot::page_sched_to_internal(rcfg.schedule);
     sync->arena_base     = workspace;
     sync->arena_capacity = workspace_bytes;
@@ -1412,14 +1488,20 @@ ocelot_status_t ocelot_page_sync_reset(
 {
     if (!sync || keep_pages > 1u) return OCELOT_INVALID_INPUT;
     if ((config && ocelot::spans_overlap(sync->arena_base, sync->arena_capacity, config, sizeof(*config))) ||
+        (config && config->exporter_32 && ocelot::spans_overlap(sync->arena_base, sync->arena_capacity, config->exporter_32, 32u)) ||
         (exec && ocelot::spans_overlap(sync->arena_base, sync->arena_capacity, exec, sizeof(*exec)))) {
         return OCELOT_INVALID_INPUT;
     }
 
     uint8_t saved_exp[32] = {};
     ocelot_page_config_t synth{};
-    const ocelot_page_config_t* eff_cfg = config;
-    if (!eff_cfg) {
+    if (config) {
+        synth = *config;
+        if (config->exporter_32) {
+            memcpy(saved_exp, config->exporter_32, 32u);
+            synth.exporter_32 = saved_exp;
+        }
+    } else {
         if (sync->cfg.has_exporter) memcpy(saved_exp, sync->cfg.exporter, 32u);
         synth.page_bytes        = static_cast<uint16_t>(sync->cfg.page_bytes);
         synth.mode              = static_cast<uint8_t>(sync->cfg.mode);
@@ -1433,11 +1515,15 @@ ocelot_status_t ocelot_page_sync_reset(
         synth.max_cells         = sync->cfg.max_cells;
         memcpy(synth.session_id, sync->cfg.session_id, 16u);
         synth.exporter_32       = sync->cfg.has_exporter ? saved_exp : nullptr;
-        eff_cfg = &synth;
     }
+    const ocelot_page_config_t* const eff_cfg = &synth;
 
-    const ocelot_exec_t saved_exec = exec ? *exec : sync->bound_exec;
-    const ocelot_exec_t* eff_exec = (exec || sync->bound_exec.num_threads > 1u) ? &saved_exec : nullptr;
+    ocelot_exec_t saved_exec{};
+    const ocelot_exec_t* eff_exec = nullptr;
+    if (exec) {
+        saved_exec = *exec;
+        eff_exec = &saved_exec;
+    }
     const uint32_t req_nt = (eff_exec && eff_exec->num_threads > 1u) ? eff_exec->num_threads : 1u;
 
     ocelot_page_plan_t plan{};
@@ -1465,6 +1551,9 @@ ocelot_status_t ocelot_page_sync_reset(
         rcfg.mode != sync->cfg.mode ||
         rcfg.correct_t != sync->cfg.correct_t ||
         (rcfg.flags & OCELOT_PAGE_FLAG_DIGEST_ONLY) != (sync->cfg.flags & OCELOT_PAGE_FLAG_DIGEST_ONLY) ||
+        rcfg.prf != sync->cfg.prf ||
+        rcfg.has_exporter != sync->cfg.has_exporter ||
+        (rcfg.has_exporter != 0u && memcmp(rcfg.exporter, sync->cfg.exporter, 32u) != 0) ||
         rcfg.max_pages != sync->cfg.max_pages ||
         rcfg.max_dirty_pages != sync->cfg.max_dirty_pages ||
         rcfg.max_cells != sync->cfg.max_cells) {
@@ -1476,12 +1565,23 @@ ocelot_status_t ocelot_page_sync_reset(
         eff_exec, plan.mt_worker_scratch_bytes, sync->arena_base, plan.workspace_bytes, valid_exec);
     if (est != OCELOT_OK) return est;
 
-    sync->cfg        = rcfg;
-    sync->plan       = plan;
-    sync->kt         = kt;
-    sync->sched_id   = ocelot::page_sched_to_internal(rcfg.schedule);
-    sync->bound_exec = valid_exec;
-    ocelot::page_init_crypto(rcfg, sync->prf_loc, sync->prf_val);
+    uint64_t pk0 = 0ULL, pk1 = 0ULL;
+    ocelot::OcelotPrfCtx next_loc{}, next_val{}, next_content{};
+    ocelot::page_init_crypto(rcfg, next_loc, next_val, next_content);
+    if (!ocelot::ocelot_next_local_hash_salt(pk0, pk1, &next_loc)) {
+        return OCELOT_BAD_STATE;
+    }
+
+    sync->cfg         = rcfg;
+    sync->plan        = plan;
+    sync->kt          = kt;
+    sync->sched_id    = ocelot::page_sched_to_internal(rcfg.schedule);
+    sync->bound_exec  = valid_exec;
+    sync->prf_loc     = next_loc;
+    sync->prf_val     = next_val;
+    sync->prf_content = next_content;
+    sync->peeled_index.salt_k0 = pk0;
+    sync->peeled_index.salt_k1 = pk1;
 
     /* Re-build encoder cells and VTC over retained pages under the new session_id! */
     memset(sync->enc_cells, 0, static_cast<size_t>(rcfg.max_cells) * rcfg.ram_cell_stride);
@@ -1531,9 +1631,14 @@ ocelot_status_t ocelot_page_sync_ingest_pages(
      * while workers 1..nt-1 use `bound_exec.scratch`! */
     const size_t per_rec = 24u + static_cast<size_t>(rb);
     const size_t worker_stride = (64u * per_rec + 63u) & ~size_t(63u);
-    const bool can_mt = (nt > 1u && count >= 32u && sync->bound_exec.thread_fn != nullptr &&
-                         sync->healed_arena_cap >= worker_stride &&
-                         sync->bound_exec.scratch_bytes >= static_cast<size_t>(nt - 1u) * worker_stride);
+    if (nt > 1u &&
+        (sync->bound_exec.thread_fn == nullptr ||
+         sync->bound_exec.scratch == nullptr ||
+         (reinterpret_cast<uintptr_t>(sync->bound_exec.scratch) & (OCELOT_WORKSPACE_ALIGNMENT - 1u)) != 0u ||
+         sync->bound_exec.scratch_bytes < static_cast<size_t>(nt - 1u) * worker_stride)) {
+        return OCELOT_BAD_STATE;
+    }
+    const bool can_mt = (nt > 1u && count >= 32u && sync->healed_arena_cap >= worker_stride);
 
     size_t base = 0u;
     while (base < count) {
@@ -1549,10 +1654,13 @@ ocelot_status_t ocelot_page_sync_ingest_pages(
                 ocelot_page_lookup_fn_t   lfn;
                 void*                     lctx;
                 uint32_t                  chunk;
+                uint32_t                  nt;
                 uint8_t*                  w0_buf;
                 uint8_t*                  wn_buf;
                 size_t                    wstride;
                 uint32_t                  err;
+                uint32_t                  bad_cb;
+                uint8_t                   done[ocelot::kPageMaxThreads];
             } mctx{
                 sync,
                 page_nos + base,
@@ -1561,46 +1669,72 @@ ocelot_status_t ocelot_page_sync_ingest_pages(
                 lookup_fn,
                 lookup_ctx,
                 chunk,
+                nt,
                 sync->healed_arena,
                 static_cast<uint8_t*>(sync->bound_exec.scratch),
                 worker_stride,
-                static_cast<uint32_t>(OCELOT_OK)
+                static_cast<uint32_t>(OCELOT_OK),
+                0u,
+                {}
             };
 
             auto tramp = [](void* raw, uint32_t tid, uint32_t n_t) noexcept {
                 auto* const c = static_cast<MtLocalCtx*>(raw);
+                if (!c || n_t != c->nt || tid >= n_t) {
+                    if (c) __atomic_store_n(&c->bad_cb, 1u, __ATOMIC_RELEASE);
+                    return;
+                }
+                uint8_t expected = 0u;
+                if (!__atomic_compare_exchange_n(&c->done[tid], &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    __atomic_store_n(&c->bad_cb, 1u, __ATOMIC_RELEASE);
+                    return;
+                }
                 const uint32_t beg = (c->chunk * tid) / n_t;
                 const uint32_t end = (c->chunk * (tid + 1u)) / n_t;
-                if (beg >= end) return;
-                uint8_t* const dst_base = (tid == 0u)
-                                              ? c->w0_buf
-                                              : (c->wn_buf + static_cast<size_t>(tid - 1u) * c->wstride);
-                const uint32_t r_b = c->sync->cfg.repr_bytes;
-                for (uint32_t i = beg; i < end; ++i) {
-                    const uint32_t pno = c->pnos[i];
-                    const void* pptr = nullptr;
-                    if (c->pcontig) {
-                        pptr = c->pcontig + static_cast<size_t>(i) * c->pstride;
-                    } else {
-                        const ocelot_status_t lst = c->lfn(c->lctx, pno, &pptr);
-                        if (lst != OCELOT_OK || !pptr) {
-                            __atomic_store_n(&c->err, static_cast<uint32_t>(lst != OCELOT_OK ? lst : OCELOT_INVALID_INPUT), __ATOMIC_RELAXED);
-                            return;
+                if (beg < end) {
+                    uint8_t* const dst_base = (tid == 0u)
+                                                  ? c->w0_buf
+                                                  : (c->wn_buf + static_cast<size_t>(tid - 1u) * c->wstride);
+                    const uint32_t r_b = c->sync->cfg.repr_bytes;
+                    for (uint32_t i = beg; i < end; ++i) {
+                        const uint32_t pno = c->pnos[i];
+                        const void* pptr = nullptr;
+                        if (c->pcontig) {
+                            pptr = c->pcontig + static_cast<size_t>(i) * c->pstride;
+                        } else {
+                            const ocelot_status_t lst = c->lfn(c->lctx, pno, &pptr);
+                            if (lst != OCELOT_OK || !pptr) {
+                                uint32_t exp_err = static_cast<uint32_t>(OCELOT_OK);
+                                const uint32_t code = static_cast<uint32_t>(lst != OCELOT_OK ? lst : OCELOT_INVALID_INPUT);
+                                (void)__atomic_compare_exchange_n(&c->err, &exp_err, code, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+                                __atomic_store_n(&c->done[tid], 2u, __ATOMIC_RELEASE);
+                                return;
+                            }
                         }
+                        uint8_t* const rec = dst_base + static_cast<size_t>(i - beg) * (24u + r_b);
+                        ocelot::page_compute_repr(c->sync, pno, static_cast<const uint8_t*>(pptr), rec + 24u);
+                        uint64_t wt = 0ULL, vlo = 0ULL, vhi = 0ULL;
+                        ocelot::page_derive_weight_and_vtc(c->sync->prf_val, pno, rec + 24u, r_b, wt, vlo, vhi);
+                        ocelot::core_store_le64(rec + 0u, wt);
+                        ocelot::core_store_le64(rec + 8u, vlo);
+                        ocelot::core_store_le64(rec + 16u, vhi);
                     }
-                    uint8_t* const rec = dst_base + static_cast<size_t>(i - beg) * (24u + r_b);
-                    ocelot::page_compute_repr(c->sync, pno, static_cast<const uint8_t*>(pptr), rec + 24u);
-                    uint64_t wt = 0ULL, vlo = 0ULL, vhi = 0ULL;
-                    ocelot::page_derive_weight_and_vtc(c->sync->prf_val, pno, rec + 24u, r_b, wt, vlo, vhi);
-                    ocelot::core_store_le64(rec + 0u, wt);
-                    ocelot::core_store_le64(rec + 8u, vlo);
-                    ocelot::core_store_le64(rec + 16u, vhi);
                 }
+                __atomic_store_n(&c->done[tid], 2u, __ATOMIC_RELEASE);
             };
 
             sync->bound_exec.thread_fn(sync->bound_exec.pool_ctx, nt, tramp, &mctx);
-            if (mctx.err != static_cast<uint32_t>(OCELOT_OK)) {
-                return static_cast<ocelot_status_t>(mctx.err);
+            if (__atomic_load_n(&mctx.bad_cb, __ATOMIC_ACQUIRE) != 0u) {
+                return OCELOT_BAD_STATE;
+            }
+            for (uint32_t tid = 0u; tid < nt; ++tid) {
+                if (__atomic_load_n(&mctx.done[tid], __ATOMIC_ACQUIRE) != 2u) {
+                    return OCELOT_BAD_STATE;
+                }
+            }
+            const uint32_t err_code = __atomic_load_n(&mctx.err, __ATOMIC_ACQUIRE);
+            if (err_code != static_cast<uint32_t>(OCELOT_OK)) {
+                return static_cast<ocelot_status_t>(err_code);
             }
 
             /* Deterministically commit records in index order `0..chunk-1` (`1T == MT` bit-exact!) */
@@ -1711,11 +1845,13 @@ ocelot_status_t ocelot_page_sync_emit_sketch(
 {
     if (!sync || !dst || !written_out) return OCELOT_INVALID_INPUT;
     if (ocelot::spans_overlap(sync->arena_base, sync->plan.workspace_bytes, dst, dst_bytes) ||
+        ocelot::spans_overlap(sync->arena_base, sync->plan.workspace_bytes, written_out, sizeof(*written_out)) ||
         ocelot::spans_overlap(dst, dst_bytes, written_out, sizeof(*written_out))) {
         return OCELOT_INVALID_INPUT;
     }
-    if (cell_count == 0u || cell_start >= sync->cfg.max_cells ||
-        cell_count > sync->cfg.max_cells - cell_start) {
+    *written_out = 0u;
+    if (cell_count == 0u ||
+        static_cast<uint64_t>(cell_start) + static_cast<uint64_t>(cell_count) > static_cast<uint64_t>(sync->cfg.max_cells)) {
         return OCELOT_INVALID_SIZE;
     }
 
@@ -1781,27 +1917,48 @@ ocelot_status_t ocelot_page_sync_build_patch(
     size_t *patch_written_out)
 {
     if (!primary_sync || !patch_dst || !patch_written_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(primary_sync->arena_base, primary_sync->plan.workspace_bytes, patch_dst, patch_dst_bytes) ||
+        ocelot::spans_overlap(primary_sync->arena_base, primary_sync->plan.workspace_bytes, patch_written_out, sizeof(*patch_written_out)) ||
+        ocelot::spans_overlap(patch_dst, patch_dst_bytes, patch_written_out, sizeof(*patch_written_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
+    *patch_written_out = 0u;
     if (primary_sync->cfg.mode != static_cast<uint32_t>(OCELOT_PAGE_MODE_PATCH_1RTT)) {
         return OCELOT_BAD_STATE;
     }
 #if defined(__wasm__) || defined(__wasm32__)
-    if (!primary_lookup_fn && primary_lookup_ctx &&
-        static_cast<const ocelot::WasmPageTableDesc*>(primary_lookup_ctx)->magic == ocelot::kWasmPageTableMagic) {
-        primary_lookup_fn = &ocelot::wasm_builtin_page_lookup;
+    if (!primary_lookup_fn) {
+        ocelot::WasmPageTableDesc wdesc{};
+        if (ocelot::wasm_load_page_table_desc(primary_lookup_ctx, wdesc)) {
+            primary_lookup_fn = &ocelot::wasm_builtin_page_lookup;
+        }
     }
 #endif
     if (!primary_lookup_fn) return OCELOT_INVALID_INPUT;
-    if (ocelot::spans_overlap(primary_sync->arena_base, primary_sync->plan.workspace_bytes, patch_dst, patch_dst_bytes) ||
-        ocelot::spans_overlap(patch_dst, patch_dst_bytes, patch_written_out, sizeof(*patch_written_out))) {
-        return OCELOT_INVALID_INPUT;
-    }
 
     if (frame_count > 0u) {
-        if (!sketch_frames) return OCELOT_INVALID_INPUT;
+        if (!sketch_frames || !frame_lengths) return OCELOT_INVALID_INPUT;
+        size_t flens_bytes = 0u;
+        if (!ocelot::ArenaSlicer::mul_checked(frame_count, sizeof(size_t), flens_bytes)) return OCELOT_INVALID_SIZE;
+        if (ocelot::spans_overlap(frame_lengths, flens_bytes, patch_dst, patch_dst_bytes) ||
+            ocelot::spans_overlap(frame_lengths, flens_bytes, primary_sync->arena_base, primary_sync->plan.workspace_bytes) ||
+            ocelot::spans_overlap(frame_lengths, flens_bytes, patch_written_out, sizeof(*patch_written_out))) {
+            return OCELOT_INVALID_INPUT;
+        }
+        size_t total_sketch = 0u;
+        for (size_t f = 0u; f < frame_count; ++f) {
+            const size_t flen = frame_lengths[f];
+            if (flen == 0u) return OCELOT_INVALID_SIZE;
+            if (!ocelot::page_add_checked(total_sketch, flen, total_sketch)) return OCELOT_INVALID_SIZE;
+        }
+        if (ocelot::spans_overlap(sketch_frames, total_sketch, patch_dst, patch_dst_bytes) ||
+            ocelot::spans_overlap(sketch_frames, total_sketch, primary_sync->arena_base, primary_sync->plan.workspace_bytes) ||
+            ocelot::spans_overlap(sketch_frames, total_sketch, patch_written_out, sizeof(*patch_written_out))) {
+            return OCELOT_INVALID_INPUT;
+        }
         const uint8_t* cur = static_cast<const uint8_t*>(sketch_frames);
         for (size_t f = 0u; f < frame_count; ++f) {
-            const size_t flen = frame_lengths ? frame_lengths[f] : 0u;
-            if (flen == 0u) return OCELOT_INVALID_SIZE;
+            const size_t flen = frame_lengths[f];
             const ocelot_status_t ist = ocelot::page_ingest_sketch_frame(primary_sync, cur, flen);
             if (ist != OCELOT_OK) return ist;
             cur += flen;
@@ -1813,6 +1970,17 @@ ocelot_status_t ocelot_page_sync_build_patch(
 
     /* Serialize OCPD patch header (32 B) + entries + 16 B SipHash-2-4-128 integrity tag */
     if (patch_dst_bytes < 48u) return OCELOT_BUFFER_TOO_SMALL;
+
+    /* B-BUG-P2-39: Preflight all primary page lookups before touching `patch_dst` */
+    for (uint32_t i = 0u; i < primary_sync->peeled_count; ++i) {
+        const ocelot::PagePeeledItem& pi = primary_sync->peeled_items[i];
+        if (pi.delta_cnt == +1) continue;
+        const void* chk_page_a = nullptr;
+        const ocelot_status_t lst = primary_lookup_fn(primary_lookup_ctx, pi.page_no, &chk_page_a);
+        if (lst != OCELOT_OK) return lst;
+        if (!chk_page_a) return OCELOT_BAD_STATE;
+    }
+
     uint8_t* const out_base = static_cast<uint8_t*>(patch_dst);
     size_t pos = 32u;
 
@@ -1848,24 +2016,13 @@ ocelot_status_t ocelot_page_sync_build_patch(
         if (!raw_page_a) return OCELOT_BAD_STATE;
         const uint8_t* const page_a = static_cast<const uint8_t*>(raw_page_a);
 
-        uint8_t dig_a[16];
-        uint8_t tags96_a[96];
-        primary_sync->kt->page_digest_tags_syndromes(
-            &primary_sync->prf_val, pno, page_a, pb, srows,
-            dig_a, digest_only ? nullptr : tags96_a, primary_sync->scratch_sub_buf);
-
-        const uint8_t* const rem_repr_b = primary_sync->peeled_repr_arena + static_cast<size_t>(pi.repr_idx) * rb;
-        if (pi.delta_cnt == 0 && memcmp(dig_a, rem_repr_b, 16u) == 0) {
-            /* Identical 128-bit whole-page digest -> 0 bytes emitted! */
-            continue;
-        }
-
         if (pi.delta_cnt == -1) {
-            /* New page INSERT: check all-zero fastpath (24 B) vs full page (24 + pb B) */
-            bool all_z = true;
-            for (uint32_t b = 0u; b < pb; ++b) {
-                if (page_a[b] != 0u) { all_z = false; break; }
-            }
+            /* New page INSERT: only 128-bit whole-page digest needed (`0` tags, `0` RS syndromes!) */
+            uint8_t dig_a[16];
+            primary_sync->kt->page_digest_tags_syndromes(
+                &primary_sync->prf_content, pno, page_a, pb, 0u,
+                dig_a, nullptr, nullptr);
+            const bool all_z = ocelot::page_mem_is_zero(page_a, pb);
             if (all_z) {
                 if (pos + 24u + 16u > patch_dst_bytes) return OCELOT_BUFFER_TOO_SMALL;
                 ocelot::core_store_le32(out_base + pos + 0u, pno);
@@ -1887,6 +2044,18 @@ ocelot_status_t ocelot_page_sync_build_patch(
         }
 
         /* Mutated page (`pi.delta_cnt == 0`) */
+        uint8_t dig_a[16];
+        uint8_t tags96_a[96];
+        primary_sync->kt->page_digest_tags_syndromes(
+            &primary_sync->prf_content, pno, page_a, pb, srows,
+            dig_a, digest_only ? nullptr : tags96_a, primary_sync->scratch_sub_buf);
+
+        const uint8_t* const rem_repr_b = primary_sync->peeled_repr_arena + static_cast<size_t>(pi.repr_idx) * rb;
+        if (memcmp(dig_a, rem_repr_b, 16u) == 0) {
+            /* Identical 128-bit whole-page digest -> 0 bytes emitted! */
+            continue;
+        }
+
         if (digest_only) {
             const size_t synd_bytes = static_cast<size_t>(srows) * sb;
             if (pos + 24u + synd_bytes + 16u > patch_dst_bytes) return OCELOT_BUFFER_TOO_SMALL;
@@ -1981,12 +2150,16 @@ ocelot_status_t ocelot_page_sync_apply(
 {
     if (!replica_sync || !wire_data || !result_out) return OCELOT_INVALID_INPUT;
 #if defined(__wasm__) || defined(__wasm32__)
-    if (!replica_lookup_fn && replica_lookup_ctx &&
-        static_cast<const ocelot::WasmPageTableDesc*>(replica_lookup_ctx)->magic == ocelot::kWasmPageTableMagic) {
-        replica_lookup_fn = &ocelot::wasm_builtin_page_lookup;
+    if (!replica_lookup_fn) {
+        ocelot::WasmPageTableDesc wdesc{};
+        if (ocelot::wasm_load_page_table_desc(replica_lookup_ctx, wdesc)) {
+            replica_lookup_fn = &ocelot::wasm_builtin_page_lookup;
+        }
     }
 #endif
-    if (ocelot::spans_overlap(replica_sync->arena_base, replica_sync->plan.workspace_bytes, result_out, sizeof(*result_out))) {
+    if (ocelot::spans_overlap(replica_sync->arena_base, replica_sync->plan.workspace_bytes, result_out, sizeof(*result_out)) ||
+        ocelot::spans_overlap(replica_sync->arena_base, replica_sync->plan.workspace_bytes, wire_data, wire_bytes) ||
+        ocelot::spans_overlap(wire_data, wire_bytes, result_out, sizeof(*result_out))) {
         return OCELOT_INVALID_INPUT;
     }
 
@@ -2058,7 +2231,7 @@ ocelot_status_t ocelot_page_sync_apply(
 
                 uint8_t chk_dig[16];
                 replica_sync->kt->page_digest_tags_syndromes(
-                    &replica_sync->prf_val, pno, dst_page, pb, 0u, chk_dig, nullptr, nullptr);
+                    &replica_sync->prf_content, pno, dst_page, pb, 0u, chk_dig, nullptr, nullptr);
                 if (memcmp(chk_dig, target_dig, 16u) != 0) return OCELOT_CORRUPT;
 
                 act.op = static_cast<uint8_t>(OCELOT_PAGE_OP_HEALED);
@@ -2108,44 +2281,50 @@ ocelot_status_t ocelot_page_sync_apply(
                 uint8_t chk_dig[16];
                 uint8_t* const cur_synd = replica_sync->scratch_page0; /* >= 4096 B >= 4 * 256 B */
                 replica_sync->kt->page_digest_tags_syndromes(
-                    &replica_sync->prf_val, pno, dst_page, pb, srows, chk_dig, nullptr, cur_synd);
+                    &replica_sync->prf_content, pno, dst_page, pb, srows, chk_dig, nullptr, cur_synd);
 
+                bool sparse_ok = true;
                 uint8_t coll_healed = 0u;
                 if (memcmp(chk_dig, target_dig, 16u) != 0) {
-                    /* Accidental 12-bit sub-block tag collision! Rescue via 2t GF(256) 0x11D Cauchy syndromes! */
+                    /* Accidental 12-bit sub-block tag collision! Rescue via 2t GF(256) 0x11D Cauchy syndromes;
+                     * if > t sub-blocks collided on this page, downgrade only this page to NEEDS_FULL_FETCH! */
                     uint8_t* const delta_synd = replica_sync->scratch_page1;
-                    for (size_t b = 0u; b < synd_bytes; ++b) {
-                        delta_synd[b] = static_cast<uint8_t>(wire_synd[b] ^ cur_synd[b]);
-                    }
+                    ocelot::page_mem_xor_to(delta_synd, wire_synd, cur_synd, synd_bytes);
                     uint64_t rescue_mask = 0ULL;
                     uint8_t* delta_ptrs[8] = {};
-                    if (!ocelot::page_solve_subblocks_0x11d(
-                            replica_sync->kt, delta_synd, srows, sb,
-                            replica_sync->scratch_sub_buf, rescue_mask, delta_ptrs)) {
-                        return OCELOT_CORRUPT;
-                    }
-                    uint64_t rm = rescue_mask;
-                    uint32_t k = 0u;
-                    while (rm != 0ULL) {
-                        const uint32_t j = ocelot::sync_ctz64(rm);
-                        uint8_t* const sb_dst = dst_page + static_cast<size_t>(j) * sb;
-                        const uint8_t* const sb_del = delta_ptrs[k++];
-                        for (uint32_t b = 0u; b < sb; ++b) sb_dst[b] ^= sb_del[b];
-                        rm &= (rm - 1ULL);
-                    }
-                    coll_healed = static_cast<uint8_t>(k);
+                    sparse_ok = ocelot::page_solve_subblocks_0x11d(
+                        replica_sync->kt, delta_synd, srows, sb,
+                        replica_sync->scratch_sub_buf, rescue_mask, delta_ptrs);
+                    if (sparse_ok) {
+                        uint64_t rm = rescue_mask;
+                        uint32_t k = 0u;
+                        while (rm != 0ULL) {
+                            const uint32_t j = ocelot::sync_ctz64(rm);
+                            uint8_t* const sb_dst = dst_page + static_cast<size_t>(j) * sb;
+                            const uint8_t* const sb_del = delta_ptrs[k++];
+                            ocelot::page_mem_xor(sb_dst, sb_del, sb);
+                            rm &= (rm - 1ULL);
+                        }
+                        coll_healed = static_cast<uint8_t>(k);
 
-                    replica_sync->kt->page_digest_tags_syndromes(
-                        &replica_sync->prf_val, pno, dst_page, pb, 0u, chk_dig, nullptr, nullptr);
-                    if (memcmp(chk_dig, target_dig, 16u) != 0) return OCELOT_CORRUPT;
+                        replica_sync->kt->page_digest_tags_syndromes(
+                            &replica_sync->prf_content, pno, dst_page, pb, 0u, chk_dig, nullptr, nullptr);
+                        sparse_ok = (memcmp(chk_dig, target_dig, 16u) == 0);
+                    }
                 }
 
-                act.op = static_cast<uint8_t>(OCELOT_PAGE_OP_HEALED);
-                act.healed_offset = static_cast<uint32_t>(heal_cnt * pb);
-                act.dirty_subblocks = static_cast<uint8_t>(e_cnt + coll_healed);
-                act.collision_healed = coll_healed;
-                memcpy(act.target_digest128, target_dig, 16u);
-                ++heal_cnt;
+                if (sparse_ok) {
+                    act.op = static_cast<uint8_t>(OCELOT_PAGE_OP_HEALED);
+                    act.healed_offset = static_cast<uint32_t>(heal_cnt * pb);
+                    act.dirty_subblocks = static_cast<uint8_t>(e_cnt + coll_healed);
+                    act.collision_healed = coll_healed;
+                    memcpy(act.target_digest128, target_dig, 16u);
+                    ++heal_cnt;
+                } else {
+                    act.op = static_cast<uint8_t>(OCELOT_PAGE_OP_NEEDS_FULL_FETCH);
+                    memcpy(act.target_digest128, target_dig, 16u);
+                    replica_sync->needs_fetch_actions[fetch_cnt++] = act;
+                }
                 ++act_cnt;
                 continue;
             }
@@ -2173,12 +2352,10 @@ ocelot_status_t ocelot_page_sync_apply(
                 uint8_t loc_dig[16];
                 uint8_t* const cur_synd = replica_sync->scratch_page0;
                 replica_sync->kt->page_digest_tags_syndromes(
-                    &replica_sync->prf_val, pno, dst_page, pb, srows, loc_dig, nullptr, cur_synd);
+                    &replica_sync->prf_content, pno, dst_page, pb, srows, loc_dig, nullptr, cur_synd);
 
                 uint8_t* const delta_synd = replica_sync->scratch_page1;
-                for (size_t b = 0u; b < synd_bytes; ++b) {
-                    delta_synd[b] = static_cast<uint8_t>(wire_synd[b] ^ cur_synd[b]);
-                }
+                ocelot::page_mem_xor_to(delta_synd, wire_synd, cur_synd, synd_bytes);
                 uint64_t rmask = 0ULL;
                 uint8_t* delta_ptrs[8] = {};
                 bool ok = ocelot::page_solve_subblocks_0x11d(
@@ -2190,12 +2367,12 @@ ocelot_status_t ocelot_page_sync_apply(
                         const uint32_t j = ocelot::sync_ctz64(rm);
                         uint8_t* const sb_dst = dst_page + static_cast<size_t>(j) * sb;
                         const uint8_t* const sb_del = delta_ptrs[k++];
-                        for (uint32_t b = 0u; b < sb; ++b) sb_dst[b] ^= sb_del[b];
+                        ocelot::page_mem_xor(sb_dst, sb_del, sb);
                         rm &= (rm - 1ULL);
                     }
                     uint8_t chk_dig[16];
                     replica_sync->kt->page_digest_tags_syndromes(
-                        &replica_sync->prf_val, pno, dst_page, pb, 0u, chk_dig, nullptr, nullptr);
+                        &replica_sync->prf_content, pno, dst_page, pb, 0u, chk_dig, nullptr, nullptr);
                     ok = (memcmp(chk_dig, target_dig, 16u) == 0);
                 }
                 if (ok) {
@@ -2291,7 +2468,7 @@ ocelot_status_t ocelot_page_sync_apply(
                 }
                 uint8_t chk_dig[16];
                 replica_sync->kt->page_digest_tags_syndromes(
-                    &replica_sync->prf_val, pno, dst_page, pb, 0u, chk_dig, nullptr, nullptr);
+                    &replica_sync->prf_content, pno, dst_page, pb, 0u, chk_dig, nullptr, nullptr);
                 healed_from_zero = (memcmp(chk_dig, target_dig, 16u) == 0);
             }
             if (healed_from_zero) {
@@ -2316,9 +2493,7 @@ ocelot_status_t ocelot_page_sync_apply(
         }
         const uint8_t* const synd_b = loc_repr + 16u;
         uint8_t* const delta_synd = replica_sync->scratch_page1;
-        for (size_t b = 0u; b < synd_bytes; ++b) {
-            delta_synd[b] = static_cast<uint8_t>(synd_a[b] ^ synd_b[b]);
-        }
+        ocelot::page_mem_xor_to(delta_synd, synd_a, synd_b, synd_bytes);
 
         uint64_t dirty_mask = 0ULL;
         uint8_t* delta_ptrs[8] = {};
@@ -2341,13 +2516,13 @@ ocelot_status_t ocelot_page_sync_apply(
                 const uint32_t j = ocelot::sync_ctz64(dm);
                 uint8_t* const sb_dst = dst_page + static_cast<size_t>(j) * sb;
                 const uint8_t* const sb_del = delta_ptrs[k++];
-                for (uint32_t b = 0u; b < sb; ++b) sb_dst[b] ^= sb_del[b];
+                ocelot::page_mem_xor(sb_dst, sb_del, sb);
                 dm &= (dm - 1ULL);
             }
 
             uint8_t chk_dig[16];
             replica_sync->kt->page_digest_tags_syndromes(
-                &replica_sync->prf_val, pno, dst_page, pb, 0u, chk_dig, nullptr, nullptr);
+                &replica_sync->prf_content, pno, dst_page, pb, 0u, chk_dig, nullptr, nullptr);
             solved = (memcmp(chk_dig, target_dig, 16u) == 0);
         }
 

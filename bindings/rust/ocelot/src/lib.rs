@@ -2743,6 +2743,12 @@ impl<'a> KvBatch<'a> {
                 return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
             }
         }
+        if vkind != KvValueKind::Varlen && self.value_lengths.is_some() {
+            return Err(Error::from_raw(sys::OCELOT_INVALID_INPUT));
+        }
+        if vkind == KvValueKind::Varlen && self.count > 0 && self.value_lengths.is_none() {
+            return Err(Error::from_raw(sys::OCELOT_INVALID_INPUT));
+        }
         if let Some(lens) = self.value_lengths {
             if lens.len() < self.count {
                 return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
@@ -3279,6 +3285,20 @@ struct ContiguousPageTable<'a> {
     pages: &'a [u8],
     stride: usize,
     page_bytes: usize,
+    is_sorted: bool,
+}
+
+impl<'a> ContiguousPageTable<'a> {
+    fn new(page_nos: &'a [u32], pages: &'a [u8], stride: usize, page_bytes: usize) -> Self {
+        let is_sorted = page_nos.windows(2).all(|w| w[0] < w[1]);
+        Self {
+            page_nos,
+            pages,
+            stride,
+            page_bytes,
+            is_sorted,
+        }
+    }
 }
 
 unsafe extern "C" fn rust_page_table_lookup(
@@ -3290,22 +3310,25 @@ unsafe extern "C" fn rust_page_table_lookup(
         return sys::OCELOT_INVALID_INPUT;
     }
     let tbl = unsafe { &*(raw_ctx as *const ContiguousPageTable<'_>) };
-    for (idx, &pno) in tbl.page_nos.iter().enumerate() {
-        if pno == page_no {
-            let Some(off) = idx.checked_mul(tbl.stride) else {
-                return sys::OCELOT_INVALID_SIZE;
-            };
-            let Some(end) = off.checked_add(tbl.page_bytes) else {
-                return sys::OCELOT_INVALID_SIZE;
-            };
-            if end > tbl.pages.len() {
-                return sys::OCELOT_INVALID_SIZE;
-            }
-            unsafe {
-                *page_ptr_out = tbl.pages.as_ptr().add(off).cast::<c_void>();
-            }
-            return sys::OCELOT_OK;
+    let found_idx = if tbl.is_sorted {
+        tbl.page_nos.binary_search(&page_no).ok()
+    } else {
+        tbl.page_nos.iter().position(|&p| p == page_no)
+    };
+    if let Some(idx) = found_idx {
+        let Some(off) = idx.checked_mul(tbl.stride) else {
+            return sys::OCELOT_INVALID_SIZE;
+        };
+        let Some(end) = off.checked_add(tbl.page_bytes) else {
+            return sys::OCELOT_INVALID_SIZE;
+        };
+        if end > tbl.pages.len() {
+            return sys::OCELOT_INVALID_SIZE;
         }
+        unsafe {
+            *page_ptr_out = tbl.pages.as_ptr().add(off).cast::<c_void>();
+        }
+        return sys::OCELOT_OK;
     }
     unsafe {
         *page_ptr_out = core::ptr::null();
@@ -3423,12 +3446,7 @@ impl PageSync {
             concat.extend_from_slice(f);
             lens.push(f.len());
         }
-        let mut tbl = ContiguousPageTable {
-            page_nos: primary_page_nos,
-            pages: primary_pages,
-            stride: pb,
-            page_bytes: pb,
-        };
+        let mut tbl = ContiguousPageTable::new(primary_page_nos, primary_pages, pb, pb);
         let mut out = vec![0u8; self.plan.max_patch_bytes()];
         let mut written = 0usize;
         check(unsafe {
@@ -3464,12 +3482,7 @@ impl PageSync {
         replica_pages: &[u8],
     ) -> Result<PageResult> {
         let pb = self.plan.resolved_page_bytes();
-        let mut tbl = ContiguousPageTable {
-            page_nos: replica_page_nos,
-            pages: replica_pages,
-            stride: pb,
-            page_bytes: pb,
-        };
+        let mut tbl = ContiguousPageTable::new(replica_page_nos, replica_pages, pb, pb);
         let mut res = sys::ocelot_page_result_t {
             actions: core::ptr::null(),
             action_count: 0,

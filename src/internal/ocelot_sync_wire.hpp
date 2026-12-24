@@ -78,16 +78,16 @@ struct SyncBitCursor {
     uint32_t wr_bit;
     uint32_t rd_bit;
 
-    inline __attribute__((always_inline)) void clear() noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void clear() noexcept {
         wr_bit = 0u;
         rd_bit = 0u;
     }
 
-    inline __attribute__((always_inline)) uint32_t avail_bits() const noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE uint32_t avail_bits() const noexcept {
         return wr_bit - rd_bit;
     }
 
-    inline __attribute__((always_inline)) void compact() noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void compact() noexcept {
         if (rd_bit >= 8u) {
             const uint32_t drop_bytes = rd_bit >> 3u;
             const uint32_t live_bytes = ((wr_bit + 7u) >> 3u) - drop_bytes;
@@ -103,7 +103,7 @@ struct SyncBitCursor {
         }
     }
 
-    inline __attribute__((always_inline)) void append_bits(uint64_t val, uint32_t nbits) noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void append_bits(uint64_t val, uint32_t nbits) noexcept {
         if (nbits == 0u) return;
         if (nbits < 64u) val &= ((1ULL << nbits) - 1ULL);
         uint32_t rem = nbits;
@@ -121,7 +121,7 @@ struct SyncBitCursor {
         }
     }
 
-    inline __attribute__((always_inline)) void append_bytes(const uint8_t* src, uint32_t nbytes) noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void append_bytes(const uint8_t* src, uint32_t nbytes) noexcept {
         if ((wr_bit & 7u) == 0u) {
             memcpy(buf + (wr_bit >> 3u), src, nbytes);
             wr_bit += (nbytes << 3u);
@@ -132,7 +132,7 @@ struct SyncBitCursor {
         }
     }
 
-    inline __attribute__((always_inline)) uint64_t consume_bits(uint32_t nbits) noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE uint64_t consume_bits(uint32_t nbits) noexcept {
         if (nbits == 0u) return 0ULL;
         uint64_t out = 0ULL;
         uint32_t sh  = 0u;
@@ -151,7 +151,7 @@ struct SyncBitCursor {
         return out;
     }
 
-    inline __attribute__((always_inline)) void consume_bytes(uint8_t* dst, uint32_t nbytes) noexcept {
+    OCELOT_PORTABLE_FORCE_INLINE void consume_bytes(uint8_t* dst, uint32_t nbytes) noexcept {
         if ((rd_bit & 7u) == 0u) {
             memcpy(dst, buf + (rd_bit >> 3u), nbytes);
             rd_bit += (nbytes << 3u);

@@ -113,37 +113,6 @@ OCELOT_NOINLINE static CorePoly48 poly_div_exact(CorePoly48 a, const CorePoly48&
     return q;
 }
 
-[[maybe_unused]] static CorePoly48 poly_mul_mod(const CorePoly48& a, const CorePoly48& b, const CorePoly48& m) noexcept {
-    CorePoly48 res{};
-    if (a.deg < 0 || b.deg < 0) {
-        res.deg = -1;
-        return res;
-    }
-    uint64_t tmp[52] = {0};
-    for (int32_t i = 0; i <= a.deg; ++i) {
-        if (a.c[i] == 0ULL) continue;
-        for (int32_t j = 0; j <= b.deg; ++j) {
-            if (b.c[j] != 0ULL) tmp[i + j] ^= sync_core_gf48_mul(a.c[i], b.c[j]);
-        }
-    }
-    int32_t d = a.deg + b.deg;
-    while (d >= m.deg) {
-        const uint64_t lead = tmp[d];
-        if (lead != 0ULL) {
-            const int32_t sh = d - m.deg;
-            tmp[d] = 0ULL;
-            for (int32_t i = 0; i < m.deg; ++i) {
-                if (m.c[i] != 0ULL) tmp[i + sh] ^= sync_core_gf48_mul(lead, m.c[i]);
-            }
-        }
-        --d;
-    }
-    while (d >= 0 && tmp[d] == 0ULL) --d;
-    res.deg = d;
-    for (int32_t i = 0; i <= d; ++i) res.c[i] = tmp[i];
-    return res;
-}
-
 OCELOT_NOINLINE static CorePoly48 poly_sqr_mod(const CorePoly48& a, const CorePoly48& m) noexcept {
     if (a.deg < 0) return a;
     uint64_t tmp[52] = {0};

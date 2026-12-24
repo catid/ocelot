@@ -2774,6 +2774,14 @@ ocelot_status_t ocelot_stream_decoder_reset(
         }
     }
 
+    const ocelot::InternalStreamConfig prev_cfg = decoder->cfg;
+    const ocelot_stream_config_t prev_pub_cfg = decoder->pub_cfg;
+    const ocelot_exec_t prev_exec = decoder->bound_exec;
+    const ocelot::OcelotPrfCtx prev_prf = decoder->prf_ctx;
+    const ocelot::OcelotKernelTable* const prev_kt = decoder->kt;
+    const ocelot::ProfileSpec prev_spec = decoder->spec;
+    const uint32_t prev_sched = decoder->sched_id;
+
     decoder->cfg      = new_cfg;
     decoder->pub_cfg  = pub_src;
     decoder->pub_cfg.exporter_32 = (new_cfg.exporter_bytes == 32u) ? decoder->cfg.channel_exporter : nullptr;
@@ -2802,7 +2810,29 @@ ocelot_status_t ocelot_stream_decoder_reset(
         bool ran_mt = false;
         if (eff_threads > 1u && decoder->bound_exec.thread_fn && decoder->bound_exec.scratch) {
             const ocelot_status_t mst = stream_decoder_reaccum_retained_mt(decoder, n_ret, eff_threads, ran_mt);
-            if (mst != OCELOT_OK) return mst;
+            if (mst != OCELOT_OK) {
+                decoder->cfg = prev_cfg;
+                decoder->pub_cfg = prev_pub_cfg;
+                decoder->pub_cfg.exporter_32 = (prev_cfg.exporter_bytes == 32u) ? decoder->cfg.channel_exporter : nullptr;
+                decoder->pub_cfg.remote_commitment_32 = (prev_cfg.commitment_bytes == 32u) ? decoder->cfg.remote_commitment : nullptr;
+                decoder->bound_exec = prev_exec;
+                decoder->prf_ctx = prev_prf;
+                decoder->kt = prev_kt;
+                decoder->spec = prev_spec;
+                decoder->peeled_set.max_keys = prev_cfg.max_diff;
+                decoder->sched_id = prev_sched;
+                ocelot::zero_decoder_session_state(decoder);
+                ocelot::ocelot_accum_keys_into_sketch(
+                    &decoder->prf_ctx, decoder->kt, decoder->spec, decoder->cfg.flags, decoder->sched_id,
+                    decoder->cfg.max_cells, decoder->local_set.key_store, decoder->local_set.num_keys, -1,
+                    decoder->diff_cells, decoder->diff_vtc_lo, decoder->diff_vtc_hi, decoder->diff_pinsketch_odd,
+                    nullptr, 0u, decoder->cursor_scratch);
+                if (decoder->cfg.commitment_bytes == 32u) {
+                    ocelot::ocelot_commitment_accum_batch(
+                        decoder->local_set.key_store, decoder->local_set.num_keys, decoder->cfg.key_bytes, +1, decoder->local_commit);
+                }
+                return mst;
+            }
         }
         if (!ran_mt) {
             ocelot::ocelot_accum_keys_into_sketch(

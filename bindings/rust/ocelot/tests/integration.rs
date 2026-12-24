@@ -891,3 +891,43 @@ fn test_c_header_rust_enum_status_and_78_exports_parity() {
     assert_eq!(purrfec_ocelot::PageMode::Oneway0Rtt as i32, 1);
     assert_eq!(purrfec_ocelot::PageActionOp::NeedsFullFetch as i32, 2);
 }
+
+
+#[test]
+fn test_round3_kv_fixed_value_lengths_and_page_lookup() {
+    use purrfec_ocelot::*;
+
+    let sid = [0x55u8; 16];
+    let exp = [0xAAu8; 32];
+    let fcfg = KvConfig::new(8, KvMode::Map, KvValueKind::Fixed, 16, 16, 8, sid, exp);
+    let mut enc = KvEncoder::new(&fcfg).expect("fixed enc");
+    let mut dec = KvDecoder::new(&fcfg).expect("fixed dec");
+    let bad_batch = KvBatch {
+        keys: &[1u8; 8],
+        values: Some(&[2u8; 16]),
+        value_offsets: None,
+        value_lengths: Some(&[8u32]),
+        multiplicities: None,
+        count: 1,
+        value_stride: 16,
+    };
+    assert_eq!(enc.ingest_batch(&bad_batch).unwrap_err().code(), purrfec_ocelot_sys::OCELOT_INVALID_INPUT);
+    assert_eq!(dec.ingest_local_batch(&bad_batch).unwrap_err().code(), purrfec_ocelot_sys::OCELOT_INVALID_INPUT);
+
+    // Unsorted page table [30, 10, 20] + sorted page table [10, 20, 30]
+    let pcfg = PageConfig::new(4096, PageMode::Patch1Rtt, 1, 16, 4, sid, exp);
+    let mut p_sync = PageSync::new(&pcfg).expect("psync");
+    let mut r_sync = PageSync::new(&pcfg).expect("rsync");
+    let pnos_unsorted = [30u32, 10u32, 20u32];
+    let mut p_pages = vec![0x33u8; 3 * 4096];
+    let r_pages = p_pages.clone();
+    p_pages[2 * 4096 + 9] ^= 0x7F;
+    p_sync.ingest_contiguous_pages(&pnos_unsorted, &p_pages, 4096).expect("ing p");
+    r_sync.ingest_contiguous_pages(&pnos_unsorted, &r_pages, 4096).expect("ing r");
+    let sk = r_sync.emit_sketch(0, r_sync.plan().resolved_max_cells()).expect("sk");
+    let patch = p_sync.build_patch(&[&sk], &pnos_unsorted, &p_pages).expect("patch");
+    let res = r_sync.apply(&patch, &pnos_unsorted, &r_pages).expect("apply");
+    assert_eq!(res.healed_count, 1);
+    assert_eq!(res.actions[0].page_no, 20);
+    assert_eq!(res.actions[0].healed_page.as_deref(), Some(&p_pages[2 * 4096..3 * 4096]));
+}

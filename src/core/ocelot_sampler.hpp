@@ -32,7 +32,6 @@ enum ocelot_stream_profile_t : int {
 static constexpr uint32_t kStreamWireFlagPinsketchD32 = OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32;
 static constexpr uint32_t kStreamWireFlagPrfAes128Mmo = OCELOT_STREAM_WIRE_FLAG_PRF_AES128_MMO;
 static constexpr uint32_t kStreamWireSchedMask        = OCELOT_STREAM_WIRE_FLAG_SCHED_MASK;
-static constexpr uint32_t kStreamWireSchedAuto        = 0x00u;
 static constexpr uint32_t kStreamWireSchedBeta120     = 0x10u;
 static constexpr uint32_t kStreamWireSchedBeta162     = 0x20u;
 static constexpr uint32_t kStreamWireSchedHarmonic    = 0x30u;

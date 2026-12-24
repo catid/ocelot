@@ -1631,6 +1631,145 @@ static void test_sync_kernels_and_wire_parity(
     }
 }
 
+static void test_v2_page_and_kv_kernels_parity(
+    const ocelot::OcelotKernelTable* scalar,
+    const ocelot::OcelotKernelTable* kt) noexcept
+{
+    if (!scalar || !kt || !kt->page_digest_tags_syndromes ||
+        !kt->kv_moments_batch || !kt->kv_cells_xor_purity_scan) {
+        fail_msg(kt ? kt->isa_name : "NULL", "v2_kernel_vtable", "missing v2 kernel slots");
+        return;
+    }
+
+    /* 1. B-BUG-P1-01 & 4-way AES-MMO vs SipHash-2-4 selector + cross-ISA parity */
+    static constexpr uint8_t kSid[16] = {
+        0x10,0x21,0x32,0x43,0x54,0x65,0x76,0x87,0x98,0xa9,0xba,0xcb,0xdc,0xed,0xfe,0x0f
+    };
+    static constexpr uint8_t kExp[32] = {
+        0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xb1,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,
+        0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8
+    };
+    ocelot::OcelotPrfCtx ctx_aes{}, ctx_sip{};
+    ocelot::ocelot_prf_ctx_init(&ctx_aes, kSid, kExp, 32u, /*prf_mode=AES*/1u, 4u);
+    ocelot::ocelot_prf_ctx_init(&ctx_sip, kSid, kExp, 32u, /*prf_mode=SIP*/0u, 4u);
+
+    std::vector<uint8_t> page(16384u);
+    uint64_t seed = 0xC0FFEE123456789BULL;
+    for (size_t i = 0u; i < page.size(); ++i) {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        page[i] = static_cast<uint8_t>(seed >> 56u);
+    }
+
+    /* Key-isolation proof: mutating SipHash keys must NOT affect prf_mode=1 (AES),
+     * and mutating AES round keys must NOT affect prf_mode=0 (SipHash)! */
+    {
+        ocelot::OcelotPrfCtx aes_mut_sip = ctx_aes;
+        aes_mut_sip.sip_vtc_k0 ^= 0xFFFFFFFFFFFFFFFFULL;
+        aes_mut_sip.sip_vtc_k1 ^= 0xAAAAAAAAAAAAAAAAULL;
+        ocelot::OcelotPrfCtx sip_mut_aes = ctx_sip;
+        sip_mut_aes.aes_rk_vtc[0][0] ^= 0xFFu;
+        sip_mut_aes.aes_rk_vtc[1][1] ^= 0x55u;
+
+        uint8_t da0[16], da1[16], ds0[16], ds1[16];
+        uint8_t ta0[96], ta1[96], ts0[96], ts1[96];
+        kt->page_digest_tags_syndromes(&ctx_aes, 42u, page.data(), 4096u, 0u, da0, ta0, nullptr);
+        kt->page_digest_tags_syndromes(&aes_mut_sip, 42u, page.data(), 4096u, 0u, da1, ta1, nullptr);
+        kt->page_digest_tags_syndromes(&ctx_sip, 42u, page.data(), 4096u, 0u, ds0, ts0, nullptr);
+        kt->page_digest_tags_syndromes(&sip_mut_aes, 42u, page.data(), 4096u, 0u, ds1, ts1, nullptr);
+
+        if (memcmp(da0, da1, 16u) != 0 || memcmp(ta0, ta1, 96u) != 0) {
+            fail_msg(kt->isa_name, "B-BUG-P1-01 AES key isolation", "prf_mode=1 depended on SipHash keys");
+            return;
+        }
+        if (memcmp(ds0, ds1, 16u) != 0 || memcmp(ts0, ts1, 96u) != 0) {
+            fail_msg(kt->isa_name, "B-BUG-P1-01 SipHash key isolation", "prf_mode=0 depended on AES keys");
+            return;
+        }
+        if (memcmp(da0, ds0, 16u) == 0 || memcmp(ta0, ts0, 96u) == 0) {
+            fail_msg(kt->isa_name, "B-BUG-P1-01 PRF separation", "AES-MMO and SipHash produced identical digest/tags");
+            return;
+        }
+    }
+
+    const uint32_t pbs[3] = {4096u, 8192u, 16384u};
+    const uint32_t srows_list[4] = {0u, 2u, 4u, 8u};
+    std::vector<uint8_t> synd_ref(8u * 256u), synd_got(8u * 256u);
+    for (uint32_t pb : pbs) {
+        const uint32_t sb = pb >> 6u;
+        for (uint32_t sr : srows_list) {
+            for (int m = 0; m < 2; ++m) {
+                const ocelot::OcelotPrfCtx* pctx = (m == 1) ? &ctx_aes : &ctx_sip;
+                uint8_t d_ref[16] = {}, d_got[16] = {};
+                uint8_t t_ref[96] = {}, t_got[96] = {};
+                memset(synd_ref.data(), 0, sr * sb);
+                memset(synd_got.data(), 0, sr * sb);
+                scalar->page_digest_tags_syndromes(pctx, 99u + sr, page.data(), pb, sr, d_ref, t_ref, sr ? synd_ref.data() : nullptr);
+                kt->page_digest_tags_syndromes(pctx, 99u + sr, page.data(), pb, sr, d_got, t_got, sr ? synd_got.data() : nullptr);
+                if (memcmp(d_ref, d_got, 16u) != 0 || memcmp(t_ref, t_got, 96u) != 0 ||
+                    (sr > 0u && memcmp(synd_ref.data(), synd_got.data(), sr * sb) != 0)) {
+                    fail_msg(kt->isa_name, "page_digest_tags_syndromes", "mismatch against scalar oracle");
+                    return;
+                }
+            }
+        }
+    }
+
+    /* 2. Rank 5 hardware PCLMUL kv_moments_batch & B-BUG-P1-22 kv_cells_xor_purity_scan wrap parity */
+    uint64_t weights[19], keys[19 * 4];
+    for (size_t i = 0u; i < 19u; ++i) {
+        seed = seed * 6364136223846793005ULL + 1ULL;
+        weights[i] = seed | 1ULL;
+        for (size_t l = 0u; l < 4u; ++l) {
+            seed = seed * 6364136223846793005ULL + 1ULL;
+            keys[i * 4u + l] = seed;
+        }
+    }
+    for (uint32_t kl : {1u, 2u, 4u}) {
+        uint64_t s1_r[19] = {}, s2_r[19] = {}, up_r[19 * 3] = {};
+        uint64_t s1_g[19] = {}, s2_g[19] = {}, up_g[19 * 3] = {};
+        scalar->kv_moments_batch(weights, keys, kl, 0x9E3779B97F4A7C15ULL, 19u, s1_r, s2_r, (kl > 1u) ? up_r : nullptr);
+        kt->kv_moments_batch(weights, keys, kl, 0x9E3779B97F4A7C15ULL, 19u, s1_g, s2_g, (kl > 1u) ? up_g : nullptr);
+        if (memcmp(s1_r, s1_g, sizeof(s1_r)) != 0 || memcmp(s2_r, s2_g, sizeof(s2_r)) != 0 ||
+            (kl > 1u && memcmp(up_r, up_g, (kl - 1u) * 19u * sizeof(uint64_t)) != 0)) {
+            fail_msg(kt->isa_name, "kv_moments_batch", "mismatch against scalar oracle");
+            return;
+        }
+    }
+
+    alignas(64) uint8_t cells_r[4 * 128] = {}, cells_g[4 * 128] = {}, src_c[4 * 128] = {};
+    {
+        /* Cell 0: pure singleton; Cell 1: INT32_MAX + 2 two's-complement wrap (B-BUG-P1-22);
+         * Cell 2: INT32_MIN - 1 wrap; Cell 3: count == 1 false-singleton Cauchy-Schwarz reject */
+        auto* h0 = reinterpret_cast<ocelot::OcelotKvCellRamHdr*>(cells_r + 0 * 128);
+        auto* s0 = reinterpret_cast<ocelot::OcelotKvCellRamHdr*>(src_c + 0 * 128);
+        const uint64_t w = 0x123456789ABCDEF1ULL, k = 0x0FEDCBA987654321ULL;
+        uint64_t m1 = 0ULL, m2 = 0ULL;
+        scalar->kv_moments_batch(&w, &k, 1u, 1ULL, 1u, &m1, &m2, nullptr);
+        h0->count = 0; s0->count = 1; s0->s0 = w; s0->s1 = m1; s0->s2 = m2;
+
+        auto* h1 = reinterpret_cast<ocelot::OcelotKvCellRamHdr*>(cells_r + 1 * 128);
+        auto* s1 = reinterpret_cast<ocelot::OcelotKvCellRamHdr*>(src_c + 1 * 128);
+        h1->count = INT32_MAX; s1->count = 2; s1->s0 = w; s1->s1 = m1; s1->s2 = m2;
+
+        auto* h2 = reinterpret_cast<ocelot::OcelotKvCellRamHdr*>(cells_r + 2 * 128);
+        auto* s2 = reinterpret_cast<ocelot::OcelotKvCellRamHdr*>(src_c + 2 * 128);
+        h2->count = INT32_MIN; s2->count = -1; s2->s0 = w; s2->s1 = m1; s2->s2 = m2;
+
+        auto* h3 = reinterpret_cast<ocelot::OcelotKvCellRamHdr*>(cells_r + 3 * 128);
+        auto* s3 = reinterpret_cast<ocelot::OcelotKvCellRamHdr*>(src_c + 3 * 128);
+        h3->count = 1; h3->s0 = w; h3->s1 = m1; h3->s2 = m2 ^ 1ULL;
+        s3->count = 0;
+
+        memcpy(cells_g, cells_r, sizeof(cells_r));
+        const uint64_t pm_r = scalar->kv_cells_xor_purity_scan(cells_r, src_c, 4u, 128u, 0u, +1);
+        const uint64_t pm_g = kt->kv_cells_xor_purity_scan(cells_g, src_c, 4u, 128u, 0u, +1);
+        if (pm_r != 0x1ULL || pm_g != pm_r || memcmp(cells_r, cells_g, sizeof(cells_r)) != 0) {
+            fail_msg(kt->isa_name, "kv_cells_xor_purity_scan", "purity mask or wrapped count mismatch");
+            return;
+        }
+    }
+}
+
 int main() {
     test_dispatch_contract();
 
@@ -1672,6 +1811,7 @@ int main() {
         const int before = g_failures;
         if (kt) {
             test_crypto_standard_kats(kt);
+            test_v2_page_and_kv_kernels_parity(scalar, kt);
             if (kt != scalar) {
                 test_prf_parity(scalar, kt);
                 test_splitmix64_parity(scalar, kt);
@@ -1786,6 +1926,7 @@ int main() {
                 if (extra_kt != nullptr) {
                     const int before_ex = g_failures;
                     test_crypto_standard_kats(extra_kt);
+                    test_v2_page_and_kv_kernels_parity(scalar, extra_kt);
                     test_prf_parity(scalar, extra_kt);
                     test_splitmix64_parity(scalar, extra_kt);
                     test_gf64_parity(scalar, extra_kt);

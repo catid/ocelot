@@ -235,10 +235,6 @@ static inline void gf64_batch_inv(
     }
 }
 
-static inline uint32_t gf64_trace(uint64_t h) noexcept {
-    return static_cast<uint32_t>(((h >> 63) ^ (h >> 61)) & 1ULL);
-}
-
 /*
  * Solve z^2 ^ s1 * z ^ c0 = 0 over GF(2^64) (0x1B) for s1 != 0.
  * Substitute z = s1 * u -> u^2 ^ u = c0 * s1^(-2) = h.
