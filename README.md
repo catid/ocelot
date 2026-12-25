@@ -54,15 +54,15 @@ Existing set-reconciliation protocols force you to pick at most two of three pro
 
 | Protocol | Needs `d` guess? | Wire / diff (`8 B` / `32 B`) | Round trips | End-to-End CPU (`8 B` / `32 B`) | Practical Sweet Spot |
 | :--- | :---: | :--- | :---: | :--- | :--- |
-| **`Ocelot Sync` (`ocelot_sync_*`)** | **No** | **`9.86 B`** / **`35.20 B`** | **`0 RTT` (1-way)** | **`13.7 ms` / `18.7 ms`** (`8T`) | Lowest wire cost, `1`-way UDP/multicast, `d` up to `100K+` |
-| **`Ocelot Stream` (`PAIR3`)** | **No** | **`13.92 B`** / **`45.00 B`** | **`1 RTT`** | **`2.62 ms` / `4.42 ms`** (`8T`) | Lowest CPU latency & live mutable `add`/`remove` |
-| `RIBLT-Go` / `riblt-rs` (streaming) | No | `33.42 B` / `87.17 B`\* | `1 RTT` | `4,174 ms` / `299 ms`\* | Reference `1T` rateless IBLT (`3.39×` more wire, `305×` slower) |
+| **`Ocelot Sync` (`ocelot_sync_*`)** | **No** | **`9.86 B`** / **`35.20 B`** | **`0 RTT` (1-way)** | **`12.6 ms` / `18.1 ms`** (`8T`) | Lowest wire cost, `1`-way UDP/multicast, `d` up to `100K+` |
+| **`Ocelot Stream` (`PAIR3`)** | **No** | **`13.92 B`** / **`45.00 B`** | **`1 RTT`** | **`2.40 ms` / `4.48 ms`** (`8T`) | Lowest CPU latency & live mutable `add`/`remove` |
+| `RIBLT-Go` / `riblt-rs` (streaming) | No | `33.42 B` / `87.17 B`\* | `1 RTT` | `4,174 ms` / `299 ms`\* | Reference `1T` rateless IBLT (`3.39×` more wire, `331×` slower) |
 | `rateless_iblt` (progressive) | No | `33.80 B` / `87.17 B`\* | `1 RTT` | `512 ms` / `833 ms`\* | Progressive prefix IBLT (`3.43×` more wire, `37×` slower) |
 | `Fixed-IBLT` (doubling) | No | `61.01 B` / — | `7 RTT` | `94.8 ms` / — | Table doubling; pays multi-round WAN latency |
 | `Negentropy` (range split) | No | `1,351 B` / `1,343 B` | `3 RTT` | `104 ms` / `135 ms` | Sorted timestamp logs where differences cluster in one tail |
 | `minisketch` (`BCH`, oracle `d`)\* | **Yes (`>= d`)** | `8.00 B`\* / *no `32 B`* | `1 RTT`\* | `4,725 ms` / — | Tiny bounded `<= 64`-bit diffs (`d <= ~64`, e.g. Bitcoin Erlay) |
 
-\*Oracle-`d` modes size their fixed sketch from true `d` in the benchmark adapter (`minisketch` recovers `0` keys if `d` exceeds its guess; on `32 B` keys at `N = 1M`, `RIBLT-Go` and `rateless_iblt` only expose fixed-sketch/block modes). `Ocelot Sync` wire totals include `1,408 B`-MTU `OCSY 1.0` headers (`9.73 B` / `34.78 B` unframed payload; single-core `Ocelot Sync` is `45.1 / 62.3 ms` and `Ocelot Stream` is `17.3 / 30.8 ms`).
+\*Oracle-`d` modes size their fixed sketch from true `d` in the benchmark adapter (`minisketch` recovers `0` keys if `d` exceeds its guess; on `32 B` keys at `N = 1M`, `RIBLT-Go` and `rateless_iblt` only expose fixed-sketch/block modes). `Ocelot Sync` wire totals include `1,408 B`-MTU `OCSY 1.0` headers (`9.73 B` / `34.78 B` unframed payload; single-core `Ocelot Sync` is `43.3 / 63.4 ms` and `Ocelot Stream` is `17.2 / 30.9 ms`).
 
 When true `d` varies unpredictably from routine gossip (`d = 1..64`) to partition bursts (`d = 513..4096`), fixed-capacity codes either waste bandwidth over-provisioning every small sync or stall across `2–9` retry round trips. The bandwidth-weighted round-trip distribution below (shaded curve area = expected wire bytes per difference across `100,000` sessions) shows how Ocelot holds **100% of syncs to a single pass (`0.5 RTT` one-way / `1 RTT` streaming)** with compact wire usage:
 
@@ -148,6 +148,7 @@ For caller-owned zero-allocation C99 workspaces (`<ocelot.h>`), `ocelot_stream_*
 - **[docs/USAGE.md](docs/USAGE.md)** — C99 zero-allocation quick starts (`ocelot_sync_*`, `ocelot_stream_*`, `ocelot_kv_*`, and `ocelot_page_*`), storage modes, worker-pool integration, and TLS/QUIC session binding.
 - **[bindings/README.md](bindings/README.md)** — Self-contained **[Rust](bindings/rust)**, **[Go](bindings/go)**, **[Python](bindings/python)**, and freestanding **[WebAssembly SIMD128](bindings/wasm)** bindings.
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Competitor shootouts, rateless wire-efficiency curves, `ocelot_kv_*` map/multiset & `ocelot_page_*` SQLite/B-tree (`44 MiB`–`4 GiB`) tables, workspace memory breakdowns, and `SIMD` scaling.
+- **[code_details.md](code_details.md)** — Visual matrix & peeling walkthrough showing how `ocelot_stream_*`, `ocelot_sync_*`, `ocelot_kv_*`, and `ocelot_page_*` walk through coded cells, Haar trees, and linear solves.
 - **[math.md](math.md)**, **[math_details.md](math_details.md)** & **[code_math.md](code_math.md)** — 5-minute mathematical overview, full [`docs/math/`](docs/math/01-skip-samplers-and-radix-slab.md) derivations, and wire/kernel layouts.
 - **[proofs/ocelot_bounds/](proofs/ocelot_bounds/README.md)** — `42` machine-checked Lean 4 theorems covering deterministic VTC verifier-collision reductions, `BCH(3)` / `PAIR3` uniqueness, `GF(2⁶⁴)` & `F_(2⁶¹-1)` Cauchy–Schwarz KV/multiset purity, `GF(256)` (`0x11D`) sub-page Cauchy recovery, and exact field/orientation invariants.
 - **[Whitepaper / Defensive Prior Art](docs/papers/03_algebraic_rateless_set_reconciliation.pdf)** ([TDCommons #14270](https://www.tdcommons.org/dpubs_series/14270), [Zenodo DOI 10.5281/zenodo.25497765](https://doi.org/10.5281/zenodo.25497765), [LaTeX](docs/papers/03_algebraic_rateless_set_reconciliation.tex)) — Full algebraic rateless set-reconciliation technical whitepaper and defensive publication.
