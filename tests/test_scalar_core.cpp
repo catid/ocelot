@@ -5959,5 +5959,97 @@ int main() {
         TCHECK(rprog.kind == OCELOT_PROGRESS_VERIFIED && rprog.remote_count == 2u && rprog.local_count == 0u);
     }
 
+    /* Slot #27c regression: verify unsigned memcmp lexicographical ordering & ~0u boundary safety across
+     * insertion (<=24), Batcher N=32 (25..32), Batcher N=64 (33..64), heapsort (65..96), and radix (>=97)
+     * for both 4B and 8B keys! */
+    {
+        auto align64 = [](std::vector<uint8_t>& b) -> void* {
+            return reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(b.data()) + 63u) & ~uintptr_t(63u));
+        };
+        const uint32_t pairs[][2] = {
+            {24u, 25u}, {31u, 32u}, {33u, 63u}, {64u, 65u}, {96u, 97u}
+        };
+        for (uint32_t kb : {4u, 8u}) {
+            for (const auto& pr : pairs) {
+                const uint32_t n_rem = pr[0];
+                const uint32_t n_loc = pr[1];
+                ::ocelot_stream_config_t cfg{};
+                cfg.key_bytes = kb;
+                cfg.max_keys  = 256u;
+                cfg.max_cells = 512u;
+                cfg.max_diff  = 256u;
+                cfg.session_id[0] = static_cast<uint8_t>(kb ^ n_rem);
+                ::ocelot_stream_plan_t plan{};
+                TCHECK(::ocelot_stream_plan(&cfg, 1u, &plan) == OCELOT_OK);
+                std::vector<uint8_t> ew(plan.encoder_workspace_bytes + 128u);
+                std::vector<uint8_t> dw(plan.decoder_workspace_bytes + 128u);
+                ::ocelot_stream_encoder_t* enc = nullptr;
+                ::ocelot_stream_decoder_t* dec = nullptr;
+                TCHECK(::ocelot_stream_encoder_init(&cfg, align64(ew), plan.encoder_workspace_bytes, nullptr, &enc) == OCELOT_OK);
+                TCHECK(::ocelot_stream_decoder_init(&cfg, align64(dw), plan.decoder_workspace_bytes, nullptr, &dec) == OCELOT_OK);
+
+                std::vector<uint8_t> keys_a, keys_b;
+                auto push_k = [&](std::vector<uint8_t>& vec, uint64_t val) {
+                    uint8_t b[8];
+                    for (uint32_t i = 0u; i < 8u; ++i) b[i] = static_cast<uint8_t>(val >> (8u * i));
+                    vec.insert(vec.end(), b, b + kb);
+                };
+                /* Shared 16 keys */
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const uint64_t v = 0x40000000ULL + i * 0x01010101ULL;
+                    push_k(keys_a, v);
+                    push_k(keys_b, v);
+                }
+                /* Remote-only keys including ~0ULL (`0xFF..FF`), high-bit (`0x80..`), and endian-inversion pairs */
+                const uint64_t all_ones = (kb == 4u) ? 0xFFFFFFFFULL : ~uint64_t(0);
+                for (uint32_t i = 0u; i < n_rem; ++i) {
+                    uint64_t v = (i == 0u) ? all_ones
+                               : (i == 1u) ? 0x00000001ULL
+                               : (i == 2u) ? 0x01000000ULL
+                               : (i == 3u) ? 0x80000000ULL
+                               : (i == 4u) ? 0x7FFFFFFFULL
+                                           : (0x9e3779b97f4a7c15ULL * (i + 17ULL) ^ (uint64_t(i) << 24u));
+                    if (kb == 4u) v &= 0xFFFFFFFFULL;
+                    push_k(keys_a, v);
+                }
+                for (uint32_t i = 0u; i < n_loc; ++i) {
+                    uint64_t v = (i == 0u) ? (all_ones - 1ULL)
+                               : (i == 1u) ? 0x00000002ULL
+                               : (i == 2u) ? 0x02000000ULL
+                                           : (0xbf58476d1ce4e5b9ULL * (i + 53ULL) ^ (uint64_t(i) << 16u));
+                    if (kb == 4u) v &= 0xFFFFFFFFULL;
+                    push_k(keys_b, v);
+                }
+                TCHECK(::ocelot_stream_encoder_ingest_batch(enc, keys_a.data(), keys_a.size() / kb) == OCELOT_OK);
+                TCHECK(::ocelot_stream_decoder_ingest_local_batch(dec, keys_b.data(), keys_b.size() / kb) == OCELOT_OK);
+
+                size_t fb = 0u, fw = 0u;
+                TCHECK(::ocelot_stream_frame_bytes(&plan, 0u, 512u, &fb) == OCELOT_OK);
+                std::vector<uint8_t> wire(fb);
+                TCHECK(::ocelot_stream_encoder_emit_cells(enc, 0u, 512u, wire.data(), fb, &fw) == OCELOT_OK);
+                TCHECK(::ocelot_stream_decoder_ingest_frame(dec, wire.data(), fw) == OCELOT_OK);
+                ::ocelot_progress_t prog{};
+                TCHECK(::ocelot_stream_decoder_poll(dec, UINT32_MAX, 0u, &prog) == OCELOT_OK);
+                TCHECK(prog.kind == OCELOT_PROGRESS_VERIFIED);
+                TCHECK(prog.remote_count == n_rem && prog.local_count == n_loc);
+
+                ::ocelot_diff_view_t dv{};
+                TCHECK(::ocelot_stream_decoder_diff_view(dec, &dv) == OCELOT_OK);
+                const uint8_t* rp = static_cast<const uint8_t*>(dv.remote_only.data);
+                const uint8_t* lp = static_cast<const uint8_t*>(dv.local_only.data);
+                for (uint32_t i = 1u; i < n_rem; ++i) {
+                    TCHECK(std::memcmp(rp + (i - 1u) * kb, rp + i * kb, kb) < 0);
+                }
+                for (uint32_t i = 1u; i < n_loc; ++i) {
+                    TCHECK(std::memcmp(lp + (i - 1u) * kb, lp + i * kb, kb) < 0);
+                }
+                /* Verify all-ones `0xFF..FF` key survived at the final slot of remote_only */
+                uint8_t exp_ff[8];
+                std::memset(exp_ff, 0xFF, kb);
+                TCHECK(std::memcmp(rp + (n_rem - 1u) * kb, exp_ff, kb) == 0);
+            }
+        }
+    }
+
     return 0;
 }
