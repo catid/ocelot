@@ -186,7 +186,7 @@ Time-multiplexing Ingest, Plane-1 `JTC`, and Plane-2 `M4RI` inside one `64 B`-al
 
 | Workload Shape | Engine & Mode | Wire Cost |
 | :--- | :--- | :--- |
-| **Tiny diff (`d ≤ 36`), live `add`/`remove`, or `d > 100K`** | `ocelot_stream_*` (`+ PINSKETCH_D32` at `d ≤ 36`) | `640 B` (`d ≤ 32`) or `~24–28 B/diff` |
+| **Tiny diff (`d ≤ 36`), live `add`/`remove`, or `d > 100K`** | `ocelot_stream_*` (`+ PINSKETCH_D32` at `d ≤ 36`) | `640 B` (`d ≤ 32`) or **`~13.3–14.6 B/diff`** (`8 B` keys; `20–21 B`/cell), **`~45.0–46.1 B/diff`** (`32 B` keys; `53 B`/cell) |
 | **Minimum-wire snapshot (`36 < d ≤ 100K`, `8/16/32 B`)** | `ocelot_sync_*` (`OCSY 1.0`, optional `ORIENT_MOD4`) | **`~9.2–9.9 B/diff`** (`8 B`), **`~33–35 B/diff`** (`32 B`) |
 | **Mutable `(k, v)` records or signed `int32` multisets** | `ocelot_kv_*` (`MAP` `0..512 B` XOR + digest; `MULTISET` `2⁶¹-1`) | `~1.35 · d × (28 + key + val)` B (`0.5 RTT`) |
 | **`4 / 8 / 16 KiB` SQLite or B-Tree page files** | `ocelot_page_*` (`PATCH_1RTT` or `ONEWAY_0RTT`) | `238×` smaller than `rsync` on sparse `4 GiB` DB |
