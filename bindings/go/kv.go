@@ -688,7 +688,7 @@ func (e *KvEncoder) Upsert(key, value []byte, multiplicity int32) error {
 	if e.closed || e.handle == nil {
 		return StatusError{Code: StatusBadState}
 	}
-	if len(key) != int(e.plan.ResolvedKeyBytes) {
+	if len(key) != int(e.plan.ResolvedKeyBytes) || uint64(len(value)) > 0xFFFFFFFF {
 		return StatusError{Code: StatusInvalidSize}
 	}
 	var vPtr unsafe.Pointer

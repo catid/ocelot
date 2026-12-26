@@ -157,9 +157,9 @@ pub const OCELOT_STREAM_FLAG_COMMITMENT: u16 = 0x0004;
 pub const fn ocelot_stream_auto_max_cells(max_diff: u32, schedule: ocelot_schedule_t) -> u32 {
     let eff_d: u64 = if max_diff > 0 { max_diff as u64 } else { 64 };
     let raw: u64 = if schedule == OCELOT_SCHED_BETA_120 {
-        ((eff_d * 7 + 3) / 4) + 128
+        (eff_d * 7).div_ceil(4) + 128
     } else {
-        ((eff_d * 27 + 19) / 20) + 64
+        (eff_d * 27).div_ceil(20) + 64
     };
     if raw > 16_777_216 {
         16_777_216

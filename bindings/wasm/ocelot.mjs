@@ -455,16 +455,62 @@ export async function loadOcelotWasm(source, options = {}) {
     return ptrA < ptrB + lenB && ptrB < ptrA + lenA;
   }
 
+  function refsOverlapSlot(refs, slot) {
+    if (!slot || !refs) return false;
+    for (let i = 0; i < refs.length; i++) {
+      const r = refs[i];
+      if (r && r.inWasm && r.byteLength > 0 &&
+          spansOverlap(r.byteOffset, r.byteLength, slot.ptr, slot.byteLength)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function withSafeStaging(getSlot, setSlot, bytes, refs, copyFn) {
+    const need = Math.max(64, bytes);
+    const cur = getSlot();
+    const replace = !cur || cur.byteLength < need || refsOverlapSlot(refs, cur);
+    const slot = replace ? allocAlignedRaw(need, 64) : cur;
+    try {
+      copyFn(slot);
+    } catch (err) {
+      if (replace) exp.free(slot.raw);
+      throw err;
+    }
+    if (replace) {
+      if (cur) exp.free(cur.raw);
+      setSlot(slot);
+    }
+    return slot;
+  }
+
+  function checkWasmSpan(ptr, count, elemBytes) {
+    if (count === 0) return;
+    const totalBytes = count * elemBytes;
+    if (totalBytes > 0x7FFFFF00) {
+      checkStatus(OcelotStatus.INVALID_SIZE, 'WASM byte span overflow');
+    }
+    if (ptr === 0) {
+      checkStatus(OcelotStatus.INVALID_INPUT, 'null WASM pointer');
+    }
+    syncViews();
+    if (ptr + totalBytes > cachedBuf.byteLength) {
+      checkStatus(OcelotStatus.INVALID_INPUT, 'WASM span out of linear memory bounds');
+    }
+  }
+
   // Zero-copy input resolution: uses existing WASM pointer directly if already in WASM linear memory
-  // and disjoint from `arena`, else stages safely without touching detached JS views!
-  function resolveInputBytes(u8, nBytes, arena, ensureStagingFn) {
+  // and disjoint from `arena`, else stages safely without touching detached JS views or freeing overlapping staging!
+  function resolveInputBytes(u8, nBytes, arena, getSlot, setSlot) {
     if (nBytes === 0) return 0;
     const ref = captureBytesRef(u8);
     if (ref.inWasm && (!arena || !spansOverlap(ref.byteOffset, nBytes, arena.ptr, arena.byteLength))) {
       return ref.byteOffset;
     }
-    const stg = ensureStagingFn(nBytes);
-    copyCapturedToWasm(ref, stg.ptr, nBytes);
+    const stg = withSafeStaging(getSlot, setSlot, nBytes, [ref], (slot) => {
+      copyCapturedToWasm(ref, slot.ptr, nBytes);
+    });
     return stg.ptr;
   }
 
@@ -802,20 +848,11 @@ export async function loadOcelotWasm(source, options = {}) {
     return readPagePlan(P_PLAN);
   }
 
-  function ensureHdrStaging(bytes) {
-    if (!hdrStaging || hdrStaging.byteLength < bytes) {
-      const next = allocAlignedRaw(bytes, 64);
-      if (hdrStaging) exp.free(hdrStaging.raw);
-      hdrStaging = next;
-    }
-    return hdrStaging;
-  }
-
   function decodeStreamWireHeader(frame) {
     assertModuleAlive('decodeStreamWireHeader');
     if (!(frame instanceof Uint8Array)) throw new TypeError('Frame must be a Uint8Array');
     const nBytes = frame.byteLength >>> 0;
-    const ptr = resolveInputBytes(frame, nBytes, null, ensureHdrStaging);
+    const ptr = resolveInputBytes(frame, nBytes, scratch, () => hdrStaging, (s) => { hdrStaging = s; });
     syncViews();
     cachedU8.fill(0, P_CFG, P_CFG + 48);
     checkStatus(
@@ -841,7 +878,7 @@ export async function loadOcelotWasm(source, options = {}) {
     assertModuleAlive('decodeSyncWireHeader');
     if (!(frame instanceof Uint8Array)) throw new TypeError('Frame must be a Uint8Array');
     const nBytes = frame.byteLength >>> 0;
-    const ptr = resolveInputBytes(frame, nBytes, null, ensureHdrStaging);
+    const ptr = resolveInputBytes(frame, nBytes, scratch, () => hdrStaging, (s) => { hdrStaging = s; });
     syncViews();
     cachedU8.fill(0, P_CFG, P_CFG + 16);
     checkStatus(
@@ -866,7 +903,7 @@ export async function loadOcelotWasm(source, options = {}) {
     assertModuleAlive('decodeKvWireHeader');
     if (!(frame instanceof Uint8Array)) throw new TypeError('Frame must be a Uint8Array');
     const nBytes = frame.byteLength >>> 0;
-    const ptr = resolveInputBytes(frame, nBytes, null, ensureHdrStaging);
+    const ptr = resolveInputBytes(frame, nBytes, scratch, () => hdrStaging, (s) => { hdrStaging = s; });
     syncViews();
     cachedU8.fill(0, P_CFG, P_CFG + 52);
     checkStatus(
@@ -917,15 +954,6 @@ export async function loadOcelotWasm(source, options = {}) {
       if (!handle) checkStatus(OcelotStatus.INVALID_INPUT, 'StreamEncoder destroyed');
     }
 
-    function ensureStaging(bytes) {
-      if (!staging || staging.byteLength < bytes) {
-        const next = allocAlignedRaw(bytes, 64);
-        if (staging) exp.free(staging.raw);
-        staging = next;
-      }
-      return staging;
-    }
-
     function ensureFrameSlot(bytes) {
       if (!frameSlot || frameSlot.byteLength < bytes) {
         const next = allocAlignedRaw(bytes, 64);
@@ -953,12 +981,11 @@ export async function loadOcelotWasm(source, options = {}) {
       get plan() { return activePlan; },
       ingestFromWasm(keysPtr, keyCount) {
         ensureAlive();
+        const ptr = checkCallUint32(keysPtr, 'keysPtr');
+        const cnt = checkCallUint32(keyCount, 'keyCount');
+        checkWasmSpan(ptr, cnt, kb);
         checkStatus(
-          exp.ocelot_stream_encoder_ingest_batch(
-            handle,
-            checkCallUint32(keysPtr, 'keysPtr'),
-            checkCallUint32(keyCount, 'keyCount')
-          ),
+          exp.ocelot_stream_encoder_ingest_batch(handle, ptr, cnt),
           'ocelot_stream_encoder_ingest_batch'
         );
       },
@@ -967,7 +994,7 @@ export async function loadOcelotWasm(source, options = {}) {
         const cnt = validateKeyBatch(keys, keyCount, kb);
         if (cnt === 0) return;
         const nBytes = cnt * kb;
-        const ptr = resolveInputBytes(keys, nBytes, arena, ensureStaging);
+        const ptr = resolveInputBytes(keys, nBytes, arena, () => staging, (s) => { staging = s; });
         checkStatus(
           exp.ocelot_stream_encoder_ingest_batch(handle, ptr, cnt),
           'ocelot_stream_encoder_ingest_batch'
@@ -1108,25 +1135,15 @@ export async function loadOcelotWasm(source, options = {}) {
       if (!handle) checkStatus(OcelotStatus.INVALID_INPUT, 'StreamDecoder destroyed');
     }
 
-    function ensureStaging(bytes) {
-      if (!staging || staging.byteLength < bytes) {
-        const next = allocAlignedRaw(bytes, 64);
-        if (staging) exp.free(staging.raw);
-        staging = next;
-      }
-      return staging;
-    }
-
     const obj = {
       get plan() { return activePlan; },
       ingestLocalFromWasm(keysPtr, keyCount) {
         ensureAlive();
+        const ptr = checkCallUint32(keysPtr, 'keysPtr');
+        const cnt = checkCallUint32(keyCount, 'keyCount');
+        checkWasmSpan(ptr, cnt, kb);
         checkStatus(
-          exp.ocelot_stream_decoder_ingest_local_batch(
-            handle,
-            checkCallUint32(keysPtr, 'keysPtr'),
-            checkCallUint32(keyCount, 'keyCount')
-          ),
+          exp.ocelot_stream_decoder_ingest_local_batch(handle, ptr, cnt),
           'ocelot_stream_decoder_ingest_local_batch'
         );
       },
@@ -1135,7 +1152,7 @@ export async function loadOcelotWasm(source, options = {}) {
         const cnt = validateKeyBatch(keys, keyCount, kb);
         if (cnt === 0) return;
         const nBytes = cnt * kb;
-        const ptr = resolveInputBytes(keys, nBytes, arena, ensureStaging);
+        const ptr = resolveInputBytes(keys, nBytes, arena, () => staging, (s) => { staging = s; });
         checkStatus(
           exp.ocelot_stream_decoder_ingest_local_batch(handle, ptr, cnt),
           'ocelot_stream_decoder_ingest_local_batch'
@@ -1143,12 +1160,11 @@ export async function loadOcelotWasm(source, options = {}) {
       },
       ingestFrameFromWasm(framePtr, frameBytes) {
         ensureAlive();
+        const ptr = checkCallUint32(framePtr, 'framePtr');
+        const fb = checkCallUint32(frameBytes, 'frameBytes');
+        checkWasmSpan(ptr, fb, 1);
         checkStatus(
-          exp.ocelot_stream_decoder_ingest_frame(
-            handle,
-            checkCallUint32(framePtr, 'framePtr'),
-            checkCallUint32(frameBytes, 'frameBytes')
-          ),
+          exp.ocelot_stream_decoder_ingest_frame(handle, ptr, fb),
           'ocelot_stream_decoder_ingest_frame'
         );
       },
@@ -1156,7 +1172,7 @@ export async function loadOcelotWasm(source, options = {}) {
         ensureAlive();
         if (!(frame instanceof Uint8Array)) throw new TypeError('Frame must be a Uint8Array');
         const nBytes = frame.byteLength >>> 0;
-        const ptr = resolveInputBytes(frame, nBytes, arena, ensureStaging);
+        const ptr = resolveInputBytes(frame, nBytes, arena, () => staging, (s) => { staging = s; });
         checkStatus(
           exp.ocelot_stream_decoder_ingest_frame(handle, ptr, nBytes),
           'ocelot_stream_decoder_ingest_frame'
@@ -1274,15 +1290,6 @@ export async function loadOcelotWasm(source, options = {}) {
       if (!handle) checkStatus(OcelotStatus.INVALID_INPUT, 'SyncEncoder destroyed');
     }
 
-    function ensureStaging(bytes) {
-      if (!staging || staging.byteLength < bytes) {
-        const next = allocAlignedRaw(bytes, 64);
-        if (staging) exp.free(staging.raw);
-        staging = next;
-      }
-      return staging;
-    }
-
     function ensureFrameSlot(bytes) {
       if (!frameSlot || frameSlot.byteLength < bytes) {
         const next = allocAlignedRaw(bytes, 64);
@@ -1296,12 +1303,11 @@ export async function loadOcelotWasm(source, options = {}) {
       get plan() { return activePlan; },
       ingestFromWasm(keysPtr, keyCount) {
         ensureAlive();
+        const ptr = checkCallUint32(keysPtr, 'keysPtr');
+        const cnt = checkCallUint32(keyCount, 'keyCount');
+        checkWasmSpan(ptr, cnt, kb);
         checkStatus(
-          exp.ocelot_sync_encoder_ingest_batch(
-            handle,
-            checkCallUint32(keysPtr, 'keysPtr'),
-            checkCallUint32(keyCount, 'keyCount')
-          ),
+          exp.ocelot_sync_encoder_ingest_batch(handle, ptr, cnt),
           'ocelot_sync_encoder_ingest_batch'
         );
       },
@@ -1317,7 +1323,7 @@ export async function loadOcelotWasm(source, options = {}) {
           return;
         }
         const nBytes = cnt * kb;
-        const ptr = resolveInputBytes(keys, nBytes, arena, ensureStaging);
+        const ptr = resolveInputBytes(keys, nBytes, arena, () => staging, (s) => { staging = s; });
         checkStatus(
           exp.ocelot_sync_encoder_ingest_batch(handle, ptr, cnt),
           'ocelot_sync_encoder_ingest_batch'
@@ -1438,25 +1444,15 @@ export async function loadOcelotWasm(source, options = {}) {
       if (!handle) checkStatus(OcelotStatus.INVALID_INPUT, 'SyncDecoder destroyed');
     }
 
-    function ensureStaging(bytes) {
-      if (!staging || staging.byteLength < bytes) {
-        const next = allocAlignedRaw(bytes, 64);
-        if (staging) exp.free(staging.raw);
-        staging = next;
-      }
-      return staging;
-    }
-
     const obj = {
       get plan() { return activePlan; },
       ingestLocalFromWasm(keysPtr, keyCount) {
         ensureAlive();
+        const ptr = checkCallUint32(keysPtr, 'keysPtr');
+        const cnt = checkCallUint32(keyCount, 'keyCount');
+        checkWasmSpan(ptr, cnt, kb);
         checkStatus(
-          exp.ocelot_sync_decoder_ingest_local_batch(
-            handle,
-            checkCallUint32(keysPtr, 'keysPtr'),
-            checkCallUint32(keyCount, 'keyCount')
-          ),
+          exp.ocelot_sync_decoder_ingest_local_batch(handle, ptr, cnt),
           'ocelot_sync_decoder_ingest_local_batch'
         );
       },
@@ -1472,7 +1468,7 @@ export async function loadOcelotWasm(source, options = {}) {
           return;
         }
         const nBytes = cnt * kb;
-        const ptr = resolveInputBytes(keys, nBytes, arena, ensureStaging);
+        const ptr = resolveInputBytes(keys, nBytes, arena, () => staging, (s) => { staging = s; });
         checkStatus(
           exp.ocelot_sync_decoder_ingest_local_batch(handle, ptr, cnt),
           'ocelot_sync_decoder_ingest_local_batch'
@@ -1480,12 +1476,11 @@ export async function loadOcelotWasm(source, options = {}) {
       },
       setSortedLocalFromWasm(sortedKeysPtr, keyCount) {
         ensureAlive();
+        const ptr = checkCallUint32(sortedKeysPtr, 'sortedKeysPtr');
+        const cnt = checkCallUint32(keyCount, 'keyCount');
+        checkWasmSpan(ptr, cnt, kb);
         checkStatus(
-          exp.ocelot_sync_decoder_set_sorted_local(
-            handle,
-            checkCallUint32(sortedKeysPtr, 'sortedKeysPtr'),
-            checkCallUint32(keyCount, 'keyCount')
-          ),
+          exp.ocelot_sync_decoder_set_sorted_local(handle, ptr, cnt),
           'ocelot_sync_decoder_set_sorted_local'
         );
       },
@@ -1510,12 +1505,11 @@ export async function loadOcelotWasm(source, options = {}) {
       },
       ingestFrameFromWasm(framePtr, frameBytes) {
         ensureAlive();
+        const ptr = checkCallUint32(framePtr, 'framePtr');
+        const fb = checkCallUint32(frameBytes, 'frameBytes');
+        checkWasmSpan(ptr, fb, 1);
         checkStatus(
-          exp.ocelot_sync_decoder_ingest_frame(
-            handle,
-            checkCallUint32(framePtr, 'framePtr'),
-            checkCallUint32(frameBytes, 'frameBytes')
-          ),
+          exp.ocelot_sync_decoder_ingest_frame(handle, ptr, fb),
           'ocelot_sync_decoder_ingest_frame'
         );
       },
@@ -1523,7 +1517,7 @@ export async function loadOcelotWasm(source, options = {}) {
         ensureAlive();
         if (!(frame instanceof Uint8Array)) throw new TypeError('Frame must be a Uint8Array');
         const nBytes = frame.byteLength >>> 0;
-        const ptr = resolveInputBytes(frame, nBytes, arena, ensureStaging);
+        const ptr = resolveInputBytes(frame, nBytes, arena, () => staging, (s) => { staging = s; });
         checkStatus(
           exp.ocelot_sync_decoder_ingest_frame(handle, ptr, nBytes),
           'ocelot_sync_decoder_ingest_frame'
@@ -1598,7 +1592,7 @@ export async function loadOcelotWasm(source, options = {}) {
     return obj;
   }
 
-  function marshalKvBatch(batch, kb, vsb, valueKind, ensureStagingFn) {
+  function marshalKvBatch(batch, kb, vsb, valueKind, getSlot, setSlot) {
     if (!batch || typeof batch !== 'object') {
       throw new TypeError('OcelotKvBatchInput must be an object');
     }
@@ -1695,18 +1689,26 @@ export async function loadOcelotWasm(source, options = {}) {
     const offMult = align16(offLens + (lensRef ? cnt * 4 : 0));
     const totalStaging = Math.max(16, align16(offMult + (multRef ? cnt * 4 : 0)));
 
-    const stg = ensureStagingFn(totalStaging);
-    const pKeys = cnt > 0 ? ((stg.ptr + offKeys) >>> 0) : (stg.ptr >>> 0);
-    const pVals = (valsRef && valuesBytes >= 0 && values !== null) ? ((stg.ptr + offVals) >>> 0) : 0;
-    const pOffs = offsRef ? ((stg.ptr + offOffs) >>> 0) : 0;
-    const pLens = lensRef ? ((stg.ptr + offLens) >>> 0) : 0;
-    const pMult = multRef ? ((stg.ptr + offMult) >>> 0) : 0;
+    let pKeys = 0, pVals = 0, pOffs = 0, pLens = 0, pMult = 0;
+    withSafeStaging(
+      getSlot,
+      setSlot,
+      totalStaging,
+      [keysRef, valsRef, offsRef, lensRef, multRef],
+      (stg) => {
+        pKeys = cnt > 0 ? ((stg.ptr + offKeys) >>> 0) : (stg.ptr >>> 0);
+        pVals = (valsRef && valuesBytes >= 0 && values !== null) ? ((stg.ptr + offVals) >>> 0) : 0;
+        pOffs = offsRef ? ((stg.ptr + offOffs) >>> 0) : 0;
+        pLens = lensRef ? ((stg.ptr + offLens) >>> 0) : 0;
+        pMult = multRef ? ((stg.ptr + offMult) >>> 0) : 0;
 
-    copyCapturedToWasm(keysRef, pKeys, keysBytes);
-    if (valsRef && valuesBytes > 0) copyCapturedToWasm(valsRef, pVals, valuesBytes);
-    if (offsRef && cnt > 0) copyCapturedToWasm(offsRef, pOffs, cnt * 4);
-    if (lensRef && cnt > 0) copyCapturedToWasm(lensRef, pLens, cnt * 4);
-    if (multRef && cnt > 0) copyCapturedToWasm(multRef, pMult, cnt * 4);
+        copyCapturedToWasm(keysRef, pKeys, keysBytes);
+        if (valsRef && valuesBytes > 0) copyCapturedToWasm(valsRef, pVals, valuesBytes);
+        if (offsRef && cnt > 0) copyCapturedToWasm(offsRef, pOffs, cnt * 4);
+        if (lensRef && cnt > 0) copyCapturedToWasm(lensRef, pLens, cnt * 4);
+        if (multRef && cnt > 0) copyCapturedToWasm(multRef, pMult, cnt * 4);
+      }
+    );
 
     syncViews();
     cachedDV.setUint32(P_BATCH + 0, pKeys, true);
@@ -1750,15 +1752,6 @@ export async function loadOcelotWasm(source, options = {}) {
       if (!handle) checkStatus(OcelotStatus.INVALID_INPUT, 'KvEncoder destroyed');
     }
 
-    function ensureStaging(bytes) {
-      if (!staging || staging.byteLength < bytes) {
-        const next = allocAlignedRaw(bytes, 64);
-        if (staging) exp.free(staging.raw);
-        staging = next;
-      }
-      return staging;
-    }
-
     function ensureFrameSlot(bytes) {
       if (!frameSlot || frameSlot.byteLength < bytes) {
         const next = allocAlignedRaw(bytes, 64);
@@ -1786,7 +1779,7 @@ export async function loadOcelotWasm(source, options = {}) {
       get plan() { return activePlan; },
       ingestBatch(batch) {
         ensureAlive();
-        const pBatch = marshalKvBatch(batch, kb, vsb, vkind, ensureStaging);
+        const pBatch = marshalKvBatch(batch, kb, vsb, vkind, () => staging, (s) => { staging = s; });
         checkStatus(
           exp.ocelot_kv_encoder_ingest_batch(handle, pBatch),
           'ocelot_kv_encoder_ingest_batch'
@@ -1806,8 +1799,13 @@ export async function loadOcelotWasm(source, options = {}) {
         const valRef = value ? captureBytesRef(value) : null;
         let valPtr = 0;
         if (valRef && valLen > 0) {
-          const stg = ensureStaging(valLen);
-          copyCapturedToWasm(valRef, stg.ptr, valLen);
+          const stg = withSafeStaging(
+            () => staging,
+            (s) => { staging = s; },
+            valLen,
+            [keyRef, valRef],
+            (slot) => { copyCapturedToWasm(valRef, slot.ptr, valLen); }
+          );
           valPtr = stg.ptr;
         } else if (value !== null && value !== undefined) {
           valPtr = P_KEY1 + 32; // valid non-null pointer for 0-length VARLEN value
@@ -1939,20 +1937,11 @@ export async function loadOcelotWasm(source, options = {}) {
       if (!handle) checkStatus(OcelotStatus.INVALID_INPUT, 'KvDecoder destroyed');
     }
 
-    function ensureStaging(bytes) {
-      if (!staging || staging.byteLength < bytes) {
-        const next = allocAlignedRaw(bytes, 64);
-        if (staging) exp.free(staging.raw);
-        staging = next;
-      }
-      return staging;
-    }
-
     const obj = {
       get plan() { return activePlan; },
       ingestLocalBatch(batch) {
         ensureAlive();
-        const pBatch = marshalKvBatch(batch, kb, vsb, vkind, ensureStaging);
+        const pBatch = marshalKvBatch(batch, kb, vsb, vkind, () => staging, (s) => { staging = s; });
         checkStatus(
           exp.ocelot_kv_decoder_ingest_local_batch(handle, pBatch),
           'ocelot_kv_decoder_ingest_local_batch'
@@ -1960,12 +1949,11 @@ export async function loadOcelotWasm(source, options = {}) {
       },
       ingestFrameFromWasm(framePtr, frameBytes) {
         ensureAlive();
+        const ptr = checkCallUint32(framePtr, 'framePtr');
+        const fb = checkCallUint32(frameBytes, 'frameBytes');
+        checkWasmSpan(ptr, fb, 1);
         checkStatus(
-          exp.ocelot_kv_decoder_ingest_frame(
-            handle,
-            checkCallUint32(framePtr, 'framePtr'),
-            checkCallUint32(frameBytes, 'frameBytes')
-          ),
+          exp.ocelot_kv_decoder_ingest_frame(handle, ptr, fb),
           'ocelot_kv_decoder_ingest_frame'
         );
       },
@@ -1973,7 +1961,7 @@ export async function loadOcelotWasm(source, options = {}) {
         ensureAlive();
         if (!(frame instanceof Uint8Array)) throw new TypeError('Frame must be a Uint8Array');
         const nBytes = frame.byteLength >>> 0;
-        const ptr = resolveInputBytes(frame, nBytes, arena, ensureStaging);
+        const ptr = resolveInputBytes(frame, nBytes, arena, () => staging, (s) => { staging = s; });
         checkStatus(
           exp.ocelot_kv_decoder_ingest_frame(handle, ptr, nBytes),
           'ocelot_kv_decoder_ingest_frame'
@@ -2155,15 +2143,6 @@ export async function loadOcelotWasm(source, options = {}) {
       if (!handle) checkStatus(OcelotStatus.INVALID_INPUT, 'PageSync destroyed');
     }
 
-    function ensureStaging(bytes) {
-      if (!staging || staging.byteLength < bytes) {
-        const next = allocAlignedRaw(bytes, 64);
-        if (staging) exp.free(staging.raw);
-        staging = next;
-      }
-      return staging;
-    }
-
     function ensureOutSlot(bytes) {
       if (!outSlot || outSlot.byteLength < bytes) {
         const next = allocAlignedRaw(bytes, 64);
@@ -2178,15 +2157,29 @@ export async function loadOcelotWasm(source, options = {}) {
       ingestPages(pageSet) {
         ensureAlive();
         const ps = validatePageSet(pageSet, pb);
-        if (ps.cnt === 0) return;
+        if (ps.cnt === 0) {
+          checkStatus(
+            exp.ocelot_page_sync_ingest_pages(handle, 0, 0, 0, 0, 0, 0),
+            'ocelot_page_sync_ingest_pages'
+          );
+          return;
+        }
         const align64 = (x) => (x + 63) & ~63;
         const offPnos = 0;
         const offPages = align64(ps.cnt * 4);
-        const stg = ensureStaging(offPages + ps.copyBytes);
-        const pPnos = (stg.ptr + offPnos) >>> 0;
-        const pPages = (stg.ptr + offPages) >>> 0;
-        copyCapturedToWasm(ps.pnosRef, pPnos, ps.cnt * 4);
-        copyCapturedToWasm(ps.pagesRef, pPages, ps.copyBytes);
+        let pPnos = 0, pPages = 0;
+        withSafeStaging(
+          () => staging,
+          (s) => { staging = s; },
+          offPages + ps.copyBytes,
+          [ps.pnosRef, ps.pagesRef],
+          (stg) => {
+            pPnos = (stg.ptr + offPnos) >>> 0;
+            pPages = (stg.ptr + offPages) >>> 0;
+            copyCapturedToWasm(ps.pnosRef, pPnos, ps.cnt * 4);
+            copyCapturedToWasm(ps.pagesRef, pPages, ps.copyBytes);
+          }
+        );
         checkStatus(
           exp.ocelot_page_sync_ingest_pages(handle, pPnos, pPages, ps.stride, 0, 0, ps.cnt),
           'ocelot_page_sync_ingest_pages'
@@ -2196,8 +2189,9 @@ export async function loadOcelotWasm(source, options = {}) {
         ensureAlive();
         const cs = checkCallUint32(cellStart, 'cellStart');
         const cc = checkCallUint32(cellCount, 'cellCount');
+        const invalidRange = (cc === 0 || (cs + cc > activePlan.resolvedMaxCells));
         const hdr = (cs === 0) ? 48 : 20;
-        const needed = hdr + cc * activePlan.sketchCellBytes;
+        const needed = invalidRange ? 1 : (hdr + cc * activePlan.sketchCellBytes);
         const slot = ensureOutSlot(needed + 64);
         checkStatus(
           exp.ocelot_page_sync_emit_sketch(handle, cs, cc, slot.ptr, slot.byteLength, P_OUTSZ),
@@ -2231,25 +2225,36 @@ export async function loadOcelotWasm(source, options = {}) {
         const offSketches = align64(offFlens + flensBytes);
         const offPnos = align64(offSketches + totalSketchBytes);
         const offPages = align64(offPnos + ps.cnt * 4);
-        const stg = ensureStaging(Math.max(64, offPages + ps.copyBytes));
+
+        let pFlens = 0, pSketches = 0, pPnos = 0, pPages = 0;
+        withSafeStaging(
+          () => staging,
+          (s) => { staging = s; },
+          Math.max(64, offPages + ps.copyBytes),
+          [...frameRefs, ps.pnosRef, ps.pagesRef],
+          (stg) => {
+            pFlens = (stg.ptr + offFlens) >>> 0;
+            pSketches = (stg.ptr + offSketches) >>> 0;
+            pPnos = (stg.ptr + offPnos) >>> 0;
+            pPages = (stg.ptr + offPages) >>> 0;
+
+            let curOff = 0;
+            for (let i = 0; i < frameRefs.length; i++) {
+              copyCapturedToWasm(frameRefs[i], pSketches + curOff, frameRefs[i].byteLength);
+              curOff += frameRefs[i].byteLength;
+            }
+            if (ps.cnt > 0) {
+              copyCapturedToWasm(ps.pnosRef, pPnos, ps.cnt * 4);
+              copyCapturedToWasm(ps.pagesRef, pPages, ps.copyBytes);
+            }
+            syncViews();
+            for (let i = 0; i < frameRefs.length; i++) {
+              cachedDV.setUint32(pFlens + i * 4, frameRefs[i].byteLength >>> 0, true);
+            }
+          }
+        );
+        // Allocate/grow outSlot ONLY AFTER all input views (including emitSketchView() views into outSlot!) have been safely staged!
         const slot = ensureOutSlot(activePlan.maxPatchBytes + 64);
-
-        const pFlens = framesList.length <= 32 ? P_FLENS : ((stg.ptr + offFlens) >>> 0);
-        const pSketches = (stg.ptr + offSketches) >>> 0;
-        const pPnos = (stg.ptr + offPnos) >>> 0;
-        const pPages = (stg.ptr + offPages) >>> 0;
-
-        let curOff = 0;
-        for (let i = 0; i < frameRefs.length; i++) {
-          copyCapturedToWasm(frameRefs[i], pSketches + curOff, frameRefs[i].byteLength);
-          syncViews();
-          cachedDV.setUint32(pFlens + i * 4, frameRefs[i].byteLength >>> 0, true);
-          curOff += frameRefs[i].byteLength;
-        }
-        if (ps.cnt > 0) {
-          copyCapturedToWasm(ps.pnosRef, pPnos, ps.cnt * 4);
-          copyCapturedToWasm(ps.pagesRef, pPages, ps.copyBytes);
-        }
 
         syncViews();
         cachedDV.setUint32(P_PAGETBL + 0, WASM_PAGE_TABLE_MAGIC, true);
@@ -2292,16 +2297,24 @@ export async function loadOcelotWasm(source, options = {}) {
         const offWire = 0;
         const offPnos = align64(wireRef.byteLength);
         const offPages = align64(offPnos + (ps ? ps.cnt * 4 : 0));
-        const stg = ensureStaging(Math.max(64, offPages + (ps ? ps.copyBytes : 0)));
 
-        const pWire = (stg.ptr + offWire) >>> 0;
-        const pPnos = ps && ps.cnt > 0 ? ((stg.ptr + offPnos) >>> 0) : 0;
-        const pPages = ps && ps.cnt > 0 ? ((stg.ptr + offPages) >>> 0) : 0;
-        copyCapturedToWasm(wireRef, pWire, wireRef.byteLength);
-        if (ps && ps.cnt > 0) {
-          copyCapturedToWasm(ps.pnosRef, pPnos, ps.cnt * 4);
-          copyCapturedToWasm(ps.pagesRef, pPages, ps.copyBytes);
-        }
+        let pWire = 0, pPnos = 0, pPages = 0;
+        withSafeStaging(
+          () => staging,
+          (s) => { staging = s; },
+          Math.max(64, offPages + (ps ? ps.copyBytes : 0)),
+          ps ? [wireRef, ps.pnosRef, ps.pagesRef] : [wireRef],
+          (stg) => {
+            pWire = (stg.ptr + offWire) >>> 0;
+            pPnos = ps && ps.cnt > 0 ? ((stg.ptr + offPnos) >>> 0) : 0;
+            pPages = ps && ps.cnt > 0 ? ((stg.ptr + offPages) >>> 0) : 0;
+            copyCapturedToWasm(wireRef, pWire, wireRef.byteLength);
+            if (ps && ps.cnt > 0) {
+              copyCapturedToWasm(ps.pnosRef, pPnos, ps.cnt * 4);
+              copyCapturedToWasm(ps.pagesRef, pPages, ps.copyBytes);
+            }
+          }
+        );
 
         syncViews();
         cachedDV.setUint32(P_PAGETBL + 0, WASM_PAGE_TABLE_MAGIC, true);

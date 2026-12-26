@@ -1256,3 +1256,65 @@ def test_round5_python_commitments_auto_max_cells_public_session_digest_only_and
         with pytest.raises(ocelot.OcelotError) as exc_ovf_neg:
             md.poll()
         check(exc_ovf_neg.value.code == ocelot.Status.CAPACITY)
+
+
+def test_round6_adversarial_regressions() -> None:
+    sid = b"\x6B" + b"\x00" * 15
+    kcfg = ocelot.KvConfig(
+        key_bytes=8,
+        mode=ocelot.KvMode.MAP,
+        value_kind=ocelot.KvValueKind.VARLEN,
+        value_slot_bytes=16,
+        flags=ocelot.OCELOT_KV_FLAG_PUBLIC_SESSION,
+        max_records=16,
+        max_diff=8,
+        session_id=sid,
+    )
+    with ocelot.KvEncoder(kcfg) as ke, ocelot.KvDecoder(kcfg) as kd:
+        # Reject integer fake-zero-buffer injection (`bytes(int)`) across all KV entrypoints
+        with pytest.raises(TypeError):
+            ke.ingest_batch(64)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ke.ingest_batch(b"\x01" * 8, count=1, values=16, value_lengths=[4])  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ke.upsert(b"\x01" * 8, 16)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            kd.ingest_local_batch(64)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            kd.ingest_frame(64)  # type: ignore[arg-type]
+        with pytest.raises(ocelot.OcelotError) as exc_stride:
+            ke.ingest_batch(b"\x01" * 8, count=1, values=b"abcd", value_lengths=[4], value_stride=-1)
+        check(exc_stride.value.code == ocelot.Status.INVALID_SIZE)
+
+    pcfg = ocelot.PageConfig(
+        page_bytes=4096,
+        mode=ocelot.PageMode.PATCH_1RTT,
+        subpage_correct_t=1,
+        flags=ocelot.OCELOT_PAGE_FLAG_PUBLIC_SESSION,
+        max_pages=16,
+        max_dirty_pages=4,
+        session_id=sid,
+    )
+    with ocelot.PageSync(pcfg) as ps:
+        # Reject integer / non-sequence fake-zero-buffer injection and 618 GB OOM on emit_sketch
+        with pytest.raises(TypeError):
+            ps.ingest_pages([0], 4096)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ps.ingest_pages([], 4096)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ps.build_patch(b"OCPG", {})  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ps.build_patch([64], {})  # type: ignore[list-item]
+        with pytest.raises(TypeError):
+            ps.apply(64, {})  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ps.apply(b"OCPD", [b"\x00" * 4096])  # type: ignore[arg-type]
+        with pytest.raises(ocelot.OcelotError):
+            ps.apply(b"OCPD", {-1: b"\x00" * 4096})
+
+        with pytest.raises(ocelot.OcelotError) as exc_sk1:
+            ps.emit_sketch(0, 0xFFFFFFFF)
+        check(exc_sk1.value.code == ocelot.Status.INVALID_SIZE)
+        with pytest.raises(ocelot.OcelotError) as exc_sk0:
+            ps.emit_sketch(0, 0)
+        check(exc_sk0.value.code == ocelot.Status.INVALID_SIZE)

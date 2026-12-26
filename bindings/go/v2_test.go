@@ -669,3 +669,62 @@ func TestRound5GoParityCommitmentsMtResetAndPublicSession(t *testing.T) {
 		t.Fatalf("Page DigestOnly 4T Reset+Apply failed: err=%v res=%+v", err, pres)
 	}
 }
+
+func TestRound6AdversarialRegressions(t *testing.T) {
+	var sid [16]byte
+	sid[0] = 0x6A
+	pcfg := ocelot.PageConfig{
+		PageBytes:     4096,
+		Mode:          ocelot.PageModePatch1Rtt,
+		Flags:         ocelot.PageFlagPublicSession,
+		MaxPages:      16,
+		MaxDirtyPages: 4,
+		SessionID:     sid,
+	}
+	ps, err := ocelot.NewPageSyncWithThreads(pcfg, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ps.Close()
+
+	// 1. Signed int overflow on (len(pageNos)-1)*pageStride + pb (`pageStride = math.MaxInt`) and negative stride
+	maxInt := int(^uint(0) >> 1)
+	onePage := make([]byte, 4096)
+	if err := ps.IngestContiguousPages([]uint32{1, 2}, onePage, maxInt); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusInvalidSize {
+		t.Fatalf("expected StatusInvalidSize on maxInt stride overflow, got %v", err)
+	}
+	if err := ps.IngestContiguousPages([]uint32{1}, onePage, -1); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusInvalidSize {
+		t.Fatalf("expected StatusInvalidSize on negative stride, got %v", err)
+	}
+
+	// 2. Untrusted cellCount = math.MaxUint32 on EmitSketch must return StatusInvalidSize without makeslice panic
+	if _, err := ps.EmitSketch(0, ^uint32(0)); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusInvalidSize {
+		t.Fatalf("expected StatusInvalidSize on EmitSketch(0, MaxUint32), got %v", err)
+	}
+	if _, err := ps.EmitSketch(^uint32(0), 1); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusInvalidSize {
+		t.Fatalf("expected StatusInvalidSize on EmitSketch(MaxUint32, 1), got %v", err)
+	}
+	if _, err := ps.EmitSketch(0, 0); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusInvalidSize {
+		t.Fatalf("expected StatusInvalidSize on EmitSketch(0, 0), got %v", err)
+	}
+
+	// 3. Post-sketch empty IngestContiguousPages must forward to C and return StatusBadState
+	if err := ps.IngestContiguousPages([]uint32{1}, onePage, 4096); err != nil {
+		t.Fatal(err)
+	}
+	sk, err := ps.EmitSketch(0, ps.Plan().ResolvedMaxCells)
+	if err != nil {
+		t.Fatal(err)
+	}
+	psRep, err := ocelot.NewPageSync(pcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer psRep.Close()
+	if _, err := psRep.BuildPatch([][]byte{sk}, []uint32{1}, onePage); err != nil {
+		t.Fatal(err)
+	}
+	if err := psRep.IngestContiguousPages(nil, nil, 0); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusBadState {
+		t.Fatalf("expected StatusBadState on post-decode empty IngestContiguousPages, got %v", err)
+	}
+}

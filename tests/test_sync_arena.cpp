@@ -21,9 +21,20 @@
     } \
 } while (0)
 
-static std::atomic<bool> g_trap_alloc{false};
-static std::atomic<uint64_t> g_alloc_violations{0};
+[[maybe_unused]] static std::atomic<bool> g_trap_alloc{false};
+[[maybe_unused]] static std::atomic<uint64_t> g_alloc_violations{0};
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#      define OCELOT_TEST_ALLOW_NEW_INTERPOSE 1
+#    endif
+#  else
+#    define OCELOT_TEST_ALLOW_NEW_INTERPOSE 1
+#  endif
+#endif
+
+#if defined(OCELOT_TEST_ALLOW_NEW_INTERPOSE)
 void* operator new(std::size_t sz) {
     if (g_trap_alloc.load(std::memory_order_acquire)) {
         g_alloc_violations.fetch_add(1u, std::memory_order_relaxed);
@@ -34,6 +45,7 @@ void* operator new(std::size_t sz) {
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 int main() {
     using namespace ocelot;

@@ -57,7 +57,11 @@ struct KeysView {
     uint32_t                 key_bytes{0};
 
     constexpr std::span<const uint8_t> key(size_t idx) const noexcept {
-        return bytes.subspan(idx * static_cast<size_t>(key_bytes), key_bytes);
+        const size_t kb = static_cast<size_t>(key_bytes);
+        if (kb == 0u || idx >= count || idx > bytes.size() / kb || kb > bytes.size() - idx * kb) {
+            return {};
+        }
+        return bytes.subspan(idx * kb, kb);
     }
 };
 
@@ -939,6 +943,9 @@ struct KvDiffView {
     std::span<const uint8_t>                value_arena{};
 
     constexpr std::span<const uint8_t> key_of(const ocelot_kv_diff_entry_t& e) const noexcept {
+        if (key_stride == 0u || e.key_offset > key_arena.size() || key_stride > key_arena.size() - e.key_offset) {
+            return {};
+        }
         return key_arena.subspan(e.key_offset, key_stride);
     }
 
@@ -947,7 +954,9 @@ struct KvDiffView {
             e.op == OCELOT_KV_OP_INSERT_OVERSIZE ||
             e.op == OCELOT_KV_OP_MUTATE_OVERSIZE ||
             e.op == OCELOT_KV_OP_MULTISET_DELTA ||
-            e.value_bytes == 0u) {
+            e.value_bytes == 0u ||
+            e.value_offset > value_arena.size() ||
+            e.value_bytes > value_arena.size() - e.value_offset) {
             return {};
         }
         return value_arena.subspan(e.value_offset, e.value_bytes);
@@ -1166,7 +1175,9 @@ struct PageResultView {
     uint32_t                              page_bytes{4096u};
 
     constexpr std::span<const uint8_t> healed_page_of(const ocelot_page_action_t& a) const noexcept {
-        if (a.op != OCELOT_PAGE_OP_HEALED || a.healed_offset == 0xFFFFFFFFu || healed_pages.empty()) {
+        if (a.op != OCELOT_PAGE_OP_HEALED || a.healed_offset == 0xFFFFFFFFu ||
+            page_bytes == 0u || a.healed_offset > healed_pages.size() ||
+            page_bytes > healed_pages.size() - a.healed_offset) {
             return {};
         }
         return healed_pages.subspan(a.healed_offset, page_bytes);
@@ -1268,10 +1279,14 @@ public:
         void* primary_lookup_ctx,
         std::span<uint8_t> patch_dst) noexcept
     {
+        static constexpr uint8_t kEmptyFrameSentinel = 0u;
         const size_t flen = sketch_frame.size();
+        const void* const fptr = sketch_frame.empty()
+                                     ? static_cast<const void*>(&kEmptyFrameSentinel)
+                                     : static_cast<const void*>(sketch_frame.data());
         size_t written = 0u;
         const ocelot_status_t st = ocelot_page_sync_build_patch(
-            handle_, sketch_frame.data(), &flen, 1u,
+            handle_, fptr, &flen, 1u,
             primary_lookup_fn, primary_lookup_ctx,
             patch_dst.data(), patch_dst.size(), &written);
         return {written, st};

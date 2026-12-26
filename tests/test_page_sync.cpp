@@ -20,9 +20,20 @@
     } \
 } while (0)
 
-static std::atomic<bool> g_page_trap_alloc{false};
-static std::atomic<uint64_t> g_page_alloc_violations{0};
+[[maybe_unused]] static std::atomic<bool> g_page_trap_alloc{false};
+[[maybe_unused]] static std::atomic<uint64_t> g_page_alloc_violations{0};
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#      define OCELOT_TEST_ALLOW_NEW_INTERPOSE 1
+#    endif
+#  else
+#    define OCELOT_TEST_ALLOW_NEW_INTERPOSE 1
+#  endif
+#endif
+
+#if defined(OCELOT_TEST_ALLOW_NEW_INTERPOSE)
 void* operator new(std::size_t sz) {
     if (g_page_trap_alloc.load(std::memory_order_acquire)) {
         g_page_alloc_violations.fetch_add(1u, std::memory_order_relaxed);
@@ -33,6 +44,7 @@ void* operator new(std::size_t sz) {
 }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 namespace {
 
@@ -991,6 +1003,203 @@ static void test_suite7_round5_public_session_and_digest_only() {
     std::puts("  [PASS] Suite 7: Round-5 PUBLIC_SESSION fail-closed & OCELOT_PAGE_FLAG_DIGEST_ONLY (44 B cells, 4/8/16 KiB)");
 }
 
+static inline uint64_t r6_rotl64(uint64_t x, unsigned b) noexcept {
+    return (x << b) | (x >> (64u - b));
+}
+static inline void r6_sipround(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
+    v0 += v1; v1 = r6_rotl64(v1, 13u); v1 ^= v0; v0 = r6_rotl64(v0, 32u);
+    v2 += v3; v3 = r6_rotl64(v3, 16u); v3 ^= v2;
+    v0 += v3; v3 = r6_rotl64(v3, 21u); v3 ^= v0;
+    v2 += v1; v1 = r6_rotl64(v1, 17u); v1 ^= v2; v2 = r6_rotl64(v2, 32u);
+}
+static void r6_sign_public_ocpd(const uint8_t sid[16], uint32_t entry_count, uint8_t* buf, size_t body_len) noexcept {
+    auto ld64 = [](const uint8_t* p) noexcept -> uint64_t { uint64_t v = 0; std::memcpy(&v, p, 8u); return v; };
+    auto st32 = [](uint8_t* p, uint32_t v) noexcept { std::memcpy(p, &v, 4u); };
+    auto st64 = [](uint8_t* p, uint64_t v) noexcept { std::memcpy(p, &v, 8u); };
+    uint8_t val_sid[16];
+    for (uint32_t i = 0u; i < 16u; ++i) val_sid[i] = static_cast<uint8_t>(sid[i] ^ 0x9Du);
+    const uint64_t mk0 = ld64(val_sid) ^ 0x4F43454C4F543031ULL;
+    const uint64_t mk1 = ld64(val_sid + 8u) ^ 0x56315F4B44465F30ULL;
+    uint8_t kdf[24] = {};
+    std::memcpy(kdf, val_sid, 16u);
+    st32(kdf + 16u, 4u);
+    st32(kdf + 20u, 0x31435456u);
+    uint64_t v0 = 0x736f6d6570736575ULL ^ mk0, v1 = 0x646f72616e646f6dULL ^ mk1 ^ 0xEEULL;
+    uint64_t v2 = 0x6c7967656e657261ULL ^ mk0, v3 = 0x7465646279746573ULL ^ mk1;
+    for (size_t off = 0u; off < 24u; off += 8u) {
+        const uint64_t m = ld64(kdf + off);
+        v3 ^= m; r6_sipround(v0, v1, v2, v3); r6_sipround(v0, v1, v2, v3); v0 ^= m;
+    }
+    const uint64_t bk = uint64_t(24u) << 56u;
+    v3 ^= bk; r6_sipround(v0, v1, v2, v3); r6_sipround(v0, v1, v2, v3); v0 ^= bk;
+    v2 ^= 0xEEULL;
+    for (unsigned r = 0u; r < 4u; ++r) r6_sipround(v0, v1, v2, v3);
+    const uint64_t vk0 = v0 ^ v1 ^ v2 ^ v3;
+    v1 ^= 0xDDULL;
+    for (unsigned r = 0u; r < 4u; ++r) r6_sipround(v0, v1, v2, v3);
+    const uint64_t vk1 = v0 ^ v1 ^ v2 ^ v3;
+
+    v0 = vk0 ^ 0x736f6d6570736575ULL; v1 = vk1 ^ (0x646f72616e646f6dULL ^ 0xEEULL);
+    v2 = vk0 ^ 0x6c7967656e657261ULL; v3 = vk1 ^ 0x7465646279746573ULL;
+    const uint64_t hdr = (uint64_t(0x4F435044u) << 32u) | static_cast<uint64_t>(entry_count);
+    v3 ^= hdr; r6_sipround(v0, v1, v2, v3); r6_sipround(v0, v1, v2, v3); v0 ^= hdr;
+    size_t off = 0u;
+    while (off + 8u <= body_len) {
+        const uint64_t m = ld64(buf + off);
+        v3 ^= m; r6_sipround(v0, v1, v2, v3); r6_sipround(v0, v1, v2, v3); v0 ^= m;
+        off += 8u;
+    }
+    uint64_t b = static_cast<uint64_t>(body_len & 0xFFu) << 56u;
+    for (size_t rem = off; rem < body_len; ++rem) b |= static_cast<uint64_t>(buf[rem]) << (8u * (rem - off));
+    v3 ^= b; r6_sipround(v0, v1, v2, v3); r6_sipround(v0, v1, v2, v3); v0 ^= b;
+    v2 ^= 0xEEULL;
+    for (unsigned r = 0u; r < 4u; ++r) r6_sipround(v0, v1, v2, v3);
+    st64(buf + body_len + 0u, v0 ^ v1 ^ v2 ^ v3);
+    v1 ^= 0xDDULL;
+    for (unsigned r = 0u; r < 4u; ++r) r6_sipround(v0, v1, v2, v3);
+    st64(buf + body_len + 8u, v0 ^ v1 ^ v2 ^ v3);
+}
+
+static void test_suite8_round6_adversarial_regressions() {
+    ocelot_page_config_t cfg{};
+    cfg.page_bytes        = 4096u;
+    cfg.mode              = OCELOT_PAGE_MODE_PATCH_1RTT;
+    cfg.subpage_correct_t = 1u;
+    cfg.flags             = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
+    cfg.max_pages         = 4u;
+    cfg.max_dirty_pages   = 4u;
+    cfg.session_id[0]     = 0xA6u;
+
+    /* (a) `ocelot_page_plan` exporter_32 aliasing `plan_out` */
+    {
+        ocelot_page_plan_t plan_alias{};
+        ocelot_page_config_t c_alias = cfg;
+        c_alias.exporter_32 = reinterpret_cast<const uint8_t*>(&plan_alias);
+        CHECK(ocelot_page_plan(&c_alias, 1u, &plan_alias) == OCELOT_INVALID_INPUT);
+    }
+
+    ocelot_page_plan_t p4{};
+    CHECK(ocelot_page_plan(&cfg, 4u, &p4) == OCELOT_OK);
+    AlignedBuf ws(p4.workspace_bytes), ws_rep(p4.workspace_bytes), sc4(3u * p4.mt_worker_scratch_bytes);
+    std::atomic<uint32_t> pool_calls{0u};
+    ocelot_exec_t ex4{4u, sync_4t_pool, &pool_calls, sc4.ptr, sc4.len};
+
+    ocelot_page_sync_t *ps = nullptr, *rs = nullptr;
+    CHECK(ocelot_page_sync_init(&cfg, ws.ptr, ws.len, &ex4, &ps) == OCELOT_OK);
+    CHECK(ocelot_page_sync_init(&cfg, ws_rep.ptr, ws_rep.len, nullptr, &rs) == OCELOT_OK);
+
+    /* (b) `ocelot_page_sync_ingest_pages` count/stride size_t overflow + arena & MT-scratch aliasing */
+    std::vector<uint32_t> pnos2 = {1u, 2u};
+    std::vector<uint8_t> pgs2(2u * 4096u, 0x33u);
+    CHECK(ocelot_page_sync_ingest_pages(ps, pnos2.data(), pgs2.data(), 4096u, nullptr, nullptr, (SIZE_MAX / 4u) + 1u) == OCELOT_INVALID_SIZE);
+    CHECK(ocelot_page_sync_ingest_pages(ps, pnos2.data(), pgs2.data(), SIZE_MAX - 1024u, nullptr, nullptr, 2u) == OCELOT_INVALID_SIZE);
+    CHECK(ocelot_page_sync_ingest_pages(ps, reinterpret_cast<const uint32_t*>(ws.ptr + 64u), pgs2.data(), 4096u, nullptr, nullptr, 2u) == OCELOT_INVALID_INPUT);
+    CHECK(ocelot_page_sync_ingest_pages(ps, pnos2.data(), ws.ptr + 64u, 4096u, nullptr, nullptr, 1u) == OCELOT_INVALID_INPUT);
+    CHECK(ocelot_page_sync_ingest_pages(ps, reinterpret_cast<const uint32_t*>(sc4.ptr), pgs2.data(), 4096u, nullptr, nullptr, 2u) == OCELOT_INVALID_INPUT);
+    CHECK(ocelot_page_sync_ingest_pages(ps, pnos2.data(), sc4.ptr, 4096u, nullptr, nullptr, 1u) == OCELOT_INVALID_INPUT);
+
+    auto alias_lookup = [](void* ctx, uint32_t, const void** out) -> ocelot_status_t {
+        *out = ctx;
+        return OCELOT_OK;
+    };
+    CHECK(ocelot_page_sync_ingest_pages(ps, pnos2.data(), nullptr, 0u, alias_lookup, ws.ptr + 64u, 1u) == OCELOT_INVALID_INPUT);
+    CHECK(ocelot_page_sync_ingest_pages(ps, pnos2.data(), nullptr, 0u, alias_lookup, sc4.ptr, 1u) == OCELOT_INVALID_INPUT);
+
+    /* (c) Partial-ingest `OCELOT_CAPACITY` rollback / VTC synchronization:
+     *     `max_pages == 4`, ingest 5 pages -> first 4 succeed, 5th returns `OCELOT_CAPACITY`,
+     *     and `diff_vtc` MUST remain synchronized with `local_vtc` so subsequent `build_patch` succeeds! */
+    std::vector<uint32_t> pnos5 = {10u, 20u, 30u, 40u, 50u};
+    std::vector<uint8_t> pgs5(5u * 4096u, 0x51u);
+    for (uint32_t i = 0u; i < 5u; ++i) pgs5[i * 4096u] = static_cast<uint8_t>(i + 1u);
+    CHECK(ocelot_page_sync_ingest_pages(ps, pnos5.data(), pgs5.data(), 4096u, nullptr, nullptr, 5u) == OCELOT_CAPACITY);
+    CHECK(ocelot_page_sync_ingest_pages(rs, pnos5.data(), pgs5.data(), 4096u, nullptr, nullptr, 3u) == OCELOT_OK);
+
+    std::vector<uint8_t> sk(48u + p4.resolved_max_cells * p4.sketch_cell_bytes);
+    size_t sk_len = 0u;
+    CHECK(ocelot_page_sync_emit_sketch(rs, 0u, p4.resolved_max_cells, sk.data(), sk.size(), &sk_len) == OCELOT_OK);
+
+    MockDb prim_db{}, rep_db{};
+    for (uint32_t i = 0u; i < 4u; ++i) prim_db.put(pnos5[i], pgs5.data() + i * 4096u);
+    for (uint32_t i = 0u; i < 3u; ++i) rep_db.put(pnos5[i], pgs5.data() + i * 4096u);
+
+    std::vector<uint8_t> patch(p4.max_patch_bytes);
+    size_t pw = 0u;
+    /* Also verify `build_patch` rejects `primary_lookup_fn` returning an arena-aliasing pointer */
+    CHECK(ocelot_page_sync_build_patch(ps, sk.data(), &sk_len, 1u, alias_lookup, ws.ptr + 64u, patch.data(), patch.size(), &pw) == OCELOT_INVALID_INPUT);
+
+    /* Re-reset `ps`sketch decoder via fresh `ps2` with the exact same partial-capacity ingest to verify `diff_vtc == local_vtc` */
+    AlignedBuf ws2(p4.workspace_bytes);
+    ocelot_page_sync_t* ps2 = nullptr;
+    CHECK(ocelot_page_sync_init(&cfg, ws2.ptr, ws2.len, nullptr, &ps2) == OCELOT_OK);
+    CHECK(ocelot_page_sync_ingest_pages(ps2, pnos5.data(), pgs5.data(), 4096u, nullptr, nullptr, 5u) == OCELOT_CAPACITY);
+    CHECK(ocelot_page_sync_build_patch(ps2, sk.data(), &sk_len, 1u, MockDb::lookup_cb, &prim_db, patch.data(), patch.size(), &pw) == OCELOT_OK);
+
+    ocelot_page_result_t res{};
+    CHECK(ocelot_page_sync_apply(rs, patch.data(), pw, MockDb::lookup_cb, &rep_db, &res) == OCELOT_OK);
+    CHECK(res.healed_count == 1u && res.actions[0].page_no == 40u);
+
+    /* (d) `ocelot_page_sync_apply` rejects `replica_lookup_fn` returning `healed_arena`/`arena_base` pointer (`memcpy` overlap UB) */
+    {
+        ocelot_page_config_t mut_cfg = cfg;
+        mut_cfg.session_id[0] = 0xA7u;
+        AlignedBuf m_p(p4.workspace_bytes), m_r(p4.workspace_bytes);
+        ocelot_page_sync_t *mp = nullptr, *mr = nullptr;
+        CHECK(ocelot_page_sync_init(&mut_cfg, m_p.ptr, m_p.len, nullptr, &mp) == OCELOT_OK);
+        CHECK(ocelot_page_sync_init(&mut_cfg, m_r.ptr, m_r.len, nullptr, &mr) == OCELOT_OK);
+        uint32_t p1 = 1u;
+        std::vector<uint8_t> pa(4096u, 0x11u), pb(4096u, 0x11u);
+        pa[0] ^= 0xFFu;
+        CHECK(ocelot_page_sync_ingest_pages(mp, &p1, pa.data(), 4096u, nullptr, nullptr, 1u) == OCELOT_OK);
+        CHECK(ocelot_page_sync_ingest_pages(mr, &p1, pb.data(), 4096u, nullptr, nullptr, 1u) == OCELOT_OK);
+        size_t sl = 0u, ml = 0u;
+        CHECK(ocelot_page_sync_emit_sketch(mr, 0u, p4.resolved_max_cells, sk.data(), sk.size(), &sl) == OCELOT_OK);
+        MockDb db_a{};
+        db_a.put(1u, pa.data());
+        CHECK(ocelot_page_sync_build_patch(mp, sk.data(), &sl, 1u, MockDb::lookup_cb, &db_a, patch.data(), patch.size(), &ml) == OCELOT_OK);
+        ocelot_page_result_t bad_res{};
+        CHECK(ocelot_page_sync_apply(mr, patch.data(), ml, alias_lookup, m_r.ptr + 128u, &bad_res) == OCELOT_INVALID_INPUT);
+    }
+
+    /* (e) Forged valid-MAC `PUBLIC_SESSION` `OCPD` duplicate/unsorted `page_no` injection -> `OCELOT_CORRUPT` */
+    {
+        ocelot_page_config_t f_cfg = cfg;
+        f_cfg.session_id[0] = 0xA8u;
+        AlignedBuf f_ws(p4.workspace_bytes);
+        ocelot_page_sync_t* fr = nullptr;
+        CHECK(ocelot_page_sync_init(&f_cfg, f_ws.ptr, f_ws.len, nullptr, &fr) == OCELOT_OK);
+
+        auto build_2delete_ocpd = [&](uint32_t pno0, uint32_t pno1, std::vector<uint8_t>& out) {
+            out.assign(32u + 16u + 16u, 0u);
+            const uint32_t magic = OCELOT_PAGE_WIRE_MAGIC_PATCH;
+            const uint32_t ecnt = 2u;
+            std::memcpy(out.data() + 0u, &magic, 4u);
+            out[4] = OCELOT_PAGE_WIRE_MAJOR;
+            out[5] = OCELOT_PAGE_WIRE_MINOR;
+            out[6] = 0x04u; /* PATCH_1RTT + AES128_MMO */
+            out[7] = 1u;
+            out[8] = 0x00u; out[9] = 0x10u; /* 4096 */
+            std::memcpy(out.data() + 12u, &ecnt, 4u);
+            std::memcpy(out.data() + 16u, f_cfg.session_id, 16u);
+            std::memcpy(out.data() + 32u, &pno0, 4u); out[36] = 1u; /* DELETE */
+            std::memcpy(out.data() + 40u, &pno1, 4u); out[44] = 1u; /* DELETE */
+            r6_sign_public_ocpd(f_cfg.session_id, ecnt, out.data(), 48u);
+        };
+
+        std::vector<uint8_t> valid_sorted, dup_pno, unsorted_pno;
+        build_2delete_ocpd(1u, 2u, valid_sorted);
+        build_2delete_ocpd(1u, 1u, dup_pno);
+        build_2delete_ocpd(2u, 1u, unsorted_pno);
+
+        ocelot_page_result_t r_ok{}, r_dup{}, r_uns{};
+        CHECK(ocelot_page_sync_apply(fr, valid_sorted.data(), valid_sorted.size(), nullptr, nullptr, &r_ok) == OCELOT_OK);
+        CHECK(r_ok.deleted_count == 2u);
+        CHECK(ocelot_page_sync_apply(fr, dup_pno.data(), dup_pno.size(), nullptr, nullptr, &r_dup) == OCELOT_CORRUPT);
+        CHECK(ocelot_page_sync_apply(fr, unsorted_pno.data(), unsorted_pno.size(), nullptr, nullptr, &r_uns) == OCELOT_CORRUPT);
+    }
+
+    std::puts("  [PASS] Suite 8: Round-6 integer-overflow, arena/MT-scratch aliasing, partial-ingest VTC sync & forged PUBLIC_SESSION OCPD regressions");
+}
+
 } // namespace
 
 int main() {
@@ -1002,6 +1211,7 @@ int main() {
     test_suite5_mt_zero_alloc_hostile_and_cross_isa();
     test_suite6_round3_bug_regressions();
     test_suite7_round5_public_session_and_digest_only();
-    std::puts("PASS: test_page_sync (7/7 suites passed)");
+    test_suite8_round6_adversarial_regressions();
+    std::puts("PASS: test_page_sync (8/8 suites passed)");
     return 0;
 }

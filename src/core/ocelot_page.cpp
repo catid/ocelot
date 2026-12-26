@@ -1311,7 +1311,8 @@ ocelot_status_t ocelot_page_plan(
     ocelot_page_plan_t *plan_out)
 {
     if (!config || !plan_out) return OCELOT_INVALID_INPUT;
-    if (ocelot::spans_overlap(config, sizeof(*config), plan_out, sizeof(*plan_out))) {
+    if (ocelot::spans_overlap(config, sizeof(*config), plan_out, sizeof(*plan_out)) ||
+        (config->exporter_32 && ocelot::spans_overlap(config->exporter_32, 32u, plan_out, sizeof(*plan_out)))) {
         return OCELOT_INVALID_INPUT;
     }
     if (max_threads > ocelot::kPageMaxThreads) return OCELOT_INVALID_INPUT;
@@ -1641,6 +1642,37 @@ ocelot_status_t ocelot_page_sync_ingest_pages(
          sync->bound_exec.scratch_bytes < static_cast<size_t>(nt - 1u) * worker_stride)) {
         return OCELOT_BAD_STATE;
     }
+    const size_t mt_scratch_bytes = (nt > 1u) ? sync->bound_exec.scratch_bytes : 0u;
+
+    size_t pnos_bytes = 0u;
+    if (!ocelot::ArenaSlicer::mul_checked(count, sizeof(uint32_t), pnos_bytes)) {
+        return OCELOT_INVALID_SIZE;
+    }
+    if (ocelot::spans_overlap(page_nos, pnos_bytes, sync->arena_base, sync->plan.workspace_bytes) ||
+        (mt_scratch_bytes > 0u && ocelot::spans_overlap(page_nos, pnos_bytes, sync->bound_exec.scratch, mt_scratch_bytes))) {
+        return OCELOT_INVALID_INPUT;
+    }
+    if (pages_contiguous) {
+        size_t tail_off = 0u, pages_span = 0u;
+        if (!ocelot::ArenaSlicer::mul_checked(count - 1u, eff_stride, tail_off) ||
+            !ocelot::page_add_checked(tail_off, static_cast<size_t>(sync->cfg.page_bytes), pages_span) ||
+            reinterpret_cast<uintptr_t>(pages_contiguous) > UINTPTR_MAX - pages_span) {
+            return OCELOT_INVALID_SIZE;
+        }
+        if (ocelot::spans_overlap(pages_contiguous, pages_span, sync->arena_base, sync->plan.workspace_bytes) ||
+            (mt_scratch_bytes > 0u && ocelot::spans_overlap(pages_contiguous, pages_span, sync->bound_exec.scratch, mt_scratch_bytes))) {
+            return OCELOT_INVALID_INPUT;
+        }
+    }
+
+    struct ScopedDiffVtcSync {
+        ocelot_page_sync_t* s;
+        ~ScopedDiffVtcSync() noexcept {
+            s->diff_vtc_lo = s->local_vtc_lo;
+            s->diff_vtc_hi = s->local_vtc_hi;
+        }
+    } vtc_guard{sync};
+
     const bool can_mt = (nt > 1u && count >= 32u && sync->healed_arena_cap >= worker_stride);
 
     size_t base = 0u;
@@ -1706,7 +1738,10 @@ ocelot_status_t ocelot_page_sync_ingest_pages(
                             pptr = c->pcontig + static_cast<size_t>(i) * c->pstride;
                         } else {
                             const ocelot_status_t lst = c->lfn(c->lctx, pno, &pptr);
-                            if (lst != OCELOT_OK || !pptr) {
+                            const bool alias_bad = (lst == OCELOT_OK && pptr != nullptr) &&
+                                (ocelot::spans_overlap(pptr, c->sync->cfg.page_bytes, c->sync->arena_base, c->sync->plan.workspace_bytes) ||
+                                 ocelot::spans_overlap(pptr, c->sync->cfg.page_bytes, c->sync->bound_exec.scratch, c->sync->bound_exec.scratch_bytes));
+                            if (lst != OCELOT_OK || !pptr || alias_bad) {
                                 uint32_t exp_err = static_cast<uint32_t>(OCELOT_OK);
                                 const uint32_t code = static_cast<uint32_t>(lst != OCELOT_OK ? lst : OCELOT_INVALID_INPUT);
                                 (void)__atomic_compare_exchange_n(&c->err, &exp_err, code, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
@@ -1794,6 +1829,10 @@ ocelot_status_t ocelot_page_sync_ingest_pages(
                     const ocelot_status_t lst = lookup_fn(lookup_ctx, pno, &pptr);
                     if (lst != OCELOT_OK) return lst;
                     if (!pptr) return OCELOT_INVALID_INPUT;
+                    if (ocelot::spans_overlap(pptr, sync->cfg.page_bytes, sync->arena_base, sync->plan.workspace_bytes) ||
+                        (mt_scratch_bytes > 0u && ocelot::spans_overlap(pptr, sync->cfg.page_bytes, sync->bound_exec.scratch, mt_scratch_bytes))) {
+                        return OCELOT_INVALID_INPUT;
+                    }
                 }
 
                 uint8_t* const rp = sync->scratch_repr0;
@@ -1982,6 +2021,10 @@ ocelot_status_t ocelot_page_sync_build_patch(
         const ocelot_status_t lst = primary_lookup_fn(primary_lookup_ctx, pi.page_no, &chk_page_a);
         if (lst != OCELOT_OK) return lst;
         if (!chk_page_a) return OCELOT_BAD_STATE;
+        if (ocelot::spans_overlap(chk_page_a, primary_sync->cfg.page_bytes, primary_sync->arena_base, primary_sync->plan.workspace_bytes) ||
+            ocelot::spans_overlap(chk_page_a, primary_sync->cfg.page_bytes, patch_dst, patch_dst_bytes)) {
+            return OCELOT_INVALID_INPUT;
+        }
     }
 
     uint8_t* const out_base = static_cast<uint8_t*>(patch_dst);
@@ -2017,6 +2060,10 @@ ocelot_status_t ocelot_page_sync_build_patch(
         const ocelot_status_t lst = primary_lookup_fn(primary_lookup_ctx, pno, &raw_page_a);
         if (lst != OCELOT_OK) return lst;
         if (!raw_page_a) return OCELOT_BAD_STATE;
+        if (ocelot::spans_overlap(raw_page_a, pb, primary_sync->arena_base, primary_sync->plan.workspace_bytes) ||
+            ocelot::spans_overlap(raw_page_a, pb, patch_dst, patch_dst_bytes)) {
+            return OCELOT_INVALID_INPUT;
+        }
         const uint8_t* const page_a = static_cast<const uint8_t*>(raw_page_a);
 
         if (pi.delta_cnt == -1) {
@@ -2198,10 +2245,13 @@ ocelot_status_t ocelot_page_sync_apply(
 
         size_t pos = 32u;
         size_t act_cnt = 0u, heal_cnt = 0u, del_cnt = 0u, fetch_cnt = 0u;
+        uint32_t prev_pno = 0u;
 
         for (uint32_t e = 0u; e < entry_count; ++e) {
             if (pos + 8u > body_end) return OCELOT_CORRUPT;
             const uint32_t pno = ocelot::core_load_le32(buf + pos + 0u);
+            if (e > 0u && pno <= prev_pno) return OCELOT_CORRUPT;
+            prev_pno = pno;
             const uint8_t  op  = buf[pos + 4u];
 
             ocelot_page_action_t& act = replica_sync->actions[act_cnt];
@@ -2262,11 +2312,14 @@ ocelot_status_t ocelot_page_sync_apply(
                 const size_t synd_bytes = static_cast<size_t>(srows) * sb;
                 if (pos + raw_bytes + synd_bytes > body_end) return OCELOT_CORRUPT;
 
-            if (!replica_lookup_fn) return OCELOT_INVALID_INPUT;
+                if (!replica_lookup_fn) return OCELOT_INVALID_INPUT;
                 const void* raw_loc = nullptr;
                 const ocelot_status_t lst = replica_lookup_fn(replica_lookup_ctx, pno, &raw_loc);
                 if (lst != OCELOT_OK) return lst;
                 if (!raw_loc) return OCELOT_BAD_STATE;
+                if (ocelot::spans_overlap(raw_loc, pb, replica_sync->arena_base, replica_sync->plan.workspace_bytes)) {
+                    return OCELOT_INVALID_INPUT;
+                }
 
                 uint8_t* const dst_page = replica_sync->healed_arena + heal_cnt * pb;
                 memcpy(dst_page, raw_loc, pb);
@@ -2348,6 +2401,9 @@ ocelot_status_t ocelot_page_sync_apply(
                 const ocelot_status_t lst = replica_lookup_fn(replica_lookup_ctx, pno, &raw_loc);
                 if (lst != OCELOT_OK) return lst;
                 if (!raw_loc) return OCELOT_BAD_STATE;
+                if (ocelot::spans_overlap(raw_loc, pb, replica_sync->arena_base, replica_sync->plan.workspace_bytes)) {
+                    return OCELOT_INVALID_INPUT;
+                }
 
                 uint8_t* const dst_page = replica_sync->healed_arena + heal_cnt * pb;
                 memcpy(dst_page, raw_loc, pb);
@@ -2509,6 +2565,9 @@ ocelot_status_t ocelot_page_sync_apply(
             const ocelot_status_t lst = replica_lookup_fn(replica_lookup_ctx, pno, &raw_loc);
             if (lst != OCELOT_OK) return lst;
             if (!raw_loc) return OCELOT_BAD_STATE;
+            if (ocelot::spans_overlap(raw_loc, pb, replica_sync->arena_base, replica_sync->plan.workspace_bytes)) {
+                return OCELOT_INVALID_INPUT;
+            }
 
             uint8_t* const dst_page = replica_sync->healed_arena + heal_cnt * pb;
             memcpy(dst_page, raw_loc, pb);

@@ -135,10 +135,29 @@ static ocelot_status_t ocelot_go_page_apply(
 import "C"
 
 import (
+	"math/bits"
 	"runtime"
 	"sync"
 	"unsafe"
 )
+
+func checkedPageSpanBytes(count, stride, pb int) (uint64, bool) {
+	if count <= 0 {
+		return 0, true
+	}
+	if stride < pb || pb < 0 {
+		return 0, false
+	}
+	hi, lo := bits.Mul64(uint64(count-1), uint64(stride))
+	if hi != 0 {
+		return 0, false
+	}
+	sum, carry := bits.Add64(lo, uint64(pb), 0)
+	if carry != 0 {
+		return 0, false
+	}
+	return sum, true
+}
 
 const (
 	PageWireMagicSketch uint32 = C.OCELOT_PAGE_WIRE_MAGIC_SKETCH
@@ -516,15 +535,23 @@ func (p *PageSync) IngestContiguousPages(pageNos []uint32, pages []byte, pageStr
 	if p.closed || p.handle == nil {
 		return StatusError{Code: StatusBadState}
 	}
+	if pageStride < 0 {
+		return StatusError{Code: StatusInvalidSize}
+	}
 	if len(pageNos) == 0 {
-		return nil
+		if p.boundScratch != nil {
+			p.boundScratch.execMu.Lock()
+			defer p.boundScratch.execMu.Unlock()
+		}
+		return checkStatus(C.ocelot_page_sync_ingest_pages(p.handle, nil, nil, 0, nil, nil, 0))
 	}
 	pb := int(p.plan.ResolvedPageBytes)
 	stride := pageStride
 	if stride == 0 {
 		stride = pb
 	}
-	if stride < pb || len(pages) < (len(pageNos)-1)*stride+pb {
+	needSpan, ok := checkedPageSpanBytes(len(pageNos), stride, pb)
+	if !ok || uint64(len(pages)) < needSpan {
 		return StatusError{Code: StatusInvalidSize}
 	}
 	if p.boundScratch != nil {
@@ -554,16 +581,36 @@ func (p *PageSync) EmitSketch(cellStart, cellCount uint32) ([]byte, error) {
 	if p.closed || p.handle == nil {
 		return nil, StatusError{Code: StatusBadState}
 	}
-	hdr := 20
-	if cellStart == 0 {
-		hdr = 48
-	}
-	capBytes := hdr + int(cellCount)*p.plan.SketchCellBytes
-	out := make([]byte, capBytes)
 	if p.boundScratch != nil {
 		p.boundScratch.execMu.Lock()
 		defer p.boundScratch.execMu.Unlock()
 	}
+	if cellCount == 0 || uint64(cellStart)+uint64(cellCount) > uint64(p.plan.ResolvedMaxCells) {
+		var dummy [1]byte
+		rc := C.ocelot_page_sync_emit_sketch(
+			p.handle,
+			C.uint32_t(cellStart),
+			C.uint32_t(cellCount),
+			unsafe.Pointer(&dummy[0]),
+			1,
+			&p.cs.out_size,
+		)
+		if err := checkStatus(rc); err != nil {
+			return nil, err
+		}
+		return nil, StatusError{Code: StatusInvalidSize}
+	}
+	hdr := uint64(20)
+	if cellStart == 0 {
+		hdr = 48
+	}
+	hi, lo := bits.Mul64(uint64(cellCount), uint64(p.plan.SketchCellBytes))
+	sum, carry := bits.Add64(lo, hdr, 0)
+	if hi != 0 || carry != 0 || sum > uint64(^uint(0)>>1) {
+		return nil, StatusError{Code: StatusInvalidSize}
+	}
+	capBytes := int(sum)
+	out := make([]byte, capBytes)
 	rc := C.ocelot_page_sync_emit_sketch(
 		p.handle,
 		C.uint32_t(cellStart),
@@ -589,12 +636,19 @@ func (p *PageSync) BuildPatch(sketchFrames [][]byte, primaryPageNos []uint32, pr
 		return nil, StatusError{Code: StatusBadState}
 	}
 	pb := int(p.plan.ResolvedPageBytes)
-	if len(primaryPageNos) > 0 && len(primaryPages) < (len(primaryPageNos)-1)*pb+pb {
-		return nil, StatusError{Code: StatusInvalidSize}
+	if len(primaryPageNos) > 0 {
+		needSpan, ok := checkedPageSpanBytes(len(primaryPageNos), pb, pb)
+		if !ok || uint64(len(primaryPages)) < needSpan {
+			return nil, StatusError{Code: StatusInvalidSize}
+		}
 	}
+	maxInt := int(^uint(0) >> 1)
 	totalSketch := 0
 	cLens := make([]C.size_t, len(sketchFrames))
 	for i, f := range sketchFrames {
+		if len(f) > maxInt-totalSketch {
+			return nil, StatusError{Code: StatusInvalidSize}
+		}
 		totalSketch += len(f)
 		cLens[i] = C.size_t(len(f))
 	}
@@ -618,6 +672,10 @@ func (p *PageSync) BuildPatch(sketchFrames [][]byte, primaryPageNos []uint32, pr
 	if len(primaryPageNos) > 0 {
 		pnoPtr = (*C.uint32_t)(unsafe.Pointer(&primaryPageNos[0]))
 		pgPtr = (*C.uint8_t)(unsafe.Pointer(&primaryPages[0]))
+	}
+	if p.boundScratch != nil {
+		p.boundScratch.execMu.Lock()
+		defer p.boundScratch.execMu.Unlock()
 	}
 	rc := C.ocelot_go_page_build_patch(
 		p.handle,
@@ -653,8 +711,11 @@ func (p *PageSync) Apply(wireData []byte, replicaPageNos []uint32, replicaPages 
 		return PageResult{}, StatusError{Code: StatusBadState}
 	}
 	pb := int(p.plan.ResolvedPageBytes)
-	if len(replicaPageNos) > 0 && len(replicaPages) < (len(replicaPageNos)-1)*pb+pb {
-		return PageResult{}, StatusError{Code: StatusInvalidSize}
+	if len(replicaPageNos) > 0 {
+		needSpan, ok := checkedPageSpanBytes(len(replicaPageNos), pb, pb)
+		if !ok || uint64(len(replicaPages)) < needSpan {
+			return PageResult{}, StatusError{Code: StatusInvalidSize}
+		}
 	}
 	var wPtr unsafe.Pointer
 	if len(wireData) > 0 {
@@ -667,6 +728,10 @@ func (p *PageSync) Apply(wireData []byte, replicaPageNos []uint32, replicaPages 
 	if len(replicaPageNos) > 0 {
 		pnoPtr = (*C.uint32_t)(unsafe.Pointer(&replicaPageNos[0]))
 		pgPtr = (*C.uint8_t)(unsafe.Pointer(&replicaPages[0]))
+	}
+	if p.boundScratch != nil {
+		p.boundScratch.execMu.Lock()
+		defer p.boundScratch.execMu.Unlock()
 	}
 	rc := C.ocelot_go_page_apply(
 		p.handle,

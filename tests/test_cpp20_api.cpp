@@ -625,9 +625,102 @@ static void test_cpp20_kv_and_page_api() {
     }
 }
 
+static void test_cpp20_round6_adversarial_regressions() {
+    /* 1. Safe OOB bounds-checking on noexcept C++20 view helpers (`KeysView`, `KvDiffView`, `PageResultView`) */
+    const uint8_t buf16[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    ocelot::KeysView kv{std::span<const uint8_t>(buf16, 16u), 2u, 8u};
+    CHECK(kv.key(0u).size() == 8u);
+    CHECK(kv.key(1u).size() == 8u);
+    CHECK(kv.key(2u).empty());
+    CHECK(kv.key(SIZE_MAX).empty());
+    ocelot::KeysView kv_zero{std::span<const uint8_t>(buf16, 16u), 2u, 0u};
+    CHECK(kv_zero.key(0u).empty());
+
+    ocelot::KvDiffView dv{
+        {}, std::span<const uint8_t>(buf16, 16u), 8u, std::span<const uint8_t>(buf16, 16u)
+    };
+    ocelot_kv_diff_entry_t bad_e{};
+    bad_e.op = OCELOT_KV_OP_INSERT;
+    bad_e.key_offset = 12u;
+    bad_e.value_offset = 10u;
+    bad_e.value_bytes = 8u;
+    CHECK(dv.key_of(bad_e).empty());
+    CHECK(dv.inline_value_of(bad_e).empty());
+    bad_e.key_offset = UINT32_MAX;
+    bad_e.value_offset = UINT32_MAX;
+    CHECK(dv.key_of(bad_e).empty());
+    CHECK(dv.inline_value_of(bad_e).empty());
+
+    ocelot::PageResultView pv{};
+    pv.healed_pages = std::span<const uint8_t>(buf16, 16u);
+    pv.page_bytes = 4096u;
+    ocelot_page_action_t bad_a{};
+    bad_a.op = OCELOT_PAGE_OP_HEALED;
+    bad_a.healed_offset = 0u;
+    CHECK(pv.healed_page_of(bad_a).empty());
+
+    /* 2. Empty `std::span` consistency on `PageSync::build_patch` (default empty vs sliced empty -> `OCELOT_INVALID_SIZE`) */
+    ocelot_page_config_t pcfg{};
+    pcfg.page_bytes = 4096u;
+    pcfg.mode = OCELOT_PAGE_MODE_PATCH_1RTT;
+    pcfg.subpage_correct_t = 1u;
+    pcfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
+    pcfg.max_pages = 4u;
+    pcfg.max_dirty_pages = 4u;
+    pcfg.session_id[0] = 0xC6u;
+    auto ps = ocelot::PageSync::create(pcfg);
+    CHECK(ps.ok());
+    uint8_t patch_out[128] = {};
+    uint32_t dummy_pno = 1u;
+    uint8_t dummy_pg[4096] = {};
+    Cpp20PageStore st{dummy_pg, &dummy_pno, 1u, 4096u};
+    auto r_def = ps.value.build_patch(std::span<const uint8_t>{}, &cpp20_page_lookup, &st, patch_out);
+    auto r_slc = ps.value.build_patch(std::span<const uint8_t>(buf16, 16u).subspan(0u, 0u), &cpp20_page_lookup, &st, patch_out);
+    CHECK(r_def.status == OCELOT_INVALID_SIZE && r_slc.status == OCELOT_INVALID_SIZE);
+
+    /* 3. `ocelot_stream_encoder_reset` & `ocelot_stream_decoder_reset` reject `exporter_32` / `remote_commitment_32` aliasing arena */
+    ocelot_stream_config_t scfg{};
+    scfg.key_bytes = 8u;
+    scfg.flags = 0u;
+    scfg.max_diff = 8u;
+    scfg.max_cells = 32u;
+    scfg.session_id[0] = 0xD6u;
+    ocelot_stream_plan_t splan{};
+    CHECK(ocelot_stream_plan(&scfg, 1u, &splan) == OCELOT_OK);
+
+    void* e_raw = std::malloc(splan.encoder_workspace_bytes + 128u);
+    void* d_raw = std::malloc(splan.decoder_workspace_bytes + 128u);
+    CHECK(e_raw != nullptr && d_raw != nullptr);
+    auto* e_ws = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(e_raw) + 63u) & ~uintptr_t(63u));
+    auto* d_ws = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(d_raw) + 63u) & ~uintptr_t(63u));
+
+    ocelot_stream_encoder_t* senc = nullptr;
+    ocelot_stream_decoder_t* sdec = nullptr;
+    CHECK(ocelot_stream_encoder_init(&scfg, e_ws, splan.encoder_workspace_bytes, nullptr, &senc) == OCELOT_OK);
+    CHECK(ocelot_stream_decoder_init(&scfg, d_ws, splan.decoder_workspace_bytes, nullptr, &sdec) == OCELOT_OK);
+
+    ocelot_stream_config_t bad_ecfg = scfg;
+    bad_ecfg.exporter_32 = e_ws + 64u;
+    CHECK(ocelot_stream_encoder_reset(senc, &bad_ecfg, nullptr, 0u) == OCELOT_INVALID_INPUT);
+    bad_ecfg = scfg;
+    bad_ecfg.remote_commitment_32 = e_ws + 64u;
+    CHECK(ocelot_stream_encoder_reset(senc, &bad_ecfg, nullptr, 0u) == OCELOT_INVALID_INPUT);
+
+    ocelot_stream_config_t bad_dcfg = scfg;
+    bad_dcfg.exporter_32 = d_ws + 64u;
+    CHECK(ocelot_stream_decoder_reset(sdec, &bad_dcfg, nullptr, 0u) == OCELOT_INVALID_INPUT);
+    bad_dcfg = scfg;
+    bad_dcfg.remote_commitment_32 = d_ws + 64u;
+    CHECK(ocelot_stream_decoder_reset(sdec, &bad_dcfg, nullptr, 0u) == OCELOT_INVALID_INPUT);
+
+    std::free(e_raw);
+    std::free(d_raw);
+}
+
 int main() {
     test_cpp20_wrapper_api();
     test_cpp20_kv_and_page_api();
+    test_cpp20_round6_adversarial_regressions();
     std::puts("PASS: test_cpp20_api (zero-exception C++20 ocelot.hpp RAII, move semantics, ThreadPool concurrency/reentrancy & set_sorted_local)");
     return 0;
 }

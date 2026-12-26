@@ -37,8 +37,18 @@
     } \
 } while (0)
 
-static std::atomic<bool> g_kv_trap_alloc{false};
-static std::atomic<uint64_t> g_kv_alloc_violations{0};
+[[maybe_unused]] static std::atomic<bool> g_kv_trap_alloc{false};
+[[maybe_unused]] static std::atomic<uint64_t> g_kv_alloc_violations{0};
+
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#  if defined(__has_feature)
+#    if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer)
+#      define OCELOT_TEST_ALLOW_NEW_INTERPOSE 1
+#    endif
+#  else
+#    define OCELOT_TEST_ALLOW_NEW_INTERPOSE 1
+#  endif
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #  define OCELOT_TEST_NOINLINE __attribute__((noinline))
@@ -46,6 +56,7 @@ static std::atomic<uint64_t> g_kv_alloc_violations{0};
 #  define OCELOT_TEST_NOINLINE
 #endif
 
+#if defined(OCELOT_TEST_ALLOW_NEW_INTERPOSE)
 OCELOT_TEST_NOINLINE void* operator new(std::size_t sz) {
     if (g_kv_trap_alloc.load(std::memory_order_acquire)) {
         g_kv_alloc_violations.fetch_add(1u, std::memory_order_relaxed);
@@ -56,6 +67,7 @@ OCELOT_TEST_NOINLINE void* operator new(std::size_t sz) {
 }
 OCELOT_TEST_NOINLINE void operator delete(void* p) noexcept { std::free(p); }
 OCELOT_TEST_NOINLINE void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 namespace {
 
@@ -2180,6 +2192,122 @@ static void test_suite13_round5_public_session_commitment_and_multiset_overflow(
     std::puts("  [PASS] Suite 13: Round-5 PUBLIC_SESSION fail-closed, ocelot_kv_encoder_commitment & MULTISET int32 overflow");
 }
 
+static void test_suite14_round6_adversarial_regressions() {
+    ocelot_kv_config_t cfg{};
+    cfg.key_bytes        = 8u;
+    cfg.mode             = OCELOT_KV_MODE_MAP;
+    cfg.value_kind       = OCELOT_KV_VALUE_VARLEN;
+    cfg.value_slot_bytes = 32u;
+    cfg.flags            = OCELOT_KV_FLAG_PUBLIC_SESSION;
+    cfg.max_records      = 16u;
+    cfg.max_diff         = 8u;
+    cfg.session_id[0]    = 0xB6u;
+
+    /* (a) `ocelot_kv_plan`, `ocelot_kv_frame_bytes`, `ocelot_kv_wire_header_decode` overlap checks */
+    {
+        ocelot_kv_plan_t plan_alias{};
+        ocelot_kv_config_t c1 = cfg;
+        c1.exporter_32 = reinterpret_cast<const uint8_t*>(&plan_alias);
+        CHECK(ocelot_kv_plan(&c1, 1u, &plan_alias) == OCELOT_INVALID_INPUT);
+        ocelot_kv_config_t c2 = cfg;
+        c2.remote_commitment_32 = reinterpret_cast<const uint8_t*>(&plan_alias);
+        CHECK(ocelot_kv_plan(&c2, 1u, &plan_alias) == OCELOT_INVALID_INPUT);
+
+        ocelot_kv_plan_t p{};
+        CHECK(ocelot_kv_plan(&cfg, 1u, &p) == OCELOT_OK);
+        CHECK(ocelot_kv_frame_bytes(&p, 0u, 0u, 8u, reinterpret_cast<size_t*>(&p)) == OCELOT_INVALID_INPUT);
+
+        alignas(8) uint8_t hdr_buf[128] = {};
+        auto* wh_alias = reinterpret_cast<ocelot_kv_wire_header_t*>(hdr_buf);
+        size_t hb = 0u;
+        CHECK(ocelot_kv_wire_header_decode(hdr_buf, 64u, wh_alias, &hb) == OCELOT_INVALID_INPUT);
+        ocelot_kv_wire_header_t wh_ok{};
+        CHECK(ocelot_kv_wire_header_decode(&hb, sizeof(hb), &wh_ok, &hb) == OCELOT_INVALID_INPUT);
+    }
+
+    /* (b) `kv_validate_batch_spans`: count/stride/offset overflow + arena/MT-scratch aliasing + upsert/reset/frame/diff_view aliasing */
+    ocelot_kv_plan_t p4{};
+    CHECK(ocelot_kv_plan(&cfg, 4u, &p4) == OCELOT_OK);
+    AlignedBuf ews(p4.encoder_arena_bytes), dws(p4.decoder_arena_bytes);
+    AlignedBuf esc(3u * p4.mt_worker_scratch_bytes), dsc(3u * p4.mt_worker_scratch_bytes);
+    std::atomic<uint32_t> pool_calls{0u};
+    ocelot_exec_t eex{4u, sync_4t_pool, &pool_calls, esc.ptr, esc.len};
+    ocelot_exec_t dex{4u, sync_4t_pool, &pool_calls, dsc.ptr, dsc.len};
+
+    ocelot_kv_encoder_t* enc = nullptr;
+    ocelot_kv_decoder_t* dec = nullptr;
+    CHECK(ocelot_kv_encoder_init(&cfg, ews.ptr, ews.len, &eex, &enc) == OCELOT_OK);
+    CHECK(ocelot_kv_decoder_init(&cfg, dws.ptr, dws.len, &dex, &dec) == OCELOT_OK);
+
+    uint8_t keys2[16] = {1u,0,0,0,0,0,0,0, 2u,0,0,0,0,0,0,0};
+    uint8_t vals2[64] = {0xAAu};
+    uint32_t lens2[2] = {16u, 16u};
+
+    /* Overflow on count * kb and i * value_stride + vlen */
+    ocelot_kv_batch_t b_cnt{};
+    b_cnt.keys = keys2;
+    b_cnt.values = vals2;
+    b_cnt.value_lengths = lens2;
+    b_cnt.count = (SIZE_MAX / 8u) + 1u;
+    CHECK(ocelot_kv_encoder_ingest_batch(enc, &b_cnt) == OCELOT_INVALID_SIZE);
+    CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &b_cnt) == OCELOT_INVALID_SIZE);
+
+    ocelot_kv_batch_t b_stride{};
+    b_stride.keys = keys2;
+    b_stride.values = vals2;
+    b_stride.value_lengths = lens2;
+    b_stride.count = 2u;
+    b_stride.value_stride = SIZE_MAX - 4u;
+    CHECK(ocelot_kv_encoder_ingest_batch(enc, &b_stride) == OCELOT_INVALID_SIZE);
+    CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &b_stride) == OCELOT_INVALID_SIZE);
+
+    /* Arena and MT-scratch aliasing across batch fields */
+    ocelot_kv_batch_t b_ok{};
+    b_ok.keys = keys2;
+    b_ok.values = vals2;
+    b_ok.value_lengths = lens2;
+    b_ok.count = 2u;
+    b_ok.value_stride = 16u;
+
+    ocelot_kv_batch_t b_k_arena = b_ok; b_k_arena.keys = ews.ptr + 64u;
+    CHECK(ocelot_kv_encoder_ingest_batch(enc, &b_k_arena) == OCELOT_INVALID_INPUT);
+    ocelot_kv_batch_t b_k_mt = b_ok; b_k_mt.keys = esc.ptr;
+    CHECK(ocelot_kv_encoder_ingest_batch(enc, &b_k_mt) == OCELOT_INVALID_INPUT);
+    ocelot_kv_batch_t b_v_arena = b_ok; b_v_arena.values = ews.ptr + 64u;
+    CHECK(ocelot_kv_encoder_ingest_batch(enc, &b_v_arena) == OCELOT_INVALID_INPUT);
+    ocelot_kv_batch_t b_v_mt = b_ok; b_v_mt.values = esc.ptr;
+    CHECK(ocelot_kv_encoder_ingest_batch(enc, &b_v_mt) == OCELOT_INVALID_INPUT);
+    ocelot_kv_batch_t b_l_arena = b_ok; b_l_arena.value_lengths = reinterpret_cast<const uint32_t*>(ews.ptr + 64u);
+    CHECK(ocelot_kv_encoder_ingest_batch(enc, &b_l_arena) == OCELOT_INVALID_INPUT);
+
+    ocelot_kv_batch_t d_v_mt = b_ok; d_v_mt.values = dsc.ptr;
+    CHECK(ocelot_kv_decoder_ingest_local_batch(dec, &d_v_mt) == OCELOT_INVALID_INPUT);
+
+    /* Upsert, reset exporter/commitment, ingest_frame, and diff_view arena overlap */
+    CHECK(ocelot_kv_encoder_upsert(enc, ews.ptr + 64u, vals2, 16u, 1) == OCELOT_INVALID_INPUT);
+    CHECK(ocelot_kv_encoder_upsert(enc, keys2, ews.ptr + 64u, 16u, 1) == OCELOT_INVALID_INPUT);
+
+    ocelot_kv_config_t r_exp = cfg; r_exp.exporter_32 = ews.ptr + 64u;
+    CHECK(ocelot_kv_encoder_reset(enc, &r_exp, nullptr, 0u) == OCELOT_INVALID_INPUT);
+    ocelot_kv_config_t r_com = cfg; r_com.remote_commitment_32 = dws.ptr + 64u;
+    CHECK(ocelot_kv_decoder_reset(dec, &r_com, nullptr, 0u) == OCELOT_INVALID_INPUT);
+
+    CHECK(ocelot_kv_decoder_ingest_frame(dec, dws.ptr + 64u, 64u) == OCELOT_INVALID_INPUT);
+    CHECK(ocelot_kv_decoder_diff_view(dec, reinterpret_cast<ocelot_kv_diff_view_t*>(dws.ptr + 64u)) == OCELOT_INVALID_INPUT);
+
+    /* Verify encoder & decoder remain completely uncorrupted and reconcile cleanly after all rejected hostile calls */
+    CHECK(ocelot_kv_encoder_ingest_batch(enc, &b_ok) == OCELOT_OK);
+    size_t fb = 0u, fw = 0u;
+    CHECK(ocelot_kv_frame_bytes(&p4, 0u, 0u, p4.resolved_max_cells, &fb) == OCELOT_OK);
+    std::vector<uint8_t> frame(fb);
+    CHECK(ocelot_kv_encoder_emit_cells(enc, 0u, p4.resolved_max_cells, frame.data(), frame.size(), &fw) == OCELOT_OK);
+    CHECK(ocelot_kv_decoder_ingest_frame(dec, frame.data(), fw) == OCELOT_OK);
+    ocelot_progress_t prog{};
+    CHECK(ocelot_kv_decoder_poll(dec, 0xFFFFFFFFu, &prog) == OCELOT_OK && prog.kind == OCELOT_PROGRESS_VERIFIED);
+
+    std::puts("  [PASS] Suite 14: Round-6 KV integer-overflow & arena/MT-scratch aliasing regressions");
+}
+
 } // namespace
 
 int main() {
@@ -2197,6 +2325,7 @@ int main() {
     test_suite11_round3_bug_regressions();
     test_suite12_invertible_poly_value_weight_r4();
     test_suite13_round5_public_session_commitment_and_multiset_overflow();
-    std::puts("PASS: test_kv_sync (13/13 suites passed)");
+    test_suite14_round6_adversarial_regressions();
+    std::puts("PASS: test_kv_sync (14/14 suites passed)");
     return 0;
 }

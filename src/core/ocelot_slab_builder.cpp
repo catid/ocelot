@@ -928,7 +928,9 @@ ocelot_status_t ocelot_stream_encoder_reset(
     if (!encoder || keep_keys > 1u) return OCELOT_INVALID_INPUT;
     if (keep_keys != 0u && encoder->cfg.max_keys == 0u) return OCELOT_INVALID_INPUT;
     if (config && config != &encoder->pub_cfg &&
-        ocelot::spans_overlap(config, sizeof(*config), encoder, encoder->init_arena_bytes)) {
+        (ocelot::spans_overlap(config, sizeof(*config), encoder, encoder->init_arena_bytes) ||
+         (config->exporter_32 && ocelot::spans_overlap(config->exporter_32, 32u, encoder, encoder->init_arena_bytes)) ||
+         (config->remote_commitment_32 && ocelot::spans_overlap(config->remote_commitment_32, 32u, encoder, encoder->init_arena_bytes)))) {
         return OCELOT_INVALID_INPUT;
     }
     if (exec && ocelot::spans_overlap(exec, sizeof(*exec), encoder, encoder->init_arena_bytes)) {

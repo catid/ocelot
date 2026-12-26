@@ -1698,6 +1698,84 @@ async function main() {
     console.log('  [PASS H9] test_wasm_round5_commitments_auto_max_cells_merge_headers_public_session_digest_only_and_overflow');
   }
 
+  // Suite H10: Round-6 WASM staging/outSlot UAF, scratch-overlapping wire header views, emitSketchView 618 GB guard & *FromWasm bounds
+  {
+    const r6Sid = makeFixedBytes(16, 0x6C01n);
+    const pcfg = {
+      pageBytes: 4096,
+      mode: OcelotPageMode.PATCH_1RTT,
+      subpageCorrectT: 1,
+      flags: OcelotPageFlag.PUBLIC_SESSION,
+      maxPages: 16,
+      maxDirtyPages: 4,
+      sessionId: r6Sid,
+    };
+    const ps = simd.createPageSync(pcfg);
+
+    // (a) emitSketchView(0, 0xFFFFFFFF) / (0, 0) must throw INVALID_SIZE instead of RangeError
+    assert.throws(() => ps.emitSketchView(0, 0xFFFFFFFF), (e) => e && e.status === OcelotStatus.INVALID_SIZE);
+    assert.throws(() => ps.emitSketchView(0, 0), (e) => e && e.status === OcelotStatus.INVALID_SIZE);
+
+    // (b) Passing emitSketchView() (`outSlot` view!) directly into `buildPatchView()` on the SAME PageSync handle must not UAF!
+    const pnos = new Uint32Array([1, 2]);
+    const pgsA = makeFixedBytes(8192, 0x1111n);
+    const pgsB = new Uint8Array(pgsA);
+    pgsA[0] ^= 0xFF;
+    ps.ingestPages({ pageNos: pnos, pages: pgsB });
+    const liveSketchView = ps.emitSketchView(0, ps.plan.resolvedMaxCells);
+    ps.reset(null, false);
+    ps.ingestPages({ pageNos: pnos, pages: pgsA });
+    const patch = ps.buildPatch(liveSketchView, { pageNos: pnos, pages: pgsA });
+    const psRep = simd.createPageSync(pcfg);
+    psRep.ingestPages({ pageNos: pnos, pages: pgsB });
+    const res = psRep.apply(patch, { pageNos: pnos, pages: pgsB });
+    assert.strictEqual(res.healedCount, 1);
+    assert.deepStrictEqual(res.actions[0].healedPage, pgsA.subarray(0, 4096));
+    ps.destroy();
+    psRep.destroy();
+
+    // (c) decode*WireHeader with WASM linear-memory views overlapping internal scratch must not self-zero!
+    const stEnc = simd.createStreamEncoder({ keyBytes: 8, maxDiff: 8, sessionId: r6Sid });
+    const stFrame = stEnc.emitCells(0, 16);
+    stEnc.destroy();
+    // Place valid frame inside a WASM buffer and also scan low WASM memory views safely
+    const wbuf = simd.allocBuffer(256, 64);
+    wbuf.view.set(stFrame.subarray(0, Math.min(256, stFrame.byteLength)));
+    const wh = simd.decodeStreamWireHeader(wbuf.view.subarray(0, stFrame.byteLength));
+    assert.strictEqual(wh.cellCount, 16);
+    wbuf.free();
+
+    // (d) All 8 *FromWasm methods must reject null/OOB/32-bit-wrapping pointers with OcelotStatus instead of WebAssembly.RuntimeError trap!
+    const se = simd.createStreamEncoder({ keyBytes: 8, maxDiff: 8, sessionId: r6Sid });
+    const sd = simd.createStreamDecoder({ keyBytes: 8, maxDiff: 8, sessionId: r6Sid });
+    const ye = simd.createSyncEncoder({
+      keyBytes: 8, headMoments: 12, mtuBytes: 1408, maxKeys: 64, maxDiff: 8,
+      flags: OcelotSyncFlag.PUBLIC_SESSION, sessionId: r6Sid,
+    });
+    const yd = simd.createSyncDecoder({
+      keyBytes: 8, headMoments: 12, mtuBytes: 1408, maxKeys: 64, maxDiff: 8,
+      flags: OcelotSyncFlag.PUBLIC_SESSION, sessionId: r6Sid,
+      orientation: OcelotOrientation.MEMBER_INDEX, storage: OcelotStorage.SORTED_VIEW,
+    });
+    const kd = simd.createKvDecoder({
+      keyBytes: 8, mode: OcelotKvMode.MAP, valueKind: OcelotKvValueKind.FIXED, valueSlotBytes: 16,
+      flags: OcelotKvFlag.PUBLIC_SESSION, maxRecords: 16, maxDiff: 8, sessionId: r6Sid,
+    });
+
+    const oobPtr = simd.memory.buffer.byteLength - 4;
+    assert.throws(() => se.ingestFromWasm(oobPtr, 2), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => se.ingestFromWasm(64, 0x20000000), (e) => e && e.status === OcelotStatus.INVALID_SIZE);
+    assert.throws(() => sd.ingestLocalFromWasm(oobPtr, 2), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => sd.ingestFrameFromWasm(oobPtr, 16), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => ye.ingestFromWasm(oobPtr, 2), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => yd.ingestLocalFromWasm(oobPtr, 2), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => yd.setSortedLocalFromWasm(oobPtr, 2), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => yd.ingestFrameFromWasm(oobPtr, 16), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+    assert.throws(() => kd.ingestFrameFromWasm(oobPtr, 16), (e) => e && e.status === OcelotStatus.INVALID_INPUT);
+
+    se.destroy(); sd.destroy(); ye.destroy(); yd.destroy(); kd.destroy();
+    console.log('  [PASS H10] test_wasm_round6_staging_outslot_uaf_emit_sketch_oom_and_from_wasm_bounds');
+  }
 
   console.log(`All ${passedSuites}/17 differential & hostile contract suites PASSED!`);
 

@@ -1104,3 +1104,61 @@ fn test_round5_rust_commitments_public_session_digest_only_and_overflow() {
     assert_eq!(pres.healed_count, 1);
     assert_eq!(pres.actions[0].healed_page.as_deref(), Some(&pgs_a[..4096]));
 }
+
+#[test]
+fn test_round6_adversarial_regressions() {
+    use purrfec_ocelot::*;
+    let sid = [0x66u8; 16];
+    let exp = [0x77u8; 32];
+
+    // 1. PageSync::emit_sketch(0, u32::MAX) must return INVALID_SIZE without 618 GB OOM abort
+    let pcfg = PageConfig::new(4096, PageMode::Patch1Rtt, 1, 16, 4, sid, exp);
+    let mut ps = PageSync::new(&pcfg).unwrap();
+    assert_eq!(
+        ps.emit_sketch(0, u32::MAX).unwrap_err().code(),
+        purrfec_ocelot_sys::OCELOT_INVALID_SIZE
+    );
+    assert_eq!(
+        ps.emit_sketch(u32::MAX, 1).unwrap_err().code(),
+        purrfec_ocelot_sys::OCELOT_INVALID_SIZE
+    );
+    assert_eq!(
+        ps.emit_sketch(0, 0).unwrap_err().code(),
+        purrfec_ocelot_sys::OCELOT_INVALID_SIZE
+    );
+
+    // 2. KvBatch empty slices (`Some(&[])`) must never pass dangling FFI pointers
+    let kcfg = KvConfig::new(8, KvMode::Map, KvValueKind::Varlen, 16, 16, 8, sid, exp);
+    let mut ke = KvEncoder::new(&kcfg).unwrap();
+    let mut kd = KvDecoder::new(&kcfg).unwrap();
+    let empty_batch = KvBatch {
+        keys: &[],
+        values: Some(&[]),
+        value_offsets: Some(&[]),
+        value_lengths: Some(&[]),
+        multiplicities: Some(&[]),
+        count: 0,
+        value_stride: 0,
+    };
+    ke.ingest_batch(&empty_batch).unwrap();
+    kd.ingest_local_batch(&empty_batch).unwrap();
+
+    let k1 = [1u8, 0, 0, 0, 0, 0, 0, 0];
+    let zero_val_batch = KvBatch {
+        keys: &k1,
+        values: Some(&[]),
+        value_offsets: None,
+        value_lengths: Some(&[0]),
+        multiplicities: None,
+        count: 1,
+        value_stride: 0,
+    };
+    ke.ingest_batch(&zero_val_batch).unwrap();
+    let frame = ke.emit_cells(0, ke.plan().resolved_max_cells()).unwrap();
+    kd.ingest_frame(&frame).unwrap();
+    let prog = kd.poll(u32::MAX).unwrap();
+    assert!(prog.is_verified());
+    let entries = kd.entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].value_bytes, 0);
+}

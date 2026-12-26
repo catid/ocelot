@@ -2911,10 +2911,34 @@ impl<'a> KvBatch<'a> {
             } else {
                 self.keys.as_ptr().cast::<c_void>()
             },
-            values: self.values.map_or(core::ptr::null(), |v| v.as_ptr().cast::<c_void>()),
-            value_offsets: self.value_offsets.map_or(core::ptr::null(), |o| o.as_ptr()),
-            value_lengths: self.value_lengths.map_or(core::ptr::null(), |l| l.as_ptr()),
-            multiplicities: self.multiplicities.map_or(core::ptr::null(), |m| m.as_ptr()),
+            values: self.values.map_or(core::ptr::null(), |v| {
+                if v.is_empty() {
+                    EMPTY_FRAME_SENTINEL.as_ptr().cast::<c_void>()
+                } else {
+                    v.as_ptr().cast::<c_void>()
+                }
+            }),
+            value_offsets: self.value_offsets.map_or(core::ptr::null(), |o| {
+                if self.count == 0 || o.is_empty() {
+                    core::ptr::null()
+                } else {
+                    o.as_ptr()
+                }
+            }),
+            value_lengths: self.value_lengths.map_or(core::ptr::null(), |l| {
+                if self.count == 0 || l.is_empty() {
+                    core::ptr::null()
+                } else {
+                    l.as_ptr()
+                }
+            }),
+            multiplicities: self.multiplicities.map_or(core::ptr::null(), |m| {
+                if self.count == 0 || m.is_empty() {
+                    core::ptr::null()
+                } else {
+                    m.as_ptr()
+                }
+            }),
             count: self.count,
             value_stride: self.value_stride,
         })
@@ -3603,9 +3627,30 @@ impl PageSync {
 
     /// Emits `cell_count` coded page-sketch cells starting at `cell_start`.
     pub fn emit_sketch(&mut self, cell_start: u32, cell_count: u32) -> Result<Vec<u8>> {
+        if cell_count == 0
+            || u64::from(cell_start) + u64::from(cell_count)
+                > u64::from(self.plan.resolved_max_cells())
+        {
+            let mut dummy = [0u8; 1];
+            let mut written = 0usize;
+            check(unsafe {
+                sys::ocelot_page_sync_emit_sketch(
+                    self.handle.as_ptr(),
+                    cell_start,
+                    cell_count,
+                    dummy.as_mut_ptr().cast::<c_void>(),
+                    dummy.len(),
+                    &mut written,
+                )
+            })?;
+            return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
+        }
         let hdr = if cell_start == 0 { 48usize } else { 20usize };
+        let payload = (cell_count as usize)
+            .checked_mul(self.plan.sketch_cell_bytes())
+            .ok_or(Error::from_raw(sys::OCELOT_INVALID_SIZE))?;
         let cap = hdr
-            .checked_add((cell_count as usize).saturating_mul(self.plan.sketch_cell_bytes()))
+            .checked_add(payload)
             .ok_or(Error::from_raw(sys::OCELOT_INVALID_SIZE))?;
         let mut out = vec![0u8; cap];
         let mut written = 0usize;

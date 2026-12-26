@@ -2504,7 +2504,9 @@ ocelot_status_t ocelot_kv_plan(
     ocelot_kv_plan_t *plan_out)
 {
     if (!config || !plan_out) return OCELOT_INVALID_INPUT;
-    if (ocelot::spans_overlap(config, sizeof(*config), plan_out, sizeof(*plan_out))) {
+    if (ocelot::spans_overlap(config, sizeof(*config), plan_out, sizeof(*plan_out)) ||
+        (config->exporter_32 && ocelot::spans_overlap(config->exporter_32, 32u, plan_out, sizeof(*plan_out))) ||
+        (config->remote_commitment_32 && ocelot::spans_overlap(config->remote_commitment_32, 32u, plan_out, sizeof(*plan_out)))) {
         return OCELOT_INVALID_INPUT;
     }
     if (max_threads > ocelot::kKvMaxThreads) return OCELOT_INVALID_INPUT;
@@ -2565,6 +2567,9 @@ ocelot_status_t ocelot_kv_frame_bytes(
     size_t *bytes_out)
 {
     if (!plan || !bytes_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(plan, sizeof(*plan), bytes_out, sizeof(*bytes_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
     if (cell_count == 0u || static_cast<uint64_t>(cell_start) + static_cast<uint64_t>(cell_count) > static_cast<uint64_t>(OCELOT_MAX_CELL) + 1ULL) {
         return OCELOT_INVALID_SIZE;
     }
@@ -2593,6 +2598,11 @@ ocelot_status_t ocelot_kv_wire_header_decode(
     size_t *header_bytes_out)
 {
     if (!src || !header_out || !header_bytes_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(src, src_bytes, header_out, sizeof(*header_out)) ||
+        ocelot::spans_overlap(src, src_bytes, header_bytes_out, sizeof(*header_bytes_out)) ||
+        ocelot::spans_overlap(header_out, sizeof(*header_out), header_bytes_out, sizeof(*header_bytes_out))) {
+        return OCELOT_INVALID_INPUT;
+    }
     if (src_bytes < 4u) return OCELOT_INVALID_SIZE;
 
     const uint8_t* const p = static_cast<const uint8_t*>(src);
@@ -2795,6 +2805,8 @@ ocelot_status_t ocelot_kv_encoder_reset(
     }
 
     if ((config && ocelot::spans_overlap(encoder->arena_base, encoder->arena_capacity, config, sizeof(*config))) ||
+        (config && config->exporter_32 && ocelot::spans_overlap(encoder->arena_base, encoder->arena_capacity, config->exporter_32, 32u)) ||
+        (config && config->remote_commitment_32 && ocelot::spans_overlap(encoder->arena_base, encoder->arena_capacity, config->remote_commitment_32, 32u)) ||
         (exec && ocelot::spans_overlap(encoder->arena_base, encoder->arena_capacity, exec, sizeof(*exec)))) {
         return OCELOT_INVALID_INPUT;
     }
@@ -2936,6 +2948,117 @@ ocelot_status_t ocelot_kv_encoder_reset(
 
 namespace ocelot {
 namespace {
+
+static ocelot_status_t kv_validate_batch_spans(
+    const KvResolvedConfig& cfg,
+    const ocelot_kv_batch_t* batch_ptr,
+    const void* arena_base,
+    size_t arena_bytes,
+    const ocelot_exec_t& bound_exec) noexcept
+{
+    const void* const mt_base = (bound_exec.num_threads > 1u && bound_exec.thread_fn != nullptr)
+                                    ? bound_exec.scratch
+                                    : nullptr;
+    const size_t mt_bytes = mt_base ? bound_exec.scratch_bytes : 0u;
+    auto bad_overlap = [&](const void* p, size_t n) noexcept -> bool {
+        return spans_overlap(p, n, arena_base, arena_bytes) ||
+               (mt_base != nullptr && spans_overlap(p, n, mt_base, mt_bytes));
+    };
+
+    if (bad_overlap(batch_ptr, sizeof(*batch_ptr))) return OCELOT_INVALID_INPUT;
+    const ocelot_kv_batch_t& batch = *batch_ptr;
+    if (batch.count == 0u) return OCELOT_OK;
+    if (!batch.keys) return OCELOT_INVALID_INPUT;
+
+    const uint32_t kb = cfg.key_bytes;
+    const uint32_t vsb = cfg.value_slot_bytes;
+    const size_t vstride = (batch.value_stride != 0u) ? batch.value_stride : static_cast<size_t>(vsb);
+
+    size_t keys_bytes = 0u;
+    if (!ArenaSlicer::mul_checked(batch.count, static_cast<size_t>(kb), keys_bytes) ||
+        reinterpret_cast<uintptr_t>(batch.keys) > UINTPTR_MAX - keys_bytes) {
+        return OCELOT_INVALID_SIZE;
+    }
+    if (bad_overlap(batch.keys, keys_bytes)) return OCELOT_INVALID_INPUT;
+
+    if (cfg.mode == 0u) {
+        if (cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN)) {
+            if (!batch.value_lengths) return OCELOT_INVALID_INPUT;
+        } else {
+            if (batch.value_lengths != nullptr) return OCELOT_INVALID_INPUT;
+            if (vsb > 0u && !batch.values) return OCELOT_INVALID_INPUT;
+        }
+    } else {
+        if (batch.value_lengths != nullptr) return OCELOT_INVALID_INPUT;
+    }
+
+    size_t u32_bytes = 0u;
+    if (batch.value_offsets || batch.value_lengths || batch.multiplicities) {
+        if (!ArenaSlicer::mul_checked(batch.count, sizeof(uint32_t), u32_bytes)) {
+            return OCELOT_INVALID_SIZE;
+        }
+        if (batch.value_offsets) {
+            if (reinterpret_cast<uintptr_t>(batch.value_offsets) > UINTPTR_MAX - u32_bytes) return OCELOT_INVALID_SIZE;
+            if (bad_overlap(batch.value_offsets, u32_bytes)) return OCELOT_INVALID_INPUT;
+        }
+        if (batch.value_lengths) {
+            if (reinterpret_cast<uintptr_t>(batch.value_lengths) > UINTPTR_MAX - u32_bytes) return OCELOT_INVALID_SIZE;
+            if (bad_overlap(batch.value_lengths, u32_bytes)) return OCELOT_INVALID_INPUT;
+        }
+        if (batch.multiplicities) {
+            if (reinterpret_cast<uintptr_t>(batch.multiplicities) > UINTPTR_MAX - u32_bytes) return OCELOT_INVALID_SIZE;
+            if (bad_overlap(batch.multiplicities, u32_bytes)) return OCELOT_INVALID_INPUT;
+        }
+    }
+
+    const uint8_t* const vbase = static_cast<const uint8_t*>(batch.values);
+    const uintptr_t vbase_addr = reinterpret_cast<uintptr_t>(vbase);
+    size_t max_val_end = 0u;
+
+    for (size_t i = 0u; i < batch.count; ++i) {
+        const int32_t mu = batch.multiplicities ? batch.multiplicities[i] : 1;
+        if (cfg.mode == 0u) {
+            if (mu != 1) return OCELOT_INVALID_INPUT;
+            const uint32_t vlen = (cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN))
+                                      ? batch.value_lengths[i]
+                                      : vsb;
+            if (vlen > 0x7FFFFFFFu) return OCELOT_INVALID_SIZE;
+            if (cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN) && vlen > vsb && vsb < 16u) {
+                return OCELOT_INVALID_SIZE;
+            }
+            if (vlen > 0u) {
+                if (vbase == nullptr) return OCELOT_INVALID_INPUT;
+                size_t voff = 0u;
+                if (batch.value_offsets) {
+                    voff = static_cast<size_t>(batch.value_offsets[i]);
+                } else if (!ArenaSlicer::mul_checked(i, vstride, voff)) {
+                    return OCELOT_INVALID_SIZE;
+                }
+                if (static_cast<size_t>(vlen) > SIZE_MAX - voff) return OCELOT_INVALID_SIZE;
+                const size_t vend = voff + static_cast<size_t>(vlen);
+                if (vbase_addr > UINTPTR_MAX - vend) return OCELOT_INVALID_SIZE;
+                if (vend > max_val_end) max_val_end = vend;
+            }
+        } else {
+            if (mu == 0 || mu == INT32_MIN) return OCELOT_INVALID_INPUT;
+        }
+    }
+
+    if (max_val_end > 0u && bad_overlap(vbase, max_val_end)) {
+        /* Bounding box overlapped arena/scratch: verify each live record value slice exactly */
+        for (size_t i = 0u; i < batch.count; ++i) {
+            const uint32_t vlen = (cfg.value_kind == static_cast<uint32_t>(OCELOT_KV_VALUE_VARLEN))
+                                      ? batch.value_lengths[i]
+                                      : vsb;
+            if (vlen == 0u) continue;
+            const size_t voff = batch.value_offsets ? static_cast<size_t>(batch.value_offsets[i]) : (i * vstride);
+            if (bad_overlap(vbase + voff, static_cast<size_t>(vlen))) {
+                return OCELOT_INVALID_INPUT;
+            }
+        }
+    }
+    return OCELOT_OK;
+}
 
 /* Atomic pre-validation + reversible index staging for maintained (max_records > 0) & stateless batches */
 static ocelot_status_t kv_prevalidate_and_stage_batch(
@@ -3170,6 +3293,10 @@ ocelot_status_t ocelot_kv_encoder_upsert(
     int32_t multiplicity)
 {
     if (!encoder || !key) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(key, encoder->cfg.key_bytes, encoder->arena_base, encoder->plan.encoder_arena_bytes) ||
+        (value && value_bytes > 0u && ocelot::spans_overlap(value, value_bytes, encoder->arena_base, encoder->plan.encoder_arena_bytes))) {
+        return OCELOT_INVALID_INPUT;
+    }
     if (encoder->poisoned || encoder->cfg.max_records == 0u) return OCELOT_BAD_STATE;
     if (multiplicity == INT32_MIN) return OCELOT_INVALID_INPUT;
 
@@ -3312,6 +3439,9 @@ ocelot_status_t ocelot_kv_encoder_ingest_batch(
 {
     if (!encoder || !batch) return OCELOT_INVALID_INPUT;
     if (encoder->poisoned) return OCELOT_BAD_STATE;
+    const ocelot_status_t bst = ocelot::kv_validate_batch_spans(
+        encoder->cfg, batch, encoder->arena_base, encoder->plan.encoder_arena_bytes, encoder->bound_exec);
+    if (bst != OCELOT_OK) return bst;
     if (batch->count == 0u) return OCELOT_OK;
 
     bool staged_contig = false;
@@ -3698,6 +3828,8 @@ ocelot_status_t ocelot_kv_decoder_reset(
     if (keep_records != 0u && decoder->cfg.max_records == 0u) return OCELOT_INVALID_INPUT;
 
     if ((config && ocelot::spans_overlap(decoder->arena_base, decoder->arena_capacity, config, sizeof(*config))) ||
+        (config && config->exporter_32 && ocelot::spans_overlap(decoder->arena_base, decoder->arena_capacity, config->exporter_32, 32u)) ||
+        (config && config->remote_commitment_32 && ocelot::spans_overlap(decoder->arena_base, decoder->arena_capacity, config->remote_commitment_32, 32u)) ||
         (exec && ocelot::spans_overlap(decoder->arena_base, decoder->arena_capacity, exec, sizeof(*exec)))) {
         return OCELOT_INVALID_INPUT;
     }
@@ -3861,6 +3993,9 @@ ocelot_status_t ocelot_kv_decoder_ingest_local_batch(
     if (!decoder || !batch) return OCELOT_INVALID_INPUT;
     if (decoder->corrupt) return OCELOT_CORRUPT;
     if (decoder->frame_ingested || decoder->reconciled) return OCELOT_BAD_STATE;
+    const ocelot_status_t bst = ocelot::kv_validate_batch_spans(
+        decoder->cfg, batch, decoder->arena_base, decoder->plan.decoder_arena_bytes, decoder->bound_exec);
+    if (bst != OCELOT_OK) return bst;
     if (batch->count == 0u) return OCELOT_OK;
     if (decoder->cfg.mode == 0u && decoder->cfg.max_records == 0u &&
         (decoder->cfg.value_slot_bytes > 0u || decoder->cfg.wire_has_meta != 0u)) {
@@ -3991,6 +4126,9 @@ ocelot_status_t ocelot_kv_decoder_ingest_frame(
     size_t frame_bytes)
 {
     if (!decoder || !frame) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(frame, frame_bytes, decoder->arena_base, decoder->plan.decoder_arena_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
     if (decoder->corrupt) return OCELOT_CORRUPT;
     if (decoder->capacity_exceeded) return OCELOT_CAPACITY;
     if (decoder->reconciled) return OCELOT_OK;
@@ -4300,6 +4438,9 @@ ocelot_status_t ocelot_kv_decoder_diff_view(
     ocelot_kv_diff_view_t *view_out)
 {
     if (!decoder || !view_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(view_out, sizeof(*view_out), decoder->arena_base, decoder->plan.decoder_arena_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
     if (decoder->corrupt) return OCELOT_CORRUPT;
     if (decoder->capacity_exceeded) return OCELOT_CAPACITY;
     if (!decoder->reconciled) return OCELOT_NEED_MORE;

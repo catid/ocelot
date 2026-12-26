@@ -189,15 +189,19 @@ def _check_int32(val: object, name: str) -> int:
     return iv
 
 
+def _as_bytes(val: object, name: str) -> bytes:
+    if not isinstance(val, (bytes, bytearray, memoryview)):
+        raise TypeError(f"{name} must be bytes-like (bytes/bytearray/memoryview), got {type(val).__name__}")
+    return bytes(val)
+
+
 def _check_exact_bytes(
     val: object,
     expected_len: int,
     name: str,
     err_status: Status = Status.INVALID_SIZE,
 ) -> bytes:
-    if not isinstance(val, (bytes, bytearray, memoryview)):
-        raise TypeError(f"{name} must be bytes-like (bytes/bytearray/memoryview), got {type(val).__name__}")
-    b = bytes(val)
+    b = _as_bytes(val, name)
     if len(b) != expected_len:
         raise OcelotError(err_status, f"{name} must be exactly {expected_len} bytes, got {len(b)}")
     return b
@@ -1586,16 +1590,23 @@ def _build_kv_batch_c(
     multiplicities=None,
     value_stride: int = 0,
 ):
-    if count < 0:
-        raise OcelotError(Status.INVALID_SIZE, "negative count")
-    k_bytes = bytes(keys)
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise TypeError(f"count must be an int, got {type(count).__name__}")
+    if count < 0 or count > 0xFFFFFFFF:
+        raise OcelotError(Status.INVALID_SIZE, "count out of range")
+    if isinstance(value_stride, bool) or not isinstance(value_stride, int):
+        raise TypeError(f"value_stride must be an int, got {type(value_stride).__name__}")
+    if value_stride < 0 or value_stride > 0xFFFFFFFFFFFFFFFF:
+        raise OcelotError(Status.INVALID_SIZE, "value_stride out of range")
+    k_bytes = _as_bytes(keys, "keys")
     if len(k_bytes) < count * kb:
         raise OcelotError(Status.INVALID_SIZE, "keys buffer too short")
     k_buf = (ctypes.c_uint8 * max(1, len(k_bytes))).from_buffer_copy(k_bytes or b"\x00")
     v_buf = None
     v_ptr = None
+    vb = b""
     if values is not None:
-        vb = bytes(values)
+        vb = _as_bytes(values, "values")
         v_buf = (ctypes.c_uint8 * max(1, len(vb))).from_buffer_copy(vb or b"\x00")
         v_ptr = ctypes.addressof(v_buf)
 
@@ -1623,7 +1634,7 @@ def _build_kv_batch_c(
         mult_arr = (ctypes.c_int32 * max(1, count))(*[_check_int32(x, "multiplicity") for x in multiplicities[:count]])
 
     if values is not None and count > 0:
-        vb_len = len(bytes(values))
+        vb_len = len(vb)
         eff_stride = value_stride if value_stride > 0 else vsb
         if value_offsets is not None:
             for i in range(count):
@@ -1703,7 +1714,7 @@ class KvEncoder:
         with self._lock:
             h = self._ensure_open()
             kb = self._plan.resolved_key_bytes
-            kb_bytes = bytes(keys)
+            kb_bytes = _as_bytes(keys, "keys")
             if count is None:
                 if len(kb_bytes) % kb != 0:
                     raise OcelotError(Status.INVALID_SIZE, "keys length not a multiple of key_bytes")
@@ -1731,7 +1742,7 @@ class KvEncoder:
             v_ptr = None
             v_len = 0
             if value is not None:
-                vb = bytes(value)
+                vb = _as_bytes(value, "value")
                 v_len = _check_uint(len(vb), 32, "len(value)")
                 v_buf = (ctypes.c_uint8 * max(1, len(vb))).from_buffer_copy(vb or b"\x00")
                 v_ptr = ctypes.addressof(v_buf)
@@ -1861,7 +1872,7 @@ class KvDecoder:
         with self._lock:
             h = self._ensure_open()
             kb = self._plan.resolved_key_bytes
-            kb_bytes = bytes(keys)
+            kb_bytes = _as_bytes(keys, "keys")
             if count is None:
                 if len(kb_bytes) % kb != 0:
                     raise OcelotError(Status.INVALID_SIZE, "keys length not a multiple of key_bytes")
@@ -1883,7 +1894,7 @@ class KvDecoder:
     def ingest_frame(self, frame: bytes | bytearray | memoryview) -> None:
         with self._lock:
             h = self._ensure_open()
-            fb = bytes(frame)
+            fb = _as_bytes(frame, "frame")
             f_buf = (ctypes.c_uint8 * max(1, len(fb))).from_buffer_copy(fb or b"\x00")
             _check(int(_ffi.lib.ocelot_kv_decoder_ingest_frame(h, ctypes.addressof(f_buf), len(fb))))
 
@@ -2084,12 +2095,14 @@ class PageSync:
     def ingest_pages(self, page_nos, pages: bytes | bytearray | memoryview, page_stride: int = 0) -> None:
         with self._lock:
             h = self._ensure_open()
+            pg_bytes = _as_bytes(pages, "pages")
             pnos = [_check_uint(p, 32, "page_no") for p in page_nos]
-            if not pnos:
-                return
             pb = self._plan.resolved_page_bytes
             stride = pb if page_stride == 0 else _check_uint(page_stride, 32, "page_stride")
-            pg_bytes = bytes(pages)
+            if not pnos:
+                null_cb = _ffi.PAGE_LOOKUP_FN_TYPE()
+                _check(int(_ffi.lib.ocelot_page_sync_ingest_pages(h, None, None, 0, null_cb, None, 0)))
+                return
             if stride < pb or len(pg_bytes) < (len(pnos) - 1) * stride + pb:
                 raise OcelotError(Status.INVALID_SIZE, "pages buffer too small")
             pno_arr = (ctypes.c_uint32 * len(pnos))(*pnos)
@@ -2114,19 +2127,25 @@ class PageSync:
             h = self._ensure_open()
             cs = _check_uint(cell_start, 32, "cell_start")
             cc = _check_uint(cell_count, 32, "cell_count")
-            hdr = 48 if cs == 0 else 20
-            cap = hdr + cc * self._plan.sketch_cell_bytes
+            if cc == 0 or (cs + cc > self._plan.resolved_max_cells):
+                cap = 1
+            else:
+                hdr = 48 if cs == 0 else 20
+                cap = hdr + cc * self._plan.sketch_cell_bytes
             out_buf = (ctypes.c_uint8 * max(1, cap))()
             written = ctypes.c_size_t(0)
             _check(int(_ffi.lib.ocelot_page_sync_emit_sketch(h, cs, cc, ctypes.addressof(out_buf), cap, ctypes.byref(written))))
             return bytes(out_buf[: int(written.value)])
 
     def _make_lookup_cb(self, page_map: dict[int, bytes]):
+        if not isinstance(page_map, dict):
+            raise TypeError(f"page_map must be a dict, got {type(page_map).__name__}")
         pb = self._plan.resolved_page_bytes
         pinned: dict[int, ctypes.Array] = {}
         for pno, data in page_map.items():
-            b = _check_exact_bytes(data, pb, f"page[{pno}]")
-            pinned[int(pno)] = (ctypes.c_uint8 * pb).from_buffer_copy(b)
+            pno_u32 = _check_uint(pno, 32, "page_no")
+            b = _check_exact_bytes(data, pb, f"page[{pno_u32}]")
+            pinned[pno_u32] = (ctypes.c_uint8 * pb).from_buffer_copy(b)
 
         @_ffi.PAGE_LOOKUP_FN_TYPE
         def _cb(_ctx, pno, out_ptr):
@@ -2142,9 +2161,12 @@ class PageSync:
     def build_patch(self, sketch_frames: list[bytes], primary_pages: dict[int, bytes]) -> bytes:
         with self._lock:
             h = self._ensure_open()
-            concat = b"".join(bytes(f) for f in sketch_frames)
+            if isinstance(sketch_frames, (bytes, bytearray, memoryview)):
+                raise TypeError("sketch_frames must be a sequence of bytes-like frames, not a single bytes-like object")
+            frames_list = [_as_bytes(f, "sketch_frame") for f in sketch_frames]
+            concat = b"".join(frames_list)
             sk_buf = (ctypes.c_uint8 * max(1, len(concat))).from_buffer_copy(concat or b"\x00")
-            lens_arr = (ctypes.c_size_t * max(1, len(sketch_frames)))(*[len(f) for f in sketch_frames])
+            lens_arr = (ctypes.c_size_t * max(1, len(frames_list)))(*[len(f) for f in frames_list])
             cb, _pinned = self._make_lookup_cb(primary_pages)
             cap = self._plan.max_patch_bytes
             out_buf = (ctypes.c_uint8 * max(1, cap))()
@@ -2153,9 +2175,9 @@ class PageSync:
                 int(
                     _ffi.lib.ocelot_page_sync_build_patch(
                         h,
-                        ctypes.addressof(sk_buf) if sketch_frames else None,
-                        lens_arr if sketch_frames else None,
-                        len(sketch_frames),
+                        ctypes.addressof(sk_buf) if frames_list else None,
+                        lens_arr if frames_list else None,
+                        len(frames_list),
                         cb,
                         None,
                         ctypes.addressof(out_buf),
@@ -2169,9 +2191,9 @@ class PageSync:
     def apply(self, wire_data: bytes | bytearray | memoryview, replica_pages: Optional[dict[int, bytes]] = None) -> PageResult:
         with self._lock:
             h = self._ensure_open()
-            wb = bytes(wire_data)
+            wb = _as_bytes(wire_data, "wire_data")
             w_buf = (ctypes.c_uint8 * max(1, len(wb))).from_buffer_copy(wb or b"\x00")
-            cb, _pinned = self._make_lookup_cb(replica_pages or {})
+            cb, _pinned = self._make_lookup_cb({} if replica_pages is None else replica_pages)
             res = _ffi.OcelotPageResultC()
             _check(int(_ffi.lib.ocelot_page_sync_apply(h, ctypes.addressof(w_buf), len(wb), cb, None, ctypes.byref(res))))
             pb = self._plan.resolved_page_bytes
