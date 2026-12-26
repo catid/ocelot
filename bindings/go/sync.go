@@ -167,7 +167,7 @@ func (c SyncConfig) cloneValue() SyncConfig {
 
 func (c SyncConfig) populateC(cs *C.ocelot_go_sync_cscratch_t) error {
 	if !validISA(c.ISA) {
-		return StatusError{Code: StatusInvalidInput}
+		return StatusError{Code: StatusUnsupportedISA}
 	}
 	raw := &cs.cfg
 	*raw = C.ocelot_sync_config_t{}

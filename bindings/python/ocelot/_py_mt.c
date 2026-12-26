@@ -54,7 +54,7 @@
 #define OCELOT_PY_ENABLE_TEST_HOOKS 0
 #endif
 
-/* Exact C99 ABI function pointer typedefs matching include/ocelot.h (OCELOT_2.0, 78 exports) */
+/* Exact C99 ABI function pointer typedefs matching include/ocelot.h (OCELOT_2.0 / OCELOT_2.1, 80 exports) */
 typedef ocelot_status_t (*ocelot_stream_encoder_init_fn_t)(
     const ocelot_stream_config_t *config,
     void *arena,

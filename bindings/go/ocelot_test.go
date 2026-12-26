@@ -729,13 +729,13 @@ func TestGoISABoundsEmptyFramesAndScopedDiffView(t *testing.T) {
 	scfg := ocelot.NewStreamConfig(8, 0, 256, 32)
 	scfg.SessionID = sid
 	scfg.ISA = ocelot.ISA(257)
-	if _, err := scfg.Plan(1); err == nil {
-		t.Fatalf("expected StreamConfig.Plan to reject ISA(257)")
+	if _, err := scfg.Plan(1); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusUnsupportedISA {
+		t.Fatalf("expected StreamConfig.Plan to reject ISA(257) with StatusUnsupportedISA, got %v", err)
 	}
 	ycfg := ocelot.NewSyncConfigPublic(8, ocelot.OrientMod4, ocelot.StorageNone, 0, 128, sid)
 	ycfg.ISA = ocelot.ISA(257)
-	if _, err := ycfg.Plan(1); err == nil {
-		t.Fatalf("expected SyncConfig.Plan to reject ISA(257)")
+	if _, err := ycfg.Plan(1); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusUnsupportedISA {
+		t.Fatalf("expected SyncConfig.Plan to reject ISA(257) with StatusUnsupportedISA, got %v", err)
 	}
 
 	if _, _, err := ocelot.DecodeStreamWireHeader(nil); err == nil || err.(ocelot.StatusError).Code != ocelot.StatusIncomplete {

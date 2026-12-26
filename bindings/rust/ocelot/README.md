@@ -1,12 +1,12 @@
-# `purrfec-ocelot` & `purrfec-ocelot-sys` — Safe Rust Bindings for Ocelot (`OCELOT_2.0`)
+# `purrfec-ocelot` & `purrfec-ocelot-sys` — Safe Rust Bindings for Ocelot (`OCELOT_2.0` / `OCELOT_2.1`)
 
-Safe, zero-allocation Rust bindings (`v2.0.0`, `78`-symbol `OCELOT_2.0` ABI) for [Ocelot](https://github.com/catid/ocelot) SIMD hybrid rateless set reconciliation, key-value map/multiset reconciliation (`ocelot_kv_*`), and page-level database/SQLite synchronization (`ocelot_page_*`).
+Safe, zero-allocation Rust bindings (`v2.1.0`, `80`-symbol `OCELOT_2.0` / `OCELOT_2.1` ABI) for [Ocelot](https://github.com/catid/ocelot) SIMD hybrid rateless set reconciliation, key-value map/multiset reconciliation (`ocelot_kv_*`), and page-level database/SQLite synchronization (`ocelot_page_*`).
 
 ## Quick Start
 
 ```toml
 [dependencies]
-purrfec-ocelot = "2.0"
+purrfec-ocelot = "2.1"
 ```
 
 ```rust,no_run

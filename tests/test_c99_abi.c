@@ -16,8 +16,8 @@
     } \
 } while (0)
 
-/* Externally visible volatile ABI symbol table preventing -O3 DCE of all 50 OCELOT_1.0 exports */
-const void *volatile g_ocelot_c99_abi_78[78] = {
+/* Externally visible volatile ABI symbol table preventing -O3 DCE of all 80 OCELOT_2.0/OCELOT_2.1 exports */
+const void *volatile g_ocelot_c99_abi_80[80] = {
     (const void *)(uintptr_t)&ocelot_active_isa,
     (const void *)(uintptr_t)&ocelot_api_version,
     (const void *)(uintptr_t)&ocelot_status_string,
@@ -34,6 +34,7 @@ const void *volatile g_ocelot_c99_abi_78[78] = {
     (const void *)(uintptr_t)&ocelot_stream_decoder_poll,
     (const void *)(uintptr_t)&ocelot_stream_decoder_reset,
     (const void *)(uintptr_t)&ocelot_stream_encoder_add_key,
+    (const void *)(uintptr_t)&ocelot_stream_encoder_commitment,
     (const void *)(uintptr_t)&ocelot_stream_encoder_create,
     (const void *)(uintptr_t)&ocelot_stream_encoder_destroy,
     (const void *)(uintptr_t)&ocelot_stream_encoder_emit_cells,
@@ -76,6 +77,7 @@ const void *volatile g_ocelot_c99_abi_78[78] = {
     (const void *)(uintptr_t)&ocelot_kv_decoder_init,
     (const void *)(uintptr_t)&ocelot_kv_decoder_poll,
     (const void *)(uintptr_t)&ocelot_kv_decoder_reset,
+    (const void *)(uintptr_t)&ocelot_kv_encoder_commitment,
     (const void *)(uintptr_t)&ocelot_kv_encoder_create,
     (const void *)(uintptr_t)&ocelot_kv_encoder_destroy,
     (const void *)(uintptr_t)&ocelot_kv_encoder_emit_cells,
@@ -625,6 +627,179 @@ static int test_ocelot_sync_c99_abi(void) {
     return 0;
 }
 
+
+static int test_ocelot_v21_c99_abi(void) {
+    c99_alloc_tracker_t tracker = {0u};
+    ocelot_allocator_t alloc;
+    uint8_t exporter[32];
+    size_t i;
+
+    alloc.alloc = &c99_aligned_alloc;
+    alloc.free  = &c99_aligned_free;
+    alloc.ctx   = &tracker;
+    for (i = 0u; i < 32u; ++i) exporter[i] = (uint8_t)(0xA1u + i);
+
+    /* 1. Wire struct vs wire header byte distinction for KV */
+    CHECK(sizeof(ocelot_kv_wire_header_t) == 52u);
+    CHECK(OCELOT_KV_WIRE_HEADER_BYTES == 48u);
+
+    /* 2. Stream max_cells == 0 auto-sizing + ocelot_stream_encoder_commitment (stateful lazy & stateless flag) */
+    {
+        ocelot_stream_config_t scfg, dcfg, st_no_flag, st_flag;
+        ocelot_stream_plan_t splan;
+        ocelot_stream_encoder_t *senc = NULL, *st_enc0 = NULL, *st_enc1 = NULL;
+        ocelot_stream_decoder_t *sdec = NULL;
+        uint8_t commit_stateful[32], commit_stateless[32], bad_commit[32];
+        uint8_t frame[4096];
+        size_t flen = 0u;
+        ocelot_progress_t prog;
+        const uint64_t rkeys[4] = {11ULL, 22ULL, 33ULL, 44ULL};
+        const uint64_t lkeys[3] = {11ULL, 22ULL, 99ULL};
+
+        CHECK(OCELOT_STREAM_AUTO_MAX_CELLS(0u, OCELOT_SCHED_AUTO) == 151u);
+        CHECK(OCELOT_STREAM_AUTO_MAX_CELLS(16u, OCELOT_SCHED_AUTO) == 86u);
+        CHECK(OCELOT_STREAM_AUTO_MAX_CELLS(16u, OCELOT_SCHED_BETA_120) == 156u);
+
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.key_bytes = 8u;
+        scfg.max_keys  = 32u;
+        scfg.max_cells = 0u; /* auto-sized! */
+        scfg.max_diff  = 16u;
+        scfg.exporter_32 = exporter;
+        scfg.session_id[0] = 0x21u;
+
+        CHECK(ocelot_stream_plan(&scfg, 1u, &splan) == OCELOT_OK);
+        CHECK(ocelot_stream_encoder_create(&scfg, &alloc, NULL, &senc) == OCELOT_OK);
+        CHECK(ocelot_stream_encoder_ingest_batch(senc, rkeys, 4u) == OCELOT_OK);
+        CHECK(ocelot_stream_encoder_commitment(senc, commit_stateful) == OCELOT_OK);
+
+        /* Stateless without OCELOT_STREAM_FLAG_COMMITMENT fails closed with OCELOT_BAD_STATE */
+        st_no_flag = scfg;
+        st_no_flag.max_keys = 0u;
+        memset(commit_stateless, 0xCC, sizeof(commit_stateless));
+        CHECK(ocelot_stream_encoder_create(&st_no_flag, &alloc, NULL, &st_enc0) == OCELOT_OK);
+        CHECK(ocelot_stream_encoder_ingest_batch(st_enc0, rkeys, 4u) == OCELOT_OK);
+        CHECK(ocelot_stream_encoder_commitment(st_enc0, commit_stateless) == OCELOT_BAD_STATE);
+        CHECK(commit_stateless[0] == 0xCCu && commit_stateless[31] == 0xCCu);
+        ocelot_stream_encoder_destroy(st_enc0);
+
+        /* Stateless with OCELOT_STREAM_FLAG_COMMITMENT matches stateful commitment bit-for-bit */
+        st_flag = st_no_flag;
+        st_flag.flags = OCELOT_STREAM_FLAG_COMMITMENT;
+        CHECK(ocelot_stream_encoder_create(&st_flag, &alloc, NULL, &st_enc1) == OCELOT_OK);
+        CHECK(ocelot_stream_encoder_ingest_batch(st_enc1, rkeys, 4u) == OCELOT_OK);
+        CHECK(ocelot_stream_encoder_commitment(st_enc1, commit_stateless) == OCELOT_OK);
+        CHECK(memcmp(commit_stateful, commit_stateless, 32u) == 0);
+        ocelot_stream_encoder_destroy(st_enc1);
+
+        dcfg = scfg;
+        dcfg.remote_commitment_32 = commit_stateful;
+        CHECK(ocelot_stream_decoder_create(&dcfg, &alloc, NULL, &sdec) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_ingest_local_batch(sdec, lkeys, 3u) == OCELOT_OK);
+        CHECK(ocelot_stream_encoder_emit_cells(senc, 0u, 32u, frame, sizeof(frame), &flen) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_ingest_frame(sdec, frame, flen) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_poll(sdec, UINT32_MAX, 1u, &prog) == OCELOT_OK);
+        CHECK(prog.kind == OCELOT_PROGRESS_VERIFIED && prog.remote_count == 2u && prog.local_count == 1u);
+
+        memcpy(bad_commit, commit_stateful, 32u);
+        bad_commit[0] ^= 0x01u;
+        dcfg.remote_commitment_32 = bad_commit;
+        CHECK(ocelot_stream_decoder_reset(sdec, &dcfg, NULL, 1u) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_ingest_frame(sdec, frame, flen) == OCELOT_OK);
+        CHECK(ocelot_stream_decoder_poll(sdec, UINT32_MAX, 1u, &prog) == OCELOT_CORRUPT);
+
+        ocelot_stream_decoder_destroy(sdec);
+        ocelot_stream_encoder_destroy(senc);
+    }
+
+    /* 3. KV & Page PUBLIC_SESSION enforcement + ocelot_kv_encoder_commitment + MULTISET int32 overflow */
+    {
+        ocelot_kv_config_t kcfg, kdec_cfg, mcfg;
+        ocelot_kv_plan_t kplan;
+        ocelot_page_config_t pcfg;
+        ocelot_page_plan_t pplan;
+        ocelot_kv_encoder_t *kenc = NULL, *menc = NULL;
+        ocelot_kv_decoder_t *kdec = NULL, *mdec = NULL;
+        uint8_t kcommit[32], kframe[4096];
+        size_t kflen = 0u;
+        ocelot_progress_t kprog;
+        const uint64_t k1 = 1001ULL, k2 = 1002ULL;
+        const uint8_t v1[16] = {1, 2, 3, 4};
+        const uint8_t v2[16] = {5, 6, 7, 8};
+
+        memset(&kcfg, 0, sizeof(kcfg));
+        kcfg.key_bytes        = 8u;
+        kcfg.mode             = (uint8_t)OCELOT_KV_MODE_MAP;
+        kcfg.value_kind       = (uint8_t)OCELOT_KV_VALUE_FIXED;
+        kcfg.value_slot_bytes = 16u;
+        kcfg.max_records      = 32u;
+        kcfg.max_cells        = 32u;
+        kcfg.max_diff         = 16u;
+        kcfg.session_id[0]    = 0x55u;
+        /* NULL exporter_32 without PUBLIC_SESSION MUST fail closed with OCELOT_INVALID_INPUT */
+        CHECK(ocelot_kv_plan(&kcfg, 1u, &kplan) == OCELOT_INVALID_INPUT);
+        kcfg.flags = OCELOT_KV_FLAG_PUBLIC_SESSION;
+        CHECK(ocelot_kv_plan(&kcfg, 1u, &kplan) == OCELOT_OK);
+
+        memset(&pcfg, 0, sizeof(pcfg));
+        pcfg.page_bytes      = 4096u;
+        pcfg.mode            = (uint8_t)OCELOT_PAGE_MODE_PATCH_1RTT;
+        pcfg.max_pages       = 16u;
+        pcfg.max_dirty_pages = 8u;
+        pcfg.session_id[0]   = 0x66u;
+        CHECK(ocelot_page_plan(&pcfg, 1u, &pplan) == OCELOT_INVALID_INPUT);
+        pcfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
+        CHECK(ocelot_page_plan(&pcfg, 1u, &pplan) == OCELOT_OK);
+
+        CHECK(ocelot_kv_encoder_create(&kcfg, &alloc, NULL, &kenc) == OCELOT_OK);
+        CHECK(ocelot_kv_encoder_upsert(kenc, &k1, v1, 16u, 1) == OCELOT_OK);
+        CHECK(ocelot_kv_encoder_upsert(kenc, &k2, v2, 16u, 1) == OCELOT_OK);
+        CHECK(ocelot_kv_encoder_commitment(kenc, kcommit) == OCELOT_OK);
+
+        kdec_cfg = kcfg;
+        kdec_cfg.remote_commitment_32 = kcommit;
+        CHECK(ocelot_kv_decoder_create(&kdec_cfg, &alloc, NULL, &kdec) == OCELOT_OK);
+        CHECK(ocelot_kv_encoder_emit_cells(kenc, 0u, 32u, kframe, sizeof(kframe), &kflen) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_ingest_frame(kdec, kframe, kflen) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_poll(kdec, UINT32_MAX, &kprog) == OCELOT_OK);
+        CHECK(kprog.kind == OCELOT_PROGRESS_VERIFIED && kprog.remote_count == 2u && kprog.local_count == 0u);
+        ocelot_kv_decoder_destroy(kdec);
+        ocelot_kv_encoder_destroy(kenc);
+
+        /* MULTISET delta_multiplicity out of [INT32_MIN+1, INT32_MAX] -> sticky OCELOT_CAPACITY */
+        memset(&mcfg, 0, sizeof(mcfg));
+        mcfg.key_bytes     = 8u;
+        mcfg.mode          = (uint8_t)OCELOT_KV_MODE_MULTISET;
+        mcfg.flags         = (uint16_t)(OCELOT_KV_FLAG_PUBLIC_SESSION | OCELOT_KV_FLAG_COMMITMENT);
+        mcfg.max_records   = 0u;
+        mcfg.max_cells     = 16u;
+        mcfg.max_diff      = 8u;
+        mcfg.session_id[0] = 0x77u;
+        CHECK(ocelot_kv_encoder_create(&mcfg, &alloc, NULL, &menc) == OCELOT_OK);
+        CHECK(ocelot_kv_decoder_create(&mcfg, &alloc, NULL, &mdec) == OCELOT_OK);
+        {
+            const int32_t mu_a = 2147483647; /* INT32_MAX */
+            const int32_t mu_b = -10;
+            ocelot_kv_batch_t eb, db;
+            memset(&eb, 0, sizeof(eb));
+            memset(&db, 0, sizeof(db));
+            eb.keys = &k1; eb.multiplicities = &mu_a; eb.count = 1u;
+            db.keys = &k1; db.multiplicities = &mu_b; db.count = 1u;
+            CHECK(ocelot_kv_encoder_ingest_batch(menc, &eb) == OCELOT_OK);
+            CHECK(ocelot_kv_encoder_commitment(menc, kcommit) == OCELOT_OK);
+            CHECK(ocelot_kv_decoder_ingest_local_batch(mdec, &db) == OCELOT_OK);
+            CHECK(ocelot_kv_encoder_emit_cells(menc, 0u, 16u, kframe, sizeof(kframe), &kflen) == OCELOT_OK);
+            CHECK(ocelot_kv_decoder_ingest_frame(mdec, kframe, kflen) == OCELOT_OK);
+            CHECK(ocelot_kv_decoder_poll(mdec, UINT32_MAX, &kprog) == OCELOT_CAPACITY);
+        }
+        ocelot_kv_decoder_destroy(mdec);
+        ocelot_kv_encoder_destroy(menc);
+    }
+
+    CHECK(tracker.live_blocks == 0u);
+    return 0;
+}
+
 int main(void) {
     ocelot_isa_t isa = OCELOT_ISA_PADDING;
     ocelot_stream_wire_header_t hdr, dec;
@@ -718,13 +893,14 @@ int main(void) {
 
     if (test_ocelot_stream_c99_abi() != 0) return 1;
     if (test_ocelot_sync_c99_abi() != 0) return 1;
+    if (test_ocelot_v21_c99_abi() != 0) return 1;
 
-    for (i = 0u; i < 78u; ++i) {
-        CHECK(g_ocelot_c99_abi_78[i] != NULL);
-        for (j = i + 1u; j < 78u; ++j) {
-            CHECK(g_ocelot_c99_abi_78[i] != g_ocelot_c99_abi_78[j]);
+    for (i = 0u; i < 80u; ++i) {
+        CHECK(g_ocelot_c99_abi_80[i] != NULL);
+        for (j = i + 1u; j < 80u; ++j) {
+            CHECK(g_ocelot_c99_abi_80[i] != g_ocelot_c99_abi_80[j]);
         }
     }
-    printf("test_c99_abi: 78/78 OCELOT_2.0 symbols & wire header KATs PASS\n");
+    printf("test_c99_abi: 80/80 OCELOT_2.0+OCELOT_2.1 symbols & wire header KATs PASS\n");
     return 0;
 }

@@ -8,6 +8,7 @@ _ocelot_kv_decoder_ingest_local_batch
 _ocelot_kv_decoder_init
 _ocelot_kv_decoder_poll
 _ocelot_kv_decoder_reset
+_ocelot_kv_encoder_commitment
 _ocelot_kv_encoder_create
 _ocelot_kv_encoder_destroy
 _ocelot_kv_encoder_emit_cells
@@ -42,6 +43,7 @@ _ocelot_stream_decoder_init
 _ocelot_stream_decoder_poll
 _ocelot_stream_decoder_reset
 _ocelot_stream_encoder_add_key
+_ocelot_stream_encoder_commitment
 _ocelot_stream_encoder_create
 _ocelot_stream_encoder_destroy
 _ocelot_stream_encoder_emit_cells

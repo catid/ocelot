@@ -1,7 +1,12 @@
 /**
- * Zero-copy WebAssembly ESM bindings for Ocelot (OCELOT_2.0).
+ * Zero-copy WebAssembly ESM bindings for Ocelot (OCELOT_2.0 / OCELOT_2.1).
  * Supports both freestanding `ocelot_simd128.wasm` and `ocelot_scalar.wasm`.
  */
+
+export declare const OCELOT_VERSION_MAJOR: 2;
+export declare const OCELOT_VERSION_MINOR: 1;
+export declare const OCELOT_VERSION_PATCH: 0;
+export declare const OCELOT_API_VERSION: 2;
 
 export declare const OcelotStatus: {
   readonly OK: 0;
@@ -67,6 +72,7 @@ export declare const OcelotPrf: {
 
 export declare const OcelotStreamFlag: {
   readonly PINSKETCH_D32: 2;
+  readonly COMMITMENT: 4;
 };
 
 export declare const OcelotOrientation: {
@@ -107,6 +113,7 @@ export declare const OcelotKvFlag: {
   readonly NONE: 0;
   readonly PINSKETCH_D32: 2;
   readonly PUBLIC_SESSION: 4;
+  readonly COMMITMENT: 8;
 };
 
 export declare const OcelotPageMode: {
@@ -160,7 +167,7 @@ export interface OcelotStreamConfig {
   isa?: number;
   flags?: number;
   maxKeys?: number;
-  maxCells: number;
+  maxCells?: number;
   maxDiff: number;
   peelGateX100?: number;
   sessionId: Uint8Array;
@@ -317,12 +324,53 @@ export interface OcelotPageResult {
   needsFullFetch: OcelotPageAction[];
 }
 
+export interface OcelotStreamWireHeader {
+  magic: number;
+  versionMajor: number;
+  versionMinor: number;
+  profile: number;
+  flags: number;
+  cellStart: number;
+  cellCount: number;
+  sessionId: Uint8Array;
+  vtcSum128: Uint8Array;
+  headerBytes: number;
+}
+
+export interface OcelotSyncWireHeader {
+  magic: number;
+  versionMajor: number;
+  versionMinor: number;
+  keyBytes: number;
+  flags: number;
+  sessionTag32: number;
+  frameSeq: number;
+  bitLen: number;
+  headerBytes: number;
+}
+
+export interface OcelotKvWireHeader {
+  magic: number;
+  versionMajor: number;
+  versionMinor: number;
+  keyBytes: number;
+  modeFlags: number;
+  valueSlotBytes: number;
+  cellStart: number;
+  cellCount: number;
+  sessionId: Uint8Array;
+  vtcSum128: Uint8Array;
+  headerBytes: number;
+}
+
 export interface OcelotStreamEncoder {
   readonly plan: OcelotStreamPlan;
   ingestFromWasm(keysPtr: number, keyCount: number): void;
   ingestBatch(keys: Uint8Array, keyCount?: number): void;
   addKey(key: Uint8Array): void;
   removeKey(key: Uint8Array): void;
+  mergePartial(src: OcelotStreamEncoder): void;
+  commitment(): Uint8Array;
   frameBytes(cellStart: number, cellCount: number): number;
   /** Emits coded cells directly into an internal WASM buffer and returns a zero-copy Uint8Array view. */
   emitCellsView(cellStart: number, cellCount: number): Uint8Array;
@@ -351,6 +399,7 @@ export interface OcelotSyncEncoder {
   readonly plan: OcelotSyncPlan;
   ingestFromWasm(keysPtr: number, keyCount: number): void;
   ingestBatch(keys: Uint8Array, keyCount?: number): void;
+  mergePartial(src: OcelotSyncEncoder): void;
   /** Emits next OCSY frame into internal WASM buffer and returns a zero-copy Uint8Array view. */
   emitFrameView(): Uint8Array;
   /** Emits next OCSY frame and returns a standalone JS Uint8Array copy. */
@@ -378,6 +427,8 @@ export interface OcelotKvEncoder {
   readonly plan: OcelotKvPlan;
   ingestBatch(batch: OcelotKvBatchInput): void;
   upsert(key: Uint8Array, value?: Uint8Array | null, multiplicity?: number): void;
+  mergePartial(src: OcelotKvEncoder): void;
+  commitment(): Uint8Array;
   frameBytes(cellStart: number, cellCount: number): number;
   emitCellsView(cellStart: number, cellCount: number): Uint8Array;
   emitCells(cellStart: number, cellCount: number): Uint8Array;
@@ -417,6 +468,10 @@ export interface OcelotWasmModule {
   statusString(status: number): string;
   allocBuffer(byteLength: number, align?: number): OcelotWasmBuffer;
   u8View(ptr: number, byteLength: number): Uint8Array;
+  streamAutoMaxCells(maxDiff?: number, schedule?: number): number;
+  decodeStreamWireHeader(frame: Uint8Array): OcelotStreamWireHeader;
+  decodeSyncWireHeader(frame: Uint8Array): OcelotSyncWireHeader;
+  decodeKvWireHeader(frame: Uint8Array): OcelotKvWireHeader;
   planStream(config: OcelotStreamConfig, maxThreads?: number): OcelotStreamPlan;
   createStreamEncoder(config: OcelotStreamConfig): OcelotStreamEncoder;
   createStreamDecoder(config: OcelotStreamConfig): OcelotStreamDecoder;
@@ -442,6 +497,8 @@ export type WasmBinarySource =
 export interface LoadOcelotOptions {
   randomFill?: (dst: Uint8Array) => void;
 }
+
+export declare function streamAutoMaxCells(maxDiff?: number, schedule?: number): number;
 
 export declare function loadOcelotWasm(
   source: WasmBinarySource,

@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(ocelot
-    VERSION 2.0.0
+    VERSION 2.1.0
     LANGUAGES C CXX
 )
 
-option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 50-export OCELOT_1.0 version script" ON)
+option(OCELOT_BUILD_SHARED "Build shared library libocelot.so with 80-export OCELOT_2.0/OCELOT_2.1 version script" ON)
 if(DEFINED PROJECT_IS_TOP_LEVEL AND NOT PROJECT_IS_TOP_LEVEL)
     set(_ocelot_default_tests OFF)
 else()
@@ -278,7 +278,7 @@ if(OCELOT_ATOMIC_LIB)
     target_link_libraries(ocelot PUBLIC ${OCELOT_ATOMIC_LIB})
 endif()
 
-# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with unified 78-export OCELOT_2.0 map)
+# Shared library target (`libocelot.so` / `ocelot::ocelot_shared` with 80-export OCELOT_2.0 + OCELOT_2.1 map)
 if(OCELOT_BUILD_SHARED)
     add_library(ocelot_shared SHARED ${OCELOT_OBJ_TARGETS})
     add_library(ocelot::ocelot_shared ALIAS ocelot_shared)

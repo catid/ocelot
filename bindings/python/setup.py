@@ -1,4 +1,4 @@
-"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot and ocelot/_py_mt (exact 78 OCELOT_2.0 exports)."""
+"""Self-contained per-TU ISA-isolated build for ocelot/_libocelot and ocelot/_py_mt (exact 80 OCELOT_2.0 / OCELOT_2.1 exports)."""
 import os
 import pathlib
 import platform

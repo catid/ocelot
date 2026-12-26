@@ -1,6 +1,6 @@
-# PurrFEC Ocelot Python Bindings (`purrfec-ocelot` 2.0.0)
+# PurrFEC Ocelot Python Bindings (`purrfec-ocelot` 2.1.0)
 
-Self-contained zero-allocation Python bindings (`ocelot`) for **Ocelot** (`OCELOT_2.0`, all 78 C99 ABI exports), providing 1-RTT Packet-0 PinSketch + coded-cell streaming set reconciliation, one-way rateless Coupled Haar sync (`OCSY 1.0`), key-value and signed-multiset reconciliation (`ocelot_kv_*`), and sub-page block delta healing (`ocelot_page_*`).
+Self-contained zero-allocation Python bindings (`ocelot`) for **Ocelot** (`OCELOT_2.0` / `OCELOT_2.1`, all 80 C99 ABI exports), providing 1-RTT Packet-0 PinSketch + coded-cell streaming set reconciliation, one-way rateless Coupled Haar sync (`OCSY 1.0`), key-value and signed-multiset reconciliation (`ocelot_kv_*`), and sub-page block delta healing (`ocelot_page_*`).
 
 ## Install
 

@@ -1,4 +1,4 @@
-//! Raw C99 FFI bindings to `libocelot` (`OCELOT_2.0`, exact 78 exports).
+//! Raw C99 FFI bindings to `libocelot` (`OCELOT_2.0` / `OCELOT_2.1`, exact 80 exports).
 
 #![allow(non_camel_case_types, non_upper_case_globals)]
 
@@ -6,7 +6,7 @@ use core::ffi::{c_char, c_void};
 use core::mem::{align_of, offset_of, size_of};
 
 pub const OCELOT_VERSION_MAJOR: u32 = 2;
-pub const OCELOT_VERSION_MINOR: u32 = 0;
+pub const OCELOT_VERSION_MINOR: u32 = 1;
 pub const OCELOT_VERSION_PATCH: u32 = 0;
 pub const OCELOT_API_VERSION: u32 = 2;
 
@@ -152,6 +152,21 @@ pub const OCELOT_PRF_AES128_MMO: ocelot_prf_t = 0;
 pub const OCELOT_PRF_SIPHASH24: ocelot_prf_t = 1;
 
 pub const OCELOT_STREAM_FLAG_PINSKETCH_D32: u16 = 0x0002;
+pub const OCELOT_STREAM_FLAG_COMMITMENT: u16 = 0x0004;
+
+pub const fn ocelot_stream_auto_max_cells(max_diff: u32, schedule: ocelot_schedule_t) -> u32 {
+    let eff_d: u64 = if max_diff > 0 { max_diff as u64 } else { 64 };
+    let raw: u64 = if schedule == OCELOT_SCHED_BETA_120 {
+        ((eff_d * 7 + 3) / 4) + 128
+    } else {
+        ((eff_d * 27 + 19) / 20) + 64
+    };
+    if raw > 16_777_216 {
+        16_777_216
+    } else {
+        raw as u32
+    }
+}
 
 pub const OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32: u8 = 0x02;
 pub const OCELOT_STREAM_WIRE_FLAG_PRF_AES128_MMO: u8 = 0x04;
@@ -332,6 +347,7 @@ pub const OCELOT_KV_MAX_DIFF: u32 = 1_000_000;
 pub const OCELOT_KV_FLAG_NONE: u16 = 0x0000;
 pub const OCELOT_KV_FLAG_PINSKETCH_D32: u16 = 0x0002;
 pub const OCELOT_KV_FLAG_PUBLIC_SESSION: u16 = 0x0004;
+pub const OCELOT_KV_FLAG_COMMITMENT: u16 = 0x0008;
 
 pub type ocelot_kv_mode_t = i32;
 pub const OCELOT_KV_MODE_MAP: ocelot_kv_mode_t = 0;
@@ -560,7 +576,7 @@ extern "C" {
     ) -> ocelot_status_t;
     pub fn ocelot_workspace_alignment() -> usize;
 
-    // 2. Algebraic Coded-Cell Streaming Engine (27 exports)
+    // 2. Algebraic Coded-Cell Streaming Engine (28 exports)
     pub fn ocelot_stream_plan(
         config: *const ocelot_stream_config_t,
         max_threads: u32,
@@ -631,6 +647,10 @@ extern "C" {
     pub fn ocelot_stream_encoder_merge_partial(
         dst: *mut ocelot_stream_encoder_t,
         src: *const ocelot_stream_encoder_t,
+    ) -> ocelot_status_t;
+    pub fn ocelot_stream_encoder_commitment(
+        encoder: *const ocelot_stream_encoder_t,
+        commitment_out: *mut u8,
     ) -> ocelot_status_t;
     pub fn ocelot_stream_encoder_emit_cells(
         encoder: *mut ocelot_stream_encoder_t,
@@ -794,7 +814,7 @@ extern "C" {
         local_count_out: *mut usize,
     ) -> ocelot_status_t;
 
-    // 4. Key-Value Map & Arbitrary-Multiplicity Multiset Engine (19 exports)
+    // 4. Key-Value Map & Arbitrary-Multiplicity Multiset Engine (20 exports)
     pub fn ocelot_kv_plan(
         config: *const ocelot_kv_config_t,
         max_threads: u32,
@@ -847,6 +867,10 @@ extern "C" {
     pub fn ocelot_kv_encoder_merge_partial(
         dst: *mut ocelot_kv_encoder_t,
         src: *const ocelot_kv_encoder_t,
+    ) -> ocelot_status_t;
+    pub fn ocelot_kv_encoder_commitment(
+        encoder: *const ocelot_kv_encoder_t,
+        commitment_out: *mut u8,
     ) -> ocelot_status_t;
     pub fn ocelot_kv_encoder_emit_cells(
         encoder: *mut ocelot_kv_encoder_t,

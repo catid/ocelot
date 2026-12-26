@@ -1,10 +1,15 @@
 /**
- * Zero-copy WebAssembly ESM wrapper for Ocelot (`OCELOT_2.0`).
+ * Zero-copy WebAssembly ESM wrapper for Ocelot (`OCELOT_2.0` / `OCELOT_2.1`).
  * Works in Browser, WebWorker, Deno, Bun, and Node.js with freestanding
  * `ocelot_simd128.wasm` and `ocelot_scalar.wasm` reactor modules.
  *
  * Zero Emscripten bloat, zero SharedArrayBuffer, zero hot-path heap allocations.
  */
+
+export const OCELOT_VERSION_MAJOR = 2;
+export const OCELOT_VERSION_MINOR = 1;
+export const OCELOT_VERSION_PATCH = 0;
+export const OCELOT_API_VERSION = 2;
 
 export const OcelotStatus = Object.freeze({
   OK: 0,
@@ -70,6 +75,7 @@ export const OcelotPrf = Object.freeze({
 
 export const OcelotStreamFlag = Object.freeze({
   PINSKETCH_D32: 0x0002,
+  COMMITMENT: 0x0004,
 });
 
 export const OcelotOrientation = Object.freeze({
@@ -110,6 +116,7 @@ export const OcelotKvFlag = Object.freeze({
   NONE: 0x0000,
   PINSKETCH_D32: 0x0002,
   PUBLIC_SESSION: 0x0004,
+  COMMITMENT: 0x0008,
 });
 
 export const OcelotPageMode = Object.freeze({
@@ -128,6 +135,27 @@ export const OcelotPageFlag = Object.freeze({
   PUBLIC_SESSION: 0x04,
   DIGEST_ONLY: 0x08,
 });
+
+export function streamAutoMaxCells(maxDiff = 0, schedule = OcelotSchedule.AUTO) {
+  const md = (maxDiff === undefined || maxDiff === null) ? 0 : maxDiff;
+  const sch = (schedule === undefined || schedule === null) ? OcelotSchedule.AUTO : schedule;
+  if (typeof md !== 'number' || !Number.isInteger(md)) {
+    throw new TypeError(`maxDiff must be an integer, got ${md}`);
+  }
+  if (typeof sch !== 'number' || !Number.isInteger(sch)) {
+    throw new TypeError(`schedule must be an integer, got ${sch}`);
+  }
+  if (md < 0 || md > 0xFFFFFFFF || sch < 0 || sch > OcelotSchedule.HARMONIC) {
+    const err = new Error(`streamAutoMaxCells failed: OCELOT_INVALID_INPUT (${OcelotStatus.INVALID_INPUT})`);
+    err.status = OcelotStatus.INVALID_INPUT;
+    throw err;
+  }
+  const effD = md > 0 ? md : 64;
+  const cells = (sch === OcelotSchedule.BETA_120)
+    ? (Math.floor((effD * 35 + 19) / 20) + 128)
+    : (Math.floor((effD * 27 + 19) / 20) + 64);
+  return cells > 16777216 ? 16777216 : cells;
+}
 
 const UTF8_DECODER = new TextDecoder('utf-8');
 const WASM_PAGE_TABLE_MAGIC = 0x4F435054; // "OCPT"
@@ -227,6 +255,10 @@ export async function loadOcelotWasm(source, options = {}) {
   let cachedU8 = null;
   let cachedDV = null;
   const liveChildren = new Set();
+  const streamEncHandles = new WeakMap();
+  const syncEncHandles = new WeakMap();
+  const kvEncHandles = new WeakMap();
+  let hdrStaging = null;
 
   function syncViews() {
     const buf = memoryRef.buffer;
@@ -770,6 +802,93 @@ export async function loadOcelotWasm(source, options = {}) {
     return readPagePlan(P_PLAN);
   }
 
+  function ensureHdrStaging(bytes) {
+    if (!hdrStaging || hdrStaging.byteLength < bytes) {
+      const next = allocAlignedRaw(bytes, 64);
+      if (hdrStaging) exp.free(hdrStaging.raw);
+      hdrStaging = next;
+    }
+    return hdrStaging;
+  }
+
+  function decodeStreamWireHeader(frame) {
+    assertModuleAlive('decodeStreamWireHeader');
+    if (!(frame instanceof Uint8Array)) throw new TypeError('Frame must be a Uint8Array');
+    const nBytes = frame.byteLength >>> 0;
+    const ptr = resolveInputBytes(frame, nBytes, null, ensureHdrStaging);
+    syncViews();
+    cachedU8.fill(0, P_CFG, P_CFG + 48);
+    checkStatus(
+      exp.ocelot_stream_wire_header_decode(ptr, nBytes, P_CFG, P_OUTSZ),
+      'ocelot_stream_wire_header_decode'
+    );
+    syncViews();
+    return {
+      magic: cachedDV.getUint32(P_CFG + 0, true) >>> 0,
+      versionMajor: cachedDV.getUint8(P_CFG + 4),
+      versionMinor: cachedDV.getUint8(P_CFG + 5),
+      profile: cachedDV.getUint8(P_CFG + 6),
+      flags: cachedDV.getUint8(P_CFG + 7),
+      cellStart: cachedDV.getUint32(P_CFG + 8, true) >>> 0,
+      cellCount: cachedDV.getUint32(P_CFG + 12, true) >>> 0,
+      sessionId: new Uint8Array(cachedBuf.slice(P_CFG + 16, P_CFG + 32)),
+      vtcSum128: new Uint8Array(cachedBuf.slice(P_CFG + 32, P_CFG + 48)),
+      headerBytes: cachedDV.getUint32(P_OUTSZ, true) >>> 0,
+    };
+  }
+
+  function decodeSyncWireHeader(frame) {
+    assertModuleAlive('decodeSyncWireHeader');
+    if (!(frame instanceof Uint8Array)) throw new TypeError('Frame must be a Uint8Array');
+    const nBytes = frame.byteLength >>> 0;
+    const ptr = resolveInputBytes(frame, nBytes, null, ensureHdrStaging);
+    syncViews();
+    cachedU8.fill(0, P_CFG, P_CFG + 16);
+    checkStatus(
+      exp.ocelot_sync_wire_header_decode(ptr, nBytes, P_CFG),
+      'ocelot_sync_wire_header_decode'
+    );
+    syncViews();
+    return {
+      magic: cachedDV.getUint32(P_CFG + 0, true) >>> 0,
+      versionMajor: cachedDV.getUint8(P_CFG + 4),
+      versionMinor: cachedDV.getUint8(P_CFG + 5),
+      keyBytes: cachedDV.getUint8(P_CFG + 6),
+      flags: cachedDV.getUint8(P_CFG + 7),
+      sessionTag32: cachedDV.getUint32(P_CFG + 8, true) >>> 0,
+      frameSeq: cachedDV.getUint16(P_CFG + 12, true),
+      bitLen: cachedDV.getUint16(P_CFG + 14, true),
+      headerBytes: 16,
+    };
+  }
+
+  function decodeKvWireHeader(frame) {
+    assertModuleAlive('decodeKvWireHeader');
+    if (!(frame instanceof Uint8Array)) throw new TypeError('Frame must be a Uint8Array');
+    const nBytes = frame.byteLength >>> 0;
+    const ptr = resolveInputBytes(frame, nBytes, null, ensureHdrStaging);
+    syncViews();
+    cachedU8.fill(0, P_CFG, P_CFG + 52);
+    checkStatus(
+      exp.ocelot_kv_wire_header_decode(ptr, nBytes, P_CFG, P_OUTSZ),
+      'ocelot_kv_wire_header_decode'
+    );
+    syncViews();
+    return {
+      magic: cachedDV.getUint32(P_CFG + 0, true) >>> 0,
+      versionMajor: cachedDV.getUint8(P_CFG + 4),
+      versionMinor: cachedDV.getUint8(P_CFG + 5),
+      keyBytes: cachedDV.getUint8(P_CFG + 6),
+      modeFlags: cachedDV.getUint8(P_CFG + 7),
+      valueSlotBytes: cachedDV.getUint16(P_CFG + 8, true),
+      cellStart: cachedDV.getUint32(P_CFG + 12, true) >>> 0,
+      cellCount: cachedDV.getUint32(P_CFG + 16, true) >>> 0,
+      sessionId: new Uint8Array(cachedBuf.slice(P_CFG + 20, P_CFG + 36)),
+      vtcSum128: new Uint8Array(cachedBuf.slice(P_CFG + 36, P_CFG + 52)),
+      headerBytes: cachedDV.getUint32(P_OUTSZ, true) >>> 0,
+    };
+  }
+
   function createStreamEncoder(config) {
     assertModuleAlive('createStreamEncoder');
     let activeConfig = sanitizeConfigBytes(config);
@@ -868,6 +987,26 @@ export async function loadOcelotWasm(source, options = {}) {
         copyCapturedToWasm(ref, P_KEY1, kb);
         checkStatus(exp.ocelot_stream_encoder_remove_key(handle, P_KEY1), 'ocelot_stream_encoder_remove_key');
       },
+      mergePartial(src) {
+        ensureAlive();
+        const getSrc = (src && typeof src === 'object') ? streamEncHandles.get(src) : null;
+        if (!getSrc) throw new TypeError('src must be a StreamEncoder from the same OcelotWasmModule');
+        const srcHandle = getSrc();
+        if (!srcHandle) checkStatus(OcelotStatus.INVALID_INPUT, 'StreamEncoder destroyed');
+        checkStatus(
+          exp.ocelot_stream_encoder_merge_partial(handle, srcHandle),
+          'ocelot_stream_encoder_merge_partial'
+        );
+      },
+      commitment() {
+        ensureAlive();
+        checkStatus(
+          exp.ocelot_stream_encoder_commitment(handle, P_COMMIT32),
+          'ocelot_stream_encoder_commitment'
+        );
+        syncViews();
+        return new Uint8Array(cachedBuf.slice(P_COMMIT32, P_COMMIT32 + 32));
+      },
       frameBytes,
       emitCellsView(cellStart, cellCount) {
         ensureAlive();
@@ -937,6 +1076,7 @@ export async function loadOcelotWasm(source, options = {}) {
         arena = null;
       },
     };
+    streamEncHandles.set(obj, () => handle);
     liveChildren.add(obj);
     return obj;
   }
@@ -1183,6 +1323,17 @@ export async function loadOcelotWasm(source, options = {}) {
           'ocelot_sync_encoder_ingest_batch'
         );
       },
+      mergePartial(src) {
+        ensureAlive();
+        const getSrc = (src && typeof src === 'object') ? syncEncHandles.get(src) : null;
+        if (!getSrc) throw new TypeError('src must be a SyncEncoder from the same OcelotWasmModule');
+        const srcHandle = getSrc();
+        if (!srcHandle) checkStatus(OcelotStatus.INVALID_INPUT, 'SyncEncoder destroyed');
+        checkStatus(
+          exp.ocelot_sync_encoder_merge_partial(handle, srcHandle),
+          'ocelot_sync_encoder_merge_partial'
+        );
+      },
       emitFrameView() {
         ensureAlive();
         const slot = ensureFrameSlot(activePlan.maxFrameBytes);
@@ -1254,6 +1405,7 @@ export async function loadOcelotWasm(source, options = {}) {
         arena = null;
       },
     };
+    syncEncHandles.set(obj, () => handle);
     liveChildren.add(obj);
     return obj;
   }
@@ -1666,6 +1818,26 @@ export async function loadOcelotWasm(source, options = {}) {
           'ocelot_kv_encoder_upsert'
         );
       },
+      mergePartial(src) {
+        ensureAlive();
+        const getSrc = (src && typeof src === 'object') ? kvEncHandles.get(src) : null;
+        if (!getSrc) throw new TypeError('src must be a KvEncoder from the same OcelotWasmModule');
+        const srcHandle = getSrc();
+        if (!srcHandle) checkStatus(OcelotStatus.INVALID_INPUT, 'KvEncoder destroyed');
+        checkStatus(
+          exp.ocelot_kv_encoder_merge_partial(handle, srcHandle),
+          'ocelot_kv_encoder_merge_partial'
+        );
+      },
+      commitment() {
+        ensureAlive();
+        checkStatus(
+          exp.ocelot_kv_encoder_commitment(handle, P_COMMIT32),
+          'ocelot_kv_encoder_commitment'
+        );
+        syncViews();
+        return new Uint8Array(cachedBuf.slice(P_COMMIT32, P_COMMIT32 + 32));
+      },
       frameBytes,
       emitCellsView(cellStart, cellCount) {
         ensureAlive();
@@ -1733,6 +1905,7 @@ export async function loadOcelotWasm(source, options = {}) {
         arena = null;
       },
     };
+    kvEncHandles.set(obj, () => handle);
     liveChildren.add(obj);
     return obj;
   }
@@ -2268,6 +2441,13 @@ export async function loadOcelotWasm(source, options = {}) {
     statusString,
     allocBuffer,
     u8View,
+    streamAutoMaxCells(maxDiff = 0, schedule = OcelotSchedule.AUTO) {
+      assertModuleAlive('streamAutoMaxCells');
+      return streamAutoMaxCells(maxDiff, schedule);
+    },
+    decodeStreamWireHeader,
+    decodeSyncWireHeader,
+    decodeKvWireHeader,
     planStream,
     createStreamEncoder,
     createStreamDecoder,
@@ -2283,6 +2463,10 @@ export async function loadOcelotWasm(source, options = {}) {
       for (const ch of Array.from(liveChildren)) {
         ch.destroy();
       }
+      if (hdrStaging && scratch.raw) {
+        exp.free(hdrStaging.raw);
+      }
+      hdrStaging = null;
       if (scratch.raw) {
         exp.free(scratch.raw);
         scratch.raw = 0;

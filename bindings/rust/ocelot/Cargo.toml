@@ -1,13 +1,13 @@
 [package]
 name = "purrfec-ocelot"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
 repository = "https://github.com/catid/ocelot"
 homepage = "https://purrfec.com"
 documentation = "https://docs.rs/purrfec-ocelot"
 readme = "README.md"
-description = "Safe, zero-allocation SIMD hybrid rateless set reconciliation, KV sync, and SQLite page sync bindings (OCELOT_2.0)"
+description = "Safe, zero-allocation SIMD hybrid rateless set reconciliation, KV sync, and SQLite page sync bindings (OCELOT_2.0 / OCELOT_2.1)"
 keywords = ["set-reconciliation", "iblt", "sync", "sqlite", "simd"]
 categories = ["algorithms", "network-programming", "encoding", "api-bindings"]
 include = [
@@ -19,4 +19,4 @@ include = [
 ]
 
 [dependencies]
-purrfec-ocelot-sys = { version = "2.0.0", path = "../ocelot-sys" }
+purrfec-ocelot-sys = { version = "2.1.0", path = "../ocelot-sys" }

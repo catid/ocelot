@@ -1,4 +1,4 @@
-//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_2.0`, exact 78 exports).
+//! Safe, idiomatic Rust bindings for `catid/ocelot` (`OCELOT_2.0` / `OCELOT_2.1`, exact 80 exports).
 //!
 //! All workspaces are 64-byte aligned, owned by RAII [`StreamEncoder`], [`StreamDecoder`],
 //! [`SyncEncoder`], [`SyncDecoder`], and [`MtScratch`] handles, and freed deterministically
@@ -19,18 +19,32 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 pub use sys::{
-    OCELOT_API_VERSION, OCELOT_STREAM_FLAG_PINSKETCH_D32,
-    OCELOT_STREAM_PACKET0_CELLS, OCELOT_STREAM_PINSKETCH_BYTES,
-    OCELOT_STREAM_PINSKETCH_D32_CAPACITY, OCELOT_STREAM_WIRE_CONT_HEADER_BYTES,
-    OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32, OCELOT_STREAM_WIRE_FLAG_PRF_AES128_MMO,
-    OCELOT_STREAM_WIRE_HEADER_BYTES,
+    OCELOT_API_VERSION, OCELOT_KV_DEFAULT_INLINE, OCELOT_KV_FLAG_COMMITMENT,
+    OCELOT_KV_FLAG_NONE, OCELOT_KV_FLAG_PINSKETCH_D32, OCELOT_KV_FLAG_PUBLIC_SESSION,
+    OCELOT_KV_MAX_DIFF, OCELOT_KV_MAX_INLINE_BYTES, OCELOT_KV_PACKET0_CELLS,
+    OCELOT_KV_WIRE_CONT_HEADER_BYTES, OCELOT_KV_WIRE_HEADER_BYTES,
+    OCELOT_KV_WIRE_MAGIC_ANCHOR, OCELOT_KV_WIRE_MAGIC_CONT, OCELOT_KV_WIRE_MAJOR,
+    OCELOT_KV_WIRE_MINOR, OCELOT_PAGE_FLAG_DIGEST_ONLY, OCELOT_PAGE_FLAG_NONE,
+    OCELOT_PAGE_FLAG_PUBLIC_SESSION, OCELOT_PAGE_MAX_DIRTY_PAGES, OCELOT_PAGE_SUBBLOCKS,
+    OCELOT_PAGE_TAGS_BYTES, OCELOT_PAGE_WIRE_MAGIC_PATCH, OCELOT_PAGE_WIRE_MAGIC_SKETCH,
+    OCELOT_PAGE_WIRE_MAJOR, OCELOT_PAGE_WIRE_MINOR, OCELOT_STREAM_FLAG_COMMITMENT,
+    OCELOT_STREAM_FLAG_PINSKETCH_D32, OCELOT_STREAM_PACKET0_CELLS,
+    OCELOT_STREAM_PINSKETCH_BYTES, OCELOT_STREAM_PINSKETCH_D32_CAPACITY,
+    OCELOT_STREAM_WIRE_CONT_HEADER_BYTES, OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32,
+    OCELOT_STREAM_WIRE_FLAG_PRF_AES128_MMO, OCELOT_STREAM_WIRE_HEADER_BYTES,
     OCELOT_STREAM_WIRE_MAGIC_ANCHOR, OCELOT_STREAM_WIRE_MAGIC_CONT, OCELOT_SYNC_DEFAULT_MTU,
     OCELOT_SYNC_FLAG_PUBLIC_SESSION, OCELOT_SYNC_MAX_DIFF, OCELOT_SYNC_MAX_MTU,
     OCELOT_SYNC_MAX_THREADS, OCELOT_SYNC_MIN_MTU, OCELOT_SYNC_VTC_BYTES, OCELOT_SYNC_WIRE_G24,
     OCELOT_SYNC_WIRE_HEADER_BYTES, OCELOT_SYNC_WIRE_MAGIC, OCELOT_SYNC_WIRE_MAJOR,
     OCELOT_SYNC_WIRE_MINOR, OCELOT_SYNC_WIRE_MODE_MASK, OCELOT_SYNC_WIRE_STATELESS,
-    OCELOT_SYNC_WIRE_TIER_SHIFT, OCELOT_WORKSPACE_ALIGNMENT,
+    OCELOT_SYNC_WIRE_TIER_SHIFT, OCELOT_VERSION_MAJOR, OCELOT_VERSION_MINOR,
+    OCELOT_VERSION_PATCH, OCELOT_WORKSPACE_ALIGNMENT,
 };
+
+/// Schedule-aware default coded-cell capacity resolved when `StreamConfig.max_cells == 0`.
+pub const fn stream_auto_max_cells(max_diff: u32, schedule: Schedule) -> u32 {
+    sys::ocelot_stream_auto_max_cells(max_diff, schedule as sys::ocelot_schedule_t)
+}
 
 /// Runtime ISA dispatch backend selector.
 #[repr(i32)]
@@ -880,9 +894,11 @@ pub struct StreamConfig {
     pub isa: Isa,
     /// Include 256 B Packet-0 `PinSketch` (`d <= 32`, `4B`/`8B` keys).
     pub pinsketch_d32: bool,
+    /// Maintain incremental 32-byte set commitment on stateless (`max_keys == 0`) encoders.
+    pub track_commitment: bool,
     /// Provisioned local key-index capacity (`0` = stateless O(m) emission/subtraction).
     pub max_keys: u32,
-    /// Maximum coded cells per session (`1 ..= 16_777_216`).
+    /// Maximum coded cells per session (`0` = auto-sized via [`stream_auto_max_cells`]; `1 ..= 16_777_216` explicit).
     pub max_cells: u32,
     /// Maximum symmetric difference `|A Δ B|` (`0 ..= 2^30 - 1`).
     pub max_diff: u32,
@@ -892,7 +908,7 @@ pub struct StreamConfig {
     pub session_id: [u8; 16],
     /// Optional 256-bit authenticated channel exporter secret.
     pub exporter: Option<[u8; 32]>,
-    /// Reserved optional 32-byte unauthenticated whole-set consistency commitment.
+    /// Optional 32-byte whole-set consistency commitment produced by [`StreamEncoder::commitment`].
     pub remote_commitment: Option<[u8; 32]>,
 }
 
@@ -911,6 +927,7 @@ impl StreamConfig {
             prf: Prf::Aes128Mmo,
             isa: Isa::Auto,
             pinsketch_d32: false,
+            track_commitment: false,
             max_keys,
             max_cells,
             max_diff,
@@ -953,6 +970,12 @@ impl StreamConfig {
         self
     }
 
+    /// Builder: enables incremental 32-byte commitment tracking on stateless (`max_keys == 0`) encoders.
+    pub const fn with_track_commitment(mut self, enabled: bool) -> Self {
+        self.track_commitment = enabled;
+        self
+    }
+
     /// Builder: sets contiguous-prefix peel-gate threshold × 100 (`0` = disabled).
     pub const fn with_peel_gate_x100(mut self, peel_gate_x100: u32) -> Self {
         self.peel_gate_x100 = peel_gate_x100;
@@ -990,6 +1013,9 @@ impl StreamConfig {
         let mut flags = 0u16;
         if self.pinsketch_d32 {
             flags |= sys::OCELOT_STREAM_FLAG_PINSKETCH_D32;
+        }
+        if self.track_commitment {
+            flags |= sys::OCELOT_STREAM_FLAG_COMMITMENT;
         }
         let raw = sys::ocelot_stream_config_t {
             key_bytes: self.key_bytes,
@@ -1397,6 +1423,15 @@ impl<'s> StreamEncoder<'s> {
         check(unsafe {
             sys::ocelot_stream_encoder_merge_partial(self.handle.as_ptr(), src.handle.as_ptr())
         })
+    }
+
+    /// Exports the 32-byte order-independent remote set commitment (`remote_commitment_32`).
+    pub fn commitment(&self) -> Result<[u8; 32]> {
+        let mut out = [0u8; 32];
+        check(unsafe {
+            sys::ocelot_stream_encoder_commitment(self.handle.as_ptr(), out.as_mut_ptr())
+        })?;
+        Ok(out)
     }
 
     /// Emits coded cells `[cell_start .. cell_start + cell_count)` into `dst`, returning bytes written.
@@ -2579,7 +2614,7 @@ pub struct KvConfig {
     pub session_id: [u8; 16],
     /// Optional 32-byte authenticated channel exporter secret.
     pub exporter: Option<[u8; 32]>,
-    /// Reserved optional 32-byte unauthenticated whole-store consistency commitment.
+    /// Optional 32-byte whole-store consistency commitment produced by [`KvEncoder::commitment`].
     pub remote_commitment: Option<[u8; 32]>,
 }
 
@@ -2708,6 +2743,83 @@ impl KvPlan {
         })?;
         Ok(out)
     }
+}
+
+/// Decoded `OCKV` (`48 B` wire anchor) or `OCKC` (`20 B` wire continuation) header.
+///
+/// Note: The C representation `ocelot_kv_wire_header_t` is `52 B` (including 4 bytes of struct alignment),
+/// whereas serialized `OCKV` wire anchor headers are `48 B` (`OCELOT_KV_WIRE_HEADER_BYTES`) and `OCKC`
+/// continuation headers are `20 B` (`OCELOT_KV_WIRE_CONT_HEADER_BYTES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvWireHeader {
+    /// `OCELOT_KV_WIRE_MAGIC_ANCHOR` (`0x564B434F`) or `OCELOT_KV_WIRE_MAGIC_CONT` (`0x434B434F`).
+    pub magic: u32,
+    /// Wire major version (`OCELOT_KV_WIRE_MAJOR == 2` on anchor frames; `0` on continuation frames).
+    pub version_major: u8,
+    /// Wire minor version (`OCELOT_KV_WIRE_MINOR == 0`).
+    pub version_minor: u8,
+    /// Key width in bytes (`4`, `8`, `16`, or `32`).
+    pub key_bytes: u8,
+    /// Packed `OCKV` / `OCKC` wire selector byte (`bit0=MULTISET, bit1=VARLEN, bit2=PINSKETCH_D32, bit3=AES128_MMO, bits4..5=schedule`).
+    pub mode_flags: u8,
+    /// Resolved inline value slot capacity in `[0, 512]` (present on anchor frames; `0` on continuation frames).
+    pub value_slot_bytes: u16,
+    /// First coded-cell index carried by this frame.
+    pub cell_start: u32,
+    /// Number of coded cells carried by this frame (`1..=65535` on continuation frames).
+    pub cell_count: u32,
+    /// `16 B` session ID on anchor frames; low `8 B` session tag + `8` zero bytes on continuation frames.
+    pub session_id: [u8; 16],
+    /// 128-bit remote VTC checksum on anchor frames (`[0; 16]` on continuation frames).
+    pub vtc_sum128: [u8; 16],
+}
+
+impl KvWireHeader {
+    /// Decodes an `OCKV` (`48 B`) or `OCKC` (`20 B`) wire header from `src`, returning `(header, bytes_consumed)`.
+    pub fn decode(src: &[u8]) -> Result<(Self, usize)> {
+        let mut raw = sys::ocelot_kv_wire_header_t {
+            magic: 0,
+            version_major: 0,
+            version_minor: 0,
+            key_bytes: 0,
+            mode_flags: 0,
+            value_slot_bytes: 0,
+            reserved_u16: 0,
+            cell_start: 0,
+            cell_count: 0,
+            session_id: [0u8; 16],
+            vtc_sum128: [0u8; 16],
+        };
+        let ptr = if src.is_empty() {
+            EMPTY_FRAME_SENTINEL.as_ptr().cast::<c_void>()
+        } else {
+            src.as_ptr().cast::<c_void>()
+        };
+        let mut consumed = 0usize;
+        check(unsafe {
+            sys::ocelot_kv_wire_header_decode(ptr, src.len(), &mut raw, &mut consumed)
+        })?;
+        Ok((
+            Self {
+                magic: raw.magic,
+                version_major: raw.version_major,
+                version_minor: raw.version_minor,
+                key_bytes: raw.key_bytes,
+                mode_flags: raw.mode_flags,
+                value_slot_bytes: raw.value_slot_bytes,
+                cell_start: raw.cell_start,
+                cell_count: raw.cell_count,
+                session_id: raw.session_id,
+                vtc_sum128: raw.vtc_sum128,
+            },
+            consumed,
+        ))
+    }
+}
+
+/// Decodes an `OCKV` (`48 B` anchor) or `OCKC` (`20 B` continuation) wire frame header.
+pub fn decode_kv_wire_header(src: &[u8]) -> Result<(KvWireHeader, usize)> {
+    KvWireHeader::decode(src)
 }
 
 /// Borrowed batch descriptor for [`KvEncoder::ingest_batch`] and [`KvDecoder::ingest_local_batch`].
@@ -2907,6 +3019,22 @@ impl KvEncoder {
         })
     }
 
+    /// Homomorphically merges an independently ingested stateless (`max_records == 0`) shard `src` into `self`.
+    pub fn merge_partial(&mut self, src: &Self) -> Result<()> {
+        check(unsafe {
+            sys::ocelot_kv_encoder_merge_partial(self.handle.as_ptr(), src.handle.as_ptr())
+        })
+    }
+
+    /// Exports the 32-byte session-keyed whole-store consistency commitment (`remote_commitment_32`).
+    pub fn commitment(&self) -> Result<[u8; 32]> {
+        let mut out = [0u8; 32];
+        check(unsafe {
+            sys::ocelot_kv_encoder_commitment(self.handle.as_ptr(), out.as_mut_ptr())
+        })?;
+        Ok(out)
+    }
+
     /// Emits `cell_count` coded cells starting at `cell_start` into a freshly allocated `Vec<u8>`.
     pub fn emit_cells(&mut self, cell_start: u32, cell_count: u32) -> Result<Vec<u8>> {
         let use_pin = (self.cfg.flags & sys::OCELOT_KV_FLAG_PINSKETCH_D32) != 0;
@@ -2999,6 +3127,38 @@ impl KvDecoder {
     /// Precomputed [`KvPlan`] for this decoder.
     pub const fn plan(&self) -> &KvPlan {
         &self.plan
+    }
+
+    /// Resets the decoder (optionally retaining ingested local records under a new `session_id`).
+    pub fn reset(&mut self, next_cfg: Option<&KvConfig>, keep_records: bool) -> Result<()> {
+        match next_cfg {
+            Some(nc) => {
+                let next_plan = nc.plan(1)?;
+                nc.with_raw(|raw_cfg| {
+                    check(unsafe {
+                        sys::ocelot_kv_decoder_reset(
+                            self.handle.as_ptr(),
+                            raw_cfg,
+                            core::ptr::null(),
+                            u32::from(keep_records),
+                        )
+                    })
+                })?;
+                self.cfg = *nc;
+                self.plan = next_plan;
+            }
+            None => {
+                check(unsafe {
+                    sys::ocelot_kv_decoder_reset(
+                        self.handle.as_ptr(),
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        u32::from(keep_records),
+                    )
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Ingests local key-value or multiset records.
@@ -3373,6 +3533,37 @@ impl PageSync {
     /// Precomputed [`PagePlan`] for this handle.
     pub const fn plan(&self) -> &PagePlan {
         &self.plan
+    }
+
+    /// Resets the page sync engine (optionally retaining ingested pages across session rotation).
+    pub fn reset(&mut self, next_cfg: Option<&PageConfig>, keep_pages: bool) -> Result<()> {
+        match next_cfg {
+            Some(nc) => {
+                let next_plan = nc.plan(1)?;
+                nc.with_raw(|raw_cfg| {
+                    check(unsafe {
+                        sys::ocelot_page_sync_reset(
+                            self.handle.as_ptr(),
+                            raw_cfg,
+                            core::ptr::null(),
+                            u32::from(keep_pages),
+                        )
+                    })
+                })?;
+                self.plan = next_plan;
+            }
+            None => {
+                check(unsafe {
+                    sys::ocelot_page_sync_reset(
+                        self.handle.as_ptr(),
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        u32::from(keep_pages),
+                    )
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Ingests contiguous pages (`page_nos.len()` pages with byte stride `page_stride`, `0` = `page_bytes`).

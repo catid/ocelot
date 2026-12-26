@@ -154,8 +154,15 @@ EXPECTED_61_SYMBOLS: Tuple[str, ...] = (
     "ocelot_sync_wire_header_decode",
     "ocelot_workspace_alignment",
 )
-EXPECTED_50_SYMBOLS = EXPECTED_61_SYMBOLS
-EXPECTED_59_SYMBOLS = EXPECTED_50_SYMBOLS
+EXPECTED_78_OCELOT_2_0_SYMBOLS: Tuple[str, ...] = EXPECTED_61_SYMBOLS
+EXPECTED_2_OCELOT_2_1_SYMBOLS: Tuple[str, ...] = (
+    "ocelot_kv_encoder_commitment",
+    "ocelot_stream_encoder_commitment",
+)
+EXPECTED_80_ALL_SYMBOLS: Tuple[str, ...] = tuple(sorted(set(EXPECTED_78_OCELOT_2_0_SYMBOLS) | set(EXPECTED_2_OCELOT_2_1_SYMBOLS)))
+EXPECTED_61_SYMBOLS = EXPECTED_80_ALL_SYMBOLS
+EXPECTED_50_SYMBOLS = EXPECTED_80_ALL_SYMBOLS
+EXPECTED_59_SYMBOLS = EXPECTED_80_ALL_SYMBOLS
 
 EXPECTED_15_KERNEL_SLOTS: Tuple[str, ...] = (
     "prf_eval_batch",
@@ -919,30 +926,44 @@ def parse_version_map_symbols(map_text: str) -> Tuple[List[str], List[str]]:
     errors: List[str] = []
     clean = "\n".join(ln.split("#", 1)[0] for ln in strip_comments_and_strings(map_text).splitlines())
     if re.search(r"\bOCELOT_1\.0\b", clean):
-        errors.append("cmake/ocelot.map: forbidden legacy OCELOT_1.0 block (single OCELOT_2.0 ABI required)")
-    if clean.count("{") != 1 or clean.count("}") != 1:
-        return [], [f"cmake/ocelot.map: expected strictly 1 version block (OCELOT_2.0), found {clean.count('{')} block(s)"]
-    m1 = re.fullmatch(r"\s*OCELOT_2\.0\s*\{([^}]*)\}\s*;\s*", clean, re.DOTALL)
-    if not m1:
-        return [], ["cmake/ocelot.map: must contain strictly one standalone OCELOT_2.0 { ... }; block with no extra version nodes"]
-    body1 = m1.group(1)
+        errors.append("cmake/ocelot.map: forbidden legacy OCELOT_1.0 block")
+    if clean.count("{") != 2 or clean.count("}") != 2:
+        return [], [f"cmake/ocelot.map: expected strictly 2 version blocks (OCELOT_2.0 + OCELOT_2.1), found {clean.count('{')} block(s)"]
+    m12 = re.fullmatch(
+        r"\s*OCELOT_2\.0\s*\{([^}]*)\}\s*;\s*OCELOT_2\.1\s*\{([^}]*)\}\s*OCELOT_2\.0\s*;\s*",
+        clean,
+        re.DOTALL,
+    )
+    if not m12:
+        return [], ["cmake/ocelot.map: must contain strictly OCELOT_2.0 { ... }; followed by OCELOT_2.1 { ... } OCELOT_2.0;"]
+    body1, body2 = m12.group(1), m12.group(2)
     gm1 = re.search(r"global\s*:(.*?)local\s*:(.*)", body1, re.DOTALL)
     if not gm1:
         return [], ["cmake/ocelot.map: missing explicit global: ... local: ... sections in OCELOT_2.0"]
+    gm2 = re.fullmatch(r"\s*global\s*:(.*)", body2, re.DOTALL)
+    if not gm2:
+        return [], ["cmake/ocelot.map: missing explicit global: section in OCELOT_2.1"]
     global_sec1, local_sec1 = gm1.group(1), gm1.group(2)
-    if "*" in global_sec1 or "?" in global_sec1:
-        errors.append("cmake/ocelot.map: forbidden wildcard in OCELOT_2.0 global: export list")
+    global_sec2 = gm2.group(1)
+    if "*" in global_sec1 or "?" in global_sec1 or "*" in global_sec2 or "?" in global_sec2:
+        errors.append("cmake/ocelot.map: forbidden wildcard in global: export list")
     if "*" not in local_sec1:
         errors.append("cmake/ocelot.map: OCELOT_2.0 local: section must hide all non-listed symbols via '*;'")
     syms1 = [tok.strip() for tok in global_sec1.split(";") if tok.strip()]
-    if len(syms1) != len(set(syms1)):
-        errors.append("cmake/ocelot.map: duplicate symbol in OCELOT_2.0 global list")
-    if sorted(syms1) != list(EXPECTED_59_SYMBOLS):
+    syms2 = [tok.strip() for tok in global_sec2.split(";") if tok.strip()]
+    if len(syms1) != len(set(syms1)) or len(syms2) != len(set(syms2)) or (set(syms1) & set(syms2)):
+        errors.append("cmake/ocelot.map: duplicate symbol in OCELOT_2.0/OCELOT_2.1 global list")
+    if sorted(syms1) != list(EXPECTED_78_OCELOT_2_0_SYMBOLS):
         errors.append(
-            f"cmake/ocelot.map: OCELOT_2.0 symbols ({len(syms1)}) != expected {len(EXPECTED_59_SYMBOLS)} "
-            f"(diff={sorted(set(syms1) ^ set(EXPECTED_59_SYMBOLS))})"
+            f"cmake/ocelot.map: OCELOT_2.0 symbols ({len(syms1)}) != expected {len(EXPECTED_78_OCELOT_2_0_SYMBOLS)} "
+            f"(diff={sorted(set(syms1) ^ set(EXPECTED_78_OCELOT_2_0_SYMBOLS))})"
         )
-    return syms1, errors
+    if sorted(syms2) != list(EXPECTED_2_OCELOT_2_1_SYMBOLS):
+        errors.append(
+            f"cmake/ocelot.map: OCELOT_2.1 symbols ({len(syms2)}) != expected {len(EXPECTED_2_OCELOT_2_1_SYMBOLS)} "
+            f"(diff={sorted(set(syms2) ^ set(EXPECTED_2_OCELOT_2_1_SYMBOLS))})"
+        )
+    return syms1 + syms2, errors
 
 
 def parse_header_api_symbols(hdr_text: str) -> List[str]:
@@ -3511,7 +3532,7 @@ FROZEN_C99_ABI_VERIFY_SNIPPET: str = """
     typedef char chk_off_##ST##_##FLD[(offsetof(ST, FLD) == (OFF) && sizeof(((ST *)0)->FLD) == (SZ)) ? 1 : -1]
 
 typedef char chk_ver_consts[
-    (OCELOT_VERSION_MAJOR == 2 && OCELOT_VERSION_MINOR == 0 && OCELOT_VERSION_PATCH == 0 &&
+    (OCELOT_VERSION_MAJOR == 2 && OCELOT_VERSION_MINOR == 1 && OCELOT_VERSION_PATCH == 0 &&
      OCELOT_API_VERSION == 2 && OCELOT_SYNC_MAX_THREADS == 64u) ? 1 : -1];
 
 #define OC20_CHK_SIZE(ST, SZ)     typedef char chk_sz_##ST[(sizeof(ST) == (SZ)) ? 1 : -1]
@@ -3654,6 +3675,7 @@ static void ocelot_c99_prototype_freeze_check(void) {
     ocelot_status_t (*p18)(ocelot_stream_encoder_t *, const void *) = &ocelot_stream_encoder_remove_key;
     ocelot_status_t (*p19)(ocelot_stream_encoder_t *, const ocelot_stream_encoder_t *) = &ocelot_stream_encoder_merge_partial;
     ocelot_status_t (*p20)(ocelot_stream_encoder_t *, uint32_t, uint32_t, void *, size_t, size_t *) = &ocelot_stream_encoder_emit_cells;
+    ocelot_status_t (*p20b)(const ocelot_stream_encoder_t *, uint8_t *) = &ocelot_stream_encoder_commitment;
 
     ocelot_status_t (*p21)(const ocelot_stream_config_t *, void *, size_t, const ocelot_exec_t *, ocelot_stream_decoder_t **) = &ocelot_stream_decoder_init;
     ocelot_status_t (*p22)(const ocelot_stream_config_t *, const ocelot_allocator_t *, const ocelot_exec_t *, ocelot_stream_decoder_t **) = &ocelot_stream_decoder_create;
@@ -3699,6 +3721,7 @@ static void ocelot_c99_prototype_freeze_check(void) {
     ocelot_status_t (*k09)(ocelot_kv_encoder_t *, const void *, const void *, uint32_t, int32_t) = &ocelot_kv_encoder_upsert;
     ocelot_status_t (*k10)(ocelot_kv_encoder_t *, const ocelot_kv_encoder_t *) = &ocelot_kv_encoder_merge_partial;
     ocelot_status_t (*k11)(ocelot_kv_encoder_t *, uint32_t, uint32_t, void *, size_t, size_t *) = &ocelot_kv_encoder_emit_cells;
+    ocelot_status_t (*k11b)(const ocelot_kv_encoder_t *, uint8_t *) = &ocelot_kv_encoder_commitment;
     ocelot_status_t (*k12)(const ocelot_kv_config_t *, void *, size_t, const ocelot_exec_t *, ocelot_kv_decoder_t **) = &ocelot_kv_decoder_init;
     ocelot_status_t (*k13)(const ocelot_kv_config_t *, const ocelot_allocator_t *, const ocelot_exec_t *, ocelot_kv_decoder_t **) = &ocelot_kv_decoder_create;
     void (*k14)(ocelot_kv_decoder_t *) = &ocelot_kv_decoder_destroy;
@@ -3719,7 +3742,7 @@ static void ocelot_c99_prototype_freeze_check(void) {
     ocelot_status_t (*g09)(ocelot_page_sync_t *, const void *, size_t, ocelot_page_lookup_fn_t, void *, ocelot_page_result_t *) = &ocelot_page_sync_apply;
 
     (void)k01; (void)k02; (void)k03; (void)k04; (void)k05; (void)k06; (void)k07; (void)k08; (void)k09; (void)k10;
-    (void)k11; (void)k12; (void)k13; (void)k14; (void)k15; (void)k16; (void)k17; (void)k18; (void)k19;
+    (void)k11; (void)k11b; (void)k12; (void)k13; (void)k14; (void)k15; (void)k16; (void)k17; (void)k18; (void)k19;
     (void)g01; (void)g02; (void)g03; (void)g04; (void)g05; (void)g06; (void)g07; (void)g08; (void)g09;
 
     void (*cb_task)(void *, uint32_t, uint32_t) = (ocelot_task_fn_t)0;
@@ -3730,7 +3753,7 @@ static void ocelot_c99_prototype_freeze_check(void) {
 
     (void)p01; (void)p02; (void)p03; (void)p04; (void)p05; (void)p06; (void)p07; (void)p08;
     (void)p09; (void)p10; (void)p11; (void)p12; (void)p13; (void)p14; (void)p15; (void)p16;
-    (void)p17; (void)p18; (void)p19; (void)p20; (void)p21; (void)p22; (void)p23; (void)p24;
+    (void)p17; (void)p18; (void)p19; (void)p20; (void)p20b; (void)p21; (void)p22; (void)p23; (void)p24;
     (void)p25; (void)p26; (void)p27; (void)p28; (void)p29; (void)p30; (void)p31;
     (void)v01; (void)v02; (void)v03; (void)v04; (void)v05; (void)v06; (void)v07; (void)v08;
     (void)v09; (void)v10; (void)v11; (void)v12; (void)v13; (void)v14; (void)v15; (void)v16;
@@ -4892,8 +4915,11 @@ def _make_clean_virtual_repo() -> VirtualFS:
     )
     files["cmake/ocelot.map"] = (
         "OCELOT_2.0 {\n    global:\n"
-        + "".join(f"        {s};\n" for s in EXPECTED_59_SYMBOLS)
-        + "    local:\n        *;\n};\n"
+        + "".join(f"        {s};\n" for s in EXPECTED_78_OCELOT_2_0_SYMBOLS)
+        + "    local:\n        *;\n};\n\n"
+        + "OCELOT_2.1 {\n    global:\n"
+        + "".join(f"        {s};\n" for s in EXPECTED_2_OCELOT_2_1_SYMBOLS)
+        + "} OCELOT_2.0;\n"
     )
     files["include/ocelot.h"] = (
         "/* OCELOT_SYNTHETIC_MINIMAL_HDR */\n#ifndef OCELOT_H\n#define OCELOT_H\n"
@@ -5464,8 +5490,8 @@ def run_self_tests() -> int:
     expect(any("S2:" in e for e in audit_source_tree(mfs)), "missing OCELOT_1.0 sync symbol in ocelot.map not caught")
 
     mfs = clean.clone()
-    mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"] + "\nOCELOT_2.1 { } OCELOT_2.0;\n"
-    expect(any("S2:" in e for e in audit_source_tree(mfs)), "appended OCELOT_1.1 { } OCELOT_1.0; block in ocelot.map not caught")
+    mfs.files["cmake/ocelot.map"] = mfs.files["cmake/ocelot.map"] + "\nOCELOT_2.2 { } OCELOT_2.1;\n"
+    expect(any("S2:" in e for e in audit_source_tree(mfs)), "appended OCELOT_2.2 { } OCELOT_2.1; block in ocelot.map not caught")
 
     # 26b..26j. Wave 2 sync specialization & fastpath negative mutation self-tests (Blueprint §6.6):
     # (1) Disable G24 head-size selection -> MUST reject!

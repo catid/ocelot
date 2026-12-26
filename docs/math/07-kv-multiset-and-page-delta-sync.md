@@ -81,7 +81,7 @@ with `128`-bit carry-folding modular multiplication `kv_fp61_mul` (`0` hardware 
 (S_1^2 - S_0 S_2) \bmod p = \bigl(-u_1 u_2 (\tau_1 - \tau_2)^2\bigr) \bmod p \ne 0
 ```
 
-(`kv_mersenne61_multiset_cauchy_schwarz`).
+(`kv_mersenne61_multiset_cauchy_schwarz`); at peel time, the centered residue $`\Delta \mu \in [-(p-1)/2,\, (p-1)/2]`$ is cross-checked against $`C \pmod{2^{32}}`$ and range-guarded to $`[-2^{31}+1,\, 2^{31}-1]`$ (returning `OCELOT_CAPACITY` if $`\Delta \mu`$ exceeds signed `int32` range).
 
 ---
 
@@ -97,7 +97,7 @@ Y_r(X) = \bigoplus_{j = 0}^{63} (\alpha^{(r + 1) j}) \cdot X_j \in \mathrm{GF}(2
    - Outer page cells (`OCPG` `2.0`) use the `GF(2^64)` (`0x1B`) rank-1 Cauchy–Schwarz locator moments on 32-bit `page_no` paired with an $`\mathbb{F}_2`$-linear page representation (`16 B` `128`-bit page digest $`\oplus`$ either `96 B` packed `64 × 12`-bit sub-block tags in `PATCH_1RTT` or $`2t \cdot B_s`$ syndrome bytes in `ONEWAY_0RTT`).
    - Whenever a coded cell isolates a single changed page $`p_0`$ — **regardless** of how many of its `64` sub-blocks changed ($`u \in [1, 64]`$, including a `64/64`-sub-block B-tree page split with $`u \gt t`$) — the outer cell peels $`p_0`$ out of every other visited cell identically with **zero peeling stall**!
 2. **`1.0 RTT` Tag-Sketch + Cauchy Collision Rescue (`OCELOT_PAGE_MODE_PATCH_1RTT`, `page_tag_plus_rescue_exact_recovery`):**
-   - Replica $`B`$ emits `OCPG` cells carrying `96 B` of packed `12`-bit sub-block tags (`140 B` wire cell). Primary $`A`$ peels the changed page set, compares its local `12`-bit sub-block tags against Replica $`B`$'s recovered tags to transmit raw sub-blocks on the tag-mismatch set $`E`$, and appends $`2 t_{\mathrm{rescue}}`$ ($`t_{\mathrm{rescue}} \in \{1, 2\}`$) `0x11D` syndrome rows $`Y(X_A)`$.
+   - Replica $`B`$ emits `OCPG` cells carrying `96 B` of packed `12`-bit sub-block tags (`140 B` wire cell, or `44 B` page-digest-only cells under `OCELOT_PAGE_FLAG_DIGEST_ONLY`). Primary $`A`$ peels the changed page set, compares its local `12`-bit sub-block tags against Replica $`B`$'s recovered tags to transmit raw sub-blocks on the tag-mismatch set $`E`$, and appends $`2 t_{\mathrm{rescue}}`$ ($`t_{\mathrm{rescue}} \in \{1, 2\}`$) `0x11D` syndrome rows $`Y(X_A)`$.
    - Replacing sub-blocks on $`E`$ leaves strictly the `12`-bit tag-collision support $`\mathrm{supp}(X_A \oplus \tilde{X}) = \mathrm{supp}(X_A \oplus X_B) \setminus E`$ (expected cardinality $`\le 64 / 4096 = 0.0156`$ sub-blocks even on a completely rewritten page). Evaluating $`Y(X_A) \oplus Y(\tilde{X}) = Y(X_A \oplus \tilde{X})`$, Berlekamp–Massey + Chien + Forney over `0x11D` heals up to $`t_{\mathrm{rescue}}`$ tag collisions deterministically, certified by the `128`-bit target page digest and `128`-bit `OCPD` patch MAC.
 3. **`0.5 RTT` One-Way Inline Sub-Page Healing (`OCELOT_PAGE_MODE_ONEWAY_0RTT`):**
    - Primary $`A`$ streams `OCPG` cells carrying $`Y(X_A)`$ ($`t \in \{1, 2, 4, 8\}`$, default `4`). Replica $`B`$ subtracts its local syndromes $`Y(X_B)`$, peels every changed page, heals all sparse mutations ($`1 \le u \le t`$ dirty sub-blocks, plus sparse new pages with $`\le t`$ nonzero sub-blocks) in `0.5 RTT` via `page_cauchy0x11d_apply_64b`, verifies the `128`-bit primary page digest, and reports heavy splits ($`u \gt t`$) in `result.needs_full_fetch` with zero cascade failure.

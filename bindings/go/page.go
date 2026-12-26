@@ -12,6 +12,7 @@ extern void ocelot_go_free_aligned(void *ptr);
 typedef struct {
     ocelot_page_config_t cfg;
     uint8_t exporter[32];
+    ocelot_exec_t exec;
     ocelot_page_plan_t plan;
     ocelot_page_result_t res;
     size_t out_size;
@@ -183,6 +184,15 @@ type PageConfig struct {
 	Exporter        *[32]byte
 }
 
+func (c PageConfig) cloneValue() PageConfig {
+	out := c
+	if c.Exporter != nil {
+		cp := *c.Exporter
+		out.Exporter = &cp
+	}
+	return out
+}
+
 type PagePlan struct {
 	Alignment             int
 	WorkspaceBytes        int
@@ -195,6 +205,53 @@ type PagePlan struct {
 	ResolvedCorrectT      uint32
 	ResolvedMaxCells      uint32
 	ActiveISA             ISA
+}
+
+func pagePlanFromC(cp C.ocelot_page_plan_t) (PagePlan, error) {
+	align, err := checkedSizeToInt(cp.alignment)
+	if err != nil {
+		return PagePlan{}, err
+	}
+	ws, err := checkedSizeToInt(cp.workspace_bytes)
+	if err != nil {
+		return PagePlan{}, err
+	}
+	mt, err := checkedSizeToInt(cp.mt_worker_scratch_bytes)
+	if err != nil {
+		return PagePlan{}, err
+	}
+	scb, err := checkedSizeToInt(cp.sketch_cell_bytes)
+	if err != nil {
+		return PagePlan{}, err
+	}
+	anc, err := checkedSizeToInt(cp.anchor_sketch_bytes)
+	if err != nil {
+		return PagePlan{}, err
+	}
+	mp, err := checkedSizeToInt(cp.max_patch_bytes)
+	if err != nil {
+		return PagePlan{}, err
+	}
+	return PagePlan{
+		Alignment:             align,
+		WorkspaceBytes:        ws,
+		MtWorkerScratchBytes:  mt,
+		SketchCellBytes:       scb,
+		AnchorSketchBytes:     anc,
+		MaxPatchBytes:         mp,
+		ResolvedPageBytes:     uint32(cp.resolved_page_bytes),
+		ResolvedSubblockBytes: uint32(cp.resolved_subblock_bytes),
+		ResolvedCorrectT:      uint32(cp.resolved_correct_t),
+		ResolvedMaxCells:      uint32(cp.resolved_max_cells),
+		ActiveISA:             ISA(cp.active_isa),
+	}, nil
+}
+
+func pageTotalMtScratchBytes(numThreads uint32, perWorker C.size_t) (C.size_t, error) {
+	if numThreads <= 1 {
+		return 0, nil
+	}
+	return checkedMulSize(perWorker, numThreads-1)
 }
 
 func fillPageConfigC(cs *C.ocelot_go_page_cscratch_t, cfg PageConfig) error {
@@ -232,25 +289,23 @@ func (cfg PageConfig) Plan(maxThreads uint32) (PagePlan, error) {
 	if err := checkStatus(C.ocelot_page_plan(&cs.cfg, C.uint32_t(maxThreads), &cs.plan)); err != nil {
 		return PagePlan{}, err
 	}
-	align, _ := checkedSizeToInt(cs.plan.alignment)
-	ws, _ := checkedSizeToInt(cs.plan.workspace_bytes)
-	mt, _ := checkedSizeToInt(cs.plan.mt_worker_scratch_bytes)
-	scb, _ := checkedSizeToInt(cs.plan.sketch_cell_bytes)
-	anc, _ := checkedSizeToInt(cs.plan.anchor_sketch_bytes)
-	mp, _ := checkedSizeToInt(cs.plan.max_patch_bytes)
-	return PagePlan{
-		Alignment:             align,
-		WorkspaceBytes:        ws,
-		MtWorkerScratchBytes:  mt,
-		SketchCellBytes:       scb,
-		AnchorSketchBytes:     anc,
-		MaxPatchBytes:         mp,
-		ResolvedPageBytes:     uint32(cs.plan.resolved_page_bytes),
-		ResolvedSubblockBytes: uint32(cs.plan.resolved_subblock_bytes),
-		ResolvedCorrectT:      uint32(cs.plan.resolved_correct_t),
-		ResolvedMaxCells:      uint32(cs.plan.resolved_max_cells),
-		ActiveISA:             ISA(cs.plan.active_isa),
-	}, nil
+	return pagePlanFromC(cs.plan)
+}
+
+// NewPageSyncMtScratch allocates MT scratch + persistent worker pool for PageSync.
+func NewPageSyncMtScratch(cfg PageConfig, maxThreads uint32) (*MtScratch, error) {
+	if maxThreads == 0 || maxThreads > MaxThreadsConst {
+		return nil, StatusError{Code: StatusInvalidSize}
+	}
+	plan, err := cfg.Plan(maxThreads)
+	if err != nil {
+		return nil, err
+	}
+	need, err := pageTotalMtScratchBytes(maxThreads, C.size_t(plan.MtWorkerScratchBytes))
+	if err != nil {
+		return nil, err
+	}
+	return newMtScratchOwned(need, maxThreads)
 }
 
 type PageAction struct {
@@ -270,48 +325,195 @@ type PageResult struct {
 }
 
 type PageSync struct {
-	mu     sync.Mutex
-	handle *C.ocelot_page_sync_t
-	arena  unsafe.Pointer
-	cs     *C.ocelot_go_page_cscratch_t
-	plan   PagePlan
+	mu           sync.Mutex
+	handle       *C.ocelot_page_sync_t
+	arena        unsafe.Pointer
+	cs           *C.ocelot_go_page_cscratch_t
+	cfg          PageConfig
+	plan         PagePlan
+	numThreads   uint32
+	boundScratch *mtScratchState
+	scratch      *MtScratch
+	ownsScratch  bool
+	closed       bool
 }
 
-func NewPageSync(cfg PageConfig) (*PageSync, error) {
-	plan, err := cfg.Plan(1)
-	if err != nil {
-		return nil, err
+func newPageSyncImpl(cfg PageConfig, numThreads uint32, scratch *MtScratch, ownsScratch bool) (*PageSync, error) {
+	if numThreads == 0 || numThreads > MaxThreadsConst {
+		return nil, StatusError{Code: StatusInvalidSize}
 	}
+	cfgCopy := cfg.cloneValue()
 	cs := C.ocelot_go_page_cscratch_new()
 	if cs == nil {
 		return nil, StatusError{Code: StatusCapacity}
 	}
-	if err := fillPageConfigC(cs, cfg); err != nil {
+	if err := fillPageConfigC(cs, cfgCopy); err != nil {
 		C.ocelot_go_page_cscratch_free(cs)
 		return nil, err
 	}
-	arena := C.ocelot_go_alloc_aligned(C.size_t(WorkspaceAlignmentConst), C.size_t(plan.WorkspaceBytes))
+	if err := checkStatus(C.ocelot_page_plan(&cs.cfg, C.uint32_t(numThreads), &cs.plan)); err != nil {
+		C.ocelot_go_page_cscratch_free(cs)
+		return nil, err
+	}
+	plan, err := pagePlanFromC(cs.plan)
+	if err != nil {
+		C.ocelot_go_page_cscratch_free(cs)
+		return nil, err
+	}
+	needScr, err := pageTotalMtScratchBytes(numThreads, cs.plan.mt_worker_scratch_bytes)
+	if err != nil {
+		C.ocelot_go_page_cscratch_free(cs)
+		return nil, err
+	}
+	var ownScr *MtScratch
+	if numThreads > 1 && scratch == nil {
+		ownScr, err = newMtScratchOwned(needScr, numThreads)
+		if err != nil {
+			C.ocelot_go_page_cscratch_free(cs)
+			return nil, err
+		}
+		scratch = ownScr
+		ownsScratch = true
+	}
+	var execPtr *C.ocelot_exec_t
+	var boundScr *mtScratchState
+	if numThreads > 1 {
+		boundScr, err = scratch.retainExec(&cs.exec, numThreads, needScr)
+		if err != nil {
+			if ownScr != nil {
+				ownScr.Close()
+			}
+			C.ocelot_go_page_cscratch_free(cs)
+			return nil, err
+		}
+		execPtr = &cs.exec
+	}
+	arena := C.ocelot_go_alloc_aligned(C.size_t(WorkspaceAlignmentConst), cs.plan.workspace_bytes)
 	if arena == nil {
+		if boundScr != nil {
+			boundScr.release()
+		}
+		if ownScr != nil {
+			ownScr.Close()
+		}
 		C.ocelot_go_page_cscratch_free(cs)
 		return nil, StatusError{Code: StatusCapacity}
 	}
 	var h *C.ocelot_page_sync_t
-	if err := checkStatus(C.ocelot_page_sync_init(&cs.cfg, arena, C.size_t(plan.WorkspaceBytes), nil, &h)); err != nil {
-		C.ocelot_go_free_aligned(arena)
-		C.ocelot_go_page_cscratch_free(cs)
-		return nil, err
+	if boundScr != nil {
+		boundScr.execMu.Lock()
 	}
-	ps := &PageSync{handle: h, arena: arena, cs: cs, plan: plan}
+	initErr := checkStatus(C.ocelot_page_sync_init(&cs.cfg, arena, cs.plan.workspace_bytes, execPtr, &h))
+	if boundScr != nil {
+		boundScr.execMu.Unlock()
+	}
+	if initErr != nil {
+		C.ocelot_go_free_aligned(arena)
+		if boundScr != nil {
+			boundScr.release()
+		}
+		if ownScr != nil {
+			ownScr.Close()
+		}
+		C.ocelot_go_page_cscratch_free(cs)
+		return nil, initErr
+	}
+	ps := &PageSync{
+		handle:       h,
+		arena:        arena,
+		cs:           cs,
+		cfg:          cfgCopy,
+		plan:         plan,
+		numThreads:   numThreads,
+		boundScratch: boundScr,
+		scratch:      scratch,
+		ownsScratch:  ownsScratch,
+	}
 	runtime.SetFinalizer(ps, (*PageSync).Close)
 	return ps, nil
 }
 
-func (p *PageSync) Plan() PagePlan { return p.plan }
+func NewPageSync(cfg PageConfig) (*PageSync, error) {
+	return newPageSyncImpl(cfg, 1, nil, false)
+}
 
-func (p *PageSync) IngestContiguousPages(pageNos []uint32, pages []byte, pageStride int) error {
+func NewPageSyncWithThreads(cfg PageConfig, numThreads uint32) (*PageSync, error) {
+	return newPageSyncImpl(cfg, numThreads, nil, false)
+}
+
+func NewPageSyncWithScratch(cfg PageConfig, numThreads uint32, scratch *MtScratch) (*PageSync, error) {
+	if numThreads > 1 && scratch == nil {
+		return nil, StatusError{Code: StatusInvalidInput}
+	}
+	return newPageSyncImpl(cfg, numThreads, scratch, false)
+}
+
+func (p *PageSync) Plan() PagePlan {
+	if p == nil {
+		return PagePlan{}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.handle == nil {
+	return p.plan
+}
+
+func (p *PageSync) Reset(cfg *PageConfig, keepPages bool) error {
+	if p == nil {
+		return StatusError{Code: StatusBadState}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.handle == nil {
+		return StatusError{Code: StatusBadState}
+	}
+	nextCfg := p.cfg
+	if cfg != nil {
+		nextCfg = cfg.cloneValue()
+	}
+	if err := fillPageConfigC(p.cs, nextCfg); err != nil {
+		return err
+	}
+	if err := checkStatus(C.ocelot_page_plan(&p.cs.cfg, C.uint32_t(p.numThreads), &p.cs.plan)); err != nil {
+		return err
+	}
+	nextPlan, err := pagePlanFromC(p.cs.plan)
+	if err != nil {
+		return err
+	}
+	var execPtr *C.ocelot_exec_t
+	if p.numThreads > 1 {
+		needScr, err := pageTotalMtScratchBytes(p.numThreads, p.cs.plan.mt_worker_scratch_bytes)
+		if err != nil {
+			return err
+		}
+		if err := p.boundScratch.fillRetainedExec(&p.cs.exec, p.numThreads, needScr); err != nil {
+			return err
+		}
+		execPtr = &p.cs.exec
+	}
+	var kp C.uint32_t
+	if keepPages {
+		kp = 1
+	}
+	if p.boundScratch != nil {
+		p.boundScratch.execMu.Lock()
+		defer p.boundScratch.execMu.Unlock()
+	}
+	if err := checkStatus(C.ocelot_page_sync_reset(p.handle, &p.cs.cfg, execPtr, kp)); err != nil {
+		return err
+	}
+	p.cfg = nextCfg
+	p.plan = nextPlan
+	return nil
+}
+
+func (p *PageSync) IngestContiguousPages(pageNos []uint32, pages []byte, pageStride int) error {
+	if p == nil {
+		return StatusError{Code: StatusBadState}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.handle == nil {
 		return StatusError{Code: StatusBadState}
 	}
 	if len(pageNos) == 0 {
@@ -324,6 +526,10 @@ func (p *PageSync) IngestContiguousPages(pageNos []uint32, pages []byte, pageStr
 	}
 	if stride < pb || len(pages) < (len(pageNos)-1)*stride+pb {
 		return StatusError{Code: StatusInvalidSize}
+	}
+	if p.boundScratch != nil {
+		p.boundScratch.execMu.Lock()
+		defer p.boundScratch.execMu.Unlock()
 	}
 	rc := C.ocelot_page_sync_ingest_pages(
 		p.handle,
@@ -340,9 +546,12 @@ func (p *PageSync) IngestContiguousPages(pageNos []uint32, pages []byte, pageStr
 }
 
 func (p *PageSync) EmitSketch(cellStart, cellCount uint32) ([]byte, error) {
+	if p == nil {
+		return nil, StatusError{Code: StatusBadState}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.handle == nil {
+	if p.closed || p.handle == nil {
 		return nil, StatusError{Code: StatusBadState}
 	}
 	hdr := 20
@@ -351,6 +560,10 @@ func (p *PageSync) EmitSketch(cellStart, cellCount uint32) ([]byte, error) {
 	}
 	capBytes := hdr + int(cellCount)*p.plan.SketchCellBytes
 	out := make([]byte, capBytes)
+	if p.boundScratch != nil {
+		p.boundScratch.execMu.Lock()
+		defer p.boundScratch.execMu.Unlock()
+	}
 	rc := C.ocelot_page_sync_emit_sketch(
 		p.handle,
 		C.uint32_t(cellStart),
@@ -367,9 +580,12 @@ func (p *PageSync) EmitSketch(cellStart, cellCount uint32) ([]byte, error) {
 }
 
 func (p *PageSync) BuildPatch(sketchFrames [][]byte, primaryPageNos []uint32, primaryPages []byte) ([]byte, error) {
+	if p == nil {
+		return nil, StatusError{Code: StatusBadState}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.handle == nil {
+	if p.closed || p.handle == nil {
 		return nil, StatusError{Code: StatusBadState}
 	}
 	pb := int(p.plan.ResolvedPageBytes)
@@ -428,9 +644,12 @@ func (p *PageSync) BuildPatch(sketchFrames [][]byte, primaryPageNos []uint32, pr
 }
 
 func (p *PageSync) Apply(wireData []byte, replicaPageNos []uint32, replicaPages []byte) (PageResult, error) {
+	if p == nil {
+		return PageResult{}, StatusError{Code: StatusBadState}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.handle == nil {
+	if p.closed || p.handle == nil {
 		return PageResult{}, StatusError{Code: StatusBadState}
 	}
 	pb := int(p.plan.ResolvedPageBytes)
@@ -505,15 +724,37 @@ func (p *PageSync) Apply(wireData []byte, replicaPageNos []uint32, replicaPages 
 }
 
 func (p *PageSync) Close() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.handle = nil
-	if p.arena != nil {
-		C.ocelot_go_free_aligned(p.arena)
-		p.arena = nil
+	if p == nil {
+		return
 	}
-	if p.cs != nil {
-		C.ocelot_go_page_cscratch_free(p.cs)
-		p.cs = nil
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.handle = nil
+	a := p.arena
+	p.arena = nil
+	cs := p.cs
+	p.cs = nil
+	bs := p.boundScratch
+	p.boundScratch = nil
+	scr := p.scratch
+	owns := p.ownsScratch
+	p.scratch = nil
+	p.ownsScratch = false
+	p.mu.Unlock()
+	if a != nil {
+		C.ocelot_go_free_aligned(a)
+	}
+	if cs != nil {
+		C.ocelot_go_page_cscratch_free(cs)
+	}
+	if bs != nil {
+		bs.release()
+	}
+	if owns && scr != nil {
+		scr.Close()
 	}
 }

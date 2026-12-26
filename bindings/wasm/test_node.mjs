@@ -12,6 +12,11 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
   loadOcelotWasm,
+  streamAutoMaxCells,
+  OCELOT_VERSION_MAJOR,
+  OCELOT_VERSION_MINOR,
+  OCELOT_VERSION_PATCH,
+  OCELOT_API_VERSION,
   OcelotSchedule,
   OcelotStatus,
   OcelotCountWidth,
@@ -42,6 +47,7 @@ const FROZEN_78_OCELOT_EXPORTS = [
   'ocelot_kv_decoder_init',
   'ocelot_kv_decoder_poll',
   'ocelot_kv_decoder_reset',
+  'ocelot_kv_encoder_commitment',
   'ocelot_kv_encoder_create',
   'ocelot_kv_encoder_destroy',
   'ocelot_kv_encoder_emit_cells',
@@ -76,6 +82,7 @@ const FROZEN_78_OCELOT_EXPORTS = [
   'ocelot_stream_decoder_poll',
   'ocelot_stream_decoder_reset',
   'ocelot_stream_encoder_add_key',
+  'ocelot_stream_encoder_commitment',
   'ocelot_stream_encoder_create',
   'ocelot_stream_encoder_destroy',
   'ocelot_stream_encoder_emit_cells',
@@ -339,8 +346,8 @@ async function main() {
   assert.equal(scalar.activeIsa(), OcelotIsa.SCALAR, 'Scalar activeIsa != SCALAR (1)');
 
   console.log('=== Ocelot WASM Module ABI & Freestanding Hygiene ===');
-  console.log(`  ocelot_simd128.wasm : ${simdAbi.bytesLen} bytes (${(simdAbi.bytesLen / 1024).toFixed(1)} KiB), imports=${simdAbi.importsCount}, ABI=78/78 OCELOT_2.0, activeIsa=WASM_SIMD128`);
-  console.log(`  ocelot_scalar.wasm  : ${scalarAbi.bytesLen} bytes (${(scalarAbi.bytesLen / 1024).toFixed(1)} KiB), imports=${scalarAbi.importsCount}, ABI=78/78 OCELOT_2.0, activeIsa=SCALAR`);
+  console.log(`  ocelot_simd128.wasm : ${simdAbi.bytesLen} bytes (${(simdAbi.bytesLen / 1024).toFixed(1)} KiB), imports=${simdAbi.importsCount}, ABI=80/80 OCELOT_2.0/2.1, activeIsa=WASM_SIMD128`);
+  console.log(`  ocelot_scalar.wasm  : ${scalarAbi.bytesLen} bytes (${(scalarAbi.bytesLen / 1024).toFixed(1)} KiB), imports=${scalarAbi.importsCount}, ABI=80/80 OCELOT_2.0/2.1, activeIsa=SCALAR`);
 
   const sessionId = makeFixedBytes(16, 0x12345678n);
   const exporter32 = makeFixedBytes(32, 0xabcdef01n);
@@ -1167,7 +1174,7 @@ async function main() {
         assert.ok(dtsEntry && Number(dtsEntry[1]) === v, `ocelot.d.ts ${jsName}.${k} mismatch`);
       }
     }
-    console.log('  [PASS H1] test_wasm_c_header_dts_mjs_enum_parity (all 17 enum/flag groups & 78 C99 exports match)');
+    console.log('  [PASS H1] test_wasm_c_header_dts_mjs_enum_parity (all 17 enum/flag groups & 80 C99 exports match)');
   }
 
   // H2: OCE-01 reset narrowing (32 -> 8) AND widening (8 -> 32) across Stream, Sync, Kv, and Page (4096 <-> 8192)
@@ -1464,6 +1471,231 @@ async function main() {
     pA.destroy();
     pB.destroy();
     console.log('  [PASS H8] test_wasm_round3_kv_and_page_regressions');
+  }
+
+  // H9: Round-5 Commitments, Auto-MaxCells, MergePartial, Wire Headers, PUBLIC_SESSION, DIGEST_ONLY & MULTISET Overflow
+  {
+    assert.strictEqual(OCELOT_VERSION_MAJOR, 2);
+    assert.strictEqual(OCELOT_VERSION_MINOR, 1);
+    assert.strictEqual(OCELOT_VERSION_PATCH, 0);
+    assert.strictEqual(OCELOT_API_VERSION, 2);
+
+    // (a) streamAutoMaxCells & omitted maxCells / maxCells: 0 + peelGateX100
+    assert.strictEqual(streamAutoMaxCells(0, OcelotSchedule.AUTO), streamAutoMaxCells(64, OcelotSchedule.AUTO));
+    assert.strictEqual(simd.streamAutoMaxCells(100_000_000, OcelotSchedule.BETA_120), 16777216);
+    for (const sched of [OcelotSchedule.AUTO, OcelotSchedule.BETA_120, OcelotSchedule.BETA_162, OcelotSchedule.HARMONIC]) {
+      const autoC = streamAutoMaxCells(48, sched);
+      const pOmit = simd.planStream({ keyBytes: 8, schedule: sched, maxDiff: 48, peelGateX100: 115, sessionId, exporter32 });
+      const pZero = simd.planStream({ keyBytes: 8, schedule: sched, maxCells: 0, maxDiff: 48, peelGateX100: 115, sessionId, exporter32 });
+      const pExpl = simd.planStream({ keyBytes: 8, schedule: sched, maxCells: autoC, maxDiff: 48, peelGateX100: 115, sessionId, exporter32 });
+      assert.strictEqual(pOmit.encoderWorkspaceBytes, pExpl.encoderWorkspaceBytes);
+      assert.strictEqual(pZero.decoderWorkspaceBytes, pExpl.decoderWorkspaceBytes);
+    }
+
+    // (b) StreamEncoder.commitment() + mergePartial + decodeStreamWireHeader + remoteCommitment32
+    const ds9 = generateReconcileDataset(8, 120, 12, 8, 9501);
+    const stBase = { keyBytes: 8, maxDiff: 48, peelGateX100: 115, sessionId, exporter32 };
+    const eState = simd.createStreamEncoder({ ...stBase, maxKeys: 256 });
+    const eLazyOff = simd.createStreamEncoder({ ...stBase, maxKeys: 0 });
+    const ePart1 = simd.createStreamEncoder({ ...stBase, maxKeys: 0, flags: OcelotStreamFlag.COMMITMENT });
+    const ePart2 = simd.createStreamEncoder({ ...stBase, maxKeys: 0, flags: OcelotStreamFlag.COMMITMENT });
+
+    eLazyOff.ingestBatch(ds9.remoteSetFlat, ds9.remoteCount);
+    assert.throws(() => eLazyOff.commitment(), (err) => err && err.status === OcelotStatus.BAD_STATE);
+    eLazyOff.destroy();
+
+    eState.ingestBatch(ds9.remoteSetFlat, ds9.remoteCount);
+    const half = Math.floor(ds9.remoteCount / 2);
+    ePart1.ingestBatch(ds9.remoteSetFlat.subarray(0, half * 8), half);
+    ePart2.ingestBatch(ds9.remoteSetFlat.subarray(half * 8), ds9.remoteCount - half);
+    assert.throws(() => ePart1.mergePartial(ePart1), (err) => err && err.status === OcelotStatus.INVALID_INPUT);
+    ePart1.mergePartial(ePart2);
+
+    const cmtSt = eState.commitment();
+    const cmtPt = ePart1.commitment();
+    assert.strictEqual(cmtSt.byteLength, 32);
+    assertU8Equal(cmtSt, cmtPt, 'H9 stream commitment parity');
+
+    const sf0 = ePart1.emitCells(0, 16);
+    const sf1 = ePart1.emitCells(16, streamAutoMaxCells(48) - 16);
+    const sh0 = simd.decodeStreamWireHeader(sf0);
+    const sh1 = simd.decodeStreamWireHeader(sf1);
+    assert.strictEqual(sh0.headerBytes, 48);
+    assert.strictEqual(sh0.cellStart, 0);
+    assert.strictEqual(sh0.cellCount, 16);
+    assertU8Equal(sh0.sessionId, sessionId, 'H9 stream anchor sessionId');
+    assert.strictEqual(sh1.headerBytes, 20);
+    assert.strictEqual(sh1.cellStart, 16);
+
+    const dOk = simd.createStreamDecoder({ ...stBase, maxKeys: 256, remoteCommitment32: cmtSt });
+    dOk.ingestLocalBatch(ds9.localSetFlat, ds9.localCount);
+    dOk.ingestFrame(sf0);
+    dOk.ingestFrame(sf1);
+    assert.strictEqual(dOk.poll(0xffffffff, true).kind, OcelotProgressKind.VERIFIED);
+    assertU8Equal(dOk.diffView().remoteOnly.bytes, ds9.expectedRemoteOnly, 'H9 stream remoteOnly');
+    dOk.destroy();
+
+    const badStCmt = new Uint8Array(cmtSt);
+    badStCmt[0] ^= 0x01;
+    const dBad = simd.createStreamDecoder({ ...stBase, maxKeys: 256, remoteCommitment32: badStCmt });
+    dBad.ingestLocalBatch(ds9.localSetFlat, ds9.localCount);
+    dBad.ingestFrame(sf0);
+    dBad.ingestFrame(sf1);
+    assert.throws(() => dBad.poll(0xffffffff, true), (err) => err && err.status === OcelotStatus.CORRUPT);
+    dBad.destroy();
+    eState.destroy();
+    ePart1.destroy();
+    ePart2.destroy();
+    assert.throws(() => eState.commitment(), (err) => err && err.status === OcelotStatus.INVALID_INPUT);
+
+    // (c) SyncEncoder.mergePartial + decodeSyncWireHeader
+    const syCfg = { keyBytes: 8, orientation: OcelotOrientation.MOD4, storage: OcelotStorage.NONE, maxDiff: 64, sessionId, exporter32 };
+    const sy1 = simd.createSyncEncoder(syCfg);
+    const sy2 = simd.createSyncEncoder(syCfg);
+    const syd = simd.createSyncDecoder(syCfg);
+    sy1.ingestBatch(ds9.remoteSetFlat.subarray(0, half * 8), half);
+    sy2.ingestBatch(ds9.remoteSetFlat.subarray(half * 8), ds9.remoteCount - half);
+    sy1.mergePartial(sy2);
+    syd.ingestLocalBatch(ds9.localSetFlat, ds9.localCount);
+    let syOk = false;
+    for (let seq = 0; seq < 16; seq++) {
+      const f = sy1.emitFrame();
+      const syHdr = simd.decodeSyncWireHeader(f);
+      assert.strictEqual(syHdr.frameSeq, seq);
+      assert.strictEqual(syHdr.headerBytes, 16);
+      syd.ingestFrame(f);
+      if (syd.poll().kind === OcelotProgressKind.VERIFIED) { syOk = true; break; }
+    }
+    assert.ok(syOk, 'H9 Sync mergePartial reconcile');
+    sy1.destroy(); sy2.destroy(); syd.destroy();
+
+    // (d) PUBLIC_SESSION fail-closed on KV & Page when exporter32 is omitted
+    assert.throws(
+      () => simd.planKv({ keyBytes: 8, maxDiff: 16, sessionId }),
+      (err) => err && err.status === OcelotStatus.INVALID_INPUT
+    );
+    assert.ok(simd.planKv({ keyBytes: 8, maxDiff: 16, sessionId, flags: OcelotKvFlag.PUBLIC_SESSION }).resolvedMaxCells > 0);
+    assert.throws(
+      () => simd.planPage({ pageBytes: 4096, maxDirtyPages: 8, sessionId }),
+      (err) => err && err.status === OcelotStatus.INVALID_INPUT
+    );
+    assert.ok(simd.planPage({ pageBytes: 4096, maxDirtyPages: 8, sessionId, flags: OcelotPageFlag.PUBLIC_SESSION }).resolvedMaxCells > 0);
+
+    // (e) KvEncoder.commitment() + mergePartial + decodeKvWireHeader + remoteCommitment32
+    const kvBase = {
+      keyBytes: 8, mode: OcelotKvMode.MAP, valueKind: OcelotKvValueKind.VARLEN, valueSlotBytes: 32,
+      flags: OcelotKvFlag.PUBLIC_SESSION, maxDiff: 16, sessionId,
+    };
+    const keOff = simd.createKvEncoder({ ...kvBase, maxRecords: 0 });
+    keOff.ingestBatch({ keys: makeFixedBytes(8, 1), values: makeFixedBytes(5, 2), valueLengths: new Uint32Array([5]), count: 1 });
+    assert.throws(() => keOff.commitment(), (err) => err && err.status === OcelotStatus.BAD_STATE);
+    keOff.destroy();
+
+    const keSt = simd.createKvEncoder({ ...kvBase, maxRecords: 64 });
+    const keP1 = simd.createKvEncoder({ ...kvBase, maxRecords: 0, flags: OcelotKvFlag.PUBLIC_SESSION | OcelotKvFlag.COMMITMENT });
+    const keP2 = simd.createKvEncoder({ ...kvBase, maxRecords: 0, flags: OcelotKvFlag.PUBLIC_SESSION | OcelotKvFlag.COMMITMENT });
+    const ka = makeFixedBytes(8, 0xA1), va = makeFixedBytes(7, 0xB1);
+    const kb = makeFixedBytes(8, 0xA2), vb = makeFixedBytes(11, 0xB2);
+    keSt.upsert(ka, va, 1);
+    keSt.upsert(kb, vb, 1);
+    keP1.ingestBatch({ keys: ka, values: va, valueLengths: new Uint32Array([va.byteLength]), count: 1 });
+    keP2.ingestBatch({ keys: kb, values: vb, valueLengths: new Uint32Array([vb.byteLength]), count: 1 });
+    keP1.mergePartial(keP2);
+    const kvCmt = keSt.commitment();
+    assert.strictEqual(kvCmt.byteLength, 32);
+    assertU8Equal(kvCmt, keP1.commitment(), 'H9 KV commitment parity');
+
+    const kf0 = keSt.emitCells(0, 16);
+    const kf1 = keSt.emitCells(16, keSt.plan.resolvedMaxCells - 16);
+    const kh0 = simd.decodeKvWireHeader(kf0);
+    const kh1 = simd.decodeKvWireHeader(kf1);
+    assert.strictEqual(kh0.headerBytes, 48);
+    assertU8Equal(kh0.sessionId, sessionId, 'H9 KV anchor sessionId');
+    assert.strictEqual(kh1.headerBytes, 20);
+    assert.strictEqual(kh1.cellStart, 16);
+
+    const kdOk = simd.createKvDecoder({ ...kvBase, maxRecords: 64, remoteCommitment32: kvCmt });
+    kdOk.ingestLocalBatch({ keys: ka, values: va, valueLengths: new Uint32Array([va.byteLength]), count: 1 });
+    kdOk.ingestFrame(kf0);
+    kdOk.ingestFrame(kf1);
+    assert.strictEqual(kdOk.poll().kind, OcelotProgressKind.VERIFIED);
+    assert.strictEqual(kdOk.diffView().count, 1);
+    kdOk.destroy();
+
+    const badKvCmt = new Uint8Array(kvCmt);
+    badKvCmt[31] ^= 0x80;
+    const kdBad = simd.createKvDecoder({ ...kvBase, maxRecords: 64, remoteCommitment32: badKvCmt });
+    kdBad.ingestLocalBatch({ keys: ka, values: va, valueLengths: new Uint32Array([va.byteLength]), count: 1 });
+    kdBad.ingestFrame(kf0);
+    kdBad.ingestFrame(kf1);
+    assert.throws(() => kdBad.poll(), (err) => err && err.status === OcelotStatus.CORRUPT);
+    kdBad.destroy();
+    keSt.destroy(); keP1.destroy(); keP2.destroy();
+
+    // (f) PageSync DIGEST_ONLY (44 B cells across 4/8/16 KiB) + ONEWAY_0RTT rejection
+    for (const pb of [4096, 8192, 16384]) {
+      const pPlan = simd.planPage({
+        pageBytes: pb, mode: OcelotPageMode.PATCH_1RTT,
+        flags: OcelotPageFlag.PUBLIC_SESSION | OcelotPageFlag.DIGEST_ONLY,
+        maxPages: 8, maxDirtyPages: 4, sessionId,
+      });
+      assert.strictEqual(pPlan.sketchCellBytes, 44);
+    }
+    assert.throws(
+      () => simd.planPage({
+        pageBytes: 4096, mode: OcelotPageMode.ONEWAY_0RTT,
+        flags: OcelotPageFlag.PUBLIC_SESSION | OcelotPageFlag.DIGEST_ONLY,
+        maxDirtyPages: 4, sessionId,
+      }),
+      (err) => err && err.status === OcelotStatus.UNSUPPORTED_FLAGS
+    );
+    const pgDoCfg = {
+      pageBytes: 4096, mode: OcelotPageMode.PATCH_1RTT,
+      flags: OcelotPageFlag.PUBLIC_SESSION | OcelotPageFlag.DIGEST_ONLY,
+      maxPages: 8, maxDirtyPages: 4, sessionId,
+    };
+    const pPrim = simd.createPageSync(pgDoCfg);
+    const pRep = simd.createPageSync(pgDoCfg);
+    const pnos2 = new Uint32Array([0, 1]);
+    const repPgs = makeFixedBytes(2 * 4096, 0x71);
+    const primPgs = new Uint8Array(repPgs);
+    primPgs[4096 + 333] ^= 0xAA;
+    pPrim.ingestPages({ pageNos: pnos2, pages: primPgs });
+    pRep.ingestPages({ pageNos: pnos2, pages: repPgs });
+    const skDo = pRep.emitSketch(0, pRep.plan.resolvedMaxCells);
+    const patchDo = pPrim.buildPatch([skDo], { pageNos: pnos2, pages: primPgs });
+    const resDo = pRep.apply(patchDo, { pageNos: pnos2, pages: repPgs });
+    assert.strictEqual(resDo.healedCount, 1);
+    assertU8Equal(resDo.actions[0].healedPage, primPgs.subarray(4096, 8192), 'H9 DIGEST_ONLY healed page');
+    pPrim.destroy(); pRep.destroy();
+
+    // (g) MULTISET signed int32 overflow guard (+2147483647 verifies; +2^31 and -2^31 fail closed with CAPACITY)
+    const msCfg = {
+      keyBytes: 8, mode: OcelotKvMode.MULTISET, valueKind: OcelotKvValueKind.FIXED, valueSlotBytes: 0,
+      flags: OcelotKvFlag.PUBLIC_SESSION, maxRecords: 16, maxDiff: 8, sessionId,
+    };
+    const kms = makeFixedBytes(8, 0x55AA);
+    const me = simd.createKvEncoder(msCfg);
+    const md = simd.createKvDecoder(msCfg);
+    me.upsert(kms, null, 2147483647);
+    md.ingestFrame(me.emitCells(0, me.plan.resolvedMaxCells));
+    assert.strictEqual(md.poll().kind, OcelotProgressKind.VERIFIED);
+    assert.strictEqual(md.diffView().entries[0].deltaMultiplicity, 2147483647);
+
+    me.reset(); md.reset();
+    me.upsert(kms, null, 2000000000);
+    md.ingestLocalBatch({ keys: kms, multiplicities: new Int32Array([-147483648]), count: 1 });
+    md.ingestFrame(me.emitCells(0, me.plan.resolvedMaxCells));
+    assert.throws(() => md.poll(), (err) => err && err.status === OcelotStatus.CAPACITY);
+
+    me.reset(); md.reset();
+    me.upsert(kms, null, -1);
+    md.ingestLocalBatch({ keys: kms, multiplicities: new Int32Array([2147483647]), count: 1 });
+    md.ingestFrame(me.emitCells(0, me.plan.resolvedMaxCells));
+    assert.throws(() => md.poll(), (err) => err && err.status === OcelotStatus.CAPACITY);
+    me.destroy(); md.destroy();
+
+    console.log('  [PASS H9] test_wasm_round5_commitments_auto_max_cells_merge_headers_public_session_digest_only_and_overflow');
   }
 
 

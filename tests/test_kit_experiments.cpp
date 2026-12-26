@@ -464,9 +464,7 @@ static void test_mt_receiver_guard_and_large_parallel_directional() {
         CHECK(ocelot_stream_decoder_ingest_local_batch(dec_ref, b_keys.data(), b_keys.size()) == OCELOT_OK);
 
         /* Copy ground-truth encoder set commitment into both decoders so commitment verification also succeeds end-to-end */
-        for (uint32_t cw = 0u; cw < 4u; ++cw) {
-            ocelot::core_store_le64(rem_commit_buf + cw * 8u, enc->commit_acc[cw]);
-        }
+        CHECK(ocelot_stream_encoder_commitment(enc, rem_commit_buf) == OCELOT_OK);
         CHECK(ocelot_stream_decoder_reset(dec_ref, &cfg, nullptr, 0) == OCELOT_OK);
         CHECK(ocelot_stream_decoder_reset(dec_mt, &cfg, nullptr, 0) == OCELOT_OK);
         CHECK(ocelot_stream_decoder_ingest_local_batch(dec_ref, b_keys.data(), b_keys.size()) == OCELOT_OK);
@@ -563,9 +561,7 @@ static void test_mt_receiver_guard_and_large_parallel_directional() {
         CHECK(kit_ingest_enc_mt(
                   enc, a_keys.data(), a_keys.size(), 4u,
                   real_thread_pool_cb, nullptr, enc_scr.ptr, enc_mt_ws) == OCELOT_OK);
-        for (uint32_t cw = 0u; cw < 4u; ++cw) {
-            ocelot::core_store_le64(rem_commit_buf + cw * 8u, enc->commit_acc[cw]);
-        }
+        CHECK(ocelot_stream_encoder_commitment(enc, rem_commit_buf) == OCELOT_OK);
         CHECK(ocelot_stream_decoder_init(&cfg, da_ref.ptr, da_ref.cap, nullptr, &dec_ref) == OCELOT_OK);
         CHECK(ocelot_stream_decoder_init(&cfg, da_mt.ptr, da_mt.cap, nullptr, &dec_mt) == OCELOT_OK);
 
@@ -898,9 +894,7 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
         CHECK(ocelot_stream_encoder_init(&cfg_p0, ea_p0.ptr, ea_p0.cap, nullptr, &enc_p0) == OCELOT_OK);
         const uint64_t two_keys[2] = {0xA11CE001ULL, 0xA11CE002ULL};
         CHECK(ocelot_stream_encoder_ingest_batch(enc_p0, two_keys, 2u) == OCELOT_OK);
-        for (uint32_t cw = 0u; cw < 4u; ++cw) {
-            ocelot::core_store_le64(cmt_p0 + cw * 8u, enc_p0->commit_acc[cw]);
-        }
+        CHECK(ocelot_stream_encoder_commitment(enc_p0, cmt_p0) == OCELOT_OK);
         std::vector<uint8_t> frm16(p0_fb), frm96(p0_fb);
         CHECK(ocelot_stream_encoder_emit_cells(enc_p0, 0u, 16u, frm16.data(), frm16.size(), &p0_len) == OCELOT_OK);
         CHECK(ocelot_stream_encoder_emit_cells(enc_p0, 0u, 96u, frm96.data(), frm96.size(), &f96_len) == OCELOT_OK);
@@ -973,9 +967,7 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
         CHECK(ocelot_stream_encoder_reset(enc_p0, &mix_cfg, nullptr, 0) == OCELOT_OK);
         const uint64_t four_keys[4] = {0xB001ULL, 0xB002ULL, 0xB003ULL, 0xB004ULL};
         CHECK(ocelot_stream_encoder_ingest_batch(enc_p0, four_keys, 4u) == OCELOT_OK);
-        for (uint32_t cw = 0u; cw < 4u; ++cw) {
-            ocelot::core_store_le64(mix_cmt_buf + cw * 8u, enc_p0->commit_acc[cw]);
-        }
+        CHECK(ocelot_stream_encoder_commitment(enc_p0, mix_cmt_buf) == OCELOT_OK);
         CHECK(ocelot_stream_encoder_emit_cells(enc_p0, 0u, 96u, frm96.data(), frm96.size(), &f96_len) == OCELOT_OK);
         CHECK(ocelot_stream_decoder_reset(dec_p0, &mix_cfg, nullptr, 0) == OCELOT_OK);
         /* Huge gate threshold that would stay asleep if step_peel did not permanently wake the gate */
@@ -1149,9 +1141,7 @@ static void test_r5_peel_gate_newton_and_mt_boundaries() {
         const uint64_t rkeys[2] = {0x9101ULL, 0x9102ULL};
         const uint64_t lkeys[1] = {0x9201ULL};
         CHECK(ocelot_stream_encoder_ingest_batch(enc, rkeys, 2u) == OCELOT_OK);
-        for (uint32_t cw = 0u; cw < 4u; ++cw) {
-            ocelot::core_store_le64(rem_commit_buf + cw * 8u, enc->commit_acc[cw]);
-        }
+        CHECK(ocelot_stream_encoder_commitment(enc, rem_commit_buf) == OCELOT_OK);
         rem_commit_buf[0] ^= 0x5Au; /* tamper commitment so stateful PinSketch solve aborts after peeling! */
         std::vector<uint8_t> frm(fb);
         CHECK(ocelot_stream_encoder_emit_cells(enc, 0u, 16u, frm.data(), frm.size(), &flen) == OCELOT_OK);

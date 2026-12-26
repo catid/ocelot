@@ -2630,7 +2630,7 @@ static void test_wave_a_101_hardening_regressions() {
 static void test_r2_613_hardening_regressions() {
     /* 0. [P2-03] Release version 1.0.1 constants & frozen ABI version 1 */
     TCHECK(OCELOT_VERSION_MAJOR == 2u);
-    TCHECK(OCELOT_VERSION_MINOR == 0u);
+    TCHECK(OCELOT_VERSION_MINOR == 1u);
     TCHECK(OCELOT_VERSION_PATCH == 0u);
     TCHECK(ocelot_api_version() == 2u);
 
@@ -3043,7 +3043,7 @@ static void test_r2_613_hardening_regressions() {
 
         const uint64_t pair_keys[2] = {101ULL, 202ULL};
         TCHECK(ocelot_stream_encoder_ingest_batch(enc, pair_keys, 2u) == OCELOT_OK);
-        for (uint32_t cw = 0u; cw < 4u; ++cw) ocelot::core_store_le64(cfg.remote_commitment + cw * 8u, enc->commit_acc[cw]);
+        TCHECK(::ocelot_stream_encoder_commitment(enc, cfg.remote_commitment) == OCELOT_OK);
         cfg.remote_commitment[0] ^= 0x01u; /* Tamper remote_commitment! */
         TCHECK(ocelot_stream_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
 
@@ -3061,7 +3061,7 @@ static void test_r2_613_hardening_regressions() {
         TCHECK(ocelot_stream_decoder_step_peel(dec, UINT32_MAX) == OCELOT_CORRUPT);
 
         /* 5c. Honest commitment, tampered vtc_sum128 in Frame 0 header (both partial 8/16 and full 16/16) -> OCELOT_CORRUPT! */
-        for (uint32_t cw = 0u; cw < 4u; ++cw) ocelot::core_store_le64(cfg.remote_commitment + cw * 8u, enc->commit_acc[cw]);
+        TCHECK(::ocelot_stream_encoder_commitment(enc, cfg.remote_commitment) == OCELOT_OK);
         for (uint32_t emit_c : {8u, 16u}) {
             TCHECK(ocelot_stream_decoder_reset(dec, &cfg, 0u) == OCELOT_OK);
             size_t wc = 0u;
@@ -3359,9 +3359,7 @@ static void test_r3_613_and_fable_regressions() {
         const uint64_t retained_rem[3] = {0x1111ULL, 0x2222ULL, 0x3333ULL};
         const uint64_t retained_loc[2] = {0x1111ULL, 0x4444ULL};
         TCHECK(ocelot_stream_encoder_ingest_batch(enc, retained_rem, 3u) == OCELOT_OK);
-        for (uint32_t w = 0u; w < 4u; ++w) {
-            ocelot::core_store_le64(cfg.remote_commitment + w * 8u, enc->commit_acc[w]);
-        }
+        TCHECK(::ocelot_stream_encoder_commitment(enc, cfg.remote_commitment) == OCELOT_OK);
         TCHECK(ocelot_stream_decoder_init(&cfg, da.ptr, da.len, &dec) == OCELOT_OK);
         TCHECK(ocelot_stream_decoder_ingest_local_batch(dec, retained_loc, 2u) == OCELOT_OK);
 
@@ -6047,6 +6045,67 @@ int main() {
                 uint8_t exp_ff[8];
                 std::memset(exp_ff, 0xFF, kb);
                 TCHECK(std::memcmp(rp + (n_rem - 1u) * kb, exp_ff, kb) == 0);
+            }
+        }
+    }
+
+
+    /* Round-5 API Hardening: Stream max_cells == 0 auto-sizing across all schedules + ocelot_stream_encoder_commitment */
+    {
+        static const uint8_t scheds[4] = {
+            OCELOT_SCHED_AUTO,
+            OCELOT_SCHED_BETA_120,
+            OCELOT_SCHED_BETA_162,
+            OCELOT_SCHED_HARMONIC
+        };
+        for (uint8_t sched : scheds) {
+            for (uint32_t md : {0u, 16u, 96u}) {
+                ::ocelot_stream_config_t ecfg{};
+                ecfg.key_bytes = 8u;
+                ecfg.schedule  = sched;
+                ecfg.max_keys  = 128u;
+                ecfg.max_cells = 0u; /* zero-desync schedule-aware auto-sizing! */
+                ecfg.max_diff  = md;
+                ecfg.session_id[0] = static_cast<uint8_t>(0x91u ^ sched ^ (md & 0xFFu));
+
+                ::ocelot_stream_plan_t eplan{};
+                TCHECK(::ocelot_stream_plan(&ecfg, 1u, &eplan) == OCELOT_OK);
+                AlignedBuf ews(eplan.encoder_workspace_bytes), dws(eplan.decoder_workspace_bytes);
+                ::ocelot_stream_encoder_t* enc = nullptr;
+                ::ocelot_stream_decoder_t* dec = nullptr;
+                TCHECK(::ocelot_stream_encoder_init(&ecfg, ews.ptr, ews.len, nullptr, &enc) == OCELOT_OK);
+                TCHECK(enc->cfg.max_cells == OCELOT_STREAM_AUTO_MAX_CELLS(md, sched));
+
+                std::vector<uint64_t> rk = {10ULL, 20ULL, 30ULL, 40ULL};
+                std::vector<uint64_t> lk = (md == 0u) ? rk : std::vector<uint64_t>{10ULL, 20ULL, 99ULL};
+                TCHECK(::ocelot_stream_encoder_ingest_batch(enc, rk.data(), rk.size()) == OCELOT_OK);
+                if (md > 0u) {
+                    const uint64_t add_k = 50ULL, rem_k = 30ULL;
+                    TCHECK(::ocelot_stream_encoder_add_key(enc, &add_k) == OCELOT_OK);
+                    TCHECK(::ocelot_stream_encoder_remove_key(enc, &rem_k) == OCELOT_OK);
+                }
+
+                /* Lazy commitment on stateful encoder (0 ingest overhead, flags == 0) */
+                uint8_t commit32[32]{};
+                TCHECK(::ocelot_stream_encoder_commitment(enc, commit32) == OCELOT_OK);
+                /* Overlap check against encoder workspace */
+                TCHECK(::ocelot_stream_encoder_commitment(enc, static_cast<uint8_t*>(ews.ptr)) == OCELOT_INVALID_INPUT);
+
+                ::ocelot_stream_config_t dcfg = ecfg;
+                dcfg.remote_commitment_32 = commit32;
+                TCHECK(::ocelot_stream_decoder_init(&dcfg, dws.ptr, dws.len, nullptr, &dec) == OCELOT_OK);
+                TCHECK(dec->cfg.max_cells == enc->cfg.max_cells);
+                TCHECK(::ocelot_stream_decoder_ingest_local_batch(dec, lk.data(), lk.size()) == OCELOT_OK);
+
+                const uint32_t emit_n = enc->cfg.max_cells;
+                size_t fb = 0u, fw = 0u;
+                TCHECK(::ocelot_stream_frame_bytes(&eplan, 0u, emit_n, &fb) == OCELOT_OK);
+                std::vector<uint8_t> wire(fb);
+                TCHECK(::ocelot_stream_encoder_emit_cells(enc, 0u, emit_n, wire.data(), fb, &fw) == OCELOT_OK);
+                TCHECK(::ocelot_stream_decoder_ingest_frame(dec, wire.data(), fw) == OCELOT_OK);
+                ::ocelot_progress_t prog{};
+                TCHECK(::ocelot_stream_decoder_poll(dec, UINT32_MAX, 1u, &prog) == OCELOT_OK);
+                TCHECK(prog.kind == OCELOT_PROGRESS_VERIFIED);
             }
         }
     }

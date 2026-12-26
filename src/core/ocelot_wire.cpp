@@ -121,39 +121,7 @@ void ocelot_pack_cells_to_wire(
         case 24u: pack_cells_fast<2u, 32u, 24u, kWireTailTag32Cnt32>(src_ram_cells, cell_count, dst_wire); return;
         case 37u: pack_cells_fast<4u, 48u, 37u, kWireTailTag32Cnt8>(src_ram_cells, cell_count, dst_wire); return;
         case 69u: pack_cells_fast<8u, 80u, 69u, kWireTailTag32Cnt8>(src_ram_cells, cell_count, dst_wire); return;
-        default: break;
-    }
-    const uint32_t stride = spec.ram_cell_stride;
-    const uint32_t wb = spec.wire_cell_bytes;
-    const uint32_t xor_words = (wb >= 69u) ? 8u :
-                               (wb >= 37u) ? 4u : 2u;
-    const uint32_t xor_bytes = xor_words * 8u;
-
-    for (uint32_t i = 0; i < cell_count; ++i) {
-        const uint8_t* cell = src_ram_cells + static_cast<size_t>(i) * stride;
-        uint8_t* out = dst_wire + static_cast<size_t>(i) * wb;
-
-        for (uint32_t w = 0; w < xor_words; ++w) {
-            uint64_t val = 0ULL;
-            memcpy(&val, cell + w * 8u, sizeof(uint64_t));
-            core_store_le64(out + w * 8u, val);
-        }
-
-        uint32_t tag = 0u;
-        int32_t cnt = 0;
-        memcpy(&tag, cell + stride - 8u, sizeof(uint32_t));
-        memcpy(&cnt, cell + stride - 4u, sizeof(int32_t));
-
-        if (spec.tag_mask == 0x00FFFFFFu) {
-            pack_le24(out + xor_bytes, tag);
-            out[xor_bytes + 3u] = static_cast<uint8_t>(static_cast<uint32_t>(cnt) & 0xFFu);
-        } else if (spec.is_cnt8) {
-            core_store_le32(out + xor_bytes, tag);
-            out[xor_bytes + 4u] = static_cast<uint8_t>(static_cast<uint32_t>(cnt) & 0xFFu);
-        } else {
-            core_store_le32(out + xor_bytes, tag);
-            core_store_le32(out + xor_bytes + 4u, static_cast<uint32_t>(cnt));
-        }
+        default: return;
     }
 }
 
@@ -168,47 +136,7 @@ void ocelot_unpack_and_accum_wire_cells(
         case 24u: unpack_cells_fast<2u, 32u, 24u, kWireTailTag32Cnt32>(src_wire, cell_count, io_ram_cells); return;
         case 37u: unpack_cells_fast<4u, 48u, 37u, kWireTailTag32Cnt8>(src_wire, cell_count, io_ram_cells); return;
         case 69u: unpack_cells_fast<8u, 80u, 69u, kWireTailTag32Cnt8>(src_wire, cell_count, io_ram_cells); return;
-        default: break;
-    }
-    const uint32_t stride = spec.ram_cell_stride;
-    const uint32_t wb = spec.wire_cell_bytes;
-    const uint32_t xor_words = (wb >= 69u) ? 8u :
-                               (wb >= 37u) ? 4u : 2u;
-    const uint32_t xor_bytes = xor_words * 8u;
-
-    for (uint32_t i = 0; i < cell_count; ++i) {
-        const uint8_t* in = src_wire + static_cast<size_t>(i) * wb;
-        uint8_t* cell = io_ram_cells + static_cast<size_t>(i) * stride;
-
-        for (uint32_t w = 0; w < xor_words; ++w) {
-            uint64_t cur = 0ULL;
-            memcpy(&cur, cell + w * 8u, sizeof(uint64_t));
-            cur ^= core_load_le64(in + w * 8u);
-            memcpy(cell + w * 8u, &cur, sizeof(uint64_t));
-        }
-
-        uint32_t cur_tag = 0u;
-        uint32_t cur_cnt = 0u;
-        memcpy(&cur_tag, cell + stride - 8u, sizeof(uint32_t));
-        memcpy(&cur_cnt, cell + stride - 4u, sizeof(uint32_t));
-
-        uint32_t add_tag = 0u;
-        uint32_t add_cnt = 0u;
-        if (spec.tag_mask == 0x00FFFFFFu) {
-            add_tag = unpack_le24(in + xor_bytes);
-            add_cnt = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(in[xor_bytes + 3u])));
-        } else if (spec.is_cnt8) {
-            add_tag = core_load_le32(in + xor_bytes);
-            add_cnt = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(in[xor_bytes + 4u])));
-        } else {
-            add_tag = core_load_le32(in + xor_bytes);
-            add_cnt = core_load_le32(in + xor_bytes + 4u);
-        }
-
-        cur_tag += add_tag;
-        cur_cnt += add_cnt;
-        memcpy(cell + stride - 8u, &cur_tag, sizeof(uint32_t));
-        memcpy(cell + stride - 4u, &cur_cnt, sizeof(uint32_t));
+        default: return;
     }
 }
 

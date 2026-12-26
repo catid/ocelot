@@ -863,7 +863,7 @@ fn test_c_header_rust_enum_status_and_78_exports_parity() {
             }
         }
     }
-    assert_eq!(c_apis.len(), 78, "Expected 78 OCELOT_API exports in include/ocelot.h");
+    assert_eq!(c_apis.len(), 80, "Expected 80 OCELOT_API exports in include/ocelot.h");
 
     // Extract all `pub fn ocelot_*` declarations in ocelot-sys/src/lib.rs
     let mut rs_apis = BTreeSet::new();
@@ -878,7 +878,7 @@ fn test_c_header_rust_enum_status_and_78_exports_parity() {
             }
         }
     }
-    assert_eq!(c_apis, rs_apis, "ocelot-sys extern fn set must match include/ocelot.h 78 exports");
+    assert_eq!(c_apis, rs_apis, "ocelot-sys extern fn set must match include/ocelot.h 80 exports");
 
     // Verify status & v2 enum numeric values against ocelot_sys
     assert_eq!(purrfec_ocelot::api_version(), 2);
@@ -930,4 +930,177 @@ fn test_round3_kv_fixed_value_lengths_and_page_lookup() {
     assert_eq!(res.healed_count, 1);
     assert_eq!(res.actions[0].page_no, 20);
     assert_eq!(res.actions[0].healed_page.as_deref(), Some(&p_pages[2 * 4096..3 * 4096]));
+}
+
+
+#[test]
+fn test_round5_rust_commitments_public_session_digest_only_and_overflow() {
+    use purrfec_ocelot::*;
+
+    // 1. Re-exported v2.0/v2.1 constants & version check
+    assert_eq!(OCELOT_VERSION_MAJOR, 2);
+    assert_eq!(OCELOT_VERSION_MINOR, 1);
+    assert_eq!(OCELOT_STREAM_FLAG_COMMITMENT, 0x0004);
+    assert_eq!(OCELOT_KV_FLAG_PUBLIC_SESSION, 0x0004);
+    assert_eq!(OCELOT_KV_FLAG_COMMITMENT, 0x0008);
+    assert_eq!(OCELOT_PAGE_FLAG_PUBLIC_SESSION, 0x04);
+    assert_eq!(OCELOT_PAGE_FLAG_DIGEST_ONLY, 0x08);
+    assert_eq!(stream_auto_max_cells(16, Schedule::Auto), 86);
+    assert_eq!(stream_auto_max_cells(16, Schedule::Beta120), 156);
+
+    // 2. Stream max_cells == 0 + peel_gate_x100 + stateful & stateless commitment()
+    let sid = [0x91u8; 16];
+    let exp = [0x42u8; 32];
+    let scfg = StreamConfig::new(8, 32, 0, 16)
+        .expect("max_cells=0 stream cfg")
+        .with_session_id(sid)
+        .with_exporter(exp)
+        .with_peel_gate_x100(115);
+    let mut senc = StreamEncoder::new(scfg).expect("senc");
+    let mut rem_keys = Vec::new();
+    for k in [10u64, 20, 30, 40] {
+        rem_keys.extend_from_slice(&k.to_le_bytes());
+    }
+    senc.ingest_batch(&rem_keys).expect("senc ingest");
+    let cmt_stateful = senc.commitment().expect("stateful cmt");
+
+    // Stateless without track_commitment -> OCELOT_BAD_STATE; with track_commitment -> matches!
+    let st_cfg_no = StreamConfig::new(8, 0, 0, 16).unwrap().with_session_id(sid).with_exporter(exp);
+    let mut st_enc_no = StreamEncoder::new(st_cfg_no).unwrap();
+    st_enc_no.ingest_batch(&rem_keys).unwrap();
+    assert_eq!(st_enc_no.commitment().unwrap_err().code(), purrfec_ocelot_sys::OCELOT_BAD_STATE);
+
+    let st_cfg_yes = st_cfg_no.with_track_commitment(true);
+    let mut st_enc_yes = StreamEncoder::new(st_cfg_yes).unwrap();
+    st_enc_yes.ingest_batch(&rem_keys).unwrap();
+    assert_eq!(st_enc_yes.commitment().unwrap(), cmt_stateful);
+
+    let sdcfg = scfg.with_remote_commitment(cmt_stateful);
+    let mut sdec = StreamDecoder::new(sdcfg).expect("sdec");
+    let mut loc_keys = Vec::new();
+    for k in [10u64, 20, 99] {
+        loc_keys.extend_from_slice(&k.to_le_bytes());
+    }
+    sdec.ingest_local_batch(&loc_keys).unwrap();
+    let mut sbuf = vec![0u8; senc.plan().frame_bytes(0, 32).unwrap()];
+    let sw = senc.emit_cells(0, 32, &mut sbuf).unwrap();
+    sdec.ingest_frame(&sbuf[..sw]).unwrap();
+    assert!(sdec.poll(u32::MAX, true).unwrap().is_verified());
+
+    // Tampered commitment -> OCELOT_CORRUPT
+    let mut bad_cmt = cmt_stateful;
+    bad_cmt[0] ^= 1;
+    sdec.reset(Some(scfg.with_remote_commitment(bad_cmt)), true).unwrap();
+    sdec.ingest_frame(&sbuf[..sw]).unwrap();
+    assert_eq!(sdec.poll(u32::MAX, true).unwrap_err().code(), purrfec_ocelot_sys::OCELOT_CORRUPT);
+
+    // 3. KV PUBLIC_SESSION fail-closed, merge_partial, commitment(), decode_kv_wire_header, KvDecoder::reset
+    let mut kcfg = KvConfig::new(8, KvMode::Map, KvValueKind::Fixed, 16, 0, 16, sid, exp);
+    kcfg.exporter = None;
+    assert_eq!(kcfg.plan(1).unwrap_err().code(), purrfec_ocelot_sys::OCELOT_INVALID_INPUT);
+    kcfg.flags = OCELOT_KV_FLAG_PUBLIC_SESSION | OCELOT_KV_FLAG_COMMITMENT;
+
+    let mut ke1 = KvEncoder::new(&kcfg).unwrap();
+    let mut ke2 = KvEncoder::new(&kcfg).unwrap();
+    ke1.ingest_batch(&KvBatch {
+        keys: &1u64.to_le_bytes(),
+        values: Some(&[0x11u8; 16]),
+        value_offsets: None,
+        value_lengths: None,
+        multiplicities: None,
+        count: 1,
+        value_stride: 16,
+    }).unwrap();
+    ke2.ingest_batch(&KvBatch {
+        keys: &2u64.to_le_bytes(),
+        values: Some(&[0x22u8; 16]),
+        value_offsets: None,
+        value_lengths: None,
+        multiplicities: None,
+        count: 1,
+        value_stride: 16,
+    }).unwrap();
+    ke1.merge_partial(&ke2).unwrap();
+    let kcmt = ke1.commitment().unwrap();
+
+    let kf0 = ke1.emit_cells(0, 16).unwrap();
+    let kf1 = ke1.emit_cells(16, 16).unwrap();
+    let (wh0, n0) = decode_kv_wire_header(&kf0).unwrap();
+    let (wh1, n1) = KvWireHeader::decode(&kf1).unwrap();
+    assert_eq!((wh0.magic, n0, wh0.cell_start, wh0.cell_count), (OCELOT_KV_WIRE_MAGIC_ANCHOR, 48, 0, 16));
+    assert_eq!((wh1.magic, n1, wh1.cell_start, wh1.cell_count), (OCELOT_KV_WIRE_MAGIC_CONT, 20, 16, 16));
+
+    let mut kdcfg = kcfg;
+    kdcfg.max_records = 32;
+    kdcfg.remote_commitment = Some(kcmt);
+    let mut kdec = KvDecoder::new(&kdcfg).unwrap();
+    kdec.ingest_frame(&kf0).unwrap();
+    kdec.ingest_frame(&kf1).unwrap();
+    assert!(kdec.poll(u32::MAX).unwrap().is_verified());
+    assert_eq!(kdec.entries().unwrap().len(), 2);
+
+    // KvDecoder::reset with tampered commitment fails closed with OCELOT_CORRUPT
+    let mut bad_kcmt = kcmt;
+    bad_kcmt[0] ^= 0xFF;
+    kdcfg.remote_commitment = Some(bad_kcmt);
+    kdec.reset(Some(&kdcfg), false).unwrap();
+    kdec.ingest_frame(&kf0).unwrap();
+    kdec.ingest_frame(&kf1).unwrap();
+    assert_eq!(kdec.poll(u32::MAX).unwrap_err().code(), purrfec_ocelot_sys::OCELOT_CORRUPT);
+
+    // 4. Multiset signed i32 delta overflow -> OCELOT_CAPACITY
+    let mut mcfg = KvConfig::new(8, KvMode::Multiset, KvValueKind::Fixed, 0, 0, 8, sid, exp);
+    mcfg.exporter = None;
+    mcfg.flags = OCELOT_KV_FLAG_PUBLIC_SESSION;
+    mcfg.max_cells = 16;
+    let mut menc = KvEncoder::new(&mcfg).unwrap();
+    let mut mdec = KvDecoder::new(&mcfg).unwrap();
+    menc.ingest_batch(&KvBatch {
+        keys: &7u64.to_le_bytes(),
+        values: None,
+        value_offsets: None,
+        value_lengths: None,
+        multiplicities: Some(&[i32::MAX]),
+        count: 1,
+        value_stride: 0,
+    }).unwrap();
+    mdec.ingest_local_batch(&KvBatch {
+        keys: &7u64.to_le_bytes(),
+        values: None,
+        value_offsets: None,
+        value_lengths: None,
+        multiplicities: Some(&[-10]),
+        count: 1,
+        value_stride: 0,
+    }).unwrap();
+    let mfr = menc.emit_cells(0, 16).unwrap();
+    mdec.ingest_frame(&mfr).unwrap();
+    assert_eq!(mdec.poll(u32::MAX).unwrap_err().code(), purrfec_ocelot_sys::OCELOT_CAPACITY);
+
+    // 5. Page PUBLIC_SESSION fail-closed, OCELOT_PAGE_FLAG_DIGEST_ONLY (44 B cells), and PageSync::reset
+    let mut pcfg = PageConfig::new(4096, PageMode::Patch1Rtt, 1, 16, 8, sid, exp);
+    pcfg.exporter = None;
+    assert_eq!(pcfg.plan(1).unwrap_err().code(), purrfec_ocelot_sys::OCELOT_INVALID_INPUT);
+    pcfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION | OCELOT_PAGE_FLAG_DIGEST_ONLY;
+    assert_eq!(pcfg.plan(1).unwrap().sketch_cell_bytes(), 44);
+
+    let mut pa = PageSync::new(&pcfg).unwrap();
+    let mut pb = PageSync::new(&pcfg).unwrap();
+    let pnos = [1u32, 2u32];
+    let mut pgs_a = vec![0x22u8; 2 * 4096];
+    let pgs_b = pgs_a.clone();
+    pgs_a[17] ^= 0x99;
+    pa.ingest_contiguous_pages(&pnos, &pgs_a, 4096).unwrap();
+    pb.ingest_contiguous_pages(&pnos, &pgs_b, 4096).unwrap();
+
+    // Rotate session via PageSync::reset(keep_pages = true)
+    let mut pcfg2 = pcfg;
+    pcfg2.session_id[0] ^= 0x33;
+    pa.reset(Some(&pcfg2), true).unwrap();
+    pb.reset(Some(&pcfg2), true).unwrap();
+    let sk = pb.emit_sketch(0, pb.plan().resolved_max_cells()).unwrap();
+    let patch = pa.build_patch(&[&sk], &pnos, &pgs_a).unwrap();
+    let pres = pb.apply(&patch, &pnos, &pgs_b).unwrap();
+    assert_eq!(pres.healed_count, 1);
+    assert_eq!(pres.actions[0].healed_page.as_deref(), Some(&pgs_a[..4096]));
 }

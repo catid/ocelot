@@ -3,7 +3,7 @@
 #   - <out_dir>/ocelot_simd128.wasm (-msimd128 on isolated SIMD128 kernel TU, -mno-simd128 on core/scalar TUs)
 #   - <out_dir>/ocelot_scalar.wasm  (-mno-simd128 pure scalar fallback, 0 SIMD128 opcodes)
 #
-# Exports the exact 78-symbol OCELOT_2.0 C99 ABI + malloc + free + memory,
+# Exports the exact 80-symbol OCELOT_2.0/2.1 C99 ABI + malloc + free + memory,
 # importing ONLY WebCrypto-compatible wasi_snapshot_preview1.random_get.
 
 set -euo pipefail
@@ -97,8 +97,8 @@ while IFS= read -r sym; do
     ABI_COUNT=$((ABI_COUNT + 1))
 done < <(awk '/^[[:space:]]*ocelot_[a-zA-Z0-9_]+;[[:space:]]*$/ { gsub(/[[:space:];]/, "", $0); print $0 }' "${MAP_FILE}")
 
-if [[ "${ABI_COUNT}" -ne 78 ]]; then
-    echo "ERROR: Expected 78 OCELOT_2.0 ABI exports in ${MAP_FILE}, found ${ABI_COUNT}" >&2
+if [[ "${ABI_COUNT}" -ne 80 ]]; then
+    echo "ERROR: Expected 80 OCELOT_2.0/2.1 ABI exports in ${MAP_FILE}, found ${ABI_COUNT}" >&2
     exit 1
 fi
 

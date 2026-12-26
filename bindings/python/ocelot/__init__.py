@@ -1,4 +1,4 @@
-"""Zero-allocation, fork-safe Python bindings for catid/ocelot (OCELOT_2.0, 78 exports)."""
+"""Zero-allocation, fork-safe Python bindings for catid/ocelot (OCELOT_2.0 / OCELOT_2.1, 80 exports)."""
 from __future__ import annotations
 
 import ctypes
@@ -8,6 +8,9 @@ from typing import Optional, Tuple
 
 from . import _ffi, _py_mt
 
+OCELOT_VERSION_MAJOR = _ffi.OCELOT_VERSION_MAJOR
+OCELOT_VERSION_MINOR = _ffi.OCELOT_VERSION_MINOR
+OCELOT_VERSION_PATCH = _ffi.OCELOT_VERSION_PATCH
 OCELOT_API_VERSION = _ffi.OCELOT_API_VERSION
 OCELOT_WORKSPACE_ALIGNMENT = _ffi.OCELOT_WORKSPACE_ALIGNMENT
 OCELOT_STREAM_WIRE_MAGIC_ANCHOR = _ffi.OCELOT_STREAM_WIRE_MAGIC_ANCHOR
@@ -19,6 +22,8 @@ OCELOT_STREAM_WIRE_CONT_HEADER_BYTES = _ffi.OCELOT_STREAM_WIRE_CONT_HEADER_BYTES
 OCELOT_STREAM_PACKET0_CELLS = _ffi.OCELOT_STREAM_PACKET0_CELLS
 OCELOT_STREAM_PINSKETCH_D32_CAPACITY = _ffi.OCELOT_STREAM_PINSKETCH_D32_CAPACITY
 OCELOT_STREAM_PINSKETCH_BYTES = _ffi.OCELOT_STREAM_PINSKETCH_BYTES
+OCELOT_STREAM_FLAG_PINSKETCH_D32 = _ffi.OCELOT_STREAM_FLAG_PINSKETCH_D32
+OCELOT_STREAM_FLAG_COMMITMENT = _ffi.OCELOT_STREAM_FLAG_COMMITMENT
 
 OCELOT_SYNC_WIRE_MAGIC = _ffi.OCELOT_SYNC_WIRE_MAGIC
 OCELOT_SYNC_WIRE_MAJOR = _ffi.OCELOT_SYNC_WIRE_MAJOR
@@ -30,6 +35,11 @@ OCELOT_SYNC_DEFAULT_MTU = _ffi.OCELOT_SYNC_DEFAULT_MTU
 OCELOT_SYNC_MIN_MTU = _ffi.OCELOT_SYNC_MIN_MTU
 OCELOT_SYNC_MAX_MTU = _ffi.OCELOT_SYNC_MAX_MTU
 OCELOT_SYNC_MAX_THREADS = _ffi.OCELOT_SYNC_MAX_THREADS
+OCELOT_SYNC_FLAG_PUBLIC_SESSION = _ffi.OCELOT_SYNC_FLAG_PUBLIC_SESSION
+OCELOT_SYNC_WIRE_STATELESS = _ffi.OCELOT_SYNC_WIRE_STATELESS
+OCELOT_SYNC_WIRE_G24 = _ffi.OCELOT_SYNC_WIRE_G24
+OCELOT_SYNC_WIRE_MODE_MASK = _ffi.OCELOT_SYNC_WIRE_MODE_MASK
+OCELOT_SYNC_WIRE_TIER_SHIFT = _ffi.OCELOT_SYNC_WIRE_TIER_SHIFT
 
 
 class Status(IntEnum):
@@ -233,6 +243,19 @@ def stream_schedule_tx_frame(tx_slot: int, anchor_dup_slot: int, use_interleave3
     return int(_ffi.lib.ocelot_stream_schedule_tx_frame(ts, ad, 1 if ui else 0))
 
 
+def stream_auto_max_cells(max_diff: int, schedule: Schedule = Schedule.AUTO) -> int:
+    md = _check_uint(max_diff, 32, "max_diff")
+    sch = _check_uint(schedule, 8, "schedule", allow_enum=True)
+    if sch not in (int(Schedule.AUTO), int(Schedule.BETA_120), int(Schedule.BETA_162), int(Schedule.HARMONIC)):
+        raise OcelotError(Status.INVALID_INPUT, f"invalid schedule: {sch}")
+    eff_d = md if md > 0 else 64
+    if sch == int(Schedule.BETA_120):
+        cells = (eff_d * 35 + 19) // 20 + 128
+    else:
+        cells = (eff_d * 27 + 19) // 20 + 64
+    return 16777216 if cells > 16777216 else int(cells)
+
+
 @dataclass(frozen=True)
 class Progress:
     kind: ProgressKind
@@ -372,6 +395,7 @@ class StreamConfig:
     session_id: bytes = b"\x00" * 16
     exporter: Optional[bytes] = None
     remote_commitment: Optional[bytes] = None
+    track_commitment: bool = False
 
     def effective_key_bytes(self) -> int:
         kb = _check_uint(self.key_bytes, 8, "key_bytes")
@@ -385,6 +409,7 @@ class StreamConfig:
         prf = _check_uint(self.prf, 8, "prf", allow_enum=True)
         isa = _check_uint(self.isa, 8, "isa", allow_enum=True)
         ps32 = _check_bool(self.pinsketch_d32, "pinsketch_d32")
+        tcmt = _check_bool(self.track_commitment, "track_commitment")
         mk = _check_uint(self.max_keys, 32, "max_keys")
         mc = _check_uint(self.max_cells, 32, "max_cells")
         md = _check_uint(self.max_diff, 32, "max_diff")
@@ -398,6 +423,8 @@ class StreamConfig:
         flags = 0
         if ps32:
             flags |= _ffi.OCELOT_STREAM_FLAG_PINSKETCH_D32
+        if tcmt:
+            flags |= _ffi.OCELOT_STREAM_FLAG_COMMITMENT
         raw.flags = flags
         raw.max_keys = mk
         raw.max_cells = mc
@@ -649,6 +676,16 @@ class StreamEncoder:
         )
         _check(int(st))
         return int(written)
+
+    def commitment(self) -> bytes:
+        out = (ctypes.c_uint8 * 32)()
+        with self._arena:
+            addr = self._arena.addr
+            if not addr:
+                raise OcelotError(Status.BAD_STATE)
+            st = int(_ffi.lib.ocelot_stream_encoder_commitment(addr, ctypes.addressof(out)))
+        _check(st)
+        return bytes(out)
 
     def emit_cells(self, cell_start: int, cell_count: int) -> bytes:
         need = self._plan.frame_bytes(cell_start, cell_count)
@@ -1335,6 +1372,7 @@ OCELOT_KV_MAX_DIFF = _ffi.OCELOT_KV_MAX_DIFF
 OCELOT_KV_FLAG_NONE = _ffi.OCELOT_KV_FLAG_NONE
 OCELOT_KV_FLAG_PINSKETCH_D32 = _ffi.OCELOT_KV_FLAG_PINSKETCH_D32
 OCELOT_KV_FLAG_PUBLIC_SESSION = _ffi.OCELOT_KV_FLAG_PUBLIC_SESSION
+OCELOT_KV_FLAG_COMMITMENT = _ffi.OCELOT_KV_FLAG_COMMITMENT
 
 OCELOT_PAGE_WIRE_MAGIC_SKETCH = _ffi.OCELOT_PAGE_WIRE_MAGIC_SKETCH
 OCELOT_PAGE_WIRE_MAGIC_PATCH = _ffi.OCELOT_PAGE_WIRE_MAGIC_PATCH
@@ -1475,6 +1513,57 @@ class KvConfig:
 
 
 @dataclass(frozen=True)
+class KvWireHeader:
+    magic: int
+    version_major: int
+    version_minor: int
+    key_bytes: int
+    mode_flags: int
+    value_slot_bytes: int
+    cell_start: int
+    cell_count: int
+    session_id: bytes
+    vtc_sum128: bytes
+
+    @classmethod
+    def decode(cls, frame: bytes | bytearray | memoryview) -> Tuple["KvWireHeader", int]:
+        if not isinstance(frame, (bytes, bytearray, memoryview)):
+            raise TypeError(f"frame must be bytes-like, got {type(frame).__name__}")
+        fb = bytes(frame)
+        f_buf = (ctypes.c_uint8 * max(1, len(fb))).from_buffer_copy(fb or b"\x00")
+        raw = _ffi.OcelotKvWireHeaderC()
+        hdr_bytes = ctypes.c_size_t(0)
+        st = int(
+            _ffi.lib.ocelot_kv_wire_header_decode(
+                ctypes.addressof(f_buf) if len(fb) > 0 else None,
+                len(fb),
+                ctypes.byref(raw),
+                ctypes.byref(hdr_bytes),
+            )
+        )
+        _check(st)
+        return (
+            cls(
+                magic=int(raw.magic),
+                version_major=int(raw.version_major),
+                version_minor=int(raw.version_minor),
+                key_bytes=int(raw.key_bytes),
+                mode_flags=int(raw.mode_flags),
+                value_slot_bytes=int(raw.value_slot_bytes),
+                cell_start=int(raw.cell_start),
+                cell_count=int(raw.cell_count),
+                session_id=bytes(raw.session_id),
+                vtc_sum128=bytes(raw.vtc_sum128),
+            ),
+            int(hdr_bytes.value),
+        )
+
+
+def decode_kv_wire_header(frame: bytes | bytearray | memoryview) -> Tuple[KvWireHeader, int]:
+    return KvWireHeader.decode(frame)
+
+
+@dataclass(frozen=True)
 class KvDiffEntry:
     op: KvDiffOp
     key: bytes
@@ -1580,6 +1669,10 @@ class KvEncoder:
     def plan(self) -> KvPlan:
         return self._plan
 
+    @property
+    def config(self) -> KvConfig:
+        return self._config
+
     def close(self) -> None:
         with self._lock:
             self._handle = ctypes.c_void_p(0)
@@ -1645,6 +1738,44 @@ class KvEncoder:
             m_val = _check_int32(multiplicity, "multiplicity")
             _check(int(_ffi.lib.ocelot_kv_encoder_upsert(h, ctypes.addressof(k_buf), v_ptr, v_len, m_val)))
 
+    def reset(self, config: Optional[KvConfig] = None, *, keep_records: bool = False) -> None:
+        keep_b = _check_bool(keep_records, "keep_records")
+        with self._lock:
+            h = self._ensure_open()
+            if config is None:
+                _check(int(_ffi.lib.ocelot_kv_encoder_reset(h, None, None, 1 if keep_b else 0)))
+                return
+            next_plan = config.plan(1)
+            raw_cfg, _e, _c = config._to_c()
+            if not keep_b and next_plan.encoder_arena_bytes > self._arena_cap:
+                new_buf, new_addr, new_cap = _alloc_aligned_ctypes_buf(
+                    next_plan.encoder_arena_bytes, next_plan.alignment
+                )
+                new_h = ctypes.c_void_p(0)
+                _check(int(_ffi.lib.ocelot_kv_encoder_init(ctypes.byref(raw_cfg), new_addr, new_cap, None, ctypes.byref(new_h))))
+                self._raw_buf, self._arena_addr, self._arena_cap, self._handle = new_buf, new_addr, new_cap, new_h
+            else:
+                _check(int(_ffi.lib.ocelot_kv_encoder_reset(h, ctypes.byref(raw_cfg), None, 1 if keep_b else 0)))
+            self._config = config
+            self._plan = next_plan
+
+    def merge_partial(self, src: "KvEncoder") -> None:
+        if not isinstance(src, KvEncoder):
+            raise TypeError("src must be a KvEncoder")
+        first, second = (self, src) if id(self) <= id(src) else (src, self)
+        with first._lock:
+            with second._lock:
+                h_dst = self._ensure_open()
+                h_src = src._ensure_open()
+                _check(int(_ffi.lib.ocelot_kv_encoder_merge_partial(h_dst, h_src)))
+
+    def commitment(self) -> bytes:
+        with self._lock:
+            h = self._ensure_open()
+            out = (ctypes.c_uint8 * 32)()
+            _check(int(_ffi.lib.ocelot_kv_encoder_commitment(h, ctypes.addressof(out))))
+            return bytes(out)
+
     def emit_cells(self, cell_start: int, cell_count: int) -> bytes:
         with self._lock:
             h = self._ensure_open()
@@ -1675,6 +1806,10 @@ class KvDecoder:
     def plan(self) -> KvPlan:
         return self._plan
 
+    @property
+    def config(self) -> KvConfig:
+        return self._config
+
     def close(self) -> None:
         with self._lock:
             self._handle = ctypes.c_void_p(0)
@@ -1690,6 +1825,27 @@ class KvDecoder:
         if not self._handle or not self._handle.value:
             raise OcelotError(Status.BAD_STATE, "KvDecoder closed")
         return self._handle
+
+    def reset(self, config: Optional[KvConfig] = None, *, keep_records: bool = False) -> None:
+        keep_b = _check_bool(keep_records, "keep_records")
+        with self._lock:
+            h = self._ensure_open()
+            if config is None:
+                _check(int(_ffi.lib.ocelot_kv_decoder_reset(h, None, None, 1 if keep_b else 0)))
+                return
+            next_plan = config.plan(1)
+            raw_cfg, _e, _c = config._to_c()
+            if not keep_b and next_plan.decoder_arena_bytes > self._arena_cap:
+                new_buf, new_addr, new_cap = _alloc_aligned_ctypes_buf(
+                    next_plan.decoder_arena_bytes, next_plan.alignment
+                )
+                new_h = ctypes.c_void_p(0)
+                _check(int(_ffi.lib.ocelot_kv_decoder_init(ctypes.byref(raw_cfg), new_addr, new_cap, None, ctypes.byref(new_h))))
+                self._raw_buf, self._arena_addr, self._arena_cap, self._handle = new_buf, new_addr, new_cap, new_h
+            else:
+                _check(int(_ffi.lib.ocelot_kv_decoder_reset(h, ctypes.byref(raw_cfg), None, 1 if keep_b else 0)))
+            self._config = config
+            self._plan = next_plan
 
     def ingest_local_batch(
         self,
@@ -1884,6 +2040,10 @@ class PageSync:
     def plan(self) -> PagePlan:
         return self._plan
 
+    @property
+    def config(self) -> PageConfig:
+        return self._config
+
     def close(self) -> None:
         with self._lock:
             self._handle = ctypes.c_void_p(0)
@@ -1899,6 +2059,27 @@ class PageSync:
         if not self._handle or not self._handle.value:
             raise OcelotError(Status.BAD_STATE, "PageSync closed")
         return self._handle
+
+    def reset(self, config: Optional[PageConfig] = None, *, keep_pages: bool = False) -> None:
+        keep_b = _check_bool(keep_pages, "keep_pages")
+        with self._lock:
+            h = self._ensure_open()
+            if config is None:
+                _check(int(_ffi.lib.ocelot_page_sync_reset(h, None, None, 1 if keep_b else 0)))
+                return
+            next_plan = config.plan(1)
+            raw_cfg, _e = config._to_c()
+            if not keep_b and next_plan.workspace_bytes > self._arena_cap:
+                new_buf, new_addr, new_cap = _alloc_aligned_ctypes_buf(
+                    next_plan.workspace_bytes, next_plan.alignment
+                )
+                new_h = ctypes.c_void_p(0)
+                _check(int(_ffi.lib.ocelot_page_sync_init(ctypes.byref(raw_cfg), new_addr, new_cap, None, ctypes.byref(new_h))))
+                self._raw_buf, self._arena_addr, self._arena_cap, self._handle = new_buf, new_addr, new_cap, new_h
+            else:
+                _check(int(_ffi.lib.ocelot_page_sync_reset(h, ctypes.byref(raw_cfg), None, 1 if keep_b else 0)))
+            self._config = config
+            self._plan = next_plan
 
     def ingest_pages(self, page_nos, pages: bytes | bytearray | memoryview, page_stride: int = 0) -> None:
         with self._lock:
@@ -2027,6 +2208,9 @@ class PageSync:
             )
 
 __all__ = [
+    "OCELOT_VERSION_MAJOR",
+    "OCELOT_VERSION_MINOR",
+    "OCELOT_VERSION_PATCH",
     "OCELOT_API_VERSION",
     "OCELOT_WORKSPACE_ALIGNMENT",
     "OCELOT_STREAM_WIRE_MAGIC_ANCHOR",
@@ -2038,6 +2222,8 @@ __all__ = [
     "OCELOT_STREAM_PACKET0_CELLS",
     "OCELOT_STREAM_PINSKETCH_D32_CAPACITY",
     "OCELOT_STREAM_PINSKETCH_BYTES",
+    "OCELOT_STREAM_FLAG_PINSKETCH_D32",
+    "OCELOT_STREAM_FLAG_COMMITMENT",
     "OCELOT_SYNC_WIRE_MAGIC",
     "OCELOT_SYNC_WIRE_MAJOR",
     "OCELOT_SYNC_WIRE_MINOR",
@@ -2048,6 +2234,35 @@ __all__ = [
     "OCELOT_SYNC_MIN_MTU",
     "OCELOT_SYNC_MAX_MTU",
     "OCELOT_SYNC_MAX_THREADS",
+    "OCELOT_SYNC_FLAG_PUBLIC_SESSION",
+    "OCELOT_SYNC_WIRE_STATELESS",
+    "OCELOT_SYNC_WIRE_G24",
+    "OCELOT_SYNC_WIRE_MODE_MASK",
+    "OCELOT_SYNC_WIRE_TIER_SHIFT",
+    "OCELOT_KV_WIRE_MAGIC_ANCHOR",
+    "OCELOT_KV_WIRE_MAGIC_CONT",
+    "OCELOT_KV_WIRE_MAJOR",
+    "OCELOT_KV_WIRE_MINOR",
+    "OCELOT_KV_WIRE_HEADER_BYTES",
+    "OCELOT_KV_WIRE_CONT_HEADER_BYTES",
+    "OCELOT_KV_PACKET0_CELLS",
+    "OCELOT_KV_MAX_INLINE_BYTES",
+    "OCELOT_KV_DEFAULT_INLINE",
+    "OCELOT_KV_MAX_DIFF",
+    "OCELOT_KV_FLAG_NONE",
+    "OCELOT_KV_FLAG_PINSKETCH_D32",
+    "OCELOT_KV_FLAG_PUBLIC_SESSION",
+    "OCELOT_KV_FLAG_COMMITMENT",
+    "OCELOT_PAGE_WIRE_MAGIC_SKETCH",
+    "OCELOT_PAGE_WIRE_MAGIC_PATCH",
+    "OCELOT_PAGE_WIRE_MAJOR",
+    "OCELOT_PAGE_WIRE_MINOR",
+    "OCELOT_PAGE_SUBBLOCKS",
+    "OCELOT_PAGE_TAGS_BYTES",
+    "OCELOT_PAGE_MAX_DIRTY_PAGES",
+    "OCELOT_PAGE_FLAG_NONE",
+    "OCELOT_PAGE_FLAG_PUBLIC_SESSION",
+    "OCELOT_PAGE_FLAG_DIGEST_ONLY",
     "Status",
     "ISA",
     "ProgressKind",
@@ -2075,6 +2290,7 @@ __all__ = [
     "KvDiffOp",
     "KvConfig",
     "KvPlan",
+    "KvWireHeader",
     "KvDiffEntry",
     "KvEncoder",
     "KvDecoder",
@@ -2092,4 +2308,6 @@ __all__ = [
     "stream_estimated_wire_crossover",
     "stream_burst_interleave32_frame",
     "stream_schedule_tx_frame",
+    "stream_auto_max_cells",
+    "decode_kv_wire_header",
 ]

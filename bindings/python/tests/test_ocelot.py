@@ -1,4 +1,4 @@
-"""Comprehensive tests for catid/ocelot Python bindings (OCELOT_2.0, exact 78 exports).
+"""Comprehensive tests for catid/ocelot Python bindings (OCELOT_2.0 / OCELOT_2.1, exact 80 exports).
 
 All assertions route through `check(...)` so EVERY check executes under both `pytest` and `python -O -m pytest`!
 """
@@ -39,13 +39,23 @@ def test_exact_50_ocelot_exports_and_baseline_py_mt_isolation():
     check(lib_path.is_file(), f"missing {lib_path}")
     if sys.platform.startswith("linux"):
         out = subprocess.check_output(["nm", "-D", "--defined-only", str(lib_path)], text=True)
-        exports = sorted(
+        exports_20 = sorted(
             m.group(1)
             for line in out.splitlines()
             for m in [re.search(r"\bT\s+(ocelot_[a-z0-9_]+)@@OCELOT_2\.0$", line)]
             if m
         )
-        check(len(exports) == 78, f"expected exact 78 @@OCELOT_2.0 exports, got {len(exports)}: {exports}")
+        exports_21 = sorted(
+            m.group(1)
+            for line in out.splitlines()
+            for m in [re.search(r"\bT\s+(ocelot_[a-z0-9_]+)@@OCELOT_2\.1$", line)]
+            if m
+        )
+        check(len(exports_20) == 78, f"expected exact 78 @@OCELOT_2.0 exports, got {len(exports_20)}: {exports_20}")
+        check(
+            exports_21 == ["ocelot_kv_encoder_commitment", "ocelot_stream_encoder_commitment"],
+            f"expected exact 2 @@OCELOT_2.1 exports, got {exports_21}",
+        )
         # Verify _py_mt has 0 AVX/AVX2/AVX512/FMA leaks (strict baseline compile)
         py_mt_path = pathlib.Path(_py_mt.__file__)
         dis = subprocess.check_output(["objdump", "-d", str(py_mt_path)], text=True)
@@ -937,7 +947,7 @@ def test_c_header_python_enum_status_and_78_exports_parity():
     repo_root = pathlib.Path(__file__).resolve().parents[3]
     hdr = (repo_root / "include" / "ocelot.h").read_text(encoding="utf-8")
     c_apis = sorted(set(re.findall(r"(?m)^OCELOT_API\s+[^;(]+?\b(ocelot_[a-z0-9_]+)\s*\(", hdr)))
-    check(len(c_apis) == 78, f"Expected 78 OCELOT_API exports in include/ocelot.h, got {len(c_apis)}")
+    check(len(c_apis) == 80, f"Expected 80 OCELOT_API exports in include/ocelot.h, got {len(c_apis)}")
     for sym in c_apis:
         check(hasattr(_ffi.lib, sym), f"Missing ctypes declaration for {sym} in _ffi.py")
 
@@ -1014,3 +1024,235 @@ def test_round3_kv_fixed_value_lengths_and_int32_multiplicity_bounds():
                 except ocelot.OcelotError as e:
                     raised = (e.code == ocelot.Status.INVALID_INPUT)
                 check(raised, f"Expected INVALID_INPUT for out-of-range multiplicity {bad_m}")
+
+
+def test_round5_python_commitments_auto_max_cells_public_session_digest_only_and_overflow():
+    check(ocelot.OCELOT_VERSION_MAJOR == 2 and ocelot.OCELOT_VERSION_MINOR == 1 and ocelot.OCELOT_VERSION_PATCH == 0)
+    for name in ocelot.__all__:
+        check(hasattr(ocelot, name), f"Missing {name} in ocelot module despite __all__")
+
+    sid = b"\x45" * 16
+    exp = b"\x89" * 32
+
+    # 1. stream_auto_max_cells & max_cells == 0 auto-sizing across all 4 schedules + peel_gate_x100
+    check(ocelot.stream_auto_max_cells(0, ocelot.Schedule.AUTO) == ocelot.stream_auto_max_cells(64, ocelot.Schedule.AUTO))
+    check(ocelot.stream_auto_max_cells(100_000_000, ocelot.Schedule.BETA_120) == 16777216)
+    for sched in (ocelot.Schedule.AUTO, ocelot.Schedule.BETA_120, ocelot.Schedule.BETA_162, ocelot.Schedule.HARMONIC):
+        auto_c = ocelot.stream_auto_max_cells(48, sched)
+        cfg0 = ocelot.StreamConfig(key_bytes=8, schedule=sched, max_cells=0, max_diff=48, peel_gate_x100=115, session_id=sid, exporter=exp)
+        cfgE = ocelot.StreamConfig(key_bytes=8, schedule=sched, max_cells=auto_c, max_diff=48, peel_gate_x100=115, session_id=sid, exporter=exp)
+        p0 = cfg0.plan(1)
+        pE = cfgE.plan(1)
+        check(p0.encoder_workspace_bytes == pE.encoder_workspace_bytes)
+        check(p0.decoder_workspace_bytes == pE.decoder_workspace_bytes)
+        rem_k = u64s_to_bytes(list(range(1, 80)) + [9001, 9002, 9003])
+        loc_k = u64s_to_bytes(list(range(1, 80)) + [8001, 8002])
+        with ocelot.StreamEncoder(cfg0) as enc, ocelot.StreamDecoder(cfg0) as dec:
+            enc.ingest_batch(rem_k)
+            dec.ingest_local_batch(loc_k)
+            dec.ingest_frame(enc.emit_cells(0, auto_c))
+            prog = dec.poll(0xFFFFFFFF, True)
+            check(prog.is_verified and prog.remote_count == 3 and prog.local_count == 2)
+
+    # 2. StreamEncoder.commitment() stateful vs stateless (track_commitment) + remote_commitment verification
+    rem_keys = u64s_to_bytes(range(100, 140))
+    loc_keys = u64s_to_bytes(list(range(100, 135)) + [500, 501])
+    scfg_stateful = ocelot.StreamConfig(key_bytes=8, max_keys=128, max_cells=0, max_diff=32, session_id=sid, exporter=exp)
+    scfg_lazy_off = ocelot.StreamConfig(key_bytes=8, max_keys=0, max_cells=0, max_diff=32, session_id=sid, exporter=exp, track_commitment=False)
+    scfg_lazy_on = ocelot.StreamConfig(key_bytes=8, max_keys=0, max_cells=0, max_diff=32, session_id=sid, exporter=exp, track_commitment=True)
+
+    with ocelot.StreamEncoder(scfg_lazy_off) as e_off:
+        e_off.ingest_batch(rem_keys)
+        with pytest.raises(ocelot.OcelotError) as exc_off:
+            e_off.commitment()
+        check(exc_off.value.code == ocelot.Status.BAD_STATE)
+
+    with ocelot.StreamEncoder(scfg_stateful) as e_st, ocelot.StreamEncoder(scfg_lazy_on) as e_on:
+        e_st.ingest_batch(rem_keys)
+        e_on.ingest_batch(rem_keys)
+        cmt_st = e_st.commitment()
+        cmt_on = e_on.commitment()
+        check(len(cmt_st) == 32 and cmt_st == cmt_on)
+        frame = e_on.emit_cells(0, ocelot.stream_auto_max_cells(32))
+
+    # Closed encoder fails closed with BAD_STATE
+    with pytest.raises(ocelot.OcelotError) as exc_closed:
+        e_st.commitment()
+    check(exc_closed.value.code == ocelot.Status.BAD_STATE)
+
+    dec_ok_cfg = ocelot.StreamConfig(key_bytes=8, max_keys=128, max_cells=0, max_diff=32, session_id=sid, exporter=exp, remote_commitment=cmt_st)
+    with ocelot.StreamDecoder(dec_ok_cfg) as dec_ok:
+        dec_ok.ingest_local_batch(loc_keys)
+        dec_ok.ingest_frame(frame)
+        check(dec_ok.poll(0xFFFFFFFF, True).is_verified)
+
+    bad_cmt = bytearray(cmt_st)
+    bad_cmt[0] ^= 0x01
+    dec_bad_cfg = ocelot.StreamConfig(key_bytes=8, max_keys=128, max_cells=0, max_diff=32, session_id=sid, exporter=exp, remote_commitment=bytes(bad_cmt))
+    with ocelot.StreamDecoder(dec_bad_cfg) as dec_bad:
+        dec_bad.ingest_local_batch(loc_keys)
+        dec_bad.ingest_frame(frame)
+        with pytest.raises(ocelot.OcelotError) as exc_tamper:
+            dec_bad.poll(0xFFFFFFFF, True)
+        check(exc_tamper.value.code == ocelot.Status.CORRUPT)
+
+    # 3. Enforce PUBLIC_SESSION on KV and Page when exporter is None
+    with pytest.raises(ocelot.OcelotError) as exc_kv_pub:
+        ocelot.KvConfig(key_bytes=8, max_diff=16, session_id=sid, exporter=None, flags=0).plan(1)
+    check(exc_kv_pub.value.code == ocelot.Status.INVALID_INPUT)
+    check(ocelot.KvConfig(key_bytes=8, max_diff=16, session_id=sid, exporter=None, flags=ocelot.OCELOT_KV_FLAG_PUBLIC_SESSION).plan(1).resolved_max_cells > 0)
+
+    with pytest.raises(ocelot.OcelotError) as exc_pg_pub:
+        ocelot.PageConfig(page_bytes=4096, max_dirty_pages=8, session_id=sid, exporter=None, flags=0).plan(1)
+    check(exc_pg_pub.value.code == ocelot.Status.INVALID_INPUT)
+    check(ocelot.PageConfig(page_bytes=4096, max_dirty_pages=8, session_id=sid, exporter=None, flags=ocelot.OCELOT_PAGE_FLAG_PUBLIC_SESSION).plan(1).resolved_max_cells > 0)
+
+    # 4. KvEncoder.commitment(), merge_partial, reset, KvWireHeader.decode & remote_commitment
+    kv_st_cfg = ocelot.KvConfig(
+        key_bytes=8, mode=ocelot.KvMode.MAP, value_kind=ocelot.KvValueKind.VARLEN, value_slot_bytes=32,
+        flags=ocelot.OCELOT_KV_FLAG_PUBLIC_SESSION, max_records=64, max_diff=16, session_id=sid, exporter=None,
+    )
+    kv_lz_off = ocelot.KvConfig(
+        key_bytes=8, mode=ocelot.KvMode.MAP, value_kind=ocelot.KvValueKind.VARLEN, value_slot_bytes=32,
+        flags=ocelot.OCELOT_KV_FLAG_PUBLIC_SESSION, max_records=0, max_diff=16, session_id=sid, exporter=None,
+    )
+    kv_lz_on = ocelot.KvConfig(
+        key_bytes=8, mode=ocelot.KvMode.MAP, value_kind=ocelot.KvValueKind.VARLEN, value_slot_bytes=32,
+        flags=ocelot.OCELOT_KV_FLAG_PUBLIC_SESSION | ocelot.OCELOT_KV_FLAG_COMMITMENT,
+        max_records=0, max_diff=16, session_id=sid, exporter=None,
+    )
+    k_a, v_a = struct.pack("<Q", 11), b"alpha"
+    k_b, v_b = struct.pack("<Q", 22), b"bravo-val"
+
+    with ocelot.KvEncoder(kv_lz_off) as ke_off:
+        ke_off.ingest_batch(k_a, count=1, values=v_a, value_lengths=[len(v_a)])
+        with pytest.raises(ocelot.OcelotError) as exc_kv_off:
+            ke_off.commitment()
+        check(exc_kv_off.value.code == ocelot.Status.BAD_STATE)
+
+    with ocelot.KvEncoder(kv_st_cfg) as ke_st, ocelot.KvEncoder(kv_lz_on) as ke_p1, ocelot.KvEncoder(kv_lz_on) as ke_p2:
+        ke_st.upsert(k_a, v_a)
+        ke_st.upsert(k_b, v_b)
+        ke_p1.ingest_batch(k_a, count=1, values=v_a, value_lengths=[len(v_a)])
+        ke_p2.ingest_batch(k_b, count=1, values=v_b, value_lengths=[len(v_b)])
+        ke_p1.merge_partial(ke_p2)
+        kv_cmt = ke_st.commitment()
+        check(len(kv_cmt) == 32 and kv_cmt == ke_p1.commitment())
+
+        f0 = ke_st.emit_cells(0, 16)
+        f1 = ke_st.emit_cells(16, ke_st.plan.resolved_max_cells - 16)
+        h0, hb0 = ocelot.decode_kv_wire_header(f0)
+        h1, hb1 = ocelot.KvWireHeader.decode(f1)
+        check(hb0 == 48 and h0.magic == ocelot.OCELOT_KV_WIRE_MAGIC_ANCHOR and h0.session_id == sid)
+        check(hb1 == 20 and h1.magic == ocelot.OCELOT_KV_WIRE_MAGIC_CONT and h1.cell_start == 16)
+
+        # Reset keep_records=True onto rotated session updates session-keyed commitment
+        sid2 = b"\x46" * 16
+        kv_st_cfg2 = ocelot.KvConfig(
+            key_bytes=8, mode=ocelot.KvMode.MAP, value_kind=ocelot.KvValueKind.VARLEN, value_slot_bytes=32,
+            flags=ocelot.OCELOT_KV_FLAG_PUBLIC_SESSION, max_records=64, max_diff=16, session_id=sid2, exporter=None,
+        )
+        ke_st.reset(kv_st_cfg2, keep_records=True)
+        kv_cmt2 = ke_st.commitment()
+        check(kv_cmt2 != kv_cmt)
+        f_rot = ke_st.emit_cells(0, ke_st.plan.resolved_max_cells)
+
+    kv_dec_ok = ocelot.KvConfig(
+        key_bytes=8, mode=ocelot.KvMode.MAP, value_kind=ocelot.KvValueKind.VARLEN, value_slot_bytes=32,
+        flags=ocelot.OCELOT_KV_FLAG_PUBLIC_SESSION, max_records=64, max_diff=16, session_id=sid,
+        exporter=None, remote_commitment=kv_cmt,
+    )
+    with ocelot.KvDecoder(kv_dec_ok) as kd:
+        kd.ingest_local_batch(k_a, count=1, values=v_a, value_lengths=[len(v_a)])
+        kd.ingest_frame(f0)
+        kd.ingest_frame(f1)
+        check(kd.poll().is_verified and len(kd.entries()) == 1 and kd.entries()[0].value == v_b)
+
+        # Reset decoder onto rotated session with kv_cmt2
+        kv_dec_rot = ocelot.KvConfig(
+            key_bytes=8, mode=ocelot.KvMode.MAP, value_kind=ocelot.KvValueKind.VARLEN, value_slot_bytes=32,
+            flags=ocelot.OCELOT_KV_FLAG_PUBLIC_SESSION, max_records=64, max_diff=16, session_id=sid2,
+            exporter=None, remote_commitment=kv_cmt2,
+        )
+        kd.reset(kv_dec_rot, keep_records=True)
+        kd.ingest_frame(f_rot)
+        check(kd.poll().is_verified and len(kd.entries()) == 1)
+
+        bad_kv_cmt = bytearray(kv_cmt2)
+        bad_kv_cmt[31] ^= 0x80
+        kv_dec_bad = ocelot.KvConfig(
+            key_bytes=8, mode=ocelot.KvMode.MAP, value_kind=ocelot.KvValueKind.VARLEN, value_slot_bytes=32,
+            flags=ocelot.OCELOT_KV_FLAG_PUBLIC_SESSION, max_records=64, max_diff=16, session_id=sid2,
+            exporter=None, remote_commitment=bytes(bad_kv_cmt),
+        )
+        kd.reset(kv_dec_bad, keep_records=True)
+        kd.ingest_frame(f_rot)
+        with pytest.raises(ocelot.OcelotError) as exc_kv_bad:
+            kd.poll()
+        check(exc_kv_bad.value.code == ocelot.Status.CORRUPT)
+
+    # 5. PageSync DIGEST_ONLY (44 B cells across 4/8/16 KiB) + PageSync.reset
+    for pb in (4096, 8192, 16384):
+        dcfg = ocelot.PageConfig(
+            page_bytes=pb, mode=ocelot.PageMode.PATCH_1RTT,
+            flags=ocelot.OCELOT_PAGE_FLAG_PUBLIC_SESSION | ocelot.OCELOT_PAGE_FLAG_DIGEST_ONLY,
+            max_pages=8, max_dirty_pages=4, session_id=sid, exporter=None,
+        )
+        check(dcfg.plan(1).sketch_cell_bytes == 44)
+    with pytest.raises(ocelot.OcelotError) as exc_do_0rtt:
+        ocelot.PageConfig(
+            page_bytes=4096, mode=ocelot.PageMode.ONEWAY_0RTT,
+            flags=ocelot.OCELOT_PAGE_FLAG_PUBLIC_SESSION | ocelot.OCELOT_PAGE_FLAG_DIGEST_ONLY,
+            max_dirty_pages=4, session_id=sid, exporter=None,
+        ).plan(1)
+    check(exc_do_0rtt.value.code == ocelot.Status.UNSUPPORTED_FLAGS)
+
+    pg_do_cfg = ocelot.PageConfig(
+        page_bytes=4096, mode=ocelot.PageMode.PATCH_1RTT,
+        flags=ocelot.OCELOT_PAGE_FLAG_PUBLIC_SESSION | ocelot.OCELOT_PAGE_FLAG_DIGEST_ONLY,
+        max_pages=8, max_dirty_pages=4, session_id=sid, exporter=None,
+    )
+    p0_base = bytes((i * 13 + 7) & 0xFF for i in range(4096))
+    p1_base = bytes((i * 29 + 3) & 0xFF for i in range(4096))
+    p1_prim = bytearray(p1_base)
+    p1_prim[512:576] = b"\xAA" * 64
+    rep_m = {0: p0_base, 1: p1_base}
+    prim_m = {0: p0_base, 1: bytes(p1_prim)}
+    with ocelot.PageSync(pg_do_cfg) as ps_p, ocelot.PageSync(pg_do_cfg) as ps_r:
+        ps_p.ingest_pages([0, 1], p0_base + bytes(p1_prim))
+        ps_r.ingest_pages([0, 1], p0_base + p1_base)
+        sk = ps_r.emit_sketch(0, ps_r.plan.resolved_max_cells)
+        patch = ps_p.build_patch([sk], prim_m)
+        res = ps_r.apply(patch, rep_m)
+        check(res.healed_count == 1 and res.actions[0].healed_page == bytes(p1_prim))
+        ps_p.reset()
+        ps_r.reset()
+
+    # 6. MULTISET signed int32_t overflow guard (INT32_MAX / -(INT32_MAX) succeed; +2^31 and -2^31 fail closed with CAPACITY)
+    ms_cfg = ocelot.KvConfig(
+        key_bytes=8, mode=ocelot.KvMode.MULTISET, value_kind=ocelot.KvValueKind.FIXED, value_slot_bytes=0,
+        flags=ocelot.OCELOT_KV_FLAG_PUBLIC_SESSION, max_records=16, max_diff=8, session_id=sid, exporter=None,
+    )
+    k_ms = struct.pack("<Q", 0xCAFE1234)
+    with ocelot.KvEncoder(ms_cfg) as me, ocelot.KvDecoder(ms_cfg) as md:
+        me.upsert(k_ms, None, 2147483647)
+        md.ingest_frame(me.emit_cells(0, me.plan.resolved_max_cells))
+        check(md.poll().is_verified and md.entries()[0].delta_multiplicity == 2147483647)
+
+        me.reset()
+        md.reset()
+        me.upsert(k_ms, None, 2000000000)
+        md.ingest_local_batch(k_ms, count=1, multiplicities=[-147483648])
+        md.ingest_frame(me.emit_cells(0, me.plan.resolved_max_cells))
+        with pytest.raises(ocelot.OcelotError) as exc_ovf_pos:
+            md.poll()
+        check(exc_ovf_pos.value.code == ocelot.Status.CAPACITY)
+
+        me.reset()
+        md.reset()
+        me.upsert(k_ms, None, -1)
+        md.ingest_local_batch(k_ms, count=1, multiplicities=[2147483647])
+        md.ingest_frame(me.emit_cells(0, me.plan.resolved_max_cells))
+        with pytest.raises(ocelot.OcelotError) as exc_ovf_neg:
+            md.poll()
+        check(exc_ovf_neg.value.code == ocelot.Status.CAPACITY)

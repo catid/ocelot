@@ -12,6 +12,7 @@
 
 #include "../ocelot.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -64,6 +65,13 @@ struct DiffView {
     KeysView remote_only{};
     KeysView local_only{};
 };
+
+constexpr uint32_t stream_auto_max_cells(
+    uint32_t max_diff,
+    ocelot_schedule_t schedule = OCELOT_SCHED_AUTO) noexcept
+{
+    return OCELOT_STREAM_AUTO_MAX_CELLS(max_diff, schedule);
+}
 
 inline Result<ocelot_stream_plan_t> stream_plan(
     const ocelot_stream_config_t& cfg,
@@ -537,6 +545,16 @@ public:
         const ocelot_status_t st = ocelot_stream_encoder_emit_cells(
             handle_, cell_start, cell_count, dst.data(), dst.size(), &written);
         return {written, st};
+    }
+
+    Result<std::array<uint8_t, 32>> commitment() const noexcept {
+        std::array<uint8_t, 32> out{};
+        const ocelot_status_t st = ocelot_stream_encoder_commitment(handle_, out.data());
+        return {out, st};
+    }
+
+    ocelot_status_t commitment(std::span<uint8_t, 32> out) const noexcept {
+        return ocelot_stream_encoder_commitment(handle_, out.data());
     }
 
     ocelot_stream_encoder_t*       raw() & noexcept { return handle_; }
@@ -1014,6 +1032,16 @@ public:
         return {written, st};
     }
 
+    Result<std::array<uint8_t, 32>> commitment() const noexcept {
+        std::array<uint8_t, 32> out{};
+        const ocelot_status_t st = ocelot_kv_encoder_commitment(handle_, out.data());
+        return {out, st};
+    }
+
+    ocelot_status_t commitment(std::span<uint8_t, 32> out) const noexcept {
+        return ocelot_kv_encoder_commitment(handle_, out.data());
+    }
+
     ocelot_kv_encoder_t*       raw() & noexcept { return handle_; }
     const ocelot_kv_encoder_t* raw() const & noexcept { return handle_; }
     ocelot_kv_encoder_t*       raw() && = delete;
@@ -1246,6 +1274,82 @@ public:
             handle_, sketch_frame.data(), &flen, 1u,
             primary_lookup_fn, primary_lookup_ctx,
             patch_dst.data(), patch_dst.size(), &written);
+        return {written, st};
+    }
+
+    Result<size_t> build_patch(
+        std::span<const uint8_t> sketch_frames_concat,
+        std::span<const size_t> frame_lengths,
+        ocelot_page_lookup_fn_t primary_lookup_fn,
+        void* primary_lookup_ctx,
+        std::span<uint8_t> patch_dst) noexcept
+    {
+        size_t total = 0u;
+        for (size_t flen : frame_lengths) {
+            if (flen == 0u || flen > sketch_frames_concat.size() - total) {
+                return {0u, OCELOT_INVALID_SIZE};
+            }
+            total += flen;
+        }
+        size_t written = 0u;
+        const ocelot_status_t st = ocelot_page_sync_build_patch(
+            handle_,
+            frame_lengths.empty() ? nullptr : sketch_frames_concat.data(),
+            frame_lengths.empty() ? nullptr : frame_lengths.data(),
+            frame_lengths.size(),
+            primary_lookup_fn, primary_lookup_ctx,
+            patch_dst.data(), patch_dst.size(), &written);
+        return {written, st};
+    }
+
+    Result<size_t> build_patch(
+        std::span<const std::span<const uint8_t>> sketch_frames,
+        ocelot_page_lookup_fn_t primary_lookup_fn,
+        void* primary_lookup_ctx,
+        std::span<uint8_t> patch_dst) noexcept
+    {
+        if (sketch_frames.empty()) {
+            size_t written = 0u;
+            const ocelot_status_t st = ocelot_page_sync_build_patch(
+                handle_, nullptr, nullptr, 0u,
+                primary_lookup_fn, primary_lookup_ctx,
+                patch_dst.data(), patch_dst.size(), &written);
+            return {written, st};
+        }
+        if (sketch_frames.size() == 1u) {
+            return build_patch(sketch_frames[0], primary_lookup_fn, primary_lookup_ctx, patch_dst);
+        }
+        size_t total_bytes = 0u;
+        for (const auto& f : sketch_frames) {
+            if (f.empty() || f.size() > SIZE_MAX - total_bytes) {
+                return {0u, OCELOT_INVALID_SIZE};
+            }
+            total_bytes += f.size();
+        }
+        if (sketch_frames.size() > SIZE_MAX / sizeof(size_t)) {
+            return {0u, OCELOT_INVALID_SIZE};
+        }
+        const size_t lens_bytes = sketch_frames.size() * sizeof(size_t);
+        if (total_bytes > SIZE_MAX - lens_bytes) {
+            return {0u, OCELOT_INVALID_SIZE};
+        }
+        const ocelot_allocator_t alloc = system_allocator();
+        void* raw_scratch = alloc.alloc(alloc.ctx, lens_bytes + total_bytes, alignof(size_t));
+        if (!raw_scratch) return {0u, OCELOT_CAPACITY};
+        size_t* flens = static_cast<size_t*>(raw_scratch);
+        uint8_t* concat = reinterpret_cast<uint8_t*>(flens + sketch_frames.size());
+        size_t pos = 0u;
+        for (size_t i = 0u; i < sketch_frames.size(); ++i) {
+            flens[i] = sketch_frames[i].size();
+            std::memcpy(concat + pos, sketch_frames[i].data(), flens[i]);
+            pos += flens[i];
+        }
+        size_t written = 0u;
+        const ocelot_status_t st = ocelot_page_sync_build_patch(
+            handle_, concat, flens, sketch_frames.size(),
+            primary_lookup_fn, primary_lookup_ctx,
+            patch_dst.data(), patch_dst.size(), &written);
+        alloc.free(alloc.ctx, raw_scratch);
         return {written, st};
     }
 

@@ -56,20 +56,6 @@ constexpr uint32_t sync_parity64(uint64_t x) noexcept {
     return static_cast<uint32_t>(x & 1ULL);
 }
 
-/* Pure-integer GF(256) multiply over Rijndael 0x11B (exact hardware VGF2P8MULB match) */
-constexpr uint8_t sync_gf256_mul_0x11b(uint8_t a, uint8_t b) noexcept {
-    uint32_t p = 0u;
-    uint32_t x = a;
-    uint32_t y = b;
-    for (unsigned i = 0u; i < 8u; ++i) {
-        p ^= (0u - (y & 1u)) & x;
-        const uint32_t hi = (x >> 7u) & 1u;
-        x = ((x << 1u) & 0xFFu) ^ ((0u - hi) & 0x1Bu);
-        y >>= 1u;
-    }
-    return static_cast<uint8_t>(p);
-}
-
 /* Pure-integer 96-bit fold modulo x^48 + x^5 + x^3 + x^2 + 1 (0x2D) */
 constexpr uint64_t sync_gf48_fold96(uint64_t lo48, uint64_t hi48) noexcept {
     const uint64_t m = (lo48 & kSyncGf48Mask) ^ hi48 ^ (hi48 << 2u) ^ (hi48 << 3u) ^ (hi48 << 5u);

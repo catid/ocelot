@@ -36,7 +36,7 @@ extern "C" {
  * -------------------------------------------------------------------------- */
 
 #define OCELOT_VERSION_MAJOR                   2u
-#define OCELOT_VERSION_MINOR                   0u
+#define OCELOT_VERSION_MINOR                   1u
 #define OCELOT_VERSION_PATCH                   0u
 #define OCELOT_API_VERSION                     2u
 
@@ -238,6 +238,25 @@ typedef enum ocelot_prf_t OCELOT_ENUM_U32 {
 
 /* Stream feature flags. */
 #define OCELOT_STREAM_FLAG_PINSKETCH_D32  0x0002u /* Include 256 B Packet-0 PinSketch (1-packet d <= 32 + stateful post-peel closure across d <= 36 on 4B/8B keys) */
+#define OCELOT_STREAM_FLAG_COMMITMENT     0x0004u /* Track 32 B whole-set commitment on stateless max_keys == 0 encoders (local-only; 0 wire bits) */
+
+/*
+ * Deterministic schedule-aware auto-provisioned cell bound when `ocelot_stream_config_t.max_cells == 0`:
+ *   - `eff_d = (max_diff > 0) ? max_diff : 64`
+ *   - `OCELOT_SCHED_BETA_120`: `min(16777216, ceil(1.75 * eff_d) + 128)`
+ *   - `OCELOT_SCHED_AUTO` / `BETA_162` / `HARMONIC`: `min(16777216, ceil(1.35 * eff_d) + 64)`
+ * Note: `OCELOT_SCHED_AUTO`, `BETA_120`, and `BETA_162` coded cells are 100% prefix-independent of
+ * `max_cells` (heterogeneous peer `max_cells` / `max_diff` never desyncs); `OCELOT_SCHED_HARMONIC`
+ * bounds skip distances by `max_cells`, so `HARMONIC` peers must resolve the same `max_cells`.
+ */
+#define OCELOT_STREAM_AUTO_MAX_CELLS(max_diff, schedule) \
+    ((uint32_t)((((uint32_t)(schedule) == (uint32_t)OCELOT_SCHED_BETA_120) \
+        ? ((((uint64_t)(((uint32_t)(max_diff) > 0u) ? (uint32_t)(max_diff) : 64u) * 35ULL + 19ULL) / 20ULL) + 128ULL) \
+        : ((((uint64_t)(((uint32_t)(max_diff) > 0u) ? (uint32_t)(max_diff) : 64u) * 27ULL + 19ULL) / 20ULL) + 64ULL)) > 16777216ULL \
+        ? 16777216u \
+        : (uint32_t)((((uint32_t)(schedule) == (uint32_t)OCELOT_SCHED_BETA_120) \
+            ? ((((uint64_t)(((uint32_t)(max_diff) > 0u) ? (uint32_t)(max_diff) : 64u) * 35ULL + 19ULL) / 20ULL) + 128ULL) \
+            : ((((uint64_t)(((uint32_t)(max_diff) > 0u) ? (uint32_t)(max_diff) : 64u) * 27ULL + 19ULL) / 20ULL) + 64ULL)))))
 
 /* Low-level serialized 1-byte wire header flags (used in ocelot_stream_wire_header_t). */
 #define OCELOT_STREAM_WIRE_FLAG_PINSKETCH_D32  0x02u
@@ -262,7 +281,7 @@ typedef struct ocelot_stream_config_t {
     uint8_t        isa;                   /* ocelot_isa_t (0 = OCELOT_ISA_AUTO) */
     uint16_t       flags;                 /* OCELOT_STREAM_FLAG_* bitmask */
     uint32_t       max_keys;              /* 0 = stateless O(m); >0 = tracked local/encoder key capacity */
-    uint32_t       max_cells;             /* Provisioned coded-cell prefix bound in [1, 16777216] */
+    uint32_t       max_cells;             /* Provisioned coded-cell prefix bound in [0, 16777216] (0 -> OCELOT_STREAM_AUTO_MAX_CELLS) */
     uint32_t       max_diff;              /* Max total recovered items across both directions (0..0x3FFFFFFF; 0 = identical sets) */
     uint32_t       peel_gate_x100;        /* 0 = disabled; >0 = contiguous-prefix energy gate threshold x100 */
     uint8_t        session_id[16];        /* 128-bit session nonce (full 16 B in Frame 0, low 8 B in cont frames) */
@@ -402,6 +421,17 @@ OCELOT_API ocelot_status_t ocelot_stream_encoder_emit_cells(
     void *dst,
     size_t dst_bytes,
     size_t *written_out);
+
+/*
+ * Produce the 32-byte order-independent whole-set consistency commitment for `encoder`
+ * (verified on the peer decoder via `ocelot_stream_config_t.remote_commitment_32`).
+ * Always available when `max_keys > 0` (computed on demand with zero ingest overhead);
+ * stateless encoders (`max_keys == 0`) must set `OCELOT_STREAM_FLAG_COMMITMENT` (or non-NULL
+ * `remote_commitment_32`), returning `OCELOT_BAD_STATE` otherwise.
+ */
+OCELOT_API ocelot_status_t ocelot_stream_encoder_commitment(
+    const ocelot_stream_encoder_t *encoder,
+    uint8_t commitment_out[32]);
 
 OCELOT_API ocelot_status_t ocelot_stream_decoder_init(
     const ocelot_stream_config_t *config,
@@ -718,9 +748,10 @@ OCELOT_API ocelot_status_t ocelot_sync_decoder_extract_diff(
 #define OCELOT_KV_DEFAULT_INLINE           64u
 #define OCELOT_KV_MAX_DIFF                 1000000u
 
-#define OCELOT_KV_FLAG_NONE                0x0000u
-#define OCELOT_KV_FLAG_PINSKETCH_D32       0x0002u /* Valid strictly when mode==MAP, key_bytes<=8, value_slot_bytes==0 */
-#define OCELOT_KV_FLAG_PUBLIC_SESSION      0x0004u
+#define OCELOT_KV_FLAG_NONE           0x0000u
+#define OCELOT_KV_FLAG_PINSKETCH_D32  0x0002u /* Include 256 B Packet-0 PinSketch (MAP mode, 4B/8B keys, value_slot_bytes == 0) */
+#define OCELOT_KV_FLAG_PUBLIC_SESSION 0x0004u /* Required when exporter_32 == NULL (if exporter_32 != NULL, exporter_32 is still used) */
+#define OCELOT_KV_FLAG_COMMITMENT     0x0008u /* Track 32 B whole-store commitment on stateless max_records == 0 encoders (0 wire bits) */
 
 typedef enum ocelot_kv_mode_t OCELOT_ENUM_U32 {
     OCELOT_KV_MODE_MAP      = 0, /* Unique primary-key map: GF(2^64) 0x1B Cauchy-Schwarz + inline v_A XOR v_B */
@@ -761,8 +792,8 @@ typedef struct ocelot_kv_config_t {
     uint32_t       max_cells;            /* Provisioned coded-cell bound in [0, 16777216] (`0` -> auto from `max_diff`) */
     uint32_t       max_diff;             /* Provisioned changed-key bound in [0, 1000000] */
     uint8_t        session_id[16];       /* Mandatory non-zero 128-bit session nonce */
-    const uint8_t *exporter_32;          /* Optional 32 B TLS/QUIC/Noise channel exporter */
-    const uint8_t *remote_commitment_32; /* Reserved optional 32 B unauthenticated whole-store consistency commitment */
+    const uint8_t *exporter_32;          /* 32 B TLS/QUIC/Noise channel exporter (`NULL` requires OCELOT_KV_FLAG_PUBLIC_SESSION) */
+    const uint8_t *remote_commitment_32; /* Optional 32 B whole-store commitment from ocelot_kv_encoder_commitment (`NULL` = absent) */
 } ocelot_kv_config_t;
 
 typedef struct ocelot_kv_plan_t {
@@ -778,6 +809,17 @@ typedef struct ocelot_kv_plan_t {
     ocelot_isa_t active_isa;
 } ocelot_kv_plan_t;
 
+/*
+ * Decoded `OCKV` (48 B wire anchor) / `OCKC` (20 B wire continuation) header view.
+ * Note: `sizeof(ocelot_kv_wire_header_t) == 52` in C memory because `cell_start` (synthesized as `0`
+ * on anchor frames and decoded from bytes 8..11 on continuation frames) plus struct alignment add 4 B
+ * over `OCELOT_KV_WIRE_HEADER_BYTES == 48`. Wire `mode_flags` bit layout (must match across peers):
+ *   - bit 0 (`0x01`): `mode` (`0 = MAP`, `1 = MULTISET`)
+ *   - bit 1 (`0x02`): `value_kind` (`0 = FIXED`, `1 = VARLEN`)
+ *   - bit 2 (`0x04`): `OCELOT_KV_FLAG_PINSKETCH_D32`
+ *   - bit 3 (`0x08`): `prf == OCELOT_PRF_AES128_MMO` (`0 = SIPHASH24`)
+ *   - bits 4..5 (`0x30`): `schedule` (`OCELOT_SCHED_*` in `0..3`)
+ */
 typedef struct ocelot_kv_wire_header_t {
     uint32_t magic;
     uint8_t  version_major;
@@ -797,7 +839,7 @@ typedef struct ocelot_kv_batch_t {
     const void     *values;              /* Contiguous strided values or packed blob (`NULL` when `value_slot_bytes == 0`) */
     const uint32_t *value_offsets;       /* Optional byte offsets into `values` for VARLEN (`NULL` = `i * value_stride`) */
     const uint32_t *value_lengths;       /* Required for VARLEN; `NULL` for FIXED (`== value_slot_bytes`) */
-    const int32_t  *multiplicities;      /* Optional signed multiplicities (`NULL` = +1 per record) */
+    const int32_t  *multiplicities;      /* Optional non-zero signed multiplicities in [INT32_MIN+1, INT32_MAX] (`NULL` = +1) */
     size_t          count;
     size_t          value_stride;        /* Used when `value_offsets == NULL` (`0` -> `value_slot_bytes`) */
 } ocelot_kv_batch_t;
@@ -806,7 +848,7 @@ typedef struct ocelot_kv_diff_entry_t {
     uint32_t key_offset;                 /* Byte offset into `ocelot_kv_diff_view_t.key_arena` */
     uint32_t value_offset;               /* Byte offset into `ocelot_kv_diff_view_t.value_arena` */
     uint32_t value_bytes;                /* Exact remote `len(v_A)` (valid even for `*_OVERSIZE`) */
-    int32_t  delta_multiplicity;         /* `+1` insert, `-1` delete, `0` mutate, or `mu_A - mu_B` */
+    int32_t  delta_multiplicity;         /* `+1` insert, `-1` delete, `0` mutate, or `mu_A - mu_B` in [INT32_MIN+1, INT32_MAX] */
     uint32_t local_index;                /* Index into local ingested records (`UINT32_MAX` if absent locally) */
     uint8_t  op;                         /* ocelot_kv_diff_op_t */
     uint8_t  reserved[3];
@@ -896,6 +938,17 @@ OCELOT_API ocelot_status_t ocelot_kv_encoder_emit_cells(
     size_t dst_bytes,
     size_t *written_out);
 
+/*
+ * Produce the 32-byte order-independent whole-store commitment for `encoder`
+ * (verified on the peer decoder via `ocelot_kv_config_t.remote_commitment_32`).
+ * Always available when `max_records > 0` (computed on demand with zero ingest overhead);
+ * stateless encoders (`max_records == 0`) must set `OCELOT_KV_FLAG_COMMITMENT` (or non-NULL
+ * `remote_commitment_32`), returning `OCELOT_BAD_STATE` otherwise.
+ */
+OCELOT_API ocelot_status_t ocelot_kv_encoder_commitment(
+    const ocelot_kv_encoder_t *encoder,
+    uint8_t commitment_out[32]);
+
 OCELOT_API ocelot_status_t ocelot_kv_decoder_init(
     const ocelot_kv_config_t *config,
     void *arena,
@@ -948,6 +1001,17 @@ OCELOT_API ocelot_status_t ocelot_kv_decoder_diff_view(
 #define OCELOT_PAGE_TAGS_BYTES        96u
 #define OCELOT_PAGE_MAX_DIRTY_PAGES   262144u
 
+/*
+ * Page wire-selector & session policy flags:
+ *   - `OCELOT_PAGE_FLAG_PUBLIC_SESSION`: explicit opt-in required when `exporter_32 == NULL`
+ *     (if `exporter_32 != NULL`, the exporter is still used; local-only, 0 wire bits).
+ *   - `OCELOT_PAGE_FLAG_DIGEST_ONLY`: omit 96 B 12-bit sub-block tags on `PATCH_1RTT` sketches.
+ * `OCPG` sketch headers (`48 B` anchor / `20 B` continuation) carry `mode_flags`
+ * (`bit 0 = mode`, `bit 1 = DIGEST_ONLY`, `bit 2 = PRF_AES128_MMO`, `bits 4..5 = schedule`),
+ * `subpage_correct_t`, `page_bytes >> 10`, and `session_id`; `OCPD` patch frames carry a `32 B`
+ * header (`mode_flags`, `page_bytes >> 10`, `session_id`), healed/deleted page entries, and a
+ * trailing `16 B` keyed SipHash-2-4-128 frame integrity tag.
+ */
 #define OCELOT_PAGE_FLAG_NONE           0x00u
 #define OCELOT_PAGE_FLAG_PUBLIC_SESSION 0x04u
 #define OCELOT_PAGE_FLAG_DIGEST_ONLY    0x08u

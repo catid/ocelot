@@ -1,6 +1,6 @@
 # Ocelot Language Bindings
 
-Self-contained bindings for **`catid/ocelot`** covering all `78` `OCELOT_2.0` C99 ABI exports across `ocelot_stream_*`, `ocelot_sync_*`, `ocelot_kv_*`, and `ocelot_page_*`, with strict per-TU SIMD isolation (`-fno-exceptions -fno-rtti -fno-lto`) and zero steady-state hot-path allocations.
+Self-contained bindings for **`catid/ocelot`** covering all `80` `OCELOT_2.0` / `OCELOT_2.1` C99 ABI exports across `ocelot_stream_*`, `ocelot_sync_*`, `ocelot_kv_*`, and `ocelot_page_*`, with strict per-TU SIMD isolation (`-fno-exceptions -fno-rtti -fno-lto`) and zero steady-state hot-path allocations.
 
 ## Shared Binding Architecture
 
@@ -55,7 +55,7 @@ python3 -P bindings/python/demo.py
 
 ## WebAssembly (`bindings/wasm/`)
 
-WebAssembly reactor modules (`ocelot_simd128.wasm` and `ocelot_scalar.wasm`, exporting all `78` `OCELOT_2.0` C99 symbols) with a TypeScript/ESM wrapper (`bindings/wasm/ocelot.mjs`, `bindings/wasm/ocelot.d.ts`) covering all four engines:
+WebAssembly reactor modules (`ocelot_simd128.wasm` and `ocelot_scalar.wasm`, exporting all `80` `OCELOT_2.0` / `OCELOT_2.1` C99 symbols) with a TypeScript/ESM wrapper (`bindings/wasm/ocelot.mjs`, `bindings/wasm/ocelot.d.ts`) covering all four engines:
 
 ```bash
 ./scripts/build_wasm.sh build_wasm

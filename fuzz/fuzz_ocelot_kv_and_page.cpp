@@ -56,6 +56,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         cfg.value_slot_bytes = (cfg.mode == OCELOT_KV_MODE_MULTISET) ? 0u : ((cfg.value_kind == OCELOT_KV_VALUE_VARLEN) ? 32u : 16u);
         cfg.max_records = 16u;
         cfg.max_cells = 32u;
+        cfg.flags = OCELOT_KV_FLAG_PUBLIC_SESSION;
         cfg.max_diff = 16u;
         cfg.session_id[0] = 0xF1u;
 
@@ -92,6 +93,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         cfg.subpage_correct_t = (cfg.mode == OCELOT_PAGE_MODE_ONEWAY_0RTT) ? 2u : 1u;
         cfg.max_pages = 8u;
         cfg.max_dirty_pages = 8u;
+        cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
         cfg.max_cells = 16u;
         cfg.session_id[0] = 0xF2u;
 

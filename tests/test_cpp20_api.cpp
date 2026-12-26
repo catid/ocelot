@@ -491,6 +491,138 @@ static void test_cpp20_kv_and_page_api() {
             }
         }
     }
+
+    /* 7. Round-5 C++20 additions: stream_auto_max_cells, max_cells==0, StreamEncoder::commitment,
+     *    KvEncoder::commitment, and multi-frame PageSync::build_patch overloads */
+    {
+        CHECK(ocelot::stream_auto_max_cells(16u, OCELOT_SCHED_AUTO) == 86u);
+        CHECK(ocelot::stream_auto_max_cells(16u, OCELOT_SCHED_BETA_120) == 156u);
+
+        ocelot_stream_config_t scfg{};
+        scfg.key_bytes     = 8u;
+        scfg.max_keys      = 32u;
+        scfg.max_cells     = 0u; /* auto-sized */
+        scfg.max_diff      = 16u;
+        scfg.exporter_32   = exporter;
+        scfg.session_id[0] = 0xB1u;
+
+        auto senc_r = ocelot::StreamEncoder::create(scfg);
+        CHECK(senc_r.ok());
+        const uint64_t rk[3] = {1ULL, 2ULL, 3ULL};
+        const uint64_t lk[2] = {1ULL, 9ULL};
+        CHECK(senc_r.value.ingest_batch(rk, 3u) == OCELOT_OK);
+        auto scmt = senc_r.value.commitment();
+        CHECK(scmt.ok());
+
+        ocelot_stream_config_t sdcfg = scfg;
+        sdcfg.remote_commitment_32 = scmt.value.data();
+        auto sdec_r = ocelot::StreamDecoder::create(sdcfg);
+        CHECK(sdec_r.ok());
+        CHECK(sdec_r.value.ingest_local_batch(lk, 2u) == OCELOT_OK);
+
+        uint8_t sframe[1024]{};
+        auto sem = senc_r.value.emit_cells(0u, 16u, sframe);
+        CHECK(sem.ok());
+        CHECK(sdec_r.value.ingest_frame(std::span<const uint8_t>(sframe, sem.value)) == OCELOT_OK);
+        auto spr = sdec_r.value.poll();
+        CHECK(spr.ok() && spr.value.kind == OCELOT_PROGRESS_VERIFIED &&
+              spr.value.remote_count == 2u && spr.value.local_count == 1u);
+
+        /* KvEncoder::commitment() + PUBLIC_SESSION fail-closed check */
+        ocelot_kv_config_t kcfg{};
+        kcfg.key_bytes        = 8u;
+        kcfg.mode             = OCELOT_KV_MODE_MAP;
+        kcfg.value_kind       = OCELOT_KV_VALUE_FIXED;
+        kcfg.value_slot_bytes = 16u;
+        kcfg.max_records      = 32u;
+        kcfg.max_diff         = 16u;
+        kcfg.session_id[0]    = 0xB2u;
+        CHECK(ocelot::v2::kv_plan(kcfg, 1u).status == OCELOT_INVALID_INPUT);
+        kcfg.flags = OCELOT_KV_FLAG_PUBLIC_SESSION;
+
+        auto kenc_r = ocelot::KvEncoder::create(kcfg);
+        CHECK(kenc_r.ok());
+        const uint8_t kv16[16] = {0x11, 0x22, 0x33};
+        CHECK(kenc_r.value.upsert(&rk[0], kv16, 16u, 1) == OCELOT_OK);
+        auto kcmt = kenc_r.value.commitment();
+        CHECK(kcmt.ok());
+
+        ocelot_kv_config_t kdcfg = kcfg;
+        kdcfg.remote_commitment_32 = kcmt.value.data();
+        auto kdec_r = ocelot::KvDecoder::create(kdcfg);
+        CHECK(kdec_r.ok());
+        auto kp = ocelot::v2::kv_plan(kcfg, 1u);
+        CHECK(kp.ok());
+        std::vector<uint8_t> kframe(kp.value.anchor_frame_bytes + 16u * kp.value.wire_cell_bytes);
+        auto kem = kenc_r.value.emit_cells(0u, 16u, kframe);
+        CHECK(kem.ok());
+        CHECK(kdec_r.value.ingest_frame(std::span<const uint8_t>(kframe.data(), kem.value)) == OCELOT_OK);
+        auto kpr = kdec_r.value.poll();
+        CHECK(kpr.ok() && kpr.value.kind == OCELOT_PROGRESS_VERIFIED && kpr.value.remote_count == 1u);
+
+        /* Multi-frame PageSync::build_patch overloads (both concat+lengths and span-of-spans, out-of-order!) */
+        ocelot_page_config_t pcfg{};
+        pcfg.page_bytes        = 4096u;
+        pcfg.mode              = OCELOT_PAGE_MODE_PATCH_1RTT;
+        pcfg.subpage_correct_t = 1u;
+        pcfg.max_pages         = 16u;
+        pcfg.max_dirty_pages   = 8u;
+        pcfg.max_cells         = 32u;
+        pcfg.session_id[0]     = 0xB3u;
+        CHECK(ocelot::page_plan(pcfg, 1u).status == OCELOT_INVALID_INPUT);
+        pcfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
+
+        auto pp = ocelot::page_plan(pcfg, 1u);
+        CHECK(pp.ok());
+        auto pri = ocelot::PageSync::create(pcfg);
+        auto rep = ocelot::PageSync::create(pcfg);
+        CHECK(pri.ok() && rep.ok());
+
+        std::vector<uint8_t> pages_a(4096u, 0x33u), pages_b(4096u, 0x33u);
+        pages_a[64] ^= 0xFFu;
+        const uint32_t pno1 = 1u;
+        CHECK(pri.value.ingest_pages(&pno1, pages_a.data(), 4096u, 1u) == OCELOT_OK);
+        CHECK(rep.value.ingest_pages(&pno1, pages_b.data(), 4096u, 1u) == OCELOT_OK);
+
+        std::vector<uint8_t> f0(pp.value.anchor_sketch_bytes);
+        std::vector<uint8_t> f1(20u + 16u * pp.value.sketch_cell_bytes);
+        auto w0 = rep.value.emit_sketch(0u, 16u, f0);
+        auto w1 = rep.value.emit_sketch(16u, 16u, f1);
+        CHECK(w0.ok() && w1.ok());
+
+        /* Out-of-order: continuation [16, 32) first, then anchor [0, 16)! */
+        std::vector<uint8_t> concat;
+        concat.insert(concat.end(), f1.begin(), f1.begin() + static_cast<ptrdiff_t>(w1.value));
+        concat.insert(concat.end(), f0.begin(), f0.begin() + static_cast<ptrdiff_t>(w0.value));
+        const size_t lens[2] = {w1.value, w0.value};
+
+        Cpp20PageStore st_a{pages_a.data(), &pno1, 1u, 4096u};
+        Cpp20PageStore st_b{pages_b.data(), &pno1, 1u, 4096u};
+        std::vector<uint8_t> patch1(pp.value.max_patch_bytes), patch2(pp.value.max_patch_bytes);
+
+        auto pw1 = pri.value.build_patch(
+            std::span<const uint8_t>(concat),
+            std::span<const size_t>(lens, 2u),
+            &cpp20_page_lookup, &st_a, patch1);
+        CHECK(pw1.ok() && pw1.value > 0u);
+
+        const std::span<const uint8_t> spans[2] = {
+            std::span<const uint8_t>(f1.data(), w1.value),
+            std::span<const uint8_t>(f0.data(), w0.value)
+        };
+        auto pw2 = pri.value.build_patch(
+            std::span<const std::span<const uint8_t>>(spans, 2u),
+            &cpp20_page_lookup, &st_a, patch2);
+        CHECK(pw2.ok() && pw2.value == pw1.value);
+        CHECK(std::memcmp(patch1.data(), patch2.data(), pw1.value) == 0);
+
+        auto ar = rep.value.apply(
+            std::span<const uint8_t>(patch2.data(), pw2.value),
+            &cpp20_page_lookup, &st_b);
+        CHECK(ar.ok() && ar.value.healed_count == 1u);
+        auto hp = ar.value.healed_page_of(ar.value.actions[0]);
+        CHECK(hp.size() == 4096u && std::memcmp(hp.data(), pages_a.data(), 4096u) == 0);
+    }
 }
 
 int main() {

@@ -23,7 +23,8 @@ from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tup
 # ============================================================================
 
 EXPECTED_ELF_VERSION_NODE = "OCELOT_2.0"
-EXPECTED_ELF_VERSION_NODES: Tuple[str, ...] = (EXPECTED_ELF_VERSION_NODE,)
+EXPECTED_ELF_ADDITIVE_NODE = "OCELOT_2.1"
+EXPECTED_ELF_VERSION_NODES: Tuple[str, ...] = (EXPECTED_ELF_VERSION_NODE, EXPECTED_ELF_ADDITIVE_NODE)
 
 FROZEN_OCELOT_2_0_EXPORTS: FrozenSet[str] = frozenset({
     "ocelot_active_isa",
@@ -105,15 +106,20 @@ FROZEN_OCELOT_2_0_EXPORTS: FrozenSet[str] = frozenset({
     "ocelot_sync_wire_header_decode",
     "ocelot_workspace_alignment",
 })
+FROZEN_OCELOT_2_1_EXPORTS: FrozenSet[str] = frozenset({
+    "ocelot_kv_encoder_commitment",
+    "ocelot_stream_encoder_commitment",
+})
 FROZEN_OCELOT_1_0_EXPORTS: FrozenSet[str] = FROZEN_OCELOT_2_0_EXPORTS
 
-FROZEN_ALL_OCELOT_EXPORTS: FrozenSet[str] = FROZEN_OCELOT_2_0_EXPORTS
+FROZEN_ALL_OCELOT_EXPORTS: FrozenSet[str] = FROZEN_OCELOT_2_0_EXPORTS | FROZEN_OCELOT_2_1_EXPORTS
 EXPECTED_SYMBOL_VERSIONS: Dict[str, str] = {
-    s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_2_0_EXPORTS
+    **{s: EXPECTED_ELF_VERSION_NODE for s in FROZEN_OCELOT_2_0_EXPORTS},
+    **{s: EXPECTED_ELF_ADDITIVE_NODE for s in FROZEN_OCELOT_2_1_EXPORTS},
 }
 
-if len(FROZEN_OCELOT_2_0_EXPORTS) != 78 or len(FROZEN_ALL_OCELOT_EXPORTS) != 78:
-    raise RuntimeError(f"Corrupted FROZEN_OCELOT_2_0_EXPORTS count: {len(FROZEN_OCELOT_2_0_EXPORTS)}")
+if len(FROZEN_OCELOT_2_0_EXPORTS) != 78 or len(FROZEN_OCELOT_2_1_EXPORTS) != 2 or len(FROZEN_ALL_OCELOT_EXPORTS) != 80:
+    raise RuntimeError(f"Corrupted FROZEN_ALL_OCELOT_EXPORTS count: {len(FROZEN_ALL_OCELOT_EXPORTS)}")
 
 # ============================================================================
 # 2. Per-ISA Disassembly Patterns (x86-64, ARM64 v8.0 & PMULL, WASM SIMD128)
@@ -3769,23 +3775,27 @@ def parse_expected_map_versioned_symbols(map_path: Path) -> Tuple[Dict[str, Set[
     clean = _strip_version_map_comments(raw_text)
     by_ver: Dict[str, Set[str]] = {}
     if re.search(r"\bOCELOT_1\.0\b", clean):
-        errors.append(f"{map_path}: forbidden legacy OCELOT_1.0 block (single OCELOT_2.0 ABI required)")
-    if clean.count("{") != 1 or clean.count("}") != 1:
-        errors.append(f"{map_path}: expected strictly 1 version block ({EXPECTED_ELF_VERSION_NODE}), found {clean.count('{')} block(s)")
+        errors.append(f"{map_path}: forbidden legacy OCELOT_1.0 block")
+    if clean.count("{") != 2 or clean.count("}") != 2:
+        errors.append(f"{map_path}: expected strictly 2 version blocks (OCELOT_2.0 + OCELOT_2.1), found {clean.count('{')} block(s)")
     all_blks = list(re.finditer(r"([A-Za-z0-9_.]*)\s*\{([^}]*)\}\s*([^;]*);", clean, re.S))
-    if len(all_blks) != 1:
-        errors.append(f"{map_path}: expected strictly 1 standalone {EXPECTED_ELF_VERSION_NODE} version block")
+    blk_by_name: Dict[str, re.Match[str]] = {}
+    if len(all_blks) != 2:
+        errors.append(f"{map_path}: expected strictly 2 version blocks (OCELOT_2.0 and OCELOT_2.1)")
     else:
-        hdr_name, parent_dep = all_blks[0].group(1).strip(), all_blks[0].group(3).strip()
-        if hdr_name != EXPECTED_ELF_VERSION_NODE:
-            errors.append(f"{map_path}: expected version node '{EXPECTED_ELF_VERSION_NODE}', found '{hdr_name}'")
-        if parent_dep:
-            errors.append(f"{map_path}: unexpected version dependency '{parent_dep}' on {EXPECTED_ELF_VERSION_NODE}")
-        outside = (clean[:all_blks[0].start()] + clean[all_blks[0].end():]).strip()
+        h0, p0 = all_blks[0].group(1).strip(), all_blks[0].group(3).strip()
+        h1, p1 = all_blks[1].group(1).strip(), all_blks[1].group(3).strip()
+        if (h0, p0) != (EXPECTED_ELF_VERSION_NODE, ""):
+            errors.append(f"{map_path}: first block must be standalone {EXPECTED_ELF_VERSION_NODE}, found ({h0!r}, {p0!r})")
+        if (h1, p1) != (EXPECTED_ELF_ADDITIVE_NODE, EXPECTED_ELF_VERSION_NODE):
+            errors.append(f"{map_path}: second block must be {EXPECTED_ELF_ADDITIVE_NODE} inheriting {EXPECTED_ELF_VERSION_NODE}, found ({h1!r}, {p1!r})")
+        outside = (clean[:all_blks[0].start()] + clean[all_blks[0].end():all_blks[1].start()] + clean[all_blks[1].end():]).strip()
         if outside:
-            errors.append(f"{map_path}: unexpected tokens outside {EXPECTED_ELF_VERSION_NODE} block: {outside!r}")
-    for vnode in (EXPECTED_ELF_VERSION_NODE,):
-        blk_m = all_blks[0] if (len(all_blks) == 1 and all_blks[0].group(1).strip() == vnode and not all_blks[0].group(3).strip()) else None
+            errors.append(f"{map_path}: unexpected tokens outside version blocks: {outside!r}")
+        blk_by_name[h0] = all_blks[0]
+        blk_by_name[h1] = all_blks[1]
+    for vnode in EXPECTED_ELF_VERSION_NODES:
+        blk_m = blk_by_name.get(vnode)
         if not blk_m:
             if not errors:
                 errors.append(f"{map_path}: missing or malformed {vnode} version block")
@@ -3932,7 +3942,9 @@ def parse_shared_readelf(
             )
     if len(set(ver_idx_by_node.values())) != len(ver_idx_by_node):
         version_errors.append(f"colliding '.gnu.version_d' indices across version nodes: {ver_idx_by_node}")
-    extra_vnodes = [nm for nm, entries in verdefs.items() if nm != EXPECTED_ELF_VERSION_NODE and any(fl != "BASE" for _, fl in entries)]
+    extra_vnodes = [nm for nm, entries in verdefs.items() if nm not in EXPECTED_ELF_VERSION_NODES and any(fl != "BASE" for _, fl in entries)]
+    if EXPECTED_ELF_ADDITIVE_NODE in ver_idx_by_node and verdef_parents.get(EXPECTED_ELF_ADDITIVE_NODE) != [EXPECTED_ELF_VERSION_NODE]:
+        version_errors.append(f"'{EXPECTED_ELF_ADDITIVE_NODE}' must inherit parent '{EXPECTED_ELF_VERSION_NODE}', found {verdef_parents.get(EXPECTED_ELF_ADDITIVE_NODE)}")
     if extra_vnodes:
         version_errors.append(f"unexpected extra ELF version definition nodes: {extra_vnodes}")
     base_sonames = [nm for nm, entries in verdefs.items() if any(fl == "BASE" for _, fl in entries)]
@@ -4039,12 +4051,19 @@ def audit_shared_lib(so_path: Path, source_dir: Path) -> Tuple[int, List[str]]:
 
     by_ver, map_errs = parse_expected_map_versioned_symbols(map_path)
     errors.extend(map_errs)
-    if by_ver.get(EXPECTED_ELF_VERSION_NODE) != FROZEN_OCELOT_1_0_EXPORTS:
+    if by_ver.get(EXPECTED_ELF_VERSION_NODE) != FROZEN_OCELOT_2_0_EXPORTS:
         got1 = by_ver.get(EXPECTED_ELF_VERSION_NODE, set())
         errors.append(
-            f"{map_path}: OCELOT_1.0 manifest drift vs frozen 50-symbol ABI! "
-            f"missing={sorted(FROZEN_OCELOT_1_0_EXPORTS - got1)}, "
-            f"extra={sorted(got1 - FROZEN_OCELOT_1_0_EXPORTS)}"
+            f"{map_path}: OCELOT_2.0 manifest drift vs frozen 78-symbol ABI! "
+            f"missing={sorted(FROZEN_OCELOT_2_0_EXPORTS - got1)}, "
+            f"extra={sorted(got1 - FROZEN_OCELOT_2_0_EXPORTS)}"
+        )
+    if by_ver.get(EXPECTED_ELF_ADDITIVE_NODE) != FROZEN_OCELOT_2_1_EXPORTS:
+        got2 = by_ver.get(EXPECTED_ELF_ADDITIVE_NODE, set())
+        errors.append(
+            f"{map_path}: OCELOT_2.1 manifest drift vs frozen 2-symbol additive ABI! "
+            f"missing={sorted(FROZEN_OCELOT_2_1_EXPORTS - got2)}, "
+            f"extra={sorted(got2 - FROZEN_OCELOT_2_1_EXPORTS)}"
         )
 
     macho_list = source_dir / "cmake" / "ocelot.exports"
@@ -4213,10 +4232,14 @@ def _parse_version_map_manifest(map_path: Path) -> Tuple[Dict[str, str], List[st
     manifest: Dict[str, str] = {}
     errs: List[str] = []
     all_blks = list(re.finditer(r"([A-Za-z0-9_.]*)\s*\{([^}]*)\}\s*([^;]*);", txt, re.S))
-    if txt.count("{") != 1 or txt.count("}") != 1 or len(all_blks) != 1 or all_blks[0].group(1).strip() != EXPECTED_ELF_VERSION_NODE or all_blks[0].group(3).strip():
-        errs.append(f"{map_path}: version script must contain strictly one standalone {EXPECTED_ELF_VERSION_NODE} block")
-    elif (txt[:all_blks[0].start()] + txt[all_blks[0].end():]).strip():
-        errs.append(f"{map_path}: unexpected tokens outside {EXPECTED_ELF_VERSION_NODE} block")
+    if (
+        txt.count("{") != 2 or txt.count("}") != 2 or len(all_blks) != 2
+        or (all_blks[0].group(1).strip(), all_blks[0].group(3).strip()) != (EXPECTED_ELF_VERSION_NODE, "")
+        or (all_blks[1].group(1).strip(), all_blks[1].group(3).strip()) != (EXPECTED_ELF_ADDITIVE_NODE, EXPECTED_ELF_VERSION_NODE)
+    ):
+        errs.append(f"{map_path}: version script must contain OCELOT_2.0 and OCELOT_2.1 : OCELOT_2.0 blocks")
+    elif (txt[:all_blks[0].start()] + txt[all_blks[0].end():all_blks[1].start()] + txt[all_blks[1].end():]).strip():
+        errs.append(f"{map_path}: unexpected tokens outside OCELOT_2.0/2.1 blocks")
     for m_blk in all_blks:
         vnode, body = m_blk.group(1), m_blk.group(2)
         g_sec = body.split("local:", 1)[0]
@@ -5350,8 +5373,10 @@ def run_selftest() -> None:
     dynsym_lines = ["   0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND "]
     versym_entries = ["0 (*local*)"]
     for idx, s in enumerate(sorted_59, start=1):
-        dynsym_lines.append(f"   {idx}: 0000000000001000    64 FUNC    GLOBAL DEFAULT   12 {s}@@OCELOT_2.0")
-        versym_entries.append("2 (OCELOT_2.0)")
+        vt = EXPECTED_SYMBOL_VERSIONS[s]
+        vi = 3 if vt == EXPECTED_ELF_ADDITIVE_NODE else 2
+        dynsym_lines.append(f"   {idx}: 0000000000001000    64 FUNC    GLOBAL DEFAULT   12 {s}@@{vt}")
+        versym_entries.append(f"{vi} ({vt})")
     ver_lines = [
         f"Version symbols section '.gnu.version' contains {len(versym_entries)} entries:",
         " Addr: 0x0000000000000500  Offset: 0x000500  Link: 4 (.dynsym)",
@@ -5359,9 +5384,11 @@ def run_selftest() -> None:
     for off in range(0, len(versym_entries), 4):
         ver_lines.append(f"  {off:03x}:   " + "   ".join(versym_entries[off:off + 4]))
     ver_lines.extend([
-        "Version definition section '.gnu.version_d' contains 2 entries:",
+        "Version definition section '.gnu.version_d' contains 3 entries:",
         "  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: libocelot.so.2",
         "  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: OCELOT_2.0",
+        "  0x0038: Rev: 1  Flags: none  Index: 3  Cnt: 2  Name: OCELOT_2.1",
+        "  0x0054: Parent 1: OCELOT_2.0",
     ])
     got, non_oc, bad_u, ok_vd, v_errs = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(ver_lines))
     expect(got == FROZEN_ALL_OCELOT_EXPORTS and not non_oc and not bad_u and ok_vd and not v_errs,
@@ -5374,7 +5401,7 @@ def run_selftest() -> None:
     expect(bool(non_oc_wv), "wrong @@OCELOT_2.0 tag on OCELOT_1.0 symbol was not rejected")
 
     # Unexpected extra ELF version node in .gnu.version_d must fail
-    extra_ver_lines = list(ver_lines) + ["  0x0038: Rev: 1  Flags: none  Index: 3  Cnt: 1  Name: OCELOT_3.0"]
+    extra_ver_lines = list(ver_lines) + ["  0x0070: Rev: 1  Flags: none  Index: 4  Cnt: 1  Name: OCELOT_3.0"]
     _, _, _, ok_vd_ex, v_errs_ex = parse_shared_readelf("\n".join(dynsym_lines), "\n".join(extra_ver_lines))
     expect(not ok_vd_ex and any("unexpected extra ELF version" in e for e in v_errs_ex),
            f"unexpected OCELOT_2.0 version definition node not rejected: {v_errs_ex}")
@@ -8393,7 +8420,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if so_path and is_arm64_macho(so_path):
             parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_ALL_OCELOT_EXPORTS)} Mach-O exports)")
         else:
-            parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_ALL_OCELOT_EXPORTS)} @@OCELOT_2.0 exports)")
+            parts.append(f"shared-lib ABI verified ({n_exports}/{len(FROZEN_ALL_OCELOT_EXPORTS)} @@OCELOT_2.0/2.1 exports)")
     if verified_macho:
         parts.append(f"linked Mach-O per-symbol ISA verified ({verified_macho} binaries)")
     if verified_linked > 0:

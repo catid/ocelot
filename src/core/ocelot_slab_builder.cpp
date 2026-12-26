@@ -620,7 +620,7 @@ static void mt_ingest_worker_cb(void* raw_ctx, uint32_t tid, uint32_t tcount) no
                 enc->vtc_hi,
                 enc->pinsketch_odd,
                 enc->commit_acc,
-                enc->cfg.commitment_bytes,
+                (enc->cfg.track_commitment != 0u) ? 32u : 0u,
                 enc->cursor_scratch);
         }
         __atomic_store_n(&ctx->worker0_completed, 2u, __ATOMIC_RELEASE);
@@ -652,7 +652,7 @@ static void mt_ingest_worker_cb(void* raw_ctx, uint32_t tid, uint32_t tcount) no
                 w.vtc_hi,
                 w.pinsketch_odd,
                 w.commit_acc,
-                enc->cfg.commitment_bytes,
+                (enc->cfg.track_commitment != 0u) ? 32u : 0u,
                 w.cursors);
         }
         __atomic_store_n(&w.completed, 2u, __ATOMIC_RELEASE);
@@ -764,7 +764,7 @@ static ocelot_status_t stream_encoder_ingest_serial(
         encoder->vtc_hi,
         encoder->pinsketch_odd,
         encoder->commit_acc,
-        encoder->cfg.commitment_bytes,
+        (encoder->cfg.track_commitment != 0u) ? 32u : 0u,
         encoder->cursor_scratch);
     return OCELOT_OK;
 }
@@ -1045,7 +1045,7 @@ ocelot_status_t ocelot_stream_encoder_reset(
                         &encoder->prf_ctx, encoder->kt, encoder->spec, encoder->cfg.flags, encoder->sched_id,
                         encoder->cfg.max_cells, encoder->key_set.key_store, encoder->key_set.num_keys, +1,
                         encoder->cells, encoder->vtc_lo, encoder->vtc_hi, encoder->pinsketch_odd,
-                        encoder->commit_acc, encoder->cfg.commitment_bytes, encoder->cursor_scratch);
+                        encoder->commit_acc, (encoder->cfg.track_commitment != 0u) ? 32u : 0u, encoder->cursor_scratch);
                     return OCELOT_BAD_STATE;
                 }
                 for (uint32_t w = 0; w < aux_w; ++w) {
@@ -1054,7 +1054,7 @@ ocelot_status_t ocelot_stream_encoder_reset(
                         encoder->cells, ws.cells, encoder->cfg.max_cells, encoder->spec.ram_cell_stride, +1);
                     ocelot::core_vtc128_accum(encoder->vtc_lo, encoder->vtc_hi, ws.vtc_lo, ws.vtc_hi, +1);
                     for (uint32_t p = 0; p < 32u; ++p) encoder->pinsketch_odd[p] ^= ws.pinsketch_odd[p];
-                    if (encoder->cfg.commitment_bytes == 32u) {
+                    if (encoder->cfg.track_commitment != 0u) {
                         ocelot::core_vtc128_accum(
                             encoder->commit_acc[0], encoder->commit_acc[1], ws.commit_acc[0], ws.commit_acc[1], +1);
                         ocelot::core_vtc128_accum(
@@ -1080,7 +1080,7 @@ ocelot_status_t ocelot_stream_encoder_reset(
                 encoder->vtc_hi,
                 encoder->pinsketch_odd,
                 encoder->commit_acc,
-                encoder->cfg.commitment_bytes,
+                (encoder->cfg.track_commitment != 0u) ? 32u : 0u,
                 encoder->cursor_scratch);
         }
     }
@@ -1195,7 +1195,7 @@ ocelot_status_t ocelot_stream_encoder_ingest_batch(
                 encoder->vtc_hi,
                 encoder->pinsketch_odd,
                 encoder->commit_acc,
-                encoder->cfg.commitment_bytes,
+                (encoder->cfg.track_commitment != 0u) ? 32u : 0u,
                 encoder->cursor_scratch);
         }
         if (encoder->cfg.max_keys > 0u) {
@@ -1211,7 +1211,7 @@ ocelot_status_t ocelot_stream_encoder_ingest_batch(
             encoder->cells, ws.cells, encoder->cfg.max_cells, encoder->spec.ram_cell_stride, +1);
         ocelot::core_vtc128_accum(encoder->vtc_lo, encoder->vtc_hi, ws.vtc_lo, ws.vtc_hi, +1);
         for (uint32_t p = 0; p < 32u; ++p) encoder->pinsketch_odd[p] ^= ws.pinsketch_odd[p];
-        if (encoder->cfg.commitment_bytes == 32u) {
+        if (encoder->cfg.track_commitment != 0u) {
             ocelot::core_vtc128_accum(
                 encoder->commit_acc[0], encoder->commit_acc[1], ws.commit_acc[0], ws.commit_acc[1], +1);
             ocelot::core_vtc128_accum(
@@ -1246,7 +1246,7 @@ ocelot_status_t ocelot_stream_encoder_add_key(ocelot_stream_encoder_t *encoder, 
         encoder->vtc_hi,
         encoder->pinsketch_odd,
         encoder->commit_acc,
-        encoder->cfg.commitment_bytes,
+        (encoder->cfg.track_commitment != 0u) ? 32u : 0u,
         encoder->cursor_scratch);
     return OCELOT_OK;
 }
@@ -1276,7 +1276,7 @@ ocelot_status_t ocelot_stream_encoder_remove_key(ocelot_stream_encoder_t *encode
         encoder->vtc_hi,
         encoder->pinsketch_odd,
         encoder->commit_acc,
-        encoder->cfg.commitment_bytes,
+        (encoder->cfg.track_commitment != 0u) ? 32u : 0u,
         encoder->cursor_scratch);
     return OCELOT_OK;
 }
@@ -1288,7 +1288,7 @@ ocelot_status_t ocelot_stream_encoder_merge_partial(ocelot_stream_encoder_t *dst
         dst->cfg.key_bytes != src->cfg.key_bytes ||
         dst->cfg.max_cells != src->cfg.max_cells ||
         dst->cfg.exporter_bytes != src->cfg.exporter_bytes ||
-        dst->cfg.commitment_bytes != src->cfg.commitment_bytes ||
+        dst->cfg.track_commitment != src->cfg.track_commitment ||
         memcmp(dst->cfg.session_id, src->cfg.session_id, 16) != 0 ||
         (dst->cfg.exporter_bytes == 32u &&
          memcmp(dst->cfg.channel_exporter, src->cfg.channel_exporter, 32) != 0)) {
@@ -1316,13 +1316,45 @@ ocelot_status_t ocelot_stream_encoder_merge_partial(ocelot_stream_encoder_t *dst
         dst->cells, src->cells, dst->cfg.max_cells, dst->spec.ram_cell_stride, +1);
     ocelot::core_vtc128_accum(dst->vtc_lo, dst->vtc_hi, src->vtc_lo, src->vtc_hi, +1);
     for (uint32_t p = 0; p < 32u; ++p) dst->pinsketch_odd[p] ^= src->pinsketch_odd[p];
-    if (dst->cfg.commitment_bytes == 32u) {
+    if (dst->cfg.track_commitment != 0u) {
         ocelot::core_vtc128_accum(
             dst->commit_acc[0], dst->commit_acc[1], src->commit_acc[0], src->commit_acc[1], +1);
         ocelot::core_vtc128_accum(
             dst->commit_acc[2], dst->commit_acc[3], src->commit_acc[2], src->commit_acc[3], +1);
     }
     return OCELOT_OK;
+}
+
+ocelot_status_t ocelot_stream_encoder_commitment(
+    const ocelot_stream_encoder_t *encoder,
+    uint8_t commitment_out[32])
+{
+    if (!encoder || !commitment_out) return OCELOT_INVALID_INPUT;
+    if (ocelot::spans_overlap(commitment_out, 32u, encoder, encoder->init_arena_bytes)) {
+        return OCELOT_INVALID_INPUT;
+    }
+    if (encoder->cfg.track_commitment != 0u) {
+        for (uint32_t cw = 0u; cw < 4u; ++cw) {
+            ocelot::core_store_le64(commitment_out + cw * 8u, encoder->commit_acc[cw]);
+        }
+        return OCELOT_OK;
+    }
+    if (encoder->cfg.max_keys > 0u) {
+        uint64_t acc[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+        if (encoder->key_set.num_keys > 0u) {
+            ocelot::ocelot_commitment_accum_batch(
+                encoder->key_set.key_store,
+                encoder->key_set.num_keys,
+                encoder->cfg.key_bytes,
+                +1,
+                acc);
+        }
+        for (uint32_t cw = 0u; cw < 4u; ++cw) {
+            ocelot::core_store_le64(commitment_out + cw * 8u, acc[cw]);
+        }
+        return OCELOT_OK;
+    }
+    return OCELOT_BAD_STATE;
 }
 
 ocelot_status_t ocelot_stream_encoder_emit_cells(

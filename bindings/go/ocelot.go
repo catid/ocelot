@@ -1,5 +1,5 @@
 // Package ocelot provides safe, zero-allocation Go bindings for catid/ocelot
-// (OCELOT_2.0, exact 78 C99 ABI exports across stream, sync, kv, and page).
+// (OCELOT_2.0 / OCELOT_2.1, exact 80 C99 ABI exports across stream, sync, kv, and page).
 package ocelot
 
 /*
@@ -364,6 +364,9 @@ import (
 )
 
 const (
+	VersionMajorConst            uint32 = C.OCELOT_VERSION_MAJOR
+	VersionMinorConst            uint32 = C.OCELOT_VERSION_MINOR
+	VersionPatchConst            uint32 = C.OCELOT_VERSION_PATCH
 	APIVersionConst              uint32 = C.OCELOT_API_VERSION
 	WorkspaceAlignmentConst      int    = C.OCELOT_WORKSPACE_ALIGNMENT
 	StreamWireMagicAnchor        uint32 = C.OCELOT_STREAM_WIRE_MAGIC_ANCHOR
@@ -375,6 +378,8 @@ const (
 	StreamPacket0Cells           uint32 = C.OCELOT_STREAM_PACKET0_CELLS
 	StreamPinSketchD32Capacity   uint32 = C.OCELOT_STREAM_PINSKETCH_D32_CAPACITY
 	StreamPinSketchBytes         int    = C.OCELOT_STREAM_PINSKETCH_BYTES
+	StreamFlagPinSketchD32       uint16 = C.OCELOT_STREAM_FLAG_PINSKETCH_D32
+	StreamFlagCommitment         uint16 = C.OCELOT_STREAM_FLAG_COMMITMENT
 	MaxThreadsConst              uint32 = C.OCELOT_SYNC_MAX_THREADS
 )
 
@@ -918,6 +923,7 @@ type StreamConfig struct {
 	Prf              Prf
 	ISA              ISA
 	PinSketchD32     bool
+	TrackCommitment  bool
 	MaxKeys          uint32
 	MaxCells         uint32
 	MaxDiff          uint32
@@ -946,7 +952,7 @@ func (c StreamConfig) effectiveKeyBytes() uint8 {
 
 func (c StreamConfig) populateC(cs *C.ocelot_go_stream_cscratch_t) error {
 	if !validISA(c.ISA) {
-		return StatusError{Code: StatusInvalidInput}
+		return StatusError{Code: StatusUnsupportedISA}
 	}
 	raw := &cs.cfg
 	*raw = C.ocelot_stream_config_t{}
@@ -958,6 +964,9 @@ func (c StreamConfig) populateC(cs *C.ocelot_go_stream_cscratch_t) error {
 	var flags C.uint16_t
 	if c.PinSketchD32 {
 		flags |= C.OCELOT_STREAM_FLAG_PINSKETCH_D32
+	}
+	if c.TrackCommitment {
+		flags |= C.OCELOT_STREAM_FLAG_COMMITMENT
 	}
 	raw.flags = flags
 	raw.max_keys = C.uint32_t(c.MaxKeys)
@@ -1087,6 +1096,24 @@ func StreamEstimatedWireCrossover(setCardinality, keyBytes uint32) uint32 {
 
 func StreamBurstInterleave32Frame(slotIdx uint32) uint32 {
 	return uint32(C.ocelot_stream_burst_interleave32_frame(C.uint32_t(slotIdx)))
+}
+
+// StreamAutoMaxCells returns the schedule-aware default max_cells resolved when StreamConfig.MaxCells == 0.
+func StreamAutoMaxCells(maxDiff uint32, schedule Schedule) uint32 {
+	effD := uint64(64)
+	if maxDiff > 0 {
+		effD = uint64(maxDiff)
+	}
+	var raw uint64
+	if schedule == SchedBeta120 {
+		raw = ((effD*7 + 3) / 4) + 128
+	} else {
+		raw = ((effD*27 + 19) / 20) + 64
+	}
+	if raw > 16777216 {
+		return 16777216
+	}
+	return uint32(raw)
 }
 
 func StreamScheduleTxFrame(txSlot, anchorDupSlot uint32, useInterleave32 bool) uint32 {
@@ -1488,6 +1515,29 @@ func (e *StreamEncoder) MergePartial(src *StreamEncoder) error {
 		return StatusError{Code: StatusBadState}
 	}
 	return checkStatus(C.ocelot_stream_encoder_merge_partial(e.state.handle, src.state.handle))
+}
+
+// Commitment exports the 32-byte order-independent remote set commitment (remote_commitment_32).
+func (e *StreamEncoder) Commitment() ([32]byte, error) {
+	var out [32]byte
+	if e == nil || e.state == nil {
+		return out, StatusError{Code: StatusBadState}
+	}
+	st := e.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	defer runtime.KeepAlive(st)
+	if st.closed || st.handle == nil {
+		return out, StatusError{Code: StatusBadState}
+	}
+	var cbuf [32]C.uint8_t
+	if err := checkStatus(C.ocelot_stream_encoder_commitment(st.handle, &cbuf[0])); err != nil {
+		return out, err
+	}
+	for i := 0; i < 32; i++ {
+		out[i] = byte(cbuf[i])
+	}
+	return out, nil
 }
 
 func (e *StreamEncoder) EmitCellsInto(cellStart, cellCount uint32, dst []byte) (int, error) {

@@ -253,6 +253,9 @@ static OCELOT_NOINLINE ocelot_status_t page_validate_and_resolve(
     if (pub->max_dirty_pages == 0u || pub->max_dirty_pages > OCELOT_PAGE_MAX_DIRTY_PAGES) {
         return OCELOT_INVALID_SIZE;
     }
+    if (pub->exporter_32 == nullptr && (pub->flags & OCELOT_PAGE_FLAG_PUBLIC_SESSION) == 0u) {
+        return OCELOT_INVALID_INPUT;
+    }
     const uint32_t mp = (pub->max_pages == 0u) ? pub->max_dirty_pages : pub->max_pages;
     if (mp > kMaxProvisionedCells) return OCELOT_INVALID_SIZE;
 

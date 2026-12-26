@@ -1,4 +1,4 @@
-"""Low-level ctypes ABI declarations for libocelot (OCELOT_2.0, exact 78 exports)."""
+"""Low-level ctypes ABI declarations for libocelot (OCELOT_2.0 / OCELOT_2.1, exact 80 exports)."""
 from __future__ import annotations
 
 import ctypes
@@ -39,6 +39,9 @@ _lib = ctypes.CDLL(_LIB_PATH)
 # ---------------------------------------------------------------------------
 # Constants matching include/ocelot.h (OCELOT_2.0)
 # ---------------------------------------------------------------------------
+OCELOT_VERSION_MAJOR = 2
+OCELOT_VERSION_MINOR = 1
+OCELOT_VERSION_PATCH = 0
 OCELOT_API_VERSION = 2
 OCELOT_WORKSPACE_ALIGNMENT = 64
 
@@ -64,6 +67,7 @@ OCELOT_SYNC_MAX_MTU = 8192
 OCELOT_SYNC_MAX_THREADS = 64
 
 OCELOT_STREAM_FLAG_PINSKETCH_D32 = 0x0002
+OCELOT_STREAM_FLAG_COMMITMENT = 0x0004
 
 OCELOT_SYNC_FLAG_PUBLIC_SESSION = 0x01
 OCELOT_SYNC_WIRE_STATELESS = 0x01
@@ -246,7 +250,7 @@ _lib.ocelot_workspace_alignment.argtypes = []
 _lib.ocelot_workspace_alignment.restype = ctypes.c_size_t
 
 # ---------------------------------------------------------------------------
-# 2. Algebraic Coded-Cell Streaming Engine (27 exports)
+# 2. Algebraic Coded-Cell Streaming Engine (28 exports)
 # ---------------------------------------------------------------------------
 _lib.ocelot_stream_plan.argtypes = [
     ctypes.POINTER(OcelotStreamConfigC),
@@ -327,6 +331,9 @@ _lib.ocelot_stream_encoder_remove_key.restype = ctypes.c_int32
 
 _lib.ocelot_stream_encoder_merge_partial.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 _lib.ocelot_stream_encoder_merge_partial.restype = ctypes.c_int32
+
+_lib.ocelot_stream_encoder_commitment.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+_lib.ocelot_stream_encoder_commitment.restype = ctypes.c_int32
 
 _lib.ocelot_stream_encoder_emit_cells.argtypes = [
     ctypes.c_void_p,
@@ -529,6 +536,7 @@ OCELOT_KV_MAX_DIFF = 1000000
 OCELOT_KV_FLAG_NONE = 0x0000
 OCELOT_KV_FLAG_PINSKETCH_D32 = 0x0002
 OCELOT_KV_FLAG_PUBLIC_SESSION = 0x0004
+OCELOT_KV_FLAG_COMMITMENT = 0x0008
 
 OCELOT_PAGE_WIRE_MAGIC_SKETCH = 0x4750434F
 OCELOT_PAGE_WIRE_MAGIC_PATCH = 0x4450434F
@@ -695,7 +703,9 @@ class OcelotPageResultC(ctypes.Structure):
     ]
 
 
-# 19 ocelot_kv_* exports
+# 20 ocelot_kv_* exports
+if ctypes.sizeof(OcelotKvWireHeaderC) != 52:
+    raise RuntimeError("OcelotKvWireHeaderC ABI size mismatch")
 _lib.ocelot_kv_plan.argtypes = [ctypes.POINTER(OcelotKvConfigC), ctypes.c_uint32, ctypes.POINTER(OcelotKvPlanC)]
 _lib.ocelot_kv_plan.restype = ctypes.c_int32
 
@@ -758,6 +768,9 @@ _lib.ocelot_kv_encoder_upsert.restype = ctypes.c_int32
 
 _lib.ocelot_kv_encoder_merge_partial.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 _lib.ocelot_kv_encoder_merge_partial.restype = ctypes.c_int32
+
+_lib.ocelot_kv_encoder_commitment.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+_lib.ocelot_kv_encoder_commitment.restype = ctypes.c_int32
 
 _lib.ocelot_kv_encoder_emit_cells.argtypes = [
     ctypes.c_void_p,

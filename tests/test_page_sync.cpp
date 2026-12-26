@@ -126,6 +126,7 @@ static void test_suite1_contracts_and_overlap() {
     cfg.subpage_correct_t = 0u; /* -> 1 default */
     cfg.max_pages = 256u;
     cfg.max_dirty_pages = 64u;
+    cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
     cfg.session_id[0] = 0x11u;
 
     ocelot_page_plan_t plan{};
@@ -241,6 +242,7 @@ static void test_suite2_patch_1rtt_all_page_sizes() {
             cfg.subpage_correct_t = rescue_t;
             cfg.max_pages = 256u;
             cfg.max_dirty_pages = 64u;
+            cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
             cfg.session_id[0] = static_cast<uint8_t>(0x20u + rescue_t);
             cfg.session_id[1] = static_cast<uint8_t>(pb >> 8u);
 
@@ -313,6 +315,7 @@ static void test_suite3_forced_tag12_collision_rescue() {
         cfg.subpage_correct_t = rescue_t;
         cfg.max_pages = 16u;
         cfg.max_dirty_pages = 8u;
+        cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
         cfg.session_id[0] = static_cast<uint8_t>(0xC0u + rescue_t);
 
         ocelot_page_plan_t plan{};
@@ -457,6 +460,7 @@ static void test_suite4_oneway_0rtt_and_zero_stall_splits() {
             cfg.subpage_correct_t = t;
             cfg.max_pages = 128u;
             cfg.max_dirty_pages = 64u;
+            cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
             cfg.session_id[0] = static_cast<uint8_t>(0x50u + t);
             cfg.session_id[1] = static_cast<uint8_t>(pb >> 8u);
 
@@ -542,6 +546,7 @@ static void test_suite5_mt_zero_alloc_hostile_and_cross_isa() {
         cfg.subpage_correct_t = 4u;
         cfg.max_pages = 128u;
         cfg.max_dirty_pages = 32u;
+        cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
         cfg.session_id[0] = 0x91u;
 
         ocelot_page_plan_t p1{}, p4{};
@@ -607,6 +612,7 @@ static void test_suite5_mt_zero_alloc_hostile_and_cross_isa() {
         cfg.isa = static_cast<uint8_t>(isa);
         cfg.max_pages = 128u;
         cfg.max_dirty_pages = 32u;
+        cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
         cfg.session_id[0] = 0xA9u;
 
         ocelot_page_plan_t plan{};
@@ -739,6 +745,7 @@ static void test_suite6_round3_bug_regressions() {
         cfg.subpage_correct_t = 1u; /* rescue_t = 1 -> 2 colliding sub-blocks exceed t! */
         cfg.max_pages = 32u;
         cfg.max_dirty_pages = 8u;
+        cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
         cfg.session_id[0] = 0x84u;
 
         ocelot_page_plan_t plan{};
@@ -827,6 +834,7 @@ static void test_suite6_round3_bug_regressions() {
         cfg.max_pages = 64u;
         cfg.max_dirty_pages = 32u;
         cfg.max_cells = 16u;
+        cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
         cfg.session_id[0] = 0x85u;
 
         ocelot_page_plan_t p4{};
@@ -879,6 +887,110 @@ static void test_suite6_round3_bug_regressions() {
     std::puts("  [PASS] Suite 6: Round-3 P1/P2 regressions (keep_pages=1 session rotation, >t sparse collision NEEDS_FULL_FETCH, preflight lookup, broken MT pool, EXHAUSTED)");
 }
 
+
+static void test_suite7_round5_public_session_and_digest_only() {
+    /* 1. PUBLIC_SESSION fail-closed when exporter_32 == nullptr */
+    {
+        uint8_t exp[32]{};
+        for (uint32_t i = 0u; i < 32u; ++i) exp[i] = static_cast<uint8_t>(0x88u ^ i);
+
+        ocelot_page_config_t cfg{};
+        cfg.page_bytes = 4096u;
+        cfg.mode = OCELOT_PAGE_MODE_PATCH_1RTT;
+        cfg.max_pages = 32u;
+        cfg.max_dirty_pages = 8u;
+        cfg.session_id[0] = 0x99u;
+
+        ocelot_page_plan_t plan{};
+        CHECK(ocelot_page_plan(&cfg, 1u, &plan) == OCELOT_INVALID_INPUT);
+
+        cfg.exporter_32 = exp;
+        CHECK(ocelot_page_plan(&cfg, 1u, &plan) == OCELOT_OK);
+
+        AlignedBuf ws(plan.workspace_bytes);
+        ocelot_page_sync_t* ps = nullptr;
+        ocelot_page_config_t no_exp = cfg;
+        no_exp.exporter_32 = nullptr;
+        CHECK(ocelot_page_sync_init(&no_exp, ws.ptr, plan.workspace_bytes, nullptr, &ps) == OCELOT_INVALID_INPUT);
+        CHECK(ps == nullptr);
+
+        CHECK(ocelot_page_sync_init(&cfg, ws.ptr, plan.workspace_bytes, nullptr, &ps) == OCELOT_OK);
+        CHECK(ocelot_page_sync_reset(ps, &no_exp, nullptr, 0u) == OCELOT_INVALID_INPUT);
+    }
+
+    /* 2. OCELOT_PAGE_FLAG_DIGEST_ONLY end-to-end PATCH_1RTT reconciliation across 4/8/16 KiB pages */
+    for (uint16_t pb : {4096u, 8192u, 16384u}) {
+        uint64_t rng = 0xD16E5700ULL ^ pb;
+        MockDb primary, replica;
+        primary.page_bytes = pb;
+        replica.page_bytes = pb;
+
+        std::vector<uint8_t> pa(pb), pb_buf(pb);
+        for (uint32_t i = 1u; i <= 20u; ++i) {
+            fill_prng(pa.data(), pb, rng);
+            primary.put(i, pa.data());
+            replica.put(i, pa.data());
+        }
+        /* 4 modified pages + 2 inserted pages + 2 deleted pages */
+        for (uint32_t i = 21u; i <= 24u; ++i) {
+            fill_prng(pb_buf.data(), pb, rng);
+            pa = pb_buf;
+            pa[17u] ^= 0x5Au;
+            primary.put(i, pa.data());
+            replica.put(i, pb_buf.data());
+        }
+        for (uint32_t i = 30u; i <= 31u; ++i) {
+            fill_prng(pa.data(), pb, rng);
+            primary.put(i, pa.data());
+        }
+        for (uint32_t i = 40u; i <= 41u; ++i) {
+            fill_prng(pb_buf.data(), pb, rng);
+            replica.put(i, pb_buf.data());
+        }
+
+        ocelot_page_config_t cfg{};
+        cfg.page_bytes = pb;
+        cfg.mode = OCELOT_PAGE_MODE_PATCH_1RTT;
+        cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION | OCELOT_PAGE_FLAG_DIGEST_ONLY;
+        cfg.max_pages = 64u;
+        cfg.max_dirty_pages = 16u;
+        cfg.session_id[0] = 0xD1u;
+        cfg.session_id[1] = static_cast<uint8_t>(pb >> 8u);
+
+        ocelot_page_plan_t plan{};
+        CHECK(ocelot_page_plan(&cfg, 1u, &plan) == OCELOT_OK);
+        CHECK(plan.sketch_cell_bytes == 44u);
+
+        AlignedBuf pws(plan.workspace_bytes), rws(plan.workspace_bytes);
+        ocelot_page_sync_t *ps = nullptr, *rs = nullptr;
+        CHECK(ocelot_page_sync_init(&cfg, pws.ptr, plan.workspace_bytes, nullptr, &ps) == OCELOT_OK);
+        CHECK(ocelot_page_sync_init(&cfg, rws.ptr, plan.workspace_bytes, nullptr, &rs) == OCELOT_OK);
+
+        CHECK(ocelot_page_sync_ingest_pages(ps, primary.page_nos.data(), primary.pages.data(), pb, nullptr, nullptr, primary.page_nos.size()) == OCELOT_OK);
+        CHECK(ocelot_page_sync_ingest_pages(rs, replica.page_nos.data(), replica.pages.data(), pb, nullptr, nullptr, replica.page_nos.size()) == OCELOT_OK);
+
+        const uint32_t mc = plan.resolved_max_cells;
+        std::vector<uint8_t> sk(48u + mc * plan.sketch_cell_bytes);
+        size_t sk_len = 0u;
+        CHECK(ocelot_page_sync_emit_sketch(rs, 0u, mc, sk.data(), sk.size(), &sk_len) == OCELOT_OK);
+
+        std::vector<uint8_t> patch(plan.max_patch_bytes);
+        size_t plen = 0u;
+        CHECK(ocelot_page_sync_build_patch(ps, sk.data(), &sk_len, 1u, MockDb::lookup_cb, &primary, patch.data(), patch.size(), &plen) == OCELOT_OK);
+
+        ocelot_page_result_t res{};
+        CHECK(ocelot_page_sync_apply(rs, patch.data(), plen, MockDb::lookup_cb, &replica, &res) == OCELOT_OK);
+        CHECK(res.action_count == 8u && res.healed_count == 6u && res.deleted_count == 2u && res.needs_full_fetch_count == 0u);
+        for (size_t i = 0u; i < res.action_count; ++i) {
+            const auto& a = res.actions[i];
+            if (a.op == OCELOT_PAGE_OP_HEALED) {
+                CHECK(std::memcmp(res.healed_pages + a.healed_offset, primary.find(a.page_no), pb) == 0);
+            }
+        }
+    }
+    std::puts("  [PASS] Suite 7: Round-5 PUBLIC_SESSION fail-closed & OCELOT_PAGE_FLAG_DIGEST_ONLY (44 B cells, 4/8/16 KiB)");
+}
+
 } // namespace
 
 int main() {
@@ -889,6 +1001,7 @@ int main() {
     test_suite4_oneway_0rtt_and_zero_stall_splits();
     test_suite5_mt_zero_alloc_hostile_and_cross_isa();
     test_suite6_round3_bug_regressions();
-    std::puts("PASS: test_page_sync (6/6 suites passed)");
+    test_suite7_round5_public_session_and_digest_only();
+    std::puts("PASS: test_page_sync (7/7 suites passed)");
     return 0;
 }

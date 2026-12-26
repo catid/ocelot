@@ -1,5 +1,5 @@
 /*
- * Ocelot C99 Public ABI Diagnostics, Planning & Wire Framing Entrypoints (`OCELOT_1.0`)
+ * Ocelot C99 Public ABI Diagnostics, Planning & Wire Framing Entrypoints (`OCELOT_2.0` / `OCELOT_2.1`)
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *

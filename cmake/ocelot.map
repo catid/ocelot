@@ -81,3 +81,9 @@ OCELOT_2.0 {
     local:
         *;
 };
+
+OCELOT_2.1 {
+  global:
+    ocelot_kv_encoder_commitment;
+    ocelot_stream_encoder_commitment;
+} OCELOT_2.0;

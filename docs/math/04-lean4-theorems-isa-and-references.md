@@ -2,7 +2,7 @@
 
 [← Chapter 3: PinSketch, Joint Peeling & VTC-128](03-pinsketch-peeling-and-vtc.md) | [Index (`math_details.md`)](../../math_details.md) | [Chapter 5: One-Way Rateless Sync →](05-rateless-sync-haar-bch3.md)
 
-This chapter catalogs all **`42` machine-checked Lean 4 theorems** (`39` primary + `3` supplemental across `11` modules in [`proofs/ocelot_bounds/`](../../proofs/ocelot_bounds/README.md)), the **`19`-slot per-TU runtime ISA dispatch table** (`OcelotKernelTable`, `78` `OCELOT_2.0` C99 exports), exact wire framing for both `ocelot_stream_*` (`OCL1`/`OCLC`) and `ocelot_sync_*` (`OCSY` `1.0`), and the primary bibliography.
+This chapter catalogs all **`42` machine-checked Lean 4 theorems** (`39` primary + `3` supplemental across `11` modules in [`proofs/ocelot_bounds/`](../../proofs/ocelot_bounds/README.md)), the **`19`-slot per-TU runtime ISA dispatch table** (`OcelotKernelTable`, `80` `OCELOT_2.0` / `OCELOT_2.1` C99 exports), exact wire framing for both `ocelot_stream_*` (`OCL1`/`OCLC`) and `ocelot_sync_*` (`OCSY` `1.0`), and the primary bibliography.
 
 ---
 
@@ -59,7 +59,7 @@ This chapter catalogs all **`42` machine-checked Lean 4 theorems** (`39` primary
 
 ## 4.2 Per-TU ISA Isolation & `19`-Slot `OcelotKernelTable`
 
-Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` constructors, `0` hot-path heap allocations, `0` floating-point instructions, exact `78` `OCELOT_2.0` C99 exports: `4` common + `27` `ocelot_stream_*` + `19` `ocelot_sync_*` + `19` `ocelot_kv_*` + `9` `ocelot_page_*`) populating `OcelotKernelTable` (`sizeof == 168` on LP64: `isa_id` at offset `0`, `isa_name` pointer at offset `8`, and `19` function pointers at offsets `16..160`):
+Every backend compiles as an isolated translation unit (`-fno-exceptions -fno-rtti -fno-lto`, `0` `.init_array` constructors, `0` hot-path heap allocations, `0` floating-point instructions, exact `80` `OCELOT_2.0` / `OCELOT_2.1` C99 exports: `4` common + `28` `ocelot_stream_*` + `19` `ocelot_sync_*` + `20` `ocelot_kv_*` + `9` `ocelot_page_*`) populating `OcelotKernelTable` (`sizeof == 168` on LP64: `isa_id` at offset `0`, `isa_name` pointer at offset `8`, and `19` function pointers at offsets `16..160`):
 - **Slots `1..9` (`16..80`, `ocelot_stream_*`):** `prf_eval_batch`, `splitmix64_step_batch`, `gf64_mul_batch`, `gf64_cube_batch`, `gf64_artin_schreier_batch`, `gf64_pinsketch_accum_d32`, `gf64_mul_scalar_xor_batch`, `cells_combine_homomorphic`, `ingest_q24_stream`.
 - **Slots `10..15` (`88..128`, `ocelot_sync_*`):** `sync_ingest_tile`, `sync_locator_batch`, `sync_bch3_batch`, `sync_binary_factor`, `sync_binary_backsub`, `sync_recover_tile`.
 - **Slots `16..19` (`136..160`, `ocelot_kv_*` & `ocelot_page_*`):** `kv_moments_batch`, `kv_cells_xor_purity_scan`, `page_digest_tags_syndromes`, `page_cauchy0x11d_apply_64b`.

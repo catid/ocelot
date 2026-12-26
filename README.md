@@ -10,7 +10,7 @@ Suppose two servers each hold a million transaction hashes, database keys, or ev
 
 Both peers pass their local items through the same session-seeded linear maps. Because XOR and finite-field addition are linear, subtracting Peer B's local summary from Peer A's incoming frames cancels every shared item identically to zero — leaving a sketch of *only* the symmetric difference `A △ B`, whether the underlying sets hold a thousand items or ten million.
 
-Ocelot provides four engines under one C99/C++20 library (`78` C99 exports, zero runtime dependencies):
+Ocelot provides four engines under one C99/C++20 library (`80` C99 exports, zero runtime dependencies):
 
 - **`ocelot_sync_*` (One-Way Rateless Set Sync):** Permutes each key with an invertible `AESENC` Feistel cipher into a 48-bit locator plus residual payload bytes. Plane 1 peels two binary Haar trees using `BCH(3)` syndromes to find *which* locators differ, while Plane 2 solves small parallel `M4RI` and `GF(256)` linear systems near the information-theoretic wire limit in a single unidirectional stream (`0` feedback packets).
 - **`ocelot_stream_*` (Interactive Coded-Cell Peeling):** Maps keys into rateless coded buckets using degree-2 `PAIR3` cells over `GF(2⁶⁴)` with an optional opening `PinSketch` packet. Supports `O(1)` live `add_key` / `remove_key` updates as a set mutates in memory.

@@ -120,10 +120,6 @@ static inline bool get_profile_spec_raw(uint32_t raw_profile, ProfileSpec& out) 
     }
 }
 
-static inline bool get_profile_spec(ocelot_stream_profile_t profile, ProfileSpec& out) noexcept {
-    return get_profile_spec_raw(static_cast<uint32_t>(profile), out);
-}
-
 static inline bool is_valid_isa_raw(uint32_t raw_isa) noexcept {
     return raw_isa <= static_cast<uint32_t>(OCELOT_ISA_WASM_SIMD128);
 }
@@ -138,6 +134,7 @@ struct InternalStreamConfig {
     uint32_t max_diff;
     uint32_t exporter_bytes;
     uint32_t commitment_bytes;
+    uint32_t track_commitment;
     uint32_t peel_gate_x100;
     uint8_t  session_id[16];
     uint8_t  channel_exporter[32];
@@ -160,7 +157,7 @@ static inline ocelot_status_t resolve_public_stream_config(
     if (pub->schedule > static_cast<uint8_t>(OCELOT_SCHED_HARMONIC)) return OCELOT_UNSUPPORTED_FLAGS;
     if (pub->prf > static_cast<uint8_t>(OCELOT_PRF_SIPHASH24)) return OCELOT_UNSUPPORTED_FLAGS;
 
-    const uint16_t valid_pub_flags = OCELOT_STREAM_FLAG_PINSKETCH_D32;
+    const uint16_t valid_pub_flags = OCELOT_STREAM_FLAG_PINSKETCH_D32 | OCELOT_STREAM_FLAG_COMMITMENT;
     if ((pub->flags & ~valid_pub_flags) != 0u) return OCELOT_UNSUPPORTED_FLAGS;
     if ((pub->flags & OCELOT_STREAM_FLAG_PINSKETCH_D32) != 0u && kb > 8u) {
         return OCELOT_UNSUPPORTED_FLAGS;
@@ -188,8 +185,12 @@ static inline ocelot_status_t resolve_public_stream_config(
     }
     wire_flags |= (static_cast<uint32_t>(pub->schedule) << OCELOT_STREAM_WIRE_FLAG_SCHED_SHIFT);
 
-    if (pub->max_cells == 0u || pub->max_cells > kMaxProvisionedCells) return OCELOT_INVALID_SIZE;
     if (pub->max_keys > 0x3FFFFFFFu || pub->max_diff > 0x3FFFFFFFu) return OCELOT_INVALID_SIZE;
+    if (pub->max_cells > kMaxProvisionedCells) return OCELOT_INVALID_SIZE;
+    const uint32_t resolved_mc = (pub->max_cells == 0u)
+        ? OCELOT_STREAM_AUTO_MAX_CELLS(pub->max_diff, pub->schedule)
+        : pub->max_cells;
+    if (resolved_mc == 0u || resolved_mc > kMaxProvisionedCells) return OCELOT_INVALID_SIZE;
 
     ProfileSpec spec{};
     if (!get_profile_spec_raw(wire_prof, spec)) return OCELOT_UNSUPPORTED_PROFILE;
@@ -204,7 +205,7 @@ static inline ocelot_status_t resolve_public_stream_config(
     out.isa_override   = pub->isa;
     out.key_bytes      = kb;
     out.max_keys       = pub->max_keys;
-    out.max_cells      = pub->max_cells;
+    out.max_cells      = resolved_mc;
     out.max_diff       = pub->max_diff;
     out.peel_gate_x100 = pub->peel_gate_x100;
     memcpy(out.session_id, pub->session_id, 16u);
@@ -215,6 +216,9 @@ static inline ocelot_status_t resolve_public_stream_config(
     if (pub->remote_commitment_32) {
         out.commitment_bytes = 32u;
         memcpy(out.remote_commitment, pub->remote_commitment_32, 32u);
+    }
+    if ((pub->flags & OCELOT_STREAM_FLAG_COMMITMENT) != 0u || pub->remote_commitment_32 != nullptr) {
+        out.track_commitment = 1u;
     }
 
     if (spec_out) *spec_out = spec;
