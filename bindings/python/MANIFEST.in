@@ -1,0 +1,9 @@
+include LICENSE
+include README.md
+include pyproject.toml
+include setup.py
+include demo.py
+recursive-include ocelot *.py *.c
+recursive-include tests *.py
+graft _ocelot_native
+global-exclude *.o *.obj *.a *.so *.dylib *.dll *.pyd *.su *.pyc __pycache__

@@ -1,0 +1,15 @@
+name = "ocelot_bounds"
+version = "1.0.0"
+defaultTargets = ["OcelotBounds", "Solution", "AxiomAudit"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "OcelotBounds"
+
+[[lean_lib]]
+name = "Solution"
+
+[[lean_lib]]
+name = "AxiomAudit"

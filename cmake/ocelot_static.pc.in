@@ -1,0 +1,10 @@
+prefix=@OCELOT_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@OCELOT_PC_LIBDIR@
+includedir=@OCELOT_PC_INCLUDEDIR@
+
+Name: ocelot_static
+Description: High-throughput streaming set reconciliation and algebraic PinSketch/PAIR3 C99 static library
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -locelot_static @OCELOT_PC_LIBS_PRIVATE@
+Cflags: -I${includedir} -DOCELOT_STATIC

@@ -1,0 +1,3 @@
+[workspace]
+members = ["ocelot-sys", "ocelot"]
+resolver = "2"

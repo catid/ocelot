@@ -1,0 +1,11 @@
+prefix=@OCELOT_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@OCELOT_PC_LIBDIR@
+includedir=@OCELOT_PC_INCLUDEDIR@
+
+Name: ocelot
+Description: High-throughput streaming set reconciliation and algebraic PinSketch/PAIR3 C99 library
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -l@OCELOT_PC_LIBNAME@
+Libs.private: @OCELOT_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}@OCELOT_PC_EXTRA_CFLAGS@
