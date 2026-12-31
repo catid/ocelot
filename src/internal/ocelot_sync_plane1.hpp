@@ -114,13 +114,17 @@ bool     sync_core_solve_bch3_cell(
     uint64_t S5,
     uint64_t out_roots[3],
     uint8_t& out_deg) noexcept;
+/* Per-call caller-arena scratch for degree 5..24 GF(2^48) Frobenius splitting (6,912 B, 0 stack tables) */
+using SyncBchHeadScratch = uint8_t[48][24][6];
+
 bool     sync_core_solve_bch_head(
     const uint64_t* S_odd,
     uint32_t num_odd_moments,
     uint8_t parity,
     uint32_t max_t,
     uint64_t* out_roots,
-    uint32_t& out_count) noexcept;
+    uint32_t& out_count,
+    SyncBchHeadScratch& xpow_scratch) noexcept;
 
 } // namespace ocelot
 

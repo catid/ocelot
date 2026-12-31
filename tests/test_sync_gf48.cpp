@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -21,6 +22,98 @@
 
 int main() {
     using namespace ocelot;
+    struct HeadScratchHolder {
+        SyncBchHeadScratch tbl;
+    };
+    auto head_sc = std::make_unique<HeadScratchHolder>();
+
+    auto ref_gf48_mul_shift = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        uint64_t acc = 0ULL;
+        a &= kSyncGf48Mask;
+        b &= kSyncGf48Mask;
+        for (unsigned i = 0u; i < 48u; ++i) {
+            if (((b >> i) & 1ULL) != 0ULL) acc ^= a;
+            const uint64_t hi = (a >> 47u) & 1ULL;
+            a = ((a << 1u) & kSyncGf48Mask) ^ (hi * 0x2DULL);
+        }
+        return acc;
+    };
+
+    /* Independent full 48-step per-step Berlekamp-Massey reference checks that odd-step BM
+     * produces identical connection polynomial C(z) and L on ALL valid and malformed inputs! */
+    auto ref_bm48_full_steps = [&](const uint64_t* S_odd, uint32_t m_odd, uint64_t out_C[49], uint32_t& out_L) noexcept {
+        const uint32_t n_syn = 2u * m_odd;
+        uint64_t S[49] = {0};
+        for (uint32_t k = 1u; k <= m_odd; ++k) S[2u * k - 1u] = S_odd[k - 1u] & kSyncGf48Mask;
+        for (uint32_t j = 2u; j <= n_syn; j += 2u) S[j] = sync_core_gf48_sqr(S[j >> 1u]);
+
+        uint64_t C[49] = {0}, B[49] = {0}, T[49] = {0};
+        C[0] = 1ULL; B[0] = 1ULL;
+        uint32_t L = 0u, m_step = 1u;
+        uint64_t b_val = 1ULL;
+        for (uint32_t n = 1u; n <= n_syn; ++n) {
+            uint64_t d = S[n];
+            for (uint32_t i = 1u; i <= L; ++i) {
+                if (C[i] != 0ULL && S[n - i] != 0ULL) d ^= ref_gf48_mul_shift(C[i], S[n - i]);
+            }
+            if (d == 0ULL) {
+                ++m_step;
+            } else {
+                std::memcpy(T, C, sizeof(C));
+                const uint64_t coef = ref_gf48_mul_shift(d, sync_core_gf48_inv(b_val));
+                for (uint32_t i = 0u; i + m_step <= n_syn; ++i) {
+                    if (B[i] != 0ULL) C[i + m_step] ^= ref_gf48_mul_shift(coef, B[i]);
+                }
+                if (2u * L <= n - 1u) {
+                    L = n - L;
+                    std::memcpy(B, T, sizeof(B));
+                    b_val = d;
+                    m_step = 1u;
+                } else {
+                    ++m_step;
+                }
+            }
+        }
+        std::memcpy(out_C, C, sizeof(C));
+        out_L = L;
+    };
+
+    auto ref_bm48_odd_steps = [&](const uint64_t* S_odd, uint32_t m_odd, uint64_t out_C[49], uint32_t& out_L) noexcept {
+        const uint32_t n_syn = 2u * m_odd;
+        uint64_t S[49] = {0};
+        for (uint32_t k = 1u; k <= m_odd; ++k) S[2u * k - 1u] = S_odd[k - 1u] & kSyncGf48Mask;
+        for (uint32_t j = 2u; j <= n_syn; j += 2u) S[j] = sync_core_gf48_sqr(S[j >> 1u]);
+
+        uint64_t C[49] = {0}, B[49] = {0}, T[49] = {0};
+        C[0] = 1ULL; B[0] = 1ULL;
+        uint32_t L = 0u, m_step = 1u;
+        uint64_t b_val = 1ULL;
+        for (uint32_t n = 1u; n <= n_syn; n += 2u) {
+            uint64_t d = S[n];
+            for (uint32_t i = 1u; i <= L; ++i) {
+                if (C[i] != 0ULL && S[n - i] != 0ULL) d ^= sync_core_gf48_mul(C[i], S[n - i]);
+            }
+            if (d == 0ULL) {
+                m_step += 2u;
+            } else {
+                std::memcpy(T, C, sizeof(C));
+                const uint64_t coef = sync_core_gf48_mul(d, sync_core_gf48_inv(b_val));
+                for (uint32_t i = 0u; i + m_step <= n_syn; ++i) {
+                    if (B[i] != 0ULL) C[i + m_step] ^= sync_core_gf48_mul(coef, B[i]);
+                }
+                if (2u * L <= n - 1u) {
+                    L = n - L;
+                    std::memcpy(B, T, sizeof(B));
+                    b_val = d;
+                    m_step = 2u;
+                } else {
+                    m_step += 2u;
+                }
+            }
+        }
+        std::memcpy(out_C, C, sizeof(C));
+        out_L = L;
+    };
 
     /* 1. Blueprint Section 2.4 exact GF(2^48) (0x2D) power chain & pi1 KATs */
     {
@@ -154,11 +247,11 @@ int main() {
             uint64_t out_h[32]{};
             uint32_t cnt = 0u;
             if (d <= 12u) {
-                CHECK(sync_core_solve_bch_head(S24, 12u, static_cast<uint8_t>(d & 1u), 12u, out_h, cnt));
+                CHECK(sync_core_solve_bch_head(S24, 12u, static_cast<uint8_t>(d & 1u), 12u, out_h, cnt, head_sc->tbl));
                 CHECK(cnt == d);
                 std::sort(out_h, out_h + cnt);
                 for (uint32_t r = 0u; r < d; ++r) CHECK(out_h[r] == roots[r]);
-            } else if (sync_core_solve_bch_head(S24, 12u, static_cast<uint8_t>(d & 1u), 12u, out_h, cnt)) {
+            } else if (sync_core_solve_bch_head(S24, 12u, static_cast<uint8_t>(d & 1u), 12u, out_h, cnt, head_sc->tbl)) {
                 /* Over-radius inputs may either reject or return a syndrome-consistent <=12 alias (O-12) */
                 CHECK(cnt <= 12u && (cnt & 1u) == (d & 1u));
                 std::sort(out_h, out_h + cnt);
@@ -171,7 +264,7 @@ int main() {
                     CHECK(acc == S24[k]);
                 }
             }
-            CHECK(sync_core_solve_bch_head(S24, 24u, static_cast<uint8_t>(d & 1u), 24u, out_h, cnt));
+            CHECK(sync_core_solve_bch_head(S24, 24u, static_cast<uint8_t>(d & 1u), 24u, out_h, cnt, head_sc->tbl));
             CHECK(cnt == d);
             std::sort(out_h, out_h + cnt);
             for (uint32_t r = 0u; r < d; ++r) CHECK(out_h[r] == roots[r]);
@@ -188,7 +281,7 @@ int main() {
         }
         uint64_t out_alias[24]{};
         uint32_t cnt_alias = 0u;
-        CHECK(sync_core_solve_bch_head(S_alias, 12u, 0u, 12u, out_alias, cnt_alias));
+        CHECK(sync_core_solve_bch_head(S_alias, 12u, 0u, 12u, out_alias, cnt_alias, head_sc->tbl));
         CHECK(cnt_alias == 8u);
         std::sort(out_alias, out_alias + cnt_alias);
         for (uint32_t i = 0u; i < 8u; ++i) {
@@ -231,7 +324,7 @@ int main() {
             }
             uint64_t out4[24]{};
             uint32_t cnt4 = 0u;
-            CHECK(sync_core_solve_bch_head(S12, 12u, 0u, 12u, out4, cnt4));
+            CHECK(sync_core_solve_bch_head(S12, 12u, 0u, 12u, out4, cnt4, head_sc->tbl));
             CHECK(cnt4 == 4u);
             std::sort(out4, out4 + 4u);
             for (uint32_t i = 0u; i < 4u; ++i) CHECK(out4[i] == r4[i]);
@@ -255,7 +348,7 @@ int main() {
             }
             uint64_t out3[24]{};
             uint32_t cnt3 = 0u;
-            CHECK(sync_core_solve_bch_head(S12, 12u, 1u, 12u, out3, cnt3));
+            CHECK(sync_core_solve_bch_head(S12, 12u, 1u, 12u, out3, cnt3, head_sc->tbl));
             CHECK(cnt3 == 3u);
             std::sort(out3, out3 + 3u);
             for (uint32_t i = 0u; i < 3u; ++i) CHECK(out3[i] == r3[i]);
@@ -275,6 +368,146 @@ int main() {
                 }
                 const uint64_t pow_img = sync_core_gf48_pow(basis, exp_pow);
                 CHECK(tbl_img == pow_img);
+            }
+        }
+    }
+
+    /* 7. Slice-by-4 GF(2^48) exhaustive 48x48 basis + 20,000 random products, odd-step BM == full-step BM
+     *    differential parity across valid, single-bit corrupted, beyond-radius (d=25..36) & 500 random
+     *    malformed syndrome vectors, and disjoint scratch invariance. */
+    {
+        for (unsigned bi = 0u; bi < 48u; ++bi) {
+            for (unsigned bj = 0u; bj < 48u; ++bj) {
+                const uint64_t a = 1ULL << bi;
+                const uint64_t b = 1ULL << bj;
+                CHECK(sync_core_gf48_mul(a, b) == ref_gf48_mul_shift(a, b));
+            }
+        }
+        uint64_t m_st = 0x517CC1B727220A95ULL;
+        for (uint32_t i = 0u; i < 20000u; ++i) {
+            m_st = sync_core_splitmix64(m_st);
+            const uint64_t a = m_st;
+            m_st = sync_core_splitmix64(m_st);
+            const uint64_t b = m_st;
+            CHECK(sync_core_gf48_mul(a, b) == ref_gf48_mul_shift(a, b));
+        }
+
+        auto head_sc2 = std::make_unique<HeadScratchHolder>();
+        std::memset(head_sc2->tbl, 0xCC, sizeof(head_sc2->tbl));
+
+        /* Valid + single-bit syndrome corruptions across partial & full heads m_odd in {3, 6, 12, 24} */
+        for (uint32_t m_odd : {3u, 6u, 12u, 24u}) {
+            for (uint32_t d = 1u; d <= m_odd; ++d) {
+                uint64_t roots[24]{};
+                for (uint32_t r = 0u; r < d; ++r) {
+                    m_st = sync_core_splitmix64(m_st + r + 1ULL);
+                    uint64_t v = (r == 0u && (d & 3u) == 0u) ? 0ULL : ((m_st & kSyncGf48Mask) | 1ULL);
+                    while (std::find(roots, roots + r, v) != roots + r) {
+                        m_st = sync_core_splitmix64(m_st);
+                        v = (m_st & kSyncGf48Mask) | 1ULL;
+                    }
+                    roots[r] = v;
+                }
+                std::sort(roots, roots + d);
+                uint64_t S_odd[24]{};
+                for (uint32_t r = 0u; r < d; ++r) {
+                    if (roots[r] == 0ULL) continue;
+                    const uint64_t u2 = sync_core_gf48_sqr(roots[r]);
+                    uint64_t cur = roots[r];
+                    for (uint32_t k = 0u; k < m_odd; ++k) {
+                        S_odd[k] ^= cur;
+                        cur = sync_core_gf48_mul(cur, u2);
+                    }
+                }
+                uint64_t C_full[49]{}, C_odd[49]{};
+                uint32_t L_full = 0u, L_odd = 0u;
+                ref_bm48_full_steps(S_odd, m_odd, C_full, L_full);
+                ref_bm48_odd_steps(S_odd, m_odd, C_odd, L_odd);
+                CHECK(L_full == L_odd && std::memcmp(C_full, C_odd, sizeof(C_full)) == 0);
+
+                uint64_t r1[25]{}, r2[25]{};
+                uint32_t n1 = 0u, n2 = 0u;
+                const uint8_t par = static_cast<uint8_t>(d & 1u);
+                CHECK(sync_core_solve_bch_head(S_odd, m_odd, par, m_odd, r1, n1, head_sc->tbl));
+                CHECK(sync_core_solve_bch_head(S_odd, m_odd, par, m_odd, r2, n2, head_sc2->tbl));
+                CHECK(n1 == d && n2 == d && std::memcmp(r1, roots, d * sizeof(uint64_t)) == 0);
+                CHECK(std::memcmp(r1, r2, d * sizeof(uint64_t)) == 0);
+
+                /* Single-bit corruption */
+                uint64_t bad_S[24]{};
+                std::memcpy(bad_S, S_odd, sizeof(S_odd));
+                bad_S[d % m_odd] ^= (1ULL << ((d * 11u) % 48u));
+                ref_bm48_full_steps(bad_S, m_odd, C_full, L_full);
+                ref_bm48_odd_steps(bad_S, m_odd, C_odd, L_odd);
+                CHECK(L_full == L_odd && std::memcmp(C_full, C_odd, sizeof(C_full)) == 0);
+                uint64_t canary48[25];
+                std::memset(canary48, 0xA5, sizeof(canary48));
+                std::memcpy(r1, canary48, sizeof(canary48));
+                n1 = 99u;
+                const bool ok_bad = sync_core_solve_bch_head(bad_S, m_odd, par, m_odd, r1, n1, head_sc->tbl);
+                if (!ok_bad) {
+                    CHECK(n1 == 0u && std::memcmp(r1, canary48, sizeof(canary48)) == 0);
+                } else {
+                    /* Any accepted low-degree alias must satisfy all m_odd odd moments & parity */
+                    CHECK(n1 <= m_odd && (n1 & 1u) == par);
+                    for (uint32_t k = 0u; k < m_odd; ++k) {
+                        uint64_t acc = 0ULL;
+                        for (uint32_t i = 0u; i < n1; ++i) {
+                            if (r1[i] != 0ULL) acc ^= sync_core_gf48_pow(r1[i], 2ULL * k + 1ULL);
+                        }
+                        CHECK(acc == bad_S[k]);
+                    }
+                }
+            }
+        }
+
+        /* Beyond-radius d = 25..36 & 500 completely random malformed syndrome vectors */
+        for (uint32_t trial = 0u; trial < 500u; ++trial) {
+            uint64_t S_mal[24]{};
+            const uint32_t m_odd = 3u + (trial % 22u);
+            if (trial < 120u) {
+                const uint32_t d_over = 25u + (trial % 12u);
+                uint64_t roots[36]{};
+                for (uint32_t i = 0u; i < d_over; ++i) {
+                    m_st = sync_core_splitmix64(m_st);
+                    uint64_t v = (m_st & kSyncGf48Mask) | 1ULL;
+                    while (std::find(roots, roots + i, v) != roots + i) {
+                        m_st = sync_core_splitmix64(m_st);
+                        v = (m_st & kSyncGf48Mask) | 1ULL;
+                    }
+                    roots[i] = v;
+                    const uint64_t u2 = sync_core_gf48_sqr(v);
+                    uint64_t cur = v;
+                    for (uint32_t k = 0u; k < 24u; ++k) {
+                        S_mal[k] ^= cur;
+                        cur = sync_core_gf48_mul(cur, u2);
+                    }
+                }
+            } else {
+                for (uint32_t k = 0u; k < 24u; ++k) {
+                    m_st = sync_core_splitmix64(m_st);
+                    S_mal[k] = m_st & kSyncGf48Mask;
+                }
+            }
+            uint64_t C_full[49]{}, C_odd[49]{};
+            uint32_t L_full = 0u, L_odd = 0u;
+            ref_bm48_full_steps(S_mal, m_odd, C_full, L_full);
+            ref_bm48_odd_steps(S_mal, m_odd, C_odd, L_odd);
+            CHECK(L_full == L_odd && std::memcmp(C_full, C_odd, sizeof(C_full)) == 0);
+
+            uint64_t out_m[25]{};
+            uint32_t cnt_m = 0u;
+            const uint8_t par = static_cast<uint8_t>(trial & 1u);
+            if (sync_core_solve_bch_head(S_mal, m_odd, par, m_odd, out_m, cnt_m, head_sc->tbl)) {
+                CHECK(cnt_m <= m_odd && (cnt_m & 1u) == par);
+                for (uint32_t i = 1u; i < cnt_m; ++i) CHECK(out_m[i - 1u] < out_m[i]);
+                for (uint32_t k = 0u; k < m_odd; ++k) {
+                    uint64_t acc = 0ULL;
+                    for (uint32_t i = 0u; i < cnt_m; ++i) {
+                        if (out_m[i] != 0ULL) acc ^= sync_core_gf48_pow(out_m[i], 2ULL * k + 1ULL);
+                    }
+                    CHECK(acc == (S_mal[k] & kSyncGf48Mask));
+                }
             }
         }
     }

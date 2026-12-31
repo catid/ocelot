@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -785,6 +786,10 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
             }
         };
 
+        struct HeadScratchBox {
+            ocelot::SyncBchHeadScratch tbl;
+        };
+        auto head_sc = std::make_unique<HeadScratchBox>();
         uint64_t S24[24] = {};
         uint64_t out_roots[32] = {};
         uint32_t out_cnt = 0u;
@@ -792,23 +797,23 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
         /* {0, 1} with parity = 0 (even) MUST return both {0, 1}! */
         const uint64_t roots_01[2] = {0ULL, 1ULL};
         accum_odd_moments(roots_01, 2u, 12u, S24);
-        CHECK(ocelot::sync_core_solve_bch_head(S24, 12u, 0u, 12u, out_roots, out_cnt));
+        CHECK(ocelot::sync_core_solve_bch_head(S24, 12u, 0u, 12u, out_roots, out_cnt, head_sc->tbl));
         std::sort(out_roots, out_roots + out_cnt);
         CHECK(out_cnt == 2u && out_roots[0] == 0ULL && out_roots[1] == 1ULL);
 
         /* {single_nz} with parity = 1 (odd) */
         const uint64_t single_nz = 0x123456789ABFULL;
         accum_odd_moments(&single_nz, 1u, 12u, S24);
-        CHECK(ocelot::sync_core_solve_bch_head(S24, 12u, 1u, 12u, out_roots, out_cnt));
+        CHECK(ocelot::sync_core_solve_bch_head(S24, 12u, 1u, 12u, out_roots, out_cnt, head_sc->tbl));
         CHECK(out_cnt == 1u && out_roots[0] == single_nz);
         /* {0, single_nz} at max_t = 1 exceeds capacity -> must reject! */
-        CHECK(!ocelot::sync_core_solve_bch_head(S24, 1u, 0u, 1u, out_roots, out_cnt));
+        CHECK(!ocelot::sync_core_solve_bch_head(S24, 1u, 0u, 1u, out_roots, out_cnt, head_sc->tbl));
 
         /* 3-root {0, a, b} (parity = 1): rejected at max_t = 2, solved at G12 (max_t = 12) */
         const uint64_t roots_0ab[3] = {0ULL, 0x13579BDF2468ULL, 0x0EDCBA987653ULL};
         accum_odd_moments(roots_0ab, 3u, 12u, S24);
-        CHECK(!ocelot::sync_core_solve_bch_head(S24, 2u, 1u, 2u, out_roots, out_cnt));
-        CHECK(ocelot::sync_core_solve_bch_head(S24, 12u, 1u, 12u, out_roots, out_cnt));
+        CHECK(!ocelot::sync_core_solve_bch_head(S24, 2u, 1u, 2u, out_roots, out_cnt, head_sc->tbl));
+        CHECK(ocelot::sync_core_solve_bch_head(S24, 12u, 1u, 12u, out_roots, out_cnt, head_sc->tbl));
         std::sort(out_roots, out_roots + out_cnt);
         CHECK(out_cnt == 3u && out_roots[0] == 0ULL && out_roots[1] == roots_0ab[2] && out_roots[2] == roots_0ab[1]);
 
@@ -818,8 +823,8 @@ static void test_peel_gate_128bit_and_newton_pinsketch_parity() {
             roots_15[i] = (static_cast<uint64_t>(i + 1u) * 0x01030507090BULL) & ocelot::kSyncGf48Mask;
         }
         accum_odd_moments(roots_15, 15u, 24u, S24);
-        CHECK(!ocelot::sync_core_solve_bch_head(S24, 12u, 1u, 12u, out_roots, out_cnt));
-        CHECK(ocelot::sync_core_solve_bch_head(S24, 24u, 1u, 24u, out_roots, out_cnt));
+        CHECK(!ocelot::sync_core_solve_bch_head(S24, 12u, 1u, 12u, out_roots, out_cnt, head_sc->tbl));
+        CHECK(ocelot::sync_core_solve_bch_head(S24, 24u, 1u, 24u, out_roots, out_cnt, head_sc->tbl));
         CHECK(out_cnt == 15u);
 
         /* Exhaustively verify GF(2^48) 0x2D multiplication & inversion across all 48 x 18 = 864 basis pairs */

@@ -168,7 +168,10 @@ struct alignas(64) SyncDecWorkerScratch {
         } s2a;
         SyncEncWorkerScratch ingest;                           /* 131,072 B (128 KiB) */
     } u;
-    alignas(64) uint8_t  gray_mat[45056u];                     /* 45,056 B */
+    union {
+        alignas(64) uint8_t  gray_mat[45056u];                 /* 45,056 B */
+        alignas(64) uint8_t  bch_xpow_tbl[48u][24u][6u];       /*  6,912 B Plane-1 Frobenius table */
+    };
     union {
         SyncM4riScratchGroup             m4;                   /* 38,912 B */
         alignas(64) OcelotSyncRhs256     grp_v0[1024u];        /* 32,768 B */

@@ -35,6 +35,11 @@
 #  include <unistd.h>
 #endif
 
+#if defined(OCELOT_HAS_KERNEL_NEON_PMULL) && defined(__aarch64__) && !defined(_WIN32)
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
+
 namespace {
 
 static int g_failures = 0;
@@ -1770,7 +1775,52 @@ static void test_v2_page_and_kv_kernels_parity(
     }
 }
 
-int main() {
+#if defined(OCELOT_HAS_KERNEL_NEON_PMULL) && defined(__aarch64__) && !defined(_WIN32)
+static int spawn_arm64_subtier_probe(const char* exe_path, const char* subtier, const char* arg_flag) noexcept {
+    const pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        unsetenv("OCELOT_FORCE_ISA");
+        setenv("OCELOT_FORCE_ARM64_SUBTIER", subtier, 1);
+        execl(exe_path, exe_path, arg_flag, static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    int wstatus = 0;
+    if (waitpid(pid, &wstatus, 0) != pid || !WIFEXITED(wstatus)) return -1;
+    return WEXITSTATUS(wstatus);
+}
+#endif
+
+int main(int argc, char** argv) {
+#if defined(OCELOT_HAS_KERNEL_NEON_PMULL) && defined(__aarch64__) && !defined(_WIN32)
+    if (argc == 2 && strncmp(argv[1], "--arm64-subtier-probe=", 22) == 0) {
+        const char* mode = argv[1] + 22;
+        const ocelot::OcelotKernelTable* kt_pmull = ocelot::ocelot_get_kernels_neon_pmull();
+        const ocelot::OcelotKernelTable* kt_sha3  = ocelot::ocelot_get_kernels_neon_sha3();
+        ocelot_status_t st_p = OCELOT_INVALID_INPUT, st_ps = OCELOT_INVALID_INPUT;
+        const ocelot::OcelotKernelTable* r  = ocelot::ocelot_resolve_kernels(OCELOT_ISA_NEON_PMULL, &st_p);
+        const ocelot::OcelotKernelTable* rs = ocelot::ocelot_resolve_sync_kernels(OCELOT_ISA_NEON_PMULL, &st_ps);
+        if (strcmp(mode, "pmull") == 0) {
+            return (r == kt_pmull && rs == kt_pmull && st_p == OCELOT_OK && st_ps == OCELOT_OK) ? 0 : 10;
+        }
+        if (strcmp(mode, "v80") == 0) {
+            ocelot_isa_t auto_isa = OCELOT_ISA_AUTO;
+            return (r == nullptr && st_p == OCELOT_UNSUPPORTED_ISA &&
+                    ocelot_active_isa(OCELOT_ISA_AUTO, &auto_isa) == OCELOT_OK &&
+                    auto_isa == OCELOT_ISA_NEON_V80) ? 0 : 11;
+        }
+        if (strcmp(mode, "sha3") == 0) {
+            if (r != nullptr) {
+                return (r == kt_sha3 && rs == kt_sha3 && st_p == OCELOT_OK && st_ps == OCELOT_OK) ? 0 : 12;
+            }
+            return (st_p == OCELOT_UNSUPPORTED_ISA) ? 2 : 13;
+        }
+        return 14;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     test_dispatch_contract();
 
     const ocelot::OcelotKernelTable* scalar = ocelot::ocelot_get_kernels_scalar();
@@ -1869,58 +1919,31 @@ int main() {
                 !ocelot::ocelot_kernel_table_complete(*kt_sha3)) {
                 fail_msg("ARM64_SUBTIER", "table_distinctness", "NEON_PMULL / NEON_SHA3 kernel tables invalid or aliased");
             } else {
-                const char* prev_sub_raw = getenv("OCELOT_FORCE_ARM64_SUBTIER");
-                const char* prev_isa_raw = getenv("OCELOT_FORCE_ISA");
-                char prev_sub_buf[64] = {};
-                char prev_isa_buf[64] = {};
-                const bool had_prev_sub = (prev_sub_raw != nullptr);
-                const bool had_prev_isa = (prev_isa_raw != nullptr);
-                if (had_prev_sub) strncpy(prev_sub_buf, prev_sub_raw, sizeof(prev_sub_buf) - 1u);
-                if (had_prev_isa) strncpy(prev_isa_buf, prev_isa_raw, sizeof(prev_isa_buf) - 1u);
-
-                unsetenv("OCELOT_FORCE_ISA");
-
-                /* 1. Force `pmull` subtier -> must resolve to kNeonPmullKernels ("NEON_PMULL") */
-                setenv("OCELOT_FORCE_ARM64_SUBTIER", "pmull", 1);
-                ocelot_status_t st_p = OCELOT_INVALID_INPUT, st_ps = OCELOT_INVALID_INPUT;
-                const ocelot::OcelotKernelTable* r_pmull = ocelot::ocelot_resolve_kernels(OCELOT_ISA_NEON_PMULL, &st_p);
-                const ocelot::OcelotKernelTable* rs_pmull = ocelot::ocelot_resolve_sync_kernels(OCELOT_ISA_NEON_PMULL, &st_ps);
-                if (r_pmull != kt_pmull || rs_pmull != kt_pmull || st_p != OCELOT_OK || st_ps != OCELOT_OK) {
+                /* `g_arm64_subtier_cache` is intentionally latched once per process on first lookup
+                 * (`ocelot_dispatch.cpp`), so probe each `OCELOT_FORCE_ARM64_SUBTIER` value in a
+                 * fresh child process before any cache initialization. */
+#if !defined(_WIN32)
+                if (spawn_arm64_subtier_probe(argv[0], "pmull", "--arm64-subtier-probe=pmull") != 0) {
                     fail_msg("NEON_PMULL", "OCELOT_FORCE_ARM64_SUBTIER=pmull", "did not resolve to kNeonPmullKernels");
                 }
-
-                /* 2. Force `v80` subtier -> NEON_PMULL disabled so AUTO falls back to NEON_V80 */
-                setenv("OCELOT_FORCE_ARM64_SUBTIER", "v80", 1);
-                ocelot_status_t st_v = OCELOT_OK;
-                const ocelot::OcelotKernelTable* r_v80_dis = ocelot::ocelot_resolve_kernels(OCELOT_ISA_NEON_PMULL, &st_v);
-                if (r_v80_dis != nullptr || st_v != OCELOT_UNSUPPORTED_ISA) {
+                if (spawn_arm64_subtier_probe(argv[0], "v80", "--arm64-subtier-probe=v80") != 0) {
                     fail_msg("NEON_V80", "OCELOT_FORCE_ARM64_SUBTIER=v80", "expected OCELOT_ISA_NEON_PMULL disabled under subtier=v80");
                 }
-
-                /* 3. Probe `sha3` subtier -> resolves to kNeonSha3Kernels on FEAT_SHA3 CPUs, nullptr otherwise */
-                setenv("OCELOT_FORCE_ARM64_SUBTIER", "sha3", 1);
-                ocelot_status_t st_s3 = OCELOT_INVALID_INPUT, st_s3s = OCELOT_INVALID_INPUT;
-                const ocelot::OcelotKernelTable* r_sha3 = ocelot::ocelot_resolve_kernels(OCELOT_ISA_NEON_PMULL, &st_s3);
-                const ocelot::OcelotKernelTable* rs_sha3 = ocelot::ocelot_resolve_sync_kernels(OCELOT_ISA_NEON_PMULL, &st_s3s);
-                if (r_sha3 != nullptr) {
-                    if (r_sha3 != kt_sha3 || rs_sha3 != kt_sha3 || st_s3 != OCELOT_OK || st_s3s != OCELOT_OK) {
-                        fail_msg("NEON_SHA3", "OCELOT_FORCE_ARM64_SUBTIER=sha3", "did not resolve to kNeonSha3Kernels");
-                    }
-                } else if (st_s3 != OCELOT_UNSUPPORTED_ISA) {
-                    fail_msg("NEON_SHA3", "OCELOT_FORCE_ARM64_SUBTIER=sha3", "expected OCELOT_UNSUPPORTED_ISA on non-SHA3 CPU");
+                const int rc_sha3 = spawn_arm64_subtier_probe(argv[0], "sha3", "--arm64-subtier-probe=sha3");
+                if (rc_sha3 != 0 && rc_sha3 != 2) {
+                    fail_msg("NEON_SHA3", "OCELOT_FORCE_ARM64_SUBTIER=sha3", "unexpected resolution for subtier=sha3");
                 }
-
-                if (had_prev_sub) setenv("OCELOT_FORCE_ARM64_SUBTIER", prev_sub_buf, 1);
-                else              unsetenv("OCELOT_FORCE_ARM64_SUBTIER");
-                if (had_prev_isa) setenv("OCELOT_FORCE_ISA", prev_isa_buf, 1);
-                else              unsetenv("OCELOT_FORCE_ISA");
+                const bool sha3_live = (rc_sha3 == 0);
+#else
+                const bool sha3_live = (kt == kt_sha3);
+#endif
 
                 /* 4. Ensure BOTH hardware-supported subtiers (`NEON_PMULL` and `NEON_SHA3` when FEAT_SHA3 is live)
-                 *    execute the full 15-slot stream + sync differential KAT suite against SCALAR! */
+                 *    execute the full kernel-slot stream + sync + KV + Page differential KAT suite against SCALAR! */
                 const ocelot::OcelotKernelTable* extra_kt = nullptr;
                 if (kt != kt_pmull) {
                     extra_kt = kt_pmull;
-                } else if (r_sha3 == kt_sha3) {
+                } else if (sha3_live) {
                     extra_kt = kt_sha3;
                 }
                 if (extra_kt != nullptr) {

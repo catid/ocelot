@@ -763,7 +763,7 @@ static bool p1_try_full_unpeeled_head_solve(SyncDecoder& dec) noexcept {
     uint64_t R_full[25] = {0};
     uint32_t r_cnt = 0u;
     if (!sync_core_solve_bch_head(dec.wire_head_S, g_head, dec.wire_root_parity,
-                                  g_head, R_full, r_cnt)) {
+                                  g_head, R_full, r_cnt, dec.worker0->bch_xpow_tbl)) {
         return false;
     }
     if (r_cnt > p1.max_cap_items) return false;
@@ -875,7 +875,7 @@ OCELOT_NOINLINE bool sync_solve_head(SyncDecoder& dec) noexcept {
         uint64_t R[25] = {0};
         uint32_t r_cnt = 0u;
         if (!sync_core_solve_bch_head(p1.r_head_S, p1.head_moments_rx, p1.r_root_parity,
-                                      max_t, R, r_cnt)) {
+                                      max_t, R, r_cnt, dec.worker0->bch_xpow_tbl)) {
             if (at_full_head && p1.live_item_count > 0u && p1_try_full_unpeeled_head_solve(dec)) {
                 return true;
             }

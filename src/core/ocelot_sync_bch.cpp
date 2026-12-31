@@ -1,9 +1,9 @@
 /*
- * Ocelot Wave 2 (`OCSY` 1.0) Baseline GPR GF(2^48) (`0x2D`), BCH-3 & Berlekamp-Massey / CZ Head Solver
+ * Ocelot (`OCSY` 1.0) Baseline GPR GF(2^48) (`0x2D`), BCH-3 & Berlekamp-Massey / Frobenius Head Solver
  * Copyright (c) 2026 Christopher A. Taylor.  All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * Baseline C++20 ONLY: zero SIMD intrinsics, zero floats, `.su <= 9,200 B` (< 12 KiB worker cap).
+ * Baseline C++20 ONLY: zero SIMD intrinsics, zero floats, caller-arena `xpow_tbl` (`.su <= 5,248 B`).
  */
 
 #include "../internal/ocelot_sync_plane1.hpp"
@@ -15,6 +15,8 @@ OCELOT_SWIFTPM_BASELINE_BEGIN
 namespace ocelot {
 
 namespace {
+
+static_assert(sizeof(SyncBchHeadScratch) == 48u * 24u * 6u, "SyncBchHeadScratch must be 6,912 bytes");
 
 static inline uint64_t core_gf48_fold(uint64_t lo64, uint64_t hi32) noexcept {
     const uint64_t lo = lo64 & kSyncGf48Mask;
@@ -58,7 +60,7 @@ static inline uint32_t core_parity64(uint64_t x) noexcept {
     return static_cast<uint32_t>((0x6996u >> (x & 15ULL)) & 1u);
 }
 
-/* Bounded degree <= 25 polynomial over GF(2^48) (216 B; smaller-first `work[8]` = 1,728 B, `.su <= 4,096 B`) */
+/* Bounded degree <= 25 polynomial over GF(2^48) (216 B; smaller-first `work[8]` = 1,728 B, `.su <= 5,248 B`) */
 struct CorePoly48 {
     int32_t  deg;
     uint64_t c[26];
@@ -221,7 +223,7 @@ OCELOT_NOINLINE static bool solve_monic_cubic48(
     return (out3[0] != out3[1]) && (out3[0] != out3[2]) && (out3[1] != out3[2]);
 }
 
-/* Closed-form monic quartic X^4 + a X^3 + b X^2 + c X + d = 0 via cubic resolvent + Artin-Schreier quadratics (O-22, 0 GCDs!) */
+/* Closed-form monic quartic X^4 + a X^3 + b X^2 + c X + d = 0 via cubic resolvent + Artin-Schreier quadratics (0 GCDs!) */
 OCELOT_NOINLINE static bool solve_monic_quartic48(
     uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t out4[4]) noexcept
 {
@@ -248,13 +250,16 @@ OCELOT_NOINLINE static bool solve_monic_quartic48(
            (out4[1] != out4[2]) && (out4[1] != out4[3]);
 }
 
-/* Precomputed X^(2^j) mod root_p(X) Frobenius table splitter for 5 <= deg <= 24 (6,912 B packed table, .su <= 9,200 B!) */
+/* Precomputed X^(2^j) mod root_p(X) Frobenius table splitter for 5 <= deg <= 24
+ * using per-call caller-arena `xpow_tbl` (6,912 B off stack, max `.su <= 5,248 B`). */
 OCELOT_NOINLINE static bool factor_frobenius_table48(
-    const CorePoly48& root_p, uint64_t* out_roots, uint32_t& out_cnt) noexcept
+    const CorePoly48& root_p,
+    uint64_t* out_roots,
+    uint32_t& out_cnt,
+    SyncBchHeadScratch& xpow_tbl) noexcept
 {
     const int32_t L = root_p.deg;
-    uint8_t xpow_tbl[48][24][6];
-    memset(xpow_tbl, 0, sizeof(xpow_tbl));
+    memset(xpow_tbl, 0, sizeof(SyncBchHeadScratch));
 
     CorePoly48 xpow{};
     xpow.deg  = 1;
@@ -266,7 +271,7 @@ OCELOT_NOINLINE static bool factor_frobenius_table48(
         }
         xpow = poly_sqr_mod(xpow, root_p);
     }
-    /* Complete-splitting pre-check (O-9): X^(2^48) == X (mod root_p) */
+    /* Complete-splitting pre-check: X^(2^48) == X (mod root_p) */
     if (xpow.deg != 1 || xpow.c[1] != 1ULL || xpow.c[0] != 0ULL) {
         return false;
     }
@@ -352,8 +357,13 @@ OCELOT_NOINLINE static bool factor_frobenius_table48(
     return true;
 }
 
-/* Closed-form L <= 4 + deterministic precomputed-Frobenius splitter for 5 <= L <= 24 (O-9 + O-22) */
-OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint64_t* out_roots, uint32_t& out_cnt) noexcept {
+/* Closed-form L <= 4 + deterministic precomputed-Frobenius splitter for 5 <= L <= 24 */
+OCELOT_NOINLINE static bool factor_all_linear_roots(
+    const CorePoly48& f_in,
+    uint64_t* out_roots,
+    uint32_t& out_cnt,
+    SyncBchHeadScratch& xpow_scratch) noexcept
+{
     out_cnt = 0u;
     if (f_in.deg == 0) return true;
     if (f_in.deg < 0 || f_in.deg > 24) return false;
@@ -385,24 +395,31 @@ OCELOT_NOINLINE static bool factor_all_linear_roots(const CorePoly48& f_in, uint
         for (unsigned u = 0u; u < 4u; ++u) out_roots[out_cnt++] = r4[u];
         return true;
     }
-    return factor_frobenius_table48(cur, out_roots, out_cnt);
+    return factor_frobenius_table48(cur, out_roots, out_cnt, xpow_scratch);
 }
 } // namespace
 
 uint64_t sync_core_gf48_mul(uint64_t a, uint64_t b) noexcept {
     a &= kSyncGf48Mask;
     b &= kSyncGf48Mask;
-    uint64_t lo = 0ULL, hi = 0ULL;
-    for (unsigned s = 0u; s < 48u; s += 4u) {
-        const uint64_t nib = (b >> s) & 15ULL;
-        if (nib == 0ULL) continue;
-        uint64_t p = 0ULL;
-        if (nib & 1ULL) p ^= a;
-        if (nib & 2ULL) p ^= (a << 1u);
-        if (nib & 4ULL) p ^= (a << 2u);
-        if (nib & 8ULL) p ^= (a << 3u);
+    /* Unreduced 4-bit multiples 0..15 * a (max degree <= 47 + 3 = 50 < 64) */
+    const uint64_t a2 = a << 1u;
+    const uint64_t a4 = a << 2u;
+    const uint64_t a8 = a << 3u;
+    const uint64_t tbl[16] = {
+        0ULL,            a,               a2,              a2 ^ a,
+        a4,              a4 ^ a,          a4 ^ a2,         a4 ^ a2 ^ a,
+        a8,              a8 ^ a,          a8 ^ a2,         a8 ^ a2 ^ a,
+        a8 ^ a4,         a8 ^ a4 ^ a,     a8 ^ a4 ^ a2,    a8 ^ a4 ^ a2 ^ a
+    };
+    uint64_t lo = tbl[b & 15ULL];
+    uint64_t hi = 0ULL;
+    for (unsigned s = 4u; s < 48u; s += 4u) {
+        const uint64_t p = tbl[(b >> s) & 15ULL];
         lo ^= (p << s);
-        if (s > 12u) hi ^= (p >> (64u - s));
+        if (s >= 16u) {
+            hi ^= (p >> (64u - s));
+        }
     }
     return core_gf48_fold(lo, hi);
 }
@@ -597,7 +614,8 @@ bool sync_core_solve_bch_head(
     uint8_t parity,
     uint32_t max_t,
     uint64_t* out_roots,
-    uint32_t& out_count) noexcept
+    uint32_t& out_count,
+    SyncBchHeadScratch& xpow_scratch) noexcept
 {
     out_count = 0u;
     if (num_odd_moments < 3u) return false;
@@ -625,14 +643,16 @@ bool sync_core_solve_bch_head(
         return true;
     }
 
-    /* Binary-field Berlekamp-Massey over S[1..n_syn] (skipping even steps? Full BM handles all 1..n_syn cleanly!) */
+    /* Odd-step binary Berlekamp-Massey over S[1..n_syn]: strictly valid for unweighted binary
+     * power sums where S_{2j} = S_j^2 implies even-step discrepancies vanish identically
+     * while still advancing the shift m_step. */
     uint64_t C[49] = {0}, B[49] = {0}, T[49] = {0};
     C[0] = 1ULL;
     B[0] = 1ULL;
     uint32_t L = 0u, m_step = 1u;
     uint64_t b_val = 1ULL;
 
-    for (uint32_t n = 1u; n <= n_syn; ++n) {
+    for (uint32_t n = 1u; n <= n_syn; n += 2u) {
         uint64_t d = S[n];
         for (uint32_t i = 1u; i <= L; ++i) {
             if (C[i] != 0ULL && S[n - i] != 0ULL) {
@@ -640,7 +660,7 @@ bool sync_core_solve_bch_head(
             }
         }
         if (d == 0ULL) {
-            ++m_step;
+            m_step += 2u;
         } else {
             memcpy(T, C, sizeof(C));
             const uint64_t coef = sync_core_gf48_mul(d, sync_core_gf48_inv(b_val));
@@ -651,9 +671,9 @@ bool sync_core_solve_bch_head(
                 L      = n - L;
                 memcpy(B, T, sizeof(B));
                 b_val  = d;
-                m_step = 1u;
+                m_step = 2u;
             } else {
-                ++m_step;
+                m_step += 2u;
             }
         }
     }
@@ -671,7 +691,7 @@ bool sync_core_solve_bch_head(
 
     uint64_t nz_roots[24] = {0};
     uint32_t nz_cnt = 0u;
-    if (!factor_all_linear_roots(P, nz_roots, nz_cnt) || nz_cnt != L) return false;
+    if (!factor_all_linear_roots(P, nz_roots, nz_cnt, xpow_scratch) || nz_cnt != L) return false;
 
     /* Insertion sort & verify distinctness + evaluation P(r) == 0 */
     for (uint32_t i = 0u; i < nz_cnt; ++i) {
@@ -693,14 +713,22 @@ bool sync_core_solve_bch_head(
     const uint32_t tot_cnt = nz_cnt + (has_zero_root ? 1u : 0u);
     if (tot_cnt > max_t) return false;
 
-    /* Forward verification against ALL received odd moments S_1, S_3, ..., S_{2m-1} */
+    /* Forward geometric r^2 verification against ALL received odd moments S_1, S_3, ..., S_{2m-1}
+     * reusing the dead S[0..num_odd_moments-1] buffer (0 extra stack bytes). */
     for (uint32_t k = 0u; k < num_odd_moments; ++k) {
-        const uint64_t exp = 2ULL * static_cast<uint64_t>(k) + 1ULL;
-        uint64_t acc = 0ULL;
-        for (uint32_t i = 0u; i < nz_cnt; ++i) {
-            acc ^= sync_core_gf48_pow(nz_roots[i], exp);
+        S[k] = 0ULL;
+    }
+    for (uint32_t i = 0u; i < nz_cnt; ++i) {
+        uint64_t pwr = nz_roots[i];
+        const uint64_t r2 = sync_core_gf48_sqr(pwr);
+        S[0] ^= pwr;
+        for (uint32_t k = 1u; k < num_odd_moments; ++k) {
+            pwr = sync_core_gf48_mul(pwr, r2);
+            S[k] ^= pwr;
         }
-        if (acc != (S_odd[k] & kSyncGf48Mask)) return false;
+    }
+    for (uint32_t k = 0u; k < num_odd_moments; ++k) {
+        if (S[k] != (S_odd[k] & kSyncGf48Mask)) return false;
     }
 
     uint32_t w = 0u;

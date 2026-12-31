@@ -81,26 +81,26 @@ Distinct roots make the Vandermonde matrix invertible. Nonzero roots make the di
 
 ### How does the implementation get from a recurrence to keys?
 
-[`ocelot_pinsketch_solve_d32`](../../src/core/ocelot_pinsketch.cpp) calls `ocelot_pinsketch_solve_cap` with a capacity of 32 and no parity constraint. It tries short identities on $`S_1,S_3,S_5`$ first. If needed, `synth_monic_locator_bm_cap` processes 64 syndromes with scaled Berlekamp–Massey updates and normalizes once at the end.
+[`ocelot_pinsketch_solve_d32`](../../src/core/ocelot_pinsketch.cpp) calls `ocelot_pinsketch_solve_cap` with a capacity of 32 and no parity constraint. It tries inversion-free Newton identities on $`S_1,S_3,S_5,S_7`$ for up to three roots first. Otherwise, `synth_monic_locator_bm_cap` steps only the odd Berlekamp–Massey discrepancies (up to 32 steps, since $`S_{2k}=S_k^2`$ makes every even discrepancy vanish identically) with scaled updates and normalizes once at the end.
 
-For degree one it reads the root directly. For degree two it uses the [quadratic solver](02-gf64-pair3-and-artin-schreier.md). For higher degrees, it checks
+Degrees one through four use closed-form solvers: degree one directly, degree two via the [quadratic solver](02-gf64-pair3-and-artin-schreier.md), degree three via a 6-multiply addition-chain cube root ($`e_3=\mathtt{0x1c71c71c71c71c72}`$) in Cardano's formula, and degree four via a batch-inverted Ferrari cubic resolvent and two quadratics. For degrees 5–32, it checks
 
 ```math
 X^{2^{64}}\equiv X\pmod{\Lambda(X)}.
 ```
 
-This checks that the proposed polynomial splits into distinct field roots. The solver uses trace polynomials to split the factors, then recomputes the odd sums before accepting the roots. The stream still has to verify the signed answer.
+This confirms that the proposed polynomial splits into distinct field roots. The solver splits factors with trace polynomials down to closed-form leaves, then recomputes all $`\mathrm{cap}`$ odd sums before writing caller outputs. The stream still has to verify the signed answer.
 
 <details>
 <summary>How do the shortcuts and trace splits work?</summary>
 
-Put $`u=S_1`$, $`v=S_3`$ and $`w=u^3`$. With $`u\ne0`$, the singleton shortcut tests $`v=w`$ and $`S_5=u^5`$. For $`v\ne w`$ the pair shortcut tests $`uS_5=(v\oplus w)^2\oplus wv`$.
+Put $`u=S_1`$, $`v=S_3`$, $`w=u^3`$, $`D_3=v\oplus w`$ and $`n_5=S_5\oplus u^2 v`$. With $`u\ne0`$, the singleton shortcut tests $`D_3=0`$ and $`S_5=u^5`$, the pair shortcut tests $`u n_5=D_3^2`$, and the triple shortcut tests $`D_3(S_7\oplus u v^2)=n_5 S_5\oplus(D_3^2\oplus u n_5)u^4`$. When $`u=0`$ and $`v\ne0`$, a zero-sum triple obeys $`v S_7=S_5^2`$.
 
-The helper `commit_newton_d12` recomputes all 32 odd sums before accepting a shortcut. It carries its own 256-byte check buffer and is marked `OCELOT_NOINLINE` to keep that buffer out of the main solver's stack frame.
+The helpers `commit_newton_d123` and `commit_roots_small` recompute the odd sums in their own `OCELOT_NOINLINE` stack frames before touching `out_roots`, keeping the 256-byte check buffer off the degree-$`\ge 5`$ frame.
 
-For a larger factor $`f`$, evaluate the trace of $`bX`$ modulo $`f`$. Each root evaluates to a bit. The GCD with $`f`$ isolates the roots that give zero.
+For a larger factor $`f`$, evaluate the trace of $`bX`$ modulo $`f`$. Each root evaluates to a bit, and the GCD with $`f`$ isolates the roots that give zero.
 
-Try basis multipliers $`b=T^{63},\ldots,1`$ until both pieces are nonempty. The code computes traces eight at a time and reuses them across factors.
+Try basis multipliers $`b=T^{63},\ldots,1`$ until both pieces are nonempty. The code builds four or eight traces per Frobenius pass and stops splitting at degree four on software-field targets or degree two when hardware carry-less multiply is present.
 
 </details>
 

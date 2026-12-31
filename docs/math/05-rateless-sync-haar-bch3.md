@@ -84,11 +84,11 @@ Use the polynomial basis with bit 0 as the constant term.
 \mathbb F_2[T]/(T^{48}+T^5+T^3+T^2+1).
 ```
 
-To reduce a product $`L+T^{48}H`$, replace $`T^{48}`$ by $`T^5+T^3+T^2+1`$ (`0x2d`). Fold the overflow once more. Its degree is now small enough that the second fold fits.
+To reduce a product $`L+T^{48}H`$, replace $`T^{48}`$ by $`T^5+T^3+T^2+1`$ (`0x2d`). Fold the overflow once more. Its degree is now small enough that the second fold fits, and `sync_core_gf48_mul` forms the product through a 16-entry slice-by-4 table of 4-bit multiples before folding.
 
 For $`a\ne0`$ define $`x_j=a^{2^j-1}`$. The identity $`x_{i+j}=x_i^{2^j}x_j`$ lets the implementation build indices 2, 3, 6, 12, 5, 11, 23, 24 and 47 with nine multiplications. One final square gives $`a^{2^{48}-2}=a^{-1}`$.
 
-The head solver handles degrees through four directly. For larger degrees through 24 it checks $`X^{2^{48}}\equiv X\pmod{f(X)}`$, then splits factors with traces and polynomial GCDs. The congruence holds exactly for a product of distinct linear factors over this field.
+`sync_core_solve_bch_head` steps only the odd Berlekamp–Massey discrepancies ($`n=1,3,\ldots,2m-1`$) and handles degrees through four in closed form. For degrees 5–24 it checks $`X^{2^{48}}\equiv X\pmod{f(X)}`$ and splits factors with a 48-basis trace table stored in caller-arena `SyncDecWorkerScratch` union memory (6,912 bytes, zero extra workspace), then verifies all received odd moments geometrically via $`r^2`$.
 
 [`ocelot_sync_bch.cpp`](../../src/core/ocelot_sync_bch.cpp) · [Field tables](../../src/internal/ocelot_sync_tables.hpp)
 

@@ -1941,28 +1941,38 @@ static bool ref_poly_div_exact_monic(const RefPoly64& f, const RefPoly64& g, Ref
  *     scalar Berlekamp trace polynomials `Tr(T^b x) mod f(x)` (zero `H_AS` quadratic solver share!),
  *   - Re-accumulates all 32 odd power-sum syndromes in pure scalar arithmetic to reject overloaded sketches.
  */
-static bool textbook_ref_pinsketch_solve_d32(
+static bool textbook_ref_pinsketch_solve_cap(
     const ocelot::OcelotKernelTable* kt,
-    const uint64_t odd_syndromes[32],
+    const uint64_t* odd_syndromes,
+    uint32_t cap,
+    int32_t expected_parity,
     uint64_t out_roots[32],
     uint32_t& out_count) noexcept {
     (void)kt;
     out_count = 0u;
+    if (!odd_syndromes || !out_roots || cap == 0u || cap > 32u) return false;
     bool all_zero = true;
-    for (uint32_t j = 0; j < 32u; ++j) {
+    for (uint32_t j = 0; j < cap; ++j) {
         if (odd_syndromes[j] != 0ULL) { all_zero = false; break; }
     }
-    if (all_zero) return true;
+    if (all_zero) {
+        if (expected_parity >= 0 && ((static_cast<uint32_t>(expected_parity) & 1u) == 1u)) {
+            out_roots[0] = 0ULL;
+            out_count = 1u;
+        }
+        return true;
+    }
 
-    uint64_t S[64];
-    for (uint32_t j = 0; j < 32u; ++j) S[2u * j] = odd_syndromes[j];
-    for (uint32_t k = 1; k <= 32u; ++k) S[2u * k - 1u] = ocelot::gf64_sq(S[k - 1u]);
+    const uint32_t n_syn = 2u * cap;
+    uint64_t S[64] = {};
+    for (uint32_t j = 0; j < cap; ++j) S[2u * j] = odd_syndromes[j];
+    for (uint32_t k = 1; k <= cap; ++k) S[2u * k - 1u] = ocelot::gf64_sq(S[k - 1u]);
 
     uint64_t C[65] = {}, B[65] = {}, T[65] = {};
     C[0] = 1ULL; B[0] = 1ULL;
     uint32_t L = 0u, m = 1u;
     uint64_t b_disc = 1ULL;
-    for (uint32_t n = 0; n < 64u; ++n) {
+    for (uint32_t n = 0; n < n_syn; ++n) {
         uint64_t d = S[n];
         for (uint32_t i = 1; i <= L; ++i) d ^= ocelot::gf64_mul(C[i], S[n - i]);
         if (d == 0ULL) {
@@ -1972,7 +1982,7 @@ static bool textbook_ref_pinsketch_solve_d32(
             if (2u * L <= n) {
                 std::memcpy(T, C, (L + 1u) * sizeof(uint64_t));
                 const uint32_t new_L = n + 1u - L;
-                for (uint32_t i = 0; i + m <= 64u; ++i) {
+                for (uint32_t i = 0; i + m <= n_syn; ++i) {
                     if (B[i] != 0ULL) C[i + m] ^= ocelot::gf64_mul(coef, B[i]);
                 }
                 L = new_L;
@@ -1980,14 +1990,17 @@ static bool textbook_ref_pinsketch_solve_d32(
                 b_disc = d;
                 m = 1u;
             } else {
-                for (uint32_t i = 0; i + m <= 64u; ++i) {
+                for (uint32_t i = 0; i + m <= n_syn; ++i) {
                     if (B[i] != 0ULL) C[i + m] ^= ocelot::gf64_mul(coef, B[i]);
                 }
                 ++m;
             }
         }
     }
-    if (L == 0u || L > 32u || C[L] == 0ULL) return false;
+    if (L == 0u || L > cap || C[L] == 0ULL) return false;
+    const uint32_t has_zero =
+        (expected_parity >= 0 && ((L & 1u) != (static_cast<uint32_t>(expected_parity) & 1u))) ? 1u : 0u;
+    if (L + has_zero > cap) return false;
 
     RefPoly64 lam;
     ref_poly_zero(lam);
@@ -2019,17 +2032,18 @@ static bool textbook_ref_pinsketch_solve_d32(
         if (xp.deg != 1u || xp.c[0] != 0ULL || xp.c[1] != 1ULL) return false;
     }
 
-    /* Factor all the way to linear deg == 1 via ascending b = 0..63 trace GCD */
+    /* Factor all the way to linear deg == 1 via ascending b = 0..63 trace GCD (larger factor pushed first => depth <= 6) */
     struct FactorFrame {
         RefPoly64 f;
         uint32_t  next_b;
     };
-    FactorFrame stack[32];
+    FactorFrame stack[8];
     uint32_t sp = 0u;
+    uint64_t cand[32] = {};
     uint32_t n_roots = 0u;
     if (lam.deg == 1u) {
         if (lam.c[0] == 0ULL) return false;
-        out_roots[n_roots++] = lam.c[0];
+        cand[n_roots++] = lam.c[0];
     } else {
         stack[sp++] = {lam, 0u};
     }
@@ -2059,10 +2073,10 @@ static bool textbook_ref_pinsketch_solve_d32(
                 auto push_or_emit = [&](const RefPoly64& sub) noexcept -> bool {
                     if (sub.deg == 1u) {
                         if (n_roots >= 32u || sub.c[0] == 0ULL) return false;
-                        out_roots[n_roots++] = sub.c[0];
+                        cand[n_roots++] = sub.c[0];
                         return true;
                     }
-                    if (sp >= 32u) return false;
+                    if (sp >= 8u) return false;
                     stack[sp++] = {sub, b_idx + 1u};
                     return true;
                 };
@@ -2080,33 +2094,48 @@ static bool textbook_ref_pinsketch_solve_d32(
 
     if (n_roots != L) return false;
     for (uint32_t i = 1u; i < n_roots; ++i) {
-        const uint64_t key = out_roots[i];
+        const uint64_t key = cand[i];
         uint32_t j = i;
-        while (j > 0u && out_roots[j - 1u] > key) {
-            out_roots[j] = out_roots[j - 1u];
+        while (j > 0u && cand[j - 1u] > key) {
+            cand[j] = cand[j - 1u];
             --j;
         }
-        out_roots[j] = key;
+        cand[j] = key;
     }
     for (uint32_t i = 1u; i < n_roots; ++i) {
-        if (out_roots[i] == out_roots[i - 1u]) return false;
+        if (cand[i] == cand[i - 1u]) return false;
     }
 
-    /* Pure-scalar verification across all 32 odd power-sum syndromes */
+    /* Pure-scalar verification across all cap odd power-sum syndromes */
     uint64_t recomp[32] = {};
     for (uint32_t i = 0; i < n_roots; ++i) {
-        const uint64_t r = out_roots[i];
+        const uint64_t r = cand[i];
         const uint64_t r2 = ocelot::gf64_sq(r);
         uint64_t pwr = r;
-        for (uint32_t j = 0; j < 32u; ++j) {
+        for (uint32_t j = 0; j < cap; ++j) {
             recomp[j] ^= pwr;
             pwr = ocelot::gf64_mul(pwr, r2);
         }
     }
-    if (std::memcmp(recomp, odd_syndromes, sizeof(recomp)) != 0) return false;
+    if (std::memcmp(recomp, odd_syndromes, static_cast<size_t>(cap) * sizeof(uint64_t)) != 0) return false;
 
-    out_count = n_roots;
+    if (has_zero != 0u) {
+        out_roots[0] = 0ULL;
+        for (uint32_t i = 0; i < n_roots; ++i) out_roots[i + 1u] = cand[i];
+        out_count = n_roots + 1u;
+    } else {
+        std::memcpy(out_roots, cand, static_cast<size_t>(n_roots) * sizeof(uint64_t));
+        out_count = n_roots;
+    }
     return true;
+}
+
+static bool textbook_ref_pinsketch_solve_d32(
+    const ocelot::OcelotKernelTable* kt,
+    const uint64_t odd_syndromes[32],
+    uint64_t out_roots[32],
+    uint32_t& out_count) noexcept {
+    return textbook_ref_pinsketch_solve_cap(kt, odd_syndromes, 32u, -1, out_roots, out_count);
 }
 
 static void test_wave_a_101_hardening_regressions() {
@@ -4078,6 +4107,190 @@ static void test_r3_613_and_fable_regressions() {
                     TCHECK(gn4 == 4u && rn4 == 4u);
                     TCHECK(std::memcmp(g1, d4.data(), 4u * sizeof(uint64_t)) == 0);
                     TCHECK(std::memcmp(g1, r1, 4u * sizeof(uint64_t)) == 0);
+                }
+
+                /* Comprehensive odd-BM32 + pre-BM d=3 + Cardano/Ferrari torture across d=0..32,
+                 * capacities cap in {1,2,3,4,8,16,24,32}, zero-sum S_1=0 triples, pure p=0 cubics,
+                 * singular-resolvent x_0*x_1 == x_2*x_3 quartics, zero-sum & GF(4)-coset quartics,
+                 * 0ULL parity, single-bit syndrome corruptions (+ 0xA5 canary non-mutation),
+                 * and beyond-radius d=33..45 differential parity vs 64-step textbook reference. */
+                {
+                    uint64_t rng = 0xD1B54A32D192ED03ULL ^ (static_cast<uint64_t>(isa_id) * 0x9E3779B97F4A7C15ULL);
+                    auto next_r = [&rng]() noexcept -> uint64_t {
+                        uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
+                        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+                        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+                        return z ^ (z >> 31u);
+                    };
+
+                    /* Find primitive 3rd root of unity omega in GF(2^64) for p==0 cubics & GF(4)-coset quartics */
+                    uint64_t omega = 0ULL;
+                    {
+                        const uint64_t m64 = (~uint64_t{0}) / 3ULL;
+                        for (uint64_t g = 2ULL; g < 64ULL; ++g) {
+                            uint64_t w = 1ULL, base = g, exp = m64;
+                            while (exp > 0ULL) {
+                                if (exp & 1ULL) w = ocelot::gf64_mul(w, base);
+                                base = ocelot::gf64_sq(base);
+                                exp >>= 1u;
+                            }
+                            if (w != 0ULL && w != 1ULL && ocelot::gf64_sq(w) == (w ^ 1ULL)) {
+                                omega = w;
+                                break;
+                            }
+                        }
+                    }
+                    TCHECK(omega != 0ULL);
+                    const uint64_t omega2 = omega ^ 1ULL;
+
+                    uint64_t canary[32];
+                    std::memset(canary, 0xA5, sizeof(canary));
+
+                    for (uint32_t cap : {1u, 2u, 3u, 4u, 8u, 16u, 24u, 32u}) {
+                        for (uint32_t d = 0u; d <= cap; ++d) {
+                            const int n_trials = (cap == 32u || cap <= 4u) ? 12 : 4;
+                            for (int tr = 0; tr < n_trials; ++tr) {
+                                uint64_t keys[32] = {};
+                                const bool inject_zero = (d >= 1u && (tr % 4 == 0));
+                                const bool s1_zero_3   = (!inject_zero && d == 3u && (tr % 3 == 1));
+                                const bool p_zero_3    = (!inject_zero && d == 3u && (tr % 3 == 2));
+                                const bool rc0_zero_4  = (!inject_zero && d == 4u && (tr % 4 == 1));
+                                const bool sum_zero_4  = (!inject_zero && d == 4u && (tr % 4 == 2));
+                                const bool gf4_coset_4 = (!inject_zero && d == 4u && (tr % 4 == 3));
+
+                                if (s1_zero_3) {
+                                    keys[0] = next_r() | 1ULL;
+                                    keys[1] = next_r() | 2ULL;
+                                    if (keys[1] == keys[0]) keys[1] ^= 4ULL;
+                                    keys[2] = keys[0] ^ keys[1];
+                                    if (keys[2] == 0ULL) { keys[1] ^= 8ULL; keys[2] = keys[0] ^ keys[1]; }
+                                } else if (p_zero_3) {
+                                    /* Pure cube-root cubic (X ^ a)^3 ^ r0^3 == 0 => p = a^2 ^ b == 0 */
+                                    do {
+                                        const uint64_t a_sh = next_r() | 1ULL;
+                                        const uint64_t r0   = next_r() | 2ULL;
+                                        keys[0] = a_sh ^ r0;
+                                        keys[1] = a_sh ^ ocelot::gf64_mul(r0, omega);
+                                        keys[2] = a_sh ^ ocelot::gf64_mul(r0, omega2);
+                                    } while (keys[0] == 0ULL || keys[1] == 0ULL || keys[2] == 0ULL);
+                                } else if (rc0_zero_4) {
+                                    /* Singular resolvent rc0 == 0: x_0 * x_1 == x_2 * x_3 */
+                                    do {
+                                        keys[0] = next_r() | 1ULL;
+                                        keys[1] = next_r() | 2ULL;
+                                        keys[2] = next_r() | 4ULL;
+                                        keys[3] = ocelot::gf64_mul(ocelot::gf64_mul(keys[0], keys[1]), ocelot::gf64_inv(keys[2]));
+                                    } while (keys[3] == 0ULL || keys[0] == keys[1] || keys[0] == keys[2] ||
+                                             keys[0] == keys[3] || keys[1] == keys[2] || keys[1] == keys[3] || keys[2] == keys[3]);
+                                } else if (sum_zero_4) {
+                                    /* Zero-sum quartic a == 0: x_0 ^ x_1 ^ x_2 ^ x_3 == 0 */
+                                    do {
+                                        keys[0] = next_r() | 1ULL;
+                                        keys[1] = next_r() | 2ULL;
+                                        keys[2] = next_r() | 4ULL;
+                                        keys[3] = keys[0] ^ keys[1] ^ keys[2];
+                                    } while (keys[3] == 0ULL || keys[0] == keys[1] || keys[0] == keys[2] ||
+                                             keys[0] == keys[3] || keys[1] == keys[2] || keys[1] == keys[3] || keys[2] == keys[3]);
+                                } else if (gf4_coset_4) {
+                                    /* Linearized GF(4)-coset quartic a == 0 && b == 0 */
+                                    do {
+                                        const uint64_t x0 = next_r() | 1ULL;
+                                        const uint64_t v  = next_r() | 2ULL;
+                                        keys[0] = x0;
+                                        keys[1] = x0 ^ v;
+                                        keys[2] = x0 ^ ocelot::gf64_mul(v, omega);
+                                        keys[3] = x0 ^ ocelot::gf64_mul(v, omega2);
+                                    } while (keys[0] == 0ULL || keys[1] == 0ULL || keys[2] == 0ULL || keys[3] == 0ULL);
+                                } else {
+                                    for (uint32_t i = 0u; i < d; ++i) {
+                                        uint64_t k = (inject_zero && i == 0u) ? 0ULL : (next_r() | 1ULL);
+                                        while (std::find(keys, keys + i, k) != keys + i) k = (next_r() | 1ULL);
+                                        keys[i] = k;
+                                    }
+                                }
+                                std::sort(keys, keys + d);
+
+                                alignas(64) uint64_t syn[32] = {};
+                                uint64_t nz_keys[32] = {};
+                                uint32_t nz_cnt = 0u;
+                                for (uint32_t i = 0u; i < d; ++i) {
+                                    if (keys[i] != 0ULL) nz_keys[nz_cnt++] = keys[i];
+                                }
+                                if (nz_cnt > 0u) kt->gf64_pinsketch_accum_d32(nz_keys, nz_cnt, syn);
+
+                                const int32_t par = inject_zero
+                                    ? static_cast<int32_t>(d & 1u)
+                                    : ((tr & 1) ? static_cast<int32_t>(d & 1u) : -1);
+                                uint64_t got_c[32] = {}, got_r[32] = {};
+                                uint32_t nc = 99u, nr = 99u;
+                                TCHECK(ocelot::ocelot_pinsketch_solve_cap(kt, syn, cap, par, got_c, nc));
+                                TCHECK(textbook_ref_pinsketch_solve_cap(kt, syn, cap, par, got_r, nr));
+                                TCHECK(nc == d && nr == d);
+                                if (d > 0u) {
+                                    TCHECK(std::memcmp(got_c, keys, d * sizeof(uint64_t)) == 0);
+                                    TCHECK(std::memcmp(got_r, keys, d * sizeof(uint64_t)) == 0);
+                                }
+
+                                /* Capacity overflow via opposite parity (d == cap nonzero roots + forced 0ULL -> cap + 1 > cap) */
+                                if (!inject_zero && d == cap) {
+                                    uint64_t ov_out[32];
+                                    std::memcpy(ov_out, canary, sizeof(canary));
+                                    uint32_t ov_n = 77u;
+                                    const int32_t opp_par = static_cast<int32_t>((d ^ 1u) & 1u);
+                                    TCHECK(!ocelot::ocelot_pinsketch_solve_cap(kt, syn, cap, opp_par, ov_out, ov_n));
+                                    TCHECK(ov_n == 0u && std::memcmp(ov_out, canary, sizeof(canary)) == 0);
+                                }
+
+                                /* Single-bit syndrome corruption differential parity + 0xA5 canary non-mutation */
+                                if (d >= 1u) {
+                                    alignas(64) uint64_t bad_syn[32];
+                                    std::memcpy(bad_syn, syn, sizeof(syn));
+                                    const uint32_t flip_idx = (d == 3u && cap > 4u && (tr & 1))
+                                        ? (4u + (static_cast<uint32_t>(tr) % (cap - 4u)))
+                                        : (static_cast<uint32_t>(tr) % cap);
+                                    bad_syn[flip_idx] ^= (1ULL << (static_cast<uint32_t>(tr * 13) & 63u));
+                                    uint64_t bc_out[32], br_out[32];
+                                    std::memcpy(bc_out, canary, sizeof(canary));
+                                    uint32_t bc_n = 88u, br_n = 88u;
+                                    const bool ok_bc = ocelot::ocelot_pinsketch_solve_cap(kt, bad_syn, cap, par, bc_out, bc_n);
+                                    const bool ok_br = textbook_ref_pinsketch_solve_cap(kt, bad_syn, cap, par, br_out, br_n);
+                                    TCHECK(ok_bc == ok_br);
+                                    if (ok_bc) {
+                                        TCHECK(bc_n == br_n && std::memcmp(bc_out, br_out, bc_n * sizeof(uint64_t)) == 0);
+                                    } else {
+                                        TCHECK(bc_n == 0u && std::memcmp(bc_out, canary, sizeof(canary)) == 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    /* Beyond-radius d = 33..45 differential parity + 0xA5 canary non-mutation */
+                    for (uint32_t trial = 0u; trial < 91u; ++trial) {
+                        const uint32_t d = 33u + (trial % 13u);
+                        uint64_t keys[48] = {};
+                        for (uint32_t i = 0u; i < d; ++i) {
+                            uint64_t k = next_r() | 1ULL;
+                            while (std::find(keys, keys + i, k) != keys + i) k = next_r() | 1ULL;
+                            keys[i] = k;
+                        }
+                        alignas(64) uint64_t syn[32] = {}, syn_hi[32] = {};
+                        kt->gf64_pinsketch_accum_d32(keys, 32u, syn);
+                        kt->gf64_pinsketch_accum_d32(keys + 32u, d - 32u, syn_hi);
+                        for (uint32_t j = 0u; j < 32u; ++j) syn[j] ^= syn_hi[j];
+
+                        uint64_t bc_out[32], br_out[32];
+                        std::memcpy(bc_out, canary, sizeof(canary));
+                        uint32_t bc_n = 66u, br_n = 66u;
+                        const bool ok_bc = ocelot::ocelot_pinsketch_solve_d32(kt, syn, bc_out, bc_n);
+                        const bool ok_br = textbook_ref_pinsketch_solve_d32(kt, syn, br_out, br_n);
+                        TCHECK(ok_bc == ok_br);
+                        if (ok_bc) {
+                            TCHECK(bc_n == br_n && std::memcmp(bc_out, br_out, bc_n * sizeof(uint64_t)) == 0);
+                        } else {
+                            TCHECK(bc_n == 0u && std::memcmp(bc_out, canary, sizeof(canary)) == 0);
+                        }
+                    }
                 }
             }
         }

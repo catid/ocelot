@@ -569,7 +569,7 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
             {
                 uint64_t head_roots[24]{};
                 uint32_t head_deg = 0u;
-                CHECK(sync_core_solve_bch_head(dec->impl.wire_head_S, cfg.head_moments, dec->impl.wire_root_parity, cfg.head_moments, head_roots, head_deg));
+                CHECK(sync_core_solve_bch_head(dec->impl.wire_head_S, cfg.head_moments, dec->impl.wire_root_parity, cfg.head_moments, head_roots, head_deg, dec->impl.worker0->bch_xpow_tbl));
                 CHECK(head_deg == d_stop);
             }
             CHECK(dec->impl.p1.out_count == d_stop);
@@ -603,7 +603,7 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
             {
                 uint64_t head_roots[24]{};
                 uint32_t head_deg = 0u;
-                CHECK(sync_core_solve_bch_head(dec->impl.wire_head_S, cfg.head_moments, dec->impl.wire_root_parity, cfg.head_moments, head_roots, head_deg));
+                CHECK(sync_core_solve_bch_head(dec->impl.wire_head_S, cfg.head_moments, dec->impl.wire_root_parity, cfg.head_moments, head_roots, head_deg, dec->impl.worker0->bch_xpow_tbl));
                 CHECK(head_deg == d_stop);
             }
             CHECK(dec->impl.p1.out_count == d_stop);
@@ -701,7 +701,7 @@ size_t ews = cfg_ep.encoder_workspace_bytes, dws = cfg_dp.decoder_workspace_byte
         {
             uint64_t alias_roots[24]{};
             uint32_t alias_cnt = 0u;
-            CHECK(sync_core_solve_bch_head(dec->impl.wire_head_S, 12u, dec->impl.wire_root_parity, 12u, alias_roots, alias_cnt));
+            CHECK(sync_core_solve_bch_head(dec->impl.wire_head_S, 12u, dec->impl.wire_root_parity, 12u, alias_roots, alias_cnt, dec->impl.worker0->bch_xpow_tbl));
             CHECK(alias_cnt == 8u);
             std::sort(alias_roots, alias_roots + alias_cnt);
             uint64_t exp_alias[8];
