@@ -59,15 +59,6 @@ struct Key {
         }
         return v;
     }
-    static Key from_u64_le(uint64_t v, uint8_t key_len) noexcept {
-        Key k{};
-        k.len = key_len;
-        const size_t n = key_len < 8 ? key_len : 8;
-        for (size_t i = 0; i < n; ++i) {
-            k.bytes[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xffu);
-        }
-        return k;
-    }
 };
 
 struct KeyHash {

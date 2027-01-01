@@ -236,38 +236,6 @@ static inline void gf64_batch_inv(
 }
 
 /*
- * Solve z^2 ^ s1 * z ^ c0 = 0 over GF(2^64) (0x1B) for s1 != 0.
- * Substitute z = s1 * u -> u^2 ^ u = c0 * s1^(-2) = h.
- * Returns true iff Tr(h) == 0, setting canonical out_r0 < out_r1.
- */
-static inline bool gf64_solve_quadratic(
-    const OcelotKernelTable* kt,
-    uint64_t s1,
-    uint64_t c0,
-    uint64_t& out_r0,
-    uint64_t& out_r1) noexcept {
-    if (s1 == 0ULL) return false;
-    const uint64_t s1_inv = gf64_inv(s1);
-    const uint64_t s1_inv2 = gf64_sq(s1_inv);
-    const uint64_t h = gf64_mul(c0, s1_inv2);
-    uint64_t u = 0ULL;
-    uint8_t valid = 0u;
-    kt->gf64_artin_schreier_batch(&h, &u, &valid, 1u);
-    if (!valid) return false;
-    const uint64_t a = gf64_mul(s1, u);
-    const uint64_t b = a ^ s1;
-    if (a == b) return false;
-    if (a < b) {
-        out_r0 = a;
-        out_r1 = b;
-    } else {
-        out_r0 = b;
-        out_r1 = a;
-    }
-    return true;
-}
-
-/*
  * Solve PAIR3 / S_3 degree-2 system:
  *   x0 ^ y0 = s1 != 0
  *   x0^3 ^ y0^3 = s3
