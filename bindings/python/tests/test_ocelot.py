@@ -1027,7 +1027,7 @@ def test_round3_kv_fixed_value_lengths_and_int32_multiplicity_bounds():
 
 
 def test_round5_python_commitments_auto_max_cells_public_session_digest_only_and_overflow():
-    check(ocelot.OCELOT_VERSION_MAJOR == 2 and ocelot.OCELOT_VERSION_MINOR == 1 and ocelot.OCELOT_VERSION_PATCH == 0)
+    check(ocelot.OCELOT_VERSION_MAJOR == 2 and ocelot.OCELOT_VERSION_MINOR == 2 and ocelot.OCELOT_VERSION_PATCH == 0)
     for name in ocelot.__all__:
         check(hasattr(ocelot, name), f"Missing {name} in ocelot module despite __all__")
 

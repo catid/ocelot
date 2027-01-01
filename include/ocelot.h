@@ -36,7 +36,7 @@ extern "C" {
  * -------------------------------------------------------------------------- */
 
 #define OCELOT_VERSION_MAJOR                   2u
-#define OCELOT_VERSION_MINOR                   1u
+#define OCELOT_VERSION_MINOR                   2u
 #define OCELOT_VERSION_PATCH                   0u
 #define OCELOT_API_VERSION                     2u
 

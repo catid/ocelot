@@ -1476,7 +1476,7 @@ async function main() {
   // H9: Round-5 Commitments, Auto-MaxCells, MergePartial, Wire Headers, PUBLIC_SESSION, DIGEST_ONLY & MULTISET Overflow
   {
     assert.strictEqual(OCELOT_VERSION_MAJOR, 2);
-    assert.strictEqual(OCELOT_VERSION_MINOR, 1);
+    assert.strictEqual(OCELOT_VERSION_MINOR, 2);
     assert.strictEqual(OCELOT_VERSION_PATCH, 0);
     assert.strictEqual(OCELOT_API_VERSION, 2);
 

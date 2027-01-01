@@ -939,7 +939,7 @@ fn test_round5_rust_commitments_public_session_digest_only_and_overflow() {
 
     // 1. Re-exported v2.0/v2.1 constants & version check
     assert_eq!(OCELOT_VERSION_MAJOR, 2);
-    assert_eq!(OCELOT_VERSION_MINOR, 1);
+    assert_eq!(OCELOT_VERSION_MINOR, 2);
     assert_eq!(OCELOT_STREAM_FLAG_COMMITMENT, 0x0004);
     assert_eq!(OCELOT_KV_FLAG_PUBLIC_SESSION, 0x0004);
     assert_eq!(OCELOT_KV_FLAG_COMMITMENT, 0x0008);

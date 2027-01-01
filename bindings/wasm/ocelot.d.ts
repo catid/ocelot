@@ -4,7 +4,7 @@
  */
 
 export declare const OCELOT_VERSION_MAJOR: 2;
-export declare const OCELOT_VERSION_MINOR: 1;
+export declare const OCELOT_VERSION_MINOR: 2;
 export declare const OCELOT_VERSION_PATCH: 0;
 export declare const OCELOT_API_VERSION: 2;
 

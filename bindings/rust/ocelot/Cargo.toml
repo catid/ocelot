@@ -1,6 +1,6 @@
 [package]
 name = "purrfec-ocelot"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 license = "BSD-3-Clause"
 repository = "https://github.com/catid/ocelot"
@@ -19,4 +19,4 @@ include = [
 ]
 
 [dependencies]
-purrfec-ocelot-sys = { version = "2.1.0", path = "../ocelot-sys" }
+purrfec-ocelot-sys = { version = "2.2.0", path = "../ocelot-sys" }

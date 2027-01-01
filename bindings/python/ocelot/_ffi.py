@@ -40,7 +40,7 @@ _lib = ctypes.CDLL(_LIB_PATH)
 # Constants matching include/ocelot.h (OCELOT_2.0)
 # ---------------------------------------------------------------------------
 OCELOT_VERSION_MAJOR = 2
-OCELOT_VERSION_MINOR = 1
+OCELOT_VERSION_MINOR = 2
 OCELOT_VERSION_PATCH = 0
 OCELOT_API_VERSION = 2
 OCELOT_WORKSPACE_ALIGNMENT = 64

@@ -2659,7 +2659,7 @@ static void test_wave_a_101_hardening_regressions() {
 static void test_r2_613_hardening_regressions() {
     /* 0. [P2-03] Release version 1.0.1 constants & frozen ABI version 1 */
     TCHECK(OCELOT_VERSION_MAJOR == 2u);
-    TCHECK(OCELOT_VERSION_MINOR == 1u);
+    TCHECK(OCELOT_VERSION_MINOR == 2u);
     TCHECK(OCELOT_VERSION_PATCH == 0u);
     TCHECK(ocelot_api_version() == 2u);
 

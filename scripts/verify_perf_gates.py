@@ -3552,7 +3552,7 @@ FROZEN_C99_ABI_VERIFY_SNIPPET: str = """
     typedef char chk_off_##ST##_##FLD[(offsetof(ST, FLD) == (OFF) && sizeof(((ST *)0)->FLD) == (SZ)) ? 1 : -1]
 
 typedef char chk_ver_consts[
-    (OCELOT_VERSION_MAJOR == 2 && OCELOT_VERSION_MINOR == 1 && OCELOT_VERSION_PATCH == 0 &&
+    (OCELOT_VERSION_MAJOR == 2 && OCELOT_VERSION_MINOR == 2 && OCELOT_VERSION_PATCH == 0 &&
      OCELOT_API_VERSION == 2 && OCELOT_SYNC_MAX_THREADS == 64u) ? 1 : -1];
 
 #define OC20_CHK_SIZE(ST, SZ)     typedef char chk_sz_##ST[(sizeof(ST) == (SZ)) ? 1 : -1]

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "purrfec-ocelot"
-version = "2.1.0"
+version = "2.2.0"
 description = "Zero-allocation SIMD set, key-value, multiset, and sub-page reconciliation (OCELOT_2.0 / OCELOT_2.1)"
 readme = "README.md"
 license = "BSD-3-Clause"

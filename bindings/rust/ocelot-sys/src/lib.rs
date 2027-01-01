@@ -6,7 +6,7 @@ use core::ffi::{c_char, c_void};
 use core::mem::{align_of, offset_of, size_of};
 
 pub const OCELOT_VERSION_MAJOR: u32 = 2;
-pub const OCELOT_VERSION_MINOR: u32 = 1;
+pub const OCELOT_VERSION_MINOR: u32 = 2;
 pub const OCELOT_VERSION_PATCH: u32 = 0;
 pub const OCELOT_API_VERSION: u32 = 2;
 
