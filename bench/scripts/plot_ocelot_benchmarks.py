@@ -594,7 +594,7 @@ def plot_wire_efficiency(
     out_path: pathlib.Path,
     cpu_label: str,
 ) -> None:
-    """Chart 1: 2-Panel 2D Pareto Frontier — Wire Bytes/Diff (Y) vs. End-to-End CPU Time (X, log ms)."""
+    """Chart 1: 2-Panel 2D Pareto Frontier — Wire Bytes/Diff (Y) vs. Selected Operation Time (X, log ms)."""
     from matplotlib.lines import Line2D
 
     # --- Panel A (8 B, N = 1,000,000, d = 1,000) certified JSONL rows ---
@@ -666,10 +666,10 @@ def plot_wire_efficiency(
         ax.spines["left"].set_color("#64748B")
         ax.spines["bottom"].set_color("#64748B")
         ax.set_title(title, pad=10, fontsize=10.9, fontweight="bold", color="#0F172A")
-        ax.set_xlabel("End-to-End CPU Time: Sender Build/Encode + Receiver Decode (log scale) — Faster ←", fontsize=9.1)
+        ax.set_xlabel("Sender Work + Receiver Decode (ms, log scale) — Faster ←", fontsize=9.1)
         ax.set_ylabel("Wire Bytes per Difference (B/diff) — Less Wire ↓", fontsize=9.2)
 
-        # Information-theoretic raw key floor (< raw_kb is impossible without prior compression)
+        # Raw key width as a reference for each panel
         ax.axhspan(0.0, raw_kb, facecolor="#E2E8F0", alpha=0.45, zorder=1)
         ax.axhline(raw_kb, color="#334155", linestyle=(0, (2.2, 2.2)), linewidth=1.35, zorder=2)
 
@@ -758,7 +758,7 @@ def plot_wire_efficiency(
         ax1.text(
             1.78,
             3.8,
-            "8.00 B/diff Theoretical Raw-Key Floor (0% wire overhead)",
+            "8.00 B/diff Raw Key Size (reference)",
             ha="left",
             va="center",
             fontsize=7.9,
@@ -955,7 +955,7 @@ def plot_wire_efficiency(
         ax2.text(
             1.78,
             15.5,
-            "32.00 B/diff Theoretical Raw-Key Floor (0% wire overhead)\n"
+            "32.00 B/diff Raw Key Size (reference)\n"
             "64-bit-only libraries (minisketch, BulkSketch, riblt-rs) cannot reconcile 32 B keys",
             ha="left",
             va="center",
@@ -1089,9 +1089,9 @@ def plot_wire_efficiency(
     )
 
     fig.suptitle(
-        f"Set-Reconciliation 2D Pareto Frontier: Wire Overhead vs. End-to-End CPU Time  (N = 1,000,000 Keys, d = 1,000)\n"
-        f"Ocelot Sync uses {wire_ratio_8:.2f}× less wire & {cpu_ratio_rg_8:.0f}× less CPU than RIBLT-Go (8 B), and "
-        f"{wire_ratio_32:.2f}× less wire & {cpu_ratio_rg_32:.0f}× less CPU than RIBLT-Go sketch* (32 B) — in 0 RTT with no d guess",
+        f"Set-Reconciliation 2D Pareto Frontier: Wire Overhead vs. Selected Operation Time  (N = 1,000,000 Keys, d = 1,000)\n"
+        f"RIBLT-Go / Ocelot Sync ratios (bytes, time)    •    8 B streaming: {wire_ratio_8:.2f}×, {cpu_ratio_rg_8:.0f}×    •    "
+        f"32 B sketch*: {wire_ratio_32:.2f}×, {cpu_ratio_rg_32:.0f}×",
         fontsize=11.35,
         fontweight="bold",
         y=0.985,
@@ -1100,9 +1100,9 @@ def plot_wire_efficiency(
     fig.text(
         0.5,
         0.011,
-        f"X-axis plots median end-to-end active CPU time: sender build + encode + receiver decode (OCELOT01 sub3_ms) and sender encode + receiver decode (ocelot_sync_v1, < {sy32['ram_mib']:.1f} MiB decoder+MT RAM).\n"
+        f"Stream: median of build + encode + decode. One-way sync: sum of encode and decode medians (about {sy32['ram_mib']:.1f} MiB decoder+MT RAM).\n"
         f"Y-axis plots full transmitted wire bytes/diff (Ocelot Sync includes {int(sy8['mtu_bytes']):,} B-MTU OCSY 1.0 headers + DualVtc128: {sy8['bpd']:.2f} / {sy32['bpd']:.2f} B/d framed, "
-        f"{sy8['payload_bpd']:.2f} / {sy32['payload_bpd']:.2f} B/d payload).  *Hollow triangles cheat with oracle d.  Host: {cpu_label}.",
+        f"{sy8['payload_bpd']:.2f} / {sy32['payload_bpd']:.2f} B/d payload).  *Hollow triangles use known d.  Host: {cpu_label}.",
         ha="center",
         va="bottom",
         fontsize=7.85,
@@ -1234,7 +1234,7 @@ def plot_cpu_speed(
 def plot_profiles(
     agg: Dict[Tuple[Any, ...], Dict[str, Any]], out_path: pathlib.Path, cpu_label: str
 ) -> None:
-    """Chart 3: 4 Real-World Protocol Profiles with renderer-verified label clearance."""
+    """Chart 3: 4 Synthetic Protocol Profiles with renderer-verified label clearance."""
     fig, axes = plt.subplots(2, 2, figsize=(14.2, 8.9))
     ax_a, ax_b = axes[0]
     ax_c, ax_d = axes[1]
@@ -1414,7 +1414,7 @@ def plot_profiles(
         )
 
     fig.suptitle(
-        "Real-World Protocol Profiles: Measured Regime Tradeoffs  (Lower is Better)",
+        "Synthetic Protocol Profiles: Measured Regime Tradeoffs  (Lower is Better)",
         fontsize=12.2,
         fontweight="bold",
         y=0.98,
@@ -1870,7 +1870,7 @@ def plot_protocol_rtt_bandwidth(
     ax_bw.invert_yaxis()
     ax_bw.set_xlim(0.0, 114.0)
     ax_bw.set_title("B2. Mean Wire Bytes per Reconciled Key  (Lower = Better)", pad=8, fontsize=10.2, fontweight="bold", color="#0F172A")
-    ax_bw.set_xlabel("Aggregate Wire Bytes / Difference Across 100k Trials (8.0 B Dotted = Raw Key Floor)", fontsize=8.6)
+    ax_bw.set_xlabel("Aggregate Wire Bytes / Difference Across 100k Trials (8.0 B Dotted = Raw Key Size)", fontsize=8.6)
     style_axes(ax_bw, "x")
 
     bw_txts: List[plt.Text] = []
@@ -1902,7 +1902,7 @@ def plot_protocol_rtt_bandwidth(
     iblt_bpd = stats_by_name["Fixed-IBLT (doubling, m₀=24)"]["bpd"]
 
     fig.suptitle(
-        f"Real-Protocol Set Reconciliation Under Unknown Difference d ∈ [1, 4096]  (100,000 Sessions, 8 B Keys, N = 1,000,000)\n"
+        f"Modeled Set Reconciliation Under Unknown Difference d ∈ [1, 4096]  (100,000 Sessions, 8 B Keys, N = 1,000,000)\n"
         f"Ocelot Sync finishes in 1 one-way flight (0.5 RTT, 0 retries) at {sync_bpd:.2f} B/diff — "
         f"{riblt_bpd / sync_bpd:.2f}× less bandwidth than RIBLT-Go and {iblt_bpd / sync_bpd:.1f}× less than Fixed-IBLT doubling",
         fontsize=11.3,
@@ -1913,7 +1913,7 @@ def plot_protocol_rtt_bandwidth(
     fig.text(
         0.5,
         0.011,
-        "Mixture prior across 100,000 deterministic sessions (seed 0x0CE10720): 50% routine gossip d ∈ [1, 64], 30% lagging peer d ∈ [65, 512], 20% partition burst d ∈ [513, 4096] (log-uniform per tier).\n"
+        "Gap distribution across 100,000 deterministic sessions (seed 0x0CE10720): 50% routine gossip d ∈ [1, 64], 30% lagging peer d ∈ [65, 512], 20% partition burst d ∈ [513, 4096] (log-uniform per tier).\n"
         f"Wire laws anchored strictly to certified JSONLs (Ocelot Sync includes full 1,408 B-MTU OCSY 1.0 datagrams; Minisketch uses nested BCH syndrome extension + 8 B reqsketchext).  Host: {cpu_label}.",
         ha="center",
         va="bottom",

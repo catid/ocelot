@@ -109,8 +109,8 @@ cfg = ocelot.KvConfig(
 )
 key = (2).to_bytes(8, "little")
 with ocelot.KvEncoder(cfg) as sender, ocelot.KvDecoder(cfg) as receiver:
-    sender.ingest_batch(key, values=b"v2-mut")
-    receiver.ingest_local_batch(key, values=b"v1-old")
+    sender.ingest_batch(key, values=b"orange")
+    receiver.ingest_local_batch(key, values=b"yellow")
     receiver.ingest_frame(sender.emit_cells(0, 16))
     progress = receiver.poll()
     if not progress.is_verified:
@@ -119,7 +119,7 @@ with ocelot.KvEncoder(cfg) as sender, ocelot.KvDecoder(cfg) as receiver:
     print(change.op.name, change.value)
 ```
 
-The output is `MUTATE b'v2-mut'`. With `KvValueKind.VARLEN`, a value larger than the configured inline width produces an oversize operation. Use its length and `remote_digest128` when fetching the bytes from the same snapshot.
+The output is `MUTATE b'orange'`. With `KvValueKind.VARLEN`, a value larger than the configured inline width produces an oversize operation. Use its length and `remote_digest128` when fetching the bytes from the same snapshot.
 
 </details>
 

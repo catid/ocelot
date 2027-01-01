@@ -140,9 +140,9 @@ Run these commands from the repository root with CMake and Node.js installed.
 node bindings/wasm/test_node.mjs build_wasm
 ```
 
-The [script](../scripts/build_wasm.sh) makes two single-threaded modules, `ocelot_simd128.wasm` and `ocelot_scalar.wasm`. Select a module your runtime can load.
+The [script](../scripts/build_wasm.sh) builds `ocelot_simd128.wasm` and `ocelot_scalar.wasm` by default. Set `WASM_RELAXED_SIMD=ON` to add `ocelot_relaxed_simd128.wasm`. Use `loadOcelotWasmAuto(readBytes)` to try relaxed SIMD128, SIMD128 and scalar in order.
 
-The [ES module](wasm/ocelot.mjs) supplies the `wasi_snapshot_preview1.random_get` import using Web Crypto. [TypeScript declarations](wasm/ocelot.d.ts) describe the objects and buffers.
+The [ES module](wasm/ocelot.mjs) supplies the `wasi_snapshot_preview1.random_get` import using Web Crypto. [TypeScript declarations](wasm/ocelot.d.ts) and [NodeNext declarations](wasm/ocelot.d.mts) describe the objects and buffers.
 
 <details>
 <summary>How do I run the two-cell example in Node?</summary>

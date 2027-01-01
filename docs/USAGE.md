@@ -69,10 +69,14 @@ c++ example.o build/libocelot_static.a -pthread -o example
 ./example
 ```
 
+For `pkg-config`, use `ocelot` for the shared library when available or `ocelot_static` to select the archive and define `OCELOT_STATIC`. Both `OCELOT_ENABLE_PGO` and the optional Linux Arm kernel switch `OCELOT_SVE2` default to `OFF`.
+
+For WebAssembly, [the build script](../scripts/build_wasm.sh) emits `ocelot_scalar.wasm` and `ocelot_simd128.wasm`. Set `WASM_RELAXED_SIMD=ON` to add `ocelot_relaxed_simd128.wasm`. The CMake option `OCELOT_WASM_RELAXED_SIMD` defaults to `OFF`. See the [binding examples](../bindings/README.md) and [NodeNext declarations](../bindings/wasm/ocelot.d.mts).
+
 <details>
 <summary>How do I consume the installed CMake package?</summary>
 
-Use the following `CMakeLists.txt` beside `example.c`. Request 2.1 for examples that call `ocelot_stream_encoder_commitment` or `ocelot_kv_encoder_commitment`. The other examples can request 2.0. Configure the consumer with `-DCMAKE_PREFIX_PATH=/absolute/path/to/ocelot/build/install`.
+Use the following `CMakeLists.txt` beside `example.c`. Configure the consumer with `-DCMAKE_PREFIX_PATH=/absolute/path/to/ocelot/build/install`. The package includes the stream and KV commitment functions.
 
 ```cmake
 cmake_minimum_required(VERSION 3.22)
@@ -358,7 +362,7 @@ Use a fresh session for a fresh reconciliation. A retained handle can rebuild it
 
 ## How do I reconcile a map?
 
-With `OCELOT_KV_MODE_MAP` the path depends on the primary key. The cell contents also depend on the value, so a change from `"v1-old"` to `"v2-mut"` produces one mutation. Give the decoder enough `max_records` for all local records when ingesting a nonempty map with values.
+With `OCELOT_KV_MODE_MAP` the path depends on the primary key. The cell contents also depend on the value, so a change from `"yellow"` to `"orange"` produces one mutation. Give the decoder enough `max_records` for all local records when ingesting a nonempty map with values.
 
 Use `value_kind` and `value_slot_bytes` to describe each `ocelot_kv_batch_t`. Check `plan.resolved_value_slot_bytes` when requesting a default.
 
@@ -390,8 +394,8 @@ For packed variable values, give each record a byte offset into `values` using `
 
 int main(void) {
     const uint8_t ka[][8] = {{1}, {2}, {3}}, kb[][8] = {{1}, {2}, {4}};
-    const uint8_t va[] = "same" "v2-mut" "new-row";
-    const uint8_t vb[] = "same" "v1-old" "gone";
+    const uint8_t va[] = "same" "orange" "new-row";
+    const uint8_t vb[] = "same" "yellow" "gone";
     const uint32_t offsets[] = {0, 4, 10};
     const uint32_t la[] = {4, 6, 7}, lb[] = {4, 6, 4};
     const ocelot_kv_batch_t a = {
@@ -445,7 +449,7 @@ int main(void) {
     const ocelot_kv_diff_entry_t *e = diff.entries;
     if (e[0].op != OCELOT_KV_OP_MUTATE || e[0].value_bytes != 6 ||
         memcmp(diff.key_arena + e[0].key_offset, ka[1], 8) ||
-        memcmp(diff.value_arena + e[0].value_offset, "v2-mut", 6) ||
+        memcmp(diff.value_arena + e[0].value_offset, "orange", 6) ||
         e[1].op != OCELOT_KV_OP_INSERT || e[1].value_bytes != 7 ||
         memcmp(diff.key_arena + e[1].key_offset, ka[2], 8) ||
         memcmp(diff.value_arena + e[1].value_offset, "new-row", 7) ||

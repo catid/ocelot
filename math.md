@@ -116,6 +116,8 @@ For a **multiset**, five copies minus three must leave two. Two copies XOR to ze
 
 For a **page**, isolate the page number and treat the contents as 64 sub-blocks. A change in at most $`t`$ sub-blocks is uniquely determined by $`2t`$ syndrome rows over GF(256). The receiver can also request explicit replacements for mismatching short tags and use the rows just for the residual changes.
 
+The [page solver](docs/math/07-kv-multiset-and-page-delta-sync.md#what-if-changes-occur-in-different-byte-columns) finds locations in one nonzero byte column and removes their contributions across all columns. It repeats on the residual, then solves the retained rows in reverse order and checks the page digest.
+
 [Chapter 7](docs/math/07-kv-multiset-and-page-delta-sync.md) explains why a page can be peeled even when it needs a full fetch. An oversized variable value likewise leaves a digest and a length so the caller can fetch it separately.
 
 ## How does B know when to stop?

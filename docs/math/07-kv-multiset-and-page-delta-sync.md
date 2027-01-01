@@ -170,12 +170,21 @@ Hence $`x_j=\mathtt{02}`$, $`j=1`$ and $`e=\mathtt{01}`$. The recovered address 
 
 [`page_solve_subblocks_0x11d`](../../src/core/ocelot_page.cpp) combines evidence from the entire page.
 
-1. Skip zero syndrome columns. On each remaining column use Berlekamp–Massey to find a recurrence.
-2. Evaluate its locator polynomial at the 64 possible inverse labels $`\alpha^{-j}`$ (a Chien search). Require as many roots as the recurrence degree.
-3. Take the union of the resulting positions. If it has $`u\gt t`$ members, the repair exceeds the configured limit.
-4. For $`1\le u\le t`$, invert the matrix $`M_{rk}=x_{j_k}^{r+1}`$ for the first $`u`$ rows. Apply the inverse to every byte column. Check all remaining rows and verify the reconstructed digest.
+The rows form a **scaled Vandermonde system** over the byte field with polynomial `0x11D`. The solver builds one list of bad sub-blocks for the whole page. A byte column can hide a changed sub-block when that particular byte stayed the same.
 
-The function that applies the coefficients is called `page_cauchy0x11d_apply_64b`. The matrix actually formed for the solve is a **scaled Vandermonde matrix**. A zero syndrome vector proposes an empty correction, still subject to the digest check.
+For the solve below, number the labels $`x_0,x_1,\ldots`$ in discovery order. Keep their physical sub-block indices separately.
+
+1. With $`d`$ locations already known, scan the active rows starting at row $`d`$. If they are all zero, proceed to back substitution. Otherwise run Berlekamp–Massey on a byte column with a nonzero residual.
+2. For degree one, look up the label's logarithm. For higher degrees, test the 64 inverse labels $`\alpha^{-j}`$ by Chien search. Reject repeated locations, a root count different from the degree or a total beyond $`t`$.
+3. For each discovered label $`x_d`$, keep row $`d`$ for the solve. In descending order for $`r\gt d`$, apply $`Y_r\gets Y_r\oplus x_d Y_{r-1}`$ across the **entire row**. Increment $`d`$ and continue. The label's contribution cancels from every remaining row, even in columns that played no part in finding it.
+
+Each retained row has zeros for the preceding labels. Since the wire powers start at one, the coefficient for column $`j\ge i`$ of retained row $`i`$ is
+
+```math
+x_j\prod_{h\lt i}(x_j\oplus x_h).
+```
+
+The diagonal is nonzero for distinct, nonzero labels. Work from the last retained row to the first, divide by the diagonal and cancel that sub-block's contribution in earlier rows. The kernel `page_cauchy0x11d_apply_64b` applies the row operations. The receiver checks the reconstructed page digest even when the proposed correction is empty.
 
 ### Why is the correction unique up to the stated limit?
 

@@ -143,6 +143,6 @@ The first chart omits B's setup and includes several stream profiles. The second
 | Check the reasoning | [Derivations](math_details.md) · [42 audited Lean statements](proofs/ocelot_bounds/README.md) · [Research references](docs/math/04-lean4-theorems-isa-and-references.md) |
 | Reproduce a measurement | [Results](BENCHMARKS.md) · [Benchmark tools](bench/README.md) |
 
-[Technical paper](docs/papers/03_algebraic_rateless_set_reconciliation.pdf) · [LaTeX](docs/papers/03_algebraic_rateless_set_reconciliation.tex) · [TDCommons](https://www.tdcommons.org/dpubs_series/14270) · [Zenodo](https://doi.org/10.5281/zenodo.25497765) · [Delta Addendum](https://doi.org/10.5281/zenodo.25765389)
+[Technical paper](docs/papers/03_algebraic_rateless_set_reconciliation.pdf) · [LaTeX](docs/papers/03_algebraic_rateless_set_reconciliation.tex) · [TDCommons](https://www.tdcommons.org/dpubs_series/14270) · [Zenodo](https://doi.org/10.5281/zenodo.25497765) · [Delta Addendum](https://doi.org/10.5281/zenodo.25765389) ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576))
 
 BSD-3-Clause © 2026 Christopher A. Taylor. See [LICENSE](LICENSE) and [PATENTS.md](PATENTS.md).
