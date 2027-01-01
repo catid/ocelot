@@ -2,47 +2,69 @@
 
 *Part of the [PurrFEC](https://purrfec.com) collection of public-domain coding theory releases.*
 
-Two servers each have a million IDs. Each has 500 that the other lacks. How much data does one server need to send for the other to find all 1,000 differences?
+Two servers each hold a million eight-byte IDs, with 500 unique to each side. Sending a full ID list takes 8 MB; Ocelot's one-way sync reconciles all 1,000 differences in **9,856 bytes** with zero feedback packets — **3.39× fewer wire bytes and 323× faster** than streaming RIBLT ([benchmark details](BENCHMARKS.md)).
 
-With eight-byte IDs a full list would take 8 MB. In the [one-way benchmark](BENCHMARKS.md), **seven frames totaling 9,856 bytes** were enough. The receiver learned both which IDs to add and which to remove.
+Ocelot is a zero-allocation C++20 library with a C99 API for reconciling sets, key-value maps, signed counts and 4–16 KiB database pages across x86-64, ARM64 and WebAssembly.
 
-Ocelot is a C++20 library with a C99 API for reconciling sets, key-value maps, signed counts and database pages. Your application supplies the two snapshots and transports the frames. Ocelot computes the changes.
-
-[Quick Start](#quick-start) · [Integration guide](docs/USAGE.md) · [Bindings](bindings/README.md) · [How it works](codec_details.md) · [SIMD](simd_details.md) · [Benchmarks](BENCHMARKS.md)
+[Overview](https://purrfec.com/#ocelot) · [Why Ocelot?](#why-ocelot) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Integration guide](docs/USAGE.md) · [Bindings](bindings/README.md) · [Math](math.md)
 
 ![Matching items cancel as B compares A's sketch with its own](docs/charts/ocelot_sync_demo.gif)
 
-## How can a small sketch describe a million keys?
+## Why Ocelot?
 
-Both peers make the same kind of summary, called a **sketch**. Subtract the receiver's sketch from the sender's and every shared item cancels. Only the differences remain in the equations.
+- **Smaller on the wire and orders of magnitude faster:** Reconciles 1,000 differences across 1,000,000 keys at **9.86 B/diff** one-way (`0` feedback packets) or **13.30–13.92 B/diff** streaming (`2.40 ms` on 8 Zen 5 cores), beating RIBLT, Minisketch doubling and Negentropy on bandwidth and CPU time.
+- **Free to use and patent-free:** Licensed under [BSD-3-Clause](LICENSE) with an irrevocable royalty-free [patent grant and non-assertion pledge](PATENTS.md) backed by published defensive disclosures ([TDCommons #14270](https://www.tdcommons.org/dpubs_series/14270), [TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576)).
+- **Zero dependencies and zero hot-path allocations:** Integer-only finite-field core built with `-fno-exceptions -fno-rtti`, caller-owned preallocated workspaces, and freestanding zero-import WebAssembly modules.
+- **Portable bit-exact SIMD and ready-to-use bindings:** Runtime-dispatched AVX-512 (+GFNI/VAES), AVX2 (+GFNI), SSSE3, ARMv8.0-A NEON (+PMULL/AES/SHA3 and opt-in SVE2), and WASM SIMD128 emit identical wire bytes across C99, C++20, [Rust, Go, Python, Swift and WebAssembly](bindings/README.md).
+- **Four algebraic engines + 42 machine-checked proofs:** Covers live mutable sets, inline key-value maps, signed multisets and 4–16 KiB database sub-page repair, backed by [42 Lean 4 theorems](proofs/ocelot_bounds/README.md) with zero `sorry` axioms.
 
-Suppose a bucket holds `1, 5` on A and just `1` on B. XOR cancels the two copies of `1`, leaving `1 ⊕ 5 ⊕ 1 = 5`.
+## Benchmarks
 
-B can now remove 5 from the other buckets it visited. That may expose another key. This is **peeling**.
+### Set reconciliation (`1,000,000` keys per peer, `1,000` differences)
 
-Ocelot can even separate two keys in one bucket using the XOR of their cubes. [Work through a real 90-byte frame by hand](codec_details.md), including the case where the counts match but the keys differ.
+![Wire bytes and CPU time for set reconciliation on uniform inputs](docs/charts/ocelot_wire_efficiency.png)
 
-## Which API fits my data?
+![One-way sync wire cost and eight-thread decoding across different gap sizes](docs/charts/ocelot_sync_rateless.png)
+
+On an AMD Ryzen Threadripper 9980X, the stream run used 8 workers to build A and 1 on B; one-way sync used 8 workers on both sides with a borrowed sorted array. Full methodology, competitor versions and single-thread tables are in [BENCHMARKS.md](BENCHMARKS.md).
+
+| Key width | Measurement | `ocelot_stream_*` (1 RTT) | `ocelot_sync_*` (0 feedback) |
+| --- | --- | ---: | ---: |
+| 8 B | **Wire A → B** | **13,912 B** (+8 B reply) | **9,856 B** (7 frames) |
+| | Sender / B setup / Decode | 2.19 ms / 17.21 ms / 0.22 ms | 8.97 ms / 6.36 ms / 3.95 ms |
+| 32 B | **Wire A → B** | **44,988 B** (+8 B reply) | **35,200 B** (25 frames) |
+| | Sender / B setup / Decode | 4.15 ms / 32.56 ms / 0.33 ms | 11.99 ms / 8.39 ms / 6.46 ms |
+
+### One-way 0-RTT database sub-page repair (`4`, `8` and `16 KiB` pages)
+
+![Ocelot Page Repair](docs/charts/ocelot_page_repair.png)
+
+Each page splits into 64 sub-blocks (`64`, `128` or `256 B`). In one-way 0-RTT mode (`ocelot_page_sync_apply`), the receiver peels changed pages from progressive sketch frames, repairs up to `t` corrupted sub-blocks per page over GF(256) (`0x11D`), and verifies a 128-bit whole-page digest on one CPU core.
+
+| Page | Corrupted blocks (`t`) | Wire / page | Zen 5 1T (`µs/page` · rate) | Grace ARM64 1T (`µs/page` · rate) |
+| --- | --- | ---: | ---: | ---: |
+| 4 KiB | `0` (clean verify) | 175 B | 0.022 µs · 45.6M pages/s | 0.034 µs · 29.4M pages/s |
+| | `1` / `4` / `8` | 308 / 980 / 1,876 B | 1.52 / 2.42 / 3.92 µs · 2.69 / 1.69 / 1.05 GB/s | 1.95 / 3.46 / 5.92 µs · 2.11 / 1.19 / 0.69 GB/s |
+| 8 KiB | `0` (clean verify) | 303 B | 0.037 µs · 27.1M pages/s | 0.046 µs · 21.7M pages/s |
+| | `1` / `4` / `8` | 532 / 1,876 / 3,668 B | 1.91 / 3.51 / 5.97 µs · 4.28 / 2.34 / 1.37 GB/s | 2.61 / 5.26 / 9.35 µs · 3.14 / 1.56 / 0.88 GB/s |
+| 16 KiB | `0` (clean verify) | 559 B | 0.046 µs · 21.6M pages/s | 0.072 µs · 13.9M pages/s |
+| | `1` / `4` / `8` | 980 / 3,668 / 7,252 B | 2.74 / 5.83 / 9.94 µs · 5.98 / 2.81 / 1.65 GB/s | 3.93 / 9.07 / 16.08 µs · 4.17 / 1.81 / 1.02 GB/s |
+
+## How it works and which API fits
+
+Both peers fold their items into a linear summary called a **sketch**. Subtracting the local sketch cancels every shared item, leaving only the differences to peel out of single-item buckets or separate via GF(2⁶⁴) cubic sums ([walk through a 90-byte frame by hand](codec_details.md)).
 
 | You have | Start with | What the receiver gets |
 | --- | --- | --- |
-| A snapshot of 8-, 16- or 32-byte IDs | `ocelot_sync_*` | Both difference lists from an ordered, one-way stream |
-| A changing set of 4-, 8-, 16- or 32-byte IDs | `ocelot_stream_*` | Both lists from numbered cells. The sender can update individual keys between snapshots. |
-| A map with those same four key widths | `ocelot_kv_*` | Inserts, deletes and mutations. Inline values fit up to 512 bytes. Larger variable values need a separate fetch. |
-| A signed count per key | `ocelot_kv_*` in multiset mode | The signed change in each count, including even changes |
-| 4, 8 or 16 KiB pages | `ocelot_page_*` | A request and patch, or one-way repairs with a list of pages to fetch |
-
-For tiny gaps on four- or eight-byte keys, **PinSketch** can recover up to 32 nonzero keys from the difference. With this option the default 16-cell anchor costs 640 bytes. A receiver that retains its local keys can tell directly which keys to add or remove. A stateless receiver may need more cells to determine direction.
-
-For larger snapshots, one-way sync sends short locators first and solves for the remaining key bytes using the recovered addresses. It supports up to 100,000 differences. Use the set stream for larger limits or when frames can arrive out of order.
-
-**Rateless** means you can extend the stream without knowing the exact gap up front. For one-way sync the sender chooses a transmission budget. Each receiver stops as soon as it verifies its own result. Both sides still choose a capacity and provide memory for it.
-
-Both peers process their input, even when it all cancels. For unrelated sets a direct list can be cheaper.
+| A snapshot of 8-, 16- or 32-byte IDs | `ocelot_sync_*` | Both difference lists from an ordered, one-way stream (up to 100,000 differences, `< 16 MiB` 8T decoder RAM) |
+| A changing set of 4-, 8-, 16- or 32-byte IDs | `ocelot_stream_*` | Both difference lists from unordered cells, with incremental sender inserts/deletes and optional 32-key **PinSketch** |
+| A key-value map (`4–32 B` keys) | `ocelot_kv_*` | Inserts, deletes and mutations with inline values up to 512 B and verified 128-bit digests for oversize values |
+| A signed count per key | `ocelot_kv_*` (multiset) | Exact signed multiplicity deltas, including even changes |
+| 4, 8 or 16 KiB database pages | `ocelot_page_*` | 1-RTT tagged sparse patches with `0x11D` collision rescue, or 0-RTT one-way sub-page syndrome repairs |
 
 ## Quick Start
 
-Build from the repository root with CMake 3.22 or newer, a C99 compiler and a C++20 compiler. The default top-level build includes two C demos.
+Build from the repository root with CMake 3.22 or newer, a C99 compiler and a C++20 compiler:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -52,9 +74,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-### Can I see the actual keys?
-
-Save this as `diff.cpp`. It sends two cells for A = {1, 2, 5} and B = {1, 3}. Each ID occupies eight bytes with only the first byte set.
+Save this minimal example as `diff.cpp` to reconcile A = {1, 2, 5} against B = {1, 3} in 90 wire bytes:
 
 ```cpp
 #include <ocelot/ocelot.hpp>
@@ -69,7 +89,7 @@ int main() {
     cfg.max_keys = 8;
     cfg.max_diff = 8;
     cfg.max_cells = 16;
-    cfg.session_id[0] = 1;  // Fixed for this local example.
+    cfg.session_id[0] = 1;  // Use fresh per-session randomness in production.
 
     auto enc = ocelot::StreamEncoder::create(cfg);
     auto dec = ocelot::StreamDecoder::create(cfg);
@@ -94,55 +114,26 @@ int main() {
 }
 ```
 
-On Linux with the build above, run
+Compile and run against the static library:
 
 ```bash
 c++ -std=c++20 -Iinclude diff.cpp build/libocelot_static.a -pthread -o diff
 ./diff
 ```
 
-You should see `Add 2 and 5, remove 3 (90 bytes)`. Two cells suffice for this input. For an unknown gap, [handle progress and send further frames](docs/USAGE.md) until the receiver verifies the answer or reaches a limit.
-
-The C++ `create` helpers allocate the handles. For caller-owned memory, use the planning and initialization APIs shown in the [C stream](examples/reconcile_demo.c) and [C sync](examples/sync_rateless_demo.c) examples. The core uses preallocated workspaces during reconciliation.
-
-Use fresh session settings and authenticated transport between machines. Ocelot checks the proposed changes against the sketch. Your application decides which peer to trust and when to apply changes.
-
-## What did the benchmarks measure?
-
-Both peers held a million keys with 500 unique to each. On the Threadripper 9980X, the stream benchmark used eight workers to build A and one to build B. The sync benchmark used eight workers on both sides.
-
-| Key | Measurement | Stream | Sync |
-| --- | --- | ---: | ---: |
-| 8 B | **A → B** | **13,912 B** | **9,856 B** |
-| | Sender | 2.19 ms | 8.97 ms |
-| | B setup | 17.21 ms | 6.36 ms |
-| | Decode | 0.22 ms | 3.95 ms |
-| 32 B | **A → B** | **44,988 B** | **35,200 B** |
-| | Sender | 4.15 ms | 11.99 ms |
-| | B setup | 32.56 ms | 8.39 ms |
-| | Decode | 0.33 ms | 6.46 ms |
-
-Times are medians. The stream sender and decode rows measure setup and polling, excluding frame writes and reads. Sync includes those operations and borrows a presorted local array.
-
-The stream harness also counts an eight-byte reply outside the table.
-
-![Wire bytes and CPU time for set reconciliation on uniform inputs](docs/charts/ocelot_wire_efficiency.png)
-
-![One-way sync wire cost and eight-thread decoding across different gap sizes](docs/charts/ocelot_sync_rateless.png)
-
-The first chart omits B's setup and includes several stream profiles. The second plots sync payload efficiency without frame headers. [See the exact byte counts, timing definitions and raw records](BENCHMARKS.md).
+This prints `Add 2 and 5, remove 3 (90 bytes)`. For unknown gaps, caller-owned workspaces and authenticated sessions, see the [integration guide](docs/USAGE.md).
 
 ## Where should I go next?
 
 | I want to… | Read |
 | --- | --- |
-| Size buffers, choose local storage or use a worker pool | [Usage](docs/USAGE.md) · [C API](include/ocelot.h) · [C++ API](include/ocelot/ocelot.hpp) |
+| Size arenas, stream unknown gaps or attach a worker pool | [Integration guide](docs/USAGE.md) |
 | Use Rust, Go, Python, Swift or WebAssembly | [Bindings and build commands](bindings/README.md) |
 | Follow the algorithms on paper | [Scalar codec guide](codec_details.md) · [Five-minute math overview](math.md) |
 | Understand vectorization, layout and dispatch | [SIMD guide](simd_details.md) · [Wire and kernel reference](code_math.md) |
-| Check the reasoning | [Derivations](math_details.md) · [42 audited Lean statements](proofs/ocelot_bounds/README.md) · [Research references](docs/math/04-lean4-theorems-isa-and-references.md) |
-| Reproduce a measurement | [Results](BENCHMARKS.md) · [Benchmark tools](bench/README.md) |
+| Check the formal derivations and bounds | [Derivations](math_details.md) · [42 audited Lean statements](proofs/ocelot_bounds/README.md) |
+| Reproduce every chart and benchmark | [Benchmark report](BENCHMARKS.md) · [Reproduction guide](bench/README.md) |
 
-[Technical paper](docs/papers/03_algebraic_rateless_set_reconciliation.pdf) · [LaTeX](docs/papers/03_algebraic_rateless_set_reconciliation.tex) · [TDCommons](https://www.tdcommons.org/dpubs_series/14270) · [Zenodo](https://doi.org/10.5281/zenodo.25497765) · [Delta Addendum](https://doi.org/10.5281/zenodo.25765389) ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576))
+[Technical paper](docs/papers/03_algebraic_rateless_set_reconciliation.pdf) · [TDCommons #14270](https://www.tdcommons.org/dpubs_series/14270) · [Zenodo](https://doi.org/10.5281/zenodo.25497765) · [Delta Addendum](https://doi.org/10.5281/zenodo.25765389) ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576))
 
 BSD-3-Clause © 2026 Christopher A. Taylor. See [LICENSE](LICENSE) and [PATENTS.md](PATENTS.md).

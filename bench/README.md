@@ -4,7 +4,7 @@ Two peers each have a million eight-byte keys. There are 500 keys unique to each
 
 Start with the byte counts. They give you a way to check the workload and codec settings even on a machine with very different timings. The [benchmark report](../BENCHMARKS.md) explains the measurements.
 
-[Build](#what-do-i-need-to-build) · [Stream](#how-do-i-reproduce-the-stream) · [Sync](#how-do-i-reproduce-one-way-sync) · [Other libraries](#how-do-i-build-the-comparisons) · [Charts](#how-do-i-check-the-results-and-redraw-the-charts)
+[Build](#what-do-i-need-to-build) · [Stream](#how-do-i-reproduce-the-stream) · [Sync](#how-do-i-reproduce-one-way-sync) · [Page repair](#how-do-i-reproduce-one-way-page-repair) · [Other libraries](#how-do-i-build-the-comparisons) · [Charts](#how-do-i-check-the-results-and-redraw-the-charts)
 
 ## What do I need to build?
 
@@ -157,6 +157,20 @@ Use an idle machine for timings and pin each run to the appropriate physical cor
 
 </details>
 
+## How do I reproduce one-way page repair?
+
+[The page-repair driver](page/bench_ocelot_page_repair.cpp) links directly against `libocelot_static.a` without OpenSSL. Pin it to a single physical core on each target machine (`--append` merges a second host into the same CSV).
+
+```bash
+c++ -O3 -DNDEBUG -std=c++20 -Wall -Wextra -Werror -Iinclude \
+  bench/page/bench_ocelot_page_repair.cpp "$out/build/libocelot_static.a" \
+  -pthread -o "$out/bench_ocelot_page_repair"
+"$out/bench_ocelot_page_repair" --host zen5_9980x \
+  --cpu "AMD Ryzen Threadripper 9980X" --output "$out/page_repair.csv"
+```
+
+Expect 15 rows per host across 4, 8 and 16 KiB pages and `t = 0, 1, 2, 4, 8` corrupted sub-blocks per page, with deterministic FNV-1a wire digests matching [`results/ocelot_page_repair.csv`](../results/ocelot_page_repair.csv).
+
 ## How do I build the comparisons?
 
 The [lock file](competitors.lock) pins nine upstream repositories. The [build script](scripts/fetch_and_build_competitors.sh) also builds Ocelot, the `fixed_iblt` and `sorted_exchange` controls, and the generator. The [self-check](scripts/run_self_check.py) exercises all twelve adapters.
@@ -186,6 +200,7 @@ Use Python with NumPy and Matplotlib. The protocol chart reads **both** datasets
 ```bash
 stream=results/ocelot_shootout_9980x.jsonl
 sync=results/ocelot_sync_9980x.jsonl
+page=results/ocelot_page_repair.csv
 charts=$(mktemp -d)
 python3 -B bench/scripts/validate_results.py "$stream"
 python3 -B bench/scripts/validate_sync_results.py --self-test --require-pub-grid "$sync"
@@ -193,7 +208,9 @@ python3 -B -W error::UserWarning bench/scripts/plot_ocelot_benchmarks.py \
   --input "$stream" --sync-input "$sync" --out-dir "$charts"
 python3 -B -W error::UserWarning bench/scripts/plot_sync_benchmarks.py \
   "$sync" --out-png "$charts/ocelot_sync_rateless.png"
+python3 -B -W error::UserWarning bench/scripts/plot_benchmarks.py \
+  --self-test --page-csv "$page" --out-png "$charts/ocelot_page_repair.png"
 printf 'Charts in %s\n' "$charts"
 ```
 
-Inspect the axes, legends and labels on all six images. The [report](../BENCHMARKS.md) identifies which numbers are measured, derived or modeled.
+Inspect the axes, legends and labels on all seven images. The [report](../BENCHMARKS.md) identifies which numbers are measured, derived or modeled.

@@ -14,14 +14,15 @@ The two synthetic workloads use the same sizes but generate their keys separatel
 
 ## What was measured?
 
-The published machine is an AMD Ryzen Threadripper 9980X. The runs use one thread (1T) or eight (8T). Input generation, actual network transfer and applying a result to a database are outside the timings.
+The set benchmarks ran on an AMD Ryzen Threadripper 9980X using one thread (1T) or eight (8T). The one-way page-repair benchmark ran single-threaded (1T) on both the Threadripper 9980X and an NVIDIA Grace Neoverse-V2. Input generation, actual network transfer and applying a result to a database are outside the timings.
 
 | Saved data | What a row means | Coverage |
 | --- | --- | --- |
 | [Stream and comparisons](results/ocelot_shootout_9980x.jsonl) | One timed repetition of one adapter and workload | 313 rows in 73 groups, including 185 Ocelot rows in 37 groups |
 | [One-way sync](results/ocelot_sync_9980x.jsonl) | One configuration with separate time medians | 194 configurations, G12, capacity 100,000, MTU 1,408 B |
+| [One-way page repair](results/ocelot_page_repair.csv) | One configuration across 201 timed 16-page batches (`median`, `p95`, `p99`) | 30 configurations: 4/8/16 KiB pages, `t = 0, 1, 2, 4, 8`, Zen 5 & Grace ARM64 |
 
-All 507 rows report `ok` and `exact_match`. The stream comparison includes nine [pinned upstream implementations](bench/competitors.lock) and two controls, `fixed_iblt` and `sorted_exchange`.
+All 507 set rows report `ok` and `exact_match`, and all 30 page-repair configurations verified 100% byte-exact recovery and bit-identical cross-architecture wire digests across every trial. The stream comparison includes nine [pinned upstream implementations](bench/competitors.lock) and two controls, `fixed_iblt` and `sorted_exchange`.
 
 All 185 Ocelot stream rows report zero hot allocations. The other adapters leave that counter null.
 
@@ -494,7 +495,7 @@ The stream line joins a million-key uniform run at `d = 1,000` and a 250,000-key
 
 ## What can I budget for maps and pages?
 
-The two saved result files cover sets. For maps, signed counts and pages, the following are **wire-size examples** from the layouts and [runnable programs](docs/USAGE.md). The repository provides no matching CSVs for database throughput or comparisons with WAL shipping or rsync.
+For maps, signed counts and single-cell page exchanges, the following are **wire-size examples** from the layouts and [runnable programs](docs/USAGE.md). Measured single-core one-way page-repair latencies and wire costs follow below; the repository does not compare against WAL shipping or rsync.
 
 | Configuration | Calculation | Bytes |
 | --- | --- | ---: |
@@ -508,3 +509,29 @@ The two saved result files cover sets. For maps, signed counts and pages, the fo
 The map program also sends a separate 32-byte commitment. Oversize values need an application fetch. More differences may need more cells.
 
 For the single-byte [page example](docs/USAGE.md#how-do-i-patch-database-pages), tagged repair costs **188 + 272 = 460 bytes** across both directions. With one-way repair the sketch already contains the two syndrome rows. Budget for a full page fetch if recovery fails.
+
+### One-way 0-RTT page repair (`ocelot_page_sync_apply`)
+
+[The page-repair benchmark](bench/page/bench_ocelot_page_repair.cpp) measures single-threaded receiver verification and sub-block repair in `OCELOT_PAGE_MODE_ONEWAY_0RTT` across **AMD Ryzen Threadripper 9980X** (`AVX512_GFNI_VAES`) and **NVIDIA Grace Neoverse-V2** (`NEON_PMULL`). Each batch holds 16 pages of 4, 8 or 16 KiB (64 sub-blocks of 64, 128 or 256 bytes). Primary emits a 16-cell anchor frame followed by 4-cell continuation frames; `wire_sketch_bytes_per_page` records the verified prefix consumed by `ocelot_page_sync_apply`.
+
+At `t = 0` all 16 pages match (`subpage_correct_t = 1`), so the 16-cell anchor cancels to zero with no local page reads during `apply`. At `t = 1, 2, 4, 8` every page in the batch has `t` densely corrupted sub-blocks (`subpage_correct_t = t`), exercising sketch peeling, shared-locator GF(256) (`0x11D`) root stripping and triangular solve, page lookup, delta application, and whole-page 128-bit AES-128-MMO digest verification. Emitted wire FNV-1a digests in [`results/ocelot_page_repair.csv`](results/ocelot_page_repair.csv) are bit-identical between x86-64 and ARM64 across all 15 configurations.
+
+![Ocelot Page Repair](docs/charts/ocelot_page_repair.png)
+
+| Page | `t` | Cell B | Wire B/page | Zen 5 `p50` (`p95` / `p99`) µs | Zen 5 GB/s (`k pages/s`) | Grace `p50` (`p95` / `p99`) µs | Grace GB/s (`k pages/s`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 0 | 172 | 175.00 | 0.022 (0.023 / 0.024) | — (45,584.05) | 0.034 (0.036 / 0.040) | — (29,411.76) |
+| 4 KiB | 1 | 172 | 307.75 | 1.520 (2.110 / 2.502) | 2.694 (657.73) | 1.946 (2.596 / 2.974) | 2.105 (513.87) |
+| 4 KiB | 2 | 300 | 531.75 | 1.845 (2.581 / 3.610) | 2.221 (542.12) | 2.458 (3.230 / 4.494) | 1.666 (406.82) |
+| 4 KiB | 4 | 556 | 979.75 | 2.423 (3.270 / 6.011) | 1.690 (412.71) | 3.456 (4.576 / 8.028) | 1.185 (289.35) |
+| 4 KiB | 8 | 1,068 | 1,875.75 | 3.916 (5.167 / 5.827) | 1.046 (255.37) | 5.924 (7.564 / 8.616) | 0.691 (168.80) |
+| 8 KiB | 0 | 300 | 303.00 | 0.037 (0.038 / 0.038) | — (27,118.64) | 0.046 (0.048 / 0.050) | — (21,739.13) |
+| 8 KiB | 1 | 300 | 531.75 | 1.913 (2.571 / 2.916) | 4.283 (522.77) | 2.610 (3.368 / 3.800) | 3.139 (383.14) |
+| 8 KiB | 2 | 556 | 979.75 | 2.384 (3.041 / 4.048) | 3.436 (419.43) | 3.432 (4.324 / 5.468) | 2.387 (291.37) |
+| 8 KiB | 4 | 1,068 | 1,875.75 | 3.505 (5.242 / 6.364) | 2.338 (285.34) | 5.264 (7.670 / 8.936) | 1.556 (189.97) |
+| 8 KiB | 8 | 2,092 | 3,667.75 | 5.965 (7.671 / 8.995) | 1.373 (167.64) | 9.354 (11.972 / 13.574) | 0.876 (106.91) |
+| 16 KiB | 0 | 556 | 559.00 | 0.046 (0.051 / 0.057) | — (21,592.44) | 0.072 (0.084 / 0.086) | — (13,888.89) |
+| 16 KiB | 1 | 556 | 979.75 | 2.741 (3.683 / 6.646) | 5.978 (364.84) | 3.926 (5.106 / 8.856) | 4.173 (254.71) |
+| 16 KiB | 2 | 1,068 | 1,875.75 | 3.753 (5.037 / 5.459) | 4.365 (266.44) | 5.580 (7.372 / 8.004) | 2.936 (179.21) |
+| 16 KiB | 4 | 2,092 | 3,667.75 | 5.834 (7.907 / 10.765) | 2.809 (171.42) | 9.068 (11.948 / 16.108) | 1.807 (110.28) |
+| 16 KiB | 8 | 4,140 | 7,251.75 | 9.939 (12.496 / 15.605) | 1.648 (100.61) | 16.082 (20.220 / 24.420) | 1.019 (62.18) |
