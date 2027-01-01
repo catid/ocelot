@@ -325,7 +325,37 @@ def is_neon_sha3_symbol(sym: str) -> bool:
     )
 
 
+
+SVE2_LEAF_ALLOWED_OPS = frozenset((
+    "add adds and b b.eq b.ne b.lo b.cc b.hs b.cs b.hi b.le b.lt b.ge b.gt b.ls "
+    "cbz cbnz cmp cmplt cmpne cset eor eor3 eorv fmov incb inch incd index ld1b ld1h "
+    "ld1d ld1rqb ldp ldr ldrb ldrh lsl lsr mov movprfx neg nop orr orv ptest ptrue "
+    "ret smin sqsub st1b st1d st2b stp str sub subs sxtb sxtw tbl tbnz tbz trn1 trn2 "
+    "whilelo cntb cnth cntd addvl rdvl ubfx uxtb uxth addpl dech pmullb pmullt"
+).split())
+
+
+def audit_sve2_leaf(obj: Path) -> List[str]:
+    """Small Linux leaf only. Reject calls, stack traffic, unknown opcodes and SME."""
+    text = subprocess.check_output(["objdump", "-d", str(obj)], text=True)
+    if "file format elf64-littleaarch64" not in text:
+        return [f"{obj}: expected Linux AArch64 object"]
+    seen = set()
+    for row in text.splitlines():
+        match = re.match(r"^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s+(\S+)(.*)", row)
+        if not match:
+            continue
+        op, args = match[2], match[3].split("<", 1)[0]
+        if op not in SVE2_LEAF_ALLOWED_OPS or re.search(r"\b(?:w?sp|fp|x29|za|zt0)\b", args):
+            return [f"{obj}: forbidden SVE2 leaf instruction or stack access: {row.strip()}"]
+        seen.add(op)
+    required = set("eor3 ret pmullb pmullt".split())
+    return [] if required <= seen else [f"{obj}: missing SVE2 operations {sorted(required - seen)}"]
+
+
 def classify_tu_tier(tu_name: str) -> str:
+    if tu_name in ("ocelot_sve2.cpp", "ocelot_sve2.cpp.o", "ocelot_sve2.cpp.obj"):
+        return "SVE2"
     low = tu_name.lower()
     if "wasm_simd128" in low or "wasm" in low:
         return "WASM_SIMD128"
@@ -3714,6 +3744,10 @@ def audit_compile_commands(build_dir: Path, *, expected_opt_flag: Optional[str] 
             errors.append(f"{f}: forbidden host-dependent flag {native_flags} (breaks per-TU ISA isolation)")
 
         tier = classify_tu_tier(Path(f).name)
+        if tier == "SVE2":
+            march = [t for t in tokens if t.startswith(("-march=", "-mcpu="))]
+            if march != ["-march=armv8-a+sve2+sha3+sve2-aes+sve2-bitperm"] or "-msve-vector-bits=scalable" not in tokens:
+                errors.append(f"{f}: SVE2 leaf needs exact extension flags and scalable vectors")
         if tier == "SSSE3_PURE":
             bad_pure = [t for t in tokens if t in ("-mpclmul", "-mvpclmulqdq", "-maes", "-mvaes") or t.startswith(("-mavx", "-msse4", "-mgfni"))]
             if bad_pure:
@@ -4438,6 +4472,11 @@ def audit_objects(
             )
         )
 
+        if tier == "SVE2":
+            errors.extend(audit_obj_hygiene(obj, use_llvm=True))
+            errors.extend(audit_sve2_leaf(obj))
+            continue
+
         raw_magic = obj.read_bytes()[:4]
         if raw_magic == b"\x00asm" or tier == "WASM_SIMD128":
             errors.extend(
@@ -4988,6 +5027,17 @@ def audit_arm64_disassembly_by_symbol_tier(
 
     for fn, lines in fn_lines.items():
         tier = fn_tier[fn]
+        if tier == "SVE2":
+            for ln in lines:
+                parts = ln.split(None, 1)
+                if not parts:
+                    continue
+                op = parts[0].lower()
+                args = (parts[1] if len(parts) > 1 else "").split("<", 1)[0]
+                if op not in SVE2_LEAF_ALLOWED_OPS or re.search(r"\b(?:w?sp|fp|x29|za|zt0)\b", args, re.IGNORECASE):
+                    errors.append(f"{label}:{fn}: forbidden SVE2 leaf instruction or stack access: {ln}")
+                    break
+            continue
         mnems = [ln.split()[0].split(".")[0] for ln in lines if ln.split()]
         errs = check_arm64_disassembly_rules(
             f"{label}:{fn}",

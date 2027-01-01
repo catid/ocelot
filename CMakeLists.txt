@@ -639,3 +639,19 @@ install(EXPORT ocelotTargets
     NAMESPACE ocelot::
     DESTINATION "${OCELOT_INSTALL_LIBDIR}/cmake/ocelot"
 )
+
+# The extension flags belong only to the leaf. Keep the capability probe in the caller.
+option(OCELOT_SVE2 "Build optional Linux AArch64 SVE2 kernels" OFF)
+if(OCELOT_SVE2 AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    add_library(ocelot_sve2 OBJECT src/ocelot_sve2.cpp)
+    set_target_properties(ocelot_sve2 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(ocelot_sve2 PRIVATE -march=armv8-a+sve2+sha3+sve2-aes+sve2-bitperm
+        -msve-vector-bits=scalable -fstack-usage -fvisibility=hidden -fno-exceptions -fno-rtti -fno-lto)
+    if(TARGET ocelot_k_neon_pmull)
+        target_compile_definitions(ocelot_k_neon_pmull PRIVATE OCELOT_SVE2=1)
+    endif()
+    target_sources(ocelot PRIVATE $<TARGET_OBJECTS:ocelot_sve2>)
+    if(TARGET ocelot_shared)
+        target_sources(ocelot_shared PRIVATE $<TARGET_OBJECTS:ocelot_sve2>)
+    endif()
+endif()

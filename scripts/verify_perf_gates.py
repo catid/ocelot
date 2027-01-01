@@ -2028,6 +2028,11 @@ def parse_cmake_build_graph(
                             scope = item.upper()
                         elif scope in ("PRIVATE", "PUBLIC") and tgt in object_target_sources:
                             object_target_sources[tgt].append(item.removeprefix("__SRC_ROOT__/"))
+                        elif scope == "PRIVATE" and tgt in ("ocelot", "ocelot_shared"):
+                            obj = re.fullmatch(r"\$<TARGET_OBJECTS:([A-Za-z0-9_]+)>", item)
+                            if obj:
+                                links = static_lib_objects if tgt == "ocelot" else shared_lib_objects
+                                links.add(obj.group(1))
                     continue
 
                 if cmd == "target_compile_definitions" and len(toks) >= 3:
@@ -2271,6 +2276,21 @@ def parse_cmake_build_graph(
             simd_tu_flags[ktu] = first_opts
             if tu_ok_all and exp_def_for_tu is not None:
                 active_defs.add(exp_def_for_tu)
+
+    leaf = "src/ocelot_sve2.cpp"
+    if fs.exists(leaf):
+        st = simulate_arch("aarch64", {"OCELOT_SVE2": ["ON"], "OCELOT_BUILD_SHARED": ["ON"]})
+        tgt = "ocelot_sve2"
+        opts = st["target_private_opts"].get(tgt, [])
+        cpu = [x for x in opts if x.startswith(("-mcpu=", "-march="))]
+        if (st["object_target_sources"].get(tgt) == [leaf]
+                and tgt in st["static_lib_objects"] and tgt in st["shared_lib_objects"]
+                and cpu == ["-march=armv8-a+sve2+sha3+sve2-aes+sve2-bitperm"]
+                and "-msve-vector-bits=scalable" in opts
+                and "OCELOT_SVE2=1" in st["target_private_defs"].get("ocelot_k_neon_pmull", [])):
+            reg_kernels.append(leaf)
+        else:
+            errs.append("S4: optional SVE2 leaf is missing its Linux ARM registration, flags or linkage")
 
     reg_kernels = list(dict.fromkeys(reg_kernels))
     errs = list(dict.fromkeys(errs))

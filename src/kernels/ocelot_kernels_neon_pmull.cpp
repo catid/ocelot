@@ -12,6 +12,9 @@
  * Strictly ZERO SVE/SME/SHA3/FP16/BF16/DotProd/LSE and ZERO 128-bit Q-register stack spills!
  */
 
+#if defined(OCELOT_SVE2)
+#include "../ocelot_sve2.hpp"
+#endif
 #include "../internal/ocelot_kernels.hpp"
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include "../internal/ocelot_q24_tables.hpp"
@@ -1243,6 +1246,9 @@ OCELOT_NOINLINE static void tu_gf64_inv8_batch(
 OCELOT_NOINLINE void neon_pmull_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t count) noexcept {
     if (b == nullptr && count == 8u) { tu_gf64_inv8_batch(a, out); return; }
+#if defined(OCELOT_SVE2)
+    if (count >= 8 && ocelot_sve2::available()) return ocelot_sve2::product(a, b, out, count);
+#endif
     const uint8x16_t vlut = vld1q_u8(kVlutBytes);
     size_t i = 0;
     for (; i + 4u <= count; i += 4u) {
@@ -1393,6 +1399,9 @@ OCELOT_NOINLINE void neon_pmull_gf64_artin_schreier_batch(
 
 OCELOT_NOINLINE void neon_pmull_gf64_pinsketch_accum_d32(
     const uint64_t* x, size_t count, uint64_t syndromes_odd[32]) noexcept {
+#if defined(OCELOT_SVE2)
+    if (count >= 8 && ocelot_sve2::available()) return ocelot_sve2::odd(x, count, syndromes_odd);
+#endif
     size_t i = 0;
     /* Interleave four independent 2-lane odd-power chains (8 keys per outer
      * iteration) across Apple Silicon & Neoverse-V2 multi-pipe carryless

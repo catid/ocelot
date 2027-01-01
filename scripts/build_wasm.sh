@@ -2,6 +2,7 @@
 # Build compact freestanding WebAssembly reactor modules for Ocelot:
 #   - <out_dir>/ocelot_simd128.wasm (-msimd128 on isolated SIMD128 kernel TU, -mno-simd128 on core/scalar TUs)
 #   - <out_dir>/ocelot_scalar.wasm  (-mno-simd128 pure scalar fallback, 0 SIMD128 opcodes)
+# Set WASM_RELAXED_SIMD=ON for an additional ocelot_relaxed_simd128.wasm.
 #
 # Exports the exact 80-symbol OCELOT_2.0/2.1 C99 ABI + malloc + free + memory,
 # importing ONLY WebCrypto-compatible wasi_snapshot_preview1.random_get.
@@ -108,6 +109,7 @@ build_variant() {
     local variant="$1"
     local enable_simd="$2"
     local extra_cflag="$3"
+    local relaxed_opt="${4:-OFF}"
     local bdir="${OUT_DIR}/build_${variant}"
     local out_wasm="${OUT_DIR}/ocelot_${variant}.wasm"
 
@@ -123,7 +125,7 @@ build_variant() {
         -DOCELOT_BUILD_FUZZERS=OFF \
         -DOCELOT_ENABLE_PGO=OFF \
         -DOCELOT_ENABLE_WASM_SIMD128="${enable_simd}" \
-        -DOCELOT_WASM_RELAXED_SIMD="${OCELOT_WASM_RELAXED_SIMD:-OFF}" \
+        -DOCELOT_WASM_RELAXED_SIMD="${relaxed_opt}" \
         -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG ${extra_cflag}" \
         -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -fstack-usage ${extra_cflag}"
 
@@ -141,7 +143,10 @@ build_variant() {
     echo "Built ${out_wasm} (${sz} bytes)"
 }
 
-build_variant "simd128" "ON"  ""
-build_variant "scalar"  "OFF" "-mno-simd128 -mno-relaxed-simd"
+build_variant "simd128" "ON"  "" "OFF"
+build_variant "scalar"  "OFF" "-mno-simd128 -mno-relaxed-simd" "OFF"
+if [[ "${WASM_RELAXED_SIMD:-${OCELOT_WASM_RELAXED_SIMD:-OFF}}" == ON ]]; then
+    build_variant "relaxed_simd128" "ON" "" "ON"
+fi
 
 rm -f "${STUBS_C}"

@@ -1243,6 +1243,9 @@ OCELOT_SHA3_TARGET OCELOT_NOINLINE static void tu_gf64_inv8_batch(
 OCELOT_SHA3_TARGET OCELOT_NOINLINE void neon_sha3_gf64_mul_batch(
     const uint64_t* a, const uint64_t* b, uint64_t* out, size_t count) noexcept {
     if (b == nullptr && count == 8u) { tu_gf64_inv8_batch(a, out); return; }
+#if defined(OCELOT_SVE2)
+    if (count >= 8 && ocelot_sve2::available()) return ocelot_sve2::product(a, b, out, count);
+#endif
     const uint8x16_t vlut = vld1q_u8(kVlutBytes);
     size_t i = 0;
     for (; i + 4u <= count; i += 4u) {
@@ -1402,6 +1405,9 @@ OCELOT_SHA3_TARGET OCELOT_NOINLINE void neon_sha3_gf64_artin_schreier_batch(
 
 OCELOT_SHA3_TARGET OCELOT_NOINLINE void neon_sha3_gf64_pinsketch_accum_d32(
     const uint64_t* x, size_t count, uint64_t syndromes_odd[32]) noexcept {
+#if defined(OCELOT_SVE2)
+    if (count >= 8 && ocelot_sve2::available()) return ocelot_sve2::odd(x, count, syndromes_odd);
+#endif
     size_t i = 0;
     /* Interleave four independent 2-lane odd-power chains (8 keys per outer
      * iteration) across Apple Silicon & Neoverse-V2 multi-pipe carryless

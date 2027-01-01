@@ -504,3 +504,9 @@ export declare function loadOcelotWasm(
   source: WasmBinarySource,
   options?: LoadOcelotOptions
 ): Promise<OcelotWasmModule>;
+
+/** Return null from readBytes for a tier that is not installed. */
+export declare function loadOcelotWasmAuto(
+  readBytes: (filename: string) => ArrayBuffer | Uint8Array | null | PromiseLike<ArrayBuffer | Uint8Array | null>,
+  options?: LoadOcelotOptions
+): Promise<{ tier: "relaxed_simd128" | "simd128" | "scalar"; codec: OcelotWasmModule }>;

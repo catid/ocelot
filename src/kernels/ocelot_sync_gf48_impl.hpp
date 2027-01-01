@@ -1082,6 +1082,11 @@ OCELOT_NOINLINE static void sync_stage_b_prep_block8(
     uint32_t blk,
     uint64_t* head_s4) noexcept
 {
+#if defined(OCELOT_SVE2) && defined(OCELOT_SYNC_ISA_NEON_PMULL)
+    if (blk == 8 && ocelot_sve2::available())
+        return ocelot_sve2::prepare48(tile->u48 + base, tile->u3 + base, tile->u5 + base,
+            tile->sb_tmp[0], tile->sb_tmp[2], tile->sb_tmp[3], tile->sb_tmp[4], head_s4);
+#endif
     uint64_t s0 = head_s4[0], s1 = head_s4[1], s2 = head_s4[2], s3 = head_s4[3];
     uint32_t j = 0u;
 #if defined(OCELOT_SYNC_ISA_NEON_SHA3)

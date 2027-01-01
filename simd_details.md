@@ -278,11 +278,11 @@ Both automatic and explicit SSSE3 sync dispatch can select it. That's why `ocelo
 
 The Arm64 dispatcher checks hardware capabilities using `getauxval` on Linux and Android, `sysctlbyname` on Apple systems and processor feature queries on Windows. `OCELOT_ISA_NEON_V80` uses baseline NEON. The crypto path needs both AES and PMULL.
 
-With FEAT_SHA3, a [specialized implementation](src/kernels/ocelot_kernels_neon_sha3_impl.hpp) can use `EOR3` for three-way XOR. It shares the `OCELOT_ISA_NEON_PMULL` public enum.
+With FEAT_SHA3, a [specialized implementation](src/kernels/ocelot_kernels_neon_sha3_impl.hpp) can use `EOR3` for three-way XOR. It shares the `OCELOT_ISA_NEON_PMULL` public enum. On Linux AArch64, `-DOCELOT_SVE2=ON` (off by default) adds an isolated scalable SVE2 leaf for CPUs that advertise SVE2, SVE-AES, SVE-PMULL and SVE-BITPERM.
 
 On WebAssembly the runtime must accept the entire module before you can select `OCELOT_ISA_WASM_SIMD128` or `OCELOT_ISA_SCALAR`. Use `-DOCELOT_ENABLE_WASM_SIMD128=OFF` for a CMake build targeting a runtime without SIMD128.
 
-Selecting scalar at run time cannot help a module that fails validation. Relaxed SIMD is opt-in.
+Selecting scalar at run time cannot help a module that fails validation. Relaxed SIMD is opt-in (`WASM_RELAXED_SIMD=ON` in `scripts/build_wasm.sh`, probed via `loadOcelotWasmAuto`).
 
 </details>
 

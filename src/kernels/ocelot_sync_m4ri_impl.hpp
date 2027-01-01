@@ -732,6 +732,10 @@ OCELOT_NOINLINE static void sync_m4ri_elim_cw(
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(cw + ru), _mm256_xor_si256(v, _mm256_and_si256(eq, vred)));
     }
 #elif defined(OCELOT_SYNC_ISA_NEON_V80) || defined(OCELOT_SYNC_ISA_NEON_PMULL)
+#if defined(OCELOT_SVE2) && defined(OCELOT_SYNC_ISA_NEON_PMULL)
+    if (ru < nrows && nrows - ru >= 64u && ocelot_sve2::available())
+        return ocelot_sve2::eliminate(cw + ru, nrows - ru, bit, red_x);
+#endif
     const uint64x2_t vbit = vdupq_n_u64(bit);
     const uint64x2_t vred = vdupq_n_u64(red_x);
     OCELOT_SYNC_NO_AUTOVEC
