@@ -114,13 +114,13 @@ Both peers held a million keys with 500 unique to each. On the Threadripper 9980
 | Key | Measurement | Stream | Sync |
 | --- | --- | ---: | ---: |
 | 8 B | **A → B** | **13,912 B** | **9,856 B** |
-| | Sender | 2.19 ms | 8.57 ms |
-| | B setup | 17.21 ms | 5.94 ms |
-| | Decode | 0.22 ms | 4.03 ms |
+| | Sender | 2.19 ms | 8.97 ms |
+| | B setup | 17.21 ms | 6.36 ms |
+| | Decode | 0.22 ms | 3.95 ms |
 | 32 B | **A → B** | **44,988 B** | **35,200 B** |
-| | Sender | 4.15 ms | 11.72 ms |
-| | B setup | 32.56 ms | 8.27 ms |
-| | Decode | 0.33 ms | 6.40 ms |
+| | Sender | 4.15 ms | 11.99 ms |
+| | B setup | 32.56 ms | 8.39 ms |
+| | Decode | 0.33 ms | 6.46 ms |
 
 Times are medians. The stream sender and decode rows measure setup and polling, excluding frame writes and reads. Sync includes those operations and borrows a presorted local array.
 
