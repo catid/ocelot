@@ -1333,9 +1333,77 @@ consteval ArtinByteSliceTable make_artin_slice_table() noexcept {
 
 static constexpr ArtinByteSliceTable kArtinSlice = make_artin_slice_table();
 
+// Each input byte contributes to all eight output planes. Transpose a tile
+// once so each table pair serves several full-width lookups.
+OCELOT_NOINLINE void artin_schreier_tiles(
+    const uint64_t* h, uint64_t* out_u, uint8_t* out_valid, size_t count) noexcept {
+    constexpr size_t tile = 128;
+    alignas(16) uint8_t input[8 * tile], output[8 * tile];
+    uint8_t* const in = opaque_ptr(input);
+    uint8_t* const out = opaque_ptr(output);
+    const uint8x16_t mask = vdupq_n_u8(15u);
+    for (size_t base = 0; base < count;) {
+        const size_t n = count - base < tile ? count - base : tile;
+        for (size_t i = 0; i < n; i += 16) {
+            const auto* src = reinterpret_cast<const uint8_t*>(h + base + i);
+            const uint8x16x4_t a = vld4q_u8(src), b = vld4q_u8(src + 64);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+            for (unsigned r = 0; r < 4; ++r) {
+                vst1q_u8(in + r * tile + i, vuzp1q_u8(a.val[r], b.val[r]));
+                vst1q_u8(in + (r + 4) * tile + i, vuzp2q_u8(a.val[r], b.val[r]));
+            }
+        }
+
+        for (unsigned ib = 0; ib < 8; ++ib) {
+            const auto& lo = kArtinSlice.tbl[2 * ib];
+            const auto& hi = kArtinSlice.tbl[2 * ib + 1];
+            for (size_t i = 0; i < n; i += 16) {
+                const uint8x16_t x = vld1q_u8(in + ib * tile + i);
+                const uint8x16_t l = vandq_u8(x, mask), u = vshrq_n_u8(x, 4);
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__)
+#pragma GCC unroll 8
+#endif
+                for (unsigned r = 0; r < 8; ++r) {
+                    uint8_t* dst = out + r * tile + i;
+                    const uint8x16_t p = veorq_u8(vqtbl1q_u8(vld1q_u8(lo[r]), l),
+                                                    vqtbl1q_u8(vld1q_u8(hi[r]), u));
+                    vst1q_u8(dst, ib == 0 ? p : veorq_u8(vld1q_u8(dst), p));
+                }
+            }
+        }
+
+        for (size_t i = 0; i < n; i += 16) {
+            const uint8x16_t top = vld1q_u8(in + 7 * tile + i);
+            const uint8x16_t ok = vceqzq_u8(vandq_u8(veorq_u8(top, vshrq_n_u8(top, 2)), vdupq_n_u8(32)));
+            vst1q_u8(out_valid + base + i, vshrq_n_u8(ok, 7));
+            uint8x16x4_t a, b;
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
+            for (unsigned r = 0; r < 4; ++r) {
+                const uint8x16_t x = vandq_u8(ok, vld1q_u8(out + r * tile + i));
+                const uint8x16_t y = vandq_u8(ok, vld1q_u8(out + (r + 4) * tile + i));
+                a.val[r] = vzip1q_u8(x, y);
+                b.val[r] = vzip2q_u8(x, y);
+            }
+            auto* dst = reinterpret_cast<uint8_t*>(out_u + base + i);
+            vst4q_u8(dst, a);
+            vst4q_u8(dst + 64, b);
+        }
+        base += n;
+    }
+}
+
 OCELOT_NOINLINE void neon_v80_gf64_artin_schreier_batch(
     const uint64_t* h, uint64_t* out_u, uint8_t* out_valid, size_t count) noexcept {
-    size_t i = 0u;
+    const size_t bulk = count & ~size_t{15};
+    if (bulk != 0)
+        artin_schreier_tiles(h, out_u, out_valid, bulk);
+    size_t i = bulk;
     const uint8x8_t m0f = vdup_n_u8(0x0Fu);
     alignas(16) uint8_t hbt_raw[64];
     alignas(16) uint8_t ubt_raw[64];
