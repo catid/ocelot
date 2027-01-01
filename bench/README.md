@@ -115,7 +115,7 @@ The fixed prefix starts with `max(16, ceil(0.74 · max(1, d)) + 12)` cells. Afte
 python3 -B bench/scripts/validate_sync_results.py "$out/sync.jsonl"
 ```
 
-Expect **one** `ocelot_sync_v1` record with separate medians for encoding, local preparation and decoding. Seven frames carry 9,728 payload bytes in 9,856 transmitted bytes. `blind_geom16` bases retry decisions on bytes received.
+Expect **one** sync JSON record with separate medians for encoding, local preparation and decoding. Seven frames carry 9,728 payload bytes in 9,856 transmitted bytes. `blind_geom16` bases retry decisions on bytes received.
 
 | To change | Option |
 | --- | --- |
@@ -169,7 +169,7 @@ c++ -O3 -DNDEBUG -std=c++20 -Wall -Wextra -Werror -Iinclude \
   --cpu "AMD Ryzen Threadripper 9980X" --output "$out/page_repair.csv"
 ```
 
-Expect 15 rows per host across 4, 8 and 16 KiB pages and `t = 0, 1, 2, 4, 8` corrupted sub-blocks per page, with deterministic FNV-1a wire digests matching [`results/ocelot_page_repair.csv`](../results/ocelot_page_repair.csv).
+Expect 15 rows per host across 4, 8 and 16 KiB pages and `t = 0, 1, 2, 4, 8` corrupted sub-blocks per page, with a correction budget of one for clean pages and `t` for the others. Keep the default eight warm-up batches to obtain first-trial FNV-1a wire digests matching [`results/ocelot_page_repair.csv`](../results/ocelot_page_repair.csv).
 
 ## How do I build the comparisons?
 
@@ -195,7 +195,7 @@ The default working directory is `/tmp/ocelot_competitors`. Choose a **fresh dir
 
 ## How do I check the results and redraw the charts?
 
-Use Python with NumPy and Matplotlib. The protocol chart reads **both** datasets. These commands keep the generated PNGs separate from the published files.
+Use Python with NumPy and Matplotlib. The protocol chart reads both set datasets. The page chart reads the separate CSV. These commands keep the generated PNGs separate from the published files.
 
 ```bash
 stream=results/ocelot_shootout_9980x.jsonl

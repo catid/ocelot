@@ -22,7 +22,7 @@ The set benchmarks ran on an AMD Ryzen Threadripper 9980X using one thread (1T) 
 | [One-way sync](results/ocelot_sync_9980x.jsonl) | One configuration with separate time medians | 194 configurations, G12, capacity 100,000, MTU 1,408 B |
 | [One-way page repair](results/ocelot_page_repair.csv) | One configuration across 201 timed 16-page batches (`median`, `p95`, `p99`) | 30 configurations: 4/8/16 KiB pages, `t = 0, 1, 2, 4, 8`, Zen 5 & Grace ARM64 |
 
-All 507 set rows report `ok` and `exact_match`, and all 30 page-repair configurations verified 100% byte-exact recovery and bit-identical cross-architecture wire digests across every trial. The stream comparison includes nine [pinned upstream implementations](bench/competitors.lock) and two controls, `fixed_iblt` and `sorted_exchange`.
+All 507 set rows report `ok` and `exact_match`, and the page driver checks each recovered page byte for byte in every trial. It records the wire digest on the first measured trial of each configuration. All 15 pairs of digests match across architectures. The stream comparison includes nine [pinned upstream implementations](bench/competitors.lock) and two controls, `fixed_iblt` and `sorted_exchange`.
 
 All 185 Ocelot stream rows report zero hot allocations. The other adapters leave that counter null.
 
@@ -37,6 +37,8 @@ The width of a raw ID is a useful reference. It is only the cost of listing IDs,
 ![Bytes per difference versus selected processing time for one million keys and 1,000 differences](docs/charts/ocelot_wire_efficiency.png)
 
 The horizontal axis excludes B's local preparation. For stream it shows the three timers below, while for sync it adds the encoder and decoder medians. Some points compare different thread counts, protocols or knowledge of `d`.
+
+For the million-key example, the RIBLT-Go streaming run used 33,416 bytes including its reply, or **3.39 times** the seven sync datagrams (9,856 bytes). The RIBLT-Go subtotal was 4,174.165 ms for one repetition on one worker. The borrowed-array sync sums were **46.461 ms** on one worker (33.155 + 13.306) and **12.924 ms** on eight (8.974 + 3.950). Dividing gives the 90× and 323× ratios in the [overview](README.md). Receiver preparation for sync adds a separate median of 21.307 or 6.363 ms respectively. These are sums of component medians. End-to-end latency also depends on setup, network delay and how the sender stops.
 
 In the eight-byte panel, **13.30 B/d at 1T** uses 20-byte cells with 24-bit tags. **13.92 B/d at 8T** uses 21-byte cells with 32-bit tags. The 21-byte run also costs 13.92 B/d at 1T.
 
@@ -512,9 +514,9 @@ For the single-byte [page example](docs/USAGE.md#how-do-i-patch-database-pages),
 
 ### One-way 0-RTT page repair (`ocelot_page_sync_apply`)
 
-[The page-repair benchmark](bench/page/bench_ocelot_page_repair.cpp) measures single-threaded receiver verification and sub-block repair in `OCELOT_PAGE_MODE_ONEWAY_0RTT` across **AMD Ryzen Threadripper 9980X** (`AVX512_GFNI_VAES`) and **NVIDIA Grace Neoverse-V2** (`NEON_PMULL`). Each batch holds 16 pages of 4, 8 or 16 KiB (64 sub-blocks of 64, 128 or 256 bytes). Primary emits a 16-cell anchor frame followed by 4-cell continuation frames; `wire_sketch_bytes_per_page` records the verified prefix consumed by `ocelot_page_sync_apply`.
+[The page-repair benchmark](bench/page/bench_ocelot_page_repair.cpp) measures single-threaded receiver verification and sub-block repair in `OCELOT_PAGE_MODE_ONEWAY_0RTT` across **AMD Ryzen Threadripper 9980X** (`AVX512_GFNI_VAES`) and **NVIDIA Grace Neoverse-V2** (`NEON_PMULL`). Each batch holds 16 pages of 4, 8 or 16 KiB (64 sub-blocks of 64, 128 or 256 bytes). The sender prepares a 16-cell anchor frame followed by four-cell continuations. `wire_sketch_bytes_per_page` counts the consumed prefix per page, including headers and any retries. The timer covers the receiver’s frame loop, including wire hashing on the first measured trial and any retry loops over frames. Both peers ingest their local pages outside the timer. Each timing sample is the batch total divided by 16.
 
-At `t = 0` all 16 pages match (`subpage_correct_t = 1`), so the 16-cell anchor cancels to zero with no local page reads during `apply`. At `t = 1, 2, 4, 8` every page in the batch has `t` densely corrupted sub-blocks (`subpage_correct_t = t`), exercising sketch peeling, shared-locator GF(256) (`0x11D`) root stripping and triangular solve, page lookup, delta application, and whole-page 128-bit AES-128-MMO digest verification. Emitted wire FNV-1a digests in [`results/ocelot_page_repair.csv`](results/ocelot_page_repair.csv) are bit-identical between x86-64 and ARM64 across all 15 configurations.
+At `t = 0` all 16 pages match (`subpage_correct_t = 1`), so the 16-cell anchor cancels to zero with no local page reads during `apply`. At `t = 1, 2, 4, 8` every page in the batch has `t` densely corrupted sub-blocks (`subpage_correct_t = t`), exercising sketch peeling, shared-locator GF(256) (`0x11D`) root stripping and triangular solve, page lookup, delta application, and whole-page 128-bit AES-128-MMO digest verification. Here `t` denotes the number of damaged blocks. The configured correction budget is at least one. The Grace results use NEON with PMULL enabled. First-trial wire FNV-1a digests in [`results/ocelot_page_repair.csv`](results/ocelot_page_repair.csv) are bit-identical between x86-64 and ARM64 across all 15 configurations.
 
 ![Ocelot Page Repair](docs/charts/ocelot_page_repair.png)
 

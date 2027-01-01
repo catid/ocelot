@@ -168,7 +168,7 @@ Hence $`x_j=\mathtt{02}`$, $`j=1`$ and $`e=\mathtt{01}`$. The recovered address 
 
 ### What if changes occur in different byte columns?
 
-[`page_solve_subblocks_0x11d`](../../src/core/ocelot_page.cpp) combines evidence from the entire page.
+`ocelot_page_sync_apply` calls [`page_solve_subblocks_0x11d`](../../src/core/ocelot_page.cpp) for one-way repair, digest-only patches and residual differences after explicit replacements. The solver combines evidence from the entire page.
 
 The rows form a **scaled Vandermonde system** over the byte field with polynomial `0x11D`. The solver builds one list of bad sub-blocks for the whole page. A byte column can hide a changed sub-block when that particular byte stayed the same.
 
@@ -184,7 +184,7 @@ Each retained row has zeros for the preceding labels. Since the wire powers star
 x_j\prod_{h\lt i}(x_j\oplus x_h).
 ```
 
-The diagonal is nonzero for distinct, nonzero labels. Work from the last retained row to the first, divide by the diagonal and cancel that sub-block's contribution in earlier rows. The kernel `page_cauchy0x11d_apply_64b` applies the row operations. The receiver checks the reconstructed page digest even when the proposed correction is empty.
+The diagonal is nonzero for distinct, nonzero labels. Work from the last retained row to the first, divide by the diagonal and cancel that sub-block's contribution in rows above it. The kernel `page_cauchy0x11d_apply_64b` applies the row operations. The receiver checks the reconstructed page digest even when the proposed correction is empty.
 
 ### Why is the correction unique up to the stated limit?
 

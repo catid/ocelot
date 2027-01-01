@@ -116,7 +116,7 @@ For a **multiset**, five copies minus three must leave two. Two copies XOR to ze
 
 For a **page**, isolate the page number and treat the contents as 64 sub-blocks. A change in at most $`t`$ sub-blocks is uniquely determined by $`2t`$ syndrome rows over GF(256). The receiver can also request explicit replacements for mismatching short tags and use the rows just for the residual changes.
 
-The [page solver](docs/math/07-kv-multiset-and-page-delta-sync.md#what-if-changes-occur-in-different-byte-columns) finds locations in one nonzero byte column and removes their contributions across all columns. It repeats on the residual, then solves the retained rows in reverse order and checks the page digest.
+In `ocelot_page_sync_apply` the [page solver](docs/math/07-kv-multiset-and-page-delta-sync.md#what-if-changes-occur-in-different-byte-columns) finds locations in one nonzero byte column and removes their contributions across all columns. It repeats on the residual, then solves the retained rows in reverse order and checks the page digest.
 
 [Chapter 7](docs/math/07-kv-multiset-and-page-delta-sync.md) explains why a page can be peeled even when it needs a full fetch. An oversized variable value likewise leaves a digest and a length so the caller can fetch it separately.
 
@@ -129,3 +129,5 @@ For a page patch, B sends the sketch and A verifies the request before returning
 The [42 audited Lean statements](proofs/ocelot_bounds/README.md) include a precise stream result. For well-formed lists, acceptance in the model means the answer is exact or a nonzero signed discrepancy has zero verification sum. [Chapter 4](docs/math/04-lean4-theorems-isa-and-references.md) explains the hypotheses.
 
 A consistency check cannot authenticate the sender. Use an authenticated channel and act only on the [published results](docs/USAGE.md). More input, a new session or a full fetch can be legitimate outcomes.
+
+For the full algebraic derivations and defensive disclosures, see the [technical paper](docs/papers/03_algebraic_rateless_set_reconciliation.pdf) ([TDCommons #14270](https://www.tdcommons.org/dpubs_series/14270) · [Zenodo](https://doi.org/10.5281/zenodo.25497765)) and the portfolio addendum ([TDCommons #14576](https://www.tdcommons.org/dpubs_series/14576) · [Zenodo](https://doi.org/10.5281/zenodo.25765389)).

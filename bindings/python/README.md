@@ -88,7 +88,7 @@ Stream and sync accept `num_threads=` and optional reusable `MtScratch`. The nat
 | One-way snapshot | `SyncConfig.authenticated`, `SyncEncoder` and `SyncDecoder`. Feed intact frames in sequence and call `poll()`. |
 | Key-value map | `KvConfig` with `KvMode.MAP`. Pass `values`, `value_offsets` and `value_lengths` for packed variable-length data. Read `KvDecoder.entries()` after verification. |
 | Signed counts | `KvMode.MULTISET` with `KvValueKind.FIXED` and zero value width. Pass `multiplicities` and read `delta_multiplicity`. |
-| Page images | `PageSync.ingest_pages` takes page numbers and consecutive page bytes. `apply` returns actions. The application writes healed pages and fetches unresolved pages. |
+| Page images | `PageSync.ingest_pages` takes page numbers and consecutive page bytes. Pass `replica_pages` to `apply` for mutations. Inspect `PageResult.actions` and `needs_full_fetch`. An `OcelotError` with `Status.NEED_MORE` calls for more sketch cells. |
 
 For sync with `Orientation.MEMBER_INDEX`, use `Storage.NONE` on the sender. On the receiver, choose `Storage.OWNED_INDEX` with a positive `max_keys` or `Storage.SORTED_VIEW` and call `set_sorted_local` with immutable `bytes` containing strictly increasing unique keys. The binding pins that object.
 

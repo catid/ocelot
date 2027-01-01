@@ -354,6 +354,8 @@ These are example frames. Many changed pages may require many more cells. The di
 
 ### Does one heavily rewritten page hold up the others?
 
+For a tagged mutation, A sends the full page when more than 28 tags differ. Otherwise `ocelot_page_sync_apply` installs the indicated replacements in staging and uses the shared locator solver for residual changes. A digest check guards the result.
+
 The outer sketch treats the page number as a key and its digest plus tags or repair rows as a value. Once it isolates a changed page it can peel the **summary** before anyone reconstructs the bytes.
 
 A one-way receiver can therefore report `NEEDS_FULL_FETCH` for a heavily rewritten page while returning verified repairs for other pages. The application still needs to fetch the missing pages and apply all changes to the right snapshot.

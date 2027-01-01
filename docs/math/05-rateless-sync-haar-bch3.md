@@ -16,7 +16,7 @@ The two kinds of information travel together in [ordered frames](../../code_math
 
 ## How can a shuffle be reversible?
 
-Split a key of $`K \in \{8,16,32\}`$ bytes into equal halves. In each of four Feistel rounds, copy the right half to the left and use it to mask the old left half.
+Split a key of $`K \in \{8,16,32\}`$ bytes into equal halves. In each of four Feistel rounds, copy the right half to the left and use it to mask the input left half.
 
 ```math
 \begin{aligned}
@@ -88,7 +88,7 @@ To reduce a product $`L+T^{48}H`$, replace $`T^{48}`$ by $`T^5+T^3+T^2+1`$ (`0x2
 
 For $`a\ne0`$ define $`x_j=a^{2^j-1}`$. The identity $`x_{i+j}=x_i^{2^j}x_j`$ lets the implementation build indices 2, 3, 6, 12, 5, 11, 23, 24 and 47 with nine multiplications. One final square gives $`a^{2^{48}-2}=a^{-1}`$.
 
-`sync_core_solve_bch_head` steps only the odd Berlekamp–Massey discrepancies ($`n=1,3,\ldots,2m-1`$) and handles degrees through four in closed form. For degrees 5–24 it checks $`X^{2^{48}}\equiv X\pmod{f(X)}`$ and splits factors with a 48-basis trace table stored in caller-arena `SyncDecWorkerScratch` union memory (6,912 bytes, zero extra workspace), then verifies all received odd moments geometrically via $`r^2`$.
+`sync_core_solve_bch_head` steps only the odd Berlekamp–Massey discrepancies ($`n=1,3,\ldots,2m-1`$) and handles degrees through four in closed form. For degrees 5–24 it checks $`X^{2^{48}}\equiv X\pmod{f(X)}`$ and splits factors using traces. The `SyncDecWorkerScratch` union holds 48 Frobenius residues $`X^{2^j}\bmod f(X)`$ with 24 six-byte coefficient slots each, for 6,912 bytes. The solver forms traces from those residues as needed and verifies all received odd moments by stepping through powers of $`r^2`$.
 
 [`ocelot_sync_bch.cpp`](../../src/core/ocelot_sync_bch.cpp) · [Field tables](../../src/internal/ocelot_sync_tables.hpp)
 
@@ -173,7 +173,7 @@ The solver tries this quadratic, takes a checked cube root of $`qy`$ and uses th
 
 A larger population may mimic any small one. [The peeling code](../../src/core/ocelot_sync_plane1.cpp) tests the routing prefix and available check bits, tries singles and pairs before triples, and links each tentative recovery to its cells in both trees. Peeling updates both trees and the residual head.
 
-A later split can contradict an earlier deduction. The decoder can undo affected deductions, freeze a suspect cell and retry. It can also replay the stored splits after using the same memory for the payload solver.
+A later split can contradict a stored deduction. The decoder can undo affected deductions, freeze a suspect cell and retry. It can also replay the stored splits after using the same memory for the payload solver.
 
 These are bounded recovery attempts. No cell solve by itself authorizes output.
 

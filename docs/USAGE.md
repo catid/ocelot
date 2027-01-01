@@ -334,7 +334,7 @@ This prints `Add 2, remove 1 (640 bytes)`, where 2 and 1 are key counts. Here ea
 
 B can ingest disjoint cell ranges in any order but needs the anchor to verify. A valid retransmission of a fully received range is harmless.
 
-A range containing both old and new cells returns `OCELOT_OUT_OF_ORDER`. Retry the original whole frames or send only missing ranges.
+A range mixing received and missing cells returns `OCELOT_OUT_OF_ORDER`. Retry the original whole frames or send only missing ranges.
 
 `ocelot_stream_decoder_has_anchor` and `ocelot_stream_decoder_contiguous_prefix_cells` report coverage from zero. The prefix excludes received cells beyond the first gap. Missing continuations may be unnecessary if other cells suffice.
 
@@ -531,11 +531,13 @@ Set `subpage_correct_t` to the number of changed sub-blocks each repair must han
 
 | Mode | Exchange and repair budget |
 | --- | --- |
-| `OCELOT_PAGE_MODE_PATCH_1RTT` (default) | B sends tags. A replies with replacements and rescue rows. Only changes hidden by matching tags need rescue. |
+| `OCELOT_PAGE_MODE_PATCH_1RTT` (default) | B sends 12-bit tags. For a mutation with at most 28 tag mismatches, A sends replacements and `2t` rescue rows for changes hidden by matching tags. Above 28 mismatches it sends the full page. |
 | Patch with `OCELOT_PAGE_FLAG_DIGEST_ONLY` | B omits the tags. A can send just the digest and rescue rows for a mutation. Every changed sub-block in that repair counts. |
 | `OCELOT_PAGE_MODE_ONEWAY_0RTT` | A sends sketches containing repair rows. All changed sub-blocks count, relative to zero for a new page. |
 
 Patch mode accepts 1 or 2, defaulting to 1. One-way mode accepts 1, 2, 4 or 8, defaulting to 4.
+
+The [shared locator solver](math/07-kv-multiset-and-page-delta-sync.md#what-if-changes-occur-in-different-byte-columns) in `ocelot_page_sync_apply` finds changed sub-blocks in a nonzero byte column. It removes each location’s contribution from all columns and repeats on the residual. Back substitution recovers the bytes. A 128-bit page digest checks the result. This handles dense changes within a sub-block, including changes missed by a short tag.
 
 ### Which side calls each function?
 
@@ -683,7 +685,7 @@ Split input into disjoint key ranges. Match sessions and wire settings. Keep sou
 
 | Call | Requirements |
 | --- | --- |
-| `ocelot_stream_encoder_merge_partial` | Match resolved cell limits and commitment tracking. A tracked destination needs a tracked source. |
+| `ocelot_stream_encoder_merge_partial` | Match resolved cell limits and commitment tracking. A destination that retains keys requires a source that retains keys. |
 | `ocelot_sync_encoder_merge_partial` | Both encoders must still be building, with matching capacity tiers. |
 | `ocelot_kv_encoder_merge_partial` | Both encoders must be stateless, with matching cell limits and commitment tracking. |
 
@@ -708,7 +710,7 @@ Use the matching reset function on a handle obtained through either `*_init` or 
 
 - **Stream.** Keep key width and `max_keys` fixed and fit the original cell storage and decoder limits. Retention requires tracked keys.
 - **Sync.** Supply a configuration that fits, then ingest or bind the snapshot again.
-- **KV.** Keep widths, mode, value kind, record and cell capacities and the decoder's difference limit unchanged. `keep_records = 1` requires retained records with no active oversize values.
+- **KV.** With `keep_records = 0`, use any valid configuration that fits the arena. With `keep_records = 1`, retain records with no active oversize values and preserve widths, mode, value kind, record and cell capacities and the decoder's difference limit.
 - **Page.** `keep_pages = 1` permits a new session ID. Preserve page size, mode, correction budget, digest setting, PRF, exporter and capacities.
 
 With oversize map records, reset without retention and supply the original value bytes again. Their stored representation contains a session-dependent digest.

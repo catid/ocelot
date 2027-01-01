@@ -270,7 +270,7 @@ Unused counts are zero. The opcode here differs from the public result enum.
 | 4 · Zero | Target digest of the new zero page | 24 B |
 | 5 · Syndrome | Target digest and `2t` syndrome rows for a digest-only mutation | `24 + 2ts` B |
 
-For a tagged mutation `e` is the population count of the tag-mismatch mask. At 0–28 mismatches the builder sends a sparse entry, otherwise a full one. The final 16 bytes of the frame are a keyed SipHash-2-4-128 integrity tag over the header and entries with the patch domain and entry count.
+For a tagged mutation `e` is the population count of the tag-mismatch mask. The [patch builder](src/core/ocelot_page.cpp) sends a sparse entry for 0–28 mismatches and a full entry above that limit. Only residual changes use the correction budget. The final 16 bytes of the frame are a keyed SipHash-2-4-128 integrity tag over the header and entries with the patch domain and entry count.
 
 For one changed sub-block of a 4 KiB page with `t = 1` the whole patch is `32 + 32 + 3 × 64 + 16 = 272` bytes. A patch with no entries still costs 48 bytes. The planner's `max_patch_bytes = 64 + max_dirty_pages × (32 + Q)` is a conservative allocation bound.
 

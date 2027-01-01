@@ -1,6 +1,6 @@
 # 3. When can the stream decoder stop?
 
-[Chapter index](../../math_details.md) · [Previous · PAIR3](02-gf64-pair3-and-artin-schreier.md) · [Next · Proofs and sources](04-lean4-theorems-isa-and-references.md)
+[Chapter index](../../math_details.md) · [PAIR3](02-gf64-pair3-and-artin-schreier.md) · [Next · Proofs and sources](04-lean4-theorems-isa-and-references.md)
 
 A sends 16 default cells for eight-byte keys. That's `48 + 16 × 21 = 384` bytes. B may peel the whole difference, or several keys may still be tangled in every available row.
 
@@ -81,9 +81,9 @@ Distinct roots make the Vandermonde matrix invertible. Nonzero roots make the di
 
 ### How does the implementation get from a recurrence to keys?
 
-[`ocelot_pinsketch_solve_d32`](../../src/core/ocelot_pinsketch.cpp) calls `ocelot_pinsketch_solve_cap` with a capacity of 32 and no parity constraint. It tries inversion-free Newton identities on $`S_1,S_3,S_5,S_7`$ for up to three roots first. Otherwise, `synth_monic_locator_bm_cap` steps only the odd Berlekamp–Massey discrepancies (up to 32 steps, since $`S_{2k}=S_k^2`$ makes every even discrepancy vanish identically) with scaled updates and normalizes once at the end.
+[`ocelot_pinsketch_solve_d32`](../../src/core/ocelot_pinsketch.cpp) calls `ocelot_pinsketch_solve_cap` with a capacity of 32 and no parity constraint. It first tests inversion-free Newton identities on $`S_1,S_3,S_5,S_7`$ for up to three roots. Solving for a pair or triple can still require inversion. Otherwise, `synth_monic_locator_bm_cap` steps only the odd Berlekamp–Massey discrepancies (up to 32 steps, since $`S_{2k}=S_k^2`$ makes every even discrepancy vanish identically) with scaled updates and normalizes once at the end.
 
-Degrees one through four use closed-form solvers: degree one directly, degree two via the [quadratic solver](02-gf64-pair3-and-artin-schreier.md), degree three via a 6-multiply addition-chain cube root ($`e_3=\mathtt{0x1c71c71c71c71c72}`$) in Cardano's formula, and degree four via a batch-inverted Ferrari cubic resolvent and two quadratics. For degrees 5–32, it checks
+Degrees one through four use closed-form solvers: degree one directly, degree two via the [quadratic solver](02-gf64-pair3-and-artin-schreier.md), degree three via a checked addition-chain cube root ($`e_3=\mathtt{0x1c71c71c71c71c72}`$) in Cardano's formula, and degree four via a batch-inverted Ferrari cubic resolvent and two quadratics. For degrees 5–32, it checks
 
 ```math
 X^{2^{64}}\equiv X\pmod{\Lambda(X)}.
@@ -96,7 +96,7 @@ This confirms that the proposed polynomial splits into distinct field roots. The
 
 Put $`u=S_1`$, $`v=S_3`$, $`w=u^3`$, $`D_3=v\oplus w`$ and $`n_5=S_5\oplus u^2 v`$. With $`u\ne0`$, the singleton shortcut tests $`D_3=0`$ and $`S_5=u^5`$, the pair shortcut tests $`u n_5=D_3^2`$, and the triple shortcut tests $`D_3(S_7\oplus u v^2)=n_5 S_5\oplus(D_3^2\oplus u n_5)u^4`$. When $`u=0`$ and $`v\ne0`$, a zero-sum triple obeys $`v S_7=S_5^2`$.
 
-The helpers `commit_newton_d123` and `commit_roots_small` recompute the odd sums in their own `OCELOT_NOINLINE` stack frames before touching `out_roots`, keeping the 256-byte check buffer off the degree-$`\ge 5`$ frame.
+`commit_newton_d123` derives the roots and passes them to `commit_roots_small`. The latter recomputes every odd sum before touching `out_roots`. Its separate stack frame keeps the 256-byte check buffer off the degree-$`\ge 5`$ frame.
 
 For a larger factor $`f`$, evaluate the trace of $`bX`$ modulo $`f`$. Each root evaluates to a bit, and the GCD with $`f`$ isolates the roots that give zero.
 

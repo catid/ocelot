@@ -12,7 +12,7 @@ Ocelot uses a [19-function kernel table](code_math.md#kernel-table). It batches 
 | One-way sync | Six-byte locators use GF(2⁴⁸) with reduction constant `0x2D`. Weighted byte equations use `0x11B`. |
 | Page repair | Each root in the [shared locator solve](docs/math/07-kv-multiset-and-page-delta-sync.md) determines one multiplier for an entire syndrome row over the `0x11D` field. |
 
-The [baseline NEON implementation](src/kernels/ocelot_kernels_neon_v80.cpp) batches Artin–Schreier solves on Arm CPUs including Grace. It transposes up to 128 words into eight byte planes, looks up low and high nibbles for 16 inputs at a time, and masks out inputs with nonzero trace. Groups of eight and scalar operations handle the remainder.
+The [ARMv8.0-A NEON implementation](src/kernels/ocelot_kernels_neon_v80.cpp) batches Artin–Schreier solves on Arm CPUs including Grace. It transposes up to 128 words into eight byte planes, looks up low and high nibbles for 16 inputs at a time, and masks out inputs with nonzero trace. Groups of eight and scalar operations handle the remainder. The [stream peeling loop](src/core/ocelot_peel_decoder.cpp) takes up to 24 candidate cells per batch. The 128-word figure describes kernel capacity. Select `OCELOT_ISA_NEON_V80` explicitly to measure this baseline on Grace when automatic dispatch can select PMULL.
 
 ## Worked trace: four lanes colliding on shared cells
 
@@ -275,11 +275,11 @@ Both automatic and explicit SSSE3 sync dispatch can select it. That's why `ocelo
 
 The Arm64 dispatcher checks hardware capabilities using `getauxval` on Linux and Android, `sysctlbyname` on Apple systems and processor feature queries on Windows. `OCELOT_ISA_NEON_V80` uses baseline NEON. The crypto path needs both AES and PMULL.
 
-With FEAT_SHA3, a [specialized implementation](src/kernels/ocelot_kernels_neon_sha3_impl.hpp) can use `EOR3` for three-way XOR. It shares the `OCELOT_ISA_NEON_PMULL` public enum. On Linux AArch64, `-DOCELOT_SVE2=ON` (off by default) adds an isolated scalable SVE2 leaf for CPUs with [ASIMD, SHA3, AES, PMULL, SVE, SVE2, SVE-AES, SVE-PMULL and SVE-BITPERM](src/ocelot_sve2.hpp).
+With FEAT_SHA3, a [specialized implementation](src/kernels/ocelot_kernels_neon_sha3_impl.hpp) can use `EOR3` for three-way XOR. It shares the `OCELOT_ISA_NEON_PMULL` public enum. On Linux AArch64, `-DOCELOT_SVE2=ON` (off by default) adds an isolated scalable SVE2 leaf for CPUs with [ASIMD, SHA3, AES, PMULL, SVE, SVE2, SVE-AES, SVE-PMULL and SVE-BITPERM](src/ocelot_sve2.hpp). These kernels share the PMULL selector and accelerate selected field products, PinSketch batches, sync locator operations and binary elimination.
 
 On WebAssembly the runtime must accept the entire module before you can select `OCELOT_ISA_WASM_SIMD128` or `OCELOT_ISA_SCALAR`. Use `-DOCELOT_ENABLE_WASM_SIMD128=OFF` for a CMake build targeting a runtime without SIMD128.
 
-Selecting scalar at run time cannot help a module that fails validation. Relaxed SIMD is opt-in (`WASM_RELAXED_SIMD=ON` in `scripts/build_wasm.sh`, probed via `loadOcelotWasmAuto`).
+Selecting scalar at run time cannot help a module that fails validation. WebAssembly Relaxed SIMD is opt-in (`OCELOT_WASM_RELAXED_SIMD=OFF` by default, `WASM_RELAXED_SIMD=ON` in `scripts/build_wasm.sh`, probed via `loadOcelotWasmAuto`).
 
 </details>
 

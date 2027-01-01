@@ -3,16 +3,16 @@
 ## 1. Documentation, Benchmarks & Math Update Policy
 
 ### When to Update Docs
-Update `README.md`, `BENCHMARKS.md`, `docs/charts/*.png`, `math.md`, `math_details.md`, `code_math.md`, and `docs/math/*.md` **together** before landing any milestone or performance/algorithm wave on `main`:
-- **Benchmark refreshes:** Re-run idle pinned-core `9980X` benchmarks (`results/*.jsonl`, `results/*.csv`), regenerate charts via `python3 -B -W error::UserWarning bench/scripts/plot_ocelot_benchmarks.py --input results/ocelot_shootout_9980x.jsonl --out-dir docs/charts && python3 -B -W error::UserWarning bench/scripts/plot_sync_benchmarks.py results/ocelot_sync_9980x.jsonl --out-png docs/charts/ocelot_sync_rateless.png`, **visually inspect** updated PNGs for label overlap or clipping, and update `README.md` + `BENCHMARKS.md` strictly from verified JSONL/CSVs.
+Update `README.md`, `BENCHMARKS.md`, `docs/charts/*.png`, `math.md`, `math_details.md`, `code_math.md`, and `docs/math/*.md` **together** before a release or a performance or algorithm change on `main`:
+- **Benchmark refreshes:** Re-run the set measurements on an idle, pinned 9980X core and page measurements on the 9980X and Grace. Follow the [reproduction guide](bench/README.md#how-do-i-check-the-results-and-redraw-the-charts) for the validators and all seven figures. Inspect every PNG for label overlap or clipping. Update `README.md` and `BENCHMARKS.md` from the verified JSONL and CSV files.
 - **Algorithm / proof changes:** Update `math.md` (short ~5-minute overview, keep `< 18 KiB`), `math_details.md` (chapter index), `code_math.md` (wire format & kernel table), and the relevant split chapter under `docs/math/` (keep each chapter `< 22 KiB`). Keep Lean theorem counts synchronized with `proofs/ocelot_bounds/README.md`.
-- **README tone:** Keep `README.md` crisp and product-facing. Never leak internal workflow jargon (`"Wave 2"`, `"Cycle 1"`, `"Phase 3"`, internal ticket IDs) into `README.md`.
+- **README tone:** Keep `README.md` crisp and product-facing. Never leak internal project labels or ticket IDs into `README.md`.
 
 ### README Editorial Standard (Chris's Policy)
 - **95% of visitors only read `README.md`:** Keep it welcoming, fun, educational, and immediately clear to an engineer discovering the project for the first time, showcasing the full breadth of what the library does and *why* the core idea works.
 - **Short paragraphs & clean tables:** Use 2–3 sentence paragraphs, generous whitespace, compact scannable tables, and a working Quick Start — never walls of text, number-blasts, or nested parentheticals (move exhaustive benchmarks and API knobs to `BENCHMARKS.md` / `docs/USAGE.md` / `math.md`).
 - **Zero math-decorator `$` tokens in `README.md` and `docs/USAGE.md`:** Never use LaTeX math delimiters or `math` code blocks in `README.md` or `docs/USAGE.md`; use plain Unicode and inline code (`k`, `K`, `→`, `GF(2⁶⁴)`, `2⁻¹²⁶`, `A △ B`, `O(N·d)`) so GitHub Mobile, editors, package registries, and terminals render cleanly (reserve MathJax for `math.md`, `docs/math/*.md`, and `BENCHMARKS.md`).
-- **Zero internal workflow jargon:** Never leak internal wave/phase/cycle labels, ticket IDs, or invariant tags (`Wave 4`, `Phase 3`, `Cycle 1`, `INV-*`) into `README.md` or `docs/USAGE.md`.
+- **Zero internal workflow jargon:** Never leak internal project labels, ticket IDs or invariant tags into `README.md` or `docs/USAGE.md`.
 
 ### Mandatory GitHub GFM + MathJax v3 Formatting Rules
 GitHub runs `cmark-gfm` **before** MathJax. Follow these rules on **every** `.md` file in this repo:
@@ -45,5 +45,5 @@ Require `exit == 0` with `local_errs=0, gfm_errs=0, mathjax_tex_errs=0`.
 1. Run `python3 -B scripts/verify_perf_gates.py --check-source .` to check the protected spec above, banned symbols, dead kernel-table slots and production callers for documented algorithms and fast paths.
 2. Before pushing, require exit code 0 from `python3 -B scripts/verify_perf_gates.py --results-jsonl results/ocelot_shootout_9980x.jsonl` on the idle, pinned-core 9980X shootout and from `verify_github_math.py` (`local_errs=0, gfm_errs=0, mathjax_tex_errs=0`). After pushing, verify the live GitHub HTML at that SHA for zero `<pre lang="math">` blocks and zero unrendered math tokens.
 3. **No Zero-Payload Pivots or Extreme-Scale Bleed:** Never replace a working engine or freeze a wire format from `0`-payload symbolic simulations; win a real-payload shootout at core operating points first.
-4. **Separation of Powers & Self-Activating Pillar 0 Review:** Engine authors may run — never loosen floors or delete grid rows in — `bench/*` or `scripts/verify_perf_gates.py`. Every review (`Astra` / `Carbon` / `#613`) must enforce Pillar 0 first; any unapproved spec drift or red cell is an automatic `P0 HOLD`.
-5. **Hard Stop-and-Ask on Tradeoffs:** Secondary goals must never regress primary `1T`/`MT` throughput or wire efficiency below pinned floors. If unavoidable, STOP unpushed and ask the user with the exact before/after table.
+4. **Separation of Powers & Self-Activating Pillar 0 Review:** Engine authors may run — never loosen floors or delete grid rows in — `bench/*` or `scripts/verify_perf_gates.py`. Every review must check the specification and primary floors first. Any unapproved drift or failing measurement blocks release.
+5. **Hard Stop-and-Ask on Tradeoffs:** Secondary goals must never regress primary `1T`/`MT` throughput or wire efficiency below pinned floors. If unavoidable, STOP unpushed and ask the user with a table quantifying the proposed tradeoff.

@@ -12,7 +12,7 @@ The [five-minute overview](math.md) follows a difference from cancellation to ve
 | [4 · Lean and references](docs/math/04-lean4-theorems-isa-and-references.md) | What does a successful check prove? | The hypotheses of 42 audited statements, implementation tests and source papers |
 | [5 · One-way locators](docs/math/05-rateless-sync-haar-bch3.md) | Why send only part of one child in a split? | Reversible shuffling, global odd powers, two Haar trees, BCH triples and rollback |
 | [6 · Payload and direction](docs/math/06-grouped-payload-and-orientation.md) | Which bytes complete each key, and who has it? | Grouped row elimination, byte-field completion, mod-4 counts and workspace sizing |
-| [7 · Maps, multisets and pages](docs/math/07-kv-multiset-and-page-delta-sync.md) | What survives when the key stays the same? | Value weights, prime-field counts and recovery of changed sub-blocks |
+| [7 · Maps, multisets and pages](docs/math/07-kv-multiset-and-page-delta-sync.md) | What survives when the key stays the same? | Value weights, prime-field counts and shared locators for dense page repair |
 
 ## How do the symbols map to the API?
 

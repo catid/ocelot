@@ -1,6 +1,6 @@
 # 2. How does PAIR3 recover two keys?
 
-[Chapter index](../../math_details.md) · [Previous · Skips](01-skip-samplers-and-radix-slab.md) · [Next · Peeling and verification](03-pinsketch-peeling-and-vtc.md)
+[Chapter index](../../math_details.md) · [Skips](01-skip-samplers-and-radix-slab.md) · [Next · Peeling and verification](03-pinsketch-peeling-and-vtc.md)
 
 A cell has a count of zero, key XOR `01` and cube XOR `07`. In the [worked example](../../codec_details.md) the two keys were `02` and `03`. Why couldn't they have been `04` and `05`?
 
