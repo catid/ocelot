@@ -12,7 +12,7 @@
 
 - **Smaller on the wire and orders of magnitude faster:** Reconciles 1,000 differences across 1,000,000 keys in **9,856 B** one-way (`0` feedback packets, `12.92 ms` `8T` / `46.46 ms` `1T` sender + decode) or **13,300–13,920 B** streaming (`2.40 ms` `8T`), beating `RIBLT-Go`, `Minisketch` doubling, and `Negentropy` on bandwidth and CPU time.
 - **Free to use and patent-clean:** Permissive [BSD-3-Clause](LICENSE) license with an irrevocable royalty-free [patent grant and non-assertion pledge](PATENTS.md) backed by public defensive disclosures — zero royalties and zero GPL copyleft.
-- **Zero dependencies and zero hot-path allocations:** Integer-only finite-field core built with `-fno-exceptions -fno-rtti` inside caller-owned workspaces (the eight-worker one-way sync decoder and scratch stay under **16 MiB** through 100,000 differences), plus freestanding zero-import WebAssembly modules.
+- **Zero dependencies and compact footprint:** Integer-only finite-field core built with `-fno-exceptions -fno-rtti` (the eight-worker one-way sync decoder and scratch stay under **16 MiB** through 100,000 differences), plus freestanding zero-import WebAssembly modules.
 - **Portable bit-exact SIMD and ready-to-use bindings:** Runtime-dispatched AVX-512 (+GFNI/VAES), AVX2 (+GFNI), SSSE3, ARMv8.0-A NEON (+PMULL/AES/SHA3 and opt-in ARMv9 SVE2), and WebAssembly SIMD128 (+ opt-in Relaxed SIMD) emit identical wire bytes across C99 (**80 exports**), C++20, and [Rust, Go, Python, Swift and WebAssembly](bindings/README.md).
 - **Four algebraic engines and 42 Lean 4 proofs:** Covers one-way snapshots and live mutable sets, inline key-value maps, signed multisets, and 4–16 KiB database sub-page repair, backed by [42 machine-checked Lean 4 theorems](proofs/ocelot_bounds/README.md) (`0` `sorry`).
 
@@ -118,6 +118,8 @@ Compile and run against the static library (`Add 2 and 5, remove 3 (90 bytes)`):
 c++ -std=c++20 -Iinclude diff.cpp build/libocelot_static.a -pthread -o diff
 ./diff
 ```
+
+To keep heap allocations out of the hot path, initialize handles in reusable 64-byte-aligned workspaces with `*_init` and `*_reset` ([sizing and reuse](docs/USAGE.md#how-much-memory-do-i-need)).
 
 ## Integration
 
