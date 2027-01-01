@@ -290,7 +290,9 @@ func fillPageConfigC(cs *C.ocelot_go_page_cscratch_t, cfg PageConfig) error {
 	cs.cfg.max_cells = C.uint32_t(cfg.MaxCells)
 	C.memcpy(unsafe.Pointer(&cs.cfg.session_id[0]), unsafe.Pointer(&cfg.SessionID[0]), 16)
 	if cfg.Exporter != nil {
-		C.memcpy(unsafe.Pointer(&cs.exporter[0]), unsafe.Pointer(&cfg.Exporter[0]), 32)
+		for i, b := range cfg.Exporter {
+			cs.exporter[i] = C.uint8_t(b)
+		}
 		cs.cfg.exporter_32 = &cs.exporter[0]
 	}
 	return nil

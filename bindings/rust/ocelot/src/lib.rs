@@ -1381,7 +1381,7 @@ impl<'s> StreamEncoder<'s> {
     /// Ingests a contiguous slice of fixed-width keys (`0` allocations; uses bound [`ThreadPool`] when MT).
     pub fn ingest_batch(&mut self, keys: &[u8]) -> Result<()> {
         let kb = self.config.key_bytes_usize();
-        if !keys.len().is_multiple_of(kb) {
+        if keys.len().checked_rem(kb) != Some(0) {
             return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
         }
         let count = keys.len() / kb;
@@ -1624,7 +1624,7 @@ impl<'s> StreamDecoder<'s> {
     /// Ingests local contiguous fixed-width keys (`0` allocations; parallelized across 32 shards when MT).
     pub fn ingest_local_batch(&mut self, keys: &[u8]) -> Result<()> {
         let kb = self.config.key_bytes_usize();
-        if !keys.len().is_multiple_of(kb) {
+        if keys.len().checked_rem(kb) != Some(0) {
             return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
         }
         let count = keys.len() / kb;
@@ -1699,7 +1699,7 @@ impl<'s> StreamDecoder<'s> {
     /// Copies verified sorted differences into caller buffers (`0` allocations) and returns [`DiffCounts`].
     pub fn extract_diff_into(&self, remote: &mut [u8], local: &mut [u8]) -> Result<DiffCounts> {
         let kb = self.config.key_bytes_usize();
-        if !remote.len().is_multiple_of(kb) || !local.len().is_multiple_of(kb) {
+        if remote.len().checked_rem(kb) != Some(0) || local.len().checked_rem(kb) != Some(0) {
             return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
         }
         let rem_cap = remote.len() / kb;
@@ -2198,7 +2198,7 @@ impl<'s> SyncEncoder<'s> {
     /// Ingests a contiguous slice of fixed-width keys (`0` allocations).
     pub fn ingest_batch(&mut self, keys: &[u8]) -> Result<()> {
         let kb = self.config.key_bytes_usize();
-        if !keys.len().is_multiple_of(kb) {
+        if keys.len().checked_rem(kb) != Some(0) {
             return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
         }
         let count = keys.len() / kb;
@@ -2404,7 +2404,7 @@ impl<'a> SyncDecoder<'a> {
     /// Ingests local contiguous fixed-width keys (`Storage::None` or `Storage::OwnedIndex`; `0` allocations).
     pub fn ingest_local_batch(&mut self, keys: &[u8]) -> Result<()> {
         let kb = self.config.key_bytes_usize();
-        if !keys.len().is_multiple_of(kb) {
+        if keys.len().checked_rem(kb) != Some(0) {
             return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
         }
         let count = keys.len() / kb;
@@ -2424,7 +2424,7 @@ impl<'a> SyncDecoder<'a> {
     /// Rust's borrow checker guarantees `sorted_keys` remains alive and immutable for `'a`.
     pub fn set_sorted_local(&mut self, sorted_keys: &'a [u8]) -> Result<()> {
         let kb = self.config.key_bytes_usize();
-        if !sorted_keys.len().is_multiple_of(kb) {
+        if sorted_keys.len().checked_rem(kb) != Some(0) {
             return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
         }
         let count = sorted_keys.len() / kb;
@@ -2482,7 +2482,7 @@ impl<'a> SyncDecoder<'a> {
     /// Copies verified sorted differences into caller buffers (`0` allocations) and returns [`DiffCounts`].
     pub fn extract_diff_into(&self, remote: &mut [u8], local: &mut [u8]) -> Result<DiffCounts> {
         let kb = self.config.key_bytes_usize();
-        if !remote.len().is_multiple_of(kb) || !local.len().is_multiple_of(kb) {
+        if remote.len().checked_rem(kb) != Some(0) || local.len().checked_rem(kb) != Some(0) {
             return Err(Error::from_raw(sys::OCELOT_INVALID_SIZE));
         }
         let rem_cap = remote.len() / kb;

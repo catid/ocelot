@@ -307,11 +307,15 @@ func fillKvConfigC(cs *C.ocelot_go_kv_cscratch_t, cfg KvConfig) error {
 	cs.cfg.max_diff = C.uint32_t(cfg.MaxDiff)
 	C.memcpy(unsafe.Pointer(&cs.cfg.session_id[0]), unsafe.Pointer(&cfg.SessionID[0]), 16)
 	if cfg.Exporter != nil {
-		C.memcpy(unsafe.Pointer(&cs.exporter[0]), unsafe.Pointer(&cfg.Exporter[0]), 32)
+		for i, b := range cfg.Exporter {
+			cs.exporter[i] = C.uint8_t(b)
+		}
 		cs.cfg.exporter_32 = &cs.exporter[0]
 	}
 	if cfg.RemoteCommitment != nil {
-		C.memcpy(unsafe.Pointer(&cs.commitment[0]), unsafe.Pointer(&cfg.RemoteCommitment[0]), 32)
+		for i, b := range cfg.RemoteCommitment {
+			cs.commitment[i] = C.uint8_t(b)
+		}
 		cs.cfg.remote_commitment_32 = &cs.commitment[0]
 	}
 	return nil

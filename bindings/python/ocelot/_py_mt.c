@@ -3999,7 +3999,7 @@ static PyObject *NativeScratch_close(NativeScratchObject *self, PyObject *Py_UNU
                     same_os_err = 1;
                 } else {
                     (void)py_mt_os_timedwait_ms(s, 50u);
-                    /* Carbon O2-08: drain any active_ops started while timedwait released s->mu */
+                    /* drain any active_ops started while timedwait released s->mu */
                     while (p->owner_tid != me && p->active_ops > 0u) {
                         if (p->owner_os_tid != 0ULL && p->owner_os_tid == cur_os_tid) {
                             same_os_err = 1;

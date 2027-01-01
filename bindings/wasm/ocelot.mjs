@@ -411,7 +411,7 @@ export async function loadOcelotWasm(source, options = {}) {
     return val >>> 0;
   }
 
-  // Clone config Uint8Array fields if backed by WASM memory before any arena malloc (`Carbon O2-02`)
+  // Clone config Uint8Array fields if backed by WASM memory before any arena malloc
   function sanitizeConfigBytes(cfg) {
     if (!cfg || typeof cfg !== 'object') {
       throw new TypeError('Config must be an object');
@@ -429,7 +429,7 @@ export async function loadOcelotWasm(source, options = {}) {
     return next;
   }
 
-  // Capture TypedArray location BEFORE any WASM allocation that may grow linear memory (`Carbon O2-02`)
+  // Capture TypedArray location BEFORE any WASM allocation that may grow linear memory
   function captureBytesRef(u8) {
     const inWasm = (u8.buffer === memoryRef.buffer);
     return {
@@ -1315,7 +1315,7 @@ export async function loadOcelotWasm(source, options = {}) {
         ensureAlive();
         const cnt = validateKeyBatch(keys, keyCount, kb);
         if (cnt === 0) {
-          // Astra O2-08: forward empty batch to C++ so post-emit OCELOT_BAD_STATE is enforced!
+          // forward empty batch to C++ so post-emit OCELOT_BAD_STATE is enforced!
           checkStatus(
             exp.ocelot_sync_encoder_ingest_batch(handle, 0, 0),
             'ocelot_sync_encoder_ingest_batch'
@@ -1460,7 +1460,7 @@ export async function loadOcelotWasm(source, options = {}) {
         ensureAlive();
         const cnt = validateKeyBatch(keys, keyCount, kb);
         if (cnt === 0) {
-          // Astra O2-08: forward empty batch to C++ so SORTED_VIEW / post-frame BAD_STATE is enforced!
+          // forward empty batch to C++ so SORTED_VIEW / post-frame BAD_STATE is enforced!
           checkStatus(
             exp.ocelot_sync_decoder_ingest_local_batch(handle, 0, 0),
             'ocelot_sync_decoder_ingest_local_batch'

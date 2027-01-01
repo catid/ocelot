@@ -452,7 +452,7 @@ async function main() {
     passedSuites++;
   }
 
-  // 5. Stream PAIR3 ALIGNED32 + HARMONIC AES128-MMO 4B keys + legacy flag 0x0001 rejection
+  // 5. Stream PAIR3 ALIGNED32 + HARMONIC AES128-MMO 4B keys + obsolete flag 0x0001 rejection
   {
     const ds = generateReconcileDataset(4, 2000, 60, 40, 505);
     const cfg = {
@@ -479,7 +479,7 @@ async function main() {
       (err) => err && err.status === OcelotStatus.UNSUPPORTED_FLAGS,
       'Legacy retired stream flag bit 0x0001 must be rejected with UNSUPPORTED_FLAGS'
     );
-    console.log(`  [PASS 05] Stream PAIR3 ALIGNED32 HARMONIC 4B + legacy flag rejection (N=2060, d=100, frames=${rSimd.frames.length})`);
+    console.log(`  [PASS 05] Stream PAIR3 ALIGNED32 HARMONIC 4B + obsolete flag rejection (N=2060, d=100, frames=${rSimd.frames.length})`);
     passedSuites++;
   }
 
@@ -1237,7 +1237,7 @@ async function main() {
     console.log('  [PASS H3] test_wasm_oce02_oce03_sorted_local_and_failed_create');
   }
 
-  // H4: Carbon O2-02 zero-copy WASM views across forced memory.grow()
+  // H4: zero-copy WASM views across forced memory.grow()
   {
     const fresh = await loadOcelotWasm(simdAbi.compiled);
     const sidBuf = fresh.allocBuffer(16, 64);
@@ -1295,7 +1295,7 @@ async function main() {
     console.log('  [PASS H4] test_wasm_o2_02_wasm_views_across_memory_grow');
   }
 
-  // H5: Carbon O2-03 post-mod.destroy() Use-After-Free prevention on module, child handles & buffers
+  // H5: post-mod.destroy() Use-After-Free prevention on module, child handles & buffers
   {
     const tempMod = await loadOcelotWasm(scalarAbi.compiled);
     const enc = tempMod.createStreamEncoder({ keyBytes: 8, maxCells: 64, maxDiff: 16, sessionId, exporter32 });
@@ -1313,7 +1313,7 @@ async function main() {
     console.log('  [PASS H5] test_wasm_o2_03_post_destroy_module_and_children');
   }
 
-  // H6: Astra O2-08 empty Sync batch forwards to C++ and enforces OCELOT_BAD_STATE
+  // H6: empty Sync batch forwards to C++ and enforces OCELOT_BAD_STATE
   {
     const syEnc = simd.createSyncEncoder({ keyBytes: 8, storage: OcelotStorage.NONE, maxDiff: 64, sessionId, exporter32 });
     syEnc.ingestBatch(makeFixedBytes(16, 0x123), 2);
@@ -1341,7 +1341,7 @@ async function main() {
     console.log('  [PASS H6] test_wasm_o2_08_empty_sync_batch_bad_state');
   }
 
-  // H7: Astra O2-10 strict config integer & range validation (zero `& 0xff` / `& 0xffff` / `>>> 0` wraparound)
+  // H7: strict config integer & range validation (zero `& 0xff` / `& 0xffff` / `>>> 0` wraparound)
   {
     const baseSync = { keyBytes: 8, storage: OcelotStorage.NONE, maxDiff: 64, sessionId, exporter32 };
     for (const badIsa of [256, 257, 265, -1, 999]) {
