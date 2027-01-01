@@ -421,15 +421,21 @@ static inline void page_unpack_tags12(const uint8_t tags96[96], uint16_t out_tag
     }
 }
 
-/*
- * Exact deterministic GF(256) (0x11D, alpha=0x02) sub-page Berlekamp-Massey + Chien + Vandermonde
- * + SIMD `kt->page_cauchy0x11d_apply_64b` solver across `sub_bytes` (64, 128, or 256 B) sub-blocks!
- *
- * `scratch_sub` must hold at least `(max_t + 2) * sub_bytes` bytes (allocated in workspace, 0 stack bloat!).
- */
+/* Each residual row is a whole number of 64-byte blocks. Search all rows,
+ * since the first moment can cancel even when a lane is dirty. */
+static inline size_t page_first_nonzero(const uint8_t* rows, size_t bytes) noexcept {
+    for (size_t i = 0u; i < bytes; i += 8u) {
+        const uint64_t w = core_load_le64(rows + i);
+        if (w != 0ULL) return i + (sync_ctz64(w) >> 3u);
+    }
+    return bytes;
+}
+
+/* Strip shared sub-block locations from the 2t moments in scratch_page0.
+ * Frozen rows form a triangular system in discovery order. */
 static OCELOT_NOINLINE bool page_solve_subblocks_0x11d(
     const OcelotKernelTable* kt,
-    const uint8_t* delta_synd,
+    uint8_t* rows,
     uint32_t synd_rows,
     uint32_t sub_bytes,
     uint8_t* scratch_sub,
@@ -440,18 +446,24 @@ static OCELOT_NOINLINE bool page_solve_subblocks_0x11d(
     const uint32_t max_t = synd_rows >> 1u;
     if (max_t == 0u || max_t > 8u || (synd_rows & 1u) != 0u) return false;
 
-    const size_t total_synd_bytes = static_cast<size_t>(synd_rows) * sub_bytes;
-    if (page_mem_is_zero(delta_synd, total_synd_bytes)) return true;
-
     uint64_t union_mask = 0ULL;
-    for (uint32_t b = 0u; b < sub_bytes; ++b) {
+    uint32_t locs[8];
+    uint32_t count = 0u;
+    for (;;) {
+        const uint32_t remaining = synd_rows - count;
+        const size_t bytes = static_cast<size_t>(remaining) * sub_bytes;
+        const uint8_t* active = rows + static_cast<size_t>(count) * sub_bytes;
+        const size_t pos = page_first_nonzero(active, bytes);
+        if (pos == bytes) break;
+        if (count == max_t) return false;
+
+        /* One nonzero lane exposes a nonempty subset of the remaining
+         * support. After d roots, 2t-d moments still suffice for t-d errors. */
+        const size_t b = pos % sub_bytes;
         uint8_t S[16];
-        bool col_nz = false;
-        for (uint32_t r = 0u; r < synd_rows; ++r) {
-            S[r] = delta_synd[static_cast<size_t>(r) * sub_bytes + b];
-            if (S[r] != 0u) col_nz = true;
+        for (uint32_t r = 0u; r < remaining; ++r) {
+            S[r] = active[static_cast<size_t>(r) * sub_bytes + b];
         }
-        if (!col_nz) continue;
 
         uint8_t C[17] = {};
         uint8_t B[17] = {};
@@ -461,7 +473,7 @@ static OCELOT_NOINLINE bool page_solve_subblocks_0x11d(
         uint32_t m = 1u;
         uint8_t b_prev = 1u;
 
-        for (uint32_t n = 0u; n < synd_rows; ++n) {
+        for (uint32_t n = 0u; n < remaining; ++n) {
             uint8_t d = S[n];
             for (uint32_t i = 1u; i <= L; ++i) {
                 d ^= page_gf256_mul(C[i], S[n - i]);
@@ -485,103 +497,67 @@ static OCELOT_NOINLINE bool page_solve_subblocks_0x11d(
                 }
             }
         }
-        if (L == 0u || L > max_t) return false;
+        if (L == 0u || L > max_t - count) return false;
 
-        /* Chien search over valid sub-block positions j in [0, 63]: z = alpha^{-j} = alpha^{(255 - j) % 255} */
-        uint32_t roots_found = 0u;
+        /* Find the distinct roots among alpha^(-j), 0 <= j < 64. */
         uint64_t col_mask = 0ULL;
-        for (uint32_t j = 0u; j < 64u; ++j) {
-            const uint32_t z_exp = (j == 0u) ? 0u : (255u - j);
-            uint8_t acc = 1u;
-            uint32_t p_exp = 0u;
-            for (uint32_t i = 1u; i <= L; ++i) {
-                p_exp += z_exp;
-                if (p_exp >= 255u) p_exp -= 255u;
-                if (C[i] != 0u) {
-                    acc ^= page_gf256_mul(C[i], kPageGf256.exp_tbl[p_exp]);
+        if (L == 1u) {
+            const uint32_t j = kPageGf256.log_tbl[C[1]];
+            if (C[1] == 0u || j >= 64u) return false;
+            col_mask = 1ULL << j;
+        } else {
+            uint32_t found = 0u;
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                uint8_t acc = C[L];
+                for (uint32_t i = L; i > 0u; --i) {
+                    acc = C[i - 1u] ^ page_gf256_mul(acc, kPageGf256.exp_tbl[255u - j]);
+                }
+                if (acc == 0u) {
+                    col_mask |= 1ULL << j;
+                    if (++found == L) break;
                 }
             }
-            if (acc == 0u) {
-                col_mask |= (1ULL << j);
-                ++roots_found;
-            }
+            if (found != L) return false;
         }
-        if (roots_found != L) return false;
+        if ((union_mask & col_mask) != 0ULL) return false;
         union_mask |= col_mask;
-        if (page_popcount64(union_mask) > max_t) return false;
-    }
-
-    const uint32_t u = page_popcount64(union_mask);
-    if (u == 0u || u > max_t) return false;
-
-    uint32_t locs[8];
-    uint64_t tmp_m = union_mask;
-    for (uint32_t k = 0u; k < u; ++k) {
-        const uint32_t j = sync_ctz64(tmp_m);
-        locs[k] = j;
-        tmp_m &= (tmp_m - 1ULL);
-    }
-
-    /* Invert u x u generalized Vandermonde matrix M_{r, k} = alpha^{(r + 1) * locs[k]} over GF(256) 0x11D */
-    uint8_t aug[8][16] = {};
-    for (uint32_t r = 0u; r < u; ++r) {
-        for (uint32_t k = 0u; k < u; ++k) {
-            aug[r][k] = page_gf256_alpha_pow((r + 1u) * locs[k]);
-        }
-        aug[r][u + r] = 1u;
-    }
-    for (uint32_t col = 0u; col < u; ++col) {
-        uint32_t piv = col;
-        while (piv < u && aug[piv][col] == 0u) ++piv;
-        if (piv >= u) return false;
-        if (piv != col) {
-            for (uint32_t c = 0u; c < 2u * u; ++c) {
-                const uint8_t sw = aug[col][c];
-                aug[col][c] = aug[piv][c];
-                aug[piv][c] = sw;
+        while (col_mask != 0ULL) {
+            const uint32_t j = sync_ctz64(col_mask);
+            const uint8_t x = page_gf256_alpha_pow(j);
+            /* Descend to preserve the preceding row until its last use. */
+            for (uint32_t r = synd_rows - 1u; r > count; --r) {
+                uint8_t* dst = rows + static_cast<size_t>(r) * sub_bytes;
+                const uint8_t* src = dst - sub_bytes;
+                kt->page_cauchy0x11d_apply_64b(dst, &src, &x, 1u, sub_bytes);
             }
-        }
-        const uint8_t inv_p = page_gf256_inv(aug[col][col]);
-        for (uint32_t c = 0u; c < 2u * u; ++c) {
-            aug[col][c] = page_gf256_mul(aug[col][c], inv_p);
-        }
-        for (uint32_t r = 0u; r < u; ++r) {
-            if (r == col || aug[r][col] == 0u) continue;
-            const uint8_t f = aug[r][col];
-            for (uint32_t c = 0u; c < 2u * u; ++c) {
-                aug[r][c] ^= page_gf256_mul(f, aug[col][c]);
-            }
+            locs[count++] = j;
+            col_mask &= col_mask - 1ULL;
         }
     }
 
-    const uint8_t* synd_ptrs[8];
-    for (uint32_t r = 0u; r < u; ++r) {
-        synd_ptrs[r] = delta_synd + static_cast<size_t>(r) * sub_bytes;
-    }
-
-    for (uint32_t k = 0u; k < u; ++k) {
-        uint8_t* const d_dst = scratch_sub + static_cast<size_t>(k) * sub_bytes;
-        memset(d_dst, 0, sub_bytes);
-        uint8_t inv_row[8];
-        for (uint32_t r = 0u; r < u; ++r) inv_row[r] = aug[k][u + r];
-        kt->page_cauchy0x11d_apply_64b(d_dst, synd_ptrs, inv_row, u, sub_bytes);
-        out_delta_ptrs[k] = d_dst;
-    }
-
-    /* Verify remaining parity rows r = u .. synd_rows - 1 via SIMD `page_cauchy0x11d_apply_64b` */
-    uint8_t* const chk_buf = scratch_sub + static_cast<size_t>(u) * sub_bytes;
-    const uint8_t* c_delta_ptrs[8];
-    for (uint32_t k = 0u; k < u; ++k) c_delta_ptrs[k] = out_delta_ptrs[k];
-    for (uint32_t r = u; r < synd_rows; ++r) {
-        memset(chk_buf, 0, sub_bytes);
-        uint8_t fwd_row[8];
-        for (uint32_t k = 0u; k < u; ++k) {
-            fwd_row[k] = page_gf256_alpha_pow((r + 1u) * locs[k]);
+    /* The wire starts at power one. In frozen row i the coefficient
+     * of delta[j] is x[j] times the product of x[j] ^ x[h] for h < i. */
+    while (count != 0u) {
+        const uint32_t j = --count;
+        const uint8_t x = page_gf256_alpha_pow(locs[j]);
+        uint8_t coeff[8];
+        uint8_t diag = x;
+        for (uint32_t i = 0u; i < j; ++i) {
+            coeff[i] = diag;
+            diag = page_gf256_mul(diag, x ^ page_gf256_alpha_pow(locs[i]));
         }
-        kt->page_cauchy0x11d_apply_64b(chk_buf, c_delta_ptrs, fwd_row, u, sub_bytes);
-        if (memcmp(chk_buf, delta_synd + static_cast<size_t>(r) * sub_bytes, sub_bytes) != 0) {
-            return false;
+        const uint8_t inv = page_gf256_inv(diag);
+        const uint8_t* row = rows + static_cast<size_t>(j) * sub_bytes;
+        uint8_t* delta = scratch_sub + static_cast<size_t>(j) * sub_bytes;
+        memset(delta, 0, sub_bytes);
+        kt->page_cauchy0x11d_apply_64b(delta, &row, &inv, 1u, sub_bytes);
+        const uint8_t* src = delta;
+        for (uint32_t i = 0u; i < j; ++i) {
+            kt->page_cauchy0x11d_apply_64b(
+                rows + static_cast<size_t>(i) * sub_bytes, &src, &coeff[i], 1u, sub_bytes);
         }
+        /* Callers walk the dirty mask in ascending sub-block order. */
+        out_delta_ptrs[page_popcount64(union_mask & ((1ULL << locs[j]) - 1ULL))] = delta;
     }
 
     out_dirty_mask = union_mask;
@@ -2344,12 +2320,11 @@ ocelot_status_t ocelot_page_sync_apply(
                 if (memcmp(chk_dig, target_dig, 16u) != 0) {
                     /* Accidental 12-bit sub-block tag collision! Rescue via 2t GF(256) 0x11D Cauchy syndromes;
                      * if > t sub-blocks collided on this page, downgrade only this page to NEEDS_FULL_FETCH! */
-                    uint8_t* const delta_synd = replica_sync->scratch_page1;
-                    ocelot::page_mem_xor_to(delta_synd, wire_synd, cur_synd, synd_bytes);
+                    ocelot::page_mem_xor(cur_synd, wire_synd, synd_bytes);
                     uint64_t rescue_mask = 0ULL;
                     uint8_t* delta_ptrs[8] = {};
                     sparse_ok = ocelot::page_solve_subblocks_0x11d(
-                        replica_sync->kt, delta_synd, srows, sb,
+                        replica_sync->kt, cur_synd, srows, sb,
                         replica_sync->scratch_sub_buf, rescue_mask, delta_ptrs);
                     if (sparse_ok) {
                         uint64_t rm = rescue_mask;
@@ -2413,12 +2388,11 @@ ocelot_status_t ocelot_page_sync_apply(
                 replica_sync->kt->page_digest_tags_syndromes(
                     &replica_sync->prf_content, pno, dst_page, pb, srows, loc_dig, nullptr, cur_synd);
 
-                uint8_t* const delta_synd = replica_sync->scratch_page1;
-                ocelot::page_mem_xor_to(delta_synd, wire_synd, cur_synd, synd_bytes);
+                ocelot::page_mem_xor(cur_synd, wire_synd, synd_bytes);
                 uint64_t rmask = 0ULL;
                 uint8_t* delta_ptrs[8] = {};
                 bool ok = ocelot::page_solve_subblocks_0x11d(
-                    replica_sync->kt, delta_synd, srows, sb, replica_sync->scratch_sub_buf, rmask, delta_ptrs);
+                    replica_sync->kt, cur_synd, srows, sb, replica_sync->scratch_sub_buf, rmask, delta_ptrs);
                 if (ok) {
                     uint64_t rm = rmask;
                     uint32_t k = 0u;
@@ -2515,8 +2489,9 @@ ocelot_status_t ocelot_page_sync_apply(
 
             uint64_t rmask = 0ULL;
             uint8_t* delta_ptrs[8] = {};
+            memcpy(replica_sync->scratch_page0, synd_a, synd_bytes);
             bool healed_from_zero = ocelot::page_solve_subblocks_0x11d(
-                replica_sync->kt, synd_a, srows, sb, replica_sync->scratch_sub_buf, rmask, delta_ptrs);
+                replica_sync->kt, replica_sync->scratch_page0, srows, sb, replica_sync->scratch_sub_buf, rmask, delta_ptrs);
             if (healed_from_zero) {
                 uint64_t rm = rmask;
                 uint32_t k = 0u;
@@ -2551,7 +2526,7 @@ ocelot_status_t ocelot_page_sync_apply(
             continue;
         }
         const uint8_t* const synd_b = loc_repr + 16u;
-        uint8_t* const delta_synd = replica_sync->scratch_page1;
+        uint8_t* const delta_synd = replica_sync->scratch_page0;
         ocelot::page_mem_xor_to(delta_synd, synd_a, synd_b, synd_bytes);
 
         uint64_t dirty_mask = 0ULL;

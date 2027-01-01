@@ -414,7 +414,6 @@ static void test_suite3_forced_tag12_collision_rescue() {
 static void test_suite4_oneway_0rtt_and_zero_stall_splits() {
     for (uint16_t pb : {4096u, 8192u, 16384u}) {
         for (uint8_t t : {1u, 2u, 4u, 8u}) {
-            if (pb == 16384u && t == 2u) continue; /* keep runtime snappy while covering extremes */
             const uint32_t sb = pb >> 6u;
             uint64_t rng = 0x900D0000ULL ^ (pb * 31u) ^ t;
 
@@ -442,6 +441,18 @@ static void test_suite4_oneway_0rtt_and_zero_stall_splits() {
                 }
                 primary.put(i, pa.data());
                 replica.put(i, pb_buf.data());
+            }
+            /* Dense lanes at every weight through the configured radius. */
+            for (uint32_t e = 1u; e <= t; ++e) {
+                fill_prng(pb_buf.data(), pb, rng);
+                pa = pb_buf;
+                for (uint32_t k = 0u; k < e; ++k) {
+                    for (uint32_t b = 0u; b < sb; ++b) {
+                        pa[(63u - k * 7u) * sb + b] ^= static_cast<uint8_t>(1u + splitmix64(rng) % 255u);
+                    }
+                }
+                primary.put(70u + e, pa.data());
+                replica.put(70u + e, pb_buf.data());
             }
             /* 6 heavy 64/64-cacheline B-tree page splits (u = 64 > t) -> MUST peel with ZERO stall into needs_full_fetch! */
             for (uint32_t i = 41u; i <= 46u; ++i) {
@@ -505,8 +516,8 @@ static void test_suite4_oneway_0rtt_and_zero_stall_splits() {
                 CHECK(st0 == OCELOT_OK);
             }
 
-            CHECK(res.action_count == 23u);          /* 10 sparse + 6 heavy split + 4 insert + 3 delete */
-            CHECK(res.healed_count == 12u);          /* 10 sparse mut + 2 sparse insert healed in 0-RTT! */
+            CHECK(res.action_count == 23u + t);
+            CHECK(res.healed_count == 12u + t);
             CHECK(res.deleted_count == 3u);
             CHECK(res.needs_full_fetch_count == 8u); /* 6 heavy splits + 2 dense inserts peeled with 0 stall! */
 
@@ -523,7 +534,7 @@ static void test_suite4_oneway_0rtt_and_zero_stall_splits() {
     std::puts("  [PASS] Suite 4: ONEWAY_0RTT (4/8/16 KiB x t=1,2,4,8, disjoint byte columns & 0-stall heavy-split peeling)");
 }
 
-static void test_suite5_mt_zero_alloc_hostile_and_cross_isa() {
+static uint32_t check_page_repair_isas(MockDb& primary, MockDb& replica, uint8_t t) {
     const ocelot_isa_t all_isas[] = {
         OCELOT_ISA_SCALAR,
         OCELOT_ISA_SSSE3,
@@ -536,6 +547,61 @@ static void test_suite5_mt_zero_alloc_hostile_and_cross_isa() {
         OCELOT_ISA_WASM_SIMD128
     };
 
+    std::vector<uint8_t> ref_sketch;
+    uint32_t tested_isas = 0u;
+    for (ocelot_isa_t isa : all_isas) {
+        ocelot_page_config_t cfg{};
+        cfg.page_bytes = 4096u;
+        cfg.mode = OCELOT_PAGE_MODE_ONEWAY_0RTT;
+        cfg.subpage_correct_t = t;
+        cfg.isa = static_cast<uint8_t>(isa);
+        cfg.max_pages = 128u;
+        cfg.max_dirty_pages = 32u;
+        cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
+        cfg.session_id[0] = 0xA9u;
+
+        ocelot_page_plan_t plan{};
+        const ocelot_status_t pst = ocelot_page_plan(&cfg, 1u, &plan);
+        if (pst == OCELOT_UNSUPPORTED_ISA) continue;
+        CHECK(pst == OCELOT_OK);
+        ++tested_isas;
+
+        AlignedBuf pws(plan.workspace_bytes), rws(plan.workspace_bytes);
+        ocelot_page_sync_t *ps = nullptr, *rs = nullptr;
+        CHECK(ocelot_page_sync_init(&cfg, pws.ptr, plan.workspace_bytes, nullptr, &ps) == OCELOT_OK);
+        CHECK(ocelot_page_sync_init(&cfg, rws.ptr, plan.workspace_bytes, nullptr, &rs) == OCELOT_OK);
+
+        CHECK(ocelot_page_sync_ingest_pages(ps, primary.page_nos.data(), primary.pages.data(), 4096u, nullptr, nullptr, 80u) == OCELOT_OK);
+        CHECK(ocelot_page_sync_ingest_pages(rs, replica.page_nos.data(), replica.pages.data(), 4096u, nullptr, nullptr, 80u) == OCELOT_OK);
+
+        const uint32_t mc = plan.resolved_max_cells;
+        std::vector<uint8_t> sk(48u + mc * plan.sketch_cell_bytes);
+        size_t w = 0u;
+        CHECK(ocelot_page_sync_emit_sketch(ps, 0u, mc, sk.data(), sk.size(), &w) == OCELOT_OK);
+        if (ref_sketch.empty()) ref_sketch = sk;
+        else CHECK(sk == ref_sketch);
+
+        ocelot_page_result_t res{};
+        CHECK(ocelot_page_sync_apply(rs, sk.data(), w, MockDb::lookup_cb, &replica, &res) == OCELOT_OK);
+        CHECK(res.action_count == 23u);
+        for (size_t k = 0u; k < res.action_count; ++k) {
+            const auto& a = res.actions[k];
+            CHECK(a.page_no >= 1u && a.page_no <= 23u);
+            const uint32_t errors = a.page_no <= 13u ? 2u : (a.page_no == 14u ? 8u : a.page_no - 14u);
+            if (errors > t) {
+                CHECK(a.op == OCELOT_PAGE_OP_NEEDS_FULL_FETCH);
+            } else {
+                CHECK(a.op == OCELOT_PAGE_OP_HEALED);
+                CHECK(a.dirty_subblocks == errors);
+                CHECK(std::memcmp(res.healed_pages + a.healed_offset, primary.find(a.page_no), 4096u) == 0);
+            }
+        }
+    }
+    CHECK(tested_isas >= 1u);
+    return tested_isas;
+}
+
+static void test_suite5_mt_zero_alloc_hostile_and_cross_isa() {
     uint64_t rng = 0x1234FEDC5678BA98ULL;
     MockDb primary, replica;
     std::vector<uint8_t> pa(4096u), pb(4096u);
@@ -613,46 +679,28 @@ static void test_suite5_mt_zero_alloc_hostile_and_cross_isa() {
         CHECK(ocelot_page_sync_apply(rs, sk1.data(), w1, MockDb::lookup_cb, &replica, &res) == OCELOT_CORRUPT);
     }
 
-    /* 2. Cross-ISA bit-exact sketch & patch parity */
-    std::vector<uint8_t> ref_sketch;
-    uint32_t tested_isas = 0u;
-    for (ocelot_isa_t isa : all_isas) {
-        ocelot_page_config_t cfg{};
-        cfg.page_bytes = 4096u;
-        cfg.mode = OCELOT_PAGE_MODE_ONEWAY_0RTT;
-        cfg.subpage_correct_t = 2u;
-        cfg.isa = static_cast<uint8_t>(isa);
-        cfg.max_pages = 128u;
-        cfg.max_dirty_pages = 32u;
-        cfg.flags = OCELOT_PAGE_FLAG_PUBLIC_SESSION;
-        cfg.session_id[0] = 0xA9u;
-
-        ocelot_page_plan_t plan{};
-        const ocelot_status_t pst = ocelot_page_plan(&cfg, 1u, &plan);
-        if (pst == OCELOT_UNSUPPORTED_ISA) continue;
-        CHECK(pst == OCELOT_OK);
-        ++tested_isas;
-
-        AlignedBuf pws(plan.workspace_bytes), rws(plan.workspace_bytes);
-        ocelot_page_sync_t *ps = nullptr, *rs = nullptr;
-        CHECK(ocelot_page_sync_init(&cfg, pws.ptr, plan.workspace_bytes, nullptr, &ps) == OCELOT_OK);
-        CHECK(ocelot_page_sync_init(&cfg, rws.ptr, plan.workspace_bytes, nullptr, &rs) == OCELOT_OK);
-
-        CHECK(ocelot_page_sync_ingest_pages(ps, primary.page_nos.data(), primary.pages.data(), 4096u, nullptr, nullptr, 80u) == OCELOT_OK);
-        CHECK(ocelot_page_sync_ingest_pages(rs, replica.page_nos.data(), replica.pages.data(), 4096u, nullptr, nullptr, 80u) == OCELOT_OK);
-
-        const uint32_t mc = plan.resolved_max_cells;
-        std::vector<uint8_t> sk(48u + mc * plan.sketch_cell_bytes);
-        size_t w = 0u;
-        CHECK(ocelot_page_sync_emit_sketch(ps, 0u, mc, sk.data(), sk.size(), &w) == OCELOT_OK);
-        if (ref_sketch.empty()) ref_sketch = sk;
-        else CHECK(sk == ref_sketch);
-
-        ocelot_page_result_t res{};
-        CHECK(ocelot_page_sync_apply(rs, sk.data(), w, MockDb::lookup_cb, &replica, &res) == OCELOT_OK);
-        CHECK(res.healed_count == 12u);
+    /* Two changes cancel in row zero (power one): 1*2 XOR 2*1 = 0.
+     * The next page discovers eight disjoint one-byte errors in reverse
+     * mask order. The last page exceeds the radius by one. */
+    for (uint32_t i = 13u; i <= 23u; ++i) {
+        std::memcpy(pa.data(), replica.find(i), pa.size());
+        if (i == 13u) {
+            pa[63u] ^= 2u;
+            pa[64u + 63u] ^= 1u;
+        } else if (i == 14u) {
+            for (uint32_t k = 0u; k < 8u; ++k) pa[(63u - k * 9u) * 64u + k] ^= 1u;
+        } else {
+            for (uint32_t k = 0u; k < i - 14u; ++k) {
+                for (uint32_t b = 0u; b < 64u; ++b) {
+                    pa[k * 64u + b] ^= static_cast<uint8_t>(1u + splitmix64(rng) % 255u);
+                }
+            }
+        }
+        primary.put(i, pa.data());
     }
-    CHECK(tested_isas >= 1u);
+
+    const uint32_t tested_isas = check_page_repair_isas(primary, replica, 1u);
+    for (uint8_t t : {2u, 4u, 8u}) CHECK(check_page_repair_isas(primary, replica, t) == tested_isas);
     std::printf("  [PASS] Suite 5: 4T 1T==4T parity, 0 heap allocs, hostile VTC rejection & Cross-ISA parity (%u ISAs)\n", tested_isas);
 }
 
